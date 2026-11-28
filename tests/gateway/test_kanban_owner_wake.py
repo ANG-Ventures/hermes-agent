@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -317,6 +318,70 @@ def test_hold_handoff_to_operator_wakes_on_red_pr_from_run_metadata(env):
         assert "1703" not in last, "the PR must come from the run metadata, not the hand-off summary"
     text = _one_turn(env, _tick(env))
     assert "ANG-Ventures/hermes-agent#1703" in text and "red: tests (3.11)" in text
+
+
+# --- t_83fe8bf2: a worker that parks its card (scheduled) instead of blocking it -------------------
+
+
+def _claimed(env, **kw):
+    tid = _card(env, **kw)
+    with kb.connect_closing() as conn:
+        assert kb.claim_task(conn, tid) is not None
+        run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+    return tid, run_id
+
+
+def _set_actor(tid, profile):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_events SET actor_profile = ? WHERE task_id = ? AND kind = 'scheduled'",
+                     (profile, tid))
+
+
+@pytest.mark.parametrize("verb", ["block_deferred", "schedule"])
+def test_worker_park_of_its_own_run_wakes_owner(env, verb):
+    """t_3ffa8ed9 (11-28): the worker handed back hermes-skills#532, parked the card until 12:01 and no
+    notice reached the operator. The worker's own park is a handback: it wakes the owner like a block."""
+    tid, run_id = _claimed(env, title="skills PR handback")
+    until = int(time.time()) + 6 * 3600
+    reason = "Handed back ANG-Ventures/hermes-skills#532; wake me after the merge."
+    with kb.connect_closing() as conn:
+        if verb == "block_deferred":
+            assert kb.block_task(conn, tid, reason=reason, kind="deferred", until=until, expected_run_id=run_id)
+        else:
+            assert kb.schedule_task(conn, tid, reason=reason, wake_at=until, expected_run_id=run_id)
+        assert kb.get_task(conn, tid).status == "scheduled"
+    _set_actor(tid, "worker")   # the worker's own profile (assignee == run profile)
+    text = _one_turn(env, _tick(env))
+    assert tid in text and "skills PR handback" in text and "parked the card until" in text
+    assert f'"{reason}"' in text
+
+
+def test_operator_park_does_not_wake(env):
+    """An operator/CLI park synthesizes a run with no claim: not a handback."""
+    tid = _card(env)
+    with kb.connect_closing() as conn:
+        assert kb.schedule_task(conn, tid, reason="read it after the 12-01 reads",
+                                wake_at=int(time.time()) + 49 * 3600)
+    _set_actor(tid, "default")
+    assert _tick(env) == []
+
+
+def test_operator_parking_a_running_worker_does_not_wake(env):
+    """The operator ends the worker's run by parking it: the run was claimed, but the actor is not its worker."""
+    tid, _run = _claimed(env)
+    with kb.connect_closing() as conn:
+        assert kb.schedule_task(conn, tid, reason="operator hold", wake_at=int(time.time()) + 3600)
+    _set_actor(tid, "default")
+    assert _tick(env) == []
+
+
+def test_minted_until_does_not_wake(env):
+    """``create --until`` (and the dispatcher's own re-schedules) write ``scheduled`` with no run."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, boomerang_wake=False, title="later", assignee="worker",
+                             session_id=env["owner"].session_id, until=int(time.time()) + 3600)
+    _set_actor(tid, "worker")
+    assert _tick(env) == []
 
 
 # --- the three non-triggers -----------------------------------------------------

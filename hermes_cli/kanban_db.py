@@ -11959,7 +11959,7 @@ def complete_task(
     """Transition ``running|ready|blocked|review -> done`` and record ``result``.
 
     ``scheduled_ok`` (t_63ebf58b) lets an explicit operator close (no ``expected_run_id``)
-    take a ``scheduled`` card in one step. Only the complete verbs pass it; internal callers
+    take a ``scheduled`` (or ``triage``, t_83fe8bf2) card in one step. Only the complete verbs pass it; internal callers
     such as the review-policy fallback in :func:`request_review` never end a park.
 
     ``abandon_routed_pr`` (t_829fce95) is the audited override for
@@ -12120,8 +12120,9 @@ def complete_task(
     closable = ('running', 'ready', 'blocked', 'review') + (('triage',) if external else ())
     # An operator closes a ``scheduled`` card in one step (t_63ebf58b): no unblock first, so no
     # lifecycle-repair review_requested and no park-return wake for a card that is done seconds later.
+    # t_83fe8bf2: and a ``triage`` card too: one routed to triage after its PR merged needed a hand archive.
     if scheduled_ok and expected_run_id is None:
-        closable += ('scheduled',)
+        closable += ('scheduled', 'triage')
     if candidate is None or (candidate.status not in closable and not _operator_todo(candidate)):
         return False
     if expected_run_id is not None and candidate.current_run_id != expected_run_id:
@@ -12697,7 +12698,7 @@ def complete_task(
                         OR (? AND status = 'triage')
                         OR (status = 'todo' AND (assignee = 'human' OR substr(assignee, 1, 6) = 'human:')))
                 """,
-                (result, now, task_id, bool(scheduled_ok), bool(external)),
+                (result, now, task_id, bool(scheduled_ok), bool(external or scheduled_ok)),
             )
         else:
             cur = conn.execute(
@@ -24080,10 +24081,10 @@ def explain_complete_refusal(
         )
         state = "already done" if task.status == "done" else "archived (was done)" if task.completed_at else "archived"
         return f"{state} by {who} at {when}{outcome}"
-    closable = ("running", "ready", "blocked", "review") + (("scheduled",) if expected_run_id is None else ())
+    closable = ("running", "ready", "blocked", "review") + (("scheduled", "triage") if expected_run_id is None else ())
     if task.status not in closable and not _operator_todo(task):
         return (f"status is {task.status!r}; complete needs running/ready/blocked/review "
-                f"(scheduled from an operator, or todo on a human-assigned operator card)")
+                f"(scheduled or triage from an operator, or todo on a human-assigned operator card)")
     if expected_run_id is not None and task.current_run_id != expected_run_id:
         return (
             f"run {expected_run_id} is no longer the current run "

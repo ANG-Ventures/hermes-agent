@@ -295,3 +295,22 @@ def test_promote_refusal_names_the_scheduled_exit(kanban_home: Path) -> None:
         ok, err = kb.promote_task(conn, tid, actor="op")
         assert not ok
         assert "unblock" in err and "schedule" in err and "--now" in err
+
+
+def test_operator_complete_closes_a_triage_card(kanban_home: Path, capsys) -> None:
+    """t_83fe8bf2: a card routed to triage after its PR merged needed a hand archive (3 in 7 d): the explicit
+    operator complete (no run) takes it; a worker's run-bound close and internal callers still cannot."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="merged, then triaged", assignee="worker", triage=True)
+        assert kb.get_task(conn, tid).status == "triage"
+        assert not kb.complete_task(conn, tid, summary="x")
+        assert not kb.complete_task(conn, tid, summary="x", expected_run_id=1, scheduled_ok=True)
+        assert kb.get_task(conn, tid).status == "triage"
+    wrap = argparse.ArgumentParser(prog="wrap", add_help=False)
+    parser = kb_cli.build_parser(wrap.add_subparsers(dest="_top"))
+    rc = kb_cli.kanban_command(parser.parse_args(["complete", tid, "--summary", "PR merged; closing"]))
+    assert rc == 0, capsys.readouterr().err
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, tid).status == "done"
+        other = kb.create_task(conn, title="triaged", assignee="worker", triage=True)
+        assert "scheduled or triage from an operator" in kb.explain_complete_refusal(conn, other, expected_run_id=1)
