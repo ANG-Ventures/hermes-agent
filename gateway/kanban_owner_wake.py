@@ -77,7 +77,7 @@ STATE_FILENAME = "kanban_owner_wake.json"
 SCAN_KINDS = (
     "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
-    "mechanical_wake",
+    "mechanical_wake", "scheduled",
 )
 STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
@@ -102,6 +102,10 @@ TRIGGER_REVIEW_DEADMAN = "review_deadman"
 # failure/handoff, an obligation reconciler routine wake) on a boomerang-wake card, as an event instead of a
 # direct control-socket turn. Off boomerang it is the owner turn, like every other row.
 TRIGGER_MECHANICAL_WAKE = "mechanical_wake"
+# t_83fe8bf2: a worker that ends its run by parking the card (``schedule`` / ``block --kind deferred``) writes
+# ``scheduled``, not ``blocked``, so its handback woke nobody (42 of 45 in 7 d, none in 15 min). Only the
+# worker's own park wakes: operator parks, mint ``--until`` and dispatcher re-schedules do not (see worker_park).
+TRIGGER_PARKED_HANDBACK = "parked_handback"
 # Event kinds whose producer resolves the recipient itself and may carry an alerts-home / fallback session key
 # (t_3151f3fd review deadman; t_6a70430e mechanical wake). hermes-home card_mechanical_wake.consumer_ready() reads
 # this name in the LOADED tree before a producer puts a routed recipient on a mechanical_wake event.
@@ -148,6 +152,17 @@ def classify_block(payload: Optional[dict]) -> Optional[str]:
     if names_precondition(str(p.get("reason") or "")):
         return TRIGGER_PRECONDITION
     return None
+
+
+def worker_park(conn: Any, run_id: Any, actor_profile: Any) -> bool:
+    """A ``scheduled`` event the card's WORKER wrote at the end of its own run: the event names a run the
+    dispatcher claimed (``task_runs.claim_lock``; an operator/CLI park synthesizes a run without one, and
+    mint ``--until`` / dispatcher re-schedules carry no run) and its actor is that run's profile (an operator
+    parking a running card ends the worker's run under the operator's profile)."""
+    if run_id is None or not actor_profile:
+        return False
+    row = conn.execute("SELECT profile, claim_lock FROM task_runs WHERE id = ?", (int(run_id),)).fetchone()
+    return row is not None and bool(row["claim_lock"]) and row["profile"] == actor_profile
 
 
 def is_stuck(kind: str, payload: Optional[dict]) -> bool:
@@ -340,6 +355,12 @@ def describe(item: dict) -> str:
                "tier 1): land it, request changes, or comment why it waits")
     elif trig == TRIGGER_MECHANICAL_WAKE:
         out = f"{item.get('source') or 'automation'} reported on this card: read it and decide what it needs"
+    elif trig == TRIGGER_PARKED_HANDBACK:
+        until = item.get("until")
+        when = (time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(int(until))) if isinstance(until, (int, float))
+                else "an event")
+        out = (f"its worker ended the run and parked the card until {when}: read the handback "
+               "(and any PR it names) now, do not wait for the wake")
     else:
         out = str(item.get("kind"))
     if reason:
@@ -970,6 +991,11 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
         p = payload or {}
         item.update(trigger=TRIGGER_MECHANICAL_WAKE, source=_clip(p.get("source"), 80),
                     reason=_clip(p.get("text")))
+    elif kind == "scheduled":
+        if not worker_park(conn, r["run_id"], item["actor_profile"]):
+            return None
+        p = payload or {}
+        item.update(trigger=TRIGGER_PARKED_HANDBACK, reason=_clip(p.get("reason")), until=p.get("until"))
     else:
         return None
     return item
