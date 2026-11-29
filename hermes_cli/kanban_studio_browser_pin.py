@@ -1,0 +1,121 @@
+"""``kanban create`` refuses a Studio pin a pool host would serve (t_542759ce, Ace msg 1576465603462569995).
+
+Measured on t_8026c5c6 (comment 493279): since 2026-11-20 a ``requires: browser-identity`` /
+``browser-session`` card places on any pool host (it leases the Studio's signed-in identity over
+``browser_remote``). What still put browser cards on the Studio was the author's own ``host: studio``
+line: 5 of the 5 browser cards created after 11-20 had one, and 4 of the 5 were read leases. In 14 days
+two cards really needed the Studio (a sign back in; a re-login with the keychain).
+
+:func:`refusal` refuses a create body that
+
+1. pins the Studio (a ``host:`` line the dispatcher resolves to the Studio, ``requires: studio-host``, or
+   the prose "must run on the Studio") beside a browser need (``requires: browser-identity`` /
+   ``browser-session``), unless the body names a Studio-only step (:data:`STUDIO_ONLY_STEPS`); or
+2. declares ``requires: studio-host`` with no browser need.
+
+``requires: browser-session`` with no pin is not refused: it places correctly. Who creates does not
+matter (operator, worker, chat): the only way past is the explicit override, CLI
+``--studio-pin-ok "<reason>"``, recorded as :data:`OVERRIDE_EVENT` on the card.
+
+Switch: ``kanban.studio_pin_guard`` in config.yaml, read on every create (default True; non-bool ->
+default).
+"""
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+SWITCH = "studio_pin_guard"
+OVERRIDE_EVENT = "studio_pin_override"
+OVERRIDE_FLAG = "--studio-pin-ok"
+BROWSER_WORDS = ("browser-identity", "browser-session")
+STUDIO_HOST_WORD = "studio-host"
+
+# The ONE list of steps that only the Studio can do for a browser card. A body naming any of them keeps its pin.
+STUDIO_ONLY_STEPS = (
+    # "stop at the first sign-in page" names a page, not the step (t_491df799).
+    ("first sign-in", re.compile(r"\bfirst[ -]+sign(?:ing)?[ -]*in\b(?![ -]+(?:or\b|page|screen|form|prompt|wall))",
+                                 re.IGNORECASE)),
+    # "sign the identity back in", "Sign id-aliexpress-kyzcreig back in" (t_6256b8f5).
+    ("sign back in", re.compile(r"\bsign(?:ing|s)?(?:[ \t]+\S+){0,3}?[ \t-]+back[ \t-]+in\b", re.IGNORECASE)),
+    ("identity create", re.compile(r"\bidentity[ -]+creat(?:e|ion)\b|\bcreat(?:e|ing)[ -]+(?:a[ -]+|an[ -]+|the[ -]+)?"
+                                   r"(?:new[ -]+)?identity\b", re.IGNORECASE)),
+    ("keychain", re.compile(r"\bkeychain\b", re.IGNORECASE)),
+)
+_PROSE_PIN_RE = re.compile(r"\bmust[ \t]+run[ \t]+on[ \t]+the[ \t]+(?:mac[ \t-]+)?studio\b", re.IGNORECASE)
+
+
+def enabled() -> bool:
+    """``kanban.studio_pin_guard`` (default True). Non-bool -> default."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        value = (load_config_readonly().get("kanban") or {}).get(SWITCH, True)
+    except Exception:
+        return True
+    return value if isinstance(value, bool) else True
+
+
+def studio_step(body: Optional[str]) -> Optional[str]:
+    """The first Studio-only step the body names, or None."""
+    for name, pattern in STUDIO_ONLY_STEPS:
+        if pattern.search(body or ""):
+            return name
+    return None
+
+
+def studio_pins(body: Optional[str]) -> list:
+    """How the body pins the Studio: ``host: studio``, ``requires: studio-host``, prose. ``[]`` = no pin."""
+    from hermes_cli import kanban_host_capabilities as khc
+    from hermes_cli import kanban_worker_pool as kwp
+    pins = []
+    if kwp.resolve_pin(body, ())[0] == kwp.PIN_STUDIO:
+        pins.append("host: studio")
+    if STUDIO_HOST_WORD in khc.declared_words(body):
+        pins.append(f"requires: {STUDIO_HOST_WORD}")
+    if _PROSE_PIN_RE.search(body or ""):
+        pins.append('"must run on the Studio"')
+    return pins
+
+
+def verdict(body: Optional[str]) -> Optional[str]:
+    """``browser`` | ``studio-host`` (the rule that refuses) or None. Ignores the switch."""
+    if not body:
+        return None
+    from hermes_cli import kanban_host_capabilities as khc
+    words = khc.declared_words(body)
+    pins = studio_pins(body)
+    if pins and any(w in words for w in BROWSER_WORDS):
+        return None if studio_step(body) else "browser"
+    if STUDIO_HOST_WORD in words:
+        return "studio-host"
+    return None
+
+
+def refusal(body: Optional[str]) -> Optional[str]:
+    """The refusal text for this create body, or None (allowed, or the switch is off)."""
+    rule = verdict(body)
+    if rule is None or not enabled():
+        return None
+    pins = ", ".join(studio_pins(body))
+    override = (f"Override (operator, recorded on the card): `hermes kanban create ... {OVERRIDE_FLAG} "
+                "\"<why this card needs the Studio>\"`.")
+    if rule == "browser":
+        steps = ", ".join(name for name, _ in STUDIO_ONLY_STEPS)
+        return (f"studio-pin: this card pins the Studio ({pins}) beside a browser need, and names no Studio-only "
+                f"step ({steps}). Pool route: drop the pin and keep `requires: browser-identity`; a pool worker "
+                "leases the Studio's signed-in identity. " + override)
+    return (f"studio-pin: `requires: {STUDIO_HOST_WORD}` pins the card to the Studio. Pool route: drop the line; "
+            "a pool worker reads the Studio over ssh (`ssh -n studio '<read-only command>'`). " + override)
+
+
+def record_override(conn, task_id: str, body: Optional[str], reason: str, *,
+                    actor: Optional[str] = None) -> Optional[dict]:
+    """One :data:`OVERRIDE_EVENT` when the body really would have been refused; else nothing."""
+    rule = verdict(body)
+    if rule is None:
+        return None
+    from hermes_cli import kanban_db as kb
+    payload = {"rule": rule, "pins": studio_pins(body), "reason": reason.strip(), "by": actor or "operator"}
+    with kb.write_txn(conn):
+        kb._append_event(conn, task_id, OVERRIDE_EVENT, payload)
+    return payload

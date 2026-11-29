@@ -1,0 +1,160 @@
+"""``kanban create`` refuses a Studio pin a pool host would serve (t_542759ce).
+
+t_8026c5c6 measured it: 5 of 5 browser cards created after 2026-11-20 carried ``host: studio`` and 4 were
+read leases a pool host serves; two cards in 14 days really needed the Studio (a sign back in, a keychain
+re-login).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban as kc
+from hermes_cli import kanban_access_bound_pin as kabp
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_host_capabilities as khc
+from hermes_cli import kanban_studio_browser_pin as ksbp
+
+MAP = {
+    "schema": 1,
+    "capabilities": {"browser-identity": {}, "browser-session": {}, "studio-host": {}, "lan-reach": {}},
+    "hosts": {"studio": {"capabilities": ["browser-identity", "browser-session", "studio-host", "lan-reach"]},
+              "ace-ai": {"capabilities": ["lan-reach"]}},
+}
+READ_LEASE = "Read the last 3 Amazon orders.\nrequires: browser-session (amazon container)\nhost: studio\n"
+SIGN_BACK_IN = "AliExpress logged us out; sign back in.\nrequires: browser-session\nhost: studio\n"
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    (home / "fleet").mkdir(parents=True)
+    (home / "fleet" / khc.MAP_FILE).write_text(json.dumps(MAP), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_OWNER_PID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(kabp, "_fleet_root", lambda: home)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    return home
+
+
+def _parse(*argv):
+    root = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(root.add_subparsers())
+    return root.parse_args(["kanban", *argv])
+
+
+def _ids():
+    with kbc.connect_closing() as conn:
+        return [t.id for t in kb.list_tasks(conn)]
+
+
+def _events(tid, kind):
+    with kbc.connect_closing() as conn:
+        return [e.payload for e in kb.list_events(conn, tid) if e.kind == kind]
+
+
+@pytest.mark.parametrize("body", [
+    READ_LEASE,
+    "x\nrequires: browser-identity\nhost: mac-studio\n",
+    "x\nrequires: browser-identity, studio-host\n",
+    "x\nrequires: browser-session\nThis must run on the Studio: the containers live there.\n",
+    # t_491df799: a read lease that stops "at the first sign-in or verification page" names no step.
+    "x\nrequires: browser-session\nhost: studio\nAt most one page per 10 s, stop at the first sign-in or "
+    "verification page.\n",
+])
+def test_studio_pin_beside_a_browser_need_is_refused(board, body):
+    why = ksbp.refusal(body)
+    assert why and why.startswith("studio-pin:") and "browser need" in why
+    assert "drop the pin" in why and "--studio-pin-ok" in why
+    for step in ("first sign-in", "sign back in", "identity create", "keychain"):
+        assert step in why
+
+
+@pytest.mark.parametrize("body", [
+    SIGN_BACK_IN,
+    # t_6256b8f5's own wording.
+    "x\nhost:studio\nrequires: browser-session\n1. Sign id-aliexpress-kyzcreig back in yourself.\n",
+    "x\nhost:studio\nrequires: browser-session\nAliExpress purchase leg: sign the identity back in now.\n",
+    "x\nrequires: browser-identity\nhost: studio\nFirst sign-in to the new Etsy container.\n",
+    "x\nrequires: browser-identity\nhost: studio\nIdentity create for the new sub.\n",
+    "x\nrequires: browser-session, studio-state\nhost: studio\nagy re-login needs the keychain.\n",
+])
+def test_a_named_studio_only_step_keeps_the_pin(board, body):
+    assert ksbp.refusal(body) is None
+
+
+def test_bare_studio_host_is_refused_with_the_ssh_route(board):
+    why = ksbp.refusal("Reload Caddy.\nrequires: studio-host\n")
+    assert why and "requires: studio-host" in why and "ssh -n studio" in why and "--studio-pin-ok" in why
+
+
+@pytest.mark.parametrize("body", [
+    "x\nrequires: browser-session\n",              # places correctly: never refused
+    "x\nrequires: browser-identity\n",
+    "x\nrequires: lan-reach\nhost: studio\n",        # a Studio pin with no browser need is not this rule
+    "plain work, no capability line; host: studio mid-sentence and requires: studio-host mid-sentence",
+])
+def test_not_refused(board, body):
+    assert ksbp.refusal(body) is None
+
+
+def test_cli_create_refuses_and_writes_nothing(board, capsys):
+    args = _parse("create", "orders", "--body", READ_LEASE, "--unhomed", "--assignee", "peer")
+    assert kc._cmd_create(args) == 2
+    assert "studio-pin:" in capsys.readouterr().err
+    assert _ids() == []
+
+
+def test_operator_create_is_refused_too(board, monkeypatch, capsys):
+    """Who creates never implies the override: an operator profile is refused the same way."""
+    monkeypatch.setenv("HERMES_PROFILE", "apollo")
+    args = _parse("create", "orders", "--body", READ_LEASE, "--unhomed", "--assignee", "apollo")
+    assert kc._cmd_create(args) == 2
+    assert "studio-pin:" in capsys.readouterr().err
+    assert _ids() == []
+
+
+def test_cli_override_stores_and_records_event(board):
+    args = _parse("create", "caddy", "--body", "Reload Caddy.\nrequires: studio-host\n", "--unhomed",
+                  "--assignee", "peer", "--studio-pin-ok", "the reload acts on the Studio itself")
+    assert kc._cmd_create(args) == 0
+    [tid] = _ids()
+    [ev] = _events(tid, ksbp.OVERRIDE_EVENT)
+    assert ev["rule"] == "studio-host" and ev["reason"] == "the reload acts on the Studio itself"
+
+
+def test_override_on_an_allowed_body_records_nothing(board):
+    args = _parse("create", "orders", "--body", "x\nrequires: browser-session\n", "--unhomed",
+                  "--assignee", "peer", "--studio-pin-ok", "not needed")
+    assert kc._cmd_create(args) == 0
+    [tid] = _ids()
+    assert _events(tid, ksbp.OVERRIDE_EVENT) == []
+
+
+def test_tool_create_refuses(board):
+    from tools import kanban_tools as kt
+    out = json.loads(kt._handle_create({"board": "default", "title": "t", "assignee": "peer",
+                                        "body": READ_LEASE, "unhomed": True}))
+    assert out.get("ok") is not True and "studio-pin:" in json.dumps(out), out
+    assert _ids() == []
+    ok = json.loads(kt._handle_create({"board": "default", "title": "t", "assignee": "peer",
+                                       "body": SIGN_BACK_IN, "unhomed": True}))
+    assert ok.get("ok") is True, ok
+
+
+def test_switch_off_allows(board):
+    (board / "config.yaml").write_text(json.dumps({"kanban": {ksbp.SWITCH: False}}), encoding="utf-8")
+    assert ksbp.enabled() is False and ksbp.refusal(READ_LEASE) is None
+    assert kc._cmd_create(_parse("create", "orders", "--body", READ_LEASE, "--unhomed", "--assignee", "peer")) == 0
+    (board / "config.yaml").write_text(json.dumps({"kanban": {ksbp.SWITCH: "nope"}}), encoding="utf-8")
+    assert ksbp.enabled() is True                       # non-bool -> default ON
