@@ -55,11 +55,20 @@ def enabled() -> bool:
     return value if isinstance(value, bool) else True
 
 
+# Markdown emphasis is not wording: "**first sign-in** or verification page" is the same stop condition.
+_EMPHASIS_RE = re.compile(r"[*_`~]+")
+# "Do not sign back in", "never use the keychain": a negated step is a stop condition, not the step.
+_NEGATED_RE = re.compile(r"\b(?:not|never|no|don'?t|without)[ \t]+(?:\S+[ \t]+){0,2}$", re.IGNORECASE)
+
+
 def studio_step(body: Optional[str]) -> Optional[str]:
-    """The first Studio-only step the body names, or None."""
+    """The first Studio-only step the body names (not negated), or None."""
+    text = _EMPHASIS_RE.sub("", body or "")
     for name, pattern in STUDIO_ONLY_STEPS:
-        if pattern.search(body or ""):
-            return name
+        for m in pattern.finditer(text):
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            if not _NEGATED_RE.search(text[line_start:m.start()]):
+                return name
     return None
 
 

@@ -73,6 +73,11 @@ def _events(tid, kind):
     "verification page.\n",
     # The same stop condition wrapped across a line still names a page, not the step.
     "x\nrequires: browser-session\nhost: studio\nstop at the first sign-in\npage.\n",
+    # Prism e925c3f87d15: bold markup does not turn the stop condition into the step.
+    "Read orders. Stop at the **first sign-in** or verification page.\nrequires: browser-session\nhost: studio\n",
+    # A negated step is a stop condition, not the step.
+    "Read orders. Do not sign back in; stop and report.\nrequires: browser-session\nhost: studio\n",
+    "Read orders. Never touch the keychain.\nrequires: browser-session\nhost: studio\n",
 ])
 def test_studio_pin_beside_a_browser_need_is_refused(board, body):
     why = ksbp.refusal(body)
