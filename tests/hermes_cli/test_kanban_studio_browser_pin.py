@@ -71,6 +71,8 @@ def _events(tid, kind):
     # t_491df799: a read lease that stops "at the first sign-in or verification page" names no step.
     "x\nrequires: browser-session\nhost: studio\nAt most one page per 10 s, stop at the first sign-in or "
     "verification page.\n",
+    # The same stop condition wrapped across a line still names a page, not the step.
+    "x\nrequires: browser-session\nhost: studio\nstop at the first sign-in\npage.\n",
 ])
 def test_studio_pin_beside_a_browser_need_is_refused(board, body):
     why = ksbp.refusal(body)
@@ -158,3 +160,18 @@ def test_switch_off_allows(board):
     assert kc._cmd_create(_parse("create", "orders", "--body", READ_LEASE, "--unhomed", "--assignee", "peer")) == 0
     (board / "config.yaml").write_text(json.dumps({"kanban": {ksbp.SWITCH: "nope"}}), encoding="utf-8")
     assert ksbp.enabled() is True                       # non-bool -> default ON
+
+
+def test_a_registry_alias_of_the_studio_is_a_studio_pin(board, monkeypatch):
+    """The guard reads the pin with the dispatcher's registry: `host: mac-studio-m3u` is the Studio."""
+    from hermes_cli import kanban_worker_pool as kwp
+    monkeypatch.setattr(kwp, "known_host_ids", lambda fleet, **kw: ("ace-ai",))
+    monkeypatch.setattr(kwp, "pin_aliases", lambda fleet, **kw: {"mac-studio-m3u": "studio", "studio": "studio"})
+    body = "Read orders.\nrequires: browser-session\nhost: mac-studio-m3u\n"
+    assert ksbp.studio_pins(body) == ["host: studio"]
+    assert ksbp.verdict(body) == "browser"
+
+
+def test_browser_refusal_does_not_rewrite_the_requires_line(board):
+    why = ksbp.refusal(READ_LEASE)
+    assert "keep `requires: browser-identity`" not in why and "keep the `requires:` browser line" in why

@@ -34,7 +34,7 @@ STUDIO_HOST_WORD = "studio-host"
 # The ONE list of steps that only the Studio can do for a browser card. A body naming any of them keeps its pin.
 STUDIO_ONLY_STEPS = (
     # "stop at the first sign-in page" names a page, not the step (t_491df799).
-    ("first sign-in", re.compile(r"\bfirst[ -]+sign(?:ing)?[ -]*in\b(?![ -]+(?:or\b|page|screen|form|prompt|wall))",
+    ("first sign-in", re.compile(r"\bfirst[ -]+sign(?:ing)?[ -]*in\b(?![\s-]+(?:or\b|page|screen|form|prompt|wall))",
                                  re.IGNORECASE)),
     # "sign the identity back in", "Sign id-aliexpress-kyzcreig back in" (t_6256b8f5).
     ("sign back in", re.compile(r"\bsign(?:ing|s)?(?:[ \t]+\S+){0,3}?[ \t-]+back[ \t-]+in\b", re.IGNORECASE)),
@@ -68,8 +68,11 @@ def studio_pins(body: Optional[str]) -> list:
     from hermes_cli import kanban_host_capabilities as khc
     from hermes_cli import kanban_worker_pool as kwp
     pins = []
-    if kwp.resolve_pin(body, ())[0] == kwp.PIN_STUDIO:
-        pins.append("host: studio")
+    if kwp.card_pin(body) is not None:
+        from hermes_cli import kanban_db as kb
+        fleet = kb.kanban_home() / "fleet"     # the dispatcher's registry: `host: mac-studio-m3u` is the Studio
+        if kwp.resolve_pin(body, kwp.known_host_ids(fleet), kwp.pin_aliases(fleet))[0] == kwp.PIN_STUDIO:
+            pins.append("host: studio")
     if STUDIO_HOST_WORD in khc.declared_words(body):
         pins.append(f"requires: {STUDIO_HOST_WORD}")
     if _PROSE_PIN_RE.search(body or ""):
@@ -102,8 +105,8 @@ def refusal(body: Optional[str]) -> Optional[str]:
     if rule == "browser":
         steps = ", ".join(name for name, _ in STUDIO_ONLY_STEPS)
         return (f"studio-pin: this card pins the Studio ({pins}) beside a browser need, and names no Studio-only "
-                f"step ({steps}). Pool route: drop the pin and keep `requires: browser-identity`; a pool worker "
-                "leases the Studio's signed-in identity. " + override)
+                f"step ({steps}). Pool route: drop the pin and keep the `requires:` browser line as it is; a pool "
+                "worker leases the Studio's signed-in identity. " + override)
     return (f"studio-pin: `requires: {STUDIO_HOST_WORD}` pins the card to the Studio. Pool route: drop the line; "
             "a pool worker reads the Studio over ssh (`ssh -n studio '<read-only command>'`). " + override)
 
