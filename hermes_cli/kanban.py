@@ -990,6 +990,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
     unknown = _krw.refusal(args.body)
     if unknown and not unknown_ok:
         return _err(f"kanban create: {unknown}", 2)
+    from hermes_cli import kanban_studio_browser_pin as _ksbp
+    studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
+    if studio_pin_ok and kb._process_is_gateway():  # operator flag, as --requires-unknown-ok
+        return _err("kanban create: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
+    studio_pin = _ksbp.refusal(args.body)
+    if studio_pin and not studio_pin_ok:
+        return _err(f"kanban create: {studio_pin}", 2)
     handoff, handoff_row = kanban_access_bound_pin.handoff_check(
         "create", None, getattr(args, "assignee", None), title=args.title)
     if handoff:
@@ -1125,6 +1132,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     (task_id, _event_mark)).fetchone():
                 _krw.record_override(conn, task_id, args.body, unknown_ok, verb="create",
                                      actor=_profile_author())
+            if studio_pin and studio_pin_ok and conn.execute(
+                    "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
+                    (task_id, _event_mark)).fetchone():
+                _ksbp.record_override(conn, task_id, args.body, studio_pin_ok, actor=_profile_author())
             task = kb.get_task(conn, task_id)
             # Notice only when THIS call created the card and auto-added the
             # skill: an idempotent hit returns an older card whose created

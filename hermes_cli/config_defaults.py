@@ -2667,6 +2667,10 @@ DEFAULT_CONFIG = {
         # capability map does not define, and a ready card holding one wakes its home session
         # once after 30 min (hermes_cli/kanban_requires_words.py). false = both off.
         "requires_unknown_guard": True,
+        # t_542759ce: `kanban create` (CLI and tool) refuses a Studio pin beside a browser need with no
+        # Studio-only step named, and a bare `requires: studio-host`; override --studio-pin-ok
+        # (hermes_cli/kanban_studio_browser_pin.py). false = off.
+        "studio_pin_guard": True,
         # ── Fan-out brakes (2026-09-22 incident) ─────────────────────────
         # ~200 human-carded items became ~730 worked cards / ~$13K in two
         # days: dispatched workers created 310 child cards via kanban_create
