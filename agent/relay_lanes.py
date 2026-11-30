@@ -64,7 +64,7 @@ def _lane_table() -> Optional[dict]:
         return None
     if _TABLE_MEMO.get("stamp") != stamp:
         try:
-            table = json.loads(path.read_text(encoding="utf-8"))
+            table = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
             table = None
         _TABLE_MEMO.update(stamp=stamp, table=table if isinstance(table, dict) else None)
