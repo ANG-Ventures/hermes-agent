@@ -113,14 +113,22 @@ def _is_human_lane(assignee: str | None) -> bool:
     return is_human_reviewer(assignee)
 
 
+def _is_review_hold(assignee: str | None) -> bool:
+    """The configured ``kanban.review_hold_assignee`` holder: a machine sentinel, not a profile."""
+    from hermes_cli.kanban_db import is_review_hold_assignee
+    return is_review_hold_assignee(assignee)
+
+
 def _assignee_profile_home(assignee: str | None) -> str | None:
     """Home whose ``gh`` login must read the contract repo — the assignee's, resolved
     exactly as the dispatcher resolves the worker's home — or None so the ambient login
-    is used: unassigned cards, and the ``human``/``human:<name>`` review lane, which has
-    no profile by design and completes as the operator. Any other assigned card whose
-    profile cannot be resolved is an identity failure (``auth``), never a silent
-    fall-through to the ambient login."""
-    if not assignee or _is_human_lane(assignee):
+    is used: unassigned cards and the two sentinels that have no profile by design, the
+    ``human``/``human:<name>`` review lane (completes as the operator) and the configured
+    review-hold holder (``kanban.review_hold_assignee``; a card whose PR merged while held
+    is completed by the closer or the operator). Any other assigned card whose profile
+    cannot be resolved is an identity failure (``auth``), never a silent fall-through to
+    the ambient login."""
+    if not assignee or _is_human_lane(assignee) or _is_review_hold(assignee):
         return None
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     try:
@@ -136,8 +144,11 @@ def collect_acceptance(contract: str, published_pr: str | None,
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     human_lane = bool(assignee) and _is_human_lane(assignee)
+    review_hold = bool(assignee) and not human_lane and _is_review_hold(assignee)
     if human_lane:
         receipt["login"] = "ambient (human lane)"
+    elif review_hold:
+        receipt["login"] = "ambient (review hold)"
     stage = "resolve login"
     try:
         profile_home = _assignee_profile_home(assignee)
@@ -287,7 +298,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
                                  "or land through fleet-merge --break-glass with a green off-box receipt for this head.")
         return receipt
     except _GateAuthError as exc:
-        login = (f"assignee profile {assignee!r}'s gh login" if assignee and not human_lane
+        login = (f"assignee profile {assignee!r}'s gh login" if assignee and not (human_lane or review_hold)
                  else "the ambient gh login")
         receipt.update(classification="auth", stage=stage,
                        detail=f"GitHub refused the acceptance read at stage '{stage}' ({exc}) as {login}; "

@@ -372,6 +372,59 @@ def test_assignee_profile_home_lane_contract(tmp_path, monkeypatch):
         acc._assignee_profile_home("humane")  # prefix lookalike is a profile name, not the sentinel
 
 
+# --- t_73168f17: the review-hold holder (``kanban.review_hold_assignee``) is a sentinel, not a profile ---
+
+def _hold_home(tmp_path, monkeypatch, hold):
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(f"kanban:\n  review_hold_assignee: {hold}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    return home
+
+
+def test_review_hold_sentinel_resolves_to_the_ambient_login(tmp_path, monkeypatch):
+    """The configured holder -> None (ambient); a made-up profile still raises auth."""
+    from hermes_cli import kanban_pr_acceptance as acc
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    assert kb.is_review_hold_assignee("_review-hold")
+    assert acc._assignee_profile_home("_review-hold") is None
+    with pytest.raises(acc._GateAuthError):
+        acc._assignee_profile_home("ghost-profile")
+    with pytest.raises(acc._GateAuthError):
+        acc._assignee_profile_home("_review-hold-x")  # byte-exact: a lookalike is not the holder
+
+
+def test_review_hold_sentinel_follows_the_configured_name(tmp_path, monkeypatch):
+    """The knob is the single source: a different configured name is ambient, the default name raises."""
+    from hermes_cli import kanban_pr_acceptance as acc
+    _hold_home(tmp_path, monkeypatch, "parked")
+    assert acc._assignee_profile_home("parked") is None
+    with pytest.raises(acc._GateAuthError):
+        acc._assignee_profile_home("_review-hold")
+
+
+@pytest.mark.platforms("posix")
+def test_review_hold_receipt_names_the_ambient_login(tmp_path, monkeypatch):
+    """A held card's acceptance read runs gh with the ambient env and says so in the receipt."""
+    from hermes_cli import kanban_pr_acceptance as acc
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    monkeypatch.setenv("GH_TOKEN", "operator-token")
+    env_dump = tmp_path / "gh_env.json"
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    gh = shim / "gh"
+    gh.write_text(f"#!{sys.executable}\nimport json, os\n"
+                  f"json.dump(dict(os.environ), open({str(env_dump)!r}, 'w'))\n"
+                  "print(json.dumps({'data': {'repository': None}}))\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
+    receipt = acc.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7", assignee="_review-hold")
+    assert json.loads(env_dump.read_text())["GH_TOKEN"] == "operator-token"  # gh ran: no stop at profile lookup
+    assert receipt["login"] == "ambient (review hold)"
+    assert "cannot be resolved" not in (receipt.get("detail") or "")
+    assert "the ambient gh login" in receipt["detail"]
+
+
 # --- t_2315d06a: a pinned context delivered as a commit STATUS by the pinned app's bot ---
 # The fleet lander posts `fleet/attribution` via the statuses API (never a check-run) while
 # the ruleset pins it to the lander's integration id; GitHub accepts that status.
