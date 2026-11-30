@@ -3190,7 +3190,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 max_connections=request_kwargs["connection_pool_size"],
                 max_keepalive_connections=_base_limits.max_keepalive_connections, keepalive_expiry=_base_limits.keepalive_expiry)
             # A long-poll is continuously active, so keepalive expiry can't protect it from a server-side
-            # close: never hand getUpdates a pooled socket from a previous poll.
+            # close: never hand getUpdates a pooled socket from a previous poll (proxy/direct branches; the
+            # fallback-IP branch below keeps one, t_0a7ef6ca).
             _updates_limits = _httpx.Limits(
                 max_connections=request_kwargs["connection_pool_size"], max_keepalive_connections=0,
                 keepalive_expiry=_base_limits.keepalive_expiry)
@@ -3242,7 +3243,14 @@ class TelegramAdapter(BasePlatformAdapter):
                 _transport_kwargs["limits"] = _pool_limits
             _updates_transport_kwargs = dict(_transport_kwargs)
             if _updates_limits is not None:
-                _updates_transport_kwargs["limits"] = _updates_limits
+                # Unlike the proxy/direct branches, keep ONE idle connection between polls here: with none,
+                # every long-poll cycle opened a fresh TCP+TLS handshake to a literal IP and each handshake the
+                # peer cut demoted the sticky path (85-347 a day, t_0a7ef6ca). Polls run back to back, so the
+                # 2 s expiry covers the gap, and httpcore drops an idle socket the server closed (readable at
+                # checkout) instead of reusing it, which keeps the #87057 guarantee.
+                _updates_transport_kwargs["limits"] = _httpx.Limits(
+                    max_connections=_updates_limits.max_connections, max_keepalive_connections=1,
+                    keepalive_expiry=_updates_limits.keepalive_expiry)
             request, get_updates_request = _pair(
                 {"transport": TelegramFallbackTransport(fallback_ips, **_transport_kwargs)},
                 {"transport": TelegramFallbackTransport(fallback_ips, **_updates_transport_kwargs)})
