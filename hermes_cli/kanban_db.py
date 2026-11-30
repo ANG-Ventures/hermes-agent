@@ -12649,8 +12649,15 @@ def complete_task(
         if not (summary or "").strip() and not (result or "").strip():
             summary = f"External: {external} (watcher {watcher} reopens on upstream close)."
     _gate_empty_completion(conn, task_id, result=result, summary=summary, review_approval=parked_review)
-    from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
-    acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=content_survivors)
+    from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance, unrouted_bind
+    # t_160bc2cf: a bare-repo contract binds only to a routed own PR; --abandon-routed-pr is the audited way past.
+    routed_own = _routed_own_prs(conn, task_id)
+    abandon_reason = str(abandon_routed_pr or "").strip()
+    bind_abandoned = bool(abandon_reason) and not _overlong(abandon_reason)
+    if bind_abandoned and not routed_abandon and unrouted_bind(conn, task_id, metadata, routed_own):
+        routed_abandon = {"prs": routed_own, "reason": abandon_reason}
+    acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=content_survivors,
+                                    routed=routed_own, abandoned=bind_abandoned)
     if acceptance is False:
         return False
     with write_txn(conn):
