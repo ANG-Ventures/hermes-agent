@@ -1,6 +1,7 @@
 """Two lifecycle invariants, using real SQLite and a local GitHub HTTP contract."""
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -21,6 +22,10 @@ def github(tmp_path, monkeypatch):
         def do_GET(self):
             state["requests"].append(self.path)
             sha = state["head"]
+            # ``pr_states`` answers per PR number (t_160bc2cf); ``pr_state`` is every other PR.
+            num = re.search(r"number:(\d+)|/pulls/(\d+)", self.headers.get("X-Query", "") + " " + self.path)
+            pr_state = state.get("pr_states", {}).get(int(next(filter(None, num.groups()))) if num else None,
+                                                     state.get("pr_state"))
             if self.path == "/graphql":
                 query = self.headers.get("X-Query", "")
                 if "branchProtectionRule" in query and state.get("app_token"):
@@ -30,7 +35,7 @@ def github(tmp_path, monkeypatch):
                              "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}]}
                 else:
                     value = {"data": {"repository": {"pullRequest": {
-                        "headRefOid": sha, "baseRefName": "main", "state": state.get("pr_state", "OPEN"),
+                        "headRefOid": sha, "baseRefName": "main", "state": pr_state or "OPEN",
                         "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
                             {"context": "required", "app": {"databaseId": 1}}]}}}}}}
             elif self.path.endswith("/branches/main"):
@@ -71,7 +76,7 @@ def github(tmp_path, monkeypatch):
                 # GET /apps/{slug}: the bot login's app id (public endpoint).
                 value = {"id": state.get("apps", {}).get(self.path[len("/apps/"):]), "slug": self.path[6:]}
             elif "/pulls/" in self.path:
-                merged = state.get("pr_state") == "MERGED"
+                merged = pr_state == "MERGED"
                 value = {"head": {"sha": sha}, "state": "closed" if merged else "open", "merged": merged,
                          "merged_by": {"login": state.get("merged_by", "operator")} if merged else None,
                          "base": {"ref": "main", "repo": {"full_name": state.get("canonical", "acme/repo")}}}
@@ -1044,3 +1049,137 @@ def test_retroactive_latest_head_verdict_decides(github, tmp_path):
     github.update(state)
     receipt = acc.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
     assert receipt["ok"] is True and receipt["checks"][0]["classification"] == "waived", receipt
+
+
+# --- t_160bc2cf: a bare-repo contract binds only to the card's routed own PR, on every lane ---
+
+_OWN, _SIBLING = "https://github.com/acme/repo/pull/7", "https://github.com/acme/repo/pull/8"
+
+
+def _routed_bare_card(conn, assignee, routed=("acme/repo#7",), own=None):
+    """Contract ``acme/repo``; the open-PR route recorded ``routed`` (own PRs: ``own``, default ``routed``)."""
+    tid = kb.create_task(conn, title="routed", completion_contract="acme/repo", assignee="implementer")
+    run = kb.claim_task(conn, tid)
+    assert run is not None
+    if routed:
+        conn.execute("UPDATE task_runs SET metadata=? WHERE task_id=?",
+                     (json.dumps({"auto_routed_open_prs": list(routed), "own_prs": list(own or routed)}), tid))
+    conn.execute("UPDATE tasks SET status='review', assignee=? WHERE id=?", (assignee, tid))
+    conn.commit()
+    return tid
+
+
+def _contract(conn, tid):
+    return conn.execute("SELECT completion_contract FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("assignee", ["_review-hold", "human:apollo"])
+def test_bare_contract_refuses_a_sibling_pr_while_routed_on_its_own(github, tmp_path, monkeypatch, assignee):
+    """Own PR 7 OPEN, sibling PR 8 MERGED + green, no survivor claim: refused, contract not rewritten."""
+    from hermes_cli.kanban_open_pr import RoutedPrOpenError
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "MERGED"})
+    with connect() as conn:
+        tid = _routed_bare_card(conn, assignee)
+        with pytest.raises(RoutedPrOpenError) as exc:
+            kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING})
+        assert str(exc.value).count("\n") == 0
+        assert "routed to review on PR acme/repo#7" in str(exc.value) and "--abandon-routed-pr" in str(exc.value)
+        assert _contract(conn, tid) == "acme/repo"
+        assert kb.get_task(conn, tid).status == "review"
+        assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='pr_acceptance'",
+                            (tid,)).fetchone()[0] == 0
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("assignee", ["_review-hold", "human:apollo"])
+def test_bare_contract_binds_its_own_routed_pr_once_merged(github, tmp_path, monkeypatch, assignee):
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "MERGED", 8: "MERGED"})
+    with connect() as conn:
+        tid = _routed_bare_card(conn, assignee)
+        assert kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _OWN}) is True
+        assert kb.get_task(conn, tid).status == "done"
+        assert _contract(conn, tid) == _OWN
+
+
+@pytest.mark.platforms("linux")
+def test_bare_contract_without_a_routed_pr_binds_the_named_pr(github, tmp_path, monkeypatch):
+    """D-2: no routed own PR recorded binds as before (first named PR, once)."""
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "MERGED"})
+    with connect() as conn:
+        tid = _routed_bare_card(conn, "_review-hold", routed=())
+        assert kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING}) is True
+        assert kb.get_task(conn, tid).status == "done"
+        assert _contract(conn, tid) == _SIBLING
+
+
+@pytest.mark.platforms("linux")
+def test_abandon_routed_pr_lets_a_sibling_bind_with_its_audit(github, tmp_path, monkeypatch):
+    """D-3: --abandon-routed-pr is the way past, and writes the routed_pr_abandoned record in the done txn."""
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "MERGED"})
+    with connect() as conn:
+        tid = _routed_bare_card(conn, "_review-hold")
+        assert kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING},
+                                abandon_routed_pr="#7 superseded by #8") is True
+        assert kb.get_task(conn, tid).status == "done"
+        assert _contract(conn, tid) == _SIBLING
+        rows = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='routed_pr_abandoned'",
+                            (tid,)).fetchall()
+        assert [json.loads(r[0]) for r in rows] == [{"prs": ["acme/repo#7"], "reason": "#7 superseded by #8"}]
+
+
+@pytest.mark.platforms("linux")
+def test_a_merged_own_pr_that_did_not_route_cannot_bind(github, tmp_path, monkeypatch):
+    """Prism e0840d9af320: own_prs [8 merged, 7 open], route on 7 only: naming 8 is refused."""
+    from hermes_cli.kanban_open_pr import RoutedPrOpenError
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "MERGED"})
+    with connect() as conn:
+        tid = _routed_bare_card(conn, "_review-hold", own=("acme/repo#8", "acme/repo#7"))
+        with pytest.raises(RoutedPrOpenError):
+            kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING})
+        assert _contract(conn, tid) == "acme/repo"
+        assert kb.get_task(conn, tid).status == "review"
+
+
+@pytest.mark.platforms("linux")
+def test_a_routed_pr_spelled_in_another_case_still_guards_the_bind(github, tmp_path, monkeypatch):
+    """Prism 33b839b4cd5a: route list `Acme/Repo#7`, own_prs `acme/repo#7`: the same PR, so naming #8 is refused."""
+    from hermes_cli.kanban_open_pr import RoutedPrOpenError
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "MERGED"})
+    with connect() as conn:
+        tid = _routed_bare_card(conn, "_review-hold", routed=("Acme/Repo#7",), own=("acme/repo#7",))
+        with pytest.raises(RoutedPrOpenError):
+            kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING})
+        assert _contract(conn, tid) == "acme/repo"
+        assert kb.get_task(conn, tid).status == "review"
+
+
+@pytest.mark.platforms("linux")
+def test_a_refused_abandon_leaves_the_bare_contract_and_no_audit(github, tmp_path, monkeypatch):
+    """Prism a317e7f1c844: abandon naming open #8 is refused and binds nothing; once #8 merges a retry
+    without the reason is still refused, and with it the bind and the audit land together."""
+    from hermes_cli.kanban_open_pr import RoutedPrOpenError
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "OPEN"})
+    audit = "SELECT payload FROM task_events WHERE task_id=? AND kind='routed_pr_abandoned'"
+    with connect() as conn:
+        tid = _routed_bare_card(conn, "_review-hold")
+        assert kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING},
+                                abandon_routed_pr="use #8") is False
+        assert _contract(conn, tid) == "acme/repo"
+        assert conn.execute(audit, (tid,)).fetchall() == []
+        github.update(pr_states={7: "OPEN", 8: "MERGED"})
+        with pytest.raises(RoutedPrOpenError):
+            kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING})
+        assert _contract(conn, tid) == "acme/repo" and kb.get_task(conn, tid).status == "review"
+        assert kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING},
+                                abandon_routed_pr="use #8") is True
+        assert _contract(conn, tid) == _SIBLING and kb.get_task(conn, tid).status == "done"
+        assert [json.loads(r[0]) for r in conn.execute(audit, (tid,)).fetchall()] == [
+            {"prs": ["acme/repo#7"], "reason": "use #8"}]
