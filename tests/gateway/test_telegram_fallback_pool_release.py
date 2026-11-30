@@ -105,10 +105,10 @@ async def test_failed_fallback_pool_is_discarded_and_closed(monkeypatch):
         "CLOSE_WAIT sockets leak (revert of _reset_fallback? #71593)."
     )
 
-    # The failed primary plus each fallback pool must be
-    # aclose()d exactly once (one primary + two fallback IPs).
-    assert len(closed_log) == 3, (
-        f"Expected 3 discarded/closed transports, got {len(closed_log)} — "
+    # Every failed attempt's pool must be aclose()d exactly once: the primary, .221 (timeout, no
+    # retry) and .220 twice (a ConnectError is retried once on a fresh pool, t_0a7ef6ca).
+    assert len(closed_log) == 4, (
+        f"Expected 4 discarded/closed transports, got {len(closed_log)} — "
         "the discard-on-failure path did not aclose() the poisoned pools."
     )
     assert all(t.closed for t in closed_log)
