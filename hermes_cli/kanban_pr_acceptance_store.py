@@ -28,6 +28,15 @@ def _all_closed_unmerged(routed, query_fn):
     return bool(refs) and not unverified and len(closed) == len(refs)
 
 
+def _closed_unmerged(pr, query_fn):
+    """True only when the oracle positively reports ``pr`` CLOSED (not merged); no oracle reads False."""
+    from hermes_cli import kanban_open_pr as _open_pr
+    if query_fn is None:
+        query_fn = _open_pr._default_query()
+    refs = _open_pr.extract_pr_refs(pr)
+    return bool(query_fn and refs) and len(_open_pr.closed_unmerged_refs(refs, query_fn=query_fn)) == len(refs)
+
+
 def _snapshot(conn, task_id):
     row = conn.execute("SELECT current_run_id, status, completion_contract FROM tasks WHERE id=?", (task_id,)).fetchone()
     return tuple(row) if row else None
@@ -95,7 +104,9 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
     if declared:
         key = f"{declared[1]}#{declared[2]}".lower()
         cover = next((s for s in superseded or () if str(s.get("pr") or "").lower() == key and s.get("sha")), None)
-        if cover is not None:
+        # Prism a4a5000f339f: the content gate proves the diff is on main, not the PR's state. The receipt is for a
+        # PR GitHub positively reports closed unmerged; an open, merged or unreadable one takes normal acceptance.
+        if cover is not None and _closed_unmerged(contract, query_fn):
             receipt = {"ok": True, "classification": "superseded", "head_sha": None, "pr_url": contract,
                        "checks": [], "recovery": "", "superseded_by": cover["sha"],
                        "detail": f"closed unmerged; content gate verified superseder {cover['sha']}"}

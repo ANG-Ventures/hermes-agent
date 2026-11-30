@@ -1284,16 +1284,37 @@ def test_the_abandoned_sibling_path_reads_a_verified_superseder(github, tmp_path
     _hold_home(tmp_path, monkeypatch, "_review-hold")
     github.update(conclusion="success", pr_states={7: "OPEN", 8: "CLOSED"})
     cover = [{"pr": "acme/repo#8", "sha": "c" * 40}]
+    closed = lambda _repo, n: {"state": {7: "OPEN", 8: "CLOSED"}[n]}  # noqa: E731
     with connect() as conn:
         tid = _routed_bare_card(conn, "_review-hold")
         acceptance = prepare_acceptance(conn, tid, None, {"published_pr": _SIBLING}, superseded=cover,
-                                        routed=["acme/repo#7"], abandoned=True)
+                                        routed=["acme/repo#7"], abandoned=True, query_fn=closed)
         assert acceptance[1]["ok"] is True and acceptance[1]["classification"] == "superseded", acceptance
         assert acceptance[1]["superseded_by"] == "c" * 40 and acceptance[2] == _SIBLING
         assert _contract(conn, tid) == "acme/repo"
         unrouted = _routed_bare_card(conn, "_review-hold", routed=())
-        normal = prepare_acceptance(conn, unrouted, None, {"published_pr": _SIBLING}, superseded=cover)
+        normal = prepare_acceptance(conn, unrouted, None, {"published_pr": _SIBLING}, superseded=cover,
+                                    query_fn=closed)
         assert normal[1]["classification"] == "superseded"
+
+
+@pytest.mark.platforms("linux")
+def test_a_verified_superseder_does_not_accept_an_open_or_unread_pr(github, tmp_path, monkeypatch):
+    """Prism a4a5000f339f (P1): the content gate checks the diff, not the PR's state. Routed on OPEN 7, the
+    abandoned sibling 8 is OPEN (or its state unreadable) with a content cover: normal acceptance runs, which
+    refuses an unmerged PR, so the card is not marked done on an open sibling."""
+    from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "OPEN"})
+    cover = [{"pr": "acme/repo#8", "sha": "c" * 40}]
+    for oracle in (lambda _repo, _n: {"state": "OPEN"}, lambda _repo, _n: None, None):
+        with connect() as conn:
+            tid = _routed_bare_card(conn, "_review-hold")
+            acceptance = prepare_acceptance(conn, tid, None, {"published_pr": _SIBLING}, superseded=cover,
+                                            routed=["acme/repo#7"], abandoned=True, query_fn=oracle)
+            assert acceptance[1]["classification"] != "superseded", acceptance
+            assert acceptance[1]["ok"] is False and acceptance[2] == _SIBLING
+            assert _contract(conn, tid) == "acme/repo"
 
 
 @pytest.mark.platforms("linux")
