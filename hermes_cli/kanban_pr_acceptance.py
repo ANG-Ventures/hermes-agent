@@ -113,6 +113,12 @@ def _is_human_lane(assignee: str | None) -> bool:
     return is_human_reviewer(assignee)
 
 
+def _is_review_hold(assignee: str | None) -> bool:
+    """The configured ``kanban.review_hold_assignee`` holder: a machine sentinel, not a profile."""
+    from hermes_cli.kanban_db import is_review_hold_assignee
+    return is_review_hold_assignee(assignee)
+
+
 def _assignee_profile_home(assignee: str | None) -> str | None:
     """Home whose ``gh`` login must read the contract repo — the assignee's, resolved
     exactly as the dispatcher resolves the worker's home — or None so the ambient login
@@ -136,11 +142,17 @@ def collect_acceptance(contract: str, published_pr: str | None,
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     human_lane = bool(assignee) and _is_human_lane(assignee)
+    review_hold = bool(assignee) and not human_lane and _is_review_hold(assignee)
     if human_lane:
         receipt["login"] = "ambient (human lane)"
+    elif review_hold:
+        receipt["login"] = "ambient (review hold)"
     stage = "resolve login"
     try:
-        profile_home = _assignee_profile_home(assignee)
+        # The review-hold holder is a sentinel, not a profile: read as the ambient login, here only
+        # (the pre-PR verifier shares _assignee_profile_home and must keep refusing it), and accept
+        # only a MERGED PR below (t_73168f17, Prism 85ad459012cd / 9eb414531cc0).
+        profile_home = None if review_hold else _assignee_profile_home(assignee)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
@@ -164,6 +176,12 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["head_sha"] = sha
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED"}:
             raise ValueError("PR is closed or current head is unavailable")
+        if review_hold and pr["state"] != "MERGED":
+            receipt.update(classification="pending", stage=stage,
+                           detail=f"The card is in the review hold ({assignee!r}) and its PR has not merged "
+                                  f"(state {pr['state']}).",
+                           recovery="It completes when the PR merges, or after an operator takes the card.")
+            return receipt
         stage = "read branch protection"
         branch_obj = _api(f"repos/{repo}/branches/{quote(branch, safe='')}", profile_home=profile_home)
         protection = branch_obj.get("protection") or {}
@@ -287,7 +305,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
                                  "or land through fleet-merge --break-glass with a green off-box receipt for this head.")
         return receipt
     except _GateAuthError as exc:
-        login = (f"assignee profile {assignee!r}'s gh login" if assignee and not human_lane
+        login = (f"assignee profile {assignee!r}'s gh login" if assignee and not (human_lane or review_hold)
                  else "the ambient gh login")
         receipt.update(classification="auth", stage=stage,
                        detail=f"GitHub refused the acceptance read at stage '{stage}' ({exc}) as {login}; "
