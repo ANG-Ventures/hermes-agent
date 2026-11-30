@@ -53,13 +53,19 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
     match = _PR.fullmatch(published_pr) if isinstance(published_pr, str) else None
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.
     if match and contract == match[1]:
-        sibling = None if abandoned else unrouted_bind(conn, task_id, metadata, routed)
-        if sibling:
+        sibling = unrouted_bind(conn, task_id, metadata, routed)
+        if sibling and not abandoned:
             from hermes_cli.kanban_db import _append_event
             with write_txn(conn):
                 _append_event(conn, task_id, "completion_blocked_unrouted_pr",
                               {"named": sibling, "routed": list(routed)}, run_id=run_id)
             raise RoutedPrBindError(task_id, sibling, list(routed))
+        if sibling:
+            # An abandoned sibling binds only in the done txn, with its routed_pr_abandoned audit (the third
+            # item, written by complete_task): a refused read leaves the bare contract, so a retry meets the
+            # routed-PR rule again.
+            assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()["assignee"]
+            return snapshot, collect_acceptance(published_pr, published_pr, assignee=assignee), published_pr
         with write_txn(conn):
             if _snapshot(conn, task_id) != snapshot:
                 return False
@@ -83,7 +89,7 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
 def record_acceptance(conn, task_id, acceptance):
     """Called under complete_task's write_txn, before its terminal UPDATE."""
     from hermes_cli.kanban_db import _append_event
-    snapshot, receipt = acceptance
+    snapshot, receipt = acceptance[:2]
     if _snapshot(conn, task_id) != snapshot:
         return False
     _append_event(conn, task_id, "pr_acceptance", receipt, run_id=snapshot[0])

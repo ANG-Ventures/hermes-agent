@@ -1056,14 +1056,14 @@ def test_retroactive_latest_head_verdict_decides(github, tmp_path):
 _OWN, _SIBLING = "https://github.com/acme/repo/pull/7", "https://github.com/acme/repo/pull/8"
 
 
-def _routed_bare_card(conn, assignee, routed=("acme/repo#7",)):
-    """Contract ``acme/repo``; the open-PR route recorded ``routed`` as its own PRs; parked in review."""
+def _routed_bare_card(conn, assignee, routed=("acme/repo#7",), own=None):
+    """Contract ``acme/repo``; the open-PR route recorded ``routed`` (own PRs: ``own``, default ``routed``)."""
     tid = kb.create_task(conn, title="routed", completion_contract="acme/repo", assignee="implementer")
     run = kb.claim_task(conn, tid)
     assert run is not None
     if routed:
         conn.execute("UPDATE task_runs SET metadata=? WHERE task_id=?",
-                     (json.dumps({"auto_routed_open_prs": list(routed), "own_prs": list(routed)}), tid))
+                     (json.dumps({"auto_routed_open_prs": list(routed), "own_prs": list(own or routed)}), tid))
     conn.execute("UPDATE tasks SET status='review', assignee=? WHERE id=?", (assignee, tid))
     conn.commit()
     return tid
@@ -1130,3 +1130,42 @@ def test_abandon_routed_pr_lets_a_sibling_bind_with_its_audit(github, tmp_path, 
         rows = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='routed_pr_abandoned'",
                             (tid,)).fetchall()
         assert [json.loads(r[0]) for r in rows] == [{"prs": ["acme/repo#7"], "reason": "#7 superseded by #8"}]
+
+
+@pytest.mark.platforms("linux")
+def test_a_merged_own_pr_that_did_not_route_cannot_bind(github, tmp_path, monkeypatch):
+    """Prism e0840d9af320: own_prs [8 merged, 7 open], route on 7 only: naming 8 is refused."""
+    from hermes_cli.kanban_open_pr import RoutedPrOpenError
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "MERGED"})
+    with connect() as conn:
+        tid = _routed_bare_card(conn, "_review-hold", own=("acme/repo#8", "acme/repo#7"))
+        with pytest.raises(RoutedPrOpenError):
+            kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING})
+        assert _contract(conn, tid) == "acme/repo"
+        assert kb.get_task(conn, tid).status == "review"
+
+
+@pytest.mark.platforms("linux")
+def test_a_refused_abandon_leaves_the_bare_contract_and_no_audit(github, tmp_path, monkeypatch):
+    """Prism a317e7f1c844: abandon naming open #8 is refused and binds nothing; once #8 merges a retry
+    without the reason is still refused, and with it the bind and the audit land together."""
+    from hermes_cli.kanban_open_pr import RoutedPrOpenError
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "OPEN"})
+    audit = "SELECT payload FROM task_events WHERE task_id=? AND kind='routed_pr_abandoned'"
+    with connect() as conn:
+        tid = _routed_bare_card(conn, "_review-hold")
+        assert kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING},
+                                abandon_routed_pr="use #8") is False
+        assert _contract(conn, tid) == "acme/repo"
+        assert conn.execute(audit, (tid,)).fetchall() == []
+        github.update(pr_states={7: "OPEN", 8: "MERGED"})
+        with pytest.raises(RoutedPrOpenError):
+            kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING})
+        assert _contract(conn, tid) == "acme/repo" and kb.get_task(conn, tid).status == "review"
+        assert kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING},
+                                abandon_routed_pr="use #8") is True
+        assert _contract(conn, tid) == _SIBLING and kb.get_task(conn, tid).status == "done"
+        assert [json.loads(r[0]) for r in conn.execute(audit, (tid,)).fetchall()] == [
+            {"prs": ["acme/repo#7"], "reason": "use #8"}]

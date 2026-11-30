@@ -11827,17 +11827,21 @@ def _enforce_branch_base(
             _append_event(conn, task.id, "base_guard_overridden", checked)
 
 
-def _routed_own_prs(conn: sqlite3.Connection, task_id: str) -> list:
+def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool = False) -> list:
     """The own PRs of EVERY open-PR-routed run (``own_prs``; legacy: ``auto_routed_open_prs``), deduped.
 
     A later prose-only route records ``own_prs=[]``; that must not erase a PR an earlier route owned.
+    ``routed_only`` (the contract bind, t_160bc2cf): per run, only own PRs that also triggered the route
+    (``own_prs`` ∩ ``auto_routed_open_prs``), so an already-merged own PR is not a way past an open one.
     """
     out: list = []
     for run in list_runs(conn, task_id):
         md = run.metadata if isinstance(run.metadata, dict) else {}
         if "auto_routed_open_prs" in md:
-            for pr in (md.get("own_prs") if "own_prs" in md else md.get("auto_routed_open_prs")) or []:
-                if pr not in out:
+            routed = md.get("auto_routed_open_prs") or []
+            prs = (md.get("own_prs") or []) if "own_prs" in md else routed
+            for pr in prs:
+                if pr not in out and (not routed_only or pr in routed):
                     out.append(pr)
     return out
 
@@ -12651,7 +12655,7 @@ def complete_task(
     _gate_empty_completion(conn, task_id, result=result, summary=summary, review_approval=parked_review)
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance, unrouted_bind
     # t_160bc2cf: a bare-repo contract binds only to a routed own PR; --abandon-routed-pr is the audited way past.
-    routed_own = _routed_own_prs(conn, task_id)
+    routed_own = _routed_own_prs(conn, task_id, routed_only=True)
     abandon_reason = str(abandon_routed_pr or "").strip()
     bind_abandoned = bool(abandon_reason) and not _overlong(abandon_reason)
     if bind_abandoned and not routed_abandon and unrouted_bind(conn, task_id, metadata, routed_own):
@@ -12730,6 +12734,9 @@ def complete_task(
                                         "remove it by hand")
         if routed_abandon:
             _append_event(conn, task_id, "routed_pr_abandoned", routed_abandon)
+        if acceptance is not None and len(acceptance) > 2:
+            # t_160bc2cf: an abandoned sibling's bind commits with done and its audit, never before.
+            conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (acceptance[2], task_id))
         if approve_head_sha:
             add_comment(
                 conn, task_id, candidate.assignee or "reviewer",
