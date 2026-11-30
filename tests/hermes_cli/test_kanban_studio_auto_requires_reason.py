@@ -1,19 +1,15 @@
 """The two board writers of a ``requires: studio-state`` line give it a reason (t_d0852f2c).
 
-hermes-agent checks the CALLER's body with hermes-home ``create_refusal()`` before create (t_4743853f), but
 ``kanban_studio_pin.prepare_body`` (CARD_NEEDS auto-derive, create + edit) and ``kanban_placement_block.pin_body``
-(dispatch re-route of a placement block) then wrote a bare line themselves, which the daily Studio-share count
-reports as bare. Each line they write must pass ``create_refusal()``. Kill switch is the hook's own
-STUDIO_REQUIRES_REASON=0; no new knob.
+(dispatch re-route of a placement block) wrote a bare line themselves, which the daily Studio-share count reports
+as bare. Each line they write must pass the retired hermes-home ``create_refusal()`` verdict, kept here as a
+stand-in (the board no longer calls it: the hook was deleted in hermes-home cda644d44c, t_5ef4be2f).
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-from hermes_cli import kanban_access_bound_pin as kabp
 from hermes_cli import kanban_host_capabilities as khc
 from hermes_cli import kanban_placement_block as kpb
 from hermes_cli import kanban_studio_capability as ksc
@@ -23,7 +19,7 @@ from hermes_cli import kanban_worker_pool as kwp
 # Stand-in for hermes-home hooks/access_bound_create_policy.py create_refusal() (hermes-home#10978 @ 8faed36a):
 # the same line grammar, note cut and >= 3-word reason, against a fixed Studio-only set.
 HOOK = r'''
-import os, re
+import re
 _REQ_LINE_RE = re.compile(r"^[ \t]*requires:[ \t]*(.*?)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 _REQ_NOTE_RE = re.compile(r"\s(?:—|–|--|#)|[(#]")
 _REQ_SPLIT_RE = re.compile(r"[,\s]+")
@@ -36,8 +32,6 @@ def pool_hosts(root):
 def verdict(body, hosts):
     return None
 def create_refusal(body, root):
-    if os.environ.get("STUDIO_REQUIRES_REASON", "").strip().lower() in ("0", "off", "false", "no"):
-        return None
     for m in _REQ_LINE_RE.finditer(body or ""):
         raw = m.group(1)
         parts = _REQ_NOTE_RE.split(raw, maxsplit=1)
@@ -48,15 +42,17 @@ def create_refusal(body, root):
 '''
 
 
+_STAND_IN: dict = {}
+exec(HOOK, _STAND_IN)
+
+
+def _refused(body):
+    return _STAND_IN["create_refusal"](body, None)
+
+
 @pytest.fixture
-def hook(tmp_path, monkeypatch):
-    root = tmp_path / ".hermes"
-    (root / "hooks").mkdir(parents=True)
-    (root / "hooks" / "access_bound_create_policy.py").write_text(HOOK, encoding="utf-8")
-    monkeypatch.setattr(kabp, "_fleet_root", lambda: root)
-    monkeypatch.delenv("STUDIO_REQUIRES_REASON", raising=False)
-    assert kabp.studio_refusal("x\nrequires: studio-state\n")          # the stub refuses a bare line
-    return root
+def hook():
+    assert _refused("x\nrequires: studio-state\n")          # the stub refuses a bare line
 
 
 def _requires_lines(body):
@@ -77,9 +73,7 @@ def test_prepare_body_auto_derived_line_passes_create_refusal(hook, monkeypatch,
     print(lines)
     assert len(lines) == 1 and "studio-state" in khc.declared_words(out)
     assert "auto: card names studio_launchd" in lines[0]
-    assert kabp.studio_refusal(out) is None
-    monkeypatch.setenv("STUDIO_REQUIRES_REASON", "0")                   # the one kill switch still disarms
-    assert kabp.studio_refusal("x\nrequires: studio-state\n") is None
+    assert _refused(out) is None
 
 
 @pytest.mark.parametrize("body", ["drain", "requires: none\ndrain", "host: studio\ndrain"])
@@ -97,7 +91,7 @@ def test_pin_body_reroute_line_passes_create_refusal(hook, body, reason):
     print(lines)
     assert len(lines) == 1 and "re-routed after capability block" in lines[0]
     assert kwp.studio_pin_justified(out, frozenset({kpb.DEFAULT_STUDIO_REQUIRES}))
-    assert kabp.studio_refusal(out) is None
+    assert _refused(out) is None
 
 
 class _Pool:

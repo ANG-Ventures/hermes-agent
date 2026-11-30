@@ -980,9 +980,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
     pin_refusal = kanban_access_bound_pin.refusal(args.body)
     if pin_refusal:
         return _err(f"kanban create: {pin_refusal}", 2)
-    studio = kanban_access_bound_pin.studio_refusal(args.body)
-    if studio:
-        return _err(f"kanban create: {studio}", 2)
     from hermes_cli import kanban_requires_words as _krw
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
     if unknown_ok and kb._process_is_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)

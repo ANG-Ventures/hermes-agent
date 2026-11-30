@@ -1,18 +1,14 @@
-"""The ``requires:`` line a child inherits from its parents, and the stored-body check (t_1aea9763).
+"""The ``requires:`` line a child inherits from its parents (t_1aea9763).
 
 ``create_task`` used to append every hard declared word of every parent to the child's body as one
-bare ``requires: <words>`` line, after the caller's body had passed hermes-home's
-studio-requires-reason check. On 2026-11-12 that append wrote 53 of the board's 107 bare
+bare ``requires: <words>`` line. On 2026-11-12 that append wrote 53 of the board's 107 bare
 ``requires: studio-state`` lines, and held cards like t_7dabb879 off every pool host.
 
 1. A Studio-only word (served by no pool host: :func:`kanban_studio_capability.studio_only`, the
    set the home hook's ``studio_only_caps`` computes) is not inherited. A child that does need the
    Studio fails fast on a pool host and is re-routed with a reason. Other hard words inherit as
    before. ``--continues`` is unchanged: its card inherits every word, and the line says where it
-   came from so the stored-body check accepts it.
-2. :func:`stored_refusal` runs the same studio-requires-reason verdict on the body ``create_task``
-   is about to INSERT, after every append. Same kill switch (``STUDIO_REQUIRES_REASON=0``), same
-   fail-open on a missing hook module.
+   came from.
 """
 from __future__ import annotations
 
@@ -20,10 +16,6 @@ import sys
 from typing import Iterable, List, Optional, Tuple
 
 NOT_INHERITED_PREFIX = "requires not inherited: "
-
-
-class StoredBodyRefused(ValueError):
-    """The body create_task would store carries a ``requires:`` line the studio rule refuses."""
 
 
 def inherited_line(conn, parents: Iterable[str], fleet_dir, *, continues: Optional[str] = None
@@ -89,9 +81,3 @@ def not_inherited_note(conn, task_id: str) -> Optional[str]:
         "AND substr(body, 1, ?) = ? ORDER BY id LIMIT 1",
         (task_id, len(NOT_INHERITED_PREFIX), NOT_INHERITED_PREFIX)).fetchone()
     return row[0] if row else None
-
-
-def stored_refusal(body: Optional[str]) -> Optional[str]:
-    """studio-requires-reason on the body to be STORED, or None (allowed / kill switch / fail open)."""
-    from hermes_cli import kanban_access_bound_pin as kabp
-    return kabp.studio_refusal(body)

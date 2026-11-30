@@ -16,6 +16,8 @@ two cards really needed the Studio (a sign back in; a re-login with the keychain
 ``requires: browser-session`` with no pin is not refused: it places correctly. Who creates does not
 matter (operator, worker, chat): the only way past is the explicit override, CLI
 ``--studio-pin-ok "<reason>"``, recorded as :data:`OVERRIDE_EVENT` on the card.
+``kanban edit --body`` runs the same check, same override, but only on an edit that ADDS the pin: a card whose old
+body is already refused keeps editing (t_5ef4be2f).
 
 Switch: ``kanban.studio_pin_guard`` in config.yaml, read on every create (default True; non-bool ->
 default).
