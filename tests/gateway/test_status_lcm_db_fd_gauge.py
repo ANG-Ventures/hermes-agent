@@ -97,6 +97,20 @@ def test_payload_carries_connections_peak_and_cached_agents(tmp_path, monkeypatc
     assert set(seen_threads) == {"gateway-runtime-status-writer"}, "fd scan must run on the status writer thread only"
 
 
+def test_writer_drops_the_retired_lcm_db_fds_key_left_on_disk(tmp_path, monkeypatch):
+    path = tmp_path / "gateway_state.json"
+    path.write_text(json.dumps({"lcm_db_fds": 142, "desired_state": "running"}))
+    clock = _Clock()
+    monkeypatch.setattr(status, "_LCM_FD_GAUGE", _gauge(clock, [9], [3], peak=[143]))
+    writer = status._RuntimeStatusWriter()
+    assert writer.wait(writer.submit(path, {"gateway_state": "running"}), timeout=5)
+    data = json.loads(path.read_text())
+    assert "lcm_db_fds" not in data, "a frozen value from the old code must not survive the merge"
+    assert data["lcm_connections"] == 9
+    assert data["lcm_db_fds_peak"] == 143
+    assert data["desired_state"] == "running", "other on-disk keys still survive the merge"
+
+
 def test_records_any_count_and_never_logs_at_warning(caplog):
     """No line is drawn: the live 2026-11-30 11:28 reading (143 lcm.db fds, 102 open connections, 17
     cached, 6 active) that the old check called a leak 1,435 times, and the 2026-10-23 leak (1,996

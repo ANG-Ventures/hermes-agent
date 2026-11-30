@@ -1280,7 +1280,7 @@ class GatewayAgentCacheMixin:
 
     def _cached_agent_count(self) -> int:
         """Live entries in the agent cache. Read lock-free by the runtime-status writer thread's
-        lcm_db_fds gauge (``len`` of an OrderedDict is atomic under the GIL)."""
+        lcm connections gauge (``len`` of an OrderedDict is atomic under the GIL)."""
         return len(getattr(self, "_agent_cache", None) or ())
 
     def _agent_cache_bounds(self):

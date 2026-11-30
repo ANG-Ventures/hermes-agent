@@ -128,7 +128,9 @@ class _RuntimeStatusWriter:
             error: Optional[BaseException] = None
             try:
                 _LCM_FD_GAUGE.annotate(payload)
-                (self._write_fn or _write_json_file)(path, _merge_over_on_disk(path, payload))
+                merged = _merge_over_on_disk(path, payload)
+                merged.pop("lcm_db_fds", None)  # retired key; the merge would keep an old value frozen
+                (self._write_fn or _write_json_file)(path, merged)
             except BaseException as exc:
                 error = exc
             with self._condition:
@@ -234,6 +236,8 @@ class _LcmFdGauge:
     WAL connection does) and reuses it, so that count is the most connections open at once since the
     last time every connection closed, not a leak. Descriptor exhaustion is paged by the fleet's
     gateway-fd-headroom-watch; these two numbers tell its reader whether the store is the driver.
+    The WAL is looked up beside the configured path, so an lcm.db reached through a symlink reads 0
+    connections; an accepted limit, as no fleet gateway has that layout.
     """
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic,
