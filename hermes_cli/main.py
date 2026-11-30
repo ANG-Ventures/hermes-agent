@@ -1258,6 +1258,16 @@ def _rewrite_retired_cli_model(args) -> None:
     model = getattr(args, "model", None)
     if not isinstance(model, str) or not model.strip():
         return
+    # The dispatcher's own worker keeps the route it authorized (force-model pin, banned-
+    # successor gate, Prism d018aa5f3bae). Only the stamped owner pid is skipped: a nested
+    # CLI that inherits the grant has another pid and is still rewritten.
+    try:
+        from agent.delegation_context import KANBAN_OWNER_PID_ENV, owns_kanban_worker_authority
+
+        if (os.environ.get(KANBAN_OWNER_PID_ENV) or "").strip() and owns_kanban_worker_authority():
+            return
+    except ImportError:
+        pass
     from hermes_cli.model_registry import retired_rewrite
 
     new, note = retired_rewrite(model)

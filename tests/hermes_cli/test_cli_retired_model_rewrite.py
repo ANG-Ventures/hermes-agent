@@ -24,6 +24,7 @@ def home(tmp_path, monkeypatch):
     (root / "config" / "model-successors.json").write_text(json.dumps(SUCCESSORS), encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     # The module logger propagates to the root agent.log queue handler (real home): keep it local.
     quiet = logging.getLogger("t_045102b3.cli_retired_rewrite")
     quiet.propagate = False
@@ -74,3 +75,26 @@ def test_cmd_chat_rewrites_before_the_model_is_consumed():
     at = src.index("_rewrite_retired_cli_model(args)")
     assert at < src.index("_launch_tui(")
     assert at < src.index('"model": args.model')
+
+
+def test_dispatcher_owned_worker_keeps_its_authorized_model(home, monkeypatch, capsys):
+    """Prism d018aa5f3bae: the dispatcher authorized -m <pin> (force-model, banned-successor gate)."""
+    import os
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_deadbeef")
+    monkeypatch.setenv("HERMES_KANBAN_OWNER_PID", str(os.getpid()))
+    args = _args("claude-opus-4-8")
+    cli_main._rewrite_retired_cli_model(args)
+    assert args.model == "claude-opus-4-8"
+    assert "model_canonicalised" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("owner", ["1", None])
+def test_nested_cli_under_a_worker_is_still_rewritten(home, monkeypatch, owner):
+    """A child inheriting the grant (other pid) or a task var with no stamp is not the worker."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_deadbeef")
+    if owner:
+        monkeypatch.setenv("HERMES_KANBAN_OWNER_PID", owner)
+    args = _args("claude-opus-4-8")
+    cli_main._rewrite_retired_cli_model(args)
+    assert args.model == "claude-opus-5-5"
