@@ -980,9 +980,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
     pin_refusal = kanban_access_bound_pin.refusal(args.body)
     if pin_refusal:
         return _err(f"kanban create: {pin_refusal}", 2)
-    studio = kanban_access_bound_pin.studio_refusal(args.body)
-    if studio:
-        return _err(f"kanban create: {studio}", 2)
     from hermes_cli import kanban_requires_words as _krw
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
     if unknown_ok and kb._process_is_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
@@ -3760,9 +3757,21 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     unknown = _krw.refusal(body) if body is not None else None
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
+    from hermes_cli import kanban_studio_browser_pin as _ksbp
+    studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
+    if studio_pin_ok and kb._process_is_gateway():  # operator flag, as on create
+        return _err("kanban edit: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
+    studio_pin = _ksbp.refusal(body) if body is not None else None
 
     rc = 0
     with kbc.connect_closing() as conn:
+        if studio_pin:
+            # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).
+            old = kb.get_task(conn, args.task_id)
+            if old is None or _ksbp.verdict(old.body) is not None:
+                studio_pin = None
+            elif not studio_pin_ok:
+                return _err(f"kanban edit: {studio_pin}", 2)
         if asap_arg is not None:
             from hermes_cli.kanban_priority import set_asap
             try:
@@ -3845,6 +3854,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             if unknown and unknown_ok:
                 _krw.record_override(conn, args.task_id, body, unknown_ok, verb="edit",
                                      actor=_profile_author())
+            if studio_pin and studio_pin_ok:
+                _ksbp.record_override(conn, args.task_id, body, studio_pin_ok, actor=_profile_author())
             print(f"Edited {args.task_id}")
     return rc
 

@@ -268,8 +268,9 @@ _REQUIRES_UNKNOWN_OK = _arg(
 )
 _STUDIO_PIN_OK = _arg(
     "--studio-pin-ok", dest="studio_pin_ok", metavar="REASON",
-    help="Create a card that pins the Studio beside a browser need, or declares requires: studio-host "
-         "(normally refused; t_542759ce). The reason is recorded as a studio_pin_override event.",
+    help="Create a card (or edit a body to one) that pins the Studio beside a browser need, or declares "
+         "requires: studio-host (normally refused; t_542759ce, t_5ef4be2f). The reason is recorded as a "
+         "studio_pin_override event.",
 )
 _ALLOW_FLAGSHIP = _arg(
     "--allow-flagship", "--firepower", dest="allow_flagship", metavar="REASON",
@@ -815,6 +816,7 @@ _SPECS = [
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _REQUIRES_UNKNOWN_OK,
+        _STUDIO_PIN_OK,
         _arg("--priority", type=int, metavar="N",
              help="Set the dispatch priority (higher first); records priority_set."),
         _group(

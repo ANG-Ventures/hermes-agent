@@ -1,12 +1,12 @@
-"""No card is STORED with a ``requires:`` line hermes-home's studio-requires-reason refuses (t_1aea9763).
+"""A child does not inherit a bare Studio-only ``requires:`` word from its parents (t_1aea9763).
 
-``create_task`` appended every hard parent word to the child as a bare ``requires:`` line after the
-caller's body had passed the rule (53 of 107 bare studio-state lines on 2026-11-12). Now a Studio-only
-word (served by no pool host) is not inherited, the create says so, and create_task re-checks the
-body it is about to INSERT. The fail-fast re-route writes a reasoned line too.
+``create_task`` appended every hard parent word to the child as a bare ``requires:`` line (53 of 107
+bare studio-state lines on 2026-11-12). Now a Studio-only word (served by no pool host) is not
+inherited and the create says so. The fail-fast re-route writes a reasoned line too.
 
-Hermetic: a temp board with its own capability map and a stand-in for the hook's create_refusal()
-(same line grammar, note cut, >= 3-word reason, Studio-only set computed from the map).
+Hermetic: a temp board with its own capability map. The invariant is checked with a stand-in for the
+retired hermes-home studio-requires-reason verdict (same line grammar, note cut, >= 3-word reason,
+Studio-only set computed from the map); the board itself no longer runs it (t_5ef4be2f).
 """
 
 from __future__ import annotations
@@ -67,6 +67,12 @@ MAP = {
 PARENT = ("parent work\n"
           "requires: studio-state, docker (reads the live session database file; builds an image)\n")
 REFUSAL = "BLOCKED by studio-requires-reason"
+_STAND_IN: dict = {}
+exec(HOOK, _STAND_IN)
+
+
+def _refused(body):
+    return _STAND_IN["create_refusal"](body, kabp._fleet_root())
 
 
 @pytest.fixture
@@ -89,7 +95,7 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
-    assert kabp.studio_refusal("x\nrequires: studio-state\n")      # the stand-in refuses a bare line
+    assert _refused("x\nrequires: studio-state\n")      # the stand-in refuses a bare line
     return home
 
 
@@ -97,7 +103,7 @@ def _all_stored_pass():
     """THE invariant: no stored body is one the rule refuses."""
     with kbc.connect_closing() as conn:
         rows = conn.execute("SELECT id, body FROM tasks").fetchall()
-    bad = [(r["id"], kabp.studio_refusal(r["body"])) for r in rows if kabp.studio_refusal(r["body"])]
+    bad = [(r["id"], _refused(r["body"])) for r in rows if _refused(r["body"])]
     assert bad == [], bad
     return len(rows)
 
@@ -184,42 +190,6 @@ def test_unreadable_map_inherits_everything_as_before(board):
     assert {"studio-state", "docker"} <= set(khc.declared_words(_body(child)))
 
 
-def test_stored_body_check_refuses_a_bare_pin_appended_inside_create_task(board, monkeypatch):
-    parent = _parent()
-    # A future writer inside create_task that appends a bare Studio pin after the caller check.
-    monkeypatch.setattr(kri, "inherited_line", lambda *a, **k: ("requires: studio-state", []))
-    with kbc.connect_closing() as conn, pytest.raises(kri.StoredBodyRefused, match=REFUSAL):
-        kb.create_task(conn, title="child", assignee="peer", body="child work", parents=[parent])
-    assert _all_stored_pass() == 1                       # nothing was written
-    monkeypatch.setenv("STUDIO_REQUIRES_REASON", "0")    # the one kill switch disarms it
-    with kbc.connect_closing() as conn:
-        kb.create_task(conn, title="child", assignee="peer", body="child work", parents=[parent])
-
-
-def test_stored_body_check_fails_open_without_the_hook(board, monkeypatch):
-    (board / "hooks" / "access_bound_create_policy.py").unlink()
-    monkeypatch.setattr(kri, "inherited_line", lambda *a, **k: ("requires: studio-state", []))
-    with kbc.connect_closing() as conn:
-        kb.create_task(conn, title="x", assignee="peer", body="work")
-
-
-def test_tool_and_cli_refuse_a_bare_caller_line_through_the_stored_check(board, monkeypatch, capsys):
-    """The caller-side checks are bypassed here, so only the stored-body check can refuse."""
-    from tools import kanban_tools as kt
-    monkeypatch.setattr(kabp, "studio_refusal", lambda body, _real=kabp.studio_refusal: None)
-    monkeypatch.setattr(kri, "stored_refusal", lambda body: "BLOCKED by studio-requires-reason: stub"
-                        if "requires: studio-state\n" in (body or "") + "\n" else None)
-    out = json.loads(kt._handle_create({"board": "default", "title": "p", "assignee": "peer",
-                                        "body": "w\nrequires: studio-state", "unhomed": True}))
-    assert not out.get("ok") and REFUSAL in json.dumps(out), out
-    root = argparse.ArgumentParser(prog="hermes")
-    kc.build_parser(root.add_subparsers())
-    args = root.parse_args(["kanban", "create", "p", "--body", "w\nrequires: studio-state", "--unhomed"])
-    assert kc._cmd_create(args) == 2
-    assert REFUSAL in capsys.readouterr().err
-    assert _all_stored_pass() == 0
-
-
 def test_failfast_reroute_writes_a_reasoned_line(board, monkeypatch):
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="drain", assignee="peer", body="host: ace-ai\ndrain the queue")
@@ -253,33 +223,6 @@ def test_tool_result_carries_the_not_inherited_line(board):
     assert "requires_not_inherited" not in plain, plain
 
 
-def test_failure_ownership_card_with_a_bare_pin_is_refused_like_create_task(board):
-    """kanban_failure_ownership inserts its owner card itself; the stored-body check still runs."""
-    from hermes_cli import kanban_failure_ownership as fo
-    key = json.dumps([1, "fleet", "", "github.com", 1, 2, ".github/workflows/ci.yml", [],
-                      [["os", "linux"]], "suite", "unit:invocation", "pytest-node", "tests/t.py::t"],
-                     separators=(",", ":"))
-    obs = fo.Observation(key=key, source_key="red", result="failure", sha="a" * 40, run_id=1,
-                         attempt=1, job_id=1, lineage=("a" * 40,), policy_generation=1)
-    with kbc.connect_closing() as conn:
-        with kb.write_txn(conn):
-            conn.execute("UPDATE failure_producers SET enabled=1,enrolled=1")
-            conn.execute("UPDATE failure_authority SET mode='on'")
-        ref = fo.publish_evidence(conn, json.dumps(fo.asdict(obs)).encode(), verifier=lambda _: obs)
-        card = fo.prepare_card(conn, title="repair", body="fix the red\nrequires: studio-state",
-                               assignee=None, session_id="operator")
-        result = fo.observe_failure(conn, ref, producer="ci-red-owner", card_spec=card)
-        assert result.action == "EVIDENCE_PENDING" and result.card_id is None, result
-        assert REFUSAL in result.reason, result
-        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
-        with pytest.raises(kri.StoredBodyRefused, match=REFUSAL):    # the same refusal create_task gives
-            kb.create_task(conn, title="repair", assignee="peer", body="fix the red\nrequires: studio-state")
-        reasoned = fo.prepare_card(conn, title="repair", assignee=None, session_id="operator",
-                                   body="fix the red\nrequires: studio-state (reads the live board file)")
-        assert fo.reconcile_pending(conn, producer="ci-red-owner", card_spec=reasoned)[0].card_id
-    _all_stored_pass()
-
-
 _INSERT_TASKS_RE = __import__("re").compile(r"INSERT\s+(?:OR\s+\w+\s+)?INTO\s+[\"'`]?tasks\b", __import__("re").I)
 
 
@@ -306,14 +249,10 @@ def _unchecked_task_inserts(root: Path):
 
 
 def test_every_task_insert_goes_through_the_checked_path(board):
-    """Source contract: _insert_task_row is the one INSERT INTO tasks; it runs the stored-body check.
+    """Source contract: _insert_task_row is the one INSERT INTO tasks.
     A new raw insert anywhere in shipped code fails here: route it through kanban_db._insert_task_row."""
     repo = Path(__file__).resolve().parents[2]
     assert _unchecked_task_inserts(repo) == []
-    with kbc.connect_closing() as conn:
-        with kb.write_txn(conn), pytest.raises(kri.StoredBodyRefused, match=REFUSAL):
-            kb._insert_task_row(conn, {"id": "t_00000001", "title": "x", "body": "w\nrequires: studio-state"})
-        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
 
 
 def test_source_contract_catches_a_planted_insert(tmp_path):
@@ -349,3 +288,20 @@ def test_parent_rehomed_before_the_write_lock_keeps_the_inherited_line(board, mo
         assert kb.get_task(conn, child).session_id == "sess-b"       # the race really happened
     assert len(calls) == 2 and calls[0] != calls[1], calls
     assert "docker" in khc.declared_words(_body(child)), _body(child)
+
+
+def test_board_no_longer_runs_the_retired_studio_reason_check(board, capsys):
+    """hermes-home deleted the hook in cda644d44c; studio-host is #616's and the rest is Studio default-deny's
+    (t_5ef4be2f). Even with a hook module that has create_refusal() in the root, no create path calls it."""
+    from tools import kanban_tools as kt
+    bare = "w\nrequires: studio-state"
+    out = json.loads(kt._handle_create({"board": "default", "title": "p", "assignee": "peer",
+                                        "body": bare, "unhomed": True}))
+    assert out.get("ok") is True, out
+    root = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(root.add_subparsers())
+    assert kc._cmd_create(root.parse_args(["kanban", "create", "p", "--body", bare, "--unhomed"])) == 0
+    assert REFUSAL not in capsys.readouterr().err
+    with kbc.connect_closing() as conn:
+        kb.create_task(conn, title="p", assignee="peer", body=bare)
+        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 3

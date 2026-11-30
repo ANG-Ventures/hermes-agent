@@ -180,3 +180,43 @@ def test_a_registry_alias_of_the_studio_is_a_studio_pin(board, monkeypatch):
 def test_browser_refusal_does_not_rewrite_the_requires_line(board):
     why = ksbp.refusal(READ_LEASE)
     assert "keep `requires: browser-identity`" not in why and "keep the `requires:` browser line" in why
+
+
+# t_5ef4be2f: `kanban edit --body` runs the same check, only on an edit that ADDS the pin.
+def _create(body, *extra):
+    assert kc._cmd_create(_parse("create", "orders", "--body", body, "--unhomed", "--assignee", "peer", *extra)) == 0
+    return _ids()[-1]
+
+
+def _body(tid):
+    with kbc.connect_closing() as conn:
+        return kb.get_task(conn, tid).body
+
+
+def test_cli_edit_that_adds_the_pin_is_refused_and_writes_nothing(board, capsys):
+    tid = _create("x\nrequires: browser-session\n")
+    before = _body(tid)
+    assert kc._cmd_edit(_parse("edit", tid, "--body", READ_LEASE)) == 2
+    assert "kanban edit: studio-pin:" in capsys.readouterr().err
+    assert _body(tid) == before
+
+
+def test_cli_edit_of_an_already_pinned_card_still_works(board):
+    tid = _create("Reload Caddy.\nrequires: studio-host\n", "--studio-pin-ok", "acts on the Studio")
+    assert kc._cmd_edit(_parse("edit", tid, "--body", "Reload Caddy now.\nrequires: studio-host\n")) == 0
+    assert "Reload Caddy now." in _body(tid)
+    assert len(_events(tid, ksbp.OVERRIDE_EVENT)) == 1          # the create's event only
+
+
+def test_cli_edit_override_stores_and_records_event(board):
+    tid = _create("x\nrequires: browser-session\n")
+    assert kc._cmd_edit(_parse("edit", tid, "--body", READ_LEASE, "--studio-pin-ok", "keychain re-login")) == 0
+    assert "host: studio" in _body(tid)
+    [ev] = _events(tid, ksbp.OVERRIDE_EVENT)
+    assert ev["rule"] == "browser" and ev["reason"] == "keychain re-login"
+
+
+def test_cli_edit_to_an_allowed_body_is_not_refused(board):
+    tid = _create("x\nrequires: browser-session\n")
+    assert kc._cmd_edit(_parse("edit", tid, "--body", SIGN_BACK_IN)) == 0
+    assert _events(tid, ksbp.OVERRIDE_EVENT) == []

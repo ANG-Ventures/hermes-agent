@@ -6300,11 +6300,7 @@ def _workspace_of_copy(conn: sqlite3.Connection, of: str, kind: Optional[str],
 def _insert_task_row(conn, fields):
     """SQL-only insertion shared by legacy create and prevalidated authority create.
 
-    Caller owns the transaction and validation. No network here. The one hook read is the
-    studio-requires-reason check on the body being stored (t_1aea9763, t_41763e36): every task
-    INSERT goes through this function (tests/hermes_cli/test_kanban_requires_inherit.py pins
-    that), so no create path stores a body the rule refuses. Raises StoredBodyRefused (a
-    ValueError); same kill switch and fail-open as the caller-side check.
+    Caller owns the transaction and validation. No network here.
     """
     if not conn.in_transaction:
         raise RuntimeError('task insert requires write transaction')
@@ -6312,10 +6308,6 @@ def _insert_task_row(conn, fields):
     allowed = {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
     if not columns or not set(columns) <= allowed:
         raise ValueError('unknown task column')
-    from hermes_cli import kanban_requires_inherit as _kri
-    _stored_why = _kri.stored_refusal(fields.get('body'))
-    if _stored_why:
-        raise _kri.StoredBodyRefused(f"kanban create: stored body: {_stored_why}")
     conn.execute('INSERT INTO tasks (' + ','.join(columns) + ') VALUES (' +
                  ','.join('?' for _ in columns) + ')', tuple(fields.values()))
 
