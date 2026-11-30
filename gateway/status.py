@@ -5,7 +5,6 @@ import asyncio
 import concurrent.futures
 import contextlib
 import copy
-import functools
 import hashlib
 import json
 import logging
@@ -158,7 +157,7 @@ _cached_agents_source: Optional["weakref.WeakMethod"] = None
 
 def set_cached_agents_source(method: Callable[[], int]) -> None:
     """Register the gateway runner's cached-agent counter (bound method, held weakly) for the
-    ``lcm_db_fds`` gauge. A later registration replaces an earlier one."""
+    lcm connections gauge. A later registration replaces an earlier one."""
     global _cached_agents_source
     _cached_agents_source = weakref.WeakMethod(method)  # type: ignore[arg-type]
 
@@ -174,19 +173,33 @@ def _cached_agents_now() -> Optional[int]:
         return None
 
 
-def _lcm_db_identities() -> set[tuple[int, int]]:
-    """``(st_dev, st_ino)`` of this process's lcm.db (the process home's, plus an explicit
-    ``LCM_DATABASE_PATH`` override); missing files are skipped."""
+def _lcm_db_paths() -> list[Path]:
+    """This process's lcm.db: the process home's, plus an explicit ``LCM_DATABASE_PATH`` override."""
     paths = [get_process_hermes_home() / "lcm.db"]
     override = os.environ.get("LCM_DATABASE_PATH")
     if override:
         paths.append(Path(override))
+    return paths
+
+
+def _identities_of(paths: list[Path]) -> set[tuple[int, int]]:
     ids: set[tuple[int, int]] = set()
     for p in paths:
         with contextlib.suppress(OSError):
             st = os.stat(p)
             ids.add((st.st_dev, st.st_ino))
     return ids
+
+
+def _lcm_db_identities() -> set[tuple[int, int]]:
+    """``(st_dev, st_ino)`` of this process's lcm.db; missing files are skipped."""
+    return _identities_of(_lcm_db_paths())
+
+
+def _lcm_wal_identities() -> set[tuple[int, int]]:
+    """``(st_dev, st_ino)`` of the lcm.db ``-wal`` files. Stat'ed at every scan: SQLite deletes the
+    WAL when the process's last connection closes and the next connection creates a new inode."""
+    return _identities_of([Path(f"{p}-wal") for p in _lcm_db_paths()])
 
 
 def count_fds_on(identities: set[tuple[int, int]]) -> Optional[int]:
@@ -207,69 +220,51 @@ def count_fds_on(identities: set[tuple[int, int]]) -> Optional[int]:
     return count
 
 
-@functools.cache
-def _lcm_handles_per_engine() -> int:
-    """lcm.db handles one live LCM engine holds: one sqlite connection per storage helper."""
-    from plugins.context_engine.lcm.engine import _STORAGE_HELPER_ATTRS
-    return len(_STORAGE_HELPER_ATTRS)
-
-
 class _LcmFdGauge:
-    """``lcm_db_fds`` / ``cached_agents`` in the runtime-status payload (t_0d987578).
+    """``lcm_connections`` / ``lcm_db_fds_peak`` / ``cached_agents`` in the runtime-status payload
+    (t_0d987578, t_739b9cd6). A measurement only: no threshold, no warning.
 
-    Runs ONLY on the ``gateway-runtime-status-writer`` thread, never on a write/open hot path.
-    The fd scan is rate-limited to once per ``scan_interval_s`` (status writes also happen on
-    every turn boundary); between scans the last sample is republished. Warns at most once per
-    ``warn_interval_s`` when ``lcm_db_fds > 2 * per_engine * max(active_agents, cached_agents, 1)``
-    (``per_engine`` = one lcm.db handle per LCM storage helper): evicted engines are leaking their
-    sqlite connections again. ``active_agents`` (from the same status payload) is in the
-    denominator because every in-flight turn holds a live LCM engine whether or not its agent is
-    cached (t_1913e49b).
+    Runs ONLY on the ``gateway-runtime-status-writer`` thread, never on a write/open hot path. The fd
+    scan is rate-limited to once per ``scan_interval_s`` (status writes also happen on every turn
+    boundary); between scans the last sample is republished.
+
+    ``lcm_connections`` counts this process's descriptors on lcm.db-wal: one per OPEN sqlite
+    connection. ``lcm_db_fds_peak`` counts descriptors on lcm.db itself; SQLite's unix VFS keeps a
+    closed connection's lcm.db descriptor while any other connection holds a lock on the file (every
+    WAL connection does) and reuses it, so that count is the most connections open at once since the
+    last time every connection closed, not a leak. Descriptor exhaustion is paged by the fleet's
+    gateway-fd-headroom-watch; these two numbers tell its reader whether the store is the driver.
     """
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic,
-                 scan_interval_s: float = 60.0, warn_interval_s: float = 600.0,
+                 scan_interval_s: float = 60.0,
                  identities: Callable[[], set[tuple[int, int]]] = _lcm_db_identities,
+                 wal_identities: Callable[[], set[tuple[int, int]]] = _lcm_wal_identities,
                  cached_agents: Callable[[], Optional[int]] = _cached_agents_now,
                  count_fds: Callable[[set[tuple[int, int]]], Optional[int]] = count_fds_on):
         self._clock = clock
         self._scan_interval_s = scan_interval_s
-        self._warn_interval_s = warn_interval_s
         self._identities = identities
+        self._wal_identities = wal_identities
         self._cached_agents = cached_agents
         self._count_fds = count_fds
         self._last_scan: Optional[float] = None
-        self._last_warn: Optional[float] = None
-        self._sample: Optional[tuple[Optional[int], Optional[int]]] = None
+        self._sample: Optional[tuple[Optional[int], Optional[int], Optional[int]]] = None
 
     def annotate(self, payload: dict[str, Any]) -> None:
         try:
             now = self._clock()
             if self._sample is None or self._last_scan is None or now - self._last_scan >= self._scan_interval_s:
                 self._last_scan = now
-                ids = self._identities()
-                fds = self._count_fds(ids) if ids else 0
-                cached = self._cached_agents()
-                self._sample = (fds, cached)
-                self._maybe_warn(now, fds, cached, parse_active_agents(payload.get("active_agents")))
-            payload["lcm_db_fds"], payload["cached_agents"] = self._sample
+                wal_ids = self._wal_identities()
+                conns = self._count_fds(wal_ids) if wal_ids else 0
+                db_ids = self._identities()
+                peak = self._count_fds(db_ids) if db_ids else 0
+                self._sample = (conns, peak, self._cached_agents())
+            (payload["lcm_connections"], payload["lcm_db_fds_peak"],
+             payload["cached_agents"]) = self._sample
         except Exception:
-            logger.debug("lcm_db_fds gauge failed", exc_info=True)
-
-    def _maybe_warn(self, now: float, fds: Optional[int], cached: Optional[int], active: int = 0) -> None:
-        if fds is None:
-            return
-        per_engine = _lcm_handles_per_engine()
-        threshold = 2 * per_engine * max(active, cached or 0, 1)
-        if fds <= threshold:
-            return
-        if self._last_warn is not None and now - self._last_warn < self._warn_interval_s:
-            return
-        self._last_warn = now
-        logger.warning(
-            "lcm.db descriptor leak suspected: %d open fds on lcm.db vs max(%d active, %s cached) "
-            "agent(s) x %d handles/engine (threshold %d = 2x expected); evicted LCM engines may "
-            "not be shutting down", fds, active, cached, per_engine, threshold)
+            logger.debug("lcm connections gauge failed", exc_info=True)
 
 
 _LCM_FD_GAUGE = _LcmFdGauge()
