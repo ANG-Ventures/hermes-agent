@@ -11834,12 +11834,18 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
     ``routed_only`` (the contract bind, t_160bc2cf): per run, only own PRs that also triggered the route
     (``own_prs`` ∩ ``auto_routed_open_prs``), so an already-merged own PR is not a way past an open one.
     """
+    def _strs(value):
+        # t_db947ef8 D-3: a stored value that is not a list of strings is no PR list (and must not raise).
+        return value if isinstance(value, list) and all(isinstance(pr, str) for pr in value) else None
+
     out: list = []
     for run in list_runs(conn, task_id):
         md = run.metadata if isinstance(run.metadata, dict) else {}
         if "auto_routed_open_prs" in md:
-            routed = md.get("auto_routed_open_prs") or []
-            prs = (md.get("own_prs") or []) if "own_prs" in md else routed
+            routed = _strs(md.get("auto_routed_open_prs") or [])
+            if routed is None:
+                continue
+            prs = (_strs(md.get("own_prs") or []) or []) if "own_prs" in md else routed
             routed_keys = {str(pr).lower() for pr in routed}  # GitHub slugs are case-insensitive (Prism 33b839b4cd5a)
             for pr in prs:
                 if pr not in out and (not routed_only or str(pr).lower() in routed_keys):
@@ -12659,10 +12665,16 @@ def complete_task(
     routed_own = _routed_own_prs(conn, task_id, routed_only=True)
     abandon_reason = str(abandon_routed_pr or "").strip()
     bind_abandoned = bool(abandon_reason) and not _overlong(abandon_reason)
-    if bind_abandoned and not routed_abandon and unrouted_bind(conn, task_id, metadata, routed_own):
-        routed_abandon = {"prs": routed_own, "reason": abandon_reason}
+    if bind_abandoned and unrouted_bind(conn, task_id, metadata, routed_own):
+        # t_db947ef8 D-4: the record names every routed PR the bind skipped, also next to an earlier guard's.
+        if not routed_abandon:
+            routed_abandon = {"prs": routed_own, "reason": abandon_reason}
+        else:
+            have = {str(pr).lower() for pr in routed_abandon["prs"]}
+            routed_abandon = dict(routed_abandon, prs=list(routed_abandon["prs"])
+                                  + [pr for pr in routed_own if pr.lower() not in have])
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=content_survivors,
-                                    routed=routed_own, abandoned=bind_abandoned)
+                                    routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
     if acceptance is False:
         return False
     with write_txn(conn):
@@ -12736,7 +12748,7 @@ def complete_task(
         if routed_abandon:
             _append_event(conn, task_id, "routed_pr_abandoned", routed_abandon)
         if acceptance is not None and len(acceptance) > 2:
-            # t_160bc2cf: an abandoned sibling's bind commits with done and its audit, never before.
+            # t_160bc2cf / t_db947ef8: a routed card's bind commits with done (and any abandon audit), never before.
             conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (acceptance[2], task_id))
         if approve_head_sha:
             add_comment(
