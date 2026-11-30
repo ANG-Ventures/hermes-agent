@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban as kc
-from hermes_cli import kanban_access_bound_pin as kabp
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_host_capabilities as khc
@@ -41,7 +40,6 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
     for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_OWNER_PID"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(kabp, "_fleet_root", lambda: home)   # no studio hook module: it fails open
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()

@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from hermes_cli import kanban as kc
-from hermes_cli import kanban_access_bound_pin as kabp
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_host_capabilities as khc
@@ -40,10 +40,6 @@ def studio_only_caps(root):
     hosts = json.loads((Path(root) / "fleet" / "host-capabilities.json").read_text())["hosts"]
     pool = set().union(*(set(r["capabilities"]) for h, r in hosts.items() if h != "studio"))
     return (set(hosts["studio"]["capabilities"]) - pool) | {"control-plane-read"}
-def pool_hosts(root):
-    return set()
-def verdict(body, hosts):
-    return None
 def create_refusal(body, root):
     if os.environ.get("STUDIO_REQUIRES_REASON", "").strip().lower() in ("0", "off", "false", "no"):
         return None
@@ -72,15 +68,13 @@ exec(HOOK, _STAND_IN)
 
 
 def _refused(body):
-    return _STAND_IN["create_refusal"](body, kabp._fleet_root())
+    return _STAND_IN["create_refusal"](body, Path(os.environ["HERMES_HOME"]))
 
 
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
-    (home / "hooks").mkdir(parents=True)
-    (home / "hooks" / "access_bound_create_policy.py").write_text(HOOK, encoding="utf-8")
-    (home / "fleet").mkdir()
+    (home / "fleet").mkdir(parents=True)
     (home / "fleet" / khc.MAP_FILE).write_text(json.dumps(MAP), encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
@@ -89,7 +83,6 @@ def board(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
-    monkeypatch.setattr(kabp, "_fleet_root", lambda: home)
     monkeypatch.setattr(kwh, "BOOT_PLACED_HOST", None)
     monkeypatch.setattr(kwh, "remote_workspace_has_content", lambda raw, runner=None: False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -183,8 +176,7 @@ def test_continues_still_inherits_with_a_reason_the_rule_accepts(board, capsys, 
 
 def test_unreadable_map_inherits_everything_as_before(board):
     parent = _parent()
-    (board / "fleet" / khc.MAP_FILE).unlink()           # vocabulary unknown: the hook stand-in fails open too
-    (board / "hooks" / "access_bound_create_policy.py").unlink()
+    (board / "fleet" / khc.MAP_FILE).unlink()           # vocabulary unknown
     with kbc.connect_closing() as conn:
         child = kb.create_task(conn, title="child", assignee="peer", parents=[parent])
     assert {"studio-state", "docker"} <= set(khc.declared_words(_body(child)))
