@@ -181,9 +181,7 @@ def test_fallback_branch_forwards_tuned_limits_to_inner_transports(monkeypatch):
         if index == 0:
             assert limits.max_keepalive_connections >= 1
         else:
-            # One idle connection between polls (t_0a7ef6ca); test_telegram_path_retry proves a
-            # server-closed socket is still never reused (#87057).
-            assert limits.max_keepalive_connections == 1
+            assert limits.max_keepalive_connections == 0
 
     for instance in instances:
         asyncio.run(instance.kwargs["httpx_kwargs"]["transport"].aclose())

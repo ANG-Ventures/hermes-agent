@@ -97,7 +97,7 @@ class TelegramFallbackTransport(httpx.AsyncBaseTransport):
         # ``_UNSET`` / ``None`` / ``str`` = no sticky yet / sticky hostname / sticky IPv4.
         self._sticky_ip: object = _UNSET
         self._sticky_lock = asyncio.Lock()
-        self._last_failure: tuple[str, str] | None = None
+        self._last_failure: tuple[str, float] | None = None
 
     async def _get_fallback(self, ip: str) -> httpx.AsyncHTTPTransport:
         async with self._fallback_lock:
@@ -150,19 +150,24 @@ class TelegramFallbackTransport(httpx.AsyncBaseTransport):
             return await self._primary.handle_async_request(request)
         last_error: Exception | None = None
         failures: list[str] = []  # "<path> <error>" per failed attempt, reported in ONE line per event
-        started = 0.0
+        started = 0.0  # start of the first failed attempt: recovery time is what the failures cost
+        previous = self._sticky_ip
         for ip in self._attempt_order():
             path = ip or _TELEGRAM_API_HOST
             for attempt in range(1 + _SAME_PATH_RETRIES):
                 candidate = request if ip is None else _rewrite_request_for_ip(request, ip)
                 transport = self._primary if ip is None else await self._get_fallback(ip)
+                attempt_started = _monotonic()
                 try:
                     response = await transport.handle_async_request(candidate)
                 except Exception as exc:
                     if not _is_retryable_connect_error(exc):
+                        if failures:
+                            logger.warning("[Telegram] Telegram API path %s failed after %s: %s",
+                                           path, "; ".join(failures), _describe_transport_error(exc))
                         raise
                     if not failures:
-                        started = _monotonic()
+                        started = attempt_started
                     last_error = exc
                     failures.append(f"{path} {_describe_transport_error(exc)}")
                     logger.debug("[Telegram] Telegram API path %s attempt %d failed: %s", path, attempt + 1, failures[-1])
@@ -176,23 +181,31 @@ class TelegramFallbackTransport(httpx.AsyncBaseTransport):
                     if isinstance(exc, httpx.ConnectTimeout):
                         break
                     continue
-                await self._on_success(ip, failures, started)
+                await self._on_success(ip, previous, failures, attempt_started - started)
                 return response
+            # This path's attempts are spent: if it was sticky, clear it so the next request re-walks the
+            # IPv4 literals before the hostname (#87015) instead of starting with the failed path again.
+            if self._sticky_ip is not _UNSET and self._sticky_ip == ip:
+                async with self._sticky_lock:
+                    if self._sticky_ip is not _UNSET and self._sticky_ip == ip:
+                        self._sticky_ip = _UNSET
         self._last_failure = (", ".join(failures), _monotonic())
         logger.warning("[Telegram] Every Telegram API path failed: %s", "; ".join(failures))
         if last_error is None:
             raise RuntimeError("All Telegram fallback IPs exhausted but no error was recorded")
         raise last_error
 
-    async def _on_success(self, ip: Optional[str], failures: list[str], started: float) -> None:
-        """Make ``ip`` sticky and write at most ONE line for the event that preceded this success."""
-        previous = self._sticky_ip
-        if previous is _UNSET or previous != ip:
+    async def _on_success(self, ip: Optional[str], previous, failures: list[str], elapsed: float) -> None:
+        """Make ``ip`` sticky and write at most ONE line for the event that preceded this success.
+
+        ``previous`` is the sticky path when the request started; ``elapsed`` runs from the start of the
+        first failed attempt to the start of the attempt that succeeded (a long poll's hold is not counted).
+        """
+        if self._sticky_ip is _UNSET or self._sticky_ip != ip:
             async with self._sticky_lock:
                 self._sticky_ip = ip
         path = ip or _TELEGRAM_API_HOST
         if failures:
-            elapsed = _monotonic() - started
             log = logger.info if elapsed < _QUIET_RECOVERY_S else logger.warning
             switched = "" if previous == ip else f", path {'unset' if previous is _UNSET else previous or _TELEGRAM_API_HOST} -> {path}"
             log("[Telegram] Telegram API transport recovered via %s in %.1fs after %s%s",
