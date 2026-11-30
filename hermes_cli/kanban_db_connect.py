@@ -1732,6 +1732,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     _rebuild_drifted_tables(conn)
     # After the rebuild: a rebuilt kanban_notify_subs drops extra indexes.
     _kb._ensure_single_waker_index(conn)
+    # Per-tick reads (t_f6296902): spawned events of the last 24 h, open runs on closed cards and
+    # rate-limited closes. After the rebuild, which drops a table's indexes, and only over columns
+    # a legacy table actually has (same reason as the ``tasks`` indexes above).
+    for name, table, column, ddl in _TICK_INDEXES:
+        if column in _column_names(conn, table):
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}{ddl}")
+
+
+_TICK_INDEXES = (
+    ("idx_events_kind_created", "task_events", "kind", "(kind, created_at)"),
+    ("idx_runs_ended", "task_runs", "ended_at", "(ended_at)"),
+)
 
 
 # The pre-rename card column (Boomerang v2 D-15). Read only by the copy below; written
