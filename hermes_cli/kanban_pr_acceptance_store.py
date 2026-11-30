@@ -9,12 +9,23 @@ from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
 class RoutedPrBindError(RoutedPrOpenError):
     """A bare-repo contract may bind only to one of the card's routed own PRs (t_160bc2cf)."""
 
-    def __init__(self, task_id, named, routed):
+    def __init__(self, task_id, named, routed, *, all_closed=False):
+        # t_db947ef8 D-2: a routed PR closed unmerged cannot be accepted, so when every one is, abandon is the only way.
+        way = ("they are all closed unmerged; abandon them with" if all_closed
+               else "name that PR in published_pr, or abandon it with")
         ValueError.__init__(
-            self, f"done refused: the card was routed to review on PR {', '.join(routed)}, not {named}; name that "
-                  f"PR in published_pr, or abandon it with --abandon-routed-pr '<reason>'. {task_id} is still "
-                  f"in-flight (no state change).")
+            self, f"done refused: the card was routed to review on PR {', '.join(routed)}, not {named}; {way} "
+                  f"--abandon-routed-pr '<reason>'. {task_id} is still in-flight (no state change).")
         self.task_id, self.open, self.unverified, self.prs = task_id, [], [], list(routed)
+
+
+def _all_closed_unmerged(routed, query_fn):
+    """True when GitHub reports EVERY routed PR closed unmerged; no oracle or an unreadable PR reads False."""
+    from hermes_cli import kanban_open_pr as _open_pr
+    refs = _open_pr.extract_pr_refs(*routed)
+    unverified: list = []
+    closed = _open_pr.closed_unmerged_refs(refs, query_fn=query_fn, unverified=unverified) if refs else []
+    return bool(refs) and not unverified and len(closed) == len(refs)
 
 
 def _snapshot(conn, task_id):
@@ -35,12 +46,16 @@ def unrouted_bind(conn, task_id, metadata, routed):
     return None if named.lower() in own or published_pr.lower() in own else named
 
 
-def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), routed=(), abandoned=False):
+def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), routed=(), abandoned=False,
+                       query_fn=None):
     """``superseded``: survivor refs ``complete_task``'s content gate verified this run (never caller metadata).
     A contract PR among them was closed unmerged and superseded on main, so its own head has no checks to read
     (t_1b2322fe): the receipt records the verified superseder instead.
     ``routed``: the card's routed own PRs; a bare contract binds only to one of them unless ``abandoned``
-    (an audited ``--abandon-routed-pr``) lets another through. Refused before the bind writes (t_160bc2cf)."""
+    (an audited ``--abandon-routed-pr``) lets another through. Refused before the bind writes (t_160bc2cf).
+    With ``routed`` non-empty the bind is returned as a third item and commits in complete_task's done txn, so a
+    refused completion leaves the contract as it was (t_db947ef8); with none it binds here, once, as before.
+    ``query_fn``: the PR-state oracle, read only to word a refusal."""
     snapshot = _snapshot(conn, task_id)
     if snapshot is None:
         return False
@@ -52,6 +67,7 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
     published_pr = metadata.get("published_pr") if isinstance(metadata, dict) else None
     match = _PR.fullmatch(published_pr) if isinstance(published_pr, str) else None
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.
+    bind = None
     if match and contract == match[1]:
         sibling = unrouted_bind(conn, task_id, metadata, routed)
         if sibling and not abandoned:
@@ -59,18 +75,19 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
             with write_txn(conn):
                 _append_event(conn, task_id, "completion_blocked_unrouted_pr",
                               {"named": sibling, "routed": list(routed)}, run_id=run_id)
-            raise RoutedPrBindError(task_id, sibling, list(routed))
-        if sibling:
-            # An abandoned sibling binds only in the done txn, with its routed_pr_abandoned audit (the third
-            # item, written by complete_task): a refused read leaves the bare contract, so a retry meets the
-            # routed-PR rule again.
-            assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()["assignee"]
-            return snapshot, collect_acceptance(published_pr, published_pr, assignee=assignee), published_pr
-        with write_txn(conn):
-            if _snapshot(conn, task_id) != snapshot:
-                return False
-            conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (published_pr, task_id))
-        snapshot = (run_id, status, published_pr)
+            raise RoutedPrBindError(task_id, sibling, list(routed),
+                                    all_closed=_all_closed_unmerged(routed, query_fn))
+        if routed:
+            # A routed card (its own PR or an abandoned sibling) binds only in the done txn (the third item,
+            # written by complete_task): a refused read leaves the bare contract, so a retry is not pinned to a
+            # PR that can never be accepted (t_db947ef8). The snapshot stays bare for record_acceptance.
+            bind = published_pr
+        else:
+            with write_txn(conn):
+                if _snapshot(conn, task_id) != snapshot:
+                    return False
+                conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (published_pr, task_id))
+            snapshot = (run_id, status, published_pr)
         contract = published_pr
     # The assignee profile's gh login owns the repo: acceptance must not run as
     # the ambient login of whichever process completes the card (#122689).
@@ -79,11 +96,12 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
         key = f"{declared[1]}#{declared[2]}".lower()
         cover = next((s for s in superseded or () if str(s.get("pr") or "").lower() == key and s.get("sha")), None)
         if cover is not None:
-            return snapshot, {"ok": True, "classification": "superseded", "head_sha": None, "pr_url": contract,
-                              "checks": [], "recovery": "", "superseded_by": cover["sha"],
-                              "detail": f"closed unmerged; content gate verified superseder {cover['sha']}"}
+            receipt = {"ok": True, "classification": "superseded", "head_sha": None, "pr_url": contract,
+                       "checks": [], "recovery": "", "superseded_by": cover["sha"],
+                       "detail": f"closed unmerged; content gate verified superseder {cover['sha']}"}
+            return (snapshot, receipt) + ((bind,) if bind else ())
     assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()["assignee"]
-    return snapshot, collect_acceptance(contract, published_pr, assignee=assignee)
+    return (snapshot, collect_acceptance(contract, published_pr, assignee=assignee)) + ((bind,) if bind else ())
 
 
 def record_acceptance(conn, task_id, acceptance):
