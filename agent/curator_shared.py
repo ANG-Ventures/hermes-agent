@@ -522,7 +522,14 @@ def _load_skill_tier(fleet_root: Path):
     if spec is None or spec.loader is None or not path.is_file():
         raise ImportError(f"no skill_tier module at {path}")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # Registered before exec: @dataclass (and anything else that resolves cls.__module__) looks the module up
+    # in sys.modules and fails with "'NoneType' object has no attribute '__dict__'" when it is absent.
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
     return mod
 
 
