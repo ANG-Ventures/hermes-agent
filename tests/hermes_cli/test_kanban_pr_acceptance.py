@@ -1147,6 +1147,20 @@ def test_a_merged_own_pr_that_did_not_route_cannot_bind(github, tmp_path, monkey
 
 
 @pytest.mark.platforms("linux")
+def test_a_routed_pr_spelled_in_another_case_still_guards_the_bind(github, tmp_path, monkeypatch):
+    """Prism 33b839b4cd5a: route list `Acme/Repo#7`, own_prs `acme/repo#7`: the same PR, so naming #8 is refused."""
+    from hermes_cli.kanban_open_pr import RoutedPrOpenError
+    _hold_home(tmp_path, monkeypatch, "_review-hold")
+    github.update(conclusion="success", pr_states={7: "OPEN", 8: "MERGED"})
+    with connect() as conn:
+        tid = _routed_bare_card(conn, "_review-hold", routed=("Acme/Repo#7",), own=("acme/repo#7",))
+        with pytest.raises(RoutedPrOpenError):
+            kb.complete_task(conn, tid, summary="Checks passed", metadata={"published_pr": _SIBLING})
+        assert _contract(conn, tid) == "acme/repo"
+        assert kb.get_task(conn, tid).status == "review"
+
+
+@pytest.mark.platforms("linux")
 def test_a_refused_abandon_leaves_the_bare_contract_and_no_audit(github, tmp_path, monkeypatch):
     """Prism a317e7f1c844: abandon naming open #8 is refused and binds nothing; once #8 merges a retry
     without the reason is still refused, and with it the bind and the audit land together."""

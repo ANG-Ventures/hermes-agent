@@ -11840,8 +11840,9 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
         if "auto_routed_open_prs" in md:
             routed = md.get("auto_routed_open_prs") or []
             prs = (md.get("own_prs") or []) if "own_prs" in md else routed
+            routed_keys = {str(pr).lower() for pr in routed}  # GitHub slugs are case-insensitive (Prism 33b839b4cd5a)
             for pr in prs:
-                if pr not in out and (not routed_only or pr in routed):
+                if pr not in out and (not routed_only or str(pr).lower() in routed_keys):
                     out.append(pr)
     return out
 
