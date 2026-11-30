@@ -1688,12 +1688,11 @@ def _handle_create(args: dict, **kw) -> str:
     _check(allow_flagship is None or isinstance(allow_flagship, str),
            "allow_flagship must be a reason string")
     # The board's create code sees every caller's REAL body; the hook sees one agent's call (t_4743853f).
-    from hermes_cli import kanban_access_bound_pin as _pin
     body = args.get("body")
     body = body if isinstance(body, str) else None
     from hermes_cli import kanban_requires_words as _krw
     from hermes_cli import kanban_studio_browser_pin as _ksbp
-    for why in (_pin.refusal(body), _krw.refusal(body), _ksbp.refusal(body)):
+    for why in (_krw.refusal(body), _ksbp.refusal(body)):
         _check(not why, f"kanban_create: {why}")
     from hermes_cli import kanban_worker_policy as _worker_policy
     # allow_flagship authority (operator label, not a dispatched worker) is
