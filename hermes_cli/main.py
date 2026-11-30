@@ -1248,6 +1248,35 @@ def _has_any_provider_configured(*, strict_profile_scope: bool = False) -> bool:
     return False
 
 
+def _rewrite_retired_cli_model(args) -> None:
+    """A RETIRED ``-m/--model`` id becomes its successor, as cron/delegate/kanban do (t_045102b3).
+
+    A raw ``hermes chat -m claude-opus-4-8`` from a cron's scratch script went out as given:
+    retired_rewrite ran only on the tool paths. Logged as ``model_canonicalised`` with the
+    caller (profile/provider/source) so the stale sender can still be found.
+    """
+    model = getattr(args, "model", None)
+    if not isinstance(model, str) or not model.strip():
+        return
+    from hermes_cli.model_registry import retired_rewrite
+
+    new, note = retired_rewrite(model)
+    if not note:
+        return
+    args.model = new
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+
+        profile = get_active_profile_name()
+    except Exception:
+        profile = "?"
+    source = getattr(args, "source", None) or os.environ.get("HERMES_SESSION_SOURCE") or "cli"
+    line = (f"model_canonicalised: {note} caller={profile}/{getattr(args, 'provider', None) or '-'}"
+            f"/{source} ppid={os.getppid()}")
+    logger.warning("%s", line)
+    print(line, file=sys.stderr)
+
+
 def _confirm_startup_expensive_model_override(args) -> None:
     """Guard startup -m/--provider overrides before the first API call."""
     explicit_model = (getattr(args, "model", None) or "").strip()
@@ -1933,6 +1962,7 @@ def cmd_chat(args):
     from hermes_cli.observability.shared_metrics_consent import offer_consent_before_chat
 
     offer_consent_before_chat(args)
+    _rewrite_retired_cli_model(args)
     _confirm_startup_expensive_model_override(args)
 
     passthrough = {k: getattr(args, k, d) for k, d in _CHAT_PASSTHROUGH}
@@ -3234,6 +3264,7 @@ def _run_oneshot_from_args(args) -> None:
 
     Bypasses cli.py entirely; _run_and_exit_oneshot never returns.
     """
+    _rewrite_retired_cli_model(args)
     _confirm_startup_expensive_model_override(args)
     # -z honors --resume/-c/--in exactly like chat (#105892): normalize BEFORE the
     # oneshot exit path takes over, else the flags parse fine but silently do nothing
