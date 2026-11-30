@@ -45,3 +45,63 @@ def is_relay_pinned(provider: Optional[str]) -> bool:
 def is_relay_backed(provider: Optional[str]) -> bool:
     """Any Claude lane whose seat state the relay owns: pooled door or seat pin."""
     return is_relay_pooled(provider) or is_relay_pinned(provider)
+
+
+_TABLE_MEMO: dict = {}
+
+
+def _lane_table() -> Optional[dict]:
+    """``$HERMES_HOME/plugins/model-providers/lane-names.json`` (hermes-home), memoised on mtime; None
+    when absent or unreadable."""
+    import json
+
+    try:
+        from hermes_constants import get_hermes_home
+
+        path = get_hermes_home() / "plugins" / "model-providers" / "lane-names.json"
+        stamp = (str(path), path.stat().st_mtime_ns)
+    except Exception:
+        return None
+    if _TABLE_MEMO.get("stamp") != stamp:
+        try:
+            table = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            table = None
+        _TABLE_MEMO.update(stamp=stamp, table=table if isinstance(table, dict) else None)
+    return _TABLE_MEMO["table"]
+
+
+def is_subscription_lane(provider: Optional[str]) -> bool:
+    """A lane-name-table lane billed by a subscription seat: its family has no ``kind: api``.
+
+    Subscription lanes meter 5m and 1h cache writes the same (Ace 2026-10-16); an ``api`` family
+    (``e``: claude-elr/epr/elx-N, metered API credit) pays per token. Anything the table does not
+    name (no table, a non-grammar provider such as ``anthropic`` or ``openrouter``) is False:
+    unknown billing is treated as per-token."""
+    table = _lane_table()
+    name = str(provider or "").strip().lower()
+    if not table or not name:
+        return False
+    try:
+        for alias in table.get("aliases") or ():
+            if alias.get("old") == name:
+                name = str(alias.get("new") or "")
+                break
+        else:
+            for alias in table.get("alias_templates") or ():
+                head, sep, tail = str(alias.get("old") or "").partition("{n}")
+                m = re.fullmatch(re.escape(head) + r"(\d+)" + re.escape(tail), name) if sep else None
+                if m:
+                    name = str(alias.get("new") or "").replace("{n}", m.group(1))
+                    break
+        families = table.get("families") or {}
+        cls = lambda d: "[" + "".join(sorted(d)) + "]" if d else "(?!)"  # noqa: E731
+        m = re.fullmatch(
+            re.escape(str(table.get("prefix") or "")) + f"({cls(families)}){cls(table.get('modes') or {})}?"
+            + f"{cls(table.get('hosts') or {})}{cls(table.get('faces') or {})}"
+            + f"{cls(table.get('harnesses') or {})}?(?:-\\d+)?", name)
+        if not m:
+            return False
+        return (families.get(m.group(1)) or {}).get("kind") != "api"
+    except Exception:
+        return False
