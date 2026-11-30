@@ -382,25 +382,79 @@ def _hold_home(tmp_path, monkeypatch, hold):
     return home
 
 
-def test_review_hold_sentinel_resolves_to_the_ambient_login(tmp_path, monkeypatch):
-    """The configured holder -> None (ambient); a made-up profile still raises auth."""
+def test_review_hold_sentinel_stays_unresolvable_for_the_shared_resolver(tmp_path, monkeypatch):
+    """The hold lane lives in collect_acceptance only: the resolver the pre-PR verifier shares still
+    refuses the holder (as on main), so that verifier never runs under the ambient login (Prism 9eb414531cc0)."""
     from hermes_cli import kanban_pr_acceptance as acc
     _hold_home(tmp_path, monkeypatch, "_review-hold")
     assert kb.is_review_hold_assignee("_review-hold")
-    assert acc._assignee_profile_home("_review-hold") is None
-    with pytest.raises(acc._GateAuthError):
-        acc._assignee_profile_home("ghost-profile")
-    with pytest.raises(acc._GateAuthError):
-        acc._assignee_profile_home("_review-hold-x")  # byte-exact: a lookalike is not the holder
-
-
-def test_review_hold_sentinel_follows_the_configured_name(tmp_path, monkeypatch):
-    """The knob is the single source: a different configured name is ambient, the default name raises."""
-    from hermes_cli import kanban_pr_acceptance as acc
-    _hold_home(tmp_path, monkeypatch, "parked")
-    assert acc._assignee_profile_home("parked") is None
     with pytest.raises(acc._GateAuthError):
         acc._assignee_profile_home("_review-hold")
+    resolved, exc = kb._assignee_gh_env("_review-hold")
+    assert resolved is False and isinstance(exc, acc._GateAuthError)
+    with pytest.raises(acc._GateAuthError):
+        acc._assignee_profile_home("ghost-profile")
+
+
+def _held_card(conn, hold, pr="https://github.com/acme/repo/pull/7"):
+    """A card parked in the review hold: a real implementation run, then status review on the holder."""
+    tid = kb.create_task(conn, title="held", completion_contract=pr, assignee="implementer")
+    assert kb.claim_task(conn, tid) is not None
+    conn.execute("UPDATE tasks SET status='review', assignee=? WHERE id=?", (hold, tid))
+    conn.commit()
+    return tid
+
+
+def _last_receipt(conn, tid):
+    return json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
+                                   "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()[0])
+
+
+def _complete_held(github, tmp_path, monkeypatch, hold, assignee, pr_state):
+    _hold_home(tmp_path, monkeypatch, hold)
+    github.update(conclusion="success", pr_state=pr_state)
+    with connect() as conn:
+        tid = _held_card(conn, assignee)
+        ok = kb.complete_task(conn, tid, summary="Checks passed")
+        return ok, kb.get_task(conn, tid).status, _last_receipt(conn, tid)
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("hold", ["_review-hold", "parked"])
+def test_review_hold_card_completes_once_its_pr_merged(github, tmp_path, monkeypatch, hold):
+    """Held + MERGED + green: done, read as the ambient login; the configured name is the single source."""
+    ok, status, receipt = _complete_held(github, tmp_path, monkeypatch, hold, hold, "MERGED")
+    assert ok is True and status == "done"
+    assert receipt["ok"] is True and receipt["login"] == "ambient (review hold)"
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("hold", ["_review-hold", "parked"])
+def test_review_hold_card_with_open_green_pr_is_refused(github, tmp_path, monkeypatch, hold):
+    """Held + OPEN with green required checks: refused, stays in review, not an identity failure (Prism 85ad459012cd)."""
+    ok, status, receipt = _complete_held(github, tmp_path, monkeypatch, hold, hold, "OPEN")
+    assert ok is False and status == "review"
+    assert receipt["ok"] is False and receipt["classification"] != "auth"
+    assert "review hold" in receipt["detail"] and "not merged" in receipt["detail"]
+    assert "auth" not in receipt["detail"] and receipt.get("stage") != "resolve login"
+    assert receipt["login"] == "ambient (review hold)"
+    assert not any("/check-runs" in p for p in github["requests"])  # refused before any check is read
+
+
+@pytest.mark.platforms("linux")
+def test_default_hold_name_is_an_ordinary_profile_when_another_name_is_configured(github, tmp_path, monkeypatch):
+    ok, status, receipt = _complete_held(github, tmp_path, monkeypatch, "parked", "_review-hold", "MERGED")
+    assert ok is False and status == "review"
+    assert receipt["classification"] == "auth" and "cannot be resolved" in receipt["detail"]
+    assert "login" not in receipt
+
+
+@pytest.mark.platforms("linux")
+def test_human_lane_still_completes_on_an_open_green_pr(github, tmp_path, monkeypatch):
+    """Pin: the human lane keeps accepting OPEN or MERGED."""
+    ok, status, receipt = _complete_held(github, tmp_path, monkeypatch, "_review-hold", "human:apollo", "OPEN")
+    assert ok is True and status == "done"
+    assert receipt["login"] == "ambient (human lane)"
 
 
 @pytest.mark.platforms("posix")

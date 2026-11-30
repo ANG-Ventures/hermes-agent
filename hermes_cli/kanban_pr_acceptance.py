@@ -122,13 +122,11 @@ def _is_review_hold(assignee: str | None) -> bool:
 def _assignee_profile_home(assignee: str | None) -> str | None:
     """Home whose ``gh`` login must read the contract repo — the assignee's, resolved
     exactly as the dispatcher resolves the worker's home — or None so the ambient login
-    is used: unassigned cards and the two sentinels that have no profile by design, the
-    ``human``/``human:<name>`` review lane (completes as the operator) and the configured
-    review-hold holder (``kanban.review_hold_assignee``; a card whose PR merged while held
-    is completed by the closer or the operator). Any other assigned card whose profile
-    cannot be resolved is an identity failure (``auth``), never a silent fall-through to
-    the ambient login."""
-    if not assignee or _is_human_lane(assignee) or _is_review_hold(assignee):
+    is used: unassigned cards, and the ``human``/``human:<name>`` review lane, which has
+    no profile by design and completes as the operator. Any other assigned card whose
+    profile cannot be resolved is an identity failure (``auth``), never a silent
+    fall-through to the ambient login."""
+    if not assignee or _is_human_lane(assignee):
         return None
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     try:
@@ -151,7 +149,10 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["login"] = "ambient (review hold)"
     stage = "resolve login"
     try:
-        profile_home = _assignee_profile_home(assignee)
+        # The review-hold holder is a sentinel, not a profile: read as the ambient login, here only
+        # (the pre-PR verifier shares _assignee_profile_home and must keep refusing it), and accept
+        # only a MERGED PR below (t_73168f17, Prism 85ad459012cd / 9eb414531cc0).
+        profile_home = None if review_hold else _assignee_profile_home(assignee)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
@@ -175,6 +176,12 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["head_sha"] = sha
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED"}:
             raise ValueError("PR is closed or current head is unavailable")
+        if review_hold and pr["state"] != "MERGED":
+            receipt.update(classification="pending", stage=stage,
+                           detail=f"The card is in the review hold ({assignee!r}) and its PR has not merged "
+                                  f"(state {pr['state']}).",
+                           recovery="It completes when the PR merges, or after an operator takes the card.")
+            return receipt
         stage = "read branch protection"
         branch_obj = _api(f"repos/{repo}/branches/{quote(branch, safe='')}", profile_home=profile_home)
         protection = branch_obj.get("protection") or {}
