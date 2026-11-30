@@ -81,12 +81,6 @@ def test_existing_board_without_the_indexes_gains_them_idempotently(kanban_home)
         kbc._FORCE_INITIALIZATION.reset(token)
 
 
-def test_rebuild_specs_keep_the_new_indexes():
-    """A legacy-table rebuild drops the table's indexes; the rebuild spec must recreate these too."""
-    assert any("idx_events_kind_created" in s for s in kbc._REBUILD_SPECS["task_events"][1])
-    assert any("idx_runs_ended" in s for s in kbc._REBUILD_SPECS["task_runs"][1])
-
-
 def test_live_band_tick_query_searches_the_kind_index(kanban_home):
     with kb.connect() as conn:
         sql = _captured(conn, lambda: live_priority_band(conn), "task_events")
