@@ -350,6 +350,8 @@ def build_message_fts_spec() -> ExternalContentFtsSpec:
 
 
 _INGESTED_AT_BACKFILL_STEP = "messages_ingested_at_backfill_v1"
+# The undecryptable-row backfill notice is logged once per process (it recurs at every engine start).
+_UNDECRYPTABLE_LOGGED = False
 
 
 class MessageStore:
@@ -527,11 +529,16 @@ class MessageStore:
             if not rows:
                 break
             for store_id, content in rows:
-                try:
-                    plain_content = self._cipher.decrypt_text(content, field="content")
-                    search_content = _index_safe_text(plain_content, self._ingest_protection_config)
-                except RuntimeError:
-                    search_content = None
+                if content is None:
+                    # NULL content (e.g. a session_meta row) has nothing to index. Write '' once so the row
+                    # leaves the pending set; left NULL it was re-selected and logged on every engine start.
+                    search_content = ""
+                else:
+                    try:
+                        plain_content = self._cipher.decrypt_text(content, field="content")
+                        search_content = _index_safe_text(plain_content, self._ingest_protection_config)
+                    except RuntimeError:
+                        search_content = None
                 if search_content is None:
                     # Undecryptable row: search_content is ALREADY NULL. Writing
                     # NULL over NULL is a no-op for the row but fires
@@ -572,9 +579,13 @@ class MessageStore:
             self._conn.commit()
             done += len(rows) - still_null
             if still_null == len(rows):
-                logger.warning(
-                    "search_content backfill: %d row(s) undecryptable, leaving NULL", still_null
-                )
+                # These rows are re-selected at every engine start; say so once per process, not per start.
+                global _UNDECRYPTABLE_LOGGED
+                if not _UNDECRYPTABLE_LOGGED:
+                    _UNDECRYPTABLE_LOGGED = True
+                    logger.info(
+                        "search_content backfill: %d row(s) undecryptable, leaving NULL", still_null
+                    )
                 break
         if done:
             logger.info("search_content backfill: populated %d row(s)", done)
