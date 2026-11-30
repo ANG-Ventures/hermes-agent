@@ -1869,6 +1869,7 @@ _REBUILD_SPECS = {
         (
             "CREATE INDEX idx_events_task ON task_events(task_id, created_at)",
             "CREATE INDEX idx_events_run ON task_events(run_id, id)",
+            "CREATE INDEX idx_events_kind_created ON task_events(kind, created_at)",
         ),
     ),
     "task_comments": (
@@ -1891,6 +1892,7 @@ _REBUILD_SPECS = {
         (
             "CREATE INDEX idx_runs_task ON task_runs(task_id, started_at)",
             "CREATE INDEX idx_runs_status ON task_runs(status)",
+            "CREATE INDEX idx_runs_ended ON task_runs(ended_at)",
         ),
     ),
     "kanban_notify_subs": (
