@@ -150,7 +150,7 @@ class TelegramFallbackTransport(httpx.AsyncBaseTransport):
             return await self._primary.handle_async_request(request)
         last_error: Exception | None = None
         failures: list[str] = []  # "<path> <error>" per failed attempt, reported in ONE line per event
-        started = 0.0  # start of the first failed attempt: recovery time is what the failures cost
+        started = float("-inf")  # start of the first failed attempt (set before any read): what the failures cost
         previous = self._sticky_ip
         for ip in self._attempt_order():
             path = ip or _TELEGRAM_API_HOST
