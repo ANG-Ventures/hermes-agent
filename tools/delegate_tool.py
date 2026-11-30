@@ -141,11 +141,18 @@ def _open_child_session_db(parent_agent) -> Any:
 
 
 def _apply_child_cache_ttl(child) -> None:
-    """A delegated child never uses the 1h cache tier. The tier is priced for a person who steps
-    away between turns (2x write vs 1.25x for 5m, #14971); a subagent calls every few seconds for
-    minutes and is gone, so it pays the 2x on every tool result and never collects the retention.
-    Caching itself stays exactly as configured (disabled stays disabled)."""
-    if getattr(child, "_cache_ttl", None) == "1h":
+    """A delegated child drops the 1h cache tier, unless the operator configured ``1h`` explicitly.
+    The tier is priced for a person who steps away between turns (2x write vs 1.25x for 5m, #14971);
+    a subagent calls every few seconds for minutes and is gone, so on per-token billing it pays the
+    2x and never collects the retention. An explicit ``prompt_caching.cache_ttl: 1h`` is the
+    operator's tier for every call (fork: subscription lanes meter 5m and 1h writes the same, Ace
+    2026-10-16), so it holds for children too; ``auto`` still clamps. Caching itself stays exactly
+    as configured (disabled stays disabled)."""
+    if getattr(child, "_cache_ttl", None) != "1h":
+        return
+    from agent.agent_runtime_helpers import configured_cache_ttl
+
+    if configured_cache_ttl() != "1h":
         child._cache_ttl = "5m"
 
 

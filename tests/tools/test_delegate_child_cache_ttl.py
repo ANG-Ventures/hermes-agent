@@ -1,7 +1,12 @@
-"""Subagents never inherit the 1h prompt-cache tier: with ``prompt_caching.cache_ttl: 1h`` the parent
-keeps 1h, the child is built at 5m, and the child's wire markers carry no ``ttl``. A disabled cache
-stays disabled (the child is not re-enabled to 5m)."""
+"""Subagent prompt-cache tier. An explicit ``prompt_caching.cache_ttl: 1h`` is the operator's tier for
+every call, so a summary/none child keeps it (fork: Ace 2026-10-16, subscription lanes meter 5m and 1h
+writes the same). Any other route to a child 1h (``auto`` resolving from a human session source) is
+clamped to 5m, and the child's wire markers then carry no ``ttl``. A disabled cache stays disabled."""
 from types import SimpleNamespace
+
+import pytest
+
+import agent.agent_runtime_helpers as arh
 from agent.prompt_caching import apply_anthropic_cache_control
 from tools.delegate_tool import _apply_child_cache_ttl
 
@@ -17,7 +22,10 @@ def _markers(messages):
     return out
 
 
-def test_child_1h_becomes_5m_and_wire_markers_drop_ttl():
+@pytest.mark.parametrize("configured", [None, "5m"])
+def test_child_1h_not_configured_becomes_5m_and_wire_markers_drop_ttl(monkeypatch, configured):
+    # None = ``auto`` (or unreadable config): configured_cache_ttl() reports no explicit tier.
+    monkeypatch.setattr(arh, "configured_cache_ttl", lambda: configured)
     child = SimpleNamespace(_cache_ttl="1h")
     _apply_child_cache_ttl(child)
     assert child._cache_ttl == "5m"
@@ -31,6 +39,13 @@ def test_child_1h_becomes_5m_and_wire_markers_drop_ttl():
     assert any(m.get("ttl") == "1h" for m in parent_marks)
 
 
+def test_explicit_1h_config_is_kept(monkeypatch):
+    monkeypatch.setattr(arh, "configured_cache_ttl", lambda: "1h")
+    child = SimpleNamespace(_cache_ttl="1h")
+    _apply_child_cache_ttl(child)
+    assert child._cache_ttl == "1h"
+
+
 def test_disabled_and_5m_are_left_alone():
     for ttl in (None, "5m"):
         child = SimpleNamespace(_cache_ttl=ttl)
@@ -38,9 +53,9 @@ def test_disabled_and_5m_are_left_alone():
         assert child._cache_ttl == ttl
 
 
-def test_real_spawn_path_applies_it(tmp_path, monkeypatch):
-    """Through ``_build_child_agent`` with a real AIAgent: parent configured 1h, child ends at 5m, and the
-    parent is untouched."""
+def test_real_spawn_path_keeps_explicit_1h(tmp_path, monkeypatch):
+    """Through ``_build_child_agent`` with a real AIAgent: parent configured 1h, a summary/none child
+    (the boomerang-wake fold when the fork is ineligible) requests 1h too, as the operator ruled."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text(
         "prompt_caching:\n  cache_ttl: 1h\nmodel:\n  default: anthropic/claude-sonnet-4.6\n", encoding="utf-8")
@@ -57,7 +72,7 @@ def test_real_spawn_path_applies_it(tmp_path, monkeypatch):
     child = dt._build_child_agent(task_index=0, goal="goal", context=None, toolsets=["file"], model=None,
                                   max_iterations=4, task_count=1, parent_agent=parent)
     try:
-        assert child._cache_ttl == "5m"
+        assert child._cache_ttl == "1h"
         assert parent._cache_ttl == "1h"
     finally:
         child.close()
