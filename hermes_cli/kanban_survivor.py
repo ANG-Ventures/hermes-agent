@@ -1191,6 +1191,27 @@ def _state(conn, task_id):
     return (json.loads(row[0]), row[1], json.loads(row[2]) if row[2] else None) if row else ({}, None, None)
 
 
+def _no_repository_recorded(conn, task_id):
+    """True only for a well-formed row whose ``bases`` is exactly ``{}`` (or no row).
+
+    Never raises: a malformed row (bad JSON, a non-dict baseline such as ``null``
+    or ``[]``) returns False, so the caller falls through to ``preserve()`` and
+    its specific repair hold (Prism 02122c7c3003, t_e3b062bf).
+    """
+    row = conn.execute(
+        "SELECT bases, survivor FROM task_workspace_survivors WHERE task_id = ?", (task_id,),
+    ).fetchone()
+    if row is None:
+        return True
+    try:
+        bases = json.loads(row[0])
+        if row[1]:
+            json.loads(row[1])
+    except (TypeError, ValueError):
+        return False
+    return isinstance(bases, dict) and not bases
+
+
 def record_baseline(conn, task_id, workspace, *, run_id=None):
     """Record once, before dispatch; retries must not reset the task's base.
 
@@ -4095,7 +4116,7 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
         if not workspace.is_dir():
             raise SurvivorUnavailable("survivor_unavailable: deletion target is not a directory")
         if (not board and worktree_root is None and conn is not None
-                and next(workspace.iterdir(), None) is None and not _state(conn, task_id)[0]):
+                and next(workspace.iterdir(), None) is None and _no_repository_recorded(conn, task_id)):
             # An EMPTY tree that never recorded a repository (bases {}) holds
             # no bytes a survivor could vouch for, so no survivor claim is
             # needed to remove it. This is the Studio-side stub of a card that

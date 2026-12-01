@@ -238,6 +238,24 @@ def test_empty_stub_of_unbound_completion_is_removed(board, loose):
         assert "vouched for only by an unbound operator survivor" in held
 
 
+@pytest.mark.parametrize("bases,survivor", [
+    ("null", _UNBOUND_ROOT_SURVIVOR), ("[]", _UNBOUND_ROOT_SURVIVOR),
+    ("{}", "{not json"), ('{"repo": "' + "a" * 40 + '"}', "{not json")])
+def test_empty_stub_with_malformed_row_keeps_the_hold(board, bases, survivor):
+    """Prism 02122c7c3003: a malformed row never takes the empty-dir shortcut."""
+    from hermes_cli.kanban_survivor import remove_workspace_dir
+    tid = kb.create_task(board, title="pool-host card")
+    ws = kbw.resolve_workspace(kb.get_task(board, tid))
+    ws.mkdir(parents=True, exist_ok=True)
+    board.execute("INSERT INTO task_workspace_survivors(task_id, bases, survivor) VALUES (?, ?, ?)",
+                  (tid, bases, survivor))
+    board.commit()
+    assert remove_workspace_dir(board, tid, ws) is False
+    assert ws.exists()
+    held = board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id=?", (tid,)).fetchone()[0]
+    assert "recorded survivor state is malformed" in held
+
+
 def test_deleter_git_failure_is_held(board):
     from hermes_cli.kanban_survivor import remove_workspace_dir
     tid, ws, repo = fixture_repo(board)
