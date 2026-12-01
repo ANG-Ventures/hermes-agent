@@ -243,7 +243,7 @@ def gateway_lifecycle_block(
     Returns the JSON error string when blocked, else None.
     """
     from tools.process_registry import _is_supervised_gateway_process
-    from tools.terminal_tool import _resolve_command_cwd, get_session_cwd
+    from tools.terminal_tool import _resolve_command_cwd
 
     if not _is_supervised_gateway_process():
         return None
@@ -269,11 +269,10 @@ def gateway_lifecycle_block(
             "not by switching launchctl verbs to bypass this rejection.",
             "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
         )
-    guard_cwd_base = get_session_cwd(session_key)
-    if guard_cwd_base is None:
-        guard_cwd_base = getattr(env, "cwd", None) or cwd
+    # ``cwd`` is the call's resolved cwd (terminal_tool), the directory the launch uses; never the shared
+    # ``env.cwd``, which another shell on the environment moved (t_09df9eb7).
     guard_cwd = _resolve_command_cwd(
-        workdir=workdir, default_cwd=guard_cwd_base, session_key=session_key, env_type=env_type,
+        workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
         mounted_host=getattr(env, "host_cwd", None),
         env=env,
     )
@@ -379,7 +378,8 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
         logger.debug("home deletion guard: run env build failed; using process env", exc_info=True)
         run_env = dict(os.environ)
         run_env.update(overlay)
-    # The snapshot THIS command sources: a delegated child's own under its shell scope (t_09df9eb7).
+    # The snapshot THIS command sources: a delegated child's own, or before its first command the one the
+    # wrapper seeds it from (t_09df9eb7).
     active = getattr(env, "_active_snapshot_path", None)
     snap = active() if callable(active) else getattr(env, "_snapshot_path", None)
     if getattr(env, "_snapshot_ready", False) and isinstance(snap, str):
@@ -421,8 +421,7 @@ def home_deletion_block(
     run_env = _effective_local_run_env(env, background=background)
     try:
         guard_cwd = _resolve_command_cwd(
-            workdir=workdir, default_cwd=getattr(env, "cwd", None) or cwd,
-            session_key=session_key, env_type=env_type,
+            workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
         )
     except Exception:
         guard_cwd = cwd

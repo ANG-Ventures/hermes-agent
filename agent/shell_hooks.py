@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -671,7 +671,11 @@ def _terminal_session_cwd(kwargs: Dict[str, Any]) -> Optional[str]:
     if terminal_tool is None:
         return None
     from tools.approval_context import get_current_session_key
-    return terminal_tool.get_session_cwd(get_current_session_key(default="") or kwargs.get("task_id") or "")
+    session_key = get_current_session_key(default="") or kwargs.get("task_id") or ""
+    # In the shell the call runs in: a delegated child's own cwd record, not its parent's (t_09df9eb7).
+    scope = getattr(terminal_tool, "call_shell_scope", None)
+    with scope(kwargs.get("task_id"), session_key) if scope else nullcontext():
+        return terminal_tool.get_session_cwd(session_key)
 
 
 def _terminal_session_git_env(kwargs: Dict[str, Any]) -> Optional[Dict[str, bool]]:

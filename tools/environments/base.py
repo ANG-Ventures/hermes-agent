@@ -400,9 +400,15 @@ class BaseEnvironment(ABC):
         return f"{base}-{hashlib.sha256(key.encode()).hexdigest()[:12]}.sh"
 
     def _active_snapshot_path(self) -> str:
-        """Snapshot the next command sources and re-dumps: the active :func:`shell_scope`'s own
-        file, else this environment's. Readers modelling the command's env must use this."""
-        return self._scoped_snapshot_path(current_shell_scope_key())
+        """Snapshot the next command will source, as ``_wrap_command`` picks it: the active
+        :func:`shell_scope`'s own file, else (first command, not seeded yet) the seed scope's, else
+        this environment's. Existence is checked on THIS host, so only local readers may use it."""
+        scope = _shell_scope.get()
+        if scope:
+            for path in (self._scoped_snapshot_path(scope[0]), self._scoped_snapshot_path(scope[1])):
+                if os.path.exists(path):
+                    return path
+        return self._snapshot_path
 
     def init_session(self):
         """Capture the login shell environment into the snapshot file (once, after construction).
@@ -663,7 +669,8 @@ class BaseEnvironment(ABC):
             result["git_env_seq"] = _split_git_seq(output, self._cwd_marker)
         cwd_path, cleaned = split
         if cwd_path:
-            self.cwd = cwd_path
+            if _shell_scope.get() is None:  # a delegated child's cd is its own, never the shared field
+                self.cwd = cwd_path
             result["cwd_observed"] = True
             result["cwd"] = cwd_path
         result["output"] = cleaned

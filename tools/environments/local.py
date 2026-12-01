@@ -1087,10 +1087,13 @@ class LocalEnvironment(BaseEnvironment):
         command did not observe, so ``cwd_observed`` is dropped."""
         prev_cwd = self.cwd
         super()._extract_cwd_from_output(result)
-        if self.cwd != prev_cwd:
-            normalized = _msys_to_windows_path(self.cwd)
+        # Read the result, not self.cwd: under a delegated child's shell scope the base leaves self.cwd alone.
+        observed = result.get("cwd") if result.get("cwd_observed") else None
+        if observed and observed != prev_cwd:
+            normalized = _msys_to_windows_path(observed)
             if normalized and os.path.isdir(normalized):
-                self.cwd = normalized
+                if self.cwd == observed:
+                    self.cwd = normalized
                 result["cwd"] = normalized
             else:
                 self.cwd = prev_cwd
