@@ -5544,11 +5544,12 @@ def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         from hermes_cli import kanban_headroom as _kh_job
         _job = _kh_job.job_for_row(conn, row, affinity_targets=_targets)
     # A body naming Studio-only resources lands only on a host
-    # whose caps cover them (t_aea826a9); never widen ``_only``.
+    # whose caps cover them (t_aea826a9); never widen ``_only``. A host the
+    # probe could not reach covers nothing this tick (t_8c6e92c4).
     _need_hosts = _kwp_take.needs_allowed_hosts(
         row["body"], plan.config,
         honor_declared=caps is not None and not caps.legacy_body,
-        prose_advisory=_prose_on(plan, caps))
+        prose_advisory=_prose_on(plan, caps), absent=_kwp_take.absent_hosts(plan))
     if _need_hosts is not None:
         _only = _need_hosts if _only is None else tuple(
             h for h in _only if h.lower() in {n.lower() for n in _need_hosts})
@@ -5641,7 +5642,8 @@ def _prose_advisories(row, plan, verdict, prose_on: bool, legacy_body: bool) -> 
         if m:
             out.append({"source": "body", "rule": "studio_body", "capability": "browser-session",
                         "evidence": m.group(0)})
-    if _kwp.needs_allowed_hosts(body, plan.config, honor_declared=not legacy_body) == ():
+    if _kwp.needs_allowed_hosts(body, plan.config, honor_declared=not legacy_body,
+                                absent=_kwp.absent_hosts(plan)) == ():
         for need, ev in sorted(_kwp.card_need_evidence(body).items()):
             out.append({"source": "body", "rule": _kwp.STUDIO_NEEDS_RULE, "need": need, "evidence": ev})
     if verdict is not None:
