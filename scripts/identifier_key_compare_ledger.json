@@ -482,11 +482,6 @@
    "why": "prefilter on PROSE/JSON (no identifier key in the pattern; literal contains no _ or % wildcard that could widen it); every matched row is re-parsed and checked exactly in Python.",
    "where": "hermes_cli/kanban_resources.py:303 release_finished"
   },
-  "hermes_cli/kanban_terminal_pending.py::_land_requests::fold::repo::key = (str(req.get(\"repo\") or \"\").lower(), str(req.get(\"pr\")))": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded repo (or (repo, number) tuple) IS the canonical key; byte-exact would split one repo/PR in two.",
-   "where": "hermes_cli/kanban_terminal_pending.py:177 _land_requests"
-  },
   "hermes_cli/kanban_terminal_pending.py::approve_head::fold::head_sha::head = str(record.get(\"head_sha\") or \"\").strip().lower()": {
    "verdict": "kept",
    "why": "a hex digest's case is notation, not identity: the folded head is validated against ^[0-9a-f]{7,40}$ and compared to git/GitHub SHAs, which are lower-case hex.",
