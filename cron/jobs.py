@@ -5173,6 +5173,12 @@ def note_fire_forward_failure(job_id: str, detail: str) -> bool:
 _DEFERRED_EXIT_RE = re.compile(r"^Script exited with code 76\b")
 
 
+def is_deferred_exit(error: Optional[str]) -> bool:
+    """True when *error* is the script runner's rc 76 (house DEFERRED: the job did not run).
+    One rule for the run record (last_status "deferred") and the failure pager (no page)."""
+    return bool(_DEFERRED_EXIT_RE.match(error or ""))
+
+
 def _record_run_outcome(
     job: Dict[str, Any], success: bool, error: Optional[str], delivery_error: Optional[str],
     status: Optional[str], now: str,
@@ -5186,7 +5192,7 @@ def _record_run_outcome(
     # rc 76 is the house DEFERRED exit (hermes-home scripts/lib/cron_exit_contract.py DEFERRED_RC:
     # host in its other OS / outside its window). The job did not run, so it is neither a failure nor a
     # success: last_status "deferred", failure_streak left where it was (t_5c58441f).
-    deferred = not success and status is None and bool(_DEFERRED_EXIT_RE.match(error or ""))
+    deferred = not success and status is None and is_deferred_exit(error)
     # Consecutive failures carrying the IDENTICAL error string — read (before this write) by
     # the scheduler's repeated-error page gate, which pages a stuck no_agent job once instead
     # of per tick (t_04822736). Any success or changed error resets.
