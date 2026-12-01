@@ -1500,6 +1500,13 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             "hermes_cli.model_cost_guard.expensive_model_warning",
             lambda *_args, **_kwargs: None,
         )
+        # Pinned listings (same hazard as TestDenormalizeProviderSwitch, #636): no live
+        # OpenRouter catalog, /v1/models probe or models.dev read.
+        ids = ["moonshotai/kimi-k2.6", "openai/gpt-5.5"]
+        monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models",
+                            lambda *a, **k: [(mid, "") for mid in ids])
+        monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda *a, **k: list(ids))
+        monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda *a, **k: {})
         from hermes_cli.config import load_config, save_config
         cfg = load_config()
         cfg["model"] = {"provider": "openrouter", "default": "openai/gpt-5.5"}
