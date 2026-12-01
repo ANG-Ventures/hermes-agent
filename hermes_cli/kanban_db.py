@@ -11631,8 +11631,8 @@ _UNRESOLVED = object()
 
 def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> list:
     """Forge L0 section 2.3 (a), card PRE t_7ff229a7: run hermes-home ``scripts/lib/landable.py check`` on each
-    of the card's OWN open fleet PRs before the open-PR route, so the worker hears what fleet-merge would refuse at
-    land in its own run. -> ``[(repo#n, refusal text)]`` for each PR the verifier refused (rc 1).
+    of the card's OWN open fleet PRs before the open-PR route, so the worker hears what the landing checks would
+    refuse at land in its own run. -> ``[(repo#n, refusal text)]`` for each PR the verifier refused (rc 1).
 
     The policy lives in hermes-home (one copy, the lander's own predicates); this only calls it. Kill switch:
     ``<hermes root>/config/landing-policy.json`` ``"pre_pr": "on"|"off"`` (missing = off): off = no subprocess,
@@ -12286,7 +12286,7 @@ def complete_task(
                                   {"prs": [pr for pr, _ in refusals]})
                 raise NotLandableError(task_id, refusals)
         # No-op handback (t_f716021d), decided BEFORE the freshness gate so a completion
-        # that will bounce never arms fleet-merge on the head the reviewer sent back
+        # that will bounce never arms the head the reviewer sent back
         # (Prism 6dc02dcaa12e, r2).
         no_new = None
         if (still_open and expected_run_id is not None and candidate.status == 'running'
@@ -12296,7 +12296,7 @@ def complete_task(
         if still_open:
             # Handoff freshness gate (t_14b81673): refuse a DRAFT (raises
             # DraftPrError, nothing mutated), update a stale head, arm a green
-            # non-milestone PR through fleet-merge.sh.
+            # non-milestone PR (the fleet-merge.sh arm went with the lander).
             from hermes_cli import kanban_pr_freshness as _fresh
             # Arm only the card's OWN handoff PR(s), never a PR the prose
             # merely mentions (FleetReview #1234 finding).
@@ -12381,7 +12381,7 @@ def complete_task(
             if no_new is None and still_open and may_arm:
                 # The voided verdict routes to review like any handback, so arm it as one: the gate
                 # ran with arming off for the verdict (Prism 188c162a38e9). A PR the gate just
-                # update-branched is left to fleet-merge once its fresh CI is green, as in check().
+                # update-branched is left to land once its fresh CI is green, as in check().
                 gated = freshness.get("prs") or {}
                 # A PR flipped ready this handoff is not re-armed either (t_c1ee61ae): its CI
                 # starts on the ready event, its draft-skipped check-runs read green.

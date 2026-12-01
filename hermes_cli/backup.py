@@ -244,8 +244,8 @@ _EXCLUDED_ROOT_FILE_PATH_GLOBS = (
 
 # 2026-10-26 (t_87fd92a8, Prism cc81fb1d8a06): one <ulid>.done.json + <ulid>.result.json pair per land request
 # (26 k files). A done pair is NOT always history: a result whose status is ARMED/QUEUED is a live auto-merge
-# intent, and readers decide current state from the pair files themselves, not from state/merge-ledger.jsonl:
-# kanban_terminal_pending (6 h, extends an approved card's claim), apollo-land-autopilot re-arm (72 h),
+# intent, and readers decided current state from the pair files themselves, not from state/merge-ledger.jsonl:
+# kanban_terminal_pending (6 h; its reader is deleted, t_94cefba1), apollo-land-autopilot re-arm (72 h),
 # fleet-merge-horizon-watch (72 h), mq_eviction_watch (48 h). So only pairs whose NEWER half is older than every
 # such horizon are pruned, both halves together, and a pair with a half missing or a <ulid>.parked.json (park()
 # finishes the request but it stays live until .unparked.json) is kept. Queue files are never pruned.

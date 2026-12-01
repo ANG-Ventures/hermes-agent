@@ -54,7 +54,6 @@ from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
 from hermes_cli.kanban_handback_head import StaleHandbackHeadError
 from hermes_cli.kanban_identity import safe_comment_provenance
-from hermes_cli.kanban_held_repo import fmt_held_repo, held_repo
 from hermes_constants import get_default_hermes_root
 
 
@@ -1568,7 +1567,6 @@ def _cmd_show(args: argparse.Namespace) -> int:
         except kar.ArchiveUnreadable as exc:  # said out loud, never an empty PR list (t_589fb988)
             pr_card_map = {"error": str(exc)}
 
-    held = held_repo([c.body for c in comments]) if task.status in ("review", "blocked", "ready") else None
     from hermes_cli import kanban_show_suppressed as kss
 
     if want_json:
@@ -1579,7 +1577,6 @@ def _cmd_show(args: argparse.Namespace) -> int:
             "latest_summary": latest_summary,
             "diagnostics": [d.to_dict() for d in diagnostics],
             "workspace_refusal": refusal,
-            "held_repo": held,
             "parents": parents, "children": children,
             "pr_cards": pr_card_map,
             "parent_links": [{"id": pid, "kind": kind} for pid, kind in parent_links],
@@ -1613,8 +1610,6 @@ def _cmd_show(args: argparse.Namespace) -> int:
     guard_line = _fmt_current_respawn_guard(task.status, events)
     if guard_line:
         field("guard", guard_line)
-    if held:
-        field("held", fmt_held_repo(held))
     field("assignee", task.assignee or "-")
     if task.priority:
         field("priority", task.priority)

@@ -97,7 +97,7 @@ SCHEMA_VERSION = 2
 THEMIS_PROFILE = "themis"
 THEMIS_AUTHOR = "themis"
 # P1-P2 board prefix. It is never ``review_coverage:``, so no v1 consumer
-# (human_review, land_request, review_honesty) reads a shadow record.
+# (human_review, review_honesty; land_request went with the lander) reads a shadow record.
 THEMIS_BOARD_PREFIX = "themis:"
 THEMIS_STAGE_KIND = "stage"
 
