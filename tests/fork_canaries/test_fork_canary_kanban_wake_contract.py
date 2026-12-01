@@ -405,17 +405,18 @@ HEAD_TP = "3806e0d8a3f043f550f0d5858e89926f5cd5129b"
 
 
 def _approved_and_landing(env, tid, *, land=True):
-    """An operator APPROVE at HEAD_TP on the card and (``land``) an open land request for it at that head."""
+    """An operator APPROVE at HEAD_TP on the card and (``land``) an open land intent for it at that head."""
     for pr in (2115, 2116, 2117):   # green: the handback itself is not what these rows count
         env["health"][(REPO, pr)] = {"state": "open", "mergeable_state": "clean", "failing": [], "head": HEAD_TP}
     rec = {"verdict": "APPROVE", "head_sha": HEAD_TP, "reviewer": "human:apollo", "findings": 0, "items": []}
     with kb.connect_closing() as conn:
         kb.add_comment(conn, tid, "default", "review_coverage: " + json.dumps(rec))
-    if land:
-        d = kb.kanban_home() / "var" / "land-requests"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "01CANARYW15.json").write_text(json.dumps(
-            {"ulid": "01CANARYW15", "repo": REPO, "pr": 2115, "review_head_sha": HEAD_TP, "card": tid}))
+    if land:   # no live writer of a land intent since the retired lander (t_94cefba1): stand in for the reader
+        from hermes_cli import kanban_terminal_pending as tp
+        intent = {"source": "canary", "id": "01CANARYW15", "repo": REPO, "pr": 2115, "head": HEAD_TP,
+                  "state": "pending"}
+        env["monkeypatch"].setattr(tp, "land_intent",
+                                   lambda task_id, head: intent if (task_id, head) == (tid, HEAD_TP) else None)
 
 
 def _gave_up(tid):

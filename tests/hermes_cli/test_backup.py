@@ -562,9 +562,9 @@ class TestIterBackupFiles:
 
     def test_land_request_pairs_kept_while_a_live_reader_can_need_them(self, tmp_path):
         """Prism cc81fb1d8a06: an ARMED/QUEUED <ulid>.result.json + <ulid>.done.json pair is a live auto-merge intent
-        that kanban_terminal_pending reads for 6 h (and land-autopilot / merge-horizon for 72 h); a restore that drops
-        it reclaims the approved card. Only pairs older than every reader's horizon are pruned, both halves together;
-        a half-pair, a still-parked request and the queue files always ride."""
+        that land-autopilot / merge-horizon read for 72 h (kanban_terminal_pending's 6 h reader is deleted,
+        t_94cefba1). Only pairs older than every reader's horizon are pruned, both halves together; a half-pair, a
+        still-parked request and the queue files always ride."""
         import time as _t
         from hermes_cli import backup as B
         root = tmp_path / ".hermes"
@@ -602,16 +602,6 @@ class TestIterBackupFiles:
         assert not {lr + n for n in ("OLD.done.json", "OLD.result.json",
                                      "UNPARK.done.json", "UNPARK.result.json")} & got, got
 
-        # the restored pair is what the claim sweep reads: it still recognizes the live ARMED intent
-        from hermes_cli.kanban_terminal_pending import _land_requests
-        restored = tmp_path / "restored"
-        for rel in got:
-            dst = restored / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes((root / rel).read_bytes())
-            os.utime(dst, ((root / rel).stat().st_mtime,) * 2)
-        hit = _land_requests(restored, "t_x", "abc1234", now)
-        assert hit and hit["state"] == "armed", hit
 
     def test_skip_worktree_and_assume_unchanged_files_are_never_clean(self, tmp_path):
         """Prism a5c80df2341e on #2299: `git diff HEAD` does not report edits to files flagged skip-worktree (S) or
