@@ -4094,12 +4094,15 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
         workspace = Path(path).expanduser().resolve(strict=True)
         if not workspace.is_dir():
             raise SurvivorUnavailable("survivor_unavailable: deletion target is not a directory")
-        if not board and worktree_root is None and next(workspace.iterdir(), None) is None:
-            # An EMPTY tree holds no bytes a survivor could vouch for, so no
-            # survivor claim is needed to remove it. This is the Studio-side
-            # stub of a card that ran on a pool host (its tree lives on that
-            # host): all 55 survivor-held removals of 11-30/12-01 were such
-            # stubs (t_e3b062bf). rmdir, not rmtree: it refuses with
+        if (not board and worktree_root is None and conn is not None
+                and next(workspace.iterdir(), None) is None and not _state(conn, task_id)[0]):
+            # An EMPTY tree that never recorded a repository (bases {}) holds
+            # no bytes a survivor could vouch for, so no survivor claim is
+            # needed to remove it. This is the Studio-side stub of a card that
+            # ran on a pool host (its tree lives on that host): all 55
+            # survivor-held removals of 11-30/12-01 were such stubs, bases {}
+            # (t_e3b062bf). A recorded repository that vanished still goes
+            # through the proof below. rmdir, not rmtree: it refuses with
             # ENOTEMPTY if an entry appeared since the read, and that falls
             # through to the full proof below.
             try:
