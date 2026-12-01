@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextvars
+import errno
 import fnmatch
 import hashlib
 import itertools
@@ -1188,6 +1189,27 @@ def _state(conn, task_id):
         (task_id,),
     ).fetchone()
     return (json.loads(row[0]), row[1], json.loads(row[2]) if row[2] else None) if row else ({}, None, None)
+
+
+def _no_repository_recorded(conn, task_id):
+    """True only for a well-formed row whose ``bases`` is exactly ``{}`` (or no row).
+
+    Never raises: a malformed row (bad JSON, a non-dict baseline such as ``null``
+    or ``[]``) returns False, so the caller falls through to ``preserve()`` and
+    its specific repair hold (Prism 02122c7c3003, t_e3b062bf).
+    """
+    row = conn.execute(
+        "SELECT bases, survivor FROM task_workspace_survivors WHERE task_id = ?", (task_id,),
+    ).fetchone()
+    if row is None:
+        return True
+    try:
+        bases = json.loads(row[0])
+        if row[1]:
+            json.loads(row[1])
+    except (TypeError, ValueError):
+        return False
+    return isinstance(bases, dict) and not bases
 
 
 def record_baseline(conn, task_id, workspace, *, run_id=None):
@@ -4093,6 +4115,23 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
         workspace = Path(path).expanduser().resolve(strict=True)
         if not workspace.is_dir():
             raise SurvivorUnavailable("survivor_unavailable: deletion target is not a directory")
+        if (not board and worktree_root is None and conn is not None
+                and next(workspace.iterdir(), None) is None and _no_repository_recorded(conn, task_id)):
+            # An EMPTY tree that never recorded a repository (bases {}) holds
+            # no bytes a survivor could vouch for, so no survivor claim is
+            # needed to remove it. This is the Studio-side stub of a card that
+            # ran on a pool host (its tree lives on that host): all 55
+            # survivor-held removals of 11-30/12-01 were such stubs, bases {}
+            # (t_e3b062bf). A recorded repository that vanished still goes
+            # through the proof below. rmdir, not rmtree: it refuses with
+            # ENOTEMPTY if an entry appeared since the read, and that falls
+            # through to the full proof below.
+            try:
+                os.rmdir(workspace)
+                return True
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY:
+                    raise
         if board:
             if any(p.exists() and any(p.iterdir()) for p in
                    (workspace / "workspaces", workspace / "attachments")) or _repos(workspace):

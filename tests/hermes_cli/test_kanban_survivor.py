@@ -210,6 +210,52 @@ def test_deleter_missing_target_is_held(board, tmp_path, target):
     assert any(e.kind == "workspace_held" for e in kb.list_events(board, tid))
 
 
+_UNBOUND_ROOT_SURVIVOR = json.dumps({"kind": "ref", "refs": [{
+    "remote": "https://github.com/o/r.git", "branch": "refs/pull/1/head", "sha": "a" * 40,
+    "pr": "o/r#1", "state": "MERGED", "external": True, "unbound": True, "repository": "."}]})
+
+
+@pytest.mark.parametrize("loose", [False, True])
+def test_empty_stub_of_unbound_completion_is_removed(board, loose):
+    """t_e3b062bf: the live row shape behind 49/55 held removals (unbound PR keyed `.`, bases {}).
+
+    The Studio-side directory of a pool-host card is an empty stub: nothing in
+    it can be lost, so it goes. One loose file keeps the original hold."""
+    from hermes_cli.kanban_survivor import remove_workspace_dir
+    tid = kb.create_task(board, title="pool-host card")
+    ws = kbw.resolve_workspace(kb.get_task(board, tid))
+    ws.mkdir(parents=True, exist_ok=True)
+    if loose:
+        (ws / "pr-body.md").write_text("notes\n")
+    board.execute("INSERT INTO task_workspace_survivors(task_id, bases, survivor) VALUES (?, '{}', ?)",
+                  (tid, _UNBOUND_ROOT_SURVIVOR))
+    board.commit()
+    assert remove_workspace_dir(board, tid, ws) is (not loose)
+    assert ws.exists() is loose
+    held = board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id=?", (tid,)).fetchone()[0]
+    assert (held is not None) is loose
+    if loose:
+        assert "vouched for only by an unbound operator survivor" in held
+
+
+@pytest.mark.parametrize("bases,survivor", [
+    ("null", _UNBOUND_ROOT_SURVIVOR), ("[]", _UNBOUND_ROOT_SURVIVOR),
+    ("{}", "{not json"), ('{"repo": "' + "a" * 40 + '"}', "{not json")])
+def test_empty_stub_with_malformed_row_keeps_the_hold(board, bases, survivor):
+    """Prism 02122c7c3003: a malformed row never takes the empty-dir shortcut."""
+    from hermes_cli.kanban_survivor import remove_workspace_dir
+    tid = kb.create_task(board, title="pool-host card")
+    ws = kbw.resolve_workspace(kb.get_task(board, tid))
+    ws.mkdir(parents=True, exist_ok=True)
+    board.execute("INSERT INTO task_workspace_survivors(task_id, bases, survivor) VALUES (?, ?, ?)",
+                  (tid, bases, survivor))
+    board.commit()
+    assert remove_workspace_dir(board, tid, ws) is False
+    assert ws.exists()
+    held = board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id=?", (tid,)).fetchone()[0]
+    assert "recorded survivor state is malformed" in held
+
+
 def test_deleter_git_failure_is_held(board):
     from hermes_cli.kanban_survivor import remove_workspace_dir
     tid, ws, repo = fixture_repo(board)
