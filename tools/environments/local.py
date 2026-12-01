@@ -1102,10 +1102,11 @@ class LocalEnvironment(BaseEnvironment):
         (``snap.tmp.<bashpid>``) a failed/interrupted mv could leave behind."""
         # See #38249.
         import glob
+        snaps = (self._snapshot_path, *getattr(self, "_scoped_snapshot_paths", ()))  # + delegated children's
         try:
-            stale = glob.glob(f"{self._snapshot_path}.tmp.*")
+            stale = [t for snap in snaps for t in glob.glob(f"{snap}.tmp.*")]
         except Exception:
             stale = []
-        for f in (self._snapshot_path, self._cwd_file, *stale):
+        for f in (*snaps, self._cwd_file, *stale):
             with contextlib.suppress(OSError):
                 os.unlink(f)

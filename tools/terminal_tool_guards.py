@@ -379,7 +379,9 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
         logger.debug("home deletion guard: run env build failed; using process env", exc_info=True)
         run_env = dict(os.environ)
         run_env.update(overlay)
-    snap = getattr(env, "_snapshot_path", None)
+    # The snapshot THIS command sources: a delegated child's own under its shell scope (t_09df9eb7).
+    active = getattr(env, "_active_snapshot_path", None)
+    snap = active() if callable(active) else getattr(env, "_snapshot_path", None)
     if getattr(env, "_snapshot_ready", False) and isinstance(snap, str):
         from agent.home_deletion_guard import snapshot_exports
         try:

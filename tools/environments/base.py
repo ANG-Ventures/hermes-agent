@@ -7,6 +7,9 @@ or a temp file (local). Cohesive pieces live in sibling modules (``base_output``
 ``base_session_env``, ``base_wait``, ``path_utils``).
 """
 
+import contextlib
+import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -35,6 +38,30 @@ from tools.environments.base_wait import _WaitTrace
 from utils import env_var_enabled
 
 logger = logging.getLogger(__name__)
+
+# Shell scope of the command being run: ``(key, seed_key)`` for a delegated child that shares its
+# parent's environment, else None. One environment serves the parent and every delegate_task child
+# of a session (#16177), so its single snapshot made one sibling's ``export``/``unset`` part of every
+# other sibling's next command (t_09df9eb7). Under a scope the wrapper sources and re-dumps a
+# per-key snapshot instead, seeded on first use from ``seed_key``'s snapshot (None = the env's own).
+_shell_scope: contextvars.ContextVar = contextvars.ContextVar("hermes_shell_scope", default=None)
+
+
+@contextlib.contextmanager
+def shell_scope(key: str | None, seed_key: str | None = None):
+    """Run every ``execute`` inside the block with *key*'s own shell state (no-op for None)."""
+    token = _shell_scope.set((key, seed_key) if key else None)
+    try:
+        yield
+    finally:
+        _shell_scope.reset(token)
+
+
+def current_shell_scope_key() -> str | None:
+    """Key of the active :func:`shell_scope`, or None."""
+    scope = _shell_scope.get()
+    return scope[0] if scope else None
+
 
 # Opt-in debug tracing for the interrupt/activity/poll machinery
 # (HERMES_DEBUG_INTERRUPT=1). Off by default to avoid flooding gateway logs.
@@ -354,15 +381,28 @@ class BaseEnvironment(ABC):
             logger.debug("Could not refresh profile-scoped snapshot exclusions", exc_info=True)
         return tuple(sorted(self._snapshot_passthrough_names))
 
-    def _snapshot_script_kwargs(self, cwd: str) -> dict:
+    def _snapshot_script_kwargs(self, cwd: str, snapshot_path: str | None = None) -> dict:
         """Quoting inputs shared by the bootstrap and per-command wrapper scripts.
         ``_quote_cwd_for_cd`` / ``_quote_shell_path`` (not bare shlex.quote) let the Windows
         subclass rewrite ``C:\\...`` to ``/c/...`` so ``cd`` resolves and MSYS doesn't choke."""
+        snap = snapshot_path or self._snapshot_path
         return dict(
             quoted_cwd=self._quote_cwd_for_cd(cwd),
-            quoted_snap=self._quote_shell_path(self._snapshot_path),
-            snap_tmp_template=self._quote_shell_path(self._snapshot_path + _SNAP_TMP_SUFFIX),
+            quoted_snap=self._quote_shell_path(snap),
+            snap_tmp_template=self._quote_shell_path(snap + _SNAP_TMP_SUFFIX),
             cwd_marker=self._cwd_marker)
+
+    def _scoped_snapshot_path(self, key: str | None) -> str:
+        """Snapshot file of shell scope *key* (None = this environment's own snapshot)."""
+        if not key:
+            return self._snapshot_path
+        base = self._snapshot_path[:-3] if self._snapshot_path.endswith(".sh") else self._snapshot_path
+        return f"{base}-{hashlib.sha256(key.encode()).hexdigest()[:12]}.sh"
+
+    def _active_snapshot_path(self) -> str:
+        """Snapshot the next command sources and re-dumps: the active :func:`shell_scope`'s own
+        file, else this environment's. Readers modelling the command's env must use this."""
+        return self._scoped_snapshot_path(current_shell_scope_key())
 
     def init_session(self):
         """Capture the login shell environment into the snapshot file (once, after construction).
@@ -424,12 +464,23 @@ class BaseEnvironment(ABC):
         return shlex.quote(path)
 
     def _wrap_command(self, command: str, cwd: str) -> str:
-        """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers."""
-        return _wrap_command_script(
+        """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers.
+        Under a :func:`shell_scope` the scope's own snapshot is used, copied on first use from
+        the seed scope's snapshot (falling back to this environment's own)."""
+        scope = _shell_scope.get()
+        snap = self._scoped_snapshot_path(scope[0] if scope else None)
+        script = _wrap_command_script(
             command,
             passthrough_names=self._snapshot_excluded_passthrough_names(),
             snapshot_ready=self._snapshot_ready,
-            **self._snapshot_script_kwargs(cwd))
+            **self._snapshot_script_kwargs(cwd, snap))
+        if not (scope and self._snapshot_ready):
+            return script
+        self.__dict__.setdefault("_scoped_snapshot_paths", set()).add(snap)  # for cleanup()
+        quoted = self._quote_shell_path(snap)
+        seeds = dict.fromkeys((self._scoped_snapshot_path(scope[1]), self._snapshot_path))
+        copies = " || ".join(f"cp -p -- {self._quote_shell_path(s)} {quoted}" for s in seeds)
+        return f"[ -e {quoted} ] || {{ {copies}; }} >/dev/null 2>&1 || true\n{script}"
 
     @staticmethod
     def _embed_stdin_heredoc(command: str, stdin_data: str) -> str:

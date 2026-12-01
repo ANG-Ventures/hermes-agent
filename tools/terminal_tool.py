@@ -329,7 +329,10 @@ def _cwd_record_key(session_key: Optional[str]) -> str:
     remote workspace but inherits the parent's approval session key, so while its lease is bound every read
     and write goes to the lease's own key; otherwise sibling children share one record (live t_30537365)."""
     from tools.delegate_pool_placement import bound_env_key
-    return _qualify_task_key(bound_env_key() or str(session_key or "default"))
+    from tools.environments.base import current_shell_scope_key
+    # A delegated child's terminal call (``_enter_delegate_shell_scope``) keys its own record: in a gateway
+    # every child carries the parent's session key, so a sibling's ``cd`` moved the others (t_09df9eb7).
+    return _qualify_task_key(bound_env_key() or current_shell_scope_key() or str(session_key or "default"))
 
 
 def record_session_cwd(session_key: Optional[str], cwd: Optional[str]) -> None:
@@ -524,6 +527,27 @@ def register_container_alias(child_task_id: str, parent_task_id: Optional[str]) 
         return
     with _container_alias_lock:
         _container_aliases[child_task_id] = str(parent_task_id or "default")
+
+
+def _enter_delegate_shell_scope(task_id: Optional[str], session_key: str):
+    """Give a delegate_task child its own shell state for this call; returns the scope token or None.
+
+    Children share the parent's environment (alias / ``session:<key>`` / ``"default"``), so they shared
+    its one snapshot (exports) and, under a session key, one cwd record: a sibling's ``export`` or ``cd``
+    became the others' (t_09df9eb7). The scope keys both by the child's task id. The child starts from
+    what it read before: its parent's snapshot and the cwd record it used to share."""
+    from tools.environments.base import _shell_scope
+
+    with _container_alias_lock:
+        parent = _container_aliases.get(task_id) if task_id else None
+        seed = parent if parent in _container_aliases else None  # a grandchild starts from its parent child
+    if parent is None:
+        return None
+    inherited = get_session_cwd(session_key)  # read outside the scope: the record the child shared
+    token = _shell_scope.set((task_id, seed))
+    if get_session_cwd(task_id) is None:
+        record_session_cwd(task_id, inherited)
+    return token
 
 
 def _resolve_container_alias(task_id: str) -> str:
@@ -1691,7 +1715,7 @@ def terminal_tool(
     children (kept in a separate env cache from the configured backend).
     """
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
-    plan = None
+    plan = scope_token = None
     try:
         plan = _plan_execution(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
@@ -1705,6 +1729,7 @@ def terminal_tool(
         from tools.approval import get_current_session_key
 
         session_key = get_current_session_key(default="") or (task_id or "")
+        scope_token = _enter_delegate_shell_scope(task_id, session_key)
 
         # The supervised-gateway identity probe ends in a kernel process query
         # (psutil create_time) that has wedged for the better part of an hour on
@@ -1780,6 +1805,10 @@ def terminal_tool(
         return _metered(None if _host_local else plan, _degraded_result(e, task_id), error_class="tool_error")
     except Exception as e:
         return _metered(None if _host_local else plan, _fatal_error_json(e), error_class="exception")
+    finally:
+        if scope_token is not None:
+            from tools.environments.base import _shell_scope
+            _shell_scope.reset(scope_token)
 
 
 def check_terminal_requirements() -> bool:
