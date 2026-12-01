@@ -56,7 +56,7 @@ from typing import Iterable, Optional, Sequence
 
 _log = logging.getLogger(__name__)
 
-MAX_BEHIND = 20  # same number as fleet-merge.sh FLEET_MERGE_STALE_BASE_MAX
+MAX_BEHIND = 20  # the retired lander's FLEET_MERGE_STALE_BASE_MAX (fleet-merge.sh is deleted)
 _FETCH_TIMEOUT_S = 30
 _GIT_TIMEOUT_S = 30
 _SCRUB_ENV = (

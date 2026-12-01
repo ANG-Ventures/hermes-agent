@@ -35,8 +35,8 @@ The rule: a PR has at most ONE running card.
   (CLI ``--force "<reason>"``), ledgered as a ``pr_owner_forced`` event. The
   spawn guard's override is to reclaim the owner (``kanban reclaim``, audited
   by its ``reclaimed`` event). This covers both minters
-  (kanban-review-merge-pass and fleet-merge-horizon-watch) without changing
-  their scripts. A refused create exits non-zero with the owner named.
+  (kanban-review-merge-pass; fleet-merge-horizon-watch was the second until it
+  was deleted with the lander) without changing their scripts. A refused create exits non-zero with the owner named.
 * :func:`pr_cards` lists every card on a PR for ``kanban show``.
 """
 
