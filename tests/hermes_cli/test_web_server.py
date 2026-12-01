@@ -1500,6 +1500,13 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             "hermes_cli.model_cost_guard.expensive_model_warning",
             lambda *_args, **_kwargs: None,
         )
+        # Pinned listings (same hazard as TestDenormalizeProviderSwitch, #636): no live
+        # OpenRouter catalog, /v1/models probe or models.dev read.
+        ids = ["moonshotai/kimi-k2.6", "openai/gpt-5.5"]
+        monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models",
+                            lambda *a, **k: [(mid, "") for mid in ids])
+        monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda *a, **k: list(ids))
+        monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda *a, **k: {})
         from hermes_cli.config import load_config, save_config
         cfg = load_config()
         cfg["model"] = {"provider": "openrouter", "default": "openai/gpt-5.5"}
@@ -3565,6 +3572,19 @@ class TestDenormalizeProviderSwitch:
     """The flat Config-page Model field carries no provider info. When the
     model string changes to one served by a different provider, the saved
     provider must follow it (issue #14058)."""
+
+    # Pinned listing: the live OpenRouter list dropped this id on 2026-12-01 and turned these red.
+    PINNED_OPENROUTER_IDS = ["google/gemini-2.5-flash", "openai/gpt-5.5"]
+
+    @pytest.fixture(autouse=True)
+    def _pinned_listings(self, monkeypatch):
+        """Hermetic: every listing the switch reads is pinned (detection's OpenRouter catalog,
+        the validator's live /v1/models probe, the models.dev registry)."""
+        ids = list(self.PINNED_OPENROUTER_IDS)
+        monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models",
+                            lambda *a, **k: [(mid, "") for mid in ids])
+        monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda *a, **k: list(ids))
+        monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda *a, **k: {})
 
     def test_vendor_slug_switches_off_non_aggregator_provider(self):
         """ollama-local + a vendor/model slug → switch to openrouter and drop
