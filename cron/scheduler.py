@@ -960,7 +960,7 @@ def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | No
 
 from cron.jobs import (
     LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
-    clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, mark_job_run,
+    clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, is_deferred_exit, mark_job_run,
     get_job, live_fire_claim_owner, resolve_job_ref, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
 from cron.executions import (
     _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
@@ -4326,6 +4326,12 @@ def _compose_run_delivery(
         logger.info(
             "PHASE=cron_restart_kill job=%s: script killed by gateway shutdown — not paged; "
             "re-fires after restart", job.get("name") or job["id"])
+        deliver_content = ""
+    elif is_deferred_exit(err):
+        # rc 76 = house DEFERRED (target host away / in its other OS; nothing ran). Same rule that
+        # records last_status "deferred" (cron/jobs.py, t_5c58441f): no page, no incident (t_59584170).
+        logger.info("PHASE=cron_deferred job=%s: rc 76 deferred — not paged",
+                    job.get("name") or job["id"])
         deliver_content = ""
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
