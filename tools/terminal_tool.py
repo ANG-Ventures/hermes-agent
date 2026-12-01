@@ -1764,7 +1764,7 @@ def terminal_tool(
         # foreground launch uses (t_09df9eb7).
         command_cwd = _resolve_command_cwd(
             workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
-            mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd, env=env,
+            mounted_host=getattr(env, "host_cwd", None) or getattr(plan, "host_cwd", None), env=env,
         )
 
         # The supervised-gateway identity probe ends in a kernel process query
