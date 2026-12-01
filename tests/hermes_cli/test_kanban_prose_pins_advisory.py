@@ -271,3 +271,57 @@ def test_a_capability_block_from_a_pool_host_is_rerouted_to_the_studio():
     assert verdict == ("reroute", kwp.PIN_STUDIO)
     assert 'kind="capability"' in khc.prose_advisory_comment(
         [{"source": "body", "rule": "studio_needs", "need": "vault", "evidence": "vault"}])
+
+
+# -- t_8c6e92c4: a covering host that is away is no candidate -------------------
+# 2026-11-30: t_5acacf87's body said `launchctl kickstart`, the reach matrix gave studio_launchd to mbp-2026 only
+# (Ace's roaming MacBook, off the LAN), so the covering set narrowed the take to that one host and the card waited
+# ~6 h on `unified_admission (mbp-2026: closed:absent ...)` while four pool hosts had room.
+
+def _away_plan(mbp_answers: bool):
+    hosts = [_host("ace-ai", 0), _host("mbp-2026", 1)]
+    cfg = kwp.PoolConfig(hosts=("ace-ai", "mbp-2026"), profiles=("alpha",), pool_hosts=tuple(hosts),
+                         caps={"mbp-2026": frozenset({"studio_launchd"})})
+    p = kwp.plan(hosts, {}, probe=lambda h: None if h.name == "mbp-2026" and not mbp_answers else (1.0, 16),
+                 config=cfg)
+    p.band, p.spill_reason = "spilling", "load"
+    return p
+
+
+def _tick_on(conn, plan):
+    spawned = []
+
+    def spawn(task, workspace, *, board=None, placement=None):
+        spawned.append((task.id, placement.name if placement else None))
+        return 4242
+
+    res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spawn_limit=0, spawn_paused="spilling",
+                            spillover=plan, reconcile_orphans=False)
+    return res, spawned
+
+
+def test_absent_covering_host_does_not_narrow():
+    plan = _away_plan(mbp_answers=False)
+    assert plan.detail["mbp-2026"]["reachable"] is False
+    assert kwp.absent_hosts(plan) == frozenset({"mbp-2026"})
+    assert kwp.needs_allowed_hosts(LAUNCHD, plan.config, prose_advisory=True) == ("mbp-2026",)
+    assert kwp.needs_allowed_hosts(LAUNCHD, plan.config, prose_advisory=True, absent=("MBP-2026",)) is None
+    assert kwp.needs_allowed_hosts(LAUNCHD, plan.config, absent=("mbp-2026",)) == ()
+
+
+def test_card_needing_an_away_hosts_cap_lands_on_a_free_host_in_one_tick(home, monkeypatch):
+    _cfg(monkeypatch)
+    with kb.connect_closing() as conn:
+        tid = _card(conn, LAUNCHD)
+        res, spawned = _tick_on(conn, _away_plan(mbp_answers=False))
+        assert spawned == [(tid, "ace-ai")]
+        assert tid not in (res.placement_waits or {})
+        assert [a["need"] for a in _events(conn, tid, "allocation")[-1]["advisory"]] == ["studio_launchd"]
+
+
+def test_present_covering_host_still_narrows_the_take(home, monkeypatch):
+    _cfg(monkeypatch)
+    with kb.connect_closing() as conn:
+        tid = _card(conn, LAUNCHD)
+        _res, spawned = _tick_on(conn, _away_plan(mbp_answers=True))
+        assert spawned == [(tid, "mbp-2026")]

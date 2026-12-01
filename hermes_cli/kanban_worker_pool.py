@@ -603,7 +603,8 @@ def declares_requirements(body: Optional[str]) -> bool:
 
 def needs_allowed_hosts(body: Optional[str], pool, *,
                         honor_declared: bool = False,
-                        prose_advisory: bool = False) -> Optional[Tuple[str, ...]]:
+                        prose_advisory: bool = False,
+                        absent: Collection[str] = ()) -> Optional[Tuple[str, ...]]:
     """None when the body names no Studio-only resource; else the enabled
     pool hosts whose fresh reach-matrix ``caps`` cover every need (``()`` =
     none: the card runs on the Studio or waits, never spills).
@@ -611,16 +612,27 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
     an explicit ``requires:`` line is judged by that line, not by prose
     (None, t_6d9e7d90). ``prose_advisory`` (t_c82eded0,
     ``kanban.placement.prose_pins_advisory``): a need no pool host covers is
-    advice, never a hold (None); a covering set still narrows the take."""
+    advice, never a hold (None); a covering set still narrows the take.
+    ``absent`` (t_8c6e92c4, :func:`absent_hosts`): hosts this tick's probe
+    could not reach cover nothing, so an away roaming host never narrows the
+    take to itself while present hosts have room."""
     if honor_declared and declares_requirements(body):
         return None
     needs = card_needs(body)
     if not needs:
         return None
     caps = getattr(pool, "caps", None) or {}
+    gone = {a.lower() for a in absent}
     hosts = tuple(h.name for h in (getattr(pool, "pool_hosts", ()) or ())
-                  if needs <= caps.get(h.name.lower(), frozenset()))
+                  if h.name.lower() not in gone and needs <= caps.get(h.name.lower(), frozenset()))
     return None if prose_advisory and not hosts else hosts
+
+
+def absent_hosts(plan) -> frozenset:
+    """Lower-cased pool hosts this plan's probe marked unreachable (``reachable is False``: the
+    ``closed:absent`` / ``pin_host_unreachable`` hosts). Not probed (None) is unknown, never absent."""
+    detail = getattr(plan, "detail", None) or {}
+    return frozenset(n.lower() for n, d in detail.items() if isinstance(d, Mapping) and d.get("reachable") is False)
 
 
 def card_need_evidence(body: Optional[str]) -> Dict[str, str]:
