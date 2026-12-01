@@ -141,3 +141,111 @@ def test_cleanup_removes_child_snapshots():
     assert child_snap != env._snapshot_path and os.path.exists(child_snap)
     env.cleanup()
     assert not os.path.exists(child_snap) and not os.path.exists(env._snapshot_path)
+
+
+# --- Readers that model the shell a call runs in (send-back on #640 @ 556843d33b) -----------------------
+# Each must name the child's own shell, like execution does: the home-deletion guard's exports and cwd,
+# the pre-tool hook's ``session_cwd`` and ``session_git_env``, and the remote background launch's cwd.
+
+
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch):
+    """A disposable Hermes home with a protected root, inside the terminal's start directory."""
+    root = tmp_path / "work" / ".hermes"
+    (root / "runtime").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    return root
+
+
+def _call(task_id: str, command: str) -> dict:
+    return json.loads(tt.terminal_tool(command, task_id=task_id, timeout=30))
+
+
+def test_guard_sees_parent_export_on_childs_first_command(fake_home):
+    """Prism bba74e09a41a: before its first command a child has no snapshot of its own; the wrapper seeds it
+    from the parent's, so the guard must model that one, not none."""
+    _run(PARENT, 'export D="$HERMES_HOME/runtime"')
+    _spawn_child("child-a")
+    result = _call("child-a", 'rm -rf "$D"')
+    assert result.get("blocked_by") == "home_deletion_guard", result
+    assert (fake_home / "runtime").is_dir()
+
+
+def test_childs_cd_does_not_move_the_parents_guard(_isolated_terminal, fake_home, tmp_path):
+    """Prism 0d999f48fa06: with no parent cwd record, a child's ``cd`` must not decide the directory the
+    parent's relative delete is judged against; the parent's command runs in its start directory."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _spawn_child("child-a")
+    _run("child-a", f"cd {elsewhere}")
+    (env,) = tt._active_environments.values()
+    assert env.cwd == str(_isolated_terminal)  # the child's directory stays out of the shared field
+    result = _call(PARENT, "rm -rf .hermes")
+    assert result.get("blocked_by") == "home_deletion_guard", result
+    assert fake_home.is_dir()
+
+
+def test_hook_payload_cwd_is_the_childs_own(_isolated_terminal, tmp_path):
+    """Prism a59939c1e616: the pre-tool hook payload names the directory the child's call starts in."""
+    from agent.shell_hooks import _terminal_session_cwd
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _run(PARENT, "true")
+    _spawn_child("child-a")
+    _run("child-a", f"cd {elsewhere}")
+    assert _terminal_session_cwd({"task_id": "child-a"}) == str(elsewhere)
+    assert _terminal_session_cwd({"task_id": PARENT}) == str(_isolated_terminal)
+
+
+def test_git_record_is_per_shell_and_seeded():
+    """Prism 6a977fed1229: a sibling's later commands must not replace another shell's GIT_* record, and a
+    child that has not run yet reports the record of the shell it will be seeded from."""
+    from agent.shell_hooks import _terminal_session_git_env
+
+    _spawn_child("child-a")
+    _spawn_child("child-b")
+    _run("child-a", "export GIT_DIR=/repo/.git")
+    _run("child-b", "true")
+    _run("child-b", "true")
+    assert _terminal_session_git_env({"task_id": "child-a"}).get("GIT_DIR") is True
+    assert _terminal_session_git_env({"task_id": "child-b"}).get("GIT_DIR") is False
+    _run(PARENT, "export GIT_DIR=/parent/.git")
+    _spawn_child("child-c")
+    assert _terminal_session_git_env({"task_id": "child-c"}).get("GIT_DIR") is True
+    assert _run("child-c", "echo $GIT_DIR") == "/parent/.git"
+
+
+def test_remote_background_launch_gets_the_resolved_cwd():
+    """Prism c37820bbeb8c: ``spawn_via_env`` (docker/ssh/modal background) hands the resolved cwd to
+    ``env.execute``; without it the backend falls back to its shared ``env.cwd``. Unit level: no docker in CI."""
+    from tools.process_registry import ProcessRegistry
+
+    calls = []
+
+    class _Env:
+        cwd = "/shared-last-sibling"
+
+        def get_temp_dir(self):
+            return "/tmp"
+
+        def execute(self, command, **kwargs):
+            calls.append(kwargs)
+            return {"output": "", "returncode": 1}
+
+    ProcessRegistry().spawn_via_env(_Env(), "pwd", cwd="/child-own", task_id="child-a")
+    assert calls and calls[0].get("cwd") == "/child-own"
+
+
+def test_pool_placed_child_keeps_its_own_environment_shell():
+    """Prism 5ae400127ab7: a pool-placed child already has its own environment, so no child scope."""
+    from tools import delegate_pool_placement as dpp
+
+    _spawn_child("child-a")
+    assert tt._delegate_shell_scope("child-a") is not None
+    token = dpp._env_key_var.set("pool:lease-1")
+    try:
+        assert tt._delegate_shell_scope("child-a") is None
+    finally:
+        dpp._env_key_var.reset(token)
