@@ -70,7 +70,7 @@ def test_exhausted_mirrors_name_each_attempted_url(tmp_path, dl_server, monkeypa
     assert not (tmp_path / "absent").exists()
 
 
-@pytest.mark.parametrize("failure", ["503", "tls", "disk", "pause"])
+@pytest.mark.parametrize("failure", ["503", "618", "tls", "disk", "pause"])
 def test_only_availability_failures_can_use_a_mirror(tmp_path, dl_server, monkeypatch, failure):
     import ssl
     from pm import downloader, network
@@ -94,13 +94,14 @@ def test_only_availability_failures_can_use_a_mirror(tmp_path, dl_server, monkey
                 raise PermissionError("local path denied")
             if failure == "pause":
                 dl.pause()
-            if failure == "503":
+            if failure in ("503", "618"):
                 import urllib.error
-                raise urllib.error.HTTPError(request.full_url, 503, "Unavailable", {}, None)
+                # 618 "jwt:expired": GitHub's release-asset CDN on a stale signed redirect.
+                raise urllib.error.HTTPError(request.full_url, int(failure), "Unavailable", {}, None)
         return original(request, **kwargs)
 
     monkeypatch.setattr(downloader._OPENER, "open", open_request)
-    if failure == "503":
+    if failure in ("503", "618"):
         dl.run()
         assert (tmp_path / "tool").read_bytes() == payload
         assert requests.count(url(dl_server, "/primary")) == network._ATTEMPTS

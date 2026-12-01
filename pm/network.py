@@ -16,7 +16,9 @@ from typing import Callable, TypeVar
 _T = TypeVar("_T")
 _ATTEMPTS = 4
 _MAX_DELAY = 30.0
-_HTTP_RETRY = frozenset({408, 429, 500, 502, 503, 504})
+# 618 "jwt:expired": GitHub's release-asset CDN refusing a signed redirect that went
+# stale; a fresh request re-mints it (then the pinned mirror takes over).
+_HTTP_RETRY = frozenset({408, 429, 500, 502, 503, 504, 618})
 _NETWORK_ERRNOS = frozenset({
     errno.ECONNABORTED, errno.ECONNREFUSED, errno.ECONNRESET,
     errno.ENETDOWN, errno.ENETRESET, errno.ENETUNREACH,

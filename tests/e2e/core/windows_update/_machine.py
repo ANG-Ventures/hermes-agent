@@ -519,7 +519,12 @@ class Journey:
 
     def __getitem__(self, name: str) -> Any:
         if name not in self.results:
-            raise RuntimeError(f"journey step {name!r} never ran\n{self.machine.evidence()}")
+            # A step that never ran sits behind a failed prerequisite: carry that step's own
+            # failure (install.ps1's transcript and evidence), not just "never ran".
+            cause = next((f"{k!r} failed first: {v}" for k, v in self.results.items()
+                          if isinstance(v, BaseException)), None)
+            raise RuntimeError(f"journey step {name!r} never ran; "
+                               f"{cause or 'no step failed'}\n{'' if cause else self.machine.evidence()}")
         value = self.results[name]
         if isinstance(value, BaseException):
             raise RuntimeError(f"journey step {name!r} failed: {value}") from value
