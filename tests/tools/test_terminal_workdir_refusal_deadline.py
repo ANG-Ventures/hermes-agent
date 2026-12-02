@@ -60,6 +60,7 @@ def test_hung_workdir_stat_ends_in_bounded_guard_error(_local_terminal, monkeypa
     def _dark_mount(path):  # only the call's workdir is on the dark mount (env setup stats its own cwd)
         if path == str(target):
             time.sleep(5)
+            return False  # the abandoned worker is refused here, never reaching a later test's guard spies
         return real_usable(path)
 
     monkeypatch.setattr(local_env, "_cwd_usable", _dark_mount)
