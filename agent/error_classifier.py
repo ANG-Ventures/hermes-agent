@@ -1018,6 +1018,31 @@ def is_relay_deploy_drain(error: Exception) -> bool:
     return _is_relay_deploy_drain(error, _extract_error_body(error))
 
 
+# The lane door's hop name in ``x-relay-error-hop`` / ``relay_error_hop`` (claude-pool front).
+RELAY_DOOR_HOP = "front"
+
+
+def front_hop_cause(headers: Any, body: Any) -> Optional[str]:
+    """The lane door's stated cause when the response names the ``front`` hop, else None.
+
+    Header first (``x-relay-error-hop`` / ``x-relay-error-cause``), then the body fields at the
+    top level or inside ``error``, then a bare string ``error`` value. ``""`` = front hop with no
+    cause. Verbatim (unbounded): renderers bound it. Never raises."""
+    try:
+        h = {str(k).lower(): v for k, v in (headers.items() if hasattr(headers, "items") else ())}
+        b = body if isinstance(body, dict) else {}
+        inner = b.get("error") if isinstance(b.get("error"), dict) else {}
+        hop = h.get("x-relay-error-hop") or b.get("relay_error_hop") or inner.get("relay_error_hop")
+        if not isinstance(hop, str) or hop.strip().lower() != RELAY_DOOR_HOP:
+            return None
+        why = (h.get("x-relay-error-cause") or b.get("relay_error_cause")
+               or inner.get("relay_error_cause")
+               or (b.get("error") if isinstance(b.get("error"), str) else None))
+        return why.strip() if isinstance(why, str) else ""
+    except Exception:
+        return None
+
+
 def _relay_verdict(c: _Ctx) -> Optional[Verdict]:
     """Relay-stated outcomes (claude pool relays, fallback spec D2 Phase 1b) that beat status and text.
 
