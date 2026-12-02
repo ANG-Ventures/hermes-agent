@@ -473,6 +473,30 @@ def test_local_files_carry_failure_is_a_spawn_failure_never_an_empty_dir_run(kan
     assert spawned == [] and tid in res.spawn_failed
 
 
+def test_local_files_carry_to_an_unreachable_host_is_a_host_fault_never_charged(kanban_home, monkeypatch):
+    """Prism cfac55fae60e: the carry's remote mkdir (the real carry_workspace -> prepare_remote_workspace) gets
+    ssh rc 255. Like the same fault at launch (t_62763de9) the run is infrastructure, no retry is charged, and
+    the host is backed off for HOST_FAULT_SECONDS."""
+    real = kwh.carry_workspace
+    dead = lambda argv, **kw: subprocess.CompletedProcess(argv, 255, "", "ssh: connect to host ace-ai: timed out")
+    monkeypatch.setattr(kwh, "carry_workspace", lambda host, ws, runner=None: real(host, ws, runner=dead))
+    kwh._carry_scan_cache.clear()
+    kwp._host_faults.clear()
+    try:
+        with kb.connect_closing() as conn:
+            tid, _ = _card_with_files(conn)
+            res, spawned = _tick(conn, spillover=_plan(free=2), spawn_limit=0, spawn_paused="saturated:cpu")
+            task = kb.get_task(conn, tid)
+            meta = json.loads(conn.execute("SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id LIMIT 1",
+                                           (tid,)).fetchone()[0])
+        assert spawned == [] and tid in res.spawn_failed
+        assert task.consecutive_failures == 0 and task.status == "ready"
+        assert meta.get("infrastructure") is True and meta.get("host_unreachable") == {"host": "ace-ai"}
+        assert kwp.host_fault("ace-ai") is not None
+    finally:
+        kwp._host_faults.clear()
+
+
 def test_local_files_kill_switch_keeps_the_old_pin(kanban_home, carried):
     _kill_switch(kanban_home, False)
     with kb.connect_closing() as conn:

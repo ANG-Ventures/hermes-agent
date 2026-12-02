@@ -3940,16 +3940,17 @@ def check_respawn_guard(
     # An infrastructure spawn refusal (#114720) shares the cooldown: the host
     # condition is not the card's, so it retries forever, spaced, and never
     # reaches the breaker.
+    host_spill = False
     if latest_outcome == "spawn_failed":
         _meta = _kb._json_dict(latest_run["metadata"])
-        if _meta.get("board_fault") or _meta.get("host_unreachable"):
-            # A pool host could not create the workspace (t_9fb4d477) or could
-            # not be reached at all (t_62763de9): the planner already skips
-            # that (host, board) pair / host, so the card may
-            # spill on the very next tick. Its "Permission denied" text is a
-            # host fact, never an auth blocker on the card.
-            return None
-        if rl_cooldown > 0 and _meta.get("infrastructure"):
+        # A pool host could not create the workspace (t_9fb4d477) or could
+        # not be reached at all (t_62763de9): the planner already skips
+        # that (host, board) pair / host, so the card may spill on the very
+        # next tick (no infrastructure cooldown). Its "Permission denied"
+        # text is a host fact, never an auth blocker on the card. The
+        # success / active-PR guards below still apply (Prism 91b0b2efe4c1).
+        host_spill = bool(_meta.get("board_fault") or _meta.get("host_unreachable"))
+        if rl_cooldown > 0 and _meta.get("infrastructure") and not host_spill:
             if failed_at is not None and (now - failed_at) < rl_cooldown:
                 if detail is not None:
                     detail.update(recorded_at=failed_at, eligible_at=failed_at + rl_cooldown)
@@ -4001,7 +4002,7 @@ def check_respawn_guard(
     # last captured output, which is context rather than a diagnosis and may
     # contain benign commands such as ``claude auth status`` (#117097).
     err = _kb._lossy_text(row["last_failure_error"])
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
+    if err and not host_spill and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
         if (
             latest_outcome is not None
             and latest_outcome not in _kb._RESPAWN_GUARD_FAILURE_OUTCOMES
@@ -9018,19 +9019,24 @@ def _dispatch_once_locked(
         except Exception as exc:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)  # nothing launched: refund
+            # The pool host's ssh failed at the transport during workspace prep (inline carry's mkdir/rsync,
+            # Prism cfac55fae60e): the same host fault as at launch, uncharged, the host backed off (t_62763de9).
+            host_fault = _host_fault(exc) if isinstance(exc, _kb._kwh.RemoteHostUnreachable) else None
             # A workspace anchor that can never resolve (bare repo, non-repo
             # path, missing default_workdir) is a capability wall: retrying it
             # re-runs the identical git probe against the identical path. Block
             # it on failure #1 with a reason that names the operator fix,
             # instead of burning the whole retry budget (7 cards x 3 spawns,
             # 2026-09-20).
-            permanent = _kb._unusable_workspace_reason(exc)
+            permanent = None if host_fault else _kb._unusable_workspace_reason(exc)
             auto = _record_task_failure(
                 conn, claimed.id, permanent or f"workspace: {exc}",
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit,
                 force_trip=permanent is not None,
                 block_kind="capability" if permanent else None,
+                infrastructure=host_fault is not None, run_metadata_extra=host_fault,
+                restore_origin=_origin_restore(host_fault, claimed),
                 expected_run_id=claimed.current_run_id,
             )
             if auto is None:    # a successor run owns the card now: not this launch's to fail

@@ -307,3 +307,26 @@ def test_state_survives_when_check_rollup_is_not_readable(monkeypatch, state):
     assert kb._query_github_pr_state("o/r", 5) == state
     assert len(calls) == 2 and "statusCheckRollup" not in calls[1]
     assert kb._pr_needs_its_worker("o/r", 5) is None
+
+
+@pytest.mark.parametrize("fault", [{"host_unreachable": {"host": "mbp-2026"}},
+                                   {"board_fault": {"host": "ci-box", "board": "default"}}])
+def test_a_host_fault_spawn_failure_still_honours_the_active_pr_guard(kanban_home, fake_gh, fault):
+    """Prism 91b0b2efe4c1: a host-fault spawn failure skips only the infrastructure cooldown and the auth-text
+    check; the card's own open PR still holds it."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="lane work", assignee="alice")
+        fake_gh[1271] = _open(f"daedalus-opus/{tid}-kimi-code-lane")
+        kb.add_comment(conn, tid, "worker", "PR https://github.com/o/home/pull/1271 open")
+        now = int(__import__("time").time())
+        conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at, metadata) "
+            "VALUES (?, 'alice', 'done', 'spawn_failed', ?, ?, ?)",
+            (tid, now - 5, now - 1, json.dumps({"infrastructure": True, **fault})),
+        )
+        conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?",
+                     ("workspace: mkdir failed: Permission denied", tid))
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        conn.execute("DELETE FROM task_comments WHERE task_id=?", (tid,))
+        # No PR: the host fault alone never holds the card (no cooldown, no auth-text block).
+        assert kbd.check_respawn_guard(conn, tid) is None
