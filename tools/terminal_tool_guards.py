@@ -243,7 +243,6 @@ def gateway_lifecycle_block(
     Returns the JSON error string when blocked, else None.
     """
     from tools.process_registry import _is_supervised_gateway_process
-    from tools.terminal_tool import _resolve_command_cwd
 
     if not _is_supervised_gateway_process():
         return None
@@ -269,13 +268,9 @@ def gateway_lifecycle_block(
             "not by switching launchctl verbs to bypass this rejection.",
             "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
         )
-    # ``cwd`` is the call's resolved cwd (terminal_tool), the directory the launch uses; never the shared
-    # ``env.cwd``, which another shell on the environment moved (t_09df9eb7).
-    guard_cwd = _resolve_command_cwd(
-        workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
-        mounted_host=getattr(env, "host_cwd", None),
-        env=env,
-    )
+    # ``cwd`` is the call's cwd resolved once by terminal_tool (workdir already applied), the directory the
+    # launch uses; never re-apply ``workdir`` or read the shared ``env.cwd`` (t_09df9eb7).
+    guard_cwd = cwd
     local_backend = env_type == "local"
     unsafe, refusal, hit = scan_gateway_lifecycle_detail(
         command,
@@ -331,11 +326,10 @@ def self_repo_block(
     blocked, else None.
     """
     from tools.self_repo_guard import detect_self_repo_git_mutation, guard_active
-    from tools.terminal_tool import _resolve_command_cwd
 
     if not guard_active():
         return None
-    guard_cwd = _resolve_command_cwd(workdir=workdir, default_cwd=cwd, session_key=session_key)
+    guard_cwd = cwd  # resolved once by terminal_tool, workdir applied (t_09df9eb7)
     hit, msg = detect_self_repo_git_mutation(command, guard_cwd)
     if not hit:
         return None
@@ -416,16 +410,10 @@ def home_deletion_block(
     if env_type != "local":
         return None
     from agent.home_deletion_guard import BLOCK_MARKER, command_deletes_protected_home, refusal_message
-    from tools.terminal_tool import _resolve_command_cwd
 
     run_env = _effective_local_run_env(env, background=background)
-    try:
-        guard_cwd = _resolve_command_cwd(
-            workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
-        )
-    except Exception:
-        guard_cwd = cwd
-    hit = command_deletes_protected_home(command, env=run_env, cwd=guard_cwd)
+    # ``cwd`` is the call's cwd resolved once by terminal_tool, workdir applied (t_09df9eb7).
+    hit = command_deletes_protected_home(command, env=run_env, cwd=cwd)
     if not hit:
         return None
     logger.warning("Blocked protected-home delete: %s (command: %s)", hit, _safe_command_preview(command))

@@ -488,12 +488,14 @@ class BaseEnvironment(ABC):
         # Publish the seed whole and never over an existing file: a child's first commands can run at once,
         # and a bare `cp` to the snapshot let a racer source a half-written copy and re-dump it for good.
         # Copy to a `.tmp.` sibling (cleanup() sweeps a leftover), then `ln` (fails if the target exists:
-        # the loser uses the winner's file) and drop the temporary.
+        # the loser uses the winner's file; where hard links are unsupported, a no-replace `mv -n`) and drop
+        # the temporary.
         tmp = '"$__hermes_seed_tmp"'
         copies = " || ".join(f"cp -p -- {self._quote_shell_path(s)} {tmp}" for s in seeds)
         return (
             f"[ -e {quoted} ] || {{ __hermes_seed_tmp=$(mktemp {self._quote_shell_path(snap + _SNAP_TMP_SUFFIX)})"
-            f" && {{ {copies}; }} && ln -- {tmp} {quoted}; rm -f -- {tmp}; }} >/dev/null 2>&1 || true\n{script}")
+            f" && {{ {copies}; }} && {{ ln -- {tmp} {quoted} || mv -n -- {tmp} {quoted}; }}; rm -f -- {tmp};"
+            f" }} >/dev/null 2>&1 || true\n{script}")
 
     @staticmethod
     def _embed_stdin_heredoc(command: str, stdin_data: str) -> str:

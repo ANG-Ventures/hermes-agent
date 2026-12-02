@@ -21,6 +21,7 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 import json
 import logging
 import os
+import posixpath
 import re
 import sys
 import time
@@ -1241,7 +1242,21 @@ def _resolve_command_cwd(
     Same guard class as the env-creation sanitizers (#50636, #54447); this is the per-command sibling site.
     """
     if workdir:
-        return coerce_ssh_remote_cwd(_container_visible_cwd(workdir, env_type, env), env_type)
+        resolved = coerce_ssh_remote_cwd(_container_visible_cwd(workdir, env_type, env), env_type)
+        # A relative workdir is joined ONCE onto this call's own cwd (record, else default) and returned
+        # absolute, so the guards and the launch judge one directory: the shell otherwise ran `cd sub` from the
+        # shared env.cwd while the guards joined it onto this process's cwd (t_09df9eb7). Remote backends
+        # (docker/ssh/...) get a posix join onto their remote cwd (``~``-prefixed stays literal for ssh).
+        local = (env_type or "local") == "local"
+        if resolved and not (os.path.isabs(resolved) if local else resolved.startswith(("/", "~"))):
+            base = _resolve_command_cwd(
+                workdir=None, default_cwd=default_cwd, session_key=session_key, env_type=env_type,
+                mounted_host=mounted_host, env=env,
+            )
+            if base:
+                join = os.path if local else posixpath
+                resolved = join.normpath(join.join(base, resolved))
+        return resolved
     recorded = get_session_cwd(session_key)
     if recorded and _is_container_backend(env_type) and _is_unusable_container_cwd(
         recorded, mounted_host=mounted_host
@@ -1813,7 +1828,7 @@ def terminal_tool(
         if background:
             result = spawn_background_process(
                 command=command, env=env, env_type=env_type, effective_task_id=effective_task_id,
-                task_id=task_id, session_key=session_key, workdir=workdir, cwd=cwd,
+                task_id=task_id, session_key=session_key, workdir=command_cwd, cwd=cwd,  # the call's resolved cwd (t_09df9eb7)
                 mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                 effective_pty=pty and not pty_disabled, notify_on_complete=notify_on_complete,
                 watch_patterns=watch_patterns, approval_note=verdict.note,

@@ -275,8 +275,9 @@ def test_child_seed_never_writes_the_snapshot_path_directly():
     line = _seed_step(env)
     assert "mktemp" in line and ".tmp.XXXXXXXXXX" in line
     assert f'cp -p -- {shlex.quote(env._snapshot_path)} "$__hermes_seed_tmp"' in line
-    assert f'ln -- "$__hermes_seed_tmp" {snap}' in line
-    assert f" {snap};" not in line.replace(f'ln -- "$__hermes_seed_tmp" {snap};', "")  # no direct cp/mv to it
+    publish = f'{{ ln -- "$__hermes_seed_tmp" {snap} || mv -n -- "$__hermes_seed_tmp" {snap}; }}'
+    assert publish in line
+    assert f"{shlex.quote(env._snapshot_path)} {snap}" not in line  # the seed is never copied onto it directly
 
 
 def test_existing_child_snapshot_is_not_replaced_by_the_seed(tmp_path):
@@ -297,3 +298,87 @@ def test_existing_child_snapshot_is_not_replaced_by_the_seed(tmp_path):
         assert 'SEEDED="parent"' in f.read()
     import glob
     assert not glob.glob(child_snap + ".tmp.*")
+    # Where hard links fail, the seed is still published (no-replace move), never skipped quietly.
+    os.unlink(child_snap)
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    (fakebin / "ln").write_text("#!/bin/sh\nexit 1\n")
+    (fakebin / "ln").chmod(0o755)
+    subprocess.run(["bash", "-c", _seed_step(env)], check=True,
+                   env={**os.environ, "PATH": f"{fakebin}:{os.environ['PATH']}"})
+    with open(child_snap) as f:
+        assert 'SEEDED="parent"' in f.read()
+    assert not glob.glob(child_snap + ".tmp.*")
+
+
+# --- Send-back 2 on #640 @ e01db644e1, item 2: a call's cwd is resolved ONCE to an absolute path ----------
+# A relative workdir was joined onto THIS process's cwd by the guards and onto the shared env.cwd by the
+# launch's `cd`; under a child scope env.cwd is the parent's directory.
+
+
+@pytest.fixture
+def sub_home(_isolated_terminal, tmp_path, monkeypatch):
+    """Home at <work>/sub/.hermes; the hosting process's cwd is somewhere else."""
+    root = _isolated_terminal / "sub" / ".hermes"
+    (root / "runtime").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    away = tmp_path / "process-cwd"
+    away.mkdir()
+    monkeypatch.chdir(away)
+    seen = []
+    import agent.home_deletion_guard as hdg
+    real = hdg.command_deletes_protected_home
+
+    def spy(command, env, cwd):
+        seen.append(cwd)
+        return real(command, env=env, cwd=cwd)
+
+    monkeypatch.setattr(hdg, "command_deletes_protected_home", spy)
+    return root, seen
+
+
+def _call_wd(task_id: str, command: str, workdir: str) -> dict:
+    return json.loads(tt.terminal_tool(command, task_id=task_id, timeout=30, workdir=workdir))
+
+
+def test_relative_workdir_delete_is_judged_where_it_runs(_isolated_terminal, sub_home):
+    """No cwd record yet: workdir "sub" is <default>/sub for the guard (never <default>/sub/sub), and the
+    protected-home delete is refused."""
+    root, seen = sub_home
+    result = _call_wd(PARENT, "rm -rf .hermes", "sub")
+    assert result.get("blocked_by") == "home_deletion_guard", result
+    assert seen[-1] == str(_isolated_terminal / "sub")
+    assert root.is_dir()
+    assert tt._resolve_command_cwd(workdir="sub", default_cwd="/d", session_key="no-record-key") == "/d/sub"
+
+
+def test_dot_workdir_from_a_recorded_cwd_is_guarded(_isolated_terminal, sub_home):
+    root, seen = sub_home
+    _run(PARENT, f"cd {_isolated_terminal / 'sub'}")
+    result = _call_wd(PARENT, "rm -rf .hermes", ".")
+    assert result.get("blocked_by") == "home_deletion_guard", result
+    assert seen[-1] == str(_isolated_terminal / "sub")
+    assert root.is_dir()
+
+
+def test_childs_relative_workdir_runs_under_the_childs_directory(_isolated_terminal, tmp_path):
+    other = tmp_path / "other"
+    (other / "sub").mkdir(parents=True)
+    (_isolated_terminal / "sub").mkdir()
+    _run(PARENT, "true")
+    _spawn_child("child-a")
+    _run("child-a", f"cd {other}")
+    assert json.loads(tt.terminal_tool("pwd", task_id="child-a", timeout=30, workdir="sub"))["output"].strip() \
+        == str(other / "sub")
+    assert json.loads(tt.terminal_tool("pwd", task_id=PARENT, timeout=30, workdir="sub"))["output"].strip() \
+        == str(_isolated_terminal / "sub")
+
+
+def test_workdir_controls_absolute_and_none(_isolated_terminal, tmp_path):
+    absolute = tmp_path / "abs"
+    absolute.mkdir()
+    assert json.loads(tt.terminal_tool("pwd", task_id=PARENT, timeout=30, workdir=str(absolute)))["output"].strip() \
+        == str(absolute)
+    assert _run(PARENT, "pwd") == str(_isolated_terminal)
+    assert tt._resolve_command_cwd(workdir="/x", default_cwd="/d", session_key="no-record-key") == "/x"
