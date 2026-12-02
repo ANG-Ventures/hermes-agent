@@ -283,3 +283,140 @@ def test_prefix_rides_only_the_demoted_target(fleet):
     assert set(sent) == {LOGS, "999"}
     assert "[host-down: ace-ai since" in sent[LOGS]
     assert "[host-down" not in sent["999"]
+
+
+# ── t_d6eba317: a delivery deferred to ONLY planned / paused hosts is an agent-log row ───────────────────────────────
+# 2026-12-02 01:55 PT #logs: "[host-down: nas since 09:45:43Z, deferred to nas-host-deadman] kanban-boards-backup
+# rc=1, NAS copy FAILED" while nas sat in a fleet-pause (paused 01:16:54-02:18:01). The scheduler read only latches.
+# Stand-ins with the contract of hermes-home scripts/lib/agent_inbox.py (write_agent_log, logs_split_disabled,
+# load_config) and scripts/lib/host_window.py (pause_hold: WINDOW_PHASES, lease_until + GRACE_S).
+AGENT_LIB = '''
+import json, os
+from pathlib import Path
+def logs_split_disabled(root):
+    return os.environ.get("NOTIFY_LOGS_AUDIENCE_SPLIT", "").strip() == "0"
+def split_disabled(root):
+    return True      # the #alerts split is not under test here: an #alerts delivery posts
+def load_config(root):
+    return {"default_audience": "agent", "human_logs_producers": []}
+def audience(producer, message, cfg, explicit=None):
+    return "human"
+def write_agent_log(root, producer, sev, message, now=None, **extra):
+    d = Path(root) / "state" / "agent-logs"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / "day.jsonl"
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"producer": producer, "sev": sev, "text": message, **extra}) + "\\n")
+    return p
+'''
+HOST_WINDOW_LIB = '''
+import json, time
+from pathlib import Path
+WINDOW_PHASES = ("draining", "paused", "paused-forced", "paused-partial", "resuming")
+GRACE_S = 900
+def pause_hold(host, root=None, now=None):
+    t = time.time() if now is None else now
+    try:
+        m = json.loads((Path(root) / "state" / "fleet-pause" / host / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if m.get("host") != host or m.get("phase") not in WINDOW_PHASES:
+        return None
+    return m if t < float(m["lease_until"]) + GRACE_S else None
+'''
+NAS_FAIL = "kanban-boards-backup rc=1, NAS copy FAILED (fleet nas unreachable)"
+
+
+@pytest.fixture()
+def planned_fleet(fleet, monkeypatch):
+    (fleet / "scripts" / "lib" / "agent_inbox.py").write_text(AGENT_LIB, encoding="utf-8")
+    (fleet / "scripts" / "lib" / "host_window.py").write_text(HOST_WINDOW_LIB, encoding="utf-8")
+    monkeypatch.delenv("NOTIFY_LOGS_AUDIENCE_SPLIT", raising=False)
+    getattr(scheduler, "_HOST_DOWN_HW_CACHE", {}).clear()
+    return fleet
+
+
+def _pause(root, host="nas", phase="paused", lease_s=3900, age_s=2400):
+    import time as _t
+    d = root / "state" / "fleet-pause" / host
+    d.mkdir(parents=True, exist_ok=True)
+    now = int(_t.time())
+    (d / "manifest.json").write_text(json.dumps({
+        "id": f"20261202T091536Z-{host}-1a2b3c4d", "host": host, "phase": phase, "by": "apollo",
+        "reason": "pause-all", "paused_at": now - age_s, "lease_until": now - age_s + lease_s}), encoding="utf-8")
+
+
+def _backup_job():
+    return _qbt_job(id="kbb1", name="kanban-boards-backup", script="kanban-boards-backup.sh", failure_streak=0)
+
+
+def _deliver_any(job, content):
+    from gateway.config import Platform
+
+    pconfig = MagicMock()
+    pconfig.enabled = True
+    cfg = MagicMock()
+    cfg.platforms = {Platform.DISCORD: pconfig}
+    with patch("gateway.config.load_gateway_config", return_value=cfg), \
+         patch("tools.send_message_tool._send_to_platform",
+               new=AsyncMock(return_value={"success": True})) as send:
+        err = _deliver_result(job, content)
+    assert err is None
+    return [(str(c[0][2]), c[0][3]) for c in send.call_args_list]
+
+
+def _agent_rows(root):
+    p = root / "state" / "agent-logs" / "day.jsonl"
+    return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+
+def test_d_paused_host_cron_failure_is_an_agent_log_row_not_a_logs_post(planned_fleet):
+    _arm(planned_fleet, "nas")                     # the latch is armed too (12-02: since 09:45:43Z)
+    _pause(planned_fleet, "nas")
+    job = _backup_job()
+    assert _deliver_any(job, _failure_content(job, NAS_FAIL)) == []      # nothing posted anywhere
+    rows = _agent_rows(planned_fleet)
+    assert len(rows) == 1 and rows[0]["producer"] == "cron:kanban-boards-backup" and rows[0]["held_host"] == "nas"
+    assert rows[0]["held_reason"] == "fleet-pause 20261202T091536Z-nas-1a2b3c4d: pause-all"
+    assert NAS_FAIL in rows[0]["text"] and "[fleet-pause" not in rows[0]["text"]
+    sup = planned_fleet / "state" / "nas-deadman" / "suppressed.jsonl"       # the ledger row stays
+    assert [json.loads(l)["producer"] for l in sup.read_text(encoding="utf-8").splitlines()] == ["kanban-boards-backup"]
+
+
+def test_d_planned_down_mark_without_a_latch_is_held_too(planned_fleet):
+    import time as _t
+    d = planned_fleet / "state" / "planned-down"
+    d.mkdir(parents=True)
+    (d / "nas.json").write_text(json.dumps({"since": _t.time() - 60, "until": _t.time() + 3600,
+                                            "reason": "disk swap", "by": "apollo"}), encoding="utf-8")
+    job = _backup_job()
+    assert _deliver_any(job, _failure_content(job, NAS_FAIL)) == []
+    rows = _agent_rows(planned_fleet)
+    assert len(rows) == 1 and rows[0]["held_reason"] == "planned-down: disk swap"
+    assert (planned_fleet / "state" / "nas-deadman" / "suppressed.jsonl").exists()   # the owner's latch dir
+
+
+def test_d_unplanned_latch_still_posts_the_demoted_copy(planned_fleet):
+    _arm(planned_fleet, "nas")
+    job = _backup_job()
+    sent = _deliver_any(job, _failure_content(job, NAS_FAIL))
+    assert [c for c, _ in sent] == [LOGS] and "[host-down: nas since" in sent[0][1]
+    assert _agent_rows(planned_fleet) == []
+
+
+def test_e_outage_past_lease_and_grace_pages_as_before(planned_fleet):
+    _pause(planned_fleet, "nas", lease_s=3600, age_s=3600 + 901)
+    job = _backup_job()
+    assert [c for c, _ in _deliver_any(job, _failure_content(job, NAS_FAIL))] == [ALERTS]
+    _arm(planned_fleet, "nas")                                            # latch armed: the old #logs demotion
+    sent = _deliver_any(job, _failure_content(job, NAS_FAIL))
+    assert [c for c, _ in sent] == [LOGS] and "[host-down: nas since" in sent[0][1]
+    assert _agent_rows(planned_fleet) == []
+
+
+def test_e_kill_switch_keeps_the_logs_post(planned_fleet, monkeypatch):
+    _pause(planned_fleet, "nas")
+    monkeypatch.setenv("NOTIFY_LOGS_AUDIENCE_SPLIT", "0")
+    job = _backup_job()
+    sent = _deliver_any(job, _failure_content(job, NAS_FAIL))
+    assert [c for c, _ in sent] == [LOGS] and "[fleet-pause 20261202T091536Z-nas-1a2b3c4d: nas until " in sent[0][1]

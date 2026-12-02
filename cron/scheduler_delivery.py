@@ -2117,6 +2117,7 @@ def _deliver_result(
     for target in targets:
         # Per target: only the host-down demoted copies wear the prefix.
         _host_down_prefix = target.pop(_sched._HOST_DOWN_PREFIX_KEY, None)
+        _host_down_planned = target.pop(_sched._HOST_DOWN_PLANNED_KEY, None)
         cleaned_delivery_content = (
             f"{_host_down_prefix} {_unprefixed_delivery_content}"
             if _host_down_prefix else _unprefixed_delivery_content
@@ -2129,8 +2130,13 @@ def _deliver_result(
             has_media=bool(requested_media), demoted=bool(_host_down_prefix),
             text=mirror_text,  # redacted + unwrapped
             get_home=lambda: _sched.get_hermes_home(),
+            planned=_host_down_planned,
         )
         if _logs_audience == "agent":
+            if _host_down_planned and host_down_ledger:
+                # t_d6eba317: a held planned-fallout copy keeps its suppressed-ledger row
+                _sched._host_down_write_ledger(host_down_ledger)
+                host_down_ledger.clear()
             continue
         # #logs is a digest, not a stream (t_42a9c32b): a green no_agent run
         # bound for #logs joins notify.py's digest spool while it is armed.

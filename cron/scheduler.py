@@ -2065,10 +2065,77 @@ def _host_down_producers(job: dict) -> List[str]:
 def _host_down_write_ledger(rows) -> None:
     for path, rec in rows:
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)  # a planned mark may precede the latch dir
             with path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
         except Exception as e:
             logger.warning("host-down ledger write failed: %r", e)
+
+
+# Planned-down marks and fleet-pause holds (t_d6eba317): mirror of notify.py _planned_marks / _pause_marks /
+# _armed_latches (keep the three in lockstep). A host under an ACTIVE planned-down mark (since <= now < until,
+# until - since <= 12 h) or held by a fleet-pause manifest (scripts/lib/host_window.py pause_hold: WINDOW_PHASES,
+# lease + GRACE_S) is armed like a latched host, and the mark wins the label. A delivery deferred to ONLY such hosts
+# is planned fallout: its demoted copy is one agent-log row (logs_audience_gate), not a #logs post.
+_HOST_DOWN_PLANNED_DIR = Path("state") / "planned-down"
+_HOST_DOWN_PLANNED_MAX_S = 12 * 3600
+_HOST_DOWN_PLANNED_KEY = "_host_down_planned"
+_HOST_DOWN_HW_CACHE: dict = {}
+
+
+def _host_down_host_window(root: Path):
+    """<root>/scripts/lib/host_window.py, loaded from that tree once per (path, mtime); None when absent or
+    unloadable (fail open)."""
+    path = root / "scripts" / "lib" / "host_window.py"
+    try:
+        key = (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if key in _HOST_DOWN_HW_CACHE:
+        return _HOST_DOWN_HW_CACHE[key]
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_fleet_host_window", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)   # host_window puts its own dir on sys.path for planned_down
+    except Exception as e:
+        logger.warning("host-down gate: host_window unavailable (%r); fleet-pause holds ignored", e)
+        mod = None
+    _HOST_DOWN_HW_CACHE.clear()
+    _HOST_DOWN_HW_CACHE[key] = mod
+    return mod
+
+
+def _host_down_planned(cfg: dict, root: Path, now: Optional[float] = None) -> dict:
+    """{host: mark} for every table host under an active planned-down mark or a fleet-pause hold."""
+    t = time.time() if now is None else now
+    out: dict = {}
+    hw = None
+    for host in (cfg.get("hosts") or {}):
+        p = root / _HOST_DOWN_PLANNED_DIR / f"{host}.json"
+        try:
+            if p.is_file():
+                m = json.loads(p.read_text(encoding="utf-8-sig"))
+                since, until = float(m["since"]), float(m["until"])
+                if since <= t < until and until - since <= _HOST_DOWN_PLANNED_MAX_S:
+                    m["path"] = str(p)
+                    out[host] = m
+                    continue
+        except Exception:
+            pass
+        if hw is None:
+            hw = _host_down_host_window(root) or False
+        if not hw:
+            continue
+        try:
+            pm = hw.pause_hold(host, root, t)
+        except Exception:
+            pm = None
+        if pm:
+            out[host] = {"since": float(pm.get("paused_at") or 0), "until": float(pm["lease_until"]),
+                         "reason": pm.get("reason") or "planned", "by": pm.get("by") or "?",
+                         "label": f"fleet-pause {pm.get('id') or '?'}", "path": str(p)}
+    return out
 
 
 def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
@@ -2107,6 +2174,21 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
                     "owner": h.get("owner") or f"{host}-deadman",
                     "latch_path": lp,
                 }
+        try:
+            planned = _host_down_planned(cfg, root)
+        except Exception as e:  # fail open: a mark reader error never arms anything
+            logger.warning("host-down gate: planned-down read failed (ignored): %r", e)
+            planned = {}
+        for host, m in planned.items():
+            h = (cfg.get("hosts") or {}).get(host) or {}
+            rec = armed.get(host) or {
+                "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(m["since"]))),
+                "owner": h.get("owner") or f"{host}-deadman",
+                # the suppressed ledger rides the owner's latch dir, so its recovery note counts them
+                "latch_path": (root / h["latch"]) if h.get("latch") else Path(m["path"]),
+            }
+            rec["planned"] = m
+            armed[host] = rec
         if not armed:
             return content, targets
         producers = _host_down_producers(job)
@@ -2124,8 +2206,18 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
         if not hosts:
             return content, targets
         first = armed[hosts[0]]
-        prefix = (f"[host-down: {', '.join(hosts)} since {first['since']} — "
-                  f"deferred to {first['owner']}]")
+        pm = first.get("planned")
+        if pm:  # a declared planned-down / fleet-pause, not a detected outage (notify.py's label)
+            until = time.strftime("%H:%M", time.localtime(float(pm["until"])))
+            prefix = (f"[{pm.get('label') or 'planned-down'}: {', '.join(hosts)} until {until} "
+                      f"({pm.get('reason') or 'planned'}, by {pm.get('by') or '?'}) — deferred to {first['owner']}]")
+        else:
+            prefix = (f"[host-down: {', '.join(hosts)} since {first['since']} — "
+                      f"deferred to {first['owner']}]")
+        held = None
+        if all(armed[h].get("planned") for h in hosts):
+            held = {"held_host": ",".join(hosts),
+                    "held_reason": f"{pm.get('label') or 'planned-down'}: {pm.get('reason') or 'planned'}"[:200]}
         new_targets = [dict(t) for t in targets]
         for i in alerts_idx:
             new_targets[i]["chat_id"] = _HOST_DOWN_LOGS_CHAT
@@ -2133,6 +2225,8 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
             # Per target: only the demoted copies wear the prefix; every other
             # target gets the content unchanged (FleetReview #31).
             new_targets[i][_HOST_DOWN_PREFIX_KEY] = prefix
+            if held:
+                new_targets[i][_HOST_DOWN_PLANNED_KEY] = held
         rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "producer": producers[0] if producers else "unknown",
