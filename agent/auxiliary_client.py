@@ -3776,13 +3776,14 @@ def _relay_drain_wait_for(exc: Exception, started_at: Optional[float]) -> Tuple[
     summary circuit and truncated at L3). Same wait the main loop uses
     (t_4349cf26): ``retry_utils.relay_drain_wait`` with the
     ``fallback.relay_drain_wait_s`` wall-clock budget (default 300 s, sized from
-    measured drains in ``retry_utils.RELAY_DRAIN_WAIT_DEFAULT_S``). ``None`` = not a drain, or the
+    measured drains in ``retry_utils.RELAY_DRAIN_WAIT_DEFAULT_S``). A lane door front-hop 503
+    takes the same wait on ``fallback.relay_door_wait_s`` (t_ee435256). ``None`` = neither, or the
     budget is spent.
     """
     if not _is_relay_drain(exc):
         return None, started_at
-    from agent.fallback_wiring import relay_drain_wait_s
-    from agent.retry_utils import relay_drain_wait
+    from agent.error_classifier import relay_door_cause
+    from agent.fallback_wiring import relay_same_route_wait
 
     now = time.monotonic()
     if started_at is None:
@@ -3791,16 +3792,18 @@ def _relay_drain_wait_for(exc: Exception, started_at: Optional[float]) -> Tuple[
     raw_ra = None
     if headers is not None and hasattr(headers, "get"):
         raw_ra = headers.get("retry-after") or headers.get("Retry-After")
-    wait = relay_drain_wait(
-        raw_retry_after=raw_ra, waited_s=now - started_at, max_wait_s=relay_drain_wait_s(),
+    wait = relay_same_route_wait(
+        door=relay_door_cause(exc) is not None, raw_retry_after=raw_ra, waited_s=now - started_at,
     )
     return wait, started_at
 
 
 def _is_relay_drain(exc: Exception) -> bool:
-    from agent.error_classifier import is_relay_deploy_drain
+    """A relay deploy drain, or the lane door's front-hop 503 (t_ee435256): both are waited
+    out on the SAME route, never a transient retry or a fallback trigger."""
+    from agent.error_classifier import is_relay_same_route_wait
 
-    return is_relay_deploy_drain(exc)
+    return is_relay_same_route_wait(exc)
 
 
 def _relay_drain_sleep(seconds: float) -> None:

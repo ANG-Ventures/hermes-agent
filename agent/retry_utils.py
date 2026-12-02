@@ -405,6 +405,27 @@ RELAY_DRAIN_WAIT_DEFAULT_S = 300.0
 # Poll interval when the relay sends no usable Retry-After.
 RELAY_DRAIN_DEFAULT_POLL_S = 5.0
 
+# ── Lane door 503 wait (``FailoverReason.relay_door_down``, t_ee435256) ──────
+# The door in front of every pooled Claude lane answers 503 hop=front + Retry-After 1 while no
+# relay is behind it, and re-probes its upstreams every 2 s; a relay standby autostart needs ~30 s
+# (2026-12-01 23:16 drill: relays stopped ~40 s). Same wait as the drain, its own budget: retry
+# every 2-5 s for up to 90 s, then fail over off the door.
+# Config: ``fallback.relay_door_wait_s`` (0 disables the wait: fail over at once).
+RELAY_DOOR_WAIT_DEFAULT_S = 90.0
+RELAY_DOOR_POLL_MIN_S = 2.0
+RELAY_DOOR_POLL_MAX_S = 5.0
+
+
+def relay_door_poll_s(raw_retry_after: Any) -> float:
+    """The door's Retry-After clamped to [2, 5] s (2 s when absent or junk)."""
+    try:
+        secs = float(raw_retry_after)
+    except (TypeError, ValueError):
+        secs = RELAY_DOOR_POLL_MIN_S
+    if secs != secs:  # NaN
+        secs = RELAY_DOOR_POLL_MIN_S
+    return min(max(secs, RELAY_DOOR_POLL_MIN_S), RELAY_DOOR_POLL_MAX_S)
+
 
 def relay_drain_wait(
     *,

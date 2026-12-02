@@ -62,6 +62,11 @@ class FailoverReason(enum.Enum):
     # Retry-After for <=30 s, provider-wide and self-clearing. Wait it out on the SAME model;
     # never fall back to another model on the same provider.
     relay_draining = "relay_draining"
+    # The LANE DOOR in front of the pooled Claude lanes answered 503 with ``relay_error_hop:
+    # front``: no relay is behind the door right now (relays stopped or restarting, a standby
+    # drill). Ours, never Anthropic's. Every pooled lane behind the same door gets the same 503, so
+    # wait on the SAME route (the door re-probes every 2 s), then fail over off the door (t_ee435256).
+    relay_door_down = "relay_door_down"
     # The claude-bpx bridge answered 409 ``tui_busy``: THIS session's previous turn is still in
     # flight on the bridge (typically a client-side interrupt the bridge has not finished). The
     # request is fine and the route frees when that turn ends: one short wait + same-route retry,
@@ -619,6 +624,7 @@ _V_BODY_TOO_LARGE = _v(_R.body_too_large, should_compress=False)
 _V_POOL_EXHAUSTED = _v(_R.pool_exhausted, should_rotate_credential=False, should_fallback=True)
 _V_POOL_STALLED = _v(_R.pool_stalled, retryable=False, should_rotate_credential=False, should_fallback=True)
 _V_RELAY_DRAINING = _v(_R.relay_draining, should_rotate_credential=False, should_fallback=True)
+_V_RELAY_DOOR_DOWN = _v(_R.relay_door_down, should_rotate_credential=False, should_fallback=True)
 _V_SESSION_BUSY = _v(_R.session_busy, should_rotate_credential=False, should_fallback=True)
 _V_ACCOUNT_BLOCKED = _v(_R.account_blocked, retryable=False, should_rotate_credential=False, should_fallback=True)
 _V_EXTRA_USAGE_ONLY = _v(_R.extra_usage_only, retryable=False, should_rotate_credential=False, should_fallback=True)
@@ -1043,6 +1049,19 @@ def front_hop_cause(headers: Any, body: Any) -> Optional[str]:
         return None
 
 
+def relay_door_cause(error: Exception) -> Optional[str]:
+    """:func:`front_hop_cause` of a 503 ``error`` (the lane door's canned refusal), else None."""
+    if _extract_status_code(error) != 503:
+        return None
+    return front_hop_cause(_from_cause_chain(error, _headers_of, {}), _extract_error_body(error))
+
+
+def is_relay_same_route_wait(error: Exception) -> bool:
+    """A refusal the caller waits out on the SAME route instead of failing over: the relay's
+    deploy drain or the lane door's front-hop 503 (auxiliary client, LCM summariser)."""
+    return is_relay_deploy_drain(error) or relay_door_cause(error) is not None
+
+
 def _relay_verdict(c: _Ctx) -> Optional[Verdict]:
     """Relay-stated outcomes (claude pool relays, fallback spec D2 Phase 1b) that beat status and text.
 
@@ -1056,6 +1075,10 @@ def _relay_verdict(c: _Ctx) -> Optional[Verdict]:
     with an honest reason."""
     if c.status_code in (None, 503) and _is_relay_deploy_drain(c.error, c.body):
         return _V_RELAY_DRAINING
+    # The lane door's own 503 (hop ``front``): no relay behind the door. Before the stated class,
+    # which says ``pool_pressure`` and left the lane after ~1 s (t_ee435256).
+    if c.status_code == 503 and front_hop_cause(c.headers, c.body) is not None:
+        return _V_RELAY_DOOR_DOWN
     # Read-phase stall before the stated class: the relay stamps ``conn`` on its own 504 attempt
     # timeout (the class names the hop, not the recovery), and ``conn`` retries in place, which
     # re-enters the same stall for another per_attempt_timeout_s (t_bbb0dec5).

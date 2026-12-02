@@ -152,3 +152,215 @@ def test_wait_notice_uses_the_same_door_words():
     assert cause is not None
     assert fbc.cause_text(ag, cause) == (
         "lane door 503 (local_unavailable): no relay behind the door (ours, not Anthropic)")
+
+
+# ── D-2: the door 503 is waited out on the SAME route ─────────────────────
+#
+# The door sends Retry-After: 1 and re-probes its upstreams every 2 s; a relay standby
+# autostart needs ~30 s. Before the fix: 2 attempts ~1 s apart, then failover to every
+# sibling pooled lane behind the same door, all answering the same 503.
+
+import re
+import time as _real_time
+from unittest.mock import MagicMock
+
+from agent.error_classifier import FailoverReason, classify_api_error
+
+FB_CHAIN = [
+    # Same lane, another model: behind the same door.
+    {"provider": "claude-alr", "model": "claude-opus-5-5", "base_url": DOOR_BASE},
+    # Sibling pooled lanes on the same door host.
+    {"provider": "claude-dtlr", "model": "claude-fable-5-2", "base_url": "http://127.0.0.1:18791/v1"},
+    {"provider": "claude-btpr", "model": "claude-fable-5-2", "base_url": "http://127.0.0.1:18792/v1"},
+    # The credit lane: not a pooled door lane (family e), so a different transport.
+    {"provider": "claude-elr", "model": "claude-fable-5-2", "base_url": "http://127.0.0.1:18793/v1"},
+    {"provider": "openrouter", "model": "fallback-model", "base_url": "https://openrouter.ai/api/v1"},
+]
+
+
+class _Clock:
+    """Injected clock for turn_recovery: ``sleep`` advances it, so a 90 s door episode runs in ms."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.t0 = self.now
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += max(float(s), 0.01)
+
+    def __getattr__(self, name):
+        return getattr(_real_time, name)
+
+
+def _mock_response(content: str):
+    msg = SimpleNamespace(content=content, tool_calls=None)
+    choice = SimpleNamespace(message=msg, finish_reason="stop")
+    return SimpleNamespace(choices=[choice], model="m", usage=None)
+
+
+def _make_agent():
+    from run_agent import AIAgent
+
+    with (
+        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("run_agent.check_toolset_requirements", return_value={}),
+        patch("run_agent.OpenAI", return_value=MagicMock()),
+    ):
+        agent = AIAgent(api_key="k-abcdef123456", base_url=DOOR_BASE, provider="claude-alr",
+                        model="claude-fable-5-2", quiet_mode=True, skip_context_files=True,
+                        skip_memory=True, fallback_model=FB_CHAIN)
+        agent.client = MagicMock()
+        agent._api_max_retries = 3
+        return agent
+
+
+def _run(agent, fake_api_call, clock, *, door_wait_s=90.0):
+    fb_client = MagicMock()
+    fb_client.api_key = "k-abcdef123456"
+    fb_client._custom_headers = None
+    fb_client.default_headers = None
+
+    def _resolve(provider, model=None, **kw):
+        fb_client.base_url = kw.get("explicit_base_url") or DOOR_BASE
+        return fb_client, model
+
+    statuses: list = []
+    activate = MagicMock(wraps=agent._try_activate_fallback)
+    with (
+        patch.object(agent, "_interruptible_api_call", side_effect=fake_api_call),
+        patch.object(agent, "_try_activate_fallback", activate),
+        patch.object(agent, "_emit_status", side_effect=lambda m: statuses.append(str(m))),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+        patch("run_agent.OpenAI", return_value=MagicMock()),
+        patch("agent.turn_recovery.time", clock),
+        # create=True so the contract runs (RED) on a tree without the fix.
+        patch("agent.fallback_wiring.relay_door_wait_s", return_value=door_wait_s, create=True),
+        patch("agent.retry_utils.jittered_backoff", return_value=0.05),
+        patch("agent.auxiliary_client.resolve_provider_client", side_effect=_resolve),
+        patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),
+        patch("agent.model_metadata.get_model_context_length", return_value=200000),
+    ):
+        result = agent.run_conversation("hello")
+    return result, activate, statuses
+
+
+def test_door_503_classifies_relay_door_down():
+    r = classify_api_error(door_error(), provider="claude-alr", model="claude-fable-5-2")
+    assert r.reason is FailoverReason.relay_door_down
+    assert r.retryable is True and r.should_rotate_credential is False
+    # A non-front hop with the same status keeps its old class.
+    other = classify_api_error(door_error(dict(DOOR_BODY, relay_error_hop="relay")),
+                               provider="claude-alr", model="claude-fable-5-2")
+    assert other.reason is not FailoverReason.relay_door_down
+
+
+def test_door_503_for_30s_then_200_completes_on_the_primary_with_no_route_change():
+    agent, clock = _make_agent(), _Clock()
+    calls = []
+
+    def fake_api_call(api_kwargs):
+        calls.append((agent.provider, agent.model))
+        if clock.now - clock.t0 < 30.0:
+            raise door_error()
+        return _mock_response("served by fable after the relays came back")
+
+    result, activate, statuses = _run(agent, fake_api_call, clock)
+    assert result["completed"] is True
+    assert result["final_response"] == "served by fable after the relays came back"
+    assert set(calls) == {("claude-alr", "claude-fable-5-2")}
+    assert len(calls) >= 10  # polled every 2 s for 30 s, not 2 tries in 1 s
+    activate.assert_not_called()
+    assert agent._fallback_activated is False
+    assert statuses == [
+        "⏳ relays down, waiting up to 90s to retry claude-alr/claude-fable-5-2: lane door 503 "
+        "(local_unavailable): no relay behind the door (ours, not Anthropic)"]
+
+
+def test_door_503_past_the_budget_fails_over_once_to_the_first_non_door_route():
+    agent, clock = _make_agent(), _Clock()
+    calls = []
+
+    def fake_api_call(api_kwargs):
+        calls.append((agent.provider, agent.model))
+        if agent.provider != "claude-elr":
+            raise door_error()
+        return _mock_response("served by the credit lane")
+
+    result, activate, statuses = _run(agent, fake_api_call, clock)
+    assert result["final_response"] == "served by the credit lane"
+    assert calls[-1] == ("claude-elr", "claude-fable-5-2")
+    assert set(calls[:-1]) == {("claude-alr", "claude-fable-5-2")}  # no sibling pooled lane
+    assert 88.0 <= clock.now - clock.t0 <= 96.0  # waited the 90 s budget first
+    assert activate.call_count == 1
+    assert activate.call_args.kwargs.get("reason") is FailoverReason.relay_door_down
+    fallback_lines = [s for s in statuses if "Model fallback" in s]
+    assert len(fallback_lines) == 1
+    assert re.fullmatch(
+        r"🔄 Model fallback \(relays down\): claude-alr/claude-fable-5-2 → "
+        r"claude-elr/claude-fable-5-2( · context window \S+)? — lane door 503 \(local_unavailable\): no relay behind "
+        r"the door \(ours, not Anthropic\)(; .*)?, \d\d:\d\d:\d\d(-[\d:]+)?", fallback_lines[0]), \
+        fallback_lines[0]
+    assert all("cause not stated" not in s for s in statuses)
+
+
+def test_door_wait_kill_switch_zero_fails_over_at_once():
+    agent, clock = _make_agent(), _Clock()
+    calls = []
+
+    def fake_api_call(api_kwargs):
+        calls.append((agent.provider, agent.model))
+        if agent.provider != "claude-elr":
+            raise door_error()
+        return _mock_response("served by the credit lane")
+
+    result, activate, _ = _run(agent, fake_api_call, clock, door_wait_s=0.0)
+    assert result["final_response"] == "served by the credit lane"
+    assert calls == [("claude-alr", "claude-fable-5-2"), ("claude-elr", "claude-fable-5-2")]
+    assert clock.now == clock.t0
+
+
+def test_door_wait_config_key_defaults_on():
+    from agent import fallback_wiring as fw
+
+    with patch.object(fw, "_raw_config", return_value={}):
+        assert fw.relay_door_wait_s() == 90.0
+    with patch.object(fw, "_raw_config", return_value={"fallback": {"relay_door_wait_s": 0}}):
+        assert fw.relay_door_wait_s() == 0.0
+
+
+def test_aux_caller_waits_out_the_door_on_the_same_route():
+    from agent import auxiliary_client as aux
+
+    waits: list = []
+    replies = [door_error(), door_error(), "summary"]
+
+    def call():
+        r = replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    with (
+        patch.object(aux, "_relay_drain_sleep", side_effect=waits.append),
+        patch("agent.fallback_wiring.relay_door_wait_s", return_value=90.0, create=True),
+    ):
+        assert aux._call_through_relay_drain(call, "compression") == "summary"
+    assert waits == [2.0, 2.0]  # Retry-After 1 clamped to the 2 s floor
+
+
+def test_lcm_door_past_the_wait_never_counts_toward_the_summary_circuit():
+    from plugins.context_engine.lcm import escalation
+
+    breaker = escalation.SummaryCircuitBreaker()
+    text = "conversation detail and decisions. " * 400
+    with patch("agent.auxiliary_client.call_llm", side_effect=door_error()) as call:
+        with pytest.raises(escalation.SummaryRelayDrainingError):
+            escalation.summarize_with_escalation(
+                text, source_tokens=4000, token_budget=500, circuit_breaker=breaker)
+    assert breaker._failures == {} and breaker._open_until == {}
+    assert call.call_count == 1  # no L2 on the same door, no L3 truncation

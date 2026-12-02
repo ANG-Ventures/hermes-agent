@@ -123,6 +123,34 @@ def relay_drain_wait_s() -> float:
         return RELAY_DRAIN_WAIT_DEFAULT_S
 
 
+def relay_door_wait_s() -> float:
+    """``fallback.relay_door_wait_s`` (default 90, see ``retry_utils.RELAY_DOOR_WAIT_DEFAULT_S``):
+    how long a lane door 503 (hop front) is waited out on the SAME route. ``0`` disables."""
+    from agent.retry_utils import RELAY_DOOR_WAIT_DEFAULT_S
+
+    fb = _raw_config().get("fallback")
+    val: Any = RELAY_DOOR_WAIT_DEFAULT_S
+    if isinstance(fb, dict) and "relay_door_wait_s" in fb:
+        val = fb.get("relay_door_wait_s")
+    try:
+        return max(float(val), 0.0)
+    except (TypeError, ValueError):
+        return RELAY_DOOR_WAIT_DEFAULT_S
+
+
+def relay_same_route_wait(*, door: bool, raw_retry_after: Any, waited_s: float) -> Optional[float]:
+    """Seconds to sleep before re-trying the SAME route on a relay deploy drain (``door`` False)
+    or a lane door 503 (``door`` True); None when that wait's budget is spent. One mechanism
+    (``retry_utils.relay_drain_wait``) for the main loop, the auxiliary client and LCM."""
+    from agent.retry_utils import relay_door_poll_s, relay_drain_wait
+
+    if door:
+        return relay_drain_wait(raw_retry_after=relay_door_poll_s(raw_retry_after),
+                                waited_s=waited_s, max_wait_s=relay_door_wait_s())
+    return relay_drain_wait(raw_retry_after=raw_retry_after, waited_s=waited_s,
+                            max_wait_s=relay_drain_wait_s())
+
+
 def announce_seat_names() -> bool:
     model = _raw_config().get("model")
     if isinstance(model, dict) and "announce_seat_names" in model:

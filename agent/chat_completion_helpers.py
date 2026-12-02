@@ -2831,6 +2831,7 @@ _FALLBACK_ANNOUNCE_LABELS = {
     "pool_exhausted": "sub pool capped",
     "pool_stalled": "pool sub stalled mid-turn",
     "relay_draining": "relay deploying",
+    "relay_door_down": "relays down",
     "session_busy": "session busy",
     "billing": "credit exhausted",
     "overloaded": "provider overloaded",
@@ -3471,6 +3472,7 @@ _FALLBACK_REASON_LABELS = {
     FailoverReason.format_error: "request format rejected",
     FailoverReason.lane_incapable: "lane cannot serve the request shape",
     FailoverReason.session_busy: "bridge session busy with this session's previous turn",
+    FailoverReason.relay_door_down: "relays down: lane door 503, no relay behind the door (ours, not Anthropic)",
     FailoverReason.role_alternation: "adjacent same-role messages rejected",
     FailoverReason.invalid_encrypted_content: "encrypted reasoning state rejected",
     FailoverReason.multimodal_tool_content_unsupported: "multimodal tool content unsupported",
@@ -3787,6 +3789,36 @@ def _restore_switch_state(agent, snap: Dict[str, Any]) -> None:
             pass
 
 
+def _url_host(url: Any) -> str:
+    try:
+        from urllib.parse import urlsplit
+
+        return (urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _mark_door_down(agent) -> None:
+    """Remember the lane door (base URL host of the current pooled lane) as down for this turn."""
+    from agent.relay_lanes import is_relay_pooled
+
+    host = _url_host(getattr(agent, "base_url", ""))
+    if host and is_relay_pooled(getattr(agent, "provider", "")):
+        agent._relay_door_down = (host, getattr(agent, "_current_turn_id", None))
+
+
+def _behind_down_door(agent, fb_provider: str, fb_base_url: Any) -> bool:
+    """True for a pooled-lane entry on the host of a lane door marked down in this turn."""
+    from agent.relay_lanes import is_relay_pooled
+
+    door = getattr(agent, "_relay_door_down", None)
+    if not (isinstance(door, tuple) and len(door) == 2):
+        return False
+    if door[1] != getattr(agent, "_current_turn_id", None):
+        return False
+    return is_relay_pooled(fb_provider) and _url_host(fb_base_url) == door[0]
+
+
 def _same_provider_entry(agent, fb: Dict[str, Any]) -> bool:
     """True when chain entry ``fb`` is served by the agent's CURRENT provider.
 
@@ -3951,6 +3983,11 @@ def try_activate_fallback(
                 backoff_count, backoff_seconds, backoff_seconds / 60, backoff_count + 1,
             )
     from agent import fallback_wall_budget as _wb
+    # A lane door 503 (hop front, t_ee435256) outlived the same-route wait: every pooled lane
+    # behind the same door (same base URL host) is down for this turn's episode, so the walk
+    # skips them and lands on the first route on a different transport.
+    if getattr(reason, "value", reason) == "relay_door_down":
+        _mark_door_down(agent)
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
             return _fallback_chain_exhausted(agent, reason)
@@ -4083,6 +4120,10 @@ def try_activate_fallback(
                     logger.warning("Could not normalize fallback model %r for provider %r: %s", fb_model, fb_provider, _norm_err)
 
                 fb_base_url = str(fb_client.base_url)
+                if _behind_down_door(agent, fb_provider, fb_base_url):
+                    logger.warning("Fallback skip: %s/%s is behind the lane door with no relay (%s)",
+                                   fb_provider, fb_model, agent._relay_door_down[0])
+                    continue
                 from hermes_cli.providers import is_actual_route
                 if is_actual_route(fb_provider, fb_base_url):
                     fb_api_mode = "chat_completions"

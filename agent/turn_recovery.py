@@ -2101,12 +2101,15 @@ def route_classified_error(
     # budget ``fallback.relay_drain_wait_s``, same model, attempt NOT consumed. Budget
     # spent -> the existing "max retries -> fallback" branch (single-sourced announce),
     # where the chain walk skips same-provider entries.
-    if classified.reason == FailoverReason.relay_draining:
-        from agent.fallback_wiring import relay_drain_wait_s
-        from agent.retry_utils import relay_drain_wait
+    # The lane door's front-hop 503 (no relay behind the door, t_ee435256) takes the same
+    # wait and accounting with its own budget ``fallback.relay_door_wait_s`` (90 s, polls
+    # 2-5 s); the walk after it skips every pooled lane behind the same door.
+    _door_wait = classified.reason == FailoverReason.relay_door_down
+    if classified.reason == FailoverReason.relay_draining or _door_wait:
+        from agent.fallback_wiring import relay_door_wait_s, relay_drain_wait_s, relay_same_route_wait
         from agent.fallback_wall_budget import note_excused_wait
 
-        _drain_max = relay_drain_wait_s()
+        _drain_max = relay_door_wait_s() if _door_wait else relay_drain_wait_s()
         _drain_now = time.monotonic()
         if _retry.relay_drain_started_at is None:
             _retry.relay_drain_started_at = _drain_now
@@ -2115,20 +2118,33 @@ def route_classified_error(
         _drain_ra = None
         if _drain_headers is not None and hasattr(_drain_headers, "get"):
             _drain_ra = _drain_headers.get("retry-after") or _drain_headers.get("Retry-After")
-        _drain_wait = relay_drain_wait(
-            raw_retry_after=_drain_ra, waited_s=_drain_waited, max_wait_s=_drain_max,
+        _drain_wait = relay_same_route_wait(
+            door=_door_wait, raw_retry_after=_drain_ra, waited_s=_drain_waited,
         )
+        _what = "lane door 503, no relay behind the door" if _door_wait else "relay draining for deploy"
         if _drain_wait is not None:
             if _drain_waited == 0:
-                agent._vprint(
-                    f"{agent.log_prefix}⏳ relay draining for deploy, waiting "
-                    f"(up to {_drain_max:.0f}s) to retry {model}…",
-                    force=True,
-                )
-            agent._touch_activity("waiting for relay deploy drain")
+                if _door_wait:
+                    # One line for the episode; the retries under it are silent.
+                    from agent import fallback_cause as _fbc
+
+                    _cause = _fbc.peek(agent)
+                    _why = _fbc.cause_text(agent, _cause) if _cause is not None else _what
+                    agent._emit_diagnostic_status(
+                        f"⏳ relays down, waiting up to {_drain_max:.0f}s to retry "
+                        f"{getattr(agent, 'provider', '?')}/{model}: {_why}")
+                else:
+                    agent._vprint(
+                        f"{agent.log_prefix}⏳ relay draining for deploy, waiting "
+                        f"(up to {_drain_max:.0f}s) to retry {model}…",
+                        force=True,
+                    )
+            agent._touch_activity(
+                "waiting for the lane door's relays" if _door_wait else "waiting for relay deploy drain")
             logger.warning(
-                "relay draining for deploy: retry %s in %.1fs (waited %.0fs of %.0fs, retry_after=%s) %s",
-                model, _drain_wait, _drain_waited, _drain_max, _drain_ra, agent._client_log_context(),
+                "%s: retry %s in %.1fs (waited %.0fs of %.0fs, retry_after=%s) %s",
+                _what, model, _drain_wait, _drain_waited, _drain_max, _drain_ra,
+                agent._client_log_context(),
             )
             _drain_end = time.monotonic() + _drain_wait
             _drain_sleep_t0 = time.monotonic()
@@ -2143,8 +2159,8 @@ def route_classified_error(
             retry_count = max(retry_count - 1, 0)
             return _verdict("continue")
         logger.warning(
-            "relay drain outlived the %.0fs wait (waited %.0fs) → fallback %s",
-            _drain_max, _drain_waited, agent._client_log_context(),
+            "%s outlived the %.0fs wait (waited %.0fs) → fallback %s",
+            _what, _drain_max, _drain_waited, agent._client_log_context(),
         )
         retry_count = max_retries
 
