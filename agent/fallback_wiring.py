@@ -138,6 +138,17 @@ def relay_door_wait_s() -> float:
         return RELAY_DOOR_WAIT_DEFAULT_S
 
 
+def relay_wait_started_at(*, door: bool, kind: Optional[str], started_at: Optional[float],
+                          now: float) -> Tuple[str, float]:
+    """``(kind, started_at)`` for a same-route wait: the timer restarts when the refusal kind
+    (``drain`` / ``door``) changes, so each kind spends its own budget (a relay deploy is drain
+    refusals, then the door's 503; Prism P2 3e8d206c539a, t_3fc72d31)."""
+    new_kind = "door" if door else "drain"
+    if started_at is None or kind != new_kind:
+        return new_kind, now
+    return new_kind, started_at
+
+
 def relay_same_route_wait(*, door: bool, raw_retry_after: Any, waited_s: float) -> Optional[float]:
     """Seconds to sleep before re-trying the SAME route on a relay deploy drain (``door`` False)
     or a lane door 503 (``door`` True); None when that wait's budget is spent. One mechanism

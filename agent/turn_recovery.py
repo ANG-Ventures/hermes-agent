@@ -2106,13 +2106,16 @@ def route_classified_error(
     # 2-5 s); the walk after it skips every pooled lane behind the same door.
     _door_wait = classified.reason == FailoverReason.relay_door_down
     if classified.reason == FailoverReason.relay_draining or _door_wait:
-        from agent.fallback_wiring import relay_door_wait_s, relay_drain_wait_s, relay_same_route_wait
+        from agent.fallback_wiring import (relay_door_wait_s, relay_drain_wait_s,
+                                           relay_same_route_wait, relay_wait_started_at)
         from agent.fallback_wall_budget import note_excused_wait
 
         _drain_max = relay_door_wait_s() if _door_wait else relay_drain_wait_s()
         _drain_now = time.monotonic()
-        if _retry.relay_drain_started_at is None:
-            _retry.relay_drain_started_at = _drain_now
+        # Each refusal kind (drain / door) has its own budget: a kind change restarts the timer.
+        _retry.relay_drain_kind, _retry.relay_drain_started_at = relay_wait_started_at(
+            door=_door_wait, kind=_retry.relay_drain_kind,
+            started_at=_retry.relay_drain_started_at, now=_drain_now)
         _drain_waited = _drain_now - _retry.relay_drain_started_at
         _drain_headers = getattr(getattr(api_error, "response", None), "headers", None)
         _drain_ra = None

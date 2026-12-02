@@ -69,6 +69,9 @@ class TurnRetryState:
     # Wall-clock seconds since the first drain 503 of this attempt block;
     # bounded by ``fallback.relay_drain_wait_s``.
     relay_drain_started_at: float | None = None
+    # ``drain`` / ``door``: the refusal kind that started the timer above; a
+    # change of kind restarts it, so each kind keeps its own budget (t_3fc72d31).
+    relay_drain_kind: str | None = None
 
     # ── Bridge 409 tui_busy wait (``FailoverReason.session_busy``) ───────
     # True once this attempt block spent its one same-route wait; a second
