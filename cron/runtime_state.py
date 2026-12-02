@@ -78,7 +78,7 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #   claim_job_for_fire / due scan / _restore_unclaimed_slot      pending_slot, last_dispatch
 #   mark_job_run (_record_run_outcome + _advance_after_run)      last_run_at, next_run_at,
 #       last_status, last_error, last_delivery_error, failure_streak, error_repeat_streak,
-#       manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error, stuck_page_held,
+#       manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
 #       restart_requeue_count, interval_fire_at, interval_fire_tick, repeat.completed
 #   cron/unreachable_retry.py plan_retry / clear_state           unreachable_retry
 #   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr
@@ -97,7 +97,7 @@ RUNTIME_FIELDS = frozenset({
     "last_run_at", "next_run_at", "last_status", "last_error", "last_delivery_error",
     "last_delivery_unverified", "last_delivery_queued", "last_fire_error",
     "failure_streak", "error_repeat_streak", "manual_run_at", "manual_run_prompt",
-    "preflight_alerted", "stuck_page_held", "restart_requeue", "restart_requeue_count", "interval_fire_at",
+    "preflight_alerted", "restart_requeue", "restart_requeue_count", "interval_fire_at",
     "interval_fire_tick",
     "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "monitor_state",
     "replay_pending",

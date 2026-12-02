@@ -329,6 +329,11 @@ _REPEATED_ERROR_FIX_HINTS = (
 )
 
 
+# Last line of the one-time stuck-job page; the host-down gate never holds a delivery carrying it (t_107189b1).
+_STUCK_PAGE_TAIL = ("-# Further identical failures are not paged; you will hear again "
+                    "when the error changes.")
+
+
 def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
     """Alert-once gate for a no_agent job stuck on the same error.
 
@@ -348,8 +353,8 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
         streak = 1
     if streak < _REPEATED_ERROR_PAGE_TICKS:
         return None
-    if streak > _REPEATED_ERROR_PAGE_TICKS and not job.get("stuck_page_held"):
-        return ""  # paged already (a page held in the agent log only is re-issued, t_d6eba317)
+    if streak > _REPEATED_ERROR_PAGE_TICKS:
+        return ""
     job_id = job.get("id") or "<job_id>"
     job_name = job.get("name") or job_id
     cause = str(error).strip()
@@ -374,8 +379,7 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
         f"Cause: {cause_line}\n"
         f"Fix: {hint}\n"
         f"-# job {job_id} · error: {folded}\n"
-        "-# Further identical failures are not paged; you will hear again "
-        "when the error changes."
+        + _STUCK_PAGE_TAIL
     )
 
 
@@ -1996,6 +2000,12 @@ _HOST_DOWN_LEDGER = "suppressed.jsonl"
 _HOST_DOWN_PREFIX_KEY = "_host_down_prefix"
 
 
+_HOST_DOWN_PLANNED_KEY = "_host_down_planned"
+
+
+_HOST_DOWN_PLANNED_MAX_S = 12 * 3600
+
+
 _FLEET_HOSTS_REL = Path("scripts") / "lib" / "fleet-hosts.json"
 
 
@@ -2065,77 +2075,36 @@ def _host_down_producers(job: dict) -> List[str]:
 def _host_down_write_ledger(rows) -> None:
     for path, rec in rows:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)  # a planned mark may precede the latch dir
             with path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
         except Exception as e:
             logger.warning("host-down ledger write failed: %r", e)
 
 
-# Planned-down marks and fleet-pause holds (t_d6eba317): mirror of notify.py _planned_marks / _pause_marks /
-# _armed_latches (keep the three in lockstep). A host under an ACTIVE planned-down mark (since <= now < until,
-# until - since <= 12 h) or held by a fleet-pause manifest (scripts/lib/host_window.py pause_hold: WINDOW_PHASES,
-# lease + GRACE_S) is armed like a latched host, and the mark wins the label. A delivery deferred to ONLY such hosts
-# is planned fallout: its demoted copy is one agent-log row (logs_audience_gate), not a #logs post.
-_HOST_DOWN_PLANNED_DIR = Path("state") / "planned-down"
-_HOST_DOWN_PLANNED_MAX_S = 12 * 3600
-_HOST_DOWN_PLANNED_KEY = "_host_down_planned"
-_HOST_DOWN_HW_CACHE: dict = {}
-
-
-def _host_down_host_window(root: Path):
-    """<root>/scripts/lib/host_window.py, loaded from that tree once per (path, mtime); None when absent or
-    unloadable (fail open)."""
-    path = root / "scripts" / "lib" / "host_window.py"
+def _host_down_planned_reason(root: Path, host: str, now: float) -> Optional[str]:
+    """Why ``host`` is down on purpose, or None: an active <root>/state/planned-down/<host>.json mark
+    (since <= now < until, at most 12 h) or a fleet-pause hold (scripts/lib/host_window.py pause_hold).
+    Read for one host at a time; any unreadable or non-finite mark means "not planned" (t_107189b1)."""
     try:
-        key = (str(path), path.stat().st_mtime_ns)
-    except OSError:
-        return None
-    if key in _HOST_DOWN_HW_CACHE:
-        return _HOST_DOWN_HW_CACHE[key]
+        m = json.loads((root / "state" / "planned-down" / f"{host}.json").read_text(encoding="utf-8-sig"))
+        since, until = float(m["since"]), float(m["until"])
+        if since <= now < until and until - since <= _HOST_DOWN_PLANNED_MAX_S:
+            return f"planned-down: {m.get('reason') or 'planned'}"
+    except Exception:
+        pass
     try:
         import importlib.util
-        spec = importlib.util.spec_from_file_location("_fleet_host_window", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)   # host_window puts its own dir on sys.path for planned_down
-    except Exception as e:
-        logger.warning("host-down gate: host_window unavailable (%r); fleet-pause holds ignored", e)
-        mod = None
-    _HOST_DOWN_HW_CACHE.clear()
-    _HOST_DOWN_HW_CACHE[key] = mod
-    return mod
-
-
-def _host_down_planned(cfg: dict, root: Path) -> dict:
-    """{host: mark} for every table host under an active planned-down mark or a fleet-pause hold."""
-    t = time.time()
-    out: dict = {}
-    hw = None
-    for host in (cfg.get("hosts") or {}):
-        p = root / _HOST_DOWN_PLANNED_DIR / f"{host}.json"
-        try:
-            if p.is_file():
-                m = json.loads(p.read_text(encoding="utf-8-sig"))
-                since, until = float(m["since"]), float(m["until"])
-                if since <= t < until and until - since <= _HOST_DOWN_PLANNED_MAX_S:
-                    m["path"] = str(p)
-                    out[host] = m
-                    continue
-        except Exception:
-            pass
-        if hw is None:
-            hw = _host_down_host_window(root) or False
-        if not hw:
-            continue
-        try:
-            pm = hw.pause_hold(host, root, t)
-        except Exception:
-            pm = None
-        if pm:
-            out[host] = {"since": float(pm.get("paused_at") or 0), "until": float(pm["lease_until"]),
-                         "reason": pm.get("reason") or "planned", "by": pm.get("by") or "?",
-                         "label": f"fleet-pause {pm.get('id') or '?'}", "path": str(p)}
-    return out
+        import math
+        spec = importlib.util.spec_from_file_location(
+            "_fleet_host_window", root / "scripts" / "lib" / "host_window.py")
+        hw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hw)
+        pm = hw.pause_hold(host, root, now)
+        if pm and all(math.isfinite(float(pm.get(k) or 0)) for k in ("paused_at", "lease_until")):
+            return f"fleet-pause {pm.get('id') or '?'}: {pm.get('reason') or 'planned'}"
+    except Exception:
+        pass
+    return None
 
 
 def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
@@ -2174,21 +2143,6 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
                     "owner": h.get("owner") or f"{host}-deadman",
                     "latch_path": lp,
                 }
-        try:
-            planned = _host_down_planned(cfg, root)
-        except Exception as e:  # fail open: a mark reader error never arms anything
-            logger.warning("host-down gate: planned-down read failed (ignored): %r", e)
-            planned = {}
-        for host, m in planned.items():
-            h = (cfg.get("hosts") or {}).get(host) or {}
-            rec = armed.get(host) or {
-                "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(m["since"]))),
-                "owner": h.get("owner") or f"{host}-deadman",
-                # the suppressed ledger rides the owner's latch dir, so its recovery note counts them
-                "latch_path": (root / h["latch"]) if h.get("latch") else Path(m["path"]),
-            }
-            rec["planned"] = m
-            armed[host] = rec
         if not armed:
             return content, targets
         producers = _host_down_producers(job)
@@ -2206,24 +2160,19 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
         if not hosts:
             return content, targets
         first = armed[hosts[0]]
-        pm = first.get("planned")
-        if pm:  # a declared planned-down / fleet-pause, not a detected outage (notify.py's label)
-            until = time.strftime("%H:%M", time.localtime(float(pm["until"])))
-            prefix = (f"[{pm.get('label') or 'planned-down'}: {', '.join(hosts)} until {until} "
-                      f"({pm.get('reason') or 'planned'}, by {pm.get('by') or '?'}) — deferred to {first['owner']}]")
-        else:
-            prefix = (f"[host-down: {', '.join(hosts)} since {first['since']} — "
-                      f"deferred to {first['owner']}]")
+        prefix = (f"[host-down: {', '.join(hosts)} since {first['since']} — "
+                  f"deferred to {first['owner']}]")
+        # t_107189b1: routing above is unchanged. When EVERY host this demoted copy is deferred to is
+        # down on purpose (planned-down mark / fleet-pause hold), the copy is held in the agent log
+        # (logs_audience_gate) instead of posted. A stuck-job page is never held.
         held = None
-        # Hold only hosts the line itself points at (named, or the producer is their dependent). The
-        # transport-signature fallback (every armed host) is a guess, not proof of planned fallout, so a
-        # paused host never swallows an unrelated rc=255 (Prism e26b98ff9a3a).
-        _deps = cfg.get("hosts") or {}
-        pointed = _host_down_named(content or "", cfg) | {
-            h for h in armed if set(producers) & set((_deps.get(h) or {}).get("dependents") or [])}
-        if all(armed[h].get("planned") for h in hosts) and set(hosts) <= pointed:
-            held = {"held_host": ",".join(hosts),
-                    "held_reason": f"{pm.get('label') or 'planned-down'}: {pm.get('reason') or 'planned'}"}
+        try:
+            now = time.time()
+            reasons = [_host_down_planned_reason(root, h, now) for h in hosts]
+            if all(reasons) and _STUCK_PAGE_TAIL not in (content or ""):
+                held = {"held_host": ",".join(hosts), "held_reason": "; ".join(dict.fromkeys(reasons))}
+        except Exception as e:
+            logger.warning("host-down gate: planned read failed (posting as before): %r", e)
         new_targets = [dict(t) for t in targets]
         for i in alerts_idx:
             new_targets[i]["chat_id"] = _HOST_DOWN_LOGS_CHAT
@@ -4447,8 +4396,6 @@ def _compose_run_delivery(
             # Fork (t_04822736): a no_agent job repeating the identical error pages ONCE in the
             # house shape ("" = already paged, stay silent).
             deliver_content = _stuck_page
-            if _stuck_page:
-                job["_stuck_page"] = True  # _note_stuck_page_sent reads it after delivery
         elif agent_declared:
             # The agent already diagnosed the failure in prose; the summarizer's substring
             # heuristics would re-diagnose it ("timed out" -> blame the model service, "401" ->
@@ -4611,13 +4558,11 @@ def _save_compose_deliver(
         logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
 
     if not d.should_deliver:
-        job.pop("_stuck_page", None)
         return
     d.unresolved_origin = (
         _normalize_deliver_value(_delivery_lane_value(job, for_failure=not d.success)) == "origin"
         and not _resolve_delivery_targets(job, for_failure=not d.success)
     )
-    _djob = job
     try:
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
@@ -4636,12 +4581,12 @@ def _save_compose_deliver(
                 # on the failure path) honor the job's failure_deliver override (NS-788).
                 for_failure=not d.success,
             )
+            _copy_all_suppressed(_djob, job)
     except Exception as de:
         if isinstance(de, _FireClaimLostDuringSideEffect):
             raise
         d.delivery_error = str(de)
         logger.error("Delivery failed for job %s: %s", job["id"], de)
-    _note_stuck_page_sent(job, _djob, sent=not d.delivery_error)
 
 
 def _finish_interrupted_run(
@@ -4719,21 +4664,11 @@ def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_
     return True
 
 
-def _note_stuck_page_sent(job: dict, djob: dict, *, sent: bool) -> None:
-    """After a stuck-page delivery: a page that reached only the agent log (planned hold) stays
-    pending (``stuck_page_held``); one that left the process clears it (t_d6eba317, Prism). A
-    delivery that raised or errored (``sent`` False) leaves the marker as it was (Prism 3d34545cbadd)."""
-    if not job.pop("_stuck_page", False):
-        return
-    held = bool(djob.pop("_planned_held_only", False) or job.pop("_planned_held_only", False))
-    if not held and not sent:
-        return
-    if held or job.get("stuck_page_held"):
-        try:
-            from cron.jobs import set_stuck_page_held
-            set_stuck_page_held(job["id"], held)
-        except Exception as e:  # best-effort, like the incident marker
-            logger.warning("Job '%s': stuck-page hold marker write failed: %r", job.get("id"), e)
+def _copy_all_suppressed(djob: dict, job: dict) -> None:
+    """A findings-rerouted copy whose every target was suppressed (e.g. held in the agent log) sent
+    nothing; the run's incident is classified from ``job``, so carry the flag over (t_107189b1)."""
+    if djob is not job and djob.get("_notification_all_targets_suppressed"):
+        job["_notification_all_targets_suppressed"] = True
 
 
 def _deliver_crash_failure(
@@ -4750,10 +4685,8 @@ def _deliver_crash_failure(
         return None, "suppressed_acked"
     if _stuck_page == "":
         return None, "suppressed_acked"
-    if _stuck_page:
-        job["_stuck_page"] = True
     delivery_error = None
-    _djob = _findings_deliver_job(job, err_text)  # fails open to job itself
+    _djob = _findings_deliver_job(job, err_text)
     try:
         delivery_error = _deliver_result(
             # Fork: findings reroute on failure (#1502); `success=False` -> failure header.
@@ -4770,7 +4703,7 @@ def _deliver_crash_failure(
     except Exception as delivery_exc:
         delivery_error = str(delivery_exc)
         logger.error("Delivery failed for job %s: %s", job["id"], delivery_exc)
-    _note_stuck_page_sent(job, _djob, sent=not delivery_error)
+    _copy_all_suppressed(_djob, job)
     unresolved_origin = bool(
         not delivery_error
         and normalized_deliver == "origin"
