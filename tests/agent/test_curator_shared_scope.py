@@ -470,3 +470,18 @@ def test_background_overwrite_of_skill_md_must_keep_frontmatter(bg_review, kind,
     assert result["success"] is False, result
     assert "SKILL.md structure" in result["error"]
     assert (d / "SKILL.md").read_bytes() == before
+
+
+@pytest.mark.parametrize("op", ["remove", "write-empty"])
+def test_background_call_on_parent_cannot_unlink_or_empty_a_nested_skill(bg_review, op):
+    """Prism 0725849822bc: `child/SKILL.md` passes _validate_file_path and discovery indexes it as its own
+    skill, so a call naming the parent must not remove or blank it."""
+    child = bg_review["dirs"]["shared"] / "child"
+    child.mkdir()
+    (child / "SKILL.md").write_text("---\nname: child\ndescription: t\n---\n\nnested body\n", encoding="utf-8")
+    before = (child / "SKILL.md").read_bytes()
+    kw = (dict(action="remove_file", file_path="child/SKILL.md") if op == "remove"
+          else dict(action="write_file", file_path="child/SKILL.md", file_content=""))
+    result = bg_review["call"](name="shared-one", **kw)
+    assert result["success"] is False, result
+    assert (child / "SKILL.md").read_bytes() == before

@@ -602,11 +602,15 @@ def _resolve_supporting_file(skill_dir: Path, file_path: str):
 
 
 def _is_entry_point(skill_dir: Path, target: Path) -> bool:
-    """True when ``target`` is the skill's own SKILL.md (not a supporting file named SKILL.md)."""
+    """True when ``target`` is a skill entry point: the skill's own SKILL.md, or ``<child>/SKILL.md`` that
+    discovery indexes as a nested skill. ``references/SKILL.md`` (under an allowed subdir) is a supporting file."""
+    if target.name != "SKILL.md":
+        return False
     try:
-        return target.resolve() == (skill_dir / "SKILL.md").resolve()
-    except OSError:
-        return target == skill_dir / "SKILL.md"
+        rel = target.resolve().relative_to(skill_dir.resolve())
+    except (OSError, ValueError):
+        return True  # cannot place it inside the skill: treat as an entry point (refuse, never unlink)
+    return len(rel.parts) == 1 or rel.parts[0] not in ALLOWED_SUBDIRS
 
 
 def _locate_for_write(name: str, action: str, not_found_suffix: str = "", *,
