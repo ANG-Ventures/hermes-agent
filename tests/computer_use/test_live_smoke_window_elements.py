@@ -1,9 +1,9 @@
 """The opt-in live smoke's two element readers must negotiate compact Cua responses too."""
 import asyncio
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 
 import pytest
+from mcp.types import CallToolResult, ListToolsResult, Tool
 
 from tests.computer_use import live_cua_0_9_smoke as smoke
 
@@ -27,9 +27,10 @@ def test_smoke_negotiates_both_element_reads(monkeypatch, properties, structured
             pass
 
         async def list_tools(self):
-            return SimpleNamespace(tools=[
-                SimpleNamespace(name="get_window_state", inputSchema={"type": "object", "properties": properties}),
-                SimpleNamespace(name="type_text", inputSchema={
+            # Real mcp 2.x models (snake_case attributes, camelCase only as aliases), not look-alike namespaces.
+            return ListToolsResult(tools=[
+                Tool(name="get_window_state", input_schema={"type": "object", "properties": properties}),
+                Tool(name="type_text", input_schema={
                     "type": "object", "properties": type_properties, "additionalProperties": False}),
             ])
 
@@ -46,7 +47,7 @@ def test_smoke_negotiates_both_element_reads(monkeypatch, properties, structured
                 editor["value"] = args["text"]
             if name == "launch_app":
                 data = {"pid": 101, "windows": [{"window_id": 202}]}
-            return SimpleNamespace(content=[], structuredContent=data, isError=False)
+            return CallToolResult(content=[], structured_content=data, is_error=False)
 
     @asynccontextmanager
     async def stdio(_params):

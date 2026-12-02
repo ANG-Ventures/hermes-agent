@@ -26,6 +26,7 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tools.computer_use.cua_backend_parse import _mcp_field
 from tools.computer_use.cua_backend_session import _AsyncBridge, _CuaDriverSession
 
 
@@ -240,7 +241,7 @@ async def run_smoke(socket_path: str) -> dict[str, dict[str, Any]]:
                             report["foreground"] = {
                                 "classification": (
                                     "pass"
-                                    if not focus.isError
+                                    if not _mcp_field(focus, "is_error", "isError", False)
                                     and not refusal_code(typed)
                                     and not refusal_code(saved)
                                     and (
@@ -251,7 +252,7 @@ async def run_smoke(socket_path: str) -> dict[str, dict[str, Any]]:
                                     )
                                     else "unproven"
                                 ),
-                                "focus_transport_ok": not focus.isError,
+                                "focus_transport_ok": not _mcp_field(focus, "is_error", "isError", False),
                                 "effect": typed.get("effect"),
                                 "verified": typed.get("verified"),
                                 "fresh_state": bool(after.get("elements")),
