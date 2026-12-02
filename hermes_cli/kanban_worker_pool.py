@@ -630,9 +630,11 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
 
 def absent_hosts(plan) -> frozenset:
     """Lower-cased pool hosts this plan's probe marked unreachable (``reachable is False``: the
-    ``closed:absent`` / ``pin_host_unreachable`` hosts). Not probed (None) is unknown, never absent."""
+    ``closed:absent`` / ``pin_host_unreachable`` hosts), plus every host in a spawn-unreachable backoff
+    (:func:`host_fault`, t_62763de9). Not probed (None) is unknown, never absent."""
     detail = getattr(plan, "detail", None) or {}
-    return frozenset(n.lower() for n, d in detail.items() if isinstance(d, Mapping) and d.get("reachable") is False)
+    return frozenset(n.lower() for n, d in detail.items()
+                     if (isinstance(d, Mapping) and d.get("reachable") is False) or host_fault(n) is not None)
 
 
 def card_need_evidence(body: Optional[str]) -> Dict[str, str]:
@@ -2180,7 +2182,10 @@ def probe_host(h: PoolHost, runner: Callable = subprocess.run, *,
         return got
     rec.fails += 1
     rec.last_error = err
-    rec.reused = (not refused and rec.last_sample is not None and rec.last_ok_at is not None
+    # A host that may be away (``absence: optional``, a roaming laptop) gets no grace: it is placed on only
+    # while it answers (t_62763de9).
+    rec.reused = (not refused and getattr(h, "absence", None) != "optional"
+                  and rec.last_sample is not None and rec.last_ok_at is not None
                   and rec.fails <= PROBE_GRACE_FAILS
                   and rec.last_tried_at - rec.last_ok_at <= PROBE_GRACE_SECONDS)
     logger.warning("kanban pool: %s", probe_note(h, memory))
@@ -2229,6 +2234,35 @@ def board_fault(host: str, board: str, *, now: Optional[float] = None) -> Option
     now = time.monotonic() if now is None else now
     if now >= got[0]:
         _board_faults.pop((host.lower(), board), None)
+        return None
+    return got[1]
+
+
+# -- per-host spawn-unreachable backoff (t_62763de9) --------------------------
+# A spawn whose ssh to the pool host failed at the TRANSPORT (rc 255: the host
+# is off the LAN, asleep, roaming) skips that host for HOST_FAULT_SECONDS, on
+# every board: the probe may have answered once this tick (mbp-2026 2026-12-01
+# 00:02 came up, then timed out) or still hold a grace sample, and a card that
+# lands there fails its mkdir. Unpinned cards fall through to the next host;
+# a card pinned to it reads ``pin_host_unreachable``. In-process, like the
+# board faults: after a restart the probe re-proves the host.
+HOST_FAULT_SECONDS = 600
+_host_faults: Dict[str, Tuple[float, str]] = {}
+
+
+def mark_host_fault(host: str, why: str, *, now: Optional[float] = None) -> None:
+    now = time.monotonic() if now is None else now
+    _host_faults[host.lower()] = (now + HOST_FAULT_SECONDS, why)
+
+
+def host_fault(host: str, *, now: Optional[float] = None) -> Optional[str]:
+    """Why spawns skip ``host`` now, or None."""
+    got = _host_faults.get(host.lower())
+    if got is None:
+        return None
+    now = time.monotonic() if now is None else now
+    if now >= got[0]:
+        _host_faults.pop(host.lower(), None)
         return None
     return got[1]
 
@@ -2453,6 +2487,8 @@ class SpilloverPlan:
                     else "pin_host_dropped"
                     if low in {h.lower() for h in (self.config.hosts or ())}
                     else "pin_unknown_host")
+        if host_fault(pin) is not None:
+            return "pin_host_unreachable"   # a spawn's ssh failed at the transport (t_62763de9)
         if skip_admission:
             # kanban admit (t_32e8796a): no slot / band / pressure verdict; the
             # host's fleet-roles state still binds.
@@ -2567,6 +2603,15 @@ class SpilloverPlan:
                 return None
         else:
             allowed = set(self.hosts)
+        # t_62763de9: a host whose last spawn could not reach it is skipped for the backoff, so an
+        # unpinned card falls through to the next host instead of failing there again.
+        faulted = {n: w for n in allowed if n in self.hosts for w in [host_fault(n)] if w is not None}
+        if faulted:
+            allowed = allowed - set(faulted)
+            if not allowed:
+                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
+                    f"{n}: spawn unreachable, backoff: {w}" for n, w in sorted(faulted.items())) + ")"
+                return None
         unhostable = {n: w for n in allowed if n in self.hosts
                       for w in [self.board_refusal(n, board)] if w is not None}
         if unhostable:
