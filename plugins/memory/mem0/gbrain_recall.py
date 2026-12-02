@@ -214,6 +214,17 @@ def _extract_json(raw: str) -> Optional[Any]:
         return None
 
 
+def gate_score(row: Dict[str, Any]) -> float:
+    """The score `min_score` is compared with, on the same scale for gbrain v0.48 and v0.60.
+
+    v0.48 `score` is the fused vector/keyword score (top hits ~0.5..1.2). v0.60 (#7156, src/core/search/score-contract.ts)
+    puts the rerank/rank score in `score` (raw reranker logits, e.g. -7.4..18.5) and keeps the fused value it replaced
+    as `fused_score` on every row whose score it changed; a row it left alone has score == fused score. So
+    `fused_score`, else `score`, is the fused score on both versions."""
+    fused = row.get("fused_score")
+    return float((fused if fused is not None else row.get("score", 0)) or 0)
+
+
 def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]:
     """Pure: map a `search` tools/call response to the pointer shape.
 
@@ -238,7 +249,7 @@ def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]
         if not isinstance(r, dict):
             continue
         try:
-            score = float(r.get("score", 0) or 0)
+            score = gate_score(r)
         except (TypeError, ValueError):
             score = 0.0
         if score < float(min_score):
