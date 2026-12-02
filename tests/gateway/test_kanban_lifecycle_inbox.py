@@ -143,7 +143,7 @@ def test_send_back_for_session_a_card_is_an_inbox_record_and_no_chat_post(tmp_pa
 
 def test_kill_switch_posts_as_before(tmp_path, monkeypatch, fleet_root):
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "k.db"))
-    monkeypatch.setattr(li, "resolve_enabled", lambda: False)
+    monkeypatch.setattr(li, "resolve_enabled", lambda home=None: False)
     kb.init_db()
     _send_back_on_foreign_card()
     adapter = RecordingAdapter()
@@ -176,6 +176,7 @@ def test_wants_inbox(kind, target, enabled, want):
 
 @pytest.mark.parametrize("cfg,want", [({}, True), ({"lifecycle_inbox": False}, False),
                                       ({"lifecycle_inbox": "off"}, False), ({"lifecycle_inbox": "on"}, True),
+                                      ({"lifecycle_inbox": 0}, False), ({"lifecycle_inbox": 1}, True),
                                       (None, True)])
 def test_parse_enabled(cfg, want):
     assert li.parse_enabled(cfg) is want
@@ -230,3 +231,81 @@ def test_notify_only_subscriber_keeps_its_chat_post(tmp_path, monkeypatch, fleet
 def test_wants_inbox_needs_a_wake_leg():
     assert li.wants_inbox("changes_requested", None, True, wakes=False) is False
     assert li.wants_inbox("crashed", None, True, wakes=True) is True
+
+
+def test_wake_only_self_caused_event_still_wakes_with_a_working_inbox(tmp_path, monkeypatch, fleet_root):
+    """Prism P1 b118ac288b4f (round 2): a wake-only sub posts nothing, so the inbox must not take the line and
+    turn the event into a self-echo that skips the wake (its only delivery)."""
+    from tests.gateway import test_kanban_notifier as tkn
+
+    class FileScanningAdapter(tkn.RecordingAdapter):  # the repro: a scan that finds no files
+        def extract_local_files(self, text):
+            return [], text
+
+    monkeypatch.setattr(tkn, "RecordingAdapter", FileScanningAdapter)
+    tkn.test_self_caused_event_on_wake_only_sub_still_wakes(tmp_path, monkeypatch)
+    assert _calls(fleet_root) == []
+
+
+class RefusingAdapter(RecordingAdapter):
+    async def handle_message(self, event):
+        self.handled.append(event)  # never accepted: deliver_wake raises WakeNotAccepted
+
+
+def test_refused_wake_posts_the_held_line(tmp_path, monkeypatch, fleet_root):
+    """Prism P1 8b42022bd988: the wake was the delivery of the inbox-held send-back; refused -> it posts."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "k.db"))
+    kb.init_db()
+    task_id = _send_back_on_foreign_card()
+    adapter = RefusingAdapter()
+    asyncio.run(_run_one_tick(monkeypatch, _runner(adapter)))
+    assert len(adapter.handled) == 1                            # the wake was tried
+    assert len(adapter.sent) == 1 and adapter.sent[0]["chat_id"] == "apollo-chat"
+    assert f"Kanban {task_id} review requested changes/BLOCK" in adapter.sent[0]["text"]
+
+
+def test_resolve_enabled_reads_the_named_profile_home(tmp_path):
+    """Prism P1 cbb21280e244: the switch is read from the subscription owner's profile, not the launch one."""
+    off, on = tmp_path / "secondary", tmp_path / "other"
+    off.mkdir()
+    on.mkdir()
+    (off / "config.yaml").write_text("kanban:\n  lifecycle_inbox: false\n")
+    (on / "config.yaml").write_text("kanban: {}\n")
+    assert li.resolve_enabled(off) is False
+    assert li.resolve_enabled(on) is True
+
+
+def test_notifier_uses_the_owner_profile_switch(tmp_path, monkeypatch, fleet_root):
+    """Multiplexed gateway: the launch profile leaves the inbox on; the sub's owner 'secondary' turns it off,
+    so its send-back posts to its chat."""
+    import hermes_cli.profiles as profiles
+
+    homes = {"secondary": tmp_path / "p-secondary"}
+    monkeypatch.setattr(profiles, "get_profile_dir", lambda name: homes.get(name, tmp_path / f"p-{name}"))
+    seen = []
+
+    def fake_resolve(home=None):
+        seen.append(home)
+        return home != homes["secondary"]
+
+    monkeypatch.setattr(li, "resolve_enabled", fake_resolve)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "k.db"))
+    kb.init_db()
+    task_id = _send_back_on_foreign_card()
+    conn = kbc.connect()
+    try:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE kanban_notify_subs SET notifier_profile='secondary' WHERE task_id=?", (task_id,))
+    finally:
+        conn.close()
+    primary, secondary = RecordingAdapter(), RecordingAdapter()
+    runner = _runner(primary)
+    runner._profile_adapters = {"secondary": {Platform.TELEGRAM: secondary}}
+
+    class _Cfg:
+        multiplex_profiles = True
+
+    runner.config = _Cfg()
+    asyncio.run(_run_one_tick(monkeypatch, runner))
+    assert homes["secondary"] in seen
+    assert len(secondary.sent) == 1 and primary.sent == [] and _calls(fleet_root) == []

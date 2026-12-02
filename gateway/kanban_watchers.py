@@ -2090,6 +2090,22 @@ class GatewayKanbanWatchersMixin:
                                     home = None
                             _suppress_cfgs[name] = _ns.resolve_config(home)
                         return _suppress_cfgs[name]
+
+                    # t_827efc7b: kanban.lifecycle_inbox, per OWNING profile too (Prism P1 cbb21280e244).
+                    _inbox_on: dict[str, bool] = {}
+
+                    def _inbox_on_for(profile: Optional[str]) -> bool:
+                        name = (profile or notifier_profile or "default").strip() or "default"
+                        if name not in _inbox_on:
+                            home = None
+                            if getattr(getattr(self, "config", None), "multiplex_profiles", False):
+                                try:
+                                    from hermes_cli.profiles import get_profile_dir
+                                    home = get_profile_dir(name)
+                                except Exception:
+                                    home = None
+                            _inbox_on[name] = _li.resolve_enabled(home)
+                        return _inbox_on[name]
                     from hermes_cli import kanban_open_pr as _open_pr
 
                     _cg_query = getattr(self, "_kanban_close_gate_query", None) or _open_pr.memo_query()
@@ -2449,6 +2465,7 @@ class GatewayKanbanWatchersMixin:
                                         "ready_state": ready_state,
                                         "self_event_ids": _self_ids,
                                         "suppressed": suppressed,
+                                        "lifecycle_inbox": _inbox_on_for(owner_profile),
                                         **({"auto": auto} if auto else {}),
                                     })
                                 except Exception as sub_exc:
@@ -2479,8 +2496,6 @@ class GatewayKanbanWatchersMixin:
                 _route_mode, _home_window = (
                     _hr.resolve_route_config() if lifecycle_channel else (_hr.ROUTE_CHANNEL, 0)
                 )
-                # t_827efc7b: lifecycle notices bound for a subscriber chat -> the agent inbox.
-                _lifecycle_inbox = _li.resolve_enabled() if deliveries else False
                 # (board, task, event id, channel) already posted to the
                 # lifecycle channel; bounded, survives across ticks so a
                 # rewound sibling sub cannot re-post the same receipt.
@@ -2637,6 +2652,9 @@ class GatewayKanbanWatchersMixin:
                     # Events whose passive line was confirmed delivered; only
                     # these may have their wake skipped as a self-echo.
                     _sent_event_ids: set[int] = set()
+                    # t_827efc7b: (msg, metadata) of lines recorded to the agent inbox
+                    # instead of posted; posted after all if the wake is refused.
+                    _inbox_held: list[tuple[str, dict]] = []
                     for ev in d["events"]:
                         kind = ev.kind
                         lane_key = None
@@ -2878,29 +2896,6 @@ class GatewayKanbanWatchersMixin:
                                 )
                             else:
                                 _routed = None
-                        # t_827efc7b: a card lifecycle notice that would post to the
-                        # subscriber's chat (a send-back for a card homed in another
-                        # session reached #apollo this way) is the card's agent-inbox
-                        # item instead, when this event's wake leg fires (the wake in
-                        # the loop's else clause still runs). A notify-only sub keeps
-                        # its post; a failed record posts as before.
-                        # A handoff carrying uploadable artifacts is a deliverable, not
-                        # a notice: it keeps the chat post and its uploads (Prism P1
-                        # b118ac288b4f).
-                        if (
-                            _li.wants_inbox(kind, _routed, _lifecycle_inbox,
-                                            wakes=wake_agent or _defer_pending)
-                            and not (d.get("suppressed") or {}).get(ev.id)
-                            and not self._kanban_lifecycle_has_artifacts(adapter, kind, ev, task)
-                            and await _to_thread_process_service(
-                                _li.record, sub["task_id"], getattr(task, "session_id", None),
-                                kind, ev.id, msg,
-                            )
-                        ):
-                            # The inbox item is this event's passive delivery: a
-                            # transition from this chat's own session skips the wake.
-                            _sent_event_ids.add(ev.id)
-                            continue
                         # t_4c7da648: a redundant event (the receiving side's
                         # own close) posts nothing to the chat. Its line goes
                         # to the lifecycle channel tagged [suppressed:<why>]
@@ -3000,6 +2995,28 @@ class GatewayKanbanWatchersMixin:
                             # below is the sole delivery — the failure counter
                             # is resolved (reset or bumped) by the wake
                             # outcome there, not by skipping the send here.
+                            continue
+                        # t_827efc7b: a card lifecycle notice about to post to the
+                        # subscriber's chat (a send-back for a card homed in another
+                        # session reached #apollo this way) is the card's agent-inbox
+                        # item instead, when this event's wake leg fires. Placed after
+                        # the wake-only / non-push / #alerts-home skips, so it only
+                        # replaces a post that would really be sent (Prism P1
+                        # b118ac288b4f). A handoff with files to upload keeps its post;
+                        # a failed record posts as before; a refused wake posts the
+                        # held line below (Prism P1 8b42022bd988).
+                        if (
+                            _li.wants_inbox(kind, _routed, d.get("lifecycle_inbox", False), wakes=wake_agent)
+                            and not _art_paths
+                            and await _to_thread_process_service(
+                                _li.record, sub["task_id"], getattr(task, "session_id", None),
+                                kind, ev.id, msg,
+                            )
+                        ):
+                            # The inbox item is this event's passive delivery: a
+                            # transition from this chat's own session skips the wake.
+                            _sent_event_ids.add(ev.id)
+                            _inbox_held.append((msg, metadata))
                             continue
                         # A target the adapter classified as gone (deleted
                         # chat/thread) never comes back: drop on the first
@@ -3609,6 +3626,17 @@ class GatewayKanbanWatchersMixin:
                                     "kanban notifier: wakeup injection failed for %s: %s",
                                     sub["task_id"], _wk_err, exc_info=True,
                                 )
+                                # t_827efc7b: the wake was the delivery of the lines
+                                # held in the agent inbox; post them after all.
+                                for _held_msg, _held_meta in _inbox_held:
+                                    try:
+                                        async with _served_profile_scope(self, plat, sub, sub_profile):
+                                            await adapter.send(sub["chat_id"], _held_msg, metadata=_held_meta)
+                                    except Exception as _held_exc:
+                                        logger.warning(
+                                            "kanban notifier: inbox-held line for %s not posted after "
+                                            "a refused wake: %s", sub["task_id"], _held_exc,
+                                        )
                         if task_terminal:
                             await _to_thread_process_service(
                                 self._kanban_unsub, sub, board_slug,
@@ -3727,18 +3755,6 @@ class GatewayKanbanWatchersMixin:
 
         from gateway.platforms.base import BasePlatformAdapter
         return BasePlatformAdapter.filter_local_delivery_paths(candidates)
-
-    @classmethod
-    def _kanban_lifecycle_has_artifacts(cls, adapter, kind, ev, task) -> bool:
-        """t_827efc7b: True when a handoff line carries files to upload; such a line keeps its chat post.
-        A failed scan counts as True (post as before: a deliverable is never lost)."""
-        if kind not in ("completed", "review_requested"):
-            return False
-        try:
-            return bool(cls._kanban_artifact_paths(adapter, getattr(ev, "payload", None), task))
-        except Exception as exc:
-            logger.debug("kanban lifecycle-inbox: artifact scan failed, keeping the post: %s", exc)
-            return True
 
     async def _deliver_kanban_artifacts(
         self, *, adapter, chat_id: str, metadata: dict, event_payload: Optional[dict], task,

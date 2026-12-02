@@ -20,9 +20,10 @@ escalation sends one #alerts line (Ace: notices to the inbox, failures to #alert
 directly because a crash the woken owner retries within the hour is not a page; the inbox clock is the
 existing, deduped path for "nobody handled it".
 
-Only a subscription whose wake leg fires for the event takes the inbox route: the wake is what reaches the
-subscriber's session. A notify-only subscription (or a wake sent as notify under load) posts as before, since
-the chat line is its only delivery.
+Only a line that WOULD be posted now, on a subscription whose wake leg fires for the event, takes the inbox
+route: the wake is what reaches the subscriber's session. A notify-only subscription (or a wake sent as notify
+under load) posts as before, since the chat line is its only delivery; a wake-only subscription posts nothing
+and keeps its wake. If the wake is refused, the held lines post to the chat after all (Prism P1 8b42022bd988).
 
 Kill switch: ``kanban.lifecycle_inbox: false``. Any failure to record falls back to the chat post (a
 notice is never lost, the same rule as ``kanban_notify_suppress.record_suppressed``).
@@ -49,14 +50,28 @@ def parse_enabled(kcfg: Any) -> bool:
     raw = kcfg.get("lifecycle_inbox", True) if isinstance(kcfg, dict) else True
     if isinstance(raw, str):
         return raw.strip().lower() not in ("0", "false", "off", "no")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return raw != 0  # an unquoted YAML ``0`` (Prism P2 27e77bd1d876)
     return raw is not False
 
 
-def resolve_enabled() -> bool:
+def resolve_enabled(profile_home: Optional[Any] = None) -> bool:
+    """``profile_home``: read THAT profile's config. A multiplexing gateway serves several profiles from one
+    notifier, so each subscription's owner sets its own switch (Prism P1 cbb21280e244; same rule as
+    ``kanban_notify_suppress.resolve_config``). ``None`` = the current scope's home."""
     try:
         from hermes_cli.config import load_config_readonly
 
-        kcfg = (load_config_readonly() or {}).get("kanban") or {}
+        if profile_home is not None:
+            from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+            token = set_hermes_home_override(str(profile_home))
+            try:
+                kcfg = (load_config_readonly() or {}).get("kanban") or {}
+            finally:
+                reset_hermes_home_override(token)
+        else:
+            kcfg = (load_config_readonly() or {}).get("kanban") or {}
     except Exception:
         kcfg = {}
     return parse_enabled(kcfg)
