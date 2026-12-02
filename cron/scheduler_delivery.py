@@ -2117,6 +2117,10 @@ def _deliver_result(
     for target in targets:
         # Per target: only the host-down demoted copies wear the prefix.
         _host_down_prefix = target.pop(_sched._HOST_DOWN_PREFIX_KEY, None)
+        _host_down_planned = target.pop(_sched._HOST_DOWN_PLANNED_KEY, None)
+        if _host_down_planned:  # the operator's free-form reason: redact the whole of it, then cap it
+            _host_down_planned = dict(_host_down_planned, held_reason=_redact_cron_payload(
+                str(_host_down_planned.get("held_reason") or ""), "held reason")[:200])
         cleaned_delivery_content = (
             f"{_host_down_prefix} {_unprefixed_delivery_content}"
             if _host_down_prefix else _unprefixed_delivery_content
@@ -2128,9 +2132,12 @@ def _deliver_result(
             thread_id=target.get("thread_id"), success=success,
             has_media=bool(requested_media), demoted=bool(_host_down_prefix),
             text=mirror_text,  # redacted + unwrapped
-            get_home=lambda: _sched.get_hermes_home(),
+            get_home=lambda: _sched.get_hermes_home(), planned=_host_down_planned,
         )
         if _logs_audience == "agent":
+            if _host_down_planned:  # held planned fallout: ledgered and counted as the #logs copy it replaces
+                _sched._host_down_write_ledger(host_down_ledger)
+                host_down_ledger.clear()
             continue
         # #logs is a digest, not a stream (t_42a9c32b): a green no_agent run
         # bound for #logs joins notify.py's digest spool while it is armed.

@@ -329,6 +329,11 @@ _REPEATED_ERROR_FIX_HINTS = (
 )
 
 
+# Last line of the one-time stuck-job page; the host-down gate never holds a delivery carrying it (t_107189b1).
+_STUCK_PAGE_TAIL = ("-# Further identical failures are not paged; you will hear again "
+                    "when the error changes.")
+
+
 def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
     """Alert-once gate for a no_agent job stuck on the same error.
 
@@ -374,8 +379,7 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
         f"Cause: {cause_line}\n"
         f"Fix: {hint}\n"
         f"-# job {job_id} · error: {folded}\n"
-        "-# Further identical failures are not paged; you will hear again "
-        "when the error changes."
+        + _STUCK_PAGE_TAIL
     )
 
 
@@ -1996,6 +2000,12 @@ _HOST_DOWN_LEDGER = "suppressed.jsonl"
 _HOST_DOWN_PREFIX_KEY = "_host_down_prefix"
 
 
+_HOST_DOWN_PLANNED_KEY = "_host_down_planned"
+
+
+_HOST_DOWN_PLANNED_MAX_S = 12 * 3600
+
+
 _FLEET_HOSTS_REL = Path("scripts") / "lib" / "fleet-hosts.json"
 
 
@@ -2071,6 +2081,32 @@ def _host_down_write_ledger(rows) -> None:
             logger.warning("host-down ledger write failed: %r", e)
 
 
+def _host_down_planned_reason(root: Path, host: str, now: float) -> Optional[str]:
+    """Why ``host`` is down on purpose, or None: an active <root>/state/planned-down/<host>.json mark
+    (since <= now < until, at most 12 h) or a fleet-pause hold (scripts/lib/host_window.py pause_hold).
+    Read for one host at a time; any unreadable or non-finite mark means "not planned" (t_107189b1)."""
+    try:
+        m = json.loads((root / "state" / "planned-down" / f"{host}.json").read_text(encoding="utf-8-sig"))
+        since, until = float(m["since"]), float(m["until"])
+        if since <= now < until and until - since <= _HOST_DOWN_PLANNED_MAX_S:
+            return f"planned-down: {m.get('reason') or 'planned'}"
+    except (Exception, SystemExit):
+        pass
+    try:
+        import importlib.util
+        import math
+        spec = importlib.util.spec_from_file_location(
+            "_fleet_host_window", root / "scripts" / "lib" / "host_window.py")
+        hw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hw)
+        pm = hw.pause_hold(host, root, now)
+        if pm and all(math.isfinite(float(pm.get(k) or 0)) for k in ("paused_at", "lease_until")):
+            return f"fleet-pause {pm.get('id') or '?'}: {pm.get('reason') or 'planned'}"
+    except (Exception, SystemExit):  # a helper that exits at load means "not planned", never "no delivery"
+        pass
+    return None
+
+
 def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
                           pending_ledger: Optional[list] = None):
     """Return (content, targets) with #alerts targets demoted to #logs when the
@@ -2126,6 +2162,17 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
         first = armed[hosts[0]]
         prefix = (f"[host-down: {', '.join(hosts)} since {first['since']} — "
                   f"deferred to {first['owner']}]")
+        # t_107189b1: routing above is unchanged. When EVERY host this demoted copy is deferred to is
+        # down on purpose (planned-down mark / fleet-pause hold), the copy is held in the agent log
+        # (logs_audience_gate) instead of posted. A stuck-job page is never held.
+        held = None
+        try:
+            now = time.time()
+            reasons = [_host_down_planned_reason(root, h, now) for h in hosts]
+            if all(reasons) and _STUCK_PAGE_TAIL not in (content or ""):
+                held = {"held_host": ",".join(hosts), "held_reason": "; ".join(dict.fromkeys(reasons))}
+        except (Exception, SystemExit) as e:
+            logger.warning("host-down gate: planned read failed (posting as before): %r", e)
         new_targets = [dict(t) for t in targets]
         for i in alerts_idx:
             new_targets[i]["chat_id"] = _HOST_DOWN_LOGS_CHAT
@@ -2133,6 +2180,8 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
             # Per target: only the demoted copies wear the prefix; every other
             # target gets the content unchanged (FleetReview #31).
             new_targets[i][_HOST_DOWN_PREFIX_KEY] = prefix
+            if held:
+                new_targets[i][_HOST_DOWN_PLANNED_KEY] = held
         rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "producer": producers[0] if producers else "unknown",
