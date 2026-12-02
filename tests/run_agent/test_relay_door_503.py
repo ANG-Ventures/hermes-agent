@@ -364,3 +364,112 @@ def test_lcm_door_past_the_wait_never_counts_toward_the_summary_circuit():
                 text, source_tokens=4000, token_budget=500, circuit_breaker=breaker)
     assert breaker._failures == {} and breaker._open_until == {}
     assert call.call_count == 1  # no L2 on the same door, no L3 truncation
+
+
+# ── Each refusal kind keeps its own budget (Prism P2 3e8d206c539a, t_3fc72d31) ──
+# A relay deploy is drain refusals (up to ~30 s) and then the door's 503 once the relay is
+# gone. Before the fix both waits measured from the first refusal of either kind, so the
+# drain seconds came off the door's 90 s budget (and the door's off the drain's).
+
+DRAIN_BODY = {"error": "draining-for-deploy", "retry_after": 15,
+              "relay_error_class": "pool_pressure", "relay_error_hop": "relay",
+              "relay_error_cause": "deploy-drain"}
+
+
+def drain_error(*, retry_after: str = "5") -> openai.APIStatusError:
+    """The relay's deploy-drain 503 (hop relay), built the way the OpenAI SDK builds it."""
+    return door_error(DRAIN_BODY, retry_after=retry_after)
+
+
+def test_drain_then_door_gives_the_door_its_full_budget():
+    agent, clock = _make_agent(), _Clock()
+    calls = []
+
+    def fake_api_call(api_kwargs):
+        calls.append((agent.provider, agent.model))
+        t = clock.now - clock.t0
+        if t < 25.0:
+            raise drain_error()
+        if t < 25.0 + 80.0:
+            raise door_error()
+        return _mock_response("served after the relay deploy")
+
+    with patch("agent.fallback_wiring.relay_drain_wait_s", return_value=300.0):
+        result, activate, _ = _run(agent, fake_api_call, clock)
+    assert result["completed"] is True
+    assert result["final_response"] == "served after the relay deploy"
+    assert set(calls) == {("claude-alr", "claude-fable-5-2")}
+    activate.assert_not_called()
+    assert agent._fallback_activated is False
+    assert clock.now - clock.t0 >= 105.0
+
+
+def test_door_then_drain_gives_the_drain_its_full_budget():
+    agent, clock = _make_agent(), _Clock()
+    calls = []
+
+    def fake_api_call(api_kwargs):
+        calls.append((agent.provider, agent.model))
+        t = clock.now - clock.t0
+        if t < 60.0:
+            raise door_error()
+        if t < 60.0 + 25.0:
+            raise drain_error()
+        return _mock_response("served after the drain")
+
+    # A 30 s drain budget: on one shared timer the drain would start 60 s in and fail over.
+    with patch("agent.fallback_wiring.relay_drain_wait_s", return_value=30.0):
+        result, activate, _ = _run(agent, fake_api_call, clock)
+    assert result["final_response"] == "served after the drain"
+    assert set(calls) == {("claude-alr", "claude-fable-5-2")}
+    activate.assert_not_called()
+
+
+def test_aux_caller_drain_then_door_gives_the_door_its_full_budget():
+    from agent import auxiliary_client as aux
+
+    clock = _Clock()
+
+    def call():
+        t = clock.now - clock.t0
+        if t < 25.0:
+            raise drain_error()
+        if t < 25.0 + 80.0:
+            raise door_error()
+        return "summary"
+
+    with (
+        patch.object(aux, "time", clock),
+        patch.object(aux, "_relay_drain_sleep", side_effect=clock.sleep),
+        patch("agent.fallback_wiring.relay_drain_wait_s", return_value=300.0),
+        patch("agent.fallback_wiring.relay_door_wait_s", return_value=90.0, create=True),
+    ):
+        assert aux._call_through_relay_drain(call, "compression") == "summary"
+    assert clock.now - clock.t0 >= 105.0
+
+
+def test_aux_caller_async_door_then_drain_gives_the_drain_its_full_budget():
+    import asyncio
+
+    from agent import auxiliary_client as aux
+
+    clock = _Clock()
+
+    async def call():
+        t = clock.now - clock.t0
+        if t < 60.0:
+            raise door_error()
+        if t < 60.0 + 25.0:
+            raise drain_error()
+        return "summary"
+
+    async def _sleep(s):
+        clock.sleep(s)
+
+    with (
+        patch.object(aux, "time", clock),
+        patch.object(aux, "_arelay_drain_sleep", side_effect=_sleep),
+        patch("agent.fallback_wiring.relay_drain_wait_s", return_value=30.0),
+        patch("agent.fallback_wiring.relay_door_wait_s", return_value=90.0, create=True),
+    ):
+        assert asyncio.run(aux._acall_through_relay_drain(call, "compression")) == "summary"

@@ -3767,8 +3767,12 @@ def _transient_retry_count() -> int:
         return _DEFAULT_TRANSIENT_RETRIES
 
 
-def _relay_drain_wait_for(exc: Exception, started_at: Optional[float]) -> Tuple[Optional[float], Optional[float]]:
-    """``(seconds_to_wait, started_at)`` for a relay deploy-drain 503, else ``(None, started_at)``.
+def _relay_drain_wait_for(
+    exc: Exception, timer: Optional[Tuple[str, float]],
+) -> Tuple[Optional[float], Optional[Tuple[str, float]]]:
+    """``(seconds_to_wait, timer)`` for a relay deploy-drain 503, else ``(None, timer)``.
+    ``timer`` is ``(kind, started_at)``; a change of refusal kind (drain / door) restarts it,
+    so each kind keeps its own budget (t_3fc72d31).
 
     claude-pool deploy-drain answers 503 {"error":"draining-for-deploy"} +
     Retry-After 15 for every model on the relay (t_826861ab); the transient
@@ -3781,21 +3785,20 @@ def _relay_drain_wait_for(exc: Exception, started_at: Optional[float]) -> Tuple[
     budget is spent.
     """
     if not _is_relay_drain(exc):
-        return None, started_at
+        return None, timer
     from agent.error_classifier import relay_door_cause
-    from agent.fallback_wiring import relay_same_route_wait
+    from agent.fallback_wiring import relay_same_route_wait, relay_wait_started_at
 
     now = time.monotonic()
-    if started_at is None:
-        started_at = now
+    door = relay_door_cause(exc) is not None
+    kind, started_at = relay_wait_started_at(
+        door=door, kind=timer[0] if timer else None, started_at=timer[1] if timer else None, now=now)
     headers = getattr(getattr(exc, "response", None), "headers", None)
     raw_ra = None
     if headers is not None and hasattr(headers, "get"):
         raw_ra = headers.get("retry-after") or headers.get("Retry-After")
-    wait = relay_same_route_wait(
-        door=relay_door_cause(exc) is not None, raw_retry_after=raw_ra, waited_s=now - started_at,
-    )
-    return wait, started_at
+    wait = relay_same_route_wait(door=door, raw_retry_after=raw_ra, waited_s=now - started_at)
+    return wait, (kind, started_at)
 
 
 def _is_relay_drain(exc: Exception) -> bool:
@@ -3833,34 +3836,34 @@ async def _arelay_drain_sleep(seconds: float) -> None:
 def _call_through_relay_drain(call: Callable[[], Any], task: Optional[str]) -> Any:
     """Run ``call``; while it fails with a relay deploy-drain 503, wait and re-run it
     on the SAME provider/model (not an attempt, not a fallback trigger)."""
-    started_at = None
+    timer = None
     while True:
         try:
             return call()
         except Exception as exc:
-            wait, started_at = _relay_drain_wait_for(exc, started_at)
+            wait, timer = _relay_drain_wait_for(exc, timer)
             if wait is None:
                 raise
             logger.warning(
                 "Auxiliary %s: relay draining for deploy; retry same model in %.1fs "
-                "(waited %.0fs)", task or "call", wait, time.monotonic() - started_at,
+                "(waited %.0fs)", task or "call", wait, time.monotonic() - timer[1],
             )
             _relay_drain_sleep(wait)
 
 
 async def _acall_through_relay_drain(call: Callable[[], Any], task: Optional[str]) -> Any:
     """Async twin of :func:`_call_through_relay_drain`."""
-    started_at = None
+    timer = None
     while True:
         try:
             return await call()
         except Exception as exc:
-            wait, started_at = _relay_drain_wait_for(exc, started_at)
+            wait, timer = _relay_drain_wait_for(exc, timer)
             if wait is None:
                 raise
             logger.warning(
                 "Auxiliary %s (async): relay draining for deploy; retry same model in "
-                "%.1fs (waited %.0fs)", task or "call", wait, time.monotonic() - started_at,
+                "%.1fs (waited %.0fs)", task or "call", wait, time.monotonic() - timer[1],
             )
             await _arelay_drain_sleep(wait)
 

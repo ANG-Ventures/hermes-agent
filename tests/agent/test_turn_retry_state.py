@@ -31,6 +31,7 @@ EXPECTED_FIELDS = {
     "local_relay_waited_s",
     "local_relay_recoveries",
     "relay_drain_started_at",
+    "relay_drain_kind",
     "invalid_response_retry_floor",
     "invalid_response_retry_done",
     "restart_with_compressed_messages",
