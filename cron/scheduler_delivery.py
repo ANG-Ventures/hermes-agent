@@ -2122,9 +2122,10 @@ def _deliver_result(
         _host_down_planned = target.pop(_sched._HOST_DOWN_PLANNED_KEY, None)
         if _host_down_prefix:  # a planned prefix carries the operator's free-form reason (Prism 94d229641029)
             _host_down_prefix = _redact_cron_payload(_host_down_prefix, "host-down prefix")
-        if _host_down_planned:  # ... and so does the agent-log row's held_reason (Prism c7b230161b53)
+        if _host_down_planned:  # ... and so does the agent-log row's held_reason (Prism c7b230161b53);
+            # redact the whole reason, then cap it, so a cut never splits a credential (Prism 321c52ea1853)
             _host_down_planned = dict(_host_down_planned, held_reason=_redact_cron_payload(
-                str(_host_down_planned.get("held_reason") or ""), "held reason"))
+                str(_host_down_planned.get("held_reason") or ""), "held reason")[:200])
         cleaned_delivery_content = (
             f"{_host_down_prefix} {_unprefixed_delivery_content}"
             if _host_down_prefix else _unprefixed_delivery_content

@@ -486,7 +486,36 @@ def test_a_held_stuck_page_stays_pending_until_it_is_sent(planned_fleet, monkeyp
     calls = []
     import cron.jobs as cj
     monkeypatch.setattr(cj, "set_stuck_page_held", lambda jid, held: calls.append((jid, held)))
-    scheduler._note_stuck_page_sent({"id": "kbb1", "_stuck_page": True}, {"_planned_held_only": True})
-    scheduler._note_stuck_page_sent({"id": "kbb1", "_stuck_page": True, "stuck_page_held": True}, {})
-    scheduler._note_stuck_page_sent({"id": "kbb1"}, {"_planned_held_only": True})     # not a stuck page
+    scheduler._note_stuck_page_sent({"id": "kbb1", "_stuck_page": True}, {"_planned_held_only": True}, sent=True)
+    scheduler._note_stuck_page_sent({"id": "kbb1", "_stuck_page": True, "stuck_page_held": True}, {}, sent=True)
+    scheduler._note_stuck_page_sent({"id": "kbb1"}, {"_planned_held_only": True}, sent=True)  # not a stuck page
     assert calls == [("kbb1", True), ("kbb1", False)]
+
+
+def test_a_failed_send_keeps_the_held_stuck_page_pending(monkeypatch):
+    # Prism 3d34545cbadd: a pending page whose delivery raised/errored before any send must not clear
+    # stuck_page_held, or every later identical failure is silenced after delivery recovers.
+    calls = []
+    import cron.jobs as cj
+    monkeypatch.setattr(cj, "set_stuck_page_held", lambda jid, held: calls.append((jid, held)))
+    scheduler._note_stuck_page_sent({"id": "kbb1", "_stuck_page": True, "stuck_page_held": True}, {}, sent=False)
+    assert calls == []
+    scheduler._note_stuck_page_sent({"id": "kbb1", "_stuck_page": True, "stuck_page_held": True}, {}, sent=True)
+    assert calls == [("kbb1", False)]
+
+
+def test_held_reason_is_redacted_before_it_is_capped(planned_fleet):
+    # Prism 321c52ea1853: capping before redaction cut the closing quote off a JSON password, so the
+    # redactor missed it and the agent log stored the value whole.
+    _pause(planned_fleet, "nas")
+    m = planned_fleet / "state" / "fleet-pause" / "nas" / "manifest.json"
+    d = json.loads(m.read_text())
+    head = f"fleet-pause {d['id']}: "                      # the gate's held_reason label
+    tail = ' {"password":"opaque-credential'               # a 200-char cut lands right after the value
+    d["reason"] = "x" * (200 - len(head) - len(tail)) + tail + '"}'
+    m.write_text(json.dumps(d))
+    job = _backup_job()
+    assert _deliver_any(job, _failure_content(job, NAS_FAIL)) == []
+    rows = _agent_rows(planned_fleet)
+    assert len(rows) == 1 and "opaque-credential" not in json.dumps(rows[0])
+    assert len(rows[0]["held_reason"]) <= 200

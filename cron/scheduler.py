@@ -2223,7 +2223,7 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
             h for h in armed if set(producers) & set((_deps.get(h) or {}).get("dependents") or [])}
         if all(armed[h].get("planned") for h in hosts) and set(hosts) <= pointed:
             held = {"held_host": ",".join(hosts),
-                    "held_reason": f"{pm.get('label') or 'planned-down'}: {pm.get('reason') or 'planned'}"[:200]}
+                    "held_reason": f"{pm.get('label') or 'planned-down'}: {pm.get('reason') or 'planned'}"}
         new_targets = [dict(t) for t in targets]
         for i in alerts_idx:
             new_targets[i]["chat_id"] = _HOST_DOWN_LOGS_CHAT
@@ -4641,7 +4641,7 @@ def _save_compose_deliver(
             raise
         d.delivery_error = str(de)
         logger.error("Delivery failed for job %s: %s", job["id"], de)
-    _note_stuck_page_sent(job, _djob)
+    _note_stuck_page_sent(job, _djob, sent=not d.delivery_error)
 
 
 def _finish_interrupted_run(
@@ -4719,12 +4719,15 @@ def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_
     return True
 
 
-def _note_stuck_page_sent(job: dict, djob: dict) -> None:
+def _note_stuck_page_sent(job: dict, djob: dict, *, sent: bool) -> None:
     """After a stuck-page delivery: a page that reached only the agent log (planned hold) stays
-    pending (``stuck_page_held``); one that left the process clears it (t_d6eba317, Prism)."""
+    pending (``stuck_page_held``); one that left the process clears it (t_d6eba317, Prism). A
+    delivery that raised or errored (``sent`` False) leaves the marker as it was (Prism 3d34545cbadd)."""
     if not job.pop("_stuck_page", False):
         return
     held = bool(djob.pop("_planned_held_only", False) or job.pop("_planned_held_only", False))
+    if not held and not sent:
+        return
     if held or job.get("stuck_page_held"):
         try:
             from cron.jobs import set_stuck_page_held
@@ -4767,7 +4770,7 @@ def _deliver_crash_failure(
     except Exception as delivery_exc:
         delivery_error = str(delivery_exc)
         logger.error("Delivery failed for job %s: %s", job["id"], delivery_exc)
-    _note_stuck_page_sent(job, _djob)
+    _note_stuck_page_sent(job, _djob, sent=not delivery_error)
     unresolved_origin = bool(
         not delivery_error
         and normalized_deliver == "origin"
