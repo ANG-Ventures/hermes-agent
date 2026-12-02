@@ -44,8 +44,9 @@ def test_foreground_command_uses_registered_task_cwd_for_existing_environment(mo
     assert calls[0][1] | {"timeout": 60, "cwd": "/workspace/acp", "bounded_capture": True} == calls[0][1]
 
 
-def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
+def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch, tmp_path):
     calls = []
+    explicit = str(tmp_path)  # a local explicit workdir must exist (t_09df9eb7)
 
     class FakeEnv:
         env = {}
@@ -69,13 +70,13 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
         terminal_tool.terminal_tool(
             command="pwd",
             task_id=task_id,
-            workdir="/explicit/workdir",
+            workdir=explicit,
         )
     )
 
     assert result["exit_code"] == 0
     assert len(calls) == 1
-    assert calls[0] | {"timeout": 60, "cwd": "/explicit/workdir", "bounded_capture": True} == calls[0]
+    assert calls[0] | {"timeout": 60, "cwd": explicit, "bounded_capture": True} == calls[0]
 
 
 def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
