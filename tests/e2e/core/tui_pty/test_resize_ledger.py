@@ -144,16 +144,17 @@ def _scenario(mode: str, root) -> object:
 
 
 @pytest.fixture(scope="module")
-def runs() -> dict:
+def run(request, tmp_path_factory):
+    """One scenario per mode, driven in module SETUP like the sibling tui_pty files: the harness's
+    60 s wall clock bounds each cell's CALL phase, not a whole TUI scenario charged to its first cell
+    (t_50fc8d17)."""
     require_tui()
-    return {}
+    return _scenario(request.param, tmp_path_factory.mktemp(f"resize-{request.param}"))
 
 
-
-
-@pytest.mark.parametrize("case", cell_params([f"{m}:{c}" for m in ("alt", "inline") for c in CELLS]))
-def test_resize_transcript_ledger(runs: dict, case: str, tmp_path_factory) -> None:
-    mode, cell = case.split(":")
-    if mode not in runs:
-        runs[mode] = _scenario(mode, tmp_path_factory.mktemp(f"resize-{mode}"))
-    runs[mode].check(cell)
+@pytest.mark.parametrize(("run", "case"), [
+    pytest.param(p.values[0].split(":")[0], p.values[0], id=p.id)
+    for p in cell_params([f"{m}:{c}" for m in ("alt", "inline") for c in CELLS])
+], indirect=["run"])
+def test_resize_transcript_ledger(run, case: str) -> None:
+    run.check(case.split(":")[1])
