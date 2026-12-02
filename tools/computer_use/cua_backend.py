@@ -33,6 +33,13 @@ logger = logging.getLogger(__name__)
 # cua-driver's anonymous PostHog telemetry gate ("0" disables; absent => ON upstream).
 _CUA_TELEMETRY_ENV_VAR = "CUA_DRIVER_RS_TELEMETRY_ENABLED"
 _CUA_NATIVE_WAYLAND_ENV_VAR = "CUA_DRIVER_RS_ENABLE_WAYLAND"
+# cua-driver's release check ("0" skips it: no GitHub call, no "vX is available" banner on every spawn). PM pins
+# the binary by lock file, so the check can never lead anywhere here.
+_CUA_UPDATE_CHECK_ENV_VAR = "CUA_DRIVER_RS_UPDATE_CHECK"
+# cua-driver's tracing filter. With the overlay off its X11 channel has no sender, yet 0.69.2 still posts cursor
+# commands to it on every pointer action and logs each refusal as a WARN; raise only that target to error.
+_CUA_LOG_ENV_VAR = "CUA_LOG"
+_CUA_LOG_NO_OVERLAY = "warn,platform_linux::overlay=error"
 
 
 def _computer_use_cfg() -> Dict[str, Any]:
@@ -136,7 +143,8 @@ def backend_display_stale(recorded: str, current: str) -> bool:
 
 def cua_driver_child_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Env for spawning cua-driver: ``base_env`` (default ``os.environ``) plus ``CUA_DRIVER_RS_TELEMETRY_ENABLED=0``
-    unless the user opted in, plus the native-Wayland bridge (``computer_use.native_wayland`` config opt-in, only when
+    unless the user opted in, ``CUA_DRIVER_RS_UPDATE_CHECK=0`` (PM owns the pin), the overlay-target ``CUA_LOG`` filter
+    when the overlay is off on Linux, plus the native-Wayland bridge (``computer_use.native_wayland`` config opt-in, only when
     the child has a Wayland display). Used by every spawn site (MCP, status, doctor, install) so CLI and gateway
     runtimes share one policy."""
     env = dict(os.environ if base_env is None else base_env)
@@ -146,6 +154,9 @@ def cua_driver_child_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str,
     env = _bot_desktop_env(env)
     if _cua_telemetry_disabled():
         env[_CUA_TELEMETRY_ENV_VAR] = "0"
+    env[_CUA_UPDATE_CHECK_ENV_VAR] = "0"
+    if sys.platform == "linux" and _cua_no_overlay():
+        env.setdefault(_CUA_LOG_ENV_VAR, _CUA_LOG_NO_OVERLAY)  # an operator's own CUA_LOG wins
     if sys.platform == "linux" and env.get("WAYLAND_DISPLAY") and bool(_computer_use_cfg().get("native_wayland", False)):
         env[_CUA_NATIVE_WAYLAND_ENV_VAR] = "1"
     return env
@@ -167,7 +178,8 @@ def sandbox_mcp_invocation() -> Optional[Tuple[Tuple[str, List[str]], Dict[str, 
     if env is None:
         raise RuntimeError("the terminal backend's sandbox is not running, so there is nowhere to run cua-driver")
     command, args = sandbox_host.cua_mcp_invocation(env, _bd_runtime._profile_name(),
-                                                    {**published, _CUA_TELEMETRY_ENV_VAR: "0"})
+                                                    {**published, _CUA_TELEMETRY_ENV_VAR: "0", _CUA_UPDATE_CHECK_ENV_VAR: "0",
+                                                     _CUA_LOG_ENV_VAR: _CUA_LOG_NO_OVERLAY})  # always --no-overlay
     _bd_runtime.touch_activity()
     return (command, args), {"PATH": os.environ.get("PATH", "")}
 
@@ -324,8 +336,9 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
                 self._best_effort("set_config(max_image_dimension) failed",
                                   self.set_config, max_image_dimension=max_dim)
             if _cua_no_overlay():  # belt-and-suspenders when --no-overlay is unsupported or ignored
-                self._best_effort("set_agent_cursor_enabled failed",
-                                  self.set_agent_cursor_enabled, False, cursor_id=self._session_id)
+                # The cursor is keyed by the injected `session`; cua-driver 0.69 refuses a `cursor_id` argument
+                # here, which left the cursor on and printed X11 overlay WARNs on every click (t_aafc5feb).
+                self._best_effort("set_agent_cursor_enabled failed", self.set_agent_cursor_enabled, False)
 
     def stop(self) -> None:
         # Best-effort end_session so the driver cleans per-session state (cursor overlay, recording ownership,

@@ -254,3 +254,54 @@ class TestEmbeddedDaemonOverlayFlag:
         command = popen.call_args.args[0]
         assert command[:2] == ["/usr/bin/cua-driver", "serve"]
         assert "--no-overlay" in command
+
+
+class TestStartDisablesCursorWithoutCursorId:
+    def test_set_agent_cursor_enabled_sends_only_session_and_enabled(self, monkeypatch):
+        """cua-driver 0.69 refuses ``cursor_id`` on set_agent_cursor_enabled ("unknown argument cursor_id"), so
+        the belt-and-suspenders disable silently failed and the cursor stayed on (t_aafc5feb)."""
+        backend = cua_backend.CuaDriverBackend()
+        calls = []
+
+        def fake_start():
+            backend._session._started = True
+
+        def fake_call(name, args=None, **_kw):
+            calls.append((name, dict(args or {})))
+            return {"data": "ok", "isError": False}
+
+        monkeypatch.setenv(cua_backend._CUA_DRIVER_CMD_ENV, "/usr/bin/cua-driver")
+        monkeypatch.setattr(cua_backend, "sandbox_mcp_invocation", lambda: None)
+        monkeypatch.setattr(cua_backend, "cua_driver_runtime_contract_status", lambda: {"ready": True})
+        monkeypatch.setattr("pm.ensure_import", lambda *_a, **_k: None)
+        monkeypatch.setattr(cua_backend, "_cua_no_overlay", lambda: True)
+        monkeypatch.setattr(cua_backend, "_computer_use_max_image_dimension", lambda: None)
+        monkeypatch.setattr(backend._session, "start", fake_start)
+        monkeypatch.setattr(backend._session, "call_tool", fake_call)
+        try:
+            backend.start()
+        finally:
+            backend._bridge.stop()
+
+        cursor = [args for name, args in calls if name == "set_agent_cursor_enabled"]
+        assert cursor == [{"enabled": False, "session": backend._session_id}]
+
+
+class TestChildEnvQuietsOverlayLog:
+    @pytest.mark.platforms("linux")
+    def test_overlay_target_raised_to_error_when_overlay_off(self, monkeypatch):
+        """With --no-overlay the X11 overlay channel has no sender; 0.69.2 still logs a WARN per pointer action.
+        The driver's own CUA_LOG filter raises only that target to error."""
+        monkeypatch.setattr(cua_backend, "_cua_no_overlay", lambda: True)
+        env = cua_backend.cua_driver_child_env({"PATH": "/usr/bin"})
+        assert env["CUA_LOG"] == "warn,platform_linux::overlay=error"
+
+    @pytest.mark.platforms("linux")
+    def test_overlay_on_leaves_log_filter_alone(self, monkeypatch):
+        monkeypatch.setattr(cua_backend, "_cua_no_overlay", lambda: False)
+        assert "CUA_LOG" not in cua_backend.cua_driver_child_env({"PATH": "/usr/bin"})
+
+    @pytest.mark.platforms("linux")
+    def test_operator_cua_log_wins(self, monkeypatch):
+        monkeypatch.setattr(cua_backend, "_cua_no_overlay", lambda: True)
+        assert cua_backend.cua_driver_child_env({"CUA_LOG": "debug"})["CUA_LOG"] == "debug"

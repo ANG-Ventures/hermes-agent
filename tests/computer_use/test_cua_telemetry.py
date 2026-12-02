@@ -50,3 +50,11 @@ class TestChildEnv:
             env = cua_backend.cua_driver_child_env({_VAR: "1"})
             assert env[_VAR] == "0"
 
+
+
+class TestUpdateCheckDisabled:
+    def test_child_env_turns_off_driver_release_check(self):
+        """PM pins cua-driver by lock file; the driver's own release check is a GitHub call and a three-line
+        "vX is available" banner on every spawn. CUA_DRIVER_RS_UPDATE_CHECK=0 is the driver's off switch."""
+        env = cua_backend.cua_driver_child_env({"CUA_DRIVER_RS_UPDATE_CHECK": "1"})
+        assert env["CUA_DRIVER_RS_UPDATE_CHECK"] == "0"

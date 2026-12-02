@@ -192,6 +192,7 @@ def test_terminal_placement_starts_the_sandbox_screen_instead_of_running_on_the_
                         ["docker", "exec", "-i", "-u", user, e._container_id])
     (command, args), child_env = cb.sandbox_mcp_invocation()
     assert command == "docker" and "cua-driver mcp" in args[-1] and "export DISPLAY=:20" in args[-1]
+    assert "CUA_DRIVER_RS_UPDATE_CHECK=0" in args[-1] and "platform_linux::overlay=error" in args[-1]  # t_aafc5feb
     assert set(child_env) == {"PATH"}  # the host driver's env never reaches the sandbox driver
 
 
