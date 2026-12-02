@@ -1687,7 +1687,18 @@ def _pre_exec_block(
     Order matters: gateway lifecycle first (protects the running gateway),
     then the dangerous-workdir check, then the protected-home delete guard, the
     pkill/pgrep argument-order guard (any backend), and the self-repo guard (local only).
+    The missing-workdir refusal runs before all of them, here inside the caller's deadline: its
+    stat/access on a dark network mount must end in the bounded fail-closed error, not hang the call.
     """
+    # Local: an explicit workdir the launch cannot enter is refused, never swapped for a fallback
+    # directory the guards did not judge (background ``_resolve_safe_cwd``; Prism ba07ec90da32).
+    if workdir and env_type == "local":
+        from tools.environments.local import _cwd_usable
+        # As resolved, no expanduser: the only ``~`` left on local is ``~user``, which no launch can enter.
+        if not _cwd_usable(cwd):
+            raise _Rejected(_error_json(
+                f"workdir {workdir!r} is not an existing directory this process can enter "
+                f"(resolved to {cwd!r}); the command was not run."))
     blocked = gateway_lifecycle_block(
         command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
     )
@@ -1808,15 +1819,6 @@ def terminal_tool(
             mounted_host=getattr(env, "host_cwd", None) or getattr(plan, "host_cwd", None), env=env,
             background=launch_background,
         )
-        # Local: an explicit workdir the launch cannot enter is refused, never swapped for a fallback
-        # directory the guards did not judge (background ``_resolve_safe_cwd``; Prism ba07ec90da32).
-        if workdir and env_type == "local":
-            from tools.environments.local import _cwd_usable
-            # As resolved, no expanduser: the only ``~`` left on local is ``~user``, which no launch can enter.
-            if not _cwd_usable(command_cwd):
-                raise _Rejected(_error_json(
-                    f"workdir {workdir!r} is not an existing directory this process can enter "
-                    f"(resolved to {command_cwd!r}); the command was not run."))
 
         # The supervised-gateway identity probe ends in a kernel process query
         # (psutil create_time) that has wedged for the better part of an hour on
