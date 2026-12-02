@@ -382,3 +382,101 @@ def test_workdir_controls_absolute_and_none(_isolated_terminal, tmp_path):
         == str(absolute)
     assert _run(PARENT, "pwd") == str(_isolated_terminal)
     assert tt._resolve_command_cwd(workdir="/x", default_cwd="/d", session_key="no-record-key") == "/x"
+
+
+# --- Send-back 3 on #640 @ 4eed5abead: the directory the guards judge is the directory the command runs in, and
+# a call's cwd is resolved once.
+
+
+@pytest.fixture
+def home_h(_isolated_terminal, tmp_path, monkeypatch):
+    """HOME=H with the protected home at H/.hermes; the hosting process's cwd is somewhere else."""
+    home = tmp_path / "h"
+    (home / "proj").mkdir(parents=True)
+    root = home / ".hermes"
+    (root / "runtime").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    away = tmp_path / "process-cwd"
+    away.mkdir()
+    monkeypatch.chdir(away)
+    return home
+
+
+def test_tilde_workdir_on_local_is_home_not_relative(home_h):
+    """Item 1: a ``~`` workdir is never joined onto the call's cwd; on local it is the shell's HOME."""
+    assert _call_wd(PARENT, "pwd", "~/proj")["output"].strip() == str(home_h / "proj")
+    assert _call_wd(PARENT, "pwd", "~")["output"].strip() == str(home_h)
+
+
+def test_tilde_workdir_delete_is_guarded(home_h):
+    result = _call_wd(PARENT, "rm -rf .hermes", "~")
+    assert result.get("blocked_by") == "home_deletion_guard", result
+    assert (home_h / ".hermes" / "runtime").is_dir()
+
+
+def test_tilde_workdir_stays_literal_off_local_and_for_other_users():
+    assert tt._resolve_command_cwd(workdir="~/x", default_cwd="/d", session_key="no-record-key",
+                                   env_type="ssh") == "~/x"
+    assert tt._resolve_command_cwd(workdir="~nobody/x", default_cwd="/d", session_key="no-record-key") \
+        == "~nobody/x"
+
+
+def test_dotdot_workdir_is_joined_not_normalised(_isolated_terminal):
+    """Item 2 (Prism a63d8c3dd18d): ``..`` is left for the shell; ``~/..`` on ssh is not collapsed to ``.``."""
+    assert tt._resolve_command_cwd(workdir="..", default_cwd="~", session_key="no-record-key",
+                                   env_type="ssh") == "~/.."
+    assert tt._resolve_command_cwd(workdir="..", default_cwd="/a/b", session_key="no-record-key") == "/a/b/.."
+    deep = _isolated_terminal / "a" / "b"
+    deep.mkdir(parents=True)
+    _run(PARENT, f"cd {deep}")
+    assert _call_wd(PARENT, "pwd", "..")["output"].strip() == str(_isolated_terminal / "a")
+
+
+def _background(monkeypatch, task_id: str, workdir: str):
+    """A background call with the launch replaced by a recorder; returns (result, launches, resolutions)."""
+    import tools.terminal_tool_background as ttb
+
+    launches, resolutions = [], []
+    real = tt._resolve_command_cwd
+
+    def resolver_spy(**kwargs):
+        if kwargs.get("workdir"):
+            resolutions.append(kwargs["workdir"])
+        return real(**kwargs)
+
+    def spawn_spy(process_registry, **kwargs):
+        launches.append(kwargs["cwd"])
+        raise RuntimeError("launch recorded")
+
+    monkeypatch.setattr(tt, "_resolve_command_cwd", resolver_spy)
+    monkeypatch.setattr(ttb, "_spawn", spawn_spy)
+    result = json.loads(tt.terminal_tool("pwd", task_id=task_id, timeout=30, workdir=workdir, background=True))
+    return result, launches, resolutions
+
+
+def test_background_cwd_is_resolved_once_and_launched_as_given(_isolated_terminal, monkeypatch):
+    """Item 3 (Prism 332f38dcefd3): the background path launches the call's resolved cwd, never re-resolving it."""
+    target = _isolated_terminal / "bg"
+    target.mkdir()
+    _result, launches, resolutions = _background(monkeypatch, PARENT, str(target))
+    assert resolutions == [str(target)]
+    assert launches == [str(target)]
+
+
+def test_missing_explicit_workdir_is_refused_on_local(_isolated_terminal, tmp_path, monkeypatch):
+    """Item 4 (Prism ba07ec90da32): a local explicit workdir that does not exist is refused before the guards,
+    so the background launch never falls back to a directory the guards did not judge. Foreground likewise."""
+    project = tmp_path / "scratch" / "project"
+    (project / ".hermes").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(project / ".hermes"))
+    _run(PARENT, "true")
+    _spawn_child("child-a")
+    _run("child-a", f"cd {project}")
+    result, launches, _ = _background(monkeypatch, "child-a", "missing")
+    assert launches == [], result
+    assert "not an existing directory" in (result.get("error") or ""), result
+    fg = _call_wd("child-a", "pwd", "missing")
+    assert "not an existing directory" in (fg.get("error") or ""), fg
+    assert _call_wd("child-a", "pwd", ".")["output"].strip() == str(project)  # an existing one still runs

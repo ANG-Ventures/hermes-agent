@@ -1216,6 +1216,16 @@ def _container_visible_default(default_cwd: str, env_type: str | None, env=None)
     return default_cwd
 
 
+def _local_shell_home(env, *, background: bool = False) -> Optional[str]:
+    """HOME of the local shell a command launches in (the guards' model of its env), for ``~`` workdirs."""
+    try:
+        from tools.terminal_tool_guards import _effective_local_run_env
+        home = _effective_local_run_env(env, background=background).get("HOME")
+    except Exception:
+        home = None
+    return home or os.path.expanduser("~")
+
+
 def _resolve_command_cwd(
     *,
     workdir: Optional[str],
@@ -1224,6 +1234,7 @@ def _resolve_command_cwd(
     env_type: Optional[str] = None,
     mounted_host: Optional[str] = None,
     env=None,
+    background: bool = False,
 ) -> str:
     """cwd for a command: explicit ``workdir`` > the session's own cwd record >
     ``default_cwd``.
@@ -1248,14 +1259,26 @@ def _resolve_command_cwd(
         # shared env.cwd while the guards joined it onto this process's cwd (t_09df9eb7). Remote backends
         # (docker/ssh/...) get a posix join onto their remote cwd (``~``-prefixed stays literal for ssh).
         local = (env_type or "local") == "local"
-        if resolved and not (os.path.isabs(resolved) if local else resolved.startswith(("/", "~"))):
+        if resolved and resolved.startswith("~"):
+            # Never joined. On local a leading ``~``/``~/`` becomes the HOME the command's shell will have,
+            # so the guards and the launch get one absolute path; ``~user`` (and every remote ``~``) stays
+            # literal for the shell to expand.
+            if local and (resolved == "~" or resolved.startswith("~/")):
+                home = _local_shell_home(env, background=background)
+                if home:
+                    resolved = home + resolved[1:]
+            return resolved
+        if resolved and not (os.path.isabs(resolved) if local else resolved.startswith("/")):
             base = _resolve_command_cwd(
                 workdir=None, default_cwd=default_cwd, session_key=session_key, env_type=env_type,
                 mounted_host=mounted_host, env=env,
             )
             if base:
+                # Joined, not normalised: ``..`` is left for the shell to resolve (``~/..`` must stay that on
+                # ssh). Only ``.`` segments are dropped, which never changes the directory.
                 join = os.path if local else posixpath
-                resolved = join.normpath(join.join(base, resolved))
+                parts = [p for p in (resolved.replace(os.sep, "/") if local else resolved).split("/") if p not in ("", ".")]
+                resolved = join.join(base, *parts) if parts else base
         return resolved
     recorded = get_session_cwd(session_key)
     if recorded and _is_container_backend(env_type) and _is_unusable_container_cwd(
@@ -1776,11 +1799,23 @@ def terminal_tool(
         session_key = get_current_session_key(default="") or (task_id or "")
         shell.enter_context(call_shell_scope(task_id, session_key))
         # The cwd of THIS call, resolved once in the shell it runs in: the guards judge the directory the
-        # foreground launch uses (t_09df9eb7).
+        # launch uses, foreground or background (t_09df9eb7).
+        # the launch path the guard must model: an explicit background call OR a
+        # foreground call the timeout cap promotes (decided in the plan, above)
+        launch_background = bool(background) or plan.promoted_from_foreground_timeout is not None
         command_cwd = _resolve_command_cwd(
             workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
             mounted_host=getattr(env, "host_cwd", None) or getattr(plan, "host_cwd", None), env=env,
+            background=launch_background,
         )
+        # Local: an explicit workdir the launch cannot enter is refused, never swapped for a fallback
+        # directory the guards did not judge (background ``_resolve_safe_cwd``; Prism ba07ec90da32).
+        if workdir and env_type == "local":
+            from tools.environments.local import _cwd_usable
+            if not _cwd_usable(os.path.expanduser(command_cwd)):
+                raise _Rejected(_error_json(
+                    f"workdir {workdir!r} is not an existing directory this process can enter "
+                    f"(resolved to {command_cwd!r}); the command was not run."))
 
         # The supervised-gateway identity probe ends in a kernel process query
         # (psutil create_time) that has wedged for the better part of an hour on
@@ -1801,9 +1836,7 @@ def terminal_tool(
             bounded_guard = run_bounded_sync(
                 lambda: _pre_exec_block(
                     command, env=env, env_type=env_type, cwd=command_cwd, workdir=workdir, session_key=session_key,
-                    # the launch path the guard must model: an explicit background call OR a
-                    # foreground call the timeout cap promotes (decided in the plan, above)
-                    background=bool(background) or plan.promoted_from_foreground_timeout is not None,
+                    background=launch_background,
                 ),
                 guard_timeout,
                 label="terminal.pre-exec-guard",
@@ -1828,7 +1861,8 @@ def terminal_tool(
         if background:
             result = spawn_background_process(
                 command=command, env=env, env_type=env_type, effective_task_id=effective_task_id,
-                task_id=task_id, session_key=session_key, workdir=command_cwd, cwd=cwd,  # the call's resolved cwd (t_09df9eb7)
+                task_id=task_id, session_key=session_key, workdir=workdir, cwd=cwd,
+                resolved_cwd=command_cwd,  # the call's cwd, used as given: never resolved twice (t_09df9eb7)
                 mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                 effective_pty=pty and not pty_disabled, notify_on_complete=notify_on_complete,
                 watch_patterns=watch_patterns, approval_note=verdict.note,
