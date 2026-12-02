@@ -60,3 +60,33 @@ def test_interpreter_kill_rejection_names_the_owned_process_route(tmp_path, monk
     # Absence on the wrong side: a plain foreground `hermes gateway run` carries no launch marker.
     monkeypatch.delenv("HERMES_SUPERVISED_CHILD")
     assert run("pkill -9 python3") is None
+
+
+def test_submit_and_bootstrap_rejections_name_the_detached_runner(tmp_path, monkeypatch):
+    """The refusal names the sanctioned route, so the model runs it instead of asking the
+    owner to paste the line (t_a9dbb0cd). Inline and in-script forms; behaviour unchanged."""
+    from tools import process_registry
+
+    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    (tmp_path / "s.sh").write_text("#!/bin/sh\nlaunchctl submit -l com.x.y -- /bin/true\n")
+    (tmp_path / "b.sh").write_text("#!/bin/sh\nlaunchctl bootstrap gui/501 /nonexistent/com.x.plist\n")
+
+    def run(command):
+        return gateway_lifecycle_block(
+            command=command, env=None, env_type="local", cwd=str(tmp_path), workdir=None,
+            session_key="diagnostic-test",
+        )
+
+    for command in (
+        "launchctl submit -l com.x.y -- /bin/true",
+        "launchctl bootstrap gui/501 /nonexistent/staged/com.x.plist",
+        f"sh {tmp_path / 's.sh'}",
+        f"bash {tmp_path / 'b.sh'}",
+    ):
+        result = json.loads(run(command))
+        assert result["exit_code"] == 1
+        assert result["blocked_by"] == "gateway_lifecycle_guard"
+        assert "detached-run.py" in result["error"], command
+    # A gateway restart refusal is not a LaunchAgent job: no detached-run route there.
+    kick = json.loads(run("launchctl kickstart -k gui/501/ai.hermes.gateway"))
+    assert "detached-run.py" not in kick["error"]

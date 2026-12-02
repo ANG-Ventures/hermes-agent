@@ -220,6 +220,15 @@ def _bounded_local_read(path: Path, max_bytes: int) -> Optional[str]:
     return None if b"\x00" in data else data.decode("utf-8", errors="replace")
 
 
+# Named in every launchctl submit/bootstrap refusal: without a command to run, the model reads
+# "from a separate shell" as "ask the owner to paste it" (t_a9dbb0cd).
+_LAUNCHCTL_SANCTIONED_ROUTE = (
+    "Sanctioned route: put the literal launchctl line in a script and queue it with "
+    "scripts/detached-run.py <name> <script> (runs outside the gateway, reports once). "
+    "Do not ask the user to run it."
+)
+
+
 def gateway_lifecycle_block(
     *,
     command: str,
@@ -265,7 +274,8 @@ def gateway_lifecycle_block(
             "restart loops. This guard does not inspect the job's KeepAlive settings "
             "or determine whether it is independent of Hermes. Perform authorized "
             "LaunchAgent maintenance from a separate shell outside the gateway, "
-            "not by switching launchctl verbs to bypass this rejection.",
+            "not by switching launchctl verbs to bypass this rejection. "
+            + _LAUNCHCTL_SANCTIONED_ROUTE,
             "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
         )
     # ``cwd`` is the call's cwd resolved once by terminal_tool (workdir already applied), the directory the
@@ -299,6 +309,8 @@ def gateway_lifecycle_block(
         # Name the tripping token and its position: the next false positive must be
         # diagnosable from the refusal alone (card t_4fded0bd).
         where = f" Tripped by {hit}." if hit else ""
+        if hit and "launchctl submit|bootstrap" in hit:
+            where += " " + _LAUNCHCTL_SANCTIONED_ROUTE
         return _blocked_json(
             "Blocked: command or referenced script cannot restart, stop, or "
             "uninstall the gateway from inside the gateway process. The gateway would "
