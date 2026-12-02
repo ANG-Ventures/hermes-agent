@@ -393,3 +393,80 @@ def test_background_remove_file_of_shared_skill_md_is_refused(shared_env, monkey
         assert patched["success"] is True, patched
     finally:
         _reset_background_review_read_marks()
+
+
+@pytest.fixture
+def bg_review(shared_env, monkeypatch):
+    """Background-review skill_manage over one shared skill and one own-profile skill (send-back 2)."""
+    import json
+    home, shared = shared_env["home"], shared_env["shared"]
+    (home / "scripts" / "lib").mkdir(parents=True)
+    (home / "scripts" / "lib" / "autocommit_tier.py").write_text(_TIER_STUB, encoding="utf-8")
+    body = "Sample lsof every 10 seconds and write the series to soak.csv.\n"
+    dirs = {"shared": _mk_skill(shared, "smart-home", "shared-one", body),
+            "own": _mk_skill(home / "skills", "devops", "own-one", body)}
+    _write_config(home, include_shared=True,
+                  external_dirs=[str(shared / "smart-home"), str(shared / "devops")])
+    _reload_su()
+    import tools.skill_manager_tool as smt
+    importlib.reload(smt)
+    from tools.skill_manager_guards import _reset_background_review_read_marks
+    from tools.skills_tool import skill_view
+    _reset_background_review_read_marks()
+    monkeypatch.setattr("tools.skill_provenance.is_background_review", lambda: True)
+
+    from tools.skill_usage import mark_agent_created
+    mark_agent_created("own-one")  # curator-managed, so the review may write it
+
+    def call(**kw):
+        for path in {"SKILL.md", kw.get("file_path") or "SKILL.md"}:
+            assert json.loads(skill_view(kw["name"], path))["success"] is True
+        return json.loads(smt.skill_manage(**kw))
+    try:
+        yield {"dirs": dirs, "names": {"shared": "shared-one", "own": "own-one"}, "call": call,
+               "shared": shared}
+    finally:
+        _reset_background_review_read_marks()
+
+
+@pytest.mark.parametrize("kind", ["shared", "own"])
+def test_background_remove_file_of_any_skill_md_is_refused(bg_review, kind):
+    """Send-back 2 item 2: an own-profile SKILL.md removed by remove_file left nothing in .archive."""
+    d, name = bg_review["dirs"][kind], bg_review["names"][kind]
+    result = bg_review["call"](action="remove_file", name=name, file_path="SKILL.md")
+    assert result["success"] is False, result
+    assert "action='delete'" in result["error"]
+    assert (d / "SKILL.md").is_file()
+
+
+def test_background_remove_file_of_supporting_skill_md_goes_to_carry_check(bg_review):
+    """Send-back 2 item 1: references/SKILL.md is a supporting file, not the entry point. Carried -> removed."""
+    d = bg_review["dirs"]["shared"]
+    (d / "references").mkdir()
+    support = d / "references" / "SKILL.md"
+    support.write_text("Keep the soak series in a CSV under the run directory for review.\n", encoding="utf-8")
+    umb = _mk_skill(bg_review["shared"], "smart-home", "carrier-umbrella")
+    (umb / "references").mkdir()
+    (umb / "references" / "carried.md").write_bytes(support.read_bytes())
+    result = bg_review["call"](action="remove_file", name="shared-one", file_path="references/SKILL.md")
+    assert result["success"] is True, result
+    assert not support.exists() and (d / "SKILL.md").is_file()
+
+
+_OVERWRITES = {
+    "write-empty": dict(action="write_file", file_path="SKILL.md", file_content=""),
+    "write-no-frontmatter": dict(action="write_file", file_path="SKILL.md", file_content="just one line\n"),
+    "patch-strip-opener": dict(action="patch", file_path="SKILL.md", old_string="---\nname:", new_string="name:"),
+}
+
+
+@pytest.mark.parametrize("kind", ["shared", "own"])
+@pytest.mark.parametrize("op", sorted(_OVERWRITES))
+def test_background_overwrite_of_skill_md_must_keep_frontmatter(bg_review, kind, op):
+    """Send-back 2 item 3: write_file/patch with file_path=SKILL.md left a listed skill with no body."""
+    d, name = bg_review["dirs"][kind], bg_review["names"][kind]
+    before = (d / "SKILL.md").read_bytes()
+    result = bg_review["call"](name=name, **_OVERWRITES[op])
+    assert result["success"] is False, result
+    assert "SKILL.md structure" in result["error"]
+    assert (d / "SKILL.md").read_bytes() == before

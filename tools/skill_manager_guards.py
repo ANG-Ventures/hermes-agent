@@ -329,16 +329,17 @@ def _uncarried_lines(target: Path) -> list:
     return sorted(missing)
 
 
-def _shared_entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optional[Dict[str, Any]]:
-    """Background review never removes a shared skill's SKILL.md: that unlinks the skill for every profile and
-    leaves nothing to restore (Prism b938dfb108b3; no skill is ever deleted). In-place edits stay allowed."""
-    if not _is_background_review() or target.name != "SKILL.md":
+def _entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optional[Dict[str, Any]]:
+    """Background review never removes a skill's own SKILL.md: that unlinks the skill with nothing in .archive
+    to restore (Prism b938dfb108b3; no skill is ever deleted). A supporting file that happens to be named
+    SKILL.md (references/SKILL.md) is not the entry point and stays under the carry check."""
+    if not _is_background_review():
         return None
-    from agent.skill_utils import is_external_skill_path
-    if not is_external_skill_path(skill_dir):
+    if target.resolve() != (skill_dir / "SKILL.md").resolve():
         return None
-    return _refusal(f"Refusing background curator remove_file of SKILL.md in shared skill '{name}': the curator "
-                    f"never removes a shared skill. Patch or edit it in place instead.")
+    return _refusal(f"Refusing background curator remove_file of SKILL.md in skill '{name}': that deletes the "
+                    f"skill with nothing to restore. Use action='delete' instead (an own-profile skill is "
+                    f"archived for 'curator restore'; a shared skill's delete is refused).")
 
 
 def _curator_remove_file_carry_guard(
