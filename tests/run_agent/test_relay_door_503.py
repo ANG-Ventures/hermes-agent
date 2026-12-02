@@ -473,3 +473,75 @@ def test_aux_caller_async_door_then_drain_gives_the_drain_its_full_budget():
         patch("agent.fallback_wiring.relay_door_wait_s", return_value=90.0, create=True),
     ):
         assert asyncio.run(aux._acall_through_relay_drain(call, "compression")) == "summary"
+
+
+# ── One clock per refusal kind for the whole episode (Prism P2 eb7c2006a4f3, t_a0adc74a) ──
+# #647 restarted the timer on every kind change, so a route that alternated drain and door
+# refusals got a fresh budget on each switch and never failed over. Each kind now resumes its
+# own clock: the episode ends by the two budgets combined (300 + 90 s here).
+
+_CAP_CALLS = 400  # on the unfixed tree the wait never ends; stop the fake there
+
+
+def test_alternating_drain_and_door_fails_over_by_the_two_budgets_combined():
+    agent, clock = _make_agent(), _Clock()
+    calls = []
+
+    def fake_api_call(api_kwargs):
+        calls.append((agent.provider, agent.model))
+        if agent.provider == "claude-elr":
+            return _mock_response("served by the credit lane")
+        if len(calls) > _CAP_CALLS:
+            return _mock_response("primary never gave up")
+        raise drain_error(retry_after="15") if len(calls) % 2 else door_error()
+
+    with patch("agent.fallback_wiring.relay_drain_wait_s", return_value=300.0):
+        result, activate, _ = _run(agent, fake_api_call, clock)
+    assert result["final_response"] == "served by the credit lane"
+    assert activate.call_count == 1
+    assert clock.now - clock.t0 <= 390.0
+
+
+def test_door_drain_door_resumes_the_first_door_clock():
+    agent, clock = _make_agent(), _Clock()
+    calls = []
+
+    def fake_api_call(api_kwargs):
+        calls.append((agent.provider, agent.model))
+        if agent.provider == "claude-elr":
+            return _mock_response("served by the credit lane")
+        if len(calls) > _CAP_CALLS:
+            return _mock_response("primary never gave up")
+        t = clock.now - clock.t0
+        if 60.0 <= t < 85.0:
+            raise drain_error()
+        raise door_error()
+
+    with patch("agent.fallback_wiring.relay_drain_wait_s", return_value=300.0):
+        result, activate, _ = _run(agent, fake_api_call, clock)
+    assert result["final_response"] == "served by the credit lane"
+    # ~60 s of door, 25 s of drain, then the door's remaining ~30 s (not a fresh 90 s).
+    assert 110.0 <= clock.now - clock.t0 <= 120.0
+
+
+def test_aux_caller_alternating_drain_and_door_gives_up_by_the_two_budgets_combined():
+    from agent import auxiliary_client as aux
+
+    clock = _Clock()
+    n = [0]
+
+    def call():
+        n[0] += 1
+        if n[0] > _CAP_CALLS:
+            return "never gave up"
+        raise drain_error(retry_after="15") if n[0] % 2 else door_error()
+
+    with (
+        patch.object(aux, "time", clock),
+        patch.object(aux, "_relay_drain_sleep", side_effect=clock.sleep),
+        patch("agent.fallback_wiring.relay_drain_wait_s", return_value=300.0),
+        patch("agent.fallback_wiring.relay_door_wait_s", return_value=90.0, create=True),
+    ):
+        with pytest.raises(openai.APIStatusError):
+            aux._call_through_relay_drain(call, "compression")
+    assert clock.now - clock.t0 <= 390.0

@@ -66,12 +66,10 @@ class TurnRetryState:
     local_relay_recoveries: int = 0
 
     # ── Relay deploy-drain wait (``FailoverReason.relay_draining``) ──────
-    # Wall-clock seconds since the first drain 503 of this attempt block;
-    # bounded by ``fallback.relay_drain_wait_s``.
-    relay_drain_started_at: float | None = None
-    # ``drain`` / ``door``: the refusal kind that started the timer above; a
-    # change of kind restarts it, so each kind keeps its own budget (t_3fc72d31).
-    relay_drain_kind: str | None = None
+    # ``fallback_wiring.RelayWaitClock``: per refusal kind (``drain`` / ``door``)
+    # wall-clock seconds of this attempt block, each bounded by its own budget
+    # (``fallback.relay_drain_wait_s`` / ``relay_door_wait_s``; t_3fc72d31, t_a0adc74a).
+    relay_wait_clock: tuple | None = None
 
     # ── Bridge 409 tui_busy wait (``FailoverReason.session_busy``) ───────
     # True once this attempt block spent its one same-route wait; a second

@@ -2107,16 +2107,14 @@ def route_classified_error(
     _door_wait = classified.reason == FailoverReason.relay_door_down
     if classified.reason == FailoverReason.relay_draining or _door_wait:
         from agent.fallback_wiring import (relay_door_wait_s, relay_drain_wait_s,
-                                           relay_same_route_wait, relay_wait_started_at)
+                                           relay_same_route_wait, relay_wait_clock)
         from agent.fallback_wall_budget import note_excused_wait
 
         _drain_max = relay_door_wait_s() if _door_wait else relay_drain_wait_s()
-        _drain_now = time.monotonic()
-        # Each refusal kind (drain / door) has its own budget: a kind change restarts the timer.
-        _retry.relay_drain_kind, _retry.relay_drain_started_at = relay_wait_started_at(
-            door=_door_wait, kind=_retry.relay_drain_kind,
-            started_at=_retry.relay_drain_started_at, now=_drain_now)
-        _drain_waited = _drain_now - _retry.relay_drain_started_at
+        # Each refusal kind (drain / door) keeps its own clock for the episode; a kind
+        # change resumes that kind's clock, so alternating kinds cannot reset the wait.
+        _retry.relay_wait_clock, _drain_waited = relay_wait_clock(
+            door=_door_wait, clock=_retry.relay_wait_clock, now=time.monotonic())
         _drain_headers = getattr(getattr(api_error, "response", None), "headers", None)
         _drain_ra = None
         if _drain_headers is not None and hasattr(_drain_headers, "get"):

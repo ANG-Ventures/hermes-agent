@@ -3767,12 +3767,10 @@ def _transient_retry_count() -> int:
         return _DEFAULT_TRANSIENT_RETRIES
 
 
-def _relay_drain_wait_for(
-    exc: Exception, timer: Optional[Tuple[str, float]],
-) -> Tuple[Optional[float], Optional[Tuple[str, float]]]:
+def _relay_drain_wait_for(exc: Exception, timer: Optional[Any]) -> Tuple[Optional[float], Optional[Any]]:
     """``(seconds_to_wait, timer)`` for a relay deploy-drain 503, else ``(None, timer)``.
-    ``timer`` is ``(kind, started_at)``; a change of refusal kind (drain / door) restarts it,
-    so each kind keeps its own budget (t_3fc72d31).
+    ``timer`` is a ``fallback_wiring.RelayWaitClock``: each refusal kind (drain / door) keeps
+    its own clock for the episode, so alternating kinds cannot reset the wait (t_a0adc74a).
 
     claude-pool deploy-drain answers 503 {"error":"draining-for-deploy"} +
     Retry-After 15 for every model on the relay (t_826861ab); the transient
@@ -3787,18 +3785,16 @@ def _relay_drain_wait_for(
     if not _is_relay_drain(exc):
         return None, timer
     from agent.error_classifier import relay_door_cause
-    from agent.fallback_wiring import relay_same_route_wait, relay_wait_started_at
+    from agent.fallback_wiring import relay_same_route_wait, relay_wait_clock
 
-    now = time.monotonic()
     door = relay_door_cause(exc) is not None
-    kind, started_at = relay_wait_started_at(
-        door=door, kind=timer[0] if timer else None, started_at=timer[1] if timer else None, now=now)
+    timer, waited_s = relay_wait_clock(door=door, clock=timer, now=time.monotonic())
     headers = getattr(getattr(exc, "response", None), "headers", None)
     raw_ra = None
     if headers is not None and hasattr(headers, "get"):
         raw_ra = headers.get("retry-after") or headers.get("Retry-After")
-    wait = relay_same_route_wait(door=door, raw_retry_after=raw_ra, waited_s=now - started_at)
-    return wait, (kind, started_at)
+    wait = relay_same_route_wait(door=door, raw_retry_after=raw_ra, waited_s=waited_s)
+    return wait, timer
 
 
 def _is_relay_drain(exc: Exception) -> bool:
