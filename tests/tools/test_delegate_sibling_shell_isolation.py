@@ -249,3 +249,51 @@ def test_pool_placed_child_keeps_its_own_environment_shell():
         assert tt._delegate_shell_scope("child-a") is None
     finally:
         dpp._env_key_var.reset(token)
+
+
+# --- Send-back 2 on #640 @ e01db644e1: publish the child's first snapshot atomically (Prism a3db9fccdf14) ----
+
+
+def _seed_step(env) -> str:
+    """The seeding line ``_wrap_command`` puts ahead of a child's command (everything before the wrapper)."""
+    from tools.environments.base import shell_scope
+
+    with shell_scope("child-a", None):
+        wrapped = env._wrap_command("true", "/")
+    assert wrapped.endswith(env._wrap_command("true", "/").replace(env._snapshot_path, env._scoped_snapshot_path("child-a")))
+    return wrapped.split("\n", 1)[0]
+
+
+def test_child_seed_never_writes_the_snapshot_path_directly():
+    """A child's first commands can run at once: the seed is copied to a temporary and published with a
+    no-replace link, so a racer never sources a half-written snapshot."""
+    import shlex
+
+    _run(PARENT, "true")
+    (env,) = tt._active_environments.values()
+    snap = shlex.quote(env._scoped_snapshot_path("child-a"))
+    line = _seed_step(env)
+    assert "mktemp" in line and ".tmp.XXXXXXXXXX" in line
+    assert f'cp -p -- {shlex.quote(env._snapshot_path)} "$__hermes_seed_tmp"' in line
+    assert f'ln -- "$__hermes_seed_tmp" {snap}' in line
+    assert f" {snap};" not in line.replace(f'ln -- "$__hermes_seed_tmp" {snap};', "")  # no direct cp/mv to it
+
+
+def test_existing_child_snapshot_is_not_replaced_by_the_seed(tmp_path):
+    """The loser of a first-command race (or any later command) keeps the file already published."""
+    import subprocess
+
+    _run(PARENT, "export SEEDED=parent")
+    (env,) = tt._active_environments.values()
+    child_snap = env._scoped_snapshot_path("child-a")
+    with open(child_snap, "w") as f:
+        f.write("export SEEDED=winner\n")
+    subprocess.run(["bash", "-c", _seed_step(env)], check=True)
+    with open(child_snap) as f:
+        assert f.read() == "export SEEDED=winner\n"
+    os.unlink(child_snap)
+    subprocess.run(["bash", "-c", _seed_step(env)], check=True)
+    with open(child_snap) as f:
+        assert 'SEEDED="parent"' in f.read()
+    import glob
+    assert not glob.glob(child_snap + ".tmp.*")
