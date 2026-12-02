@@ -1,0 +1,256 @@
+"""t_16b4b185: a lifecycle notice for a card the subscriber chat does not own is an agent-inbox item, not a post.
+
+2026-12-01 22:26:44 the notifier posted "🛑 [default] Kanban t_9c1f1ff7 review requested changes/BLOCK ..." to
+#apollo: the card is homed in session 20261111_224326_f1a10ee6 (#alerts), and hermes-home's
+kanban-notify-route-sweep had moved its #alerts subscriber row to #apollo. Real notifier path, one tick per run.
+
+"Main" baseline in every comparison: the same tick with ``foreign_card`` forced False, i.e. the new block skipped,
+which is exactly main's code path. The wake (``adapter.handled``) must be identical between the two runs.
+Hermetic: a stub fleet agent-inbox library in tmp records calls; state.db reads are stubbed.
+"""
+import asyncio
+import json
+
+import pytest
+
+from gateway import kanban_home_route as hr
+from gateway import kanban_lifecycle_inbox as li
+from gateway import kanban_watchers as kw
+from gateway.config import Platform
+from gateway.run import GatewayRunner
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_notify as kbn
+
+SESSION_A = "20261111_224326_f1a10ee6"   # the card's home: session in the "alerts-chat"
+SUB_SESSION = "20261117_104347_b0ea9523"  # a session living in the subscriber chat "apollo-chat"
+ORIGINS = {
+    SESSION_A: {"platform": "telegram", "chat_id": "alerts-chat", "chat_type": "group"},
+    SUB_SESSION: {"platform": "telegram", "chat_id": "apollo-chat", "chat_type": "group",
+                  "user_id": "ace", "profile": "default"},
+}
+
+STUB_LIB = '''
+import json
+from pathlib import Path
+
+def inbox_dir(root):
+    return Path(root) / "inbox"
+
+def stamp_key(k):
+    return str(k)
+
+class Inbox:
+    def __init__(self, d):
+        self.d = Path(d)
+        self.d.mkdir(parents=True, exist_ok=True)
+        self.f = self.d / "calls.jsonl"
+    def _log(self, row):
+        with self.f.open("a") as fh:
+            fh.write(json.dumps(row) + "\\n")
+    def record(self, producer, sev, message, now=None, hold_check=False):
+        self._log({"op": "record", "producer": producer, "sev": sev, "message": message})
+        return {"id": "item1", "state": "open", "owner": None}
+    def ack(self, iid, owner, note=None, now=None, notify=None):
+        self._log({"op": "ack", "id": iid, "owner": owner, "note": note})
+        return {"id": iid, "state": "acked", "owner": owner}
+'''
+
+
+class RecordingAdapter:
+    def __init__(self):
+        self.sent = []
+        self.handled = []
+
+    async def send(self, chat_id, text, metadata=None):
+        self.sent.append({"chat_id": chat_id, "text": text})
+
+    async def handle_message(self, event):
+        self.handled.append(event)
+        event._gateway_accepted = True
+
+
+async def _run_one_tick(monkeypatch, runner):
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay):
+        if delay == 5:
+            return None
+        runner._running = False
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    await runner._kanban_notifier_watcher(interval=1)
+
+
+def _runner(adapter):
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._running = True
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._kanban_sub_fail_counts = {}
+    runner._kanban_dispatcher_lock_handle = object()
+    return runner
+
+
+SEND_BACK = {"reason": "SEND-BACK, one round", "reviewer": "human:apollo",
+             "implementer": "daedalus", "status": "ready"}
+
+
+def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None, mode="notify+wake"):
+    """A card homed in ``home`` with a subscriber row on "apollo-chat" and one ``kind`` event."""
+    conn = kbc.connect()
+    try:
+        task_id = kb.create_task(conn, boomerang_wake=False, title="card under test",
+                                 assignee="daedalus", session_id=home)
+        kbn.add_notify_sub(conn, task_id=task_id, platform="telegram", chat_id="apollo-chat",
+                           chat_type="group", delivery_mode=mode, user_id="ace", notifier_profile="default",
+                           delivery_metadata={"chat_type": "group"})
+        kb._append_event(conn, task_id, kind=kind, payload=SEND_BACK if payload is None else payload)
+        if actor:
+            conn.execute("UPDATE task_events SET actor_session_id=? WHERE task_id=? AND kind=?",
+                         (actor, task_id, kind))
+            conn.commit()
+        return task_id
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """Fresh board + stub inbox lib + stubbed state.db session rows."""
+    root = tmp_path / "fleet"
+    (root / "scripts" / "lib").mkdir(parents=True)
+    (root / "scripts" / "lib" / "agent_inbox.py").write_text(STUB_LIB)
+    import cron.fork_ext.alerts_audience_gate as gate
+
+    monkeypatch.setattr(gate, "_fleet_root", lambda home: root)
+    monkeypatch.setattr(hr, "read_session_row", lambda sid: (
+        {"id": sid, "origin_json": json.dumps(ORIGINS[sid])} if sid in ORIGINS else None))
+    monkeypatch.setattr(kw, "_session_origin", lambda sid: ORIGINS.get(sid))
+    li._enabled_cache.clear()
+    state = {"n": 0, "root": root, "tmp": tmp_path}
+    return state
+
+
+def _calls(root):
+    f = root / "inbox" / "calls.jsonl"
+    return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+
+def _wakes(adapter):
+    return [(str(e.text), e.source.platform, str(e.source.chat_id), e.internal) for e in adapter.handled]
+
+
+def _tick(env, monkeypatch, *, main, **card_kw):
+    """One fresh board, one card, one notifier tick. ``main`` = the new block skipped (main's path)."""
+    env["n"] += 1
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(env["tmp"] / f"k{env['n']}.db"))
+    kb.init_db()
+    inbox = env["root"] / "inbox" / "calls.jsonl"
+    if inbox.exists():
+        inbox.unlink()
+    with monkeypatch.context() as m:
+        if main:
+            m.setattr(li, "foreign_card", lambda *a, **k: False)
+        task_id = _card(**card_kw)
+        adapter = RecordingAdapter()
+        asyncio.run(_run_one_tick(monkeypatch, _runner(adapter)))
+    return task_id, adapter, _calls(env["root"])
+
+
+def test_send_back_on_foreign_card_is_one_inbox_item_no_post_and_mains_wake(env, monkeypatch):
+    base_id, base, base_calls = _tick(env, monkeypatch, main=True)
+    assert len(base.sent) == 1 and base_calls == []              # main: posts in the subscriber chat
+
+    task_id, adapter, calls = _tick(env, monkeypatch, main=False)
+    assert adapter.sent == []                                     # no adapter.send
+    assert [c["op"] for c in calls] == ["record", "ack"]          # one inbox item, acked to the card
+    rec, ack = calls
+    assert rec["producer"] == "kanban-lifecycle" and rec["sev"] == "info"
+    assert rec["message"].startswith(f"kanban lifecycle notice for {task_id} (owning session {SESSION_A})\n")
+    assert f"Kanban {task_id} review requested changes/BLOCK: SEND-BACK, one round" in rec["message"]
+    assert ack["owner"] == task_id and ack["note"] == f"owning session {SESSION_A}"
+    # The wake is main's wake, byte for byte (card ids differ per board; normalise only that).
+    assert len(base.handled) == 1
+    assert [(t.replace(task_id, "T"), *rest) for t, *rest in _wakes(adapter)] == \
+           [(t.replace(base_id, "T"), *rest) for t, *rest in _wakes(base)]
+
+
+def test_self_caused_send_back_on_foreign_card_skips_the_wake_like_main(env, monkeypatch):
+    """The subscriber chat's own session sent it back: main posts and skips the wake (t_a4890a77)."""
+    _, base, _ = _tick(env, monkeypatch, main=True, actor=SUB_SESSION)
+    assert len(base.sent) == 1 and base.handled == []
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=SUB_SESSION)
+    assert adapter.sent == [] and adapter.handled == []
+    assert [c["op"] for c in calls] == ["record", "ack"]
+
+
+def test_send_back_on_own_card_posts_and_wakes_exactly_as_main(env, monkeypatch):
+    base_id, base, _ = _tick(env, monkeypatch, main=True, home=SUB_SESSION)
+    task_id, adapter, calls = _tick(env, monkeypatch, main=False, home=SUB_SESSION)
+    assert calls == []
+    assert [s["text"].replace(task_id, "T") for s in adapter.sent] == \
+           [s["text"].replace(base_id, "T") for s in base.sent]
+    assert len(adapter.sent) == 1 and len(adapter.handled) == 1
+    assert [(t.replace(task_id, "T"), *r) for t, *r in _wakes(adapter)] == \
+           [(t.replace(base_id, "T"), *r) for t, *r in _wakes(base)]
+
+
+def test_card_with_no_owning_session_posts_as_main(env, monkeypatch):
+    _, adapter, calls = _tick(env, monkeypatch, main=False, home=None)
+    assert len(adapter.sent) == 1 and calls == []
+
+
+def test_crashed_on_foreign_card_is_an_unacked_warn_item(env, monkeypatch):
+    payload = {"error": "worker exited 1", "exit_code": 1}
+    _, base, _ = _tick(env, monkeypatch, main=True, kind="crashed", payload=payload)
+    task_id, adapter, calls = _tick(env, monkeypatch, main=False, kind="crashed", payload=payload)
+    assert len(base.sent) == 1                                    # main posts the crash in the chat
+    assert adapter.sent == []
+    assert [c["op"] for c in calls] == ["record"]                 # unacked: the inbox age escalation pages
+    assert calls[0]["sev"] == "warn"
+    assert calls[0]["message"].startswith(f"kanban worker fault for {task_id} (owning session {SESSION_A})\n")
+    assert f"-# fault=kanban.{task_id}.fault" in calls[0]["message"]
+    assert len(adapter.handled) == len(base.handled)
+
+
+def test_blocked_on_foreign_card_always_posts(env, monkeypatch):
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind="blocked", payload={"reason": "need a decision"})
+    assert len(adapter.sent) == 1 and calls == []
+
+
+def test_kill_switch_posts_as_main(env, monkeypatch):
+    monkeypatch.setattr(li, "resolve_enabled", lambda profile=None, multiplex=False: False)
+    _, adapter, calls = _tick(env, monkeypatch, main=False)
+    assert len(adapter.sent) == 1 and calls == []
+
+
+def test_failed_record_posts_as_main(env, monkeypatch):
+    import cron.fork_ext.alerts_audience_gate as gate
+
+    monkeypatch.setattr(gate, "_fleet_root", lambda home: None)   # no inbox library
+    _, adapter, _ = _tick(env, monkeypatch, main=False)
+    assert len(adapter.sent) == 1
+
+
+@pytest.mark.parametrize("kind,home,want", [
+    ("changes_requested", ("telegram", "alerts-chat"), True),
+    ("status", ("telegram", "alerts-chat"), True),
+    ("crashed", ("telegram", "alerts-chat"), True),
+    ("changes_requested", ("telegram", "apollo-chat"), False),    # the subscriber chat owns it
+    ("changes_requested", None, False),                           # no resolvable home
+    ("blocked", ("telegram", "alerts-chat"), False),
+    ("block_loop_detected", ("telegram", "alerts-chat"), False),
+])
+def test_foreign_card(kind, home, want):
+    res = hr.HomeResolution(hr.HomeTarget(*home) if home else None, "" if home else "no-session")
+    sub = {"platform": "telegram", "chat_id": "apollo-chat", "thread_id": ""}
+    assert li.foreign_card(kind, res, sub) is want
+
+
+@pytest.mark.parametrize("cfg,want", [({}, True), ({"lifecycle_inbox": False}, False),
+                                      ({"lifecycle_inbox": "off"}, False), ({"lifecycle_inbox": "on"}, True),
+                                      ({"lifecycle_inbox": 0}, False), ({"lifecycle_inbox": 1}, True),
+                                      (None, True)])
+def test_parse_enabled(cfg, want):
+    assert li.parse_enabled(cfg) is want

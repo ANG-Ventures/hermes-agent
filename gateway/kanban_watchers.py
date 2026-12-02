@@ -2975,6 +2975,20 @@ class GatewayKanbanWatchersMixin:
                             # is resolved (reset or bumped) by the wake
                             # outcome there, not by skipping the send here.
                             continue
+                        # t_16b4b185: a notice for a card whose home session is ANOTHER
+                        # chat is the card's agent-inbox item, not a post here. Counted
+                        # as delivered like a sent line, so the wake/cursor run as on main.
+                        from gateway import kanban_lifecycle_inbox as _li
+
+                        if _routed is None and _li.foreign_card(kind, d.get("home_res"), sub) and (
+                            await _to_thread_process_service(
+                                _li.record, sub["task_id"], getattr(task, "session_id", None), kind, ev.id,
+                                _hr.tag_line(msg, kanban_artifact_names_tag(_art_paths)) if _art_upload else msg,
+                                sub_profile, bool(getattr(getattr(self, "config", None), "multiplex_profiles", False)),
+                            )
+                        ):
+                            _sent_event_ids.add(ev.id)
+                            continue
                         # A target the adapter classified as gone (deleted
                         # chat/thread) never comes back: drop on the first
                         # failure instead of burning MAX_SEND_FAILURES ticks.
