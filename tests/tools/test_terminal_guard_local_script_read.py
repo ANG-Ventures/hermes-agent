@@ -160,7 +160,8 @@ def test_local_nested_relative_unsafe_script_is_blocked(tmp_path, local_env):
     assert inner.exists()
     # relative to the command cwd, after a tracked `cd`, and via an explicit relative workdir root
     assert _block("cd proj && bash ./run.sh", env, cwd=str(tmp_path)) is not None
-    assert _block("bash ./run.sh", env, cwd=str(tmp_path), workdir=str(tmp_path / "proj")) is not None
+    # terminal_tool hands the guard the call's cwd with the workdir already applied (t_09df9eb7)
+    assert _block("bash ./run.sh", env, cwd=str(tmp_path / "proj"), workdir=str(tmp_path / "proj")) is not None
     assert _block("bash proj/run.sh", env, cwd=str(tmp_path)) is not None
     assert env.calls == []
 
