@@ -39,7 +39,7 @@ lines, all from ONE slow window on claude-alr/claude-fable-5-1. One session cann
 its siblings, so this module keeps a process-local registry of armed waits
 (``_REGISTRY``, guarded by ``_LOCK``). When 2+ sessions are slow (past their own
 notice interval) on the SAME lane (provider, model, base_url), a session's notice
-becomes ``⏳ N sessions waiting on <lane> ...`` once (never "provider slow": the
+becomes ``⏳ N sessions each have a slow reply from <lane> ...`` once (never "provider slow": the
 2026-10-28 window was our uplink, not the provider), and later
 intervals of that wait post nothing until the condition changes (lane switch, the cut
 fired, back to solo). At 3+ slow sessions one line goes to #logs (never #alerts), and
@@ -834,8 +834,10 @@ def _shared_notice(agent: Any, st: dict, waited: float, now: float) -> Optional[
     st["shared"] = key
     stage = (_capacity_stage(agent) or _slow_stage(agent)
              or _relay_stage_phrase(agent, shared=True))
-    return (f"⏳ {len(slow)} sessions waiting on {_lane_label(lane)} "
-            f"(oldest {int(max(slow.values()))}s){': ' + stage if stage else ''}; "
+    # "each have a slow reply", not "waiting on": nothing queues behind anything, every
+    # session waits on its own reply (Ace 2026-12-02, t_27e8c6df).
+    return (f"⏳ {len(slow)} sessions each have a slow reply from {_lane_label(lane)} "
+            f"(longest {int(max(slow.values()))}s){': ' + stage if stage else ''}; "
             f"this turn {int(waited)}s, cut at {int(st['budget_s'])}s{_ahead_suffix(agent)}")
 
 

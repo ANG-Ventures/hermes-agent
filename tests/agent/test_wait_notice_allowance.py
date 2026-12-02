@@ -77,7 +77,7 @@ def test_wait_notice_replays(relay, shared, case):
     eligible = 0 if case == "zero" else 3
     reset = "" if case == "bad_reset" else "22:00 PT"
     if shared:
-        prefix = "⏳ 4 sessions waiting on claude-alr/claude-fable-5-1 (oldest 143s)"
+        prefix = "⏳ 4 sessions each have a slow reply from claude-alr/claude-fable-5-1 (longest 143s)"
         if fallback:
             stage = ""
         elif case == "upload":

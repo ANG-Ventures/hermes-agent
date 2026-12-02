@@ -68,7 +68,7 @@ def test_shared_notice_names_the_allowance_when_the_wait_is_on_quota(monkeypatch
     _quota_refused(agents[-1])
     text = wb.notice_due(agents[-1], now=120.0)
     print(text)
-    assert text == ("⏳ 12 sessions waiting on claude-dtlr/claude-fable-5-2 (oldest 2429s): "
+    assert text == ("⏳ 12 sessions each have a slow reply from claude-dtlr/claude-fable-5-2 (longest 2429s): "
                     "relay retrying seats (Fable allowance used up on 23/25 seats, 2 eligible, "
                     "resets Sun 10:59); this turn 120s, cut at 600s")
 
@@ -135,7 +135,7 @@ def test_normal_queue_keeps_todays_wording(monkeypatch):
         wb.note_quiet(a, 300, now=0.0)
     shared = wb.notice_due(agents[-1], now=120.0)
     print(shared)
-    assert shared == "⏳ 2 sessions waiting on claude-dtlr/claude-fable-5-2 (oldest 120s); this turn 120s, cut at 600s"
+    assert shared == "⏳ 2 sessions each have a slow reply from claude-dtlr/claude-fable-5-2 (longest 120s); this turn 120s, cut at 600s"
     wb.clear_registry()
     solo = _agent("s3")
     wb.arm(solo, now=0.0)
