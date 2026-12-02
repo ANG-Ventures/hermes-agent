@@ -95,7 +95,8 @@ class StatusOutputMixin:
     def _emit_diagnostic_status(self, message: str) -> None:
         """A diagnostic on the lifecycle rail, without changing legacy formatting."""
         from gateway.warning_notifications import DiagnosticText
-        self._emit_status(DiagnosticText(message))
+        # Keep a producer's narrower class (WaitNoticeText): the gateway mutes it by type.
+        self._emit_status(message if isinstance(message, DiagnosticText) else DiagnosticText(message))
 
     def _emit_status(self, message: str) -> bool:
         """Emit a lifecycle status message (CLI + gateway ``status_callback``).

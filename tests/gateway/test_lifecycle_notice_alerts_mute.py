@@ -133,6 +133,55 @@ def test_other_status_lines_in_alerts_still_post():
     assert [c for c, _ in adapter.delivered] == [ALERTS]
 
 
+# ── wall-budget wait notices (t_8743ee84) ──────────────────────────────────────────────────
+
+SOLO_WAIT = "⏳ still waiting for a first reply: 240s, 1 lane tried (now on claude-dtlr/claude-fable-5-2)"
+SHARED_WAIT = ("⏳ 2 sessions each have a slow reply from claude-dtlr/claude-fable-5-2 (longest 240s); "
+               "this turn 240s, cut at 600s")
+
+
+@pytest.mark.parametrize("text", [SOLO_WAIT, SHARED_WAIT])
+def test_wait_notice_in_alerts_is_not_posted(text, caplog):
+    with caplog.at_level(logging.INFO):
+        adapter, result = _drive_status(ALERTS, wn.WaitNoticeText(text))
+    assert adapter.delivered == []
+    assert result is not False
+    assert any("WAIT_NOTICE_MUTED" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("text", [SOLO_WAIT, SHARED_WAIT])
+def test_wait_notice_in_other_chat_is_posted(text):
+    adapter, _ = _drive_status(OTHER, wn.WaitNoticeText(text))
+    assert [c for c, _ in adapter.delivered] == [OTHER]
+
+
+def test_untyped_diagnostic_in_alerts_still_posts():
+    # Same text, but not produced by notice_due (a retry/cut/failure line): not muted.
+    adapter, _ = _drive_status(ALERTS, wn.DiagnosticText(SOLO_WAIT))
+    assert [c for c, _ in adapter.delivered] == [ALERTS]
+
+
+def test_notice_due_output_keeps_wait_type_through_emit_diagnostic_status(monkeypatch):
+    import agent.fallback_wall_budget as wb
+    from agent.status_output import StatusOutputMixin
+    monkeypatch.setattr(wb, "_notice_text", lambda agent, now: SOLO_WAIT)
+    notice = wb.notice_due(SimpleNamespace())
+    assert isinstance(notice, wn.WaitNoticeText) and notice == SOLO_WAIT
+    seen = []
+
+    class _Host(StatusOutputMixin):
+        log_prefix = ""
+        status_callback = staticmethod(lambda kind, msg: seen.append((kind, msg)))
+
+        def _vprint(self, *a, **k):
+            pass
+
+    _Host()._emit_diagnostic_status(notice)
+    _Host()._emit_diagnostic_status("plain line")
+    assert [(k, type(m)) for k, m in seen] == [("lifecycle", wn.WaitNoticeText),
+                                                ("lifecycle", wn.DiagnosticText)]
+
+
 # ── session-hygiene compaction announce (raw adapter.send rail) ─────────────────────────────
 
 async def _hygiene_announce(monkeypatch, chat):

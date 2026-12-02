@@ -11,6 +11,14 @@ class DiagnosticText(str):
     """
 
 
+class WaitNoticeText(DiagnosticText):
+    """A wall-budget wait notice (``agent.fallback_wall_budget.notice_due``, solo or shared).
+
+    Muted in act-now page channels like the compaction announce (t_8743ee84); a cut banner or a
+    failed turn is not one of these and still posts.
+    """
+
+
 def is_warning_status(event_type: str, message: str) -> bool:
     return event_type == "warn" or isinstance(message, DiagnosticText)
 
