@@ -2964,6 +2964,20 @@ def find_live_child(delegation_id: str) -> Optional[dict]:
     return None
 
 
+def is_wake_child(agent: Any) -> bool:
+    """True when *agent* is a live child this module dispatched: its registry record is this agent and
+    its goal is :func:`build_goal`'s. Such a child has a fixed goal and returns one verdict, so an
+    owner message steered into the home session is not its to act on (t_6efc32d0)."""
+    from tools import delegate_tool_registry as _reg
+
+    sid = getattr(agent, "_subagent_id", None)
+    if not isinstance(sid, str) or not sid:
+        return False
+    with _reg._active_subagents_lock:  # noqa: SLF001
+        rec = _reg._active_subagents.get(sid)  # noqa: SLF001
+    return bool(rec and rec.get("agent") is agent and str(rec.get("goal") or "").startswith(GOAL))
+
+
 def _cancel_child_default(entry: dict) -> bool:
     """The stop primitive P0.5 named: ``interrupt_subagent`` → ``request_hard_interrupt``."""
     from tools.delegate_tool_registry import interrupt_subagent

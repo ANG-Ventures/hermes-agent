@@ -660,7 +660,10 @@ class GatewayBusySessionMixin:
         A parent blocked inside ``delegate_task`` only drains its own steer queue after the tool
         returns, i.e. after the child finishes — so a steer aimed at a looping child would sit
         unread for the whole delegation (#112095, Telegram). Children are the parent's own
-        ``_active_children`` (identity-scoped, same snapshot ``interrupt()`` fans out to)."""
+        ``_active_children`` (identity-scoped, same snapshot ``interrupt()`` fans out to).
+
+        A boomerang-wake child (gateway/kanban_boomerang_wake.py) is skipped: it has a fixed goal and
+        returns one verdict, and one acted on an owner message meant for the home agent (t_6efc32d0)."""
         children = getattr(running_agent, "_active_children", None)
         if not isinstance(children, (list, tuple, set)) or not children:
             return 0
@@ -670,10 +673,20 @@ class GatewayBusySessionMixin:
                 snapshot = list(children)
         except Exception:
             return 0
+        from gateway.kanban_boomerang_wake import is_wake_child
+
         accepted = 0
         for child in snapshot:
             steer = getattr(child, "steer", None)
             if not callable(steer):
+                continue
+            try:
+                wake_child = is_wake_child(child)
+            except Exception as exc:  # fail closed: an unreadable child gets no owner text
+                logger.warning("Steer fan-out skipped %r: wake-child check failed: %s", child, exc)
+                continue
+            if wake_child:
+                logger.info("Steer not fanned out to boomerang-wake child %s", getattr(child, "_subagent_id", "?"))
                 continue
             try:
                 accepted += bool(steer(text))
