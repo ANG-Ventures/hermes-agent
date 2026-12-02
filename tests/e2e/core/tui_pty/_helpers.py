@@ -34,6 +34,7 @@ from typing import Callable, Iterable
 
 import pytest
 
+from tests._fixtures.env_filter import _HERMES_BEHAVIORAL_VARS, _looks_like_credential
 from tests.e2e.core._pending_fixes import known_failure
 from tests.e2e.core.terminal._pty import cmdline, poll, session_members
 from tests.e2e.core.terminal._vt import Screen
@@ -219,6 +220,16 @@ def layout_problem(rows: list[str], cols: int, tag: str, slack: int | None = 12)
     return ""
 
 
+def child_base_env() -> dict[str, str]:
+    """The ambient environment minus everything ``_hermetic_environment`` blanks (credentials,
+    behavioral vars such as ``TERMINAL_ENV``) and the provider/tmux prefixes. Scrubbed here, at
+    the launch, because module-scoped fixtures start the TUI before the function-scoped hermetic
+    fixture has run (Prism 2a9d928660c9, t_50fc8d17)."""
+    return {k: v for k, v in environ_snapshot().items()
+            if not k.startswith(("HERMES_", "TMUX", "OPENAI_", "OPENROUTER_", "ANTHROPIC_"))
+            and not _looks_like_credential(k) and k not in _HERMES_BEHAVIORAL_VARS}
+
+
 class TmuxTui:
     """One ``hermes --tui`` in a private tmux server."""
 
@@ -246,8 +257,7 @@ class TmuxTui:
             # window-size manual must be set after the session exists (tmux 3.3 dies on it here).
             "set -g history-limit 100000\nset -g status off\nset -g remain-on-exit on\n"
             "set -g default-terminal tmux-256color\nset -g escape-time 10\n", encoding="utf-8")
-        env = {k: v for k, v in environ_snapshot().items()
-               if not k.startswith(("HERMES_", "TMUX", "OPENAI_", "OPENROUTER_", "ANTHROPIC_"))}
+        env = child_base_env()
         env.update(HOME=str(self.home), HERMES_HOME=str(self.hermes_home), PYTHONPATH=str(REPO_ROOT),
                    TMPDIR=str(root / "tmp"), LANG="C.UTF-8", LC_ALL="C.UTF-8", PYTHONUNBUFFERED="1",
                    HERMES_STATE_DB_GUARD_BYPASS="1", HERMES_TUI_INLINE="1" if inline else "0",
