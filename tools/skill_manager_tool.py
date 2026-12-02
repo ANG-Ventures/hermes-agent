@@ -31,6 +31,7 @@ from agent.skill_utils import (
 from tools.skill_manager_guards import (
     _background_review_preflight, _background_review_read_before_write_guard, _background_review_write_guard,
     _containing_skills_root, _curator_consolidation_delete_guard, _curator_remove_file_carry_guard,
+    _entry_point_remove_guard,
     _is_path_redirect, _maybe_auto_propose_org_edit,
     _org_mirror_write_guard, _pinned_guard, _validate_delete_target, _is_background_review, _refusal as _err)
 from tools.skill_manager_batch import (
@@ -600,6 +601,18 @@ def _resolve_supporting_file(skill_dir: Path, file_path: str):
     return (None, _err(err)) if err else (target, None)
 
 
+def _is_entry_point(skill_dir: Path, target: Path) -> bool:
+    """True when ``target`` is a skill entry point: the skill's own SKILL.md, or ``<child>/SKILL.md`` that
+    discovery indexes as a nested skill. ``references/SKILL.md`` (under an allowed subdir) is a supporting file."""
+    if target.name != "SKILL.md":
+        return False
+    try:
+        rel = target.resolve().relative_to(skill_dir.resolve())
+    except (OSError, ValueError):
+        return True  # cannot place it inside the skill: treat as an entry point (refuse, never unlink)
+    return len(rel.parts) == 1 or rel.parts[0] not in ALLOWED_SUBDIRS
+
+
 def _locate_for_write(name: str, action: str, not_found_suffix: str = "", *,
                       org_guard: bool = True):
     """Find the skill; run the org-mirror (unless ``org_guard=False``) and background-review
@@ -951,7 +964,7 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str = N
         return _err(match_error) | {"file_preview": _clip(content, 500, "...")}
     if err := _validate_content_size(new_content, label=target_label):
         return _err(err)
-    if not file_path and (err := _validate_frontmatter(new_content)):
+    if _is_entry_point(skill_dir, target) and (err := _validate_frontmatter(new_content)):
         return _err(f"Patch would break SKILL.md structure: {err}")
     if guard := _guarded_write(name, skill_dir, target, "patch", target_label, new_content):
         return guard
@@ -1024,7 +1037,12 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
     if guard:
         return guard
     target, err = _resolve_supporting_file(skill_dir, file_path)
-    if guard := err or _guarded_write(name, skill_dir, target, "write_file", file_path, file_content):
+    if err:
+        return err
+    # file_path=SKILL.md overwrites the entry point: hold it to the same structure check as edit.
+    if _is_entry_point(skill_dir, target) and (verr := _validate_frontmatter(file_content)):
+        return _err(f"write_file would break SKILL.md structure: {verr}")
+    if guard := _guarded_write(name, skill_dir, target, "write_file", file_path, file_content):
         return guard
     result = _attach_org_note({"success": True, "message": f"File '{file_path}' written to skill '{name}'.",
                                "path": str(target)}, name, skill_dir)
@@ -1051,6 +1069,8 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
         available = [str(f.relative_to(skill_dir)) for subdir in ALLOWED_SUBDIRS
                      if (skill_dir / subdir).exists() for f in (skill_dir / subdir).rglob("*") if f.is_file()]
         return _err(f"File '{file_path}' not found in skill '{name}'.", available_files=available or None)
+    if guard := _entry_point_remove_guard(name, skill_dir, target):
+        return guard
     if read_guard := _background_review_read_before_write_guard(name, target, "remove_file", file_path):
         return read_guard
     # One fence across ALL skills for background removes, held from the carry check through the

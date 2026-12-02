@@ -329,6 +329,20 @@ def _uncarried_lines(target: Path) -> list:
     return sorted(missing)
 
 
+def _entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optional[Dict[str, Any]]:
+    """Background review never removes a skill entry point (its SKILL.md, or a nested ``<child>/SKILL.md``): that
+    unlinks a skill with nothing in .archive to restore (Prism b938dfb108b3, 0725849822bc; no skill is ever
+    deleted). A supporting file named SKILL.md (references/SKILL.md) stays under the carry check."""
+    if not _is_background_review():
+        return None
+    from tools.skill_manager_tool import _is_entry_point
+    if not _is_entry_point(skill_dir, target):
+        return None
+    return _refusal(f"Refusing background curator remove_file of SKILL.md in skill '{name}': that deletes the "
+                    f"skill with nothing to restore. Use action='delete' instead (an own-profile skill is "
+                    f"archived for 'curator restore'; a shared skill's delete is refused).")
+
+
 def _curator_remove_file_carry_guard(
     name: str, skill_dir: Path, target: Path, file_path: str) -> Optional[Dict[str, Any]]:
     """Background curator remove_file only after the file's content is carried elsewhere.
