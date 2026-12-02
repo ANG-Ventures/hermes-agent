@@ -2021,6 +2021,7 @@ class GatewayKanbanWatchersMixin:
         )
         self._kanban_lifecycle_digest = lifecycle_digest
         from gateway import kanban_home_route as _hr
+        from gateway import kanban_lifecycle_inbox as _li
         from gateway import kanban_notify_suppress as _ns
         from gateway import kanban_wake_defer as _defer
 
@@ -2478,6 +2479,8 @@ class GatewayKanbanWatchersMixin:
                 _route_mode, _home_window = (
                     _hr.resolve_route_config() if lifecycle_channel else (_hr.ROUTE_CHANNEL, 0)
                 )
+                # t_827efc7b: lifecycle notices bound for a subscriber chat -> the agent inbox.
+                _lifecycle_inbox = _li.resolve_enabled() if deliveries else False
                 # (board, task, event id, channel) already posted to the
                 # lifecycle channel; bounded, survives across ticks so a
                 # rewound sibling sub cannot re-post the same receipt.
@@ -2875,6 +2878,20 @@ class GatewayKanbanWatchersMixin:
                                 )
                             else:
                                 _routed = None
+                        # t_827efc7b: a card lifecycle notice that would post to the
+                        # subscriber's chat (a send-back for a card homed in another
+                        # session reached #apollo this way) is the card's agent-inbox
+                        # item instead. The wake below is unchanged; a failed record
+                        # posts as before.
+                        if (
+                            _li.wants_inbox(kind, _routed, _lifecycle_inbox)
+                            and not (d.get("suppressed") or {}).get(ev.id)
+                            and await _to_thread_process_service(
+                                _li.record, sub["task_id"], getattr(task, "session_id", None),
+                                kind, ev.id, msg,
+                            )
+                        ):
+                            continue
                         # t_4c7da648: a redundant event (the receiving side's
                         # own close) posts nothing to the chat. Its line goes
                         # to the lifecycle channel tagged [suppressed:<why>]
