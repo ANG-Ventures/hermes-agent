@@ -1165,6 +1165,14 @@ class TurnRunner:
                 # (no STATUS_CALLBACK_FAILED, no re-announce). t_75a91ccc.
                 logger.info("COMPACTION_ANNOUNCE_MUTED in-turn page_channel=%s", ctx._status_chat_id)
                 return None
+            from gateway.warning_notifications import WaitNoticeText
+            if isinstance(message, WaitNoticeText) and lifecycle_notice_muted(
+                    ctx.source.platform, ctx.source.chat_id, ctx.user_config):
+                # A wall-budget wait notice is the session's own machinery, not a page; the cut
+                # banner and a failed turn are other lines and still post (t_8743ee84).
+                logger.info("WAIT_NOTICE_MUTED page_channel=%s: %s", ctx._status_chat_id,
+                            _redact_gateway_user_facing_secrets(str(message))[:160])
+                return None
         resolver = ctx._current_status_adapter
         try:
             adapter = resolver() if callable(resolver) else None

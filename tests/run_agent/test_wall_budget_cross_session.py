@@ -122,8 +122,9 @@ def test_three_sessions_open_one_logs_window_fourth_adds_none_disarm_closes_it(c
     wb.notice_due(agents[1], now=121.0)
     assert emits == []
     wb.notice_due(agents[2], now=121.0)
-    assert emits == ["⏳ slow window open: lane claude-alr/claude-fable-5-1, "
-                     "3 sessions waiting (oldest 121s)"]
+    assert emits == ["⏳ slow window open: 3 sessions each have a slow reply from "
+                     "claude-alr/claude-fable-5-1 (longest 121s)"]
+    assert "waiting on" not in emits[0]
     wb.arm(agents[3], now=130.0)
     wb.note_status(agents[3], 529)
     wb.note_status(agents[0], 502)

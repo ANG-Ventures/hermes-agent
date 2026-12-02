@@ -221,8 +221,9 @@ def _evaluate_locked(lane: tuple, now: float) -> list:
     if len(slow) >= WINDOW_OPEN_SESSIONS and (
             rec["last_open"] is None or now - rec["last_open"] >= WINDOW_RATE_LIMIT_S):
         rec.update(open=True, last_open=now)
-        lines.append(f"⏳ slow window open: lane {_lane_label(lane)}, "
-                     f"{len(slow)} sessions waiting (oldest {int(max(slow.values()))}s)")
+        # "each have a slow reply from", never "waiting on": nothing queues (t_8743ee84).
+        lines.append(f"⏳ slow window open: {len(slow)} sessions each have a slow reply from "
+                     f"{_lane_label(lane)} (longest {int(max(slow.values()))}s)")
     elif not waiters:
         rec.update(peak=0.0, errors=0, sessions=set())  # episode over, nothing was opened
     return lines
@@ -643,7 +644,16 @@ def should_cut_attempt(agent: Any, now: Optional[float] = None) -> bool:
 
 
 def notice_due(agent: Any, now: Optional[float] = None) -> Optional[str]:
-    """The next "still waiting" line when its interval has passed, else None (one per interval)."""
+    """The next "still waiting" line when its interval has passed, else None (one per interval).
+    Typed ``WaitNoticeText`` so the gateway can mute it in page channels (t_8743ee84)."""
+    text = _notice_text(agent, now)
+    if not text:
+        return text
+    from gateway.warning_notifications import WaitNoticeText
+    return WaitNoticeText(text)
+
+
+def _notice_text(agent: Any, now: Optional[float]) -> Optional[str]:
     st = _state(agent)
     if st is None or st["notice_s"] <= 0:
         return None
