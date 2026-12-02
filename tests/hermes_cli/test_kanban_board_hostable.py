@@ -449,3 +449,43 @@ def test_dispatch_11_30_shape_unreachable_host_charges_nothing_and_spills_next_t
     assert task.consecutive_failures == 0
     assert runs[0]["outcome"] == "spawn_failed" and '"infrastructure": true' in runs[0]["metadata"]
     assert '"host_unreachable"' in runs[0]["metadata"]
+
+
+def test_host_backoff_reason_never_carries_the_failing_cards_workspace():
+    """Prism 718aa6aee0b8: the backoff is host-wide, so its reason reaches other boards' placement_wait. It
+    names the host fault only; the card's path stays on the failed run."""
+    exc = kwh.RemoteHostUnreachable("mbp-2026", f"worker host mbp-2026: mkdir /w/private-board/t_private failed: {_RC255}")
+    assert kbd._host_fault(exc) == {"host_unreachable": {"host": "mbp-2026"}}
+    p = _plan({"mbp-2026": {"other"}}, names=("mbp-2026",))
+    assert p.take("alpha", board="other") is None
+    assert "private-board" not in p.refusal and "t_private" not in p.refusal
+    assert "private-board" not in (kwp.host_fault("mbp-2026") or "x/private-board")
+
+
+def test_failed_first_spawn_on_unreachable_host_leaves_no_continuation_pin(kanban_home, monkeypatch):
+    """Prism 44856b29e5c5: record_placement stamps origin_host before the remote mkdir. When that mkdir cannot
+    reach the host no worker ran there, so the prior origin (none) is restored and, under continuation=enforce,
+    the card spills to the next host on the next tick instead of waiting on origin_host_absent."""
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
+    boards = {"mbp-2026": {"default"}, "ci-box": {"default"}}
+    names = ("mbp-2026", "ci-box")
+    tried, placed = [], []
+
+    def spawn(task, workspace, *, board=None, placement=None):
+        tried.append(placement.name)
+        runner = _mkdir_proc(255, _RC255) if placement.name == "mbp-2026" else _mkdir_proc(0, "")
+        kwh.prepare_remote_workspace(placement, workspace, runner=runner, board=board)
+        placed.append(placement.name)
+        return 4242
+
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="card", assignee="alpha")
+        kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=8, spawn_limit=0, spawn_paused="test",
+                          spillover=_plan(boards, names), reconcile_orphans=False, failure_limit=3)
+        assert tried == ["mbp-2026"] and not placed
+        assert kb.get_task(conn, tid).origin_host is None                 # no pin to a host nothing ran on
+        assert conn.execute("SELECT host FROM task_runs WHERE task_id=? ORDER BY id LIMIT 1",
+                            (tid,)).fetchone()[0] == "mbp-2026"           # the attempt stays in run history
+        kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=8, spawn_limit=0, spawn_paused="test",
+                          spillover=_plan(boards, names), reconcile_orphans=False, failure_limit=3)
+    assert placed == ["ci-box"]

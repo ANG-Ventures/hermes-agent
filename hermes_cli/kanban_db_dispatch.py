@@ -3243,6 +3243,12 @@ def _host_fault(exc: BaseException) -> Optional[dict]:
     return None
 
 
+def _origin_restore(host_fault: Optional[dict], claimed) -> Optional[tuple]:
+    """``(attempted host, prior origin)`` when the spawn never reached the host (t_62763de9), else None."""
+    hu = (host_fault or {}).get("host_unreachable")
+    return (hu["host"], claimed.origin_host) if hu else None
+
+
 def _record_task_failure(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3259,6 +3265,7 @@ def _record_task_failure(
     run_metadata_extra: Optional[dict] = None,
     expected_run_id: Optional[int] = None,
     precondition: Optional[Callable[[sqlite3.Connection], bool]] = None,
+    restore_origin: Optional[tuple] = None,
 ) -> bool:
     """Record a non-success outcome (spawn_failed / crashed / timed_out)
     and maybe trip the circuit breaker.
@@ -3323,6 +3330,11 @@ def _record_task_failure(
         # (t_bf2c4ade: admit releases its own claim only while the run has no worker evidence).
         if precondition is not None and not precondition(conn):
             return None
+        if restore_origin is not None:
+            # t_62763de9 (Prism 44856b29e5c5): record_placement stamped the attempted host before a pre-launch
+            # failure; nothing ran there, so put the prior origin back. task_runs.host keeps the attempt.
+            conn.execute("UPDATE tasks SET origin_host=? WHERE id=? AND origin_host=?",
+                         (restore_origin[1], task_id, restore_origin[0]))
         retry_status = (
             _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
             if release_claim
@@ -4963,6 +4975,7 @@ def _spawn_now_locked(conn: sqlite3.Connection, task_id: str, *, board: str, spa
         _record_task_failure(
             conn, claimed.id, str(exc), outcome="spawn_failed", release_claim=True, end_run=True,
             infrastructure=host_fault is not None, run_metadata_extra=host_fault or None,
+            restore_origin=_origin_restore(host_fault, claimed),
             expected_run_id=claimed.current_run_id,
         )
         raise SpawnNowError(f"{task_id}: spawn failed: {exc}") from exc
@@ -9201,6 +9214,7 @@ def _dispatch_once_locked(
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit, infrastructure=infrastructure,
                 run_metadata_extra=host_fault or None,
+                restore_origin=_origin_restore(host_fault, claimed),
                 expected_run_id=claimed.current_run_id,
             )
             if auto is None:    # a successor run owns the card now (t_f60f502f, Prism 09fab0fa405f)
@@ -9598,6 +9612,7 @@ def _dispatch_once_locked(
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit, infrastructure=infrastructure,
                 run_metadata_extra=host_fault or None,
+                restore_origin=_origin_restore(host_fault, claimed),
                 expected_run_id=claimed.current_run_id,
             )
             if auto is None:    # a successor run owns the card now (t_f60f502f, Prism 09fab0fa405f)

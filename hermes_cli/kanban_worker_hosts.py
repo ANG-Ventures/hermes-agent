@@ -400,7 +400,9 @@ def note_host_unreachable(host: str, why: str) -> None:
     own refusal lines and the placement_wait detail already name an away host."""
     from hermes_cli import kanban_worker_pool as _kwp
 
-    _kwp.mark_host_fault(host, why[:200])
+    # Host-level reason only: the backoff reaches other boards' placement_wait, and ``why`` names the
+    # failing card's workspace path (Prism 718aa6aee0b8). The full error stays on the failed run.
+    _kwp.mark_host_fault(host, "ssh unreachable (rc 255) at spawn")
     _log.warning("kanban pool: %s unreachable at spawn, skipped for %ds (no retry charged): %s",
                  host, _kwp.HOST_FAULT_SECONDS, why)
 
