@@ -78,6 +78,10 @@ class LaneFailureDedupe:
     def __init__(self, window_seconds: float = LANE_WINDOW_SECONDS):
         self.window_seconds = window_seconds
         self._sent: dict[tuple, float] = {}
+        # ``solo(kind, home_res, sub)`` true = that event is never folded into a
+        # lane notice: it speaks for its own card only (t_16b4b185, a fault on a
+        # card the chat does not own goes to that card's agent-inbox item).
+        self.solo = None
 
     def plan(self, deliveries: Iterable[dict], now: Optional[float] = None) -> None:
         """Collapse retry pairs and attach ``failure_directives`` to each delivery.
@@ -87,6 +91,7 @@ class LaneFailureDedupe:
         (speak; ``cards`` lists every card the notice covers).
         """
         now = time.time() if now is None else now
+        solo = self.solo
         self._sent = {
             k: t for k, t in self._sent.items() if now - t < self.window_seconds
         }
@@ -101,6 +106,8 @@ class LaneFailureDedupe:
                     continue  # reproduced no-op: its own needs-input notice
                 classification = failure_classification(ev.payload)
                 key = _lane_key(d, ev.kind, classification) if classification else None
+                if key is not None and solo is not None and solo(ev.kind, d.get("home_res"), d["sub"]):
+                    key = None
                 if key is None:
                     d["failure_directives"][ev.id] = {
                         "cards": [d["sub"]["task_id"]],

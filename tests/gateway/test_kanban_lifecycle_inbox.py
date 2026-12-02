@@ -127,7 +127,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(hr, "read_session_row", lambda sid: (
         {"id": sid, "origin_json": json.dumps(ORIGINS[sid])} if sid in ORIGINS else None))
     monkeypatch.setattr(kw, "_session_origin", lambda sid: ORIGINS.get(sid))
-    li._enabled_cache.clear()
     state = {"n": 0, "root": root, "tmp": tmp_path}
     return state
 
@@ -244,13 +243,54 @@ def test_failed_record_posts_as_main(env, monkeypatch):
 ])
 def test_foreign_card(kind, home, want):
     res = hr.HomeResolution(hr.HomeTarget(*home) if home else None, "" if home else "no-session")
-    sub = {"platform": "telegram", "chat_id": "apollo-chat", "thread_id": ""}
+    sub = {"platform": "telegram", "chat_id": "apollo-chat", "session_id": ""}
     assert li.foreign_card(kind, res, sub) is want
 
 
+def test_card_homed_in_a_thread_is_owned_by_that_thread():
+    """Prism 421dc4da6934: the sub's thread is ``thread_id``, not its ``session_id``."""
+    res = hr.HomeResolution(hr.HomeTarget("discord", "chan", "thr-1"), "")
+    sub = {"platform": "discord", "chat_id": "chan", "thread_id": "thr-1", "session_id": "20261202_000000_aaaaaa"}
+    assert li.foreign_card("changes_requested", res, sub) is False
+    assert li.foreign_card("changes_requested", res, {**sub, "thread_id": "thr-2"}) is True
+
+
+@pytest.mark.parametrize("foreign_first", [True, False])
+def test_mixed_fault_batch_is_split_by_destination(env, monkeypatch, foreign_first):
+    """Prism 84926dbbf8b4: same-lane crashes of a foreign and an own card in one tick. The own card's warning
+    posts in the chat naming only itself; the foreign card is its own unacked warn item."""
+    env["n"] += 1
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(env["tmp"] / f"k{env['n']}.db"))
+    kb.init_db()
+    payload = {"error": "worker exited 1", "exit_code": 1}
+    homes = [SESSION_A, SUB_SESSION] if foreign_first else [SUB_SESSION, SESSION_A]
+    ids = {h: _card(home=h, kind="crashed", payload=payload, mode="notify") for h in homes}
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_tick(monkeypatch, _runner(adapter)))
+    calls = _calls(env["root"])
+    foreign, own = ids[SESSION_A], ids[SUB_SESSION]
+    assert len(adapter.sent) == 1
+    assert own in adapter.sent[0]["text"] and foreign not in adapter.sent[0]["text"]
+    assert [c["op"] for c in calls] == ["record"] and calls[0]["sev"] == "warn"
+    assert calls[0]["message"].startswith(f"kanban worker fault for {foreign} ")
+    assert own not in calls[0]["message"]
+
+
+def test_same_lane_faults_on_own_cards_still_fold(env, monkeypatch):
+    """The lane fold is unchanged for cards the chat owns."""
+    env["n"] += 1
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(env["tmp"] / f"k{env['n']}.db"))
+    kb.init_db()
+    payload = {"error": "worker exited 1", "exit_code": 1}
+    a = _card(home=SUB_SESSION, kind="crashed", payload=payload, mode="notify")
+    b = _card(home=SUB_SESSION, kind="crashed", payload=payload, mode="notify")
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_tick(monkeypatch, _runner(adapter)))
+    assert len(adapter.sent) == 1 and a in adapter.sent[0]["text"] and b in adapter.sent[0]["text"]
+    assert _calls(env["root"]) == []
+
+
 @pytest.mark.parametrize("cfg,want", [({}, True), ({"lifecycle_inbox": False}, False),
-                                      ({"lifecycle_inbox": "off"}, False), ({"lifecycle_inbox": "on"}, True),
-                                      ({"lifecycle_inbox": 0}, False), ({"lifecycle_inbox": 1}, True),
-                                      (None, True)])
+                                      ({"lifecycle_inbox": True}, True), (None, True)])
 def test_parse_enabled(cfg, want):
     assert li.parse_enabled(cfg) is want

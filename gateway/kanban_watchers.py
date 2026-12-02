@@ -2486,6 +2486,10 @@ class GatewayKanbanWatchersMixin:
                     lifecycle_sent = {}
                     self._kanban_lifecycle_sent = lifecycle_sent
                 # One message per failure event, one per lane-wide cause.
+                # t_16b4b185: a fault on a card the chat does not own is never folded.
+                from gateway import kanban_lifecycle_inbox as _li
+
+                lane_dedupe.solo = _li.foreign_card
                 lane_dedupe.plan(deliveries)
                 for d in deliveries:
                     sub = d["sub"]
@@ -2978,8 +2982,6 @@ class GatewayKanbanWatchersMixin:
                         # t_16b4b185: a notice for a card whose home session is ANOTHER
                         # chat is the card's agent-inbox item, not a post here. Counted
                         # as delivered like a sent line, so the wake/cursor run as on main.
-                        from gateway import kanban_lifecycle_inbox as _li
-
                         if _routed is None and _li.foreign_card(kind, d.get("home_res"), sub) and (
                             await _to_thread_process_service(
                                 _li.record, sub["task_id"], getattr(task, "session_id", None), kind, ev.id,

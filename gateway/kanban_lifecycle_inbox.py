@@ -21,7 +21,6 @@ record returns None and the line posts as before (a notice is never lost).
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -31,8 +30,6 @@ PRODUCER = "kanban-lifecycle"
 NOTICE_KINDS = frozenset({"changes_requested", "completed", "review_requested", "status"})
 FAULT_KINDS = frozenset({"stalled", "crashed", "timed_out", "gave_up"})
 INBOX_KINDS = NOTICE_KINDS | FAULT_KINDS
-_ENABLED_TTL_S = 60.0
-_enabled_cache: dict[str, tuple[float, bool]] = {}
 
 
 def foreign_card(kind: Any, home_res: Any, sub: dict) -> bool:
@@ -45,28 +42,18 @@ def foreign_card(kind: Any, home_res: Any, sub: dict) -> bool:
         return False
     from gateway import kanban_home_route as _hr
 
-    return not _hr.same_chat(target, sub.get("platform"), sub.get("chat_id"), sub.get("session_id"))
+    return not _hr.same_chat(target, sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"))
 
 
 def parse_enabled(kcfg: Any) -> bool:
-    """``kanban.lifecycle_inbox`` (default on). Only an explicit false/off/0/no turns it off."""
-    raw = kcfg.get("lifecycle_inbox", True) if isinstance(kcfg, dict) else True
-    if isinstance(raw, str):
-        return raw.strip().lower() not in ("0", "false", "off", "no")
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return raw != 0
-    return raw is not False
+    """``kanban.lifecycle_inbox`` (default on). Only an explicit false turns it off."""
+    return (kcfg.get("lifecycle_inbox", True) if isinstance(kcfg, dict) else True) is not False
 
 
 def resolve_enabled(profile: Optional[str] = None, multiplex: bool = False) -> bool:
     """The switch for the subscription's profile. A multiplexing gateway reads THAT profile's config;
-    otherwise the process home. Cached 60 s. Unreadable config = on (the default)."""
+    otherwise the process home. Unreadable config = on (the default)."""
     name = (profile or "").strip() or "default"
-    key = f"{name}|{int(bool(multiplex))}"
-    hit = _enabled_cache.get(key)
-    now = time.monotonic()
-    if hit is not None and now - hit[0] < _ENABLED_TTL_S:
-        return hit[1]
     try:
         from hermes_cli.config import load_config_readonly
 
@@ -83,9 +70,7 @@ def resolve_enabled(profile: Optional[str] = None, multiplex: bool = False) -> b
             kcfg = (load_config_readonly() or {}).get("kanban") or {}
     except Exception:
         kcfg = {}
-    on = parse_enabled(kcfg)
-    _enabled_cache[key] = (now, on)
-    return on
+    return parse_enabled(kcfg)
 
 
 def render(task_id: str, session_id: Optional[str], kind: str, event_id: Any, line: str, stamp_key) -> str:
@@ -100,8 +85,7 @@ def render(task_id: str, session_id: Optional[str], kind: str, event_id: Any, li
 
 
 def record(task_id: str, session_id: Optional[str], kind: str, event_id: Any, line: str,
-           profile: Optional[str] = None, multiplex: bool = False,
-           root: Optional[Path] = None) -> Optional[str]:
+           profile: Optional[str] = None, multiplex: bool = False) -> Optional[str]:
     """Record the line as the card's agent-inbox item when the switch is on. -> item id, or None (post
     as before). Blocking; worker thread only. Never raises."""
     try:
@@ -109,10 +93,9 @@ def record(task_id: str, session_id: Optional[str], kind: str, event_id: Any, li
             return None
         from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
 
-        if root is None:
-            from hermes_constants import get_hermes_home
+        from hermes_constants import get_hermes_home
 
-            root = _fleet_root(Path(get_hermes_home()))
+        root = _fleet_root(Path(get_hermes_home()))
         lib = _load_lib(Path(root)) if root is not None else None
         if lib is None:
             logger.warning("kanban lifecycle-inbox: no agent inbox library; %s %s posts to the chat", kind, task_id)
