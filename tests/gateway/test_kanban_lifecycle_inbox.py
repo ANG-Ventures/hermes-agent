@@ -80,21 +80,27 @@ def _runner(adapter):
     return runner
 
 
-def _send_back_on_foreign_card():
+SEND_BACK = {"reason": "SEND-BACK, one round", "reviewer": "human:apollo",
+             "implementer": "daedalus", "status": "ready"}
+
+
+def _event_on_foreign_card(kind="changes_requested", payload=None, mode="notify+wake"):
     """Card homed in session A; the subscriber row is ANOTHER chat (the #apollo shape)."""
     conn = kbc.connect()
     try:
         task_id = kb.create_task(conn, boomerang_wake=False, title="card owned by session A",
                                  assignee="daedalus", session_id=SESSION_A)
         kbn.add_notify_sub(conn, task_id=task_id, platform="telegram", chat_id="apollo-chat",
-                           chat_type="group", delivery_mode="notify+wake",
+                           chat_type="group", delivery_mode=mode,
                            delivery_metadata={"chat_type": "group"})
-        kb._append_event(conn, task_id, kind="changes_requested",
-                         payload={"reason": "SEND-BACK, one round", "reviewer": "human:apollo",
-                                  "implementer": "daedalus", "status": "ready"})
+        kb._append_event(conn, task_id, kind=kind, payload=SEND_BACK if payload is None else payload)
         return task_id
     finally:
         conn.close()
+
+
+def _send_back_on_foreign_card():
+    return _event_on_foreign_card()
 
 
 @pytest.fixture
@@ -173,3 +179,54 @@ def test_wants_inbox(kind, target, enabled, want):
                                       (None, True)])
 def test_parse_enabled(cfg, want):
     assert li.parse_enabled(cfg) is want
+
+
+def _wake_text(event):
+    return str(getattr(event, "text", "") or "")
+
+
+def test_send_back_wake_still_fires_for_that_event(tmp_path, monkeypatch, fleet_root):
+    """Review item 3: notify+wake send-back -> inbox item, no adapter.send, AND the wake for THIS event."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "k.db"))
+    kb.init_db()
+    task_id = _send_back_on_foreign_card()
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_tick(monkeypatch, _runner(adapter)))
+    assert adapter.sent == []
+    assert [c["op"] for c in _calls(fleet_root)] == ["record", "ack"]
+    assert len(adapter.handled) == 1
+    wake = _wake_text(adapter.handled[0])
+    assert task_id in wake and "changes" in wake.lower(), wake
+
+
+def test_crash_is_an_unacked_warn_item_and_no_chat_post(tmp_path, monkeypatch, fleet_root):
+    """Review item 1: a fault is not acked, so the inbox age clock escalates it to #alerts if unhandled."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "k.db"))
+    kb.init_db()
+    task_id = _event_on_foreign_card(kind="crashed", payload={"error": "worker pid 4242 exited 137"})
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_tick(monkeypatch, _runner(adapter)))
+    assert adapter.sent == []
+    calls = _calls(fleet_root)
+    assert [c["op"] for c in calls] == ["record"]               # no ack: the item stays open
+    assert calls[0]["sev"] == "warn"
+    assert calls[0]["message"].startswith(f"kanban worker fault for {task_id} (owning session {SESSION_A})\n")
+    assert f"-# fault=kanban.{task_id}.fault\n" in calls[0]["message"]
+
+
+@pytest.mark.parametrize("kind,payload", [("changes_requested", None),
+                                          ("crashed", {"error": "worker pid 4242 exited 137"})])
+def test_notify_only_subscriber_keeps_its_chat_post(tmp_path, monkeypatch, fleet_root, kind, payload):
+    """Review item 2: no wake leg -> the chat post is the only delivery, so it stays."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "k.db"))
+    kb.init_db()
+    task_id = _event_on_foreign_card(kind=kind, payload=payload, mode="notify")
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_tick(monkeypatch, _runner(adapter)))
+    assert len(adapter.sent) == 1 and task_id in adapter.sent[0]["text"]
+    assert _calls(fleet_root) == [] and adapter.handled == []
+
+
+def test_wants_inbox_needs_a_wake_leg():
+    assert li.wants_inbox("changes_requested", None, True, wakes=False) is False
+    assert li.wants_inbox("crashed", None, True, wakes=True) is True

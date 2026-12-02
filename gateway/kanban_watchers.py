@@ -2881,16 +2881,25 @@ class GatewayKanbanWatchersMixin:
                         # t_827efc7b: a card lifecycle notice that would post to the
                         # subscriber's chat (a send-back for a card homed in another
                         # session reached #apollo this way) is the card's agent-inbox
-                        # item instead. The wake below is unchanged; a failed record
-                        # posts as before.
+                        # item instead, when this event's wake leg fires (the wake in
+                        # the loop's else clause still runs). A notify-only sub keeps
+                        # its post; a failed record posts as before.
+                        # A handoff carrying uploadable artifacts is a deliverable, not
+                        # a notice: it keeps the chat post and its uploads (Prism P1
+                        # b118ac288b4f).
                         if (
-                            _li.wants_inbox(kind, _routed, _lifecycle_inbox)
+                            _li.wants_inbox(kind, _routed, _lifecycle_inbox,
+                                            wakes=wake_agent or _defer_pending)
                             and not (d.get("suppressed") or {}).get(ev.id)
+                            and not self._kanban_lifecycle_has_artifacts(adapter, kind, ev, task)
                             and await _to_thread_process_service(
                                 _li.record, sub["task_id"], getattr(task, "session_id", None),
                                 kind, ev.id, msg,
                             )
                         ):
+                            # The inbox item is this event's passive delivery: a
+                            # transition from this chat's own session skips the wake.
+                            _sent_event_ids.add(ev.id)
                             continue
                         # t_4c7da648: a redundant event (the receiving side's
                         # own close) posts nothing to the chat. Its line goes
@@ -3718,6 +3727,18 @@ class GatewayKanbanWatchersMixin:
 
         from gateway.platforms.base import BasePlatformAdapter
         return BasePlatformAdapter.filter_local_delivery_paths(candidates)
+
+    @classmethod
+    def _kanban_lifecycle_has_artifacts(cls, adapter, kind, ev, task) -> bool:
+        """t_827efc7b: True when a handoff line carries files to upload; such a line keeps its chat post.
+        A failed scan counts as True (post as before: a deliverable is never lost)."""
+        if kind not in ("completed", "review_requested"):
+            return False
+        try:
+            return bool(cls._kanban_artifact_paths(adapter, getattr(ev, "payload", None), task))
+        except Exception as exc:
+            logger.debug("kanban lifecycle-inbox: artifact scan failed, keeping the post: %s", exc)
+            return True
 
     async def _deliver_kanban_artifacts(
         self, *, adapter, chat_id: str, metadata: dict, event_payload: Optional[dict], task,

@@ -84,7 +84,7 @@ async def _tick(monkeypatch, runner):
 
 
 def _run(tmp_path, monkeypatch, session, *, channel=True, home_digest=0, route="home",
-         adapter=None):
+         adapter=None, mode="notify"):
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "art.db"))
     kb.init_db()
     path = get_hermes_home() / "config.yaml"
@@ -102,7 +102,7 @@ def _run(tmp_path, monkeypatch, session, *, channel=True, home_digest=0, route="
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="card", assignee="worker", session_id=session)
         kbn.add_notify_sub(conn, task_id=tid, platform="discord", chat_id=SUB,
-                          chat_type="group", user_id="u1", delivery_mode="notify")
+                          chat_type="group", user_id="u1", delivery_mode=mode)
         kb.complete_task(conn, tid, summary="shipped", metadata={"artifacts": [str(art)]})
     ad = adapter or Adapter()
     runner = GatewayRunner.__new__(GatewayRunner)
@@ -159,6 +159,29 @@ def test_no_lifecycle_channel_keeps_upload_in_subscriber_chat(tmp_path, monkeypa
     _tid, ad, _ = _run(tmp_path, monkeypatch, None, channel=False)
     assert [m["chat_id"] for m in ad.sent] == [SUB]
     assert ad.docs == [(SUB, "native-ticks.txt")]
+
+
+@pytest.mark.parametrize("mode", ["notify", "notify+wake"])
+def test_artifact_handoff_keeps_post_and_upload_with_a_working_inbox(tmp_path, monkeypatch, mode):
+    """t_827efc7b / Prism P1 b118ac288b4f: a handoff carrying files is a deliverable, not a lifecycle
+    notice: with a working fleet agent inbox it still posts and uploads in the subscriber chat."""
+    root = tmp_path / "fleet"
+    (root / "scripts" / "lib").mkdir(parents=True)
+    (root / "scripts" / "lib" / "agent_inbox.py").write_text(
+        "from pathlib import Path\n"
+        "def inbox_dir(root): return Path(root) / 'inbox'\n"
+        "def stamp_key(k): return k\n"
+        "class Inbox:\n"
+        "    def __init__(self, d): self.d = Path(d); self.d.mkdir(parents=True, exist_ok=True)\n"
+        "    def record(self, *a, **k):\n"
+        "        (self.d / 'recorded').write_text('x'); return {'id': 'i1', 'state': 'open'}\n"
+        "    def ack(self, *a, **k): return {}\n")
+    import cron.fork_ext.alerts_audience_gate as gate
+    monkeypatch.setattr(gate, "_fleet_root", lambda home: root)
+    tid, ad, _ = _run(tmp_path, monkeypatch, None, channel=False, mode=mode)
+    assert [m["chat_id"] for m in ad.sent][:1] == [SUB] and tid in ad.sent[0]["text"]
+    assert ad.docs == [(SUB, "native-ticks.txt")]
+    assert not (root / "inbox" / "recorded").exists()
 
 
 def test_names_tag_caps_at_five():
