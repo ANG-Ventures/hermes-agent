@@ -456,3 +456,37 @@ def test_planned_prefix_is_redacted(planned_fleet, monkeypatch):
     job = _backup_job()
     sent = _deliver_any(job, _failure_content(job, NAS_FAIL))
     assert [c for c, _ in sent] == [LOGS] and "abcdefghijklmnopqrstuvwxyz0123456789" not in sent[0][1]
+
+
+def test_held_reason_in_the_agent_log_is_redacted(planned_fleet):
+    # Prism c7b230161b53: the agent-log row's held_reason carries the same operator reason as the prefix.
+    _pause(planned_fleet, "nas")
+    m = planned_fleet / "state" / "fleet-pause" / "nas" / "manifest.json"
+    d = json.loads(m.read_text())
+    d["reason"] = "rotate OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
+    m.write_text(json.dumps(d))
+    job = _backup_job()
+    assert _deliver_any(job, _failure_content(job, NAS_FAIL)) == []
+    rows = _agent_rows(planned_fleet)
+    assert len(rows) == 1 and "abcdefghijklmnopqrstuvwxyz0123456789" not in json.dumps(rows[0])
+
+
+def test_a_held_stuck_page_stays_pending_until_it_is_sent(planned_fleet, monkeypatch):
+    # Prism 0483d7af46f0 r2: the alert-once stuck page held in the agent log is re-issued on the next
+    # identical failure; once a send leaves the process it is alert-once again.
+    _pause(planned_fleet, "nas")
+    job = _backup_job()
+    assert _deliver_any(job, _failure_content(job, NAS_FAIL)) == []
+    assert job.get("_planned_held_only") is True
+    err = "Script exited with code 2\nstdout:\nNAS unreachable"
+    stuck = {"id": "kbb1", "name": "kanban-boards-backup", "no_agent": True, "last_status": "error",
+             "last_error": err, "error_repeat_streak": scheduler._REPEATED_ERROR_PAGE_TICKS}
+    assert scheduler._repeated_script_error_page(stuck, err) == ""
+    assert scheduler._repeated_script_error_page(dict(stuck, stuck_page_held=True), err)
+    calls = []
+    import cron.jobs as cj
+    monkeypatch.setattr(cj, "set_stuck_page_held", lambda jid, held: calls.append((jid, held)))
+    scheduler._note_stuck_page_sent({"id": "kbb1", "_stuck_page": True}, {"_planned_held_only": True})
+    scheduler._note_stuck_page_sent({"id": "kbb1", "_stuck_page": True, "stuck_page_held": True}, {})
+    scheduler._note_stuck_page_sent({"id": "kbb1"}, {"_planned_held_only": True})     # not a stuck page
+    assert calls == [("kbb1", True), ("kbb1", False)]

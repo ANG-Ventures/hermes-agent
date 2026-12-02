@@ -348,8 +348,8 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
         streak = 1
     if streak < _REPEATED_ERROR_PAGE_TICKS:
         return None
-    if streak > _REPEATED_ERROR_PAGE_TICKS:
-        return ""
+    if streak > _REPEATED_ERROR_PAGE_TICKS and not job.get("stuck_page_held"):
+        return ""  # paged already (a page held in the agent log only is re-issued, t_d6eba317)
     job_id = job.get("id") or "<job_id>"
     job_name = job.get("name") or job_id
     cause = str(error).strip()
@@ -4447,6 +4447,8 @@ def _compose_run_delivery(
             # Fork (t_04822736): a no_agent job repeating the identical error pages ONCE in the
             # house shape ("" = already paged, stay silent).
             deliver_content = _stuck_page
+            if _stuck_page:
+                job["_stuck_page"] = True  # _note_stuck_page_sent reads it after delivery
         elif agent_declared:
             # The agent already diagnosed the failure in prose; the summarizer's substring
             # heuristics would re-diagnose it ("timed out" -> blame the model service, "401" ->
@@ -4609,20 +4611,23 @@ def _save_compose_deliver(
         logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
 
     if not d.should_deliver:
+        job.pop("_stuck_page", None)
         return
     d.unresolved_origin = (
         _normalize_deliver_value(_delivery_lane_value(job, for_failure=not d.success)) == "origin"
         and not _resolve_delivery_targets(job, for_failure=not d.success)
     )
+    _djob = job
     try:
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
             d.delivery_attempted = True
+            _djob = job if d.success else _findings_deliver_job(job, d.error)
             d.delivery_error = _deliver_result(
                 # Fork: opt-in findings reroute (`cron.findings_deliver_map`, #1502) on failure;
                 # `success=` makes a FAILED run wear the failure header (t_6bedca00).
-                job if d.success else _findings_deliver_job(job, d.error),
+                _djob,
                 deliver_content,
                 success=d.success,
                 adapters=adapters,
@@ -4636,6 +4641,7 @@ def _save_compose_deliver(
             raise
         d.delivery_error = str(de)
         logger.error("Delivery failed for job %s: %s", job["id"], de)
+    _note_stuck_page_sent(job, _djob)
 
 
 def _finish_interrupted_run(
@@ -4713,6 +4719,20 @@ def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_
     return True
 
 
+def _note_stuck_page_sent(job: dict, djob: dict) -> None:
+    """After a stuck-page delivery: a page that reached only the agent log (planned hold) stays
+    pending (``stuck_page_held``); one that left the process clears it (t_d6eba317, Prism)."""
+    if not job.pop("_stuck_page", False):
+        return
+    held = bool(djob.pop("_planned_held_only", False) or job.pop("_planned_held_only", False))
+    if held or job.get("stuck_page_held"):
+        try:
+            from cron.jobs import set_stuck_page_held
+            set_stuck_page_held(job["id"], held)
+        except Exception as e:  # best-effort, like the incident marker
+            logger.warning("Job '%s': stuck-page hold marker write failed: %r", job.get("id"), e)
+
+
 def _deliver_crash_failure(
     job: dict, err_text: str, *, adapters, loop,
 ) -> tuple[Optional[str], str]:
@@ -4727,11 +4747,14 @@ def _deliver_crash_failure(
         return None, "suppressed_acked"
     if _stuck_page == "":
         return None, "suppressed_acked"
+    if _stuck_page:
+        job["_stuck_page"] = True
     delivery_error = None
+    _djob = _findings_deliver_job(job, err_text)  # fails open to job itself
     try:
         delivery_error = _deliver_result(
             # Fork: findings reroute on failure (#1502); `success=False` -> failure header.
-            _findings_deliver_job(job, err_text),
+            _djob,
             # Same text as the normal failure delivery: this run also counts toward
             # failure_streak, so the nudge must leave through here too.
             _stuck_page
@@ -4744,6 +4767,7 @@ def _deliver_crash_failure(
     except Exception as delivery_exc:
         delivery_error = str(delivery_exc)
         logger.error("Delivery failed for job %s: %s", job["id"], delivery_exc)
+    _note_stuck_page_sent(job, _djob)
     unresolved_origin = bool(
         not delivery_error
         and normalized_deliver == "origin"

@@ -5154,6 +5154,13 @@ def clear_preflight_alerted(job_id: str) -> None:
     _set_alert_flag(job_id, "preflight_alerted", False)
 
 
+def set_stuck_page_held(job_id: str, held: bool) -> bool:
+    """``stuck_page_held``: the one-time stuck-job page reached only the agent log (a planned-down /
+    fleet-pause hold, t_d6eba317), so the alert-once gate re-issues it on the next identical failure
+    until a send leaves the process. Returns the prior value."""
+    return _set_alert_flag(job_id, "stuck_page_held", held)
+
+
 def note_fire_forward_failure(job_id: str, detail: str) -> bool:
     """Durably record (as ``last_fire_error``) that a scheduled fire could not be handed to the
     runner — written by the dashboard fire webhook when the loopback forward fails. Without it
@@ -5210,6 +5217,7 @@ def _record_run_outcome(
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
         job.pop("preflight_alerted", None)
         job.pop("last_fire_error", None)
+        job.pop("stuck_page_held", None)
         # A clean run closes the restart re-queue streak (fork, #1301/#1548).
         job.pop(RESTART_REQUEUE_COUNT_KEY, None)
         job["failure_streak"] = 0

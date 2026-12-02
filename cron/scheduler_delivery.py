@@ -1990,6 +1990,7 @@ def _deliver_result(
     on its fallback."""
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
+    job.pop("_planned_held_only", None)
     targets = _resolve_delivery_targets(job, for_failure=for_failure)
     if not targets:
         _record_delivery_verification(job, [])
@@ -2103,6 +2104,7 @@ def _deliver_result(
 
     delivery_errors = []
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
+    held_targets = 0  # planned-hold copies (agent log only), a subset of suppressed_targets
     delivered_chats: set = set()
 
     def _note_delivered(platform_name, chat_id) -> None:
@@ -2120,6 +2122,9 @@ def _deliver_result(
         _host_down_planned = target.pop(_sched._HOST_DOWN_PLANNED_KEY, None)
         if _host_down_prefix:  # a planned prefix carries the operator's free-form reason (Prism 94d229641029)
             _host_down_prefix = _redact_cron_payload(_host_down_prefix, "host-down prefix")
+        if _host_down_planned:  # ... and so does the agent-log row's held_reason (Prism c7b230161b53)
+            _host_down_planned = dict(_host_down_planned, held_reason=_redact_cron_payload(
+                str(_host_down_planned.get("held_reason") or ""), "held reason"))
         cleaned_delivery_content = (
             f"{_host_down_prefix} {_unprefixed_delivery_content}"
             if _host_down_prefix else _unprefixed_delivery_content
@@ -2143,6 +2148,7 @@ def _deliver_result(
                 # A held page reached no human: not a send, so a held-only run does not mark the
                 # incident alerted and start the repeat cooldown (Prism 0483d7af46f0).
                 suppressed_targets += 1
+                held_targets += 1
             continue
         # #logs is a digest, not a stream (t_42a9c32b): a green no_agent run
         # bound for #logs joins notify.py's digest spool while it is armed.
@@ -2207,6 +2213,8 @@ def _deliver_result(
     # suppressed sent nothing, so there is no drop to report.
     if suppressed_targets == len(targets):
         job["_notification_all_targets_suppressed"] = True
+        if held_targets:
+            job["_planned_held_only"] = True  # the stuck page, if this was it, stays pending
     else:
         delivery_errors.extend(policy_drop_errors)
     _record_delivery_verification(job, unverified_targets)
