@@ -2090,7 +2090,7 @@ def _host_down_planned_reason(root: Path, host: str, now: float) -> Optional[str
         since, until = float(m["since"]), float(m["until"])
         if since <= now < until and until - since <= _HOST_DOWN_PLANNED_MAX_S:
             return f"planned-down: {m.get('reason') or 'planned'}"
-    except Exception:
+    except (Exception, SystemExit):
         pass
     try:
         import importlib.util
@@ -2102,7 +2102,7 @@ def _host_down_planned_reason(root: Path, host: str, now: float) -> Optional[str
         pm = hw.pause_hold(host, root, now)
         if pm and all(math.isfinite(float(pm.get(k) or 0)) for k in ("paused_at", "lease_until")):
             return f"fleet-pause {pm.get('id') or '?'}: {pm.get('reason') or 'planned'}"
-    except Exception:
+    except (Exception, SystemExit):  # a helper that exits at load means "not planned", never "no delivery"
         pass
     return None
 
@@ -2171,7 +2171,7 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
             reasons = [_host_down_planned_reason(root, h, now) for h in hosts]
             if all(reasons) and _STUCK_PAGE_TAIL not in (content or ""):
                 held = {"held_host": ",".join(hosts), "held_reason": "; ".join(dict.fromkeys(reasons))}
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             logger.warning("host-down gate: planned read failed (posting as before): %r", e)
         new_targets = [dict(t) for t in targets]
         for i in alerts_idx:
@@ -4568,11 +4568,10 @@ def _save_compose_deliver(
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
             d.delivery_attempted = True
-            _djob = job if d.success else _findings_deliver_job(job, d.error)
             d.delivery_error = _deliver_result(
                 # Fork: opt-in findings reroute (`cron.findings_deliver_map`, #1502) on failure;
                 # `success=` makes a FAILED run wear the failure header (t_6bedca00).
-                _djob,
+                job if d.success else _findings_deliver_job(job, d.error),
                 deliver_content,
                 success=d.success,
                 adapters=adapters,
@@ -4581,7 +4580,6 @@ def _save_compose_deliver(
                 # on the failure path) honor the job's failure_deliver override (NS-788).
                 for_failure=not d.success,
             )
-            _copy_all_suppressed(_djob, job)
     except Exception as de:
         if isinstance(de, _FireClaimLostDuringSideEffect):
             raise
@@ -4664,13 +4662,6 @@ def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_
     return True
 
 
-def _copy_all_suppressed(djob: dict, job: dict) -> None:
-    """A findings-rerouted copy whose every target was suppressed (e.g. held in the agent log) sent
-    nothing; the run's incident is classified from ``job``, so carry the flag over (t_107189b1)."""
-    if djob is not job and djob.get("_notification_all_targets_suppressed"):
-        job["_notification_all_targets_suppressed"] = True
-
-
 def _deliver_crash_failure(
     job: dict, err_text: str, *, adapters, loop,
 ) -> tuple[Optional[str], str]:
@@ -4686,11 +4677,10 @@ def _deliver_crash_failure(
     if _stuck_page == "":
         return None, "suppressed_acked"
     delivery_error = None
-    _djob = _findings_deliver_job(job, err_text)
     try:
         delivery_error = _deliver_result(
             # Fork: findings reroute on failure (#1502); `success=False` -> failure header.
-            _djob,
+            _findings_deliver_job(job, err_text),
             # Same text as the normal failure delivery: this run also counts toward
             # failure_streak, so the nudge must leave through here too.
             _stuck_page
@@ -4703,7 +4693,6 @@ def _deliver_crash_failure(
     except Exception as delivery_exc:
         delivery_error = str(delivery_exc)
         logger.error("Delivery failed for job %s: %s", job["id"], delivery_exc)
-    _copy_all_suppressed(_djob, job)
     unresolved_origin = bool(
         not delivery_error
         and normalized_deliver == "origin"

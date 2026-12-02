@@ -403,7 +403,7 @@ def test_d_paused_latched_host_cron_failure_is_an_agent_log_row_not_a_logs_post(
     assert NAS_FAIL in rows[0]["text"]
     sup = planned_fleet / "state" / "nas-deadman" / "suppressed.jsonl"       # the ledger row stays
     assert [json.loads(l)["producer"] for l in sup.read_text(encoding="utf-8").splitlines()] == ["kanban-boards-backup"]
-    assert job.get("_notification_all_targets_suppressed") is True          # held: not a page
+    assert not job.get("_notification_all_targets_suppressed")   # counts as the #logs copy it replaces
 
 
 def test_d_planned_down_mark_on_a_latched_host_is_held(planned_fleet):
@@ -527,8 +527,9 @@ def test_reader_4_stuck_page_is_alert_once_after_a_partial_fanout(planned_fleet,
     assert _sent(send) == []
 
 
-def test_reader_5_held_copy_leaves_the_incident_as_it_was(planned_fleet, incidents, monkeypatch):
-    # A findings reroute delivers a copy of the job; the hold on that copy must not mark the incident alerted.
+def test_reader_5_held_copy_counts_as_the_demoted_logs_copy(planned_fleet, incidents, monkeypatch):
+    # Operator ruling on t_107189b1: a held copy is accounted exactly as main's demoted #logs copy (delivered,
+    # alerted, cooldown started); only where the bytes go differs. Same with and without a findings reroute.
     _arm(planned_fleet, "nas")
     _pause(planned_fleet, "nas")
     monkeypatch.setattr(scheduler, "load_config", lambda: {"cron": {
@@ -536,9 +537,9 @@ def test_reader_5_held_copy_leaves_the_incident_as_it_was(planned_fleet, inciden
     err = "Script exited with code 1\nstdout:\nssh to nas failed"
     for job in (_backup_job(no_agent=True, deliver="discord:999"), _backup_job(no_agent=True)):
         with _discord() as send:
-            _, outcome = scheduler._deliver_crash_failure(job, err, adapters=None, loop=None)
-        assert _sent(send) == [] and outcome != "delivered"
-    assert incidents == [] and len(_agent_rows(planned_fleet)) == 2
+            assert scheduler._deliver_crash_failure(job, err, adapters=None, loop=None) == (None, "delivered")
+        assert _sent(send) == []
+    assert incidents == ["inc", "inc"] and len(_agent_rows(planned_fleet)) == 2
 
 
 def test_reader_6_bad_pause_manifest_is_not_planned_for_that_host_only(planned_fleet):
@@ -550,3 +551,36 @@ def test_reader_6_bad_pause_manifest_is_not_planned_for_that_host_only(planned_f
     _arm(planned_fleet, "nas")
     sent = _deliver_any(job, "ssh to nas failed")                       # the bad manifest does not hold
     assert [c for c, _ in sent] == [LOGS] and _agent_rows(planned_fleet) == []
+
+
+# ── Second outside read on 12c88d3a7516 (t_107189b1). Each fails on that head. ───────────────────────────────────
+def test_reader_p1_muted_findings_reroute_then_unmuted_matches_main(planned_fleet, monkeypatch, tmp_path):
+    # No planned mark anywhere. A findings reroute to a target the warning mute hides is "delivered" on main and
+    # the incident is alerted; once the mute is lifted the same failure stays inside the repeat cooldown.
+    from cron import incidents as inc
+
+    monkeypatch.setattr(inc, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
+    cfg = {"cron": {"findings_deliver_map": {"discord:999": "discord:888"}},
+           "display": {"suppress_warning_notifications": True}}
+    monkeypatch.setattr(scheduler, "load_config", lambda: cfg)
+    err = "Script exited with code 1\nstdout:\nqueue depth 41 over 40"
+    with _discord() as send:
+        out = scheduler._deliver_crash_failure(_backup_job(no_agent=True, deliver="discord:999"), err,
+                                               adapters=None, loop=None)
+    assert out == (None, "delivered") and _sent(send) == []
+    assert [i["state"] for i in inc.list_incidents()] == ["alerted"]
+    cfg["display"]["suppress_warning_notifications"] = False
+    with _discord() as send:
+        out = scheduler._deliver_crash_failure(_backup_job(no_agent=True, deliver="discord:999"), err,
+                                               adapters=None, loop=None)
+    assert out == (None, "suppressed_acked") and _sent(send) == []
+
+
+def test_reader_p6_host_window_systemexit_at_load_still_delivers(planned_fleet):
+    # A helper that raises SystemExit while loading means "not planned": both targets post as on main.
+    (planned_fleet / "scripts" / "lib" / "host_window.py").write_text("raise SystemExit(19)\n", encoding="utf-8")
+    _arm(planned_fleet, "nas")
+    job = _backup_job(deliver=f"discord:{ALERTS},discord:999")
+    sent = dict(_deliver_any(job, _failure_content(job, NAS_FAIL)))
+    assert set(sent) == {LOGS, "999"} and "[host-down: nas since" in sent[LOGS]
+    assert _agent_rows(planned_fleet) == []

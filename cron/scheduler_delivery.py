@@ -2135,10 +2135,9 @@ def _deliver_result(
             get_home=lambda: _sched.get_hermes_home(), planned=_host_down_planned,
         )
         if _logs_audience == "agent":
-            if _host_down_planned:  # held planned fallout: ledgered as deferred, but no page left (t_107189b1)
+            if _host_down_planned:  # held planned fallout: ledgered and counted as the #logs copy it replaces
                 _sched._host_down_write_ledger(host_down_ledger)
                 host_down_ledger.clear()
-                suppressed_targets += 1
             continue
         # #logs is a digest, not a stream (t_42a9c32b): a green no_agent run
         # bound for #logs joins notify.py's digest spool while it is armed.
