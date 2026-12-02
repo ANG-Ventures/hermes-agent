@@ -152,8 +152,12 @@ def spawn_background_process(
     heartbeat_seconds: int = 0,
     persist_on_release: bool = False,
     mounted_host: Optional[str] = None,
+    resolved_cwd: Optional[str] = None,
 ) -> str:
     """Spawn *command* as a tracked background process and return the JSON result.
+
+    ``resolved_cwd`` is the call's cwd already resolved by ``terminal_tool`` (the one its guards judged);
+    it is launched as given. Without it the cwd is resolved here from ``workdir``/``cwd``.
 
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
@@ -170,7 +174,7 @@ def spawn_background_process(
     if child_notifications:
         notify_on_complete, watch_patterns = False, None
 
-    effective_cwd = _resolve_command_cwd(
+    effective_cwd = resolved_cwd if resolved_cwd is not None else _resolve_command_cwd(
         workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
         mounted_host=mounted_host if mounted_host is not None else getattr(env, "host_cwd", None),
         env=env,

@@ -243,7 +243,6 @@ def gateway_lifecycle_block(
     Returns the JSON error string when blocked, else None.
     """
     from tools.process_registry import _is_supervised_gateway_process
-    from tools.terminal_tool import _resolve_command_cwd, get_session_cwd
 
     if not _is_supervised_gateway_process():
         return None
@@ -269,14 +268,9 @@ def gateway_lifecycle_block(
             "not by switching launchctl verbs to bypass this rejection.",
             "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
         )
-    guard_cwd_base = get_session_cwd(session_key)
-    if guard_cwd_base is None:
-        guard_cwd_base = getattr(env, "cwd", None) or cwd
-    guard_cwd = _resolve_command_cwd(
-        workdir=workdir, default_cwd=guard_cwd_base, session_key=session_key, env_type=env_type,
-        mounted_host=getattr(env, "host_cwd", None),
-        env=env,
-    )
+    # ``cwd`` is the call's cwd resolved once by terminal_tool (workdir already applied), the directory the
+    # launch uses; never re-apply ``workdir`` or read the shared ``env.cwd`` (t_09df9eb7).
+    guard_cwd = cwd
     local_backend = env_type == "local"
     unsafe, refusal, hit = scan_gateway_lifecycle_detail(
         command,
@@ -332,11 +326,10 @@ def self_repo_block(
     blocked, else None.
     """
     from tools.self_repo_guard import detect_self_repo_git_mutation, guard_active
-    from tools.terminal_tool import _resolve_command_cwd
 
     if not guard_active():
         return None
-    guard_cwd = _resolve_command_cwd(workdir=workdir, default_cwd=cwd, session_key=session_key)
+    guard_cwd = cwd  # resolved once by terminal_tool, workdir applied (t_09df9eb7)
     hit, msg = detect_self_repo_git_mutation(command, guard_cwd)
     if not hit:
         return None
@@ -379,7 +372,10 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
         logger.debug("home deletion guard: run env build failed; using process env", exc_info=True)
         run_env = dict(os.environ)
         run_env.update(overlay)
-    snap = getattr(env, "_snapshot_path", None)
+    # The snapshot THIS command sources: a delegated child's own, or before its first command the one the
+    # wrapper seeds it from (t_09df9eb7).
+    active = getattr(env, "_active_snapshot_path", None)
+    snap = active() if callable(active) else getattr(env, "_snapshot_path", None)
     if getattr(env, "_snapshot_ready", False) and isinstance(snap, str):
         from agent.home_deletion_guard import snapshot_exports
         try:
@@ -414,17 +410,10 @@ def home_deletion_block(
     if env_type != "local":
         return None
     from agent.home_deletion_guard import BLOCK_MARKER, command_deletes_protected_home, refusal_message
-    from tools.terminal_tool import _resolve_command_cwd
 
     run_env = _effective_local_run_env(env, background=background)
-    try:
-        guard_cwd = _resolve_command_cwd(
-            workdir=workdir, default_cwd=getattr(env, "cwd", None) or cwd,
-            session_key=session_key, env_type=env_type,
-        )
-    except Exception:
-        guard_cwd = cwd
-    hit = command_deletes_protected_home(command, env=run_env, cwd=guard_cwd)
+    # ``cwd`` is the call's cwd resolved once by terminal_tool, workdir applied (t_09df9eb7).
+    hit = command_deletes_protected_home(command, env=run_env, cwd=cwd)
     if not hit:
         return None
     logger.warning("Blocked protected-home delete: %s (command: %s)", hit, _safe_command_preview(command))

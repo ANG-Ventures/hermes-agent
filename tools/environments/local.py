@@ -1087,10 +1087,13 @@ class LocalEnvironment(BaseEnvironment):
         command did not observe, so ``cwd_observed`` is dropped."""
         prev_cwd = self.cwd
         super()._extract_cwd_from_output(result)
-        if self.cwd != prev_cwd:
-            normalized = _msys_to_windows_path(self.cwd)
+        # Read the result, not self.cwd: under a delegated child's shell scope the base leaves self.cwd alone.
+        observed = result.get("cwd") if result.get("cwd_observed") else None
+        if observed and observed != prev_cwd:
+            normalized = _msys_to_windows_path(observed)
             if normalized and os.path.isdir(normalized):
-                self.cwd = normalized
+                if self.cwd == observed:
+                    self.cwd = normalized
                 result["cwd"] = normalized
             else:
                 self.cwd = prev_cwd
@@ -1102,10 +1105,11 @@ class LocalEnvironment(BaseEnvironment):
         (``snap.tmp.<bashpid>``) a failed/interrupted mv could leave behind."""
         # See #38249.
         import glob
+        snaps = (self._snapshot_path, *getattr(self, "_scoped_snapshot_paths", ()))  # + delegated children's
         try:
-            stale = glob.glob(f"{self._snapshot_path}.tmp.*")
+            stale = [t for snap in snaps for t in glob.glob(f"{snap}.tmp.*")]
         except Exception:
             stale = []
-        for f in (self._snapshot_path, self._cwd_file, *stale):
+        for f in (*snaps, self._cwd_file, *stale):
             with contextlib.suppress(OSError):
                 os.unlink(f)

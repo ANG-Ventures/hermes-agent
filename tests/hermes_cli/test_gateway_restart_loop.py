@@ -829,6 +829,9 @@ class TestTerminalToolGatewayLifecycleGuard:
                 raise AssertionError("execute must not be reached")
 
         self._patch_env(monkeypatch, _FakeEnv(), inside_gateway=True)
+        # The session's cwd is its record (written after each command), not the shared env.cwd (t_09df9eb7).
+        monkeypatch.setattr(tt, "_session_cwd", {})
+        tt.record_session_cwd("", str(tmp_path))
 
         result = json.loads(tt.terminal_tool(command="/bin/bash relative.sh"))
 
@@ -884,6 +887,8 @@ class TestTerminalToolGatewayLifecycleGuard:
                 raise AssertionError("execute must not be reached")
 
         self._patch_env(monkeypatch, _FakeEnv(), inside_gateway=True)
+        monkeypatch.setattr(tt, "_session_cwd", {})
+        tt.record_session_cwd("", str(tmp_path))  # the session's cwd record, as above
 
         result = json.loads(tt.terminal_tool(
             command="/bin/bash -c '/bin/bash nested.sh'"

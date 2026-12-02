@@ -21,11 +21,13 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 import json
 import logging
 import os
+import posixpath
 import re
 import sys
 import time
 import threading
 import atexit
+import contextlib
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -329,7 +331,10 @@ def _cwd_record_key(session_key: Optional[str]) -> str:
     remote workspace but inherits the parent's approval session key, so while its lease is bound every read
     and write goes to the lease's own key; otherwise sibling children share one record (live t_30537365)."""
     from tools.delegate_pool_placement import bound_env_key
-    return _qualify_task_key(bound_env_key() or str(session_key or "default"))
+    from tools.environments.base import current_shell_scope_key
+    # A delegated child's terminal call (``_enter_delegate_shell_scope``) keys its own record: in a gateway
+    # every child carries the parent's session key, so a sibling's ``cd`` moved the others (t_09df9eb7).
+    return _qualify_task_key(bound_env_key() or current_shell_scope_key() or str(session_key or "default"))
 
 
 def record_session_cwd(session_key: Optional[str], cwd: Optional[str]) -> None:
@@ -374,12 +379,16 @@ _env_git_env: Dict[str, Tuple[int, Dict[str, bool]]] = {}
 _env_git_unknown: Dict[str, float] = {}
 
 
-def env_git_id(env: Any) -> Optional[str]:
-    """Stable record key for *env*'s shell (its snapshot id), or None for no env."""
+def env_git_id(env: Any, shell: Optional[str] = None) -> Optional[str]:
+    """Stable record key for *env*'s shell (its snapshot id), or None for no env. A delegated child's
+    shell (*shell*, default the active shell scope) has its own snapshot and so its own record (t_09df9eb7)."""
     if env is None:
         return None
+    from tools.environments.base import current_shell_scope_key
     shell_id = getattr(env, "_session_id", None)
-    return f"env:{shell_id}" if shell_id else f"env-obj:{id(env)}"
+    base = f"env:{shell_id}" if shell_id else f"env-obj:{id(env)}"
+    shell = current_shell_scope_key() if shell is None else shell
+    return f"{base}|shell:{shell}" if shell else base
 
 
 def record_session_git_env(env_id: Optional[str], git_env: Optional[Dict[str, bool]],
@@ -439,7 +448,13 @@ def current_env_git_id(task_id: Optional[str]) -> Optional[str]:
         return None
     with _env_lock:
         env = _active_environments.get(eff) or (_active_environments.get(task_id) if task_id else None)
-    return env_git_id(env)
+    if env is None:
+        return None
+    # The shell this call runs in, as the wrapper seeds it: the child's own record, else its seed's, else the env's.
+    scope = _delegate_shell_scope(task_id)
+    ids = [env_git_id(env, s) for s in ((*scope, "") if scope else ("",)) if s is not None]
+    with _session_cwd_lock:
+        return next((i for i in ids if i in _env_git_env or i in _env_git_unknown), ids[0])
 
 
 def _sanitize_cwd_for_live_env(env: Any, new_cwd: str) -> Optional[str]:
@@ -524,6 +539,45 @@ def register_container_alias(child_task_id: str, parent_task_id: Optional[str]) 
         return
     with _container_alias_lock:
         _container_aliases[child_task_id] = str(parent_task_id or "default")
+
+
+def _delegate_shell_scope(task_id: Optional[str]) -> Optional[Tuple[str, Optional[str]]]:
+    """The shell a terminal call with *task_id* runs in: ``(child key, seed key)`` for a delegate_task child
+    sharing its parent's environment, None for the environment's own shell (parent, non-delegated call, or a
+    pool-placed child, which has its own environment). Execution, the guards, the pre-tool hook payload and the
+    GIT_* record all ask this one question (t_09df9eb7).
+
+    Children share the parent's environment (alias / ``session:<key>`` / ``"default"``), so they shared its
+    one snapshot (exports) and, under a session key, one cwd record: a sibling's ``export`` or ``cd`` became
+    the others'. The scope keys both by the child's task id; a grandchild is seeded from its parent child."""
+    from tools.delegate_pool_placement import bound_env_key
+
+    if not task_id or bound_env_key():
+        return None
+    with _container_alias_lock:
+        parent = _container_aliases.get(task_id)
+        seed = parent if parent in _container_aliases else None
+    return (task_id, seed) if parent is not None else None
+
+
+@contextlib.contextmanager
+def call_shell_scope(task_id: Optional[str], session_key: Optional[str]):
+    """Run the block in the shell :func:`_delegate_shell_scope` names for *task_id*. A child with no cwd
+    record yet starts from the record it used to share (read before the scope applies)."""
+    from tools.environments.base import _shell_scope
+
+    scope = _delegate_shell_scope(task_id)
+    if scope is None:
+        yield
+        return
+    inherited = get_session_cwd(session_key)
+    token = _shell_scope.set(scope)
+    try:
+        if get_session_cwd(task_id) is None:
+            record_session_cwd(task_id, inherited)
+        yield
+    finally:
+        _shell_scope.reset(token)
 
 
 def _resolve_container_alias(task_id: str) -> str:
@@ -1162,6 +1216,16 @@ def _container_visible_default(default_cwd: str, env_type: str | None, env=None)
     return default_cwd
 
 
+def _local_shell_home(env, *, background: bool = False) -> Optional[str]:
+    """HOME of the local shell a command launches in (the guards' model of its env), for ``~`` workdirs."""
+    try:
+        from tools.terminal_tool_guards import _effective_local_run_env
+        home = _effective_local_run_env(env, background=background).get("HOME")
+    except Exception:
+        home = None
+    return home or os.path.expanduser("~")
+
+
 def _resolve_command_cwd(
     *,
     workdir: Optional[str],
@@ -1170,6 +1234,7 @@ def _resolve_command_cwd(
     env_type: Optional[str] = None,
     mounted_host: Optional[str] = None,
     env=None,
+    background: bool = False,
 ) -> str:
     """cwd for a command: explicit ``workdir`` > the session's own cwd record >
     ``default_cwd``.
@@ -1188,7 +1253,33 @@ def _resolve_command_cwd(
     Same guard class as the env-creation sanitizers (#50636, #54447); this is the per-command sibling site.
     """
     if workdir:
-        return coerce_ssh_remote_cwd(_container_visible_cwd(workdir, env_type, env), env_type)
+        resolved = coerce_ssh_remote_cwd(_container_visible_cwd(workdir, env_type, env), env_type)
+        # A relative workdir is joined ONCE onto this call's own cwd (record, else default) and returned
+        # absolute, so the guards and the launch judge one directory: the shell otherwise ran `cd sub` from the
+        # shared env.cwd while the guards joined it onto this process's cwd (t_09df9eb7). Remote backends
+        # (docker/ssh/...) get a posix join onto their remote cwd (``~``-prefixed stays literal for ssh).
+        local = (env_type or "local") == "local"
+        if resolved and resolved.startswith("~"):
+            # Never joined. On local a leading ``~``/``~/`` becomes the HOME the command's shell will have,
+            # so the guards and the launch get one absolute path; ``~user`` (and every remote ``~``) stays
+            # literal for the shell to expand.
+            if local and (resolved == "~" or resolved.startswith("~/")):
+                home = _local_shell_home(env, background=background)
+                if home:
+                    resolved = home + resolved[1:]
+            return resolved
+        if resolved and not (os.path.isabs(resolved) if local else resolved.startswith("/")):
+            base = _resolve_command_cwd(
+                workdir=None, default_cwd=default_cwd, session_key=session_key, env_type=env_type,
+                mounted_host=mounted_host, env=env,
+            )
+            if base:
+                # Joined, not normalised: ``..`` is left for the shell to resolve (``~/..`` must stay that on
+                # ssh). Only ``.`` segments are dropped, which never changes the directory.
+                join = os.path if local else posixpath
+                parts = [p for p in (resolved.replace(os.sep, "/") if local else resolved).split("/") if p not in ("", ".")]
+                resolved = join.join(base, *parts) if parts else base
+        return resolved
     recorded = get_session_cwd(session_key)
     if recorded and _is_container_backend(env_type) and _is_unusable_container_cwd(
         recorded, mounted_host=mounted_host
@@ -1514,7 +1605,7 @@ def _run_foreground(
     command: str, env: Any, plan: _ExecPlan, *,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
     workdir: Optional[str], approval_note: Optional[str], clear_interrupt: bool,
-    metered: bool = True,
+    metered: bool = True, command_cwd: Optional[str] = None,
 ) -> str:
     """Execute in the foreground with retry on transient errors, then finalize. ``metered``
     is False for Hermes' own control-plane commands (``_host_local``)."""
@@ -1533,7 +1624,7 @@ def _run_foreground(
 
     for retry_count in range(max_retries + 1):
         try:
-            command_cwd = _resolve_command_cwd(
+            command_cwd = command_cwd or _resolve_command_cwd(
                 workdir=workdir, default_cwd=plan.cwd, session_key=session_key, env_type=env_type,
                 mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                 env=env,
@@ -1692,6 +1783,7 @@ def terminal_tool(
     """
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
     plan = None
+    shell = contextlib.ExitStack()
     try:
         plan = _plan_execution(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
@@ -1705,6 +1797,26 @@ def terminal_tool(
         from tools.approval import get_current_session_key
 
         session_key = get_current_session_key(default="") or (task_id or "")
+        shell.enter_context(call_shell_scope(task_id, session_key))
+        # The cwd of THIS call, resolved once in the shell it runs in: the guards judge the directory the
+        # launch uses, foreground or background (t_09df9eb7).
+        # the launch path the guard must model: an explicit background call OR a
+        # foreground call the timeout cap promotes (decided in the plan, above)
+        launch_background = bool(background) or plan.promoted_from_foreground_timeout is not None
+        command_cwd = _resolve_command_cwd(
+            workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
+            mounted_host=getattr(env, "host_cwd", None) or getattr(plan, "host_cwd", None), env=env,
+            background=launch_background,
+        )
+        # Local: an explicit workdir the launch cannot enter is refused, never swapped for a fallback
+        # directory the guards did not judge (background ``_resolve_safe_cwd``; Prism ba07ec90da32).
+        if workdir and env_type == "local":
+            from tools.environments.local import _cwd_usable
+            # As resolved, no expanduser: the only ``~`` left on local is ``~user``, which no launch can enter.
+            if not _cwd_usable(command_cwd):
+                raise _Rejected(_error_json(
+                    f"workdir {workdir!r} is not an existing directory this process can enter "
+                    f"(resolved to {command_cwd!r}); the command was not run."))
 
         # The supervised-gateway identity probe ends in a kernel process query
         # (psutil create_time) that has wedged for the better part of an hour on
@@ -1724,10 +1836,8 @@ def terminal_tool(
         try:
             bounded_guard = run_bounded_sync(
                 lambda: _pre_exec_block(
-                    command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
-                    # the launch path the guard must model: an explicit background call OR a
-                    # foreground call the timeout cap promotes (decided in the plan, above)
-                    background=bool(background) or plan.promoted_from_foreground_timeout is not None,
+                    command, env=env, env_type=env_type, cwd=command_cwd, workdir=workdir, session_key=session_key,
+                    background=launch_background,
                 ),
                 guard_timeout,
                 label="terminal.pre-exec-guard",
@@ -1753,6 +1863,7 @@ def terminal_tool(
             result = spawn_background_process(
                 command=command, env=env, env_type=env_type, effective_task_id=effective_task_id,
                 task_id=task_id, session_key=session_key, workdir=workdir, cwd=cwd,
+                resolved_cwd=command_cwd,  # the call's cwd, used as given: never resolved twice (t_09df9eb7)
                 mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                 effective_pty=pty and not pty_disabled, notify_on_complete=notify_on_complete,
                 watch_patterns=watch_patterns, approval_note=verdict.note,
@@ -1772,7 +1883,7 @@ def terminal_tool(
             command, env, plan,
             task_id=task_id, session_id=session_id, session_key=session_key,
             workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
-            metered=not _host_local,
+            metered=not _host_local, command_cwd=command_cwd,
         ))
     except _Rejected as r:
         return r.result_json
@@ -1780,6 +1891,8 @@ def terminal_tool(
         return _metered(None if _host_local else plan, _degraded_result(e, task_id), error_class="tool_error")
     except Exception as e:
         return _metered(None if _host_local else plan, _fatal_error_json(e), error_class="exception")
+    finally:
+        shell.close()
 
 
 def check_terminal_requirements() -> bool:
