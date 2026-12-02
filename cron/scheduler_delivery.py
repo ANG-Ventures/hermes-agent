@@ -2118,6 +2118,8 @@ def _deliver_result(
         # Per target: only the host-down demoted copies wear the prefix.
         _host_down_prefix = target.pop(_sched._HOST_DOWN_PREFIX_KEY, None)
         _host_down_planned = target.pop(_sched._HOST_DOWN_PLANNED_KEY, None)
+        if _host_down_prefix:  # a planned prefix carries the operator's free-form reason (Prism 94d229641029)
+            _host_down_prefix = _redact_cron_payload(_host_down_prefix, "host-down prefix")
         cleaned_delivery_content = (
             f"{_host_down_prefix} {_unprefixed_delivery_content}"
             if _host_down_prefix else _unprefixed_delivery_content
@@ -2137,6 +2139,10 @@ def _deliver_result(
                 # t_d6eba317: a held planned-fallout copy keeps its suppressed-ledger row
                 _sched._host_down_write_ledger(host_down_ledger)
                 host_down_ledger.clear()
+            if _host_down_planned:
+                # A held page reached no human: not a send, so a held-only run does not mark the
+                # incident alerted and start the repeat cooldown (Prism 0483d7af46f0).
+                suppressed_targets += 1
             continue
         # #logs is a digest, not a stream (t_42a9c32b): a green no_agent run
         # bound for #logs joins notify.py's digest spool while it is armed.

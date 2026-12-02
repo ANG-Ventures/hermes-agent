@@ -2106,9 +2106,9 @@ def _host_down_host_window(root: Path):
     return mod
 
 
-def _host_down_planned(cfg: dict, root: Path, now: Optional[float] = None) -> dict:
+def _host_down_planned(cfg: dict, root: Path) -> dict:
     """{host: mark} for every table host under an active planned-down mark or a fleet-pause hold."""
-    t = time.time() if now is None else now
+    t = time.time()
     out: dict = {}
     hw = None
     for host in (cfg.get("hosts") or {}):
@@ -2215,7 +2215,13 @@ def _apply_host_down_gate(job: dict, content: str, targets: List[dict],
             prefix = (f"[host-down: {', '.join(hosts)} since {first['since']} — "
                       f"deferred to {first['owner']}]")
         held = None
-        if all(armed[h].get("planned") for h in hosts):
+        # Hold only hosts the line itself points at (named, or the producer is their dependent). The
+        # transport-signature fallback (every armed host) is a guess, not proof of planned fallout, so a
+        # paused host never swallows an unrelated rc=255 (Prism e26b98ff9a3a).
+        _deps = cfg.get("hosts") or {}
+        pointed = _host_down_named(content or "", cfg) | {
+            h for h in armed if set(producers) & set((_deps.get(h) or {}).get("dependents") or [])}
+        if all(armed[h].get("planned") for h in hosts) and set(hosts) <= pointed:
             held = {"held_host": ",".join(hosts),
                     "held_reason": f"{pm.get('label') or 'planned-down'}: {pm.get('reason') or 'planned'}"[:200]}
         new_targets = [dict(t) for t in targets]

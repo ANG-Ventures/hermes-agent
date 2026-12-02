@@ -420,3 +420,39 @@ def test_e_kill_switch_keeps_the_logs_post(planned_fleet, monkeypatch):
     job = _backup_job()
     sent = _deliver_any(job, _failure_content(job, NAS_FAIL))
     assert [c for c, _ in sent] == [LOGS] and "[fleet-pause 20261202T091536Z-nas-1a2b3c4d: nas until " in sent[0][1]
+
+
+def test_held_only_run_is_not_counted_as_a_page(planned_fleet):
+    # Prism 0483d7af46f0: a disk-only hold must not mark the incident alerted (repeat cooldown).
+    _pause(planned_fleet, "nas")
+    job = _backup_job()
+    assert _deliver_any(job, _failure_content(job, NAS_FAIL)) == []
+    assert job.get("_notification_all_targets_suppressed") is True
+    job2 = _backup_job()
+    _arm(planned_fleet, "nas")
+    (planned_fleet / "state" / "fleet-pause" / "nas" / "manifest.json").unlink()
+    assert [c for c, _ in _deliver_any(job2, _failure_content(job2, NAS_FAIL))] == [LOGS]   # unplanned: a real send
+    assert not job2.get("_notification_all_targets_suppressed")
+
+
+def test_transport_signature_guess_is_not_held(planned_fleet):
+    # Prism e26b98ff9a3a: an rc=255 line that names no host only reaches nas by the signature fallback;
+    # that guess is not planned fallout, so it keeps the #logs demotion instead of vanishing.
+    _pause(planned_fleet, "nas")
+    job = _qbt_job(id="u1", name="unrelated-sync", script="unrelated-sync.sh", failure_streak=0)
+    sent = _deliver_any(job, _failure_content(job, "ssh exited rc=255 (Permission denied (publickey))"))
+    assert [c for c, _ in sent] == [LOGS] and "[fleet-pause " in sent[0][1]
+    assert _agent_rows(planned_fleet) == []
+
+
+def test_planned_prefix_is_redacted(planned_fleet, monkeypatch):
+    # Prism 94d229641029: the operator's free-form reason rides the prefix, after the payload redactor.
+    _pause(planned_fleet, "nas")
+    m = planned_fleet / "state" / "fleet-pause" / "nas" / "manifest.json"
+    d = json.loads(m.read_text())
+    d["reason"] = "rotate OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
+    m.write_text(json.dumps(d))
+    monkeypatch.setenv("NOTIFY_LOGS_AUDIENCE_SPLIT", "0")              # kill switch: the copy posts
+    job = _backup_job()
+    sent = _deliver_any(job, _failure_content(job, NAS_FAIL))
+    assert [c for c, _ in sent] == [LOGS] and "abcdefghijklmnopqrstuvwxyz0123456789" not in sent[0][1]
