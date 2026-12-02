@@ -155,6 +155,6 @@ def run(request, tmp_path_factory):
 @pytest.mark.parametrize(("run", "case"), [
     pytest.param(p.values[0].split(":")[0], p.values[0], id=p.id)
     for p in cell_params([f"{m}:{c}" for m in ("alt", "inline") for c in CELLS])
-], indirect=["run"])
+], indirect=["run"], scope="module")
 def test_resize_transcript_ledger(run, case: str) -> None:
     run.check(case.split(":")[1])

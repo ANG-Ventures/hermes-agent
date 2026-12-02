@@ -183,6 +183,6 @@ def run(request, tmp_path_factory):
 @pytest.mark.parametrize(("run", "cell"), [
     pytest.param("cjk" if p.values[0].startswith("cjk") else "interrupt", p.values[0], id=p.id)
     for p in cell_params(CELLS)
-], indirect=["run"])
+], indirect=["run"], scope="module")
 def test_wide_chars_and_interrupt(run, cell: str) -> None:
     run.check(cell)
