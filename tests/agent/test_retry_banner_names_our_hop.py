@@ -57,7 +57,7 @@ def _banner(agent, status, headers, body):
 def test_lane_door_503_names_the_door_not_anthropic():
     text = _banner(_agent(), 503, DOOR_HEADERS, DOOR_BODY)
     print(text)
-    assert "Anthropic" not in text
+    assert "(Anthropic " not in text
     assert "lane door 503 (local_unavailable)" in text
     assert text.startswith("⏳ retrying claude-dtlr/claude-fable-5-2 after a 1 s wait: ")
 
@@ -66,7 +66,7 @@ def test_lane_door_503_named_from_the_body_alone():
     # A response whose headers were lost still carries the relay's body fields.
     text = _banner(_agent(), 503, {"content-type": "application/json"}, DOOR_BODY)
     print(text)
-    assert "Anthropic" not in text and "lane door 503 (local_unavailable)" in text
+    assert "(Anthropic " not in text and "lane door 503 (local_unavailable)" in text
 
 
 def test_real_anthropic_status_still_names_anthropic():
@@ -85,7 +85,7 @@ def test_hop_read_from_full_json_when_sdk_unwraps_a_nested_error():
             "relay_error_hop": "front", "relay_error_cause": "local_unavailable"}
     text = _banner(_agent(), 503, {"content-type": "application/json"}, body)
     print(text)
-    assert "Anthropic" not in text
+    assert "(Anthropic " not in text
     assert "lane door 503 (local_unavailable)" in text
 
 
@@ -98,7 +98,7 @@ def test_relay_hop_and_cause_text_is_bounded():
     print(repr(text))
     assert "\n" not in text and "\x1b" not in text and "\r" not in text
     assert len(text) < 200
-    assert "Anthropic" not in text
+    assert "(Anthropic " not in text
 
 
 def test_known_door_causes_render_unchanged():

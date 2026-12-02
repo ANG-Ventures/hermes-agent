@@ -231,6 +231,12 @@ def cause_text(agent: Any, cause: "FailoverCause") -> str:
     from agent import fallback_policy as fp
 
     ev = cause.evidence or {}
+    from agent.error_classifier import front_hop_cause
+
+    door = front_hop_cause(ev.get("headers"), ev.get("body"))
+    if door is not None:
+        # t_ee435256: the lane door's own words, same as the fallback rider.
+        return fp.door_rider({"door_cause": door, "http_status": cause.http_status})
     row = {"trigger_class": cause.trigger_class, "http_status": cause.http_status,
            "err_head": str(ev.get("text") or "")[:400], "quota_window": cause.quota_window,
            "from_provider": cause.lane, "from_model": getattr(agent, "model", None),
@@ -370,7 +376,14 @@ _COLLAPSE_CLASSES = frozenset({"pool_pressure", "quota_model", "quota_seat"})
 def collapse_key(row: Any, head_label: Optional[str]) -> Optional[str]:
     """The cause a failover banner may merge on, or None (post it now)."""
     try:
-        if not isinstance(row, dict) or row.get("trigger_class") not in _COLLAPSE_CLASSES:
+        if not isinstance(row, dict):
+            return None
+        door = row.get("door_cause")
+        if isinstance(door, str):
+            # t_ee435256: one lane-door episode = one line per turn, whatever the class,
+            # keyed on the door (hop front) and its stated cause.
+            return f"door:{door.strip().lower()}"
+        if row.get("trigger_class") not in _COLLAPSE_CLASSES:
             return None
         return _COLLAPSE_KEYS.get(str(head_label or "").strip())
     except Exception:  # noqa: BLE001

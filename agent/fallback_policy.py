@@ -1219,6 +1219,39 @@ BOX_STARTUP_CAUSE = "relay session startup timed out"
 LANE_INCAPABLE_CAUSE = "lane cannot serve this request shape"
 LANE_INCAPABLE_NOT_ANTHROPIC = "ours, not Anthropic"
 
+# The lane door's own 503 (``relay_error_hop: front``, t_ee435256): no relay behind the door.
+# The causes the door sends when its upstreams are down, and the planned standby drill (the
+# string is the contract with the claude-pool drill marker, t_58aa175e).
+DOOR_DOWN_CAUSES = frozenset({"local_unavailable", "studio_unavailable", "upstream_unavailable",
+                              "studio-failover"})
+DOOR_DRILL_CAUSE = "standby_drill"
+DOOR_DOWN_HEAD = "relays down"
+DOOR_DRILL_HEAD = "standby drill"
+
+
+def door_head(row: Mapping[str, Any]) -> Optional[str]:
+    """``relays down`` / ``standby drill`` for a lane-door (hop front) row, else None."""
+    cause = row.get("door_cause")
+    if not isinstance(cause, str):
+        return None
+    return DOOR_DRILL_HEAD if cause.strip().lower() == DOOR_DRILL_CAUSE else DOOR_DOWN_HEAD
+
+
+def door_rider(row: Mapping[str, Any]) -> str:
+    """``lane door 503 (local_unavailable): no relay behind the door (ours, not Anthropic)``; the
+    drill and any other stated cause (verbatim, bounded) in their own words."""
+    from agent.fallback_cause import _bounded
+
+    cause = str(row.get("door_cause") or "").strip()
+    if cause.lower() == DOOR_DRILL_CAUSE:
+        return f"planned standby drill, relays stopped on purpose ({LANE_INCAPABLE_NOT_ANTHROPIC})"
+    st = row.get("http_status") or 503
+    if cause.lower() in DOOR_DOWN_CAUSES:
+        return (f"lane door {st} ({cause}): no relay behind the door "
+                f"({LANE_INCAPABLE_NOT_ANTHROPIC})")
+    said = f'"{_bounded(cause, 60)}"' if cause else "no cause given"
+    return f"lane door {st} ({said}) ({LANE_INCAPABLE_NOT_ANTHROPIC})"
+
 
 def _lane_incapable_cause(row: Mapping[str, Any]) -> str:
     """``lane cannot serve tools`` / ``... images`` from the body's machine code
@@ -1846,6 +1879,9 @@ def _cause_body(row: Mapping[str, Any], seat_names: bool,
     fable_tail = _fable_allowance_tail(row, tz)
     if fable_tail is not None:
         return f"{prefix}{fable_tail}, {window}", ()
+    if door_head(row):
+        # The lane door stated its own cause (t_ee435256): never "cause not stated".
+        return f"{prefix}{door_rider(row)}, {window}", ()
     if row.get("trigger_class") == NO_FIRST_BYTE_BUDGET_CLASS:
         return f"{prefix}{_budget_cut_body(row, seat_names)}, {window}", ()
     _fl = row.get("floor") if isinstance(row.get("floor"), Mapping) else {}
@@ -2127,6 +2163,9 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
         from agent.fallback_events import credit_lane_head
 
         return credit_lane_head(ccode, row.get("credit_exc"))
+    door = door_head(row)
+    if door:
+        return door
     relay_sourced = (row.get("class_source") in ("relay_header", "relay_stream", "relay_probe")
                      or bool(row.get("relay_synthetic")))
     cause = _cause_phrase(row)

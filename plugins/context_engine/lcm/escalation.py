@@ -236,10 +236,11 @@ class SummaryRelayDrainingError(RuntimeError):
 
 def _is_relay_drain(exc: BaseException) -> bool:
     try:
-        from agent.error_classifier import is_relay_deploy_drain
+        from agent.error_classifier import is_relay_same_route_wait
     except Exception:  # vendored plugin running outside the fork
         return False
-    return isinstance(exc, Exception) and is_relay_deploy_drain(exc)
+    # A lane door 503 (hop front, t_ee435256) is about the relays too: same handling.
+    return isinstance(exc, Exception) and is_relay_same_route_wait(exc)
 
 
 def _is_safeguard_refusal(exc: BaseException) -> bool:

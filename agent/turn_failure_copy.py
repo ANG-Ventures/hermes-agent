@@ -176,6 +176,8 @@ _EXHAUSTED_LEADS: Dict[str, str] = {
     FailoverReason.server_error.value: "{label} returned a server error on all {attempts} attempts",
     FailoverReason.timeout.value: "{label} didn't respond in time on any of {attempts} attempts",
     FailoverReason.session_busy.value: "{label}'s bridge was still running this session's previous turn",
+    FailoverReason.relay_door_down.value: (
+        "Relays down: {label}'s lane door had no relay behind it (ours, not Anthropic)"),
 }
 _EXHAUSTED_DEFAULT_LEAD = "{label} didn't answer after {attempts} attempts"
 

@@ -1689,6 +1689,13 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
             row["relay_error"] = synthetic
         if r_hop and not row.get("hop"):
             row["hop"] = r_hop
+        # t_ee435256: the lane door (hop ``front``) refused with its own stated cause. Not in the
+        # notice hop enum, so the cause rides on its own (notice only, not a ledger column).
+        from agent.error_classifier import front_hop_cause
+
+        door = front_hop_cause(headers, body)
+        if door is not None and "door_cause" not in row:
+            row["door_cause"] = door
         elig = pool_eligible(headers)
         if elig is not None and "pool_eligible" not in row:
             row["pool_eligible"] = elig
