@@ -65,7 +65,8 @@ def _operator_home() -> Path:
 
 def _sid_of(pid: int) -> int | None:
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        # Every host pid is scanned: a comm that is not UTF-8 (any process may set one) must not raise.
+        stat = Path(f"/proc/{pid}/stat").read_bytes().decode(errors="replace")
     except OSError:
         return None
     # comm may contain spaces/parens: fields after the last ')' are fixed.
@@ -78,7 +79,7 @@ def _sid_of(pid: int) -> int | None:
 def _start_time(pid: int) -> int | None:
     """Kernel start time of a live (non-zombie) process, the stable half of its identity."""
     try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        fields = Path(f"/proc/{pid}/stat").read_bytes().decode(errors="replace").rsplit(")", 1)[1].split()
     except OSError:
         return None
     return None if fields[0] == "Z" else int(fields[19])

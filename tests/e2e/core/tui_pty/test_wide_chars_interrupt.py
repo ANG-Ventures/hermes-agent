@@ -172,14 +172,17 @@ def _scenario(kind: str, root) -> object:
 
 
 @pytest.fixture(scope="module")
-def runs() -> dict:
+def run(request, tmp_path_factory):
+    """One scenario per kind, driven in module SETUP like the sibling tui_pty files: the harness's
+    60 s wall clock bounds each cell's CALL phase, and a whole TUI scenario charged to its first cell
+    ran 53-60 s on a loaded runner (main CI run 46843658552, t_50fc8d17)."""
     require_tui()
-    return {}
+    return _scenario(request.param, tmp_path_factory.mktemp(request.param))
 
 
-@pytest.mark.parametrize("cell", cell_params(CELLS))
-def test_wide_chars_and_interrupt(runs: dict, cell: str, tmp_path_factory) -> None:
-    kind = "cjk" if cell.startswith("cjk") else "interrupt"
-    if kind not in runs:
-        runs[kind] = _scenario(kind, tmp_path_factory.mktemp(kind))
-    runs[kind].check(cell)
+@pytest.mark.parametrize(("run", "cell"), [
+    pytest.param("cjk" if p.values[0].startswith("cjk") else "interrupt", p.values[0], id=p.id)
+    for p in cell_params(CELLS)
+], indirect=["run"], scope="module")
+def test_wide_chars_and_interrupt(run, cell: str) -> None:
+    run.check(cell)
