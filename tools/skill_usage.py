@@ -674,8 +674,8 @@ def archive_skill(skill_name: str) -> Tuple[bool, str]:
         return False, f"skill '{skill_name}' not found"
     if is_external_skill_path(skill_dir):
         return False, _external_read_only_message(skill_name)
-    # On a fleet tree an own-profile skill takes the same archive guards as a shared one (Ace 2026-10-21
-    # 02:47, t_776ae7bc): no inbound pointer, pin or manifest listing. A plain install has no gate.
+    # On a fleet tree an own-profile skill passes the archive gate (Ace 2026-10-21 02:47, t_776ae7bc): no
+    # inbound pointer, pin or manifest listing. A plain install has no gate.
     from agent import curator_shared as _cs
     try:
         if (refusal := _cs.local_archive_refusal({skill_name, skill_dir.name})) is not None:

@@ -352,3 +352,44 @@ class TestCandidateScope:
         assert "read-only" in note
         assert "skills-shared/<group>-aux/<name>/" in note and "weekly tier sweep" in note
         assert "never moves, archives or deletes a shared skill" in note and "120 days" not in note
+        assert "remove_file of its SKILL.md, is refused" in note
+
+
+_TIER_STUB = "def load():\n    return []\ndef tier(path, rules):\n    return 'prose'\n"
+
+
+def test_background_remove_file_of_shared_skill_md_is_refused(shared_env, monkeypatch):
+    """Prism b938dfb108b3: in background review, remove_file(file_path="SKILL.md") on an unpinned shared skill
+    whose SKILL.md bytes are carried by an umbrella reference passed the carry check and unlinked the entry
+    point, so the skill stopped resolving for every profile. The review fork never removes a shared skill."""
+    import json
+    home, shared = shared_env["home"], shared_env["shared"]
+    (home / "scripts" / "lib").mkdir(parents=True)
+    (home / "scripts" / "lib" / "autocommit_tier.py").write_text(_TIER_STUB, encoding="utf-8")
+    body = ("Run the soak against a fake server for 30 minutes at 50 requests per second.\n"
+            "Sample lsof every 10 seconds and write the series to soak.csv.\n")
+    sib = _mk_skill(shared, "smart-home", "shared-sibling", body)
+    umb = _mk_skill(shared, "smart-home", "shared-umbrella")
+    (umb / "references").mkdir()
+    (umb / "references" / "shared-sibling.md").write_bytes((sib / "SKILL.md").read_bytes())
+    _write_config(home, include_shared=True,
+                  external_dirs=[str(shared / "smart-home"), str(shared / "devops")])
+    _reload_su()
+    import tools.skill_manager_tool as smt
+    importlib.reload(smt)
+    from tools.skill_manager_guards import _reset_background_review_read_marks
+    from tools.skills_tool import skill_view
+    _reset_background_review_read_marks()
+    monkeypatch.setattr("tools.skill_provenance.is_background_review", lambda: True)
+    try:
+        assert json.loads(skill_view("shared-sibling", "SKILL.md"))["success"] is True
+        result = json.loads(smt.skill_manage(action="remove_file", name="shared-sibling", file_path="SKILL.md"))
+        assert result["success"] is False, result
+        assert "shared" in result["error"]
+        assert (sib / "SKILL.md").is_file()
+        # In-place edits of the same shared skill stay allowed.
+        patched = json.loads(smt.skill_manage(action="patch", name="shared-sibling",
+                                              old_string="soak.csv", new_string="soak.tsv"))
+        assert patched["success"] is True, patched
+    finally:
+        _reset_background_review_read_marks()

@@ -31,6 +31,7 @@ from agent.skill_utils import (
 from tools.skill_manager_guards import (
     _background_review_preflight, _background_review_read_before_write_guard, _background_review_write_guard,
     _containing_skills_root, _curator_consolidation_delete_guard, _curator_remove_file_carry_guard,
+    _shared_entry_point_remove_guard,
     _is_path_redirect, _maybe_auto_propose_org_edit,
     _org_mirror_write_guard, _pinned_guard, _validate_delete_target, _is_background_review, _refusal as _err)
 from tools.skill_manager_batch import (
@@ -1051,6 +1052,8 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
         available = [str(f.relative_to(skill_dir)) for subdir in ALLOWED_SUBDIRS
                      if (skill_dir / subdir).exists() for f in (skill_dir / subdir).rglob("*") if f.is_file()]
         return _err(f"File '{file_path}' not found in skill '{name}'.", available_files=available or None)
+    if guard := _shared_entry_point_remove_guard(name, skill_dir, target):
+        return guard
     if read_guard := _background_review_read_before_write_guard(name, target, "remove_file", file_path):
         return read_guard
     # One fence across ALL skills for background removes, held from the carry check through the

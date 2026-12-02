@@ -122,3 +122,64 @@ def test_effective_default_windows_are_60_120_with_the_real_loader(env):
     c = env["c"]
     assert c._fleet_ladder() is None
     assert (c.get_stale_after_days(), c.get_archive_after_days()) == (60, 120)
+
+
+_TIER_CONSTS = "DEFAULT_IDLE_DAYS = 60\nDEFAULT_ARCHIVE_DAYS = 120\n"
+_GATE_COUNTING = ("import argparse, json, os\nap = argparse.ArgumentParser(); ap.add_argument('--home');"
+                  " ap.add_argument('--json', action='store_true'); ap.add_argument('names', nargs='+')\n"
+                  "a = ap.parse_args()\nopen(os.path.join(a.home, 'gate-calls.log'), 'a').write(' '.join(a.names) + '\\n')\n"
+                  "print(json.dumps({'ok': True, 'skills': {n: {'archivable': True, 'blockers': []} for n in a.names}}))\n")
+
+
+def _plant_own_idle(env, names, days=200):
+    u = env["u"]
+    data = u.load_usage()
+    for n in names:
+        _write_skill(env["home"] / "skills", n)
+        data[n] = _record(days)
+    u.save_usage(data)
+
+
+@pytest.mark.parametrize("gate", [None, "import sys\nsys.exit(3)\n"], ids=["gate-missing", "gate-fails"])
+def test_own_profile_archive_fails_closed_without_a_working_gate(env, gate):
+    """On a fleet tree an own-profile archive passes scripts/skill-archive-gate.py; a missing gate or one that
+    exits non-zero refuses every name, so nothing moves to .archive."""
+    c, home = env["c"], env["home"]
+    (home / "scripts" / "lib").mkdir(parents=True)
+    (home / "scripts" / "lib" / "skill_tier.py").write_text(_TIER_CONSTS, encoding="utf-8")
+    if gate is not None:
+        (home / "scripts" / "skill-archive-gate.py").write_text(gate, encoding="utf-8")
+    _plant_own_idle(env, ["local-a", "local-b"])
+    counts = c.apply_automatic_transitions()
+    assert counts["archived"] == 0, counts
+    for n in ("local-a", "local-b"):
+        assert (home / "skills" / n / "SKILL.md").is_file()
+        assert not (home / "skills" / ".archive" / n).exists()
+        assert env["u"].get_record(n)["state"] != env["u"].STATE_ARCHIVED
+
+
+def test_own_profile_archive_batch_runs_the_gate_once(env):
+    """One curator pass archives its own-profile candidates with ONE gate scan for the whole batch."""
+    c, home = env["c"], env["home"]
+    (home / "scripts" / "lib").mkdir(parents=True)
+    (home / "scripts" / "lib" / "skill_tier.py").write_text(_TIER_CONSTS, encoding="utf-8")
+    (home / "scripts" / "skill-archive-gate.py").write_text(_GATE_COUNTING, encoding="utf-8")
+    _plant_own_idle(env, ["local-a", "local-b", "local-c"])
+    counts = c.apply_automatic_transitions()
+    assert counts["archived"] == 3, counts
+    calls = (home / "gate-calls.log").read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 1, calls
+
+
+def test_tier_module_that_raises_leaves_no_half_built_module(env):
+    """Prism 4b41fb473877: a tier script that raises during exec_module must not stay in sys.modules."""
+    import sys
+    cs = env["cs"]
+    lib = env["home"] / "scripts" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "skill_tier.py").write_text("DEFAULT_IDLE_DAYS = 60\nraise RuntimeError('half-written')\n",
+                                       encoding="utf-8")
+    sys.modules.pop("_fleet_skill_tier", None)
+    with pytest.raises(RuntimeError):
+        cs.ladder_days(env["home"])
+    assert "_fleet_skill_tier" not in sys.modules

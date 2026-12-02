@@ -1137,7 +1137,8 @@ SHARED_SCOPE_NOTE = (
     "curatable this pass, overriding hard rule #1 for SHARED external-dir "
     "skills ONLY. Bundled and hub-installed skills remain strictly "
     "read-only. The curator never moves, archives or deletes a shared "
-    "skill: a delete of a source=shared skill is refused. Idle shared skills "
+    "skill: a delete of a source=shared skill, or a remove_file of its "
+    "SKILL.md, is refused. Idle shared skills "
     "are moved to skills-shared/<group>-aux/<name>/ by the weekly tier "
     "sweep, and that is the last rung."
 )

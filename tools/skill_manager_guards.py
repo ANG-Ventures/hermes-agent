@@ -329,6 +329,18 @@ def _uncarried_lines(target: Path) -> list:
     return sorted(missing)
 
 
+def _shared_entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optional[Dict[str, Any]]:
+    """Background review never removes a shared skill's SKILL.md: that unlinks the skill for every profile and
+    leaves nothing to restore (Prism b938dfb108b3; no skill is ever deleted). In-place edits stay allowed."""
+    if not _is_background_review() or target.name != "SKILL.md":
+        return None
+    from agent.skill_utils import is_external_skill_path
+    if not is_external_skill_path(skill_dir):
+        return None
+    return _refusal(f"Refusing background curator remove_file of SKILL.md in shared skill '{name}': the curator "
+                    f"never removes a shared skill. Patch or edit it in place instead.")
+
+
 def _curator_remove_file_carry_guard(
     name: str, skill_dir: Path, target: Path, file_path: str) -> Optional[Dict[str, Any]]:
     """Background curator remove_file only after the file's content is carried elsewhere.

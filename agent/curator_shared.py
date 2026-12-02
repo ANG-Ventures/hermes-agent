@@ -55,7 +55,11 @@ def _load_skill_tier(fleet_root: Path):
     # Register before exec: a @dataclass in the module looks its own module up in sys.modules while the
     # class body runs, and an unregistered module raised AttributeError ('NoneType' ... '__dict__').
     sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(spec.name, None)  # Prism 4b41fb473877: no half-built module left behind
+        raise
     return mod
 
 
@@ -133,7 +137,7 @@ def archive_batch(prefetch: Iterable[str] = ()):
 
 def post_archive_logs(moved: List[str], root: Optional[Path] = None) -> bool:
     """One #logs line naming what the curator archived (Ace 02:47 rule). Best-effort, never raises; the
-    curator commits/ledger are the durable record."""
+    skill ledger and the .archive copy are the durable record."""
     if not moved:
         return False
     root = root or fleet_root()
@@ -165,7 +169,7 @@ def note_archived(label: str, root: Optional[Path] = None) -> None:
 
 def local_archive_refusal(names: Iterable[str]) -> Optional[str]:
     """Why an OWN-PROFILE skill must not be archived now, else None. On a fleet tree (skill_tier present)
-    the same guards as shared skills apply; on a plain install (no fleet tier module) there is no gate."""
+    the archive gate applies (no inbound pointer, pin or manifest listing); on a plain install there is no gate."""
     root = fleet_root()
     if not root.joinpath(*SKILL_TIER_LIB).is_file():
         return None
