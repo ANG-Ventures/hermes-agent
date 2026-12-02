@@ -314,6 +314,25 @@ def test_search_meta_filtered_coerces_empty_query_to_nonempty():
             client.search_meta_filtered("", bad)
 
 
+def test_near_duplicate_asks_search_user_scoped_and_reads_only_the_survivor():
+    """t_52db177e: the capture router asks the store's near-dup rule through /search near_duplicate=true,
+    user-scoped like every read. An old server answers a plain search (no near_duplicate field): None."""
+    from importlib import import_module
+    mod = import_module("plugins.memory.mem0")
+    client = mod._DirectRestMem0Client(host="http://mem0.test", admin_api_key="k", agent_id="apollo", user_id="ace")
+    sent, answers = [], [{"results": [], "near_duplicate": {"id": "r1", "distance": 0.01, "memory": "m"}},
+                         {"results": [], "near_duplicate": None},
+                         {"results": [{"id": "x", "memory": "plain search hit"}]},
+                         ["unexpected"]]
+    client._request = lambda method, path, *, body=None, params=None: (sent.append((method, path, body))
+                                                                       or answers.pop(0))
+    assert client.near_duplicate("fact")["id"] == "r1"
+    assert sent[0] == ("POST", "/search", {"query": "fact", "near_duplicate": True, "user_id": "ace"})
+    assert client.near_duplicate("fact") is None
+    assert client.near_duplicate("fact") is None
+    assert client.near_duplicate("fact") is None
+
+
 def test_direct_rest_client_scopes_writes_both_reads_user_only():
     """B3/B4: on a shared multi-agent store, add/search/get_all with NO explicit scope
     must still be constrained to the client's configured user_id AND agent_id —

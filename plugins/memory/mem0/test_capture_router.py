@@ -754,3 +754,66 @@ def test_default_reader_goes_through_op_cached_read_when_present(op_env, tmp_pat
     assert BridgeExtractor._op_read("op://V/p/secret") == "cached-tok"
     assert cached_log.read_text(encoding="utf-8-sig").split()[-1] == "op://V/p/secret"
     assert op_log.read_text(encoding="utf-8-sig") == ""
+
+
+# ---------------------------------------------------------------------------
+# Fact-store redundancy skip (t_52db177e): ask the store's near-dup rule before the inbox write
+# ---------------------------------------------------------------------------
+
+_WORLD2 = [{"content": "gbrain uses PGLite by default", "class": "world_entity", "confidence": 0.9},
+           {"content": "The quilting guild meets on Tuesdays", "class": "event", "confidence": 0.9}]
+
+
+def test_fact_the_store_holds_is_skipped_and_logged_without_text(tmp_path):
+    asked = []
+
+    def near(text):
+        asked.append(text)
+        return {"id": "row-1", "distance": 0.012, "memory": "x"} if "PGLite" in text else None
+    router = make_router(tmp_path, FakeHTTP(world_cands=_WORLD2), staging_mode=False, near_dup_fn=near)
+    res = router.route_turn("u", "a", turn_id="t100", session="s", ts="2026-12-02T10:00:00Z")
+    assert asked == [c["content"] for c in _WORLD2]
+    assert [f["content"] for f in res["world_facts"]] == ["The quilting guild meets on Tuesdays"]
+    assert res["world_in_store"] == 1 and router.stats["world_in_store"] == 1
+    body = open(res["staged_path"], encoding="utf-8").read()
+    assert "quilting" in body and "PGLite" not in body
+    log = os.path.join(os.path.dirname(res["staged_path"]), "_router-skips.jsonl")
+    row = json.loads(open(log, encoding="utf-8").read().splitlines()[0])
+    assert row["turn_id"] == "t100" and row["written"] == 1 and row["skipped"] == 1
+    assert row["survivors"] == [{"id": "row-1", "distance": 0.012}]
+    assert "PGLite" not in open(log, encoding="utf-8").read()
+
+
+def test_all_facts_in_store_writes_no_inbox_file_but_logs_the_turn(tmp_path):
+    router = make_router(tmp_path, FakeHTTP(world_cands=_WORLD2), staging_mode=False,
+                         near_dup_fn=lambda t: {"id": "r", "distance": 0.0})
+    res = router.route_turn("u", "a", turn_id="t101", session="s")
+    assert res["world_facts"] == [] and "staged_path" not in res
+    days = os.listdir(tmp_path / "inbox")
+    assert len(days) == 1
+    assert os.listdir(tmp_path / "inbox" / days[0]) == ["_router-skips.jsonl"]
+
+
+def test_lookup_error_fails_open_and_writes_the_fact(tmp_path):
+    def boom(text):
+        raise TimeoutError("mem0 down")
+    router = make_router(tmp_path, FakeHTTP(world_cands=_WORLD2), staging_mode=False, near_dup_fn=boom)
+    res = router.route_turn("u", "a", turn_id="t102", session="s")
+    assert len(res["world_facts"]) == 2 and res["world_in_store"] == 0
+    assert router.stats["near_dup_errors"] == 2
+    assert not os.path.exists(os.path.join(os.path.dirname(res["staged_path"]), "_router-skips.jsonl"))
+
+
+def test_no_lookup_wired_writes_everything(tmp_path):
+    router = make_router(tmp_path, FakeHTTP(world_cands=_WORLD2), staging_mode=False)
+    res = router.route_turn("u", "a", turn_id="t103", session="s")
+    assert len(res["world_facts"]) == 2 and res["world_in_store"] == 0
+
+
+def test_build_router_wires_the_lookup_unless_switched_off(tmp_path):
+    near = lambda t: None  # noqa: E731
+    base = {"enabled": True, "staging_dir": str(tmp_path / "s"), "brain_inbox_dir": str(tmp_path / "i")}
+    on = build_router_from_config({"mem0_capture_router": base}, near_dup_fn=near)
+    off = build_router_from_config({"mem0_capture_router": dict(base, skip_in_store=False)}, near_dup_fn=near)
+    assert on._near_dup is near and off._near_dup is None
+    assert build_router_from_config({"mem0_capture_router": base})._near_dup is None

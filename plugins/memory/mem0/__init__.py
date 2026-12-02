@@ -384,6 +384,15 @@ class _DirectRestMem0Client:
                 response = response[:limit]
         return response
 
+    def near_duplicate(self, text: str):
+        """Ask the server's capture near-dedup rule (t_7a672851) whether `text` restates a live row of this
+        user (t_52db177e). -> the survivor dict, or None. A server without the lookup ignores the unknown
+        `near_duplicate` key and answers a plain search, which has no `near_duplicate` field: None (write)."""
+        body = {"query": text or "", "near_duplicate": True, **self._scope(None, scope_agent=False)}
+        resp = self._request("POST", "/search", body=body)
+        hit = resp.get("near_duplicate") if isinstance(resp, dict) else None
+        return hit if isinstance(hit, dict) and hit.get("id") else None
+
     def search_meta_filtered(self, query, meta_filters, top_k=5):
         """Search with a TRUE nested ``filters`` clause (metadata equality).
 
@@ -2003,8 +2012,15 @@ class Mem0MemoryProvider(MemoryProvider):
                 import capture_router  # type: ignore
             except Exception:
                 return None
+        def _near_dup(text: str):
+            # t_52db177e: skip a world fact the fact store already holds. Only the self-hosted REST client
+            # has the lookup; any other client (or an error, raised to the router) writes the fact.
+            client = self._get_client()
+            lookup = getattr(client, "near_duplicate", None)
+            return lookup(text) if callable(lookup) else None
+
         try:
-            return capture_router.build_router_from_config(self._config or {})
+            return capture_router.build_router_from_config(self._config or {}, near_dup_fn=_near_dup)
         except Exception as e:
             logger.warning("mem0 capture-router build failed (router disabled): %s", e)
             return None

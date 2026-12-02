@@ -521,6 +521,7 @@ class CaptureRouter:
         confidence_floor: float = 0.0,
         now_fn: Optional[Callable[[], datetime]] = None,
         write_fn: Optional[Callable[[str, str], None]] = None,
+        near_dup_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ):
         self._extractor = extractor or BridgeExtractor()
         self._prefs_prompt = prefs_prompt if prefs_prompt is not None else _load_prompt(_PREFS_PROMPT_FILE)
@@ -531,8 +532,12 @@ class CaptureRouter:
         self._confidence_floor = float(confidence_floor)
         self._now = now_fn or (lambda: datetime.now(timezone.utc))
         self._write = write_fn or self._default_write
+        # t_52db177e: (fact text) -> the fact store's live row it restates, or None. Asked per world fact
+        # before the inbox write; a hit is skipped. None = no check (every kept fact is written).
+        self._near_dup = near_dup_fn
         self.stats = {"turns_routed": 0, "world_staged": 0, "world_deduped": 0,
-                      "prefs_seen": 0, "extract_errors": 0, "fallback_passes": 0}
+                      "prefs_seen": 0, "extract_errors": 0, "fallback_passes": 0,
+                      "world_in_store": 0, "near_dup_errors": 0}
 
     # -- extraction ---------------------------------------------------------
     def two_pass_extract(self, user: str, assistant: str,
@@ -627,6 +632,11 @@ class CaptureRouter:
         world_kept = [f for f in world_kept if f not in scrubbed]
         result["world_scrubbed"] = len(scrubbed)
 
+        # Skip what the fact store already holds (t_52db177e): one lookup per fact against the store's own
+        # near-duplicate rule. Fail open: a lookup error writes the fact.
+        world_kept, in_store = self._skip_in_store(world_kept)
+        result["world_in_store"] = len(in_store)
+
         self.stats["prefs_seen"] += len(prefs_cands)
         self.stats["world_deduped"] += len(world_dropped)
 
@@ -642,9 +652,54 @@ class CaptureRouter:
                                            session=session, ts=ts)
             result["staged_path"] = path
             self.stats["world_staged"] += len(world_kept)
+        if in_store:
+            self._log_in_store(dest_dir, turn_id, ts, len(world_kept), in_store)
 
         self.stats["turns_routed"] += 1
         return result
+
+    # -- fact-store redundancy (t_52db177e) ---------------------------------
+    def _skip_in_store(self, facts: List[Dict[str, Any]]
+                       ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """-> (facts to write, [{"fact", "survivor"}] already in the fact store)."""
+        if self._near_dup is None or not facts:
+            return facts, []
+        kept: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        for f in facts:
+            try:
+                hit = self._near_dup(str(f.get("content", "")))
+            except Exception as e:  # fail open: an unanswered lookup writes the fact
+                self.stats["near_dup_errors"] += 1
+                logger.debug("capture-router: near-dup lookup failed (fact written): %s", e)
+                hit = None
+            if isinstance(hit, dict) and hit.get("id"):
+                skipped.append({"fact": f, "survivor": hit})
+            else:
+                kept.append(f)
+        self.stats["world_in_store"] += len(skipped)
+        return kept, skipped
+
+    def _log_in_store(self, dest_dir: str, turn_id: str, ts: Optional[str], written: int,
+                      skipped: List[Dict[str, Any]]) -> None:
+        """One line per turn in <dest>/<date>/_router-skips.jsonl: what was skipped and which row holds it.
+        Ids and distances only, no fact text. The filer never reads `_*.jsonl` (is_control_file), and the
+        keep-or-kill report counts skips from it. Best effort: a failed log line never fails the turn."""
+        try:
+            now = self._now()
+            row = {"turn_id": turn_id, "ts": ts or now.isoformat(), "logged_at": now.isoformat(),
+                   "written": written, "skipped": len(skipped),
+                   "survivors": [{"id": str(x["survivor"].get("id")),
+                                  "distance": x["survivor"].get("distance")} for x in skipped]}
+            path = os.path.join(dest_dir, now.strftime("%Y-%m-%d"), "_router-skips.jsonl")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+            try:
+                os.write(fd, (json.dumps(row, sort_keys=True) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+        except Exception as e:
+            logger.debug("capture-router: skip log failed: %s", e)
 
     # -- staged write -------------------------------------------------------
     @staticmethod
@@ -712,7 +767,9 @@ class CaptureRouter:
         return path
 
 
-def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
+def build_router_from_config(cfg: Dict[str, Any],
+                              near_dup_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+                              ) -> Optional[CaptureRouter]:
     """Construct a CaptureRouter from the `mem0_capture_router` sub-block of mem0.json, or None if
     the flag is absent/off. Degrade-safe: any construction error -> None (router disabled, drain
     worker keeps its unchanged behavior)."""
@@ -739,6 +796,8 @@ def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
             brain_inbox_dir=str(router_cfg.get("brain_inbox_dir", _DEFAULT_BRAIN_INBOX)),
             staging_mode=bool(router_cfg.get("staging_mode", True)),
             confidence_floor=float(router_cfg.get("confidence_floor", 0.0)),
+            # t_52db177e: on unless the block says skip_in_store: false
+            near_dup_fn=near_dup_fn if router_cfg.get("skip_in_store", True) else None,
         )
     except Exception as e:
         logger.warning("capture-router: build failed (router disabled): %s", e)
