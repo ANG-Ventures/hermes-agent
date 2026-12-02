@@ -138,15 +138,31 @@ def relay_door_wait_s() -> float:
         return RELAY_DOOR_WAIT_DEFAULT_S
 
 
-def relay_wait_started_at(*, door: bool, kind: Optional[str], started_at: Optional[float],
-                          now: float) -> Tuple[str, float]:
-    """``(kind, started_at)`` for a same-route wait: the timer restarts when the refusal kind
-    (``drain`` / ``door``) changes, so each kind spends its own budget (a relay deploy is drain
-    refusals, then the door's 503; Prism P2 3e8d206c539a, t_3fc72d31)."""
+class RelayWaitClock(NamedTuple):
+    """Same-route wait episode: the current refusal kind, when its stretch began, and the
+    seconds already spent on each kind in earlier stretches."""
+
+    kind: str
+    since: float
+    spent: Tuple[Tuple[str, float], ...] = ()
+
+
+def relay_wait_clock(*, door: bool, clock: Optional[RelayWaitClock],
+                     now: float) -> Tuple[RelayWaitClock, float]:
+    """``(clock, waited_s)`` for a same-route wait. Each refusal kind (``drain`` / ``door``)
+    keeps its own clock for the whole episode: a kind change banks the stretch just ended on
+    the old kind and resumes the new kind's clock (zero the first time). ``waited_s`` is the
+    new kind's total, so the episode ends by the two budgets combined and each kind gets its
+    budget once (a relay deploy is drain refusals, then the door's 503; Prism P2 3e8d206c539a
+    t_3fc72d31, eb7c2006a4f3 t_a0adc74a)."""
     new_kind = "door" if door else "drain"
-    if started_at is None or kind != new_kind:
-        return new_kind, now
-    return new_kind, started_at
+    if clock is None:
+        return RelayWaitClock(new_kind, now), 0.0
+    spent = dict(clock.spent)
+    if clock.kind == new_kind:
+        return clock, spent.get(new_kind, 0.0) + (now - clock.since)
+    spent[clock.kind] = spent.get(clock.kind, 0.0) + (now - clock.since)
+    return RelayWaitClock(new_kind, now, tuple(sorted(spent.items()))), spent.get(new_kind, 0.0)
 
 
 def relay_same_route_wait(*, door: bool, raw_retry_after: Any, waited_s: float) -> Optional[float]:
