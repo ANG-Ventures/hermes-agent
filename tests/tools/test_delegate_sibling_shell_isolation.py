@@ -480,3 +480,13 @@ def test_missing_explicit_workdir_is_refused_on_local(_isolated_terminal, tmp_pa
     fg = _call_wd("child-a", "pwd", "missing")
     assert "not an existing directory" in (fg.get("error") or ""), fg
     assert _call_wd("child-a", "pwd", ".")["output"].strip() == str(project)  # an existing one still runs
+
+
+def test_other_users_tilde_workdir_is_refused_on_local_background(_isolated_terminal, monkeypatch):
+    """Item 4 add: ``~<user>`` stays literal on local, so no launch can enter it; the background start must not
+    fall back to the temp dir. Refused, nothing launched."""
+    import getpass
+
+    result, launches, _ = _background(monkeypatch, PARENT, "~" + getpass.getuser())
+    assert launches == [], result
+    assert "not an existing directory" in (result.get("error") or ""), result

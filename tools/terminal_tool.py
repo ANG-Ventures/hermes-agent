@@ -1812,7 +1812,8 @@ def terminal_tool(
         # directory the guards did not judge (background ``_resolve_safe_cwd``; Prism ba07ec90da32).
         if workdir and env_type == "local":
             from tools.environments.local import _cwd_usable
-            if not _cwd_usable(os.path.expanduser(command_cwd)):
+            # As resolved, no expanduser: the only ``~`` left on local is ``~user``, which no launch can enter.
+            if not _cwd_usable(command_cwd):
                 raise _Rejected(_error_json(
                     f"workdir {workdir!r} is not an existing directory this process can enter "
                     f"(resolved to {command_cwd!r}); the command was not run."))

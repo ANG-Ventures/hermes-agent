@@ -79,7 +79,7 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch, tmp_p
     assert calls[0] | {"timeout": 60, "cwd": explicit, "bounded_capture": True} == calls[0]
 
 
-def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
+def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch, tmp_path):
     """A per-command ``workdir`` must not hijack the durable session cwd.
 
     Regression: the post-command dual-write recorded ``env.cwd`` (stamped to
@@ -87,12 +87,15 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
     command that omitted ``workdir`` inherited the one-off directory.
     """
     recorded = []
+    executed = []
+    one_off = str(tmp_path)  # a local explicit workdir must exist (t_09df9eb7)
 
     class FakeEnv:
         env = {}
         cwd = "/workspace/acp"
 
         def execute(self, command, **kwargs):
+            executed.append(kwargs.get("cwd"))
             # Marker parse stamps env.cwd to where the command ran.
             self.cwd = kwargs.get("cwd", self.cwd)
             return {"output": "ok", "returncode": 0}
@@ -113,10 +116,11 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
         lambda session_key, cwd: recorded.append((session_key, cwd)),
     )
 
-    terminal_tool.terminal_tool(command="pwd", task_id=task_id, workdir="/one/off/dir")
+    terminal_tool.terminal_tool(command="pwd", task_id=task_id, workdir=one_off)
 
+    assert executed == [one_off]
     # The transient workdir must NOT have been recorded as the session cwd.
-    assert all(cwd != "/one/off/dir" for _, cwd in recorded), recorded
+    assert all(cwd != one_off for _, cwd in recorded), recorded
 
 
 def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch):
