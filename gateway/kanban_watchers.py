@@ -2990,6 +2990,7 @@ class GatewayKanbanWatchersMixin:
                             )
                         ):
                             _sent_event_ids.add(ev.id)
+                            sub_fail_counts.pop(sub_key, None)
                             continue
                         # A target the adapter classified as gone (deleted
                         # chat/thread) never comes back: drop on the first

@@ -290,6 +290,21 @@ def test_same_lane_faults_on_own_cards_still_fold(env, monkeypatch):
     assert _calls(env["root"]) == []
 
 
+def test_inbox_delivery_clears_the_send_failure_streak(env, monkeypatch):
+    """Prism 42505d590dcf: an inbox-delivered notice resets the sub's failure counter like a sent post does,
+    so a later transient chat failure does not drop the subscription at MAX_SEND_FAILURES."""
+    env["n"] += 1
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(env["tmp"] / f"k{env['n']}.db"))
+    kb.init_db()
+    task_id = _card(mode="notify")
+    runner = _runner(RecordingAdapter())
+    key = (task_id, "telegram", "apollo-chat", "")
+    runner._kanban_sub_fail_counts[key] = 11   # MAX_SEND_FAILURES (12) - 1
+    asyncio.run(_run_one_tick(monkeypatch, runner))
+    assert [c["op"] for c in _calls(env["root"])] == ["record", "ack"]
+    assert key not in runner._kanban_sub_fail_counts
+
+
 @pytest.mark.parametrize("cfg,want", [({}, True), ({"lifecycle_inbox": False}, False),
                                       ({"lifecycle_inbox": True}, True), (None, True)])
 def test_parse_enabled(cfg, want):
