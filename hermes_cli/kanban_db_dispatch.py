@@ -3220,6 +3220,11 @@ def _host_fault(exc: BaseException) -> Optional[dict]:
     if isinstance(exc, _kb._kwh.RemoteWorkspaceUnavailable):
         _kb._kwh.note_board_fault(exc.host, exc.board, str(exc))
         return {"board_fault": {"host": exc.host, "board": exc.board}}
+    # t_62763de9: the ssh to the pool host failed at the transport (mbp-2026 roaming off the LAN, 2026-11-30/12-01).
+    # The host is skipped for HOST_FAULT_SECONDS on every board and the card spills on the next tick, uncharged.
+    if isinstance(exc, _kb._kwh.RemoteHostUnreachable):
+        _kb._kwh.note_host_unreachable(exc.host, str(exc))
+        return {"host_unreachable": {"host": exc.host}}
     # t_db46f06b: a bad HOST identity, never the card. WorkerGitIdentityProfileRefused (the assignee profile's
     # forwarded identity) is not matched: a card fault, charged, no host quarantined (Prism f57827c258e9). A refusal
     # with no board has no pair to quarantine, so it is paged and charged like a card fault: never a free retry
@@ -3925,9 +3930,10 @@ def check_respawn_guard(
     # reaches the breaker.
     if latest_outcome == "spawn_failed":
         _meta = _kb._json_dict(latest_run["metadata"])
-        if _meta.get("board_fault"):
-            # A pool host could not create the workspace (t_9fb4d477): the
-            # planner already skips that (host, board) pair, so the card may
+        if _meta.get("board_fault") or _meta.get("host_unreachable"):
+            # A pool host could not create the workspace (t_9fb4d477) or could
+            # not be reached at all (t_62763de9): the planner already skips
+            # that (host, board) pair / host, so the card may
             # spill on the very next tick. Its "Permission denied" text is a
             # host fact, never an auth blocker on the card.
             return None

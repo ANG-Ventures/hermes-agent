@@ -27,8 +27,10 @@ def _no_real_spawn(monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture(autouse=True)
 def _clear_faults():
     kwp._board_faults.clear()
+    kwp._host_faults.clear()
     yield
     kwp._board_faults.clear()
+    kwp._host_faults.clear()
 
 
 @pytest.fixture
@@ -364,3 +366,86 @@ def test_acl_repair_never_follows_a_symlinked_workspace(tmp_path):
         assert named not in _acl(p), p
         assert named not in _acl(p, default=True), p
     assert named in _acl(board / "t_real")                     # the real workspace still heals
+
+
+# -- an unreachable host at spawn: backoff, fall through (t_62763de9) ----------
+# 2026-11-30/12-01: mbp-2026 (Ace's MacBook, roaming off the LAN) answered one
+# probe at 00:02, took t_5acacf87, then every ssh timed out (rc 255); the 00:09
+# respawn went back to it and the mkdir failed, charged to the card.
+
+_RC255 = "ssh: connect to host 192.168.1.22 port 22: Operation timed out"
+
+
+def test_ssh_transport_failure_is_a_typed_host_fault():
+    with pytest.raises(kwh.RemoteHostUnreachable) as ei:
+        kwh.prepare_remote_workspace(_host("mbp-2026"), "/w/default/t_x", runner=_mkdir_proc(255, _RC255),
+                                     board="default")
+    assert ei.value.host == "mbp-2026"
+
+
+def test_a_host_fault_skips_the_host_for_unpinned_and_pinned_takes_then_expires():
+    p = _plan({"mbp-2026": {"default"}, "ci-box": {"default"}}, names=("mbp-2026", "ci-box"))
+    assert p.take("alpha", board="default").name == "mbp-2026"      # first by priority while it answers
+    kwp.mark_host_fault("mbp-2026", _RC255)
+    assert p.take("alpha", board="default").name == "ci-box"        # falls through, same tick
+    assert p.take("alpha", pin="mbp-2026", board="default") is None
+    assert p.refusal == "pin_host_unreachable"
+    assert kwp.absent_hosts(p) == frozenset({"mbp-2026"})           # a prose need never narrows to it
+    assert kwp.host_fault("mbp-2026", now=10 ** 12) is None         # expires after HOST_FAULT_SECONDS
+
+
+def test_every_host_faulted_waits_with_a_capacity_reason():
+    p = _plan({"mbp-2026": {"default"}}, names=("mbp-2026",))
+    kwp.mark_host_fault("mbp-2026", _RC255)
+    assert p.take("alpha", board="default") is None
+    assert p.refusal.startswith("pool_unavailable (mbp-2026: spawn unreachable")
+
+
+def test_a_roaming_host_gets_no_probe_grace():
+    """``absence: optional`` (may be away): one failed probe reads unreachable, never the last sample."""
+    mem = kwp.ProbeMemory()
+    ok = lambda argv, **kw: type("P", (), {"returncode": 0, "stdout": "1.00 1.00 1.00 1/100 1\n16\n",
+                                           "stderr": ""})()
+    dead = _mkdir_proc(255, _RC255)
+    for absence, want_reused in (("required", True), ("optional", False)):
+        h = kwp.PoolHost(name=f"h-{absence}", ssh_host="h", ssh_user=kwp.SSH_USER, slots=2, capacity_pct=0.8,
+                         absence=absence, profiles=("alpha",), state="active", enabled=True, priority=0)
+        assert kwp.probe_host(h, runner=ok, memory=mem, now=1000.0) is not None
+        got = kwp.probe_host(h, runner=dead, memory=mem, now=1060.0)
+        assert (got is not None) is want_reused, absence
+
+
+def test_dispatch_11_30_shape_unreachable_host_charges_nothing_and_spills_next_tick(kanban_home):
+    """The 11-30 shape end to end: the first-priority host answers the probe, its spawn ssh times out (rc 255
+    through the real prepare_remote_workspace), the card keeps its retries and lands on the next host the very
+    next tick; a second card in the backoff window never tries mbp-2026."""
+    boards = {"mbp-2026": {"default"}, "ci-box": {"default"}, "ace-ai": {"default"}}
+    names = ("mbp-2026", "ci-box", "ace-ai")
+    tried, placed = [], []
+
+    def spawn(task, workspace, *, board=None, placement=None):
+        tried.append((task.id, placement.name))
+        runner = _mkdir_proc(255, _RC255) if placement.name == "mbp-2026" else _mkdir_proc(0, "")
+        kwh.prepare_remote_workspace(placement, workspace, runner=runner, board=board)
+        placed.append((task.id, placement.name))
+        return 4242
+
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="card", assignee="alpha")
+        for _ in range(4):
+            kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=8, spawn_limit=0, spawn_paused="test",
+                              spillover=_plan(boards, names), reconcile_orphans=False, failure_limit=3)
+            if placed:
+                break
+        tid2 = kb.create_task(conn, title="card 2", assignee="alpha")
+        kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=8, spawn_limit=0, spawn_paused="test",
+                          spillover=_plan(boards, names), reconcile_orphans=False, failure_limit=3)
+        task = kb.get_task(conn, tid)
+        runs = conn.execute("SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id",
+                            (tid,)).fetchall()
+    assert tried[0] == (tid, "mbp-2026")
+    assert placed[0] == (tid, "ci-box") and tried[1] == (tid, "ci-box")      # spilled on the next tick
+    assert (tid2, "mbp-2026") not in tried and any(t == tid2 for t, _ in placed)
+    assert task.consecutive_failures == 0
+    assert runs[0]["outcome"] == "spawn_failed" and '"infrastructure": true' in runs[0]["metadata"]
+    assert '"host_unreachable"' in runs[0]["metadata"]

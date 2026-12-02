@@ -85,6 +85,18 @@ class RemoteWorkspaceUnavailable(RuntimeError):
         self.host, self.board = host, board
 
 
+class RemoteHostUnreachable(RuntimeError):
+    """The ssh to the pool host failed at the TRANSPORT (rc 255: off the LAN,
+    asleep, a roaming laptop away): a HOST fault, never the card's
+    (t_62763de9). The dispatcher closes the run ``infrastructure: true`` and
+    placement skips the host for ``HOST_FAULT_SECONDS``."""
+
+    def __init__(self, host: str, message: str):
+        super().__init__(message)
+        self.host = host
+
+
+_SSH_TRANSPORT_RC = 255
 _BOARD_ROOT_RC = 86
 # t_69e47673: a card's workspace on a POOL host is created 0770 (kanbanw + the board root's setgid group, never
 # world-searchable): nothing but the worker uid reads it, and a 0775 tree put ~2M dirs inside the ci-box prism lane
@@ -195,8 +207,10 @@ def prepare_remote_workspace(host: PoolHost, workspace: str,
     if rc != 0:
         msg = (f"worker host {host.name}: mkdir {workspace} failed: "
                f"{(getattr(proc, 'stderr', '') or '').strip()[:200]}")
+        if rc == _SSH_TRANSPORT_RC and host.name != LOCAL_HOST_NAME:
+            raise RemoteHostUnreachable(host.name, msg)
         if rc != _BOARD_ROOT_RC or not board:
-            raise RuntimeError(msg)  # ssh failed, a card-path fault, or no pool board: not a board fact
+            raise RuntimeError(msg)  # a card-path fault, or no pool board: not a board fact
         raise RemoteWorkspaceUnavailable(host.name, board, msg)
     report = alternates_report(getattr(proc, "stdout", "") or "")
     for line in report:
@@ -379,6 +393,16 @@ def note_identity_fault(host: str, board: Optional[str], why: str) -> bool:
     else:
         _log.error("kanban pool: identity page for %s NOT sent; will retry on the next refusal: %s", host, why)
     return sent
+
+
+def note_host_unreachable(host: str, why: str) -> None:
+    """Skip ``host`` for every board for ``HOST_FAULT_SECONDS`` (t_62763de9). No page: the probe's
+    own refusal lines and the placement_wait detail already name an away host."""
+    from hermes_cli import kanban_worker_pool as _kwp
+
+    _kwp.mark_host_fault(host, why[:200])
+    _log.warning("kanban pool: %s unreachable at spawn, skipped for %ds (no retry charged): %s",
+                 host, _kwp.HOST_FAULT_SECONDS, why)
 
 
 def note_board_fault(host: str, board: Optional[str], why: str) -> bool:
