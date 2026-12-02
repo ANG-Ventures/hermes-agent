@@ -137,7 +137,7 @@ def _bounded_count(key: str, default: int) -> int:
 
 
 def _fleet_ladder():
-    """(stale/unsubscribe days, archive days) from the fleet's scripts/lib/skill_tier.py; None on a plain
+    """(stale days, archive days) from the fleet's scripts/lib/skill_tier.py; None on a plain
     install without it; "unreadable" when the fleet library exists but cannot be read (Prism fd080ab7976d:
     never fall back to config.yaml then; apply_automatic_transitions skips the tick). On a fleet tree those
     windows ARE the rule (Ace 2026-10-21 02:47, t_776ae7bc): one source, so a config.yaml copy is ignored
@@ -167,7 +167,7 @@ def _window(key: str, idx: int, default: int) -> int:
     days = int(ladder[idx])
     if key in _load_config() and (key, "fleet") not in _warned_bad_values:
         _warned_bad_values.add((key, "fleet"))
-        logger.warning("curator.%s is ignored on a fleet tree: scripts/lib/skill_tier.py sets it (%d)", key, days)
+        logger.info("curator.%s is ignored on a fleet tree: scripts/lib/skill_tier.py sets it (%d)", key, days)
     return days
 
 
@@ -190,9 +190,9 @@ def get_include_shared_dirs() -> bool:
     OFF by default — a fresh install must never start rewriting the
     git-backed shared tree silently. When on, shared skills (and only
     shared: bundled and hub-installed skills remain NEVER-touchable) join
-    the candidate list and become write-eligible under the shared-tree git
-    safety contract (lock + snapshot + clean-tree precheck + explicit
-    pathspec commits). See ``agent.skill_utils.is_shared_curatable_path``.
+    the LLM review's candidate list. The curator never moves, archives,
+    splits or commits a shared skill. See
+    ``agent.skill_utils.is_shared_curatable_path``.
     """
     cfg = _load_config()
     return bool(cfg.get("include_shared_dirs", False))
@@ -222,8 +222,8 @@ def get_split_over_kb() -> int:
 
     When > 0, any in-scope SKILL.md larger than this is deterministically
     split into references/*.md + a lean pointer SKILL.md (content-preserving
-    and reversible — see ``agent.skill_split``). Runs on both agent-tree and
-    in-scope shared skills, BEFORE and INDEPENDENTLY of the LLM
+    and reversible — see ``agent.skill_split``). Runs on agent-tree skills
+    only (never on skills-shared/), BEFORE and INDEPENDENTLY of the LLM
     consolidation gate (``curator.consolidate`` may stay false).
     """
     cfg = _load_config()
@@ -371,28 +371,6 @@ def _archive_as_curator(_u, name: str) -> "tuple[bool, str]":
                 reset_ledger_actor(tok)
 
 
-def _transition_rows(_u) -> List[Dict[str, Any]]:
-    """curated_report() plus, with ``include_shared_dirs``, every in-scope shared skill (Prism bcd12aa78312:
-    curated_report lists local skills only, so neither shared rung ran automatically). Shared rows pass the
-    same chokepoints: ``_iter_shared_candidate_dirs`` (is_shared_curatable_path) and is_curation_eligible;
-    a name the local store also holds stays the local row (the local copy wins, as in provenance())."""
-    rows = list(_u.curated_report())
-    if not get_include_shared_dirs():
-        return rows
-    seen = {r["name"] for r in rows}
-    data = _u.load_usage()
-    for d in _iter_shared_candidate_dirs():
-        name = _u._read_skill_name(d / "SKILL.md", fallback=d.name)
-        if name in seen or _u._find_skill_dir(name) is not None or not _u.is_curation_eligible(name, d):
-            continue
-        seen.add(name)
-        row = _u._report_row(name, data.get(name), _persisted=name in data, provenance="external")
-        # Prism dc8ff76a77cc: a cron job may list the DIRECTORY name (skill_view accepts both); protect on either.
-        row["aliases"] = (name, d.name)
-        rows.append(row)
-    return rows
-
-
 def apply_automatic_transitions(now: Optional[datetime] = None) -> Dict[str, int]:
     """Move every curator-managed skill between active/stale/archived based on its latest real activity; pinned skills are
     never touched. Built-ins are seeded with a baseline record on first sight so their inactivity clock starts NOW, not at epoch.
@@ -402,7 +380,7 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> Dict[str, int
     now = now or datetime.now(timezone.utc)
     if _fleet_ladder() == "unreadable":  # Prism fd080ab7976d: no authoritative window, no transition
         return {"marked_stale": 0, "archived": 0, "reactivated": 0, "checked": 0, "seeded": 0,
-                "unsubscribed": 0, "skipped_unreadable_tier": 1}
+                "skipped_unreadable_tier": 1}
     stale_cutoff = now - timedelta(days=get_stale_after_days())
     archive_cutoff = now - timedelta(days=get_archive_after_days())
     # Cron-referenced skills are in use by definition (usage only bumps when a
@@ -421,7 +399,7 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> Dict[str, int
         counts[key] += 1
 
     to_archive: List[tuple] = []
-    for row in _transition_rows(_u):
+    for row in _u.curated_report():
         counts["checked"] += 1
         name = row["name"]
         if row.get("pinned") or not protected.isdisjoint(row.get("aliases") or (name,)):
@@ -449,10 +427,7 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> Dict[str, int
                 _set(name, _u.STATE_ACTIVE, "reactivated")
             continue
         if anchor <= archive_cutoff and current != _u.STATE_ARCHIVED:
-            to_archive.append((name, current, True))
-        elif anchor <= stale_cutoff and row.get("provenance") == "external" and current == _u.STATE_ACTIVE:
-            # a shared skill past the stale window takes rung 1 (<group>-aux) through the same chokepoint
-            to_archive.append((name, current, False))
+            to_archive.append((name, current))
         elif anchor <= stale_cutoff and current == _u.STATE_ACTIVE:
             _set(name, _u.STATE_STALE, "marked_stale")
         elif anchor > stale_cutoff and current == _u.STATE_STALE:
@@ -460,19 +435,15 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> Dict[str, int
     # One gate scan and one #logs line for the whole batch (t_776ae7bc). A skill the archive gate keeps
     # (inbound pointer / pin / manifest) is still past the stale window: mark it stale, never archive it.
     from agent.curator_shared import archive_batch
-    counts["unsubscribed"] = 0
-    if unreadable_manifests:  # fail closed (t_8dbf7a56): no archive and no move this tick; stale still applies
-        for name, current, _past in to_archive:
+    if unreadable_manifests:  # fail closed (t_8dbf7a56): no archive this tick; stale still applies
+        for name, current in to_archive:
             if current == _u.STATE_ACTIVE:
                 _set(name, _u.STATE_STALE, "marked_stale")
         to_archive = []
-    with archive_batch(prefetch=[n for n, _c, past in to_archive if past]):
-        for name, current, _past in to_archive:
-            ok, msg = _archive_as_curator(_u, name)
-            if ok and msg.startswith("unsubscribed"):
-                counts["unsubscribed"] += 1
-                _u.set_state(name, _u.STATE_STALE)
-            elif ok:
+    with archive_batch(prefetch=[n for n, _c in to_archive]):
+        for name, current in to_archive:
+            ok, _msg = _archive_as_curator(_u, name)
+            if ok:
                 counts["archived"] += 1
             elif current == _u.STATE_ACTIVE:
                 _set(name, _u.STATE_STALE, "marked_stale")
@@ -1054,7 +1025,7 @@ def _render_report_markdown(p: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Shared-tree scope + deterministic split pass
+# Shared-tree scope (LLM candidate list) + deterministic split pass
 # ---------------------------------------------------------------------------
 
 def _shared_scope_enabled() -> bool:
@@ -1135,144 +1106,6 @@ def _split_agent_tree(threshold_kb: int, dry_run: bool) -> Dict[str, Any]:
     return result
 
 
-def _run_shared_pass(dry_run: bool, threshold_kb: int) -> Dict[str, Any]:
-    """The shared-tree deterministic pass: split under the full git contract.
-
-    HARD-GATED (Invariant 3): lock contention, snapshot failure, or a dirty
-    git precheck skips the pass and reports the reason — no shared mutation
-    without all three. Dry-run is CODE-gated here: zero writes, zero
-    commits, regardless of what any prompt says.
-
-    The fcntl lock serializes curator-vs-curator only; the protection
-    against a non-cooperating concurrent writer is the explicit-pathspec
-    commit + pre-commit drift-abort in ``curator_shared.commit_shared``.
-    """
-    from agent import curator_shared, skill_split
-
-    report: Dict[str, Any] = {
-        "enabled": True, "skipped": None, "split": [], "unsplittable": [],
-        "errors": [], "commit": None, "recovery": None,
-    }
-    candidates = _iter_shared_candidate_dirs()
-    report["candidates"] = [d.name for d in candidates]
-    if not candidates:
-        report["skipped"] = "no in-scope shared skills"
-        return report
-    if dry_run:
-        # Code-gated: report what WOULD split, write nothing, commit nothing.
-        for d in candidates:
-            try:
-                plan = skill_split.plan_split(d, threshold_kb)
-            except Exception as e:
-                report["errors"].append(f"{d.name}: plan failed ({e})")
-                continue
-            if plan["action"] == "split":
-                report["split"].append(f"{d.name} (dry-run, no write)")
-            elif plan["action"] == "unsplittable":
-                report["unsplittable"].append(
-                    f"{d.name}: {plan.get('reason', '?')}"
-                )
-        report["skipped"] = "dry-run (no mutations)"
-        return report
-
-    with curator_shared.shared_pass_lock() as acquired:
-        if not acquired:
-            report["skipped"] = "lock contention (another curator holds the shared lock)"
-            return report
-
-        # Scope the clean-tree gate to the candidate skill dirs this pass may
-        # touch — dirt elsewhere in the shared tree (sibling skills, live
-        # fleet churn) is recorded and threaded into the commit
-        # drift-allowance instead of blocking the whole pass (2026-07-25:
-        # the whole-tree gate failed ~always on a live agent home).
-        ok, reason, precheck_ignored = curator_shared.git_precheck_shared(
-            scope_paths=candidates
-        )
-        if not ok and reason == "dirty working tree":
-            # Crash recovery: a cleanly-acquired lock over a dirty tree is
-            # the staleness signal (fcntl auto-releases on holder death).
-            recovered, why = curator_shared.attempt_crash_recovery()
-            report["recovery"] = why
-            if recovered:
-                ok, reason, precheck_ignored = curator_shared.git_precheck_shared(
-                    scope_paths=candidates
-                )
-        if not ok:
-            report["skipped"] = f"precheck failed ({reason})"
-            return report
-
-        if threshold_kb <= 0:
-            report["skipped"] = "split disabled (split_over_kb=0)"
-            return report
-
-        # Plan first so the snapshot manifest can record the intended-write
-        # set BEFORE any mutation (crash recovery keys on it).
-        plans: List[Any] = []
-        for d in candidates:
-            try:
-                plan = skill_split.plan_split(d, threshold_kb)
-            except Exception as e:
-                report["errors"].append(f"{d.name}: plan failed ({e})")
-                continue
-            if plan["action"] == "split":
-                plans.append((d, plan))
-            elif plan["action"] == "unsplittable":
-                report["unsplittable"].append(
-                    f"{d.name}: {plan.get('reason', '?')}"
-                )
-        if not plans:
-            report["skipped"] = "nothing over threshold"
-            return report
-
-        from agent.skill_utils import get_shared_skills_root
-
-        shared_root = get_shared_skills_root()
-        repo = curator_shared._git_toplevel(shared_root)
-        intended: List[str] = []
-        touched_dirs = [d for d, _ in plans]
-        if repo is not None:
-            for d, plan in plans:
-                for carve in plan["carves"]:
-                    intended.append(str(
-                        (d / carve["file"]).resolve().relative_to(repo.resolve())
-                    ))
-                intended.append(str(
-                    (d / "SKILL.md").resolve().relative_to(repo.resolve())
-                ))
-                intended.append(str(
-                    (d / "references" / skill_split.MANIFEST_NAME)
-                    .resolve().relative_to(repo.resolve())
-                ))
-
-        snap = curator_shared.snapshot_shared(touched_dirs, intended)
-        if snap is None:
-            report["skipped"] = "shared snapshot failed (hard gate)"
-            return report
-        report["snapshot"] = str(snap)
-
-        written: List[Path] = []
-        for d, plan in plans:
-            try:
-                written.extend(skill_split.execute_split(d, plan))
-                report["split"].append(d.name)
-            except Exception as e:
-                report["errors"].append(f"{d.name}: split failed ({e})")
-
-        if written:
-            ok, msg = curator_shared.commit_shared(
-                f"split {len(report['split'])} oversized shared skill(s): "
-                + ", ".join(report["split"]),
-                written,
-                # Out-of-scope dirt observed (and deliberately ignored) at
-                # precheck time must not trip the pre-commit drift-abort.
-                precheck_dirty=precheck_ignored,
-            )
-            report["commit"] = msg if ok else None
-            if not ok:
-                report["errors"].append(f"commit failed: {msg}")
-    return report
-
-
 # ---------------------------------------------------------------------------
 # Orchestrator — spawn a forked AIAgent for the LLM review pass
 # ---------------------------------------------------------------------------
@@ -1303,12 +1136,10 @@ SHARED_SCOPE_NOTE = (
     "candidate list live in the git-backed skills-shared/ tree and ARE "
     "curatable this pass, overriding hard rule #1 for SHARED external-dir "
     "skills ONLY. Bundled and hub-installed skills remain strictly "
-    "read-only. Every shared mutation is snapshotted and committed with "
-    "curator provenance. Deleting a shared skill walks the idle ladder "
-    "(scripts/lib/skill_tier.py): idle past 60 days it is unsubscribed to "
-    "skills-shared/<group>-aux/<name>/; it reaches skills-shared/<group>/"
-    ".archive/<name>/ only when idle past 120 days with no inbound pointer, "
-    "pin or harness-manifest listing. A recently used one is refused."
+    "read-only. The curator never moves, archives or deletes a shared "
+    "skill: a delete of a source=shared skill is refused. Idle shared skills "
+    "are moved to skills-shared/<group>-aux/<name>/ by the weekly tier "
+    "sweep, and that is the last rung."
 )
 
 def _render_candidate_list() -> str:
@@ -1457,12 +1288,12 @@ def run_curator_review(
                 curator_backup.prune_old_snapshots()
         counts = apply_automatic_transitions(now=start)
     auto_summary = ", ".join(
-        f"{counts[key]} {label}" for key, label in (("marked_stale", "marked stale"), ("unsubscribed", "unsubscribed"), ("archived", "archived"), ("reactivated", "reactivated")) if counts.get(key)
+        f"{counts[key]} {label}" for key, label in (("marked_stale", "marked stale"), ("archived", "archived"), ("reactivated", "reactivated")) if counts.get(key)
     ) or "no changes"
 
     # Deterministic oversized-skill SPLIT pass (fork, curator.split_over_kb). Placed HERE — before and
     # independently of the consolidate gate — so split fires even in the default consolidate:false
-    # config. Dry-run is CODE-gated inside both passes: zero writes, zero commits.
+    # config. Dry-run is CODE-gated inside the pass: zero writes.
     split_threshold = get_split_over_kb()
     split_summary_parts: List[str] = []
     if split_threshold > 0:
@@ -1475,21 +1306,6 @@ def run_curator_review(
                 )
         except Exception as e:
             logger.debug("Curator agent-tree split failed: %s", e, exc_info=True)
-
-    # Shared-tree pass (curator.include_shared_dirs, fork). Hard-gated on
-    # lock + snapshot + clean git precheck inside _run_shared_pass.
-    if _shared_scope_enabled():
-        try:
-            shared_report = _run_shared_pass(dry_run, split_threshold)
-            if shared_report.get("skipped"):
-                split_summary_parts.append(f"shared: skipped ({shared_report['skipped']})")
-            else:
-                n = len(shared_report.get("split") or [])
-                commit = shared_report.get("commit")
-                split_summary_parts.append(f"shared: {n} split" + (f", commit {commit}" if commit else ""))
-        except Exception as e:
-            logger.debug("Curator shared pass failed: %s", e, exc_info=True)
-            split_summary_parts.append(f"shared: error ({e})")
     if split_summary_parts:
         auto_summary = f"{auto_summary}; " + "; ".join(split_summary_parts)
 

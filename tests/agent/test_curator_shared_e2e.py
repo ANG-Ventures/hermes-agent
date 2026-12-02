@@ -1,21 +1,14 @@
-"""Orchestrator-level e2e: run_curator_review drives the shared split.
+"""Orchestrator-level e2e: run_curator_review never touches skills-shared/.
 
-AC3's remaining clauses, exercised through the REAL orchestrator entry
-point against a temp HERMES_HOME git repo (real imports, LLM stubbed):
-
-- the split fires from run_curator_review with consolidate=False (it is
-  wired BEFORE/OUTSIDE the _llm_pass `if not consolidate:` early-return)
-- the run summary carries the shared: line
-- a subsequent skill_manage(action=patch) on the now-lean shared SKILL.md
-  succeeds (the original >100 KB failure mode is gone)
-- AC1 byte-identity: with include_shared_dirs absent, the same run touches
-  nothing in skills-shared/
+Exercised through the REAL orchestrator entry point against a temp HERMES_HOME git repo (real imports,
+LLM stubbed). The curator's shared rung (60 d -> <group>-aux, 120 d -> .archive), the shared split pass and
+their git manifest/recovery were removed on 2026-12-01 (Discord 1577551686237683752), so with
+include_shared_dirs on OR off a run moves nothing, splits nothing and commits nothing in skills-shared/.
 """
 
 from __future__ import annotations
 
 import importlib
-import json
 import subprocess
 import textwrap
 from pathlib import Path
@@ -103,44 +96,43 @@ def orch_env(tmp_path, monkeypatch):
     yield {"home": home, "shared": shared, "big": big, "curator": curator}
 
 
-def test_run_curator_review_splits_shared_with_consolidate_false(orch_env):
-    curator = orch_env["curator"]
-    summaries = []
-    curator.run_curator_review(
-        on_summary=summaries.append, synchronous=True, consolidate=False,
-    )
-    # split fired despite consolidate=False (before the early-return)
-    post = (orch_env["big"] / "SKILL.md").stat().st_size
-    assert post < 100 * 1024
-    log = _git(orch_env["home"], "log", "-1", "--pretty=%s").stdout.strip()
-    assert log.startswith("curator: split")
-    assert any("shared:" in s for s in summaries)
-    # references carve files exist and the manifest records the carve map
-    manifest = orch_env["big"] / "references" / ".split-manifest.json"
-    assert manifest.exists()
-    carves = json.loads(manifest.read_text(encoding="utf-8"))["carves"]
-    assert carves
-    for c in carves:
-        assert (orch_env["big"] / c["file"]).exists()
+_SKILL_TIER = "DEFAULT_IDLE_DAYS = 60\nDEFAULT_ARCHIVE_DAYS = 120\n"
+_GATE_OPEN = ("import argparse, json\nap = argparse.ArgumentParser(); ap.add_argument('--home');"
+              " ap.add_argument('--json', action='store_true'); ap.add_argument('names', nargs='+')\n"
+              "a = ap.parse_args()\n"
+              "print(json.dumps({'ok': True, 'skills': {n: {'archivable': True, 'blockers': []} for n in a.names}}))\n")
 
 
-def test_post_split_skill_manage_patch_succeeds(orch_env, monkeypatch):
-    """AC3 final clause: the original failure mode (SKILL.md over the 100 KB
-    patch cap) is gone — a real skill_manage(action=patch) lands."""
-    curator = orch_env["curator"]
-    curator.run_curator_review(synchronous=True, consolidate=False)
-    assert (orch_env["big"] / "SKILL.md").stat().st_size < 100 * 1024
+def test_flag_on_run_never_touches_a_shared_skill(orch_env):
+    """include_shared_dirs ON, a shared skill idle 200 d with every archive gate open, an oversized shared
+    SKILL.md over split_over_kb: one real run moves nothing, splits nothing, commits nothing and writes no
+    shared snapshot. On the pre-2026-12-01 code this run committed a split and moved the idle skill."""
+    curator, home, shared = orch_env["curator"], orch_env["home"], orch_env["shared"]
+    (home / "scripts" / "lib" / "skill_tier.py").write_text(_SKILL_TIER, encoding="utf-8")
+    (home / "scripts" / "skill-archive-gate.py").write_text(_GATE_OPEN, encoding="utf-8")
+    idle = shared / "smart-home" / "idle-shared"
+    idle.mkdir()
+    (idle / "SKILL.md").write_text("---\nname: idle-shared\ndescription: t\n---\n\nbody\n", encoding="utf-8")
+    _git(home, "add", "-A")
+    _git(home, "commit", "-q", "-m", "baseline")
+    import tools.skill_usage as usage
+    from datetime import datetime, timedelta, timezone
+    ts = (datetime.now(timezone.utc) - timedelta(days=200)).isoformat()
+    data = usage.load_usage()
+    data["idle-shared"] = {**usage._empty_record(), "created_by": "agent", "created_at": ts,
+                           "last_used_at": ts, "last_activity_at": ts, "use_count": 1, "state": "active"}
+    usage.save_usage(data)
+    before = {p.relative_to(shared): p.read_bytes() for p in shared.rglob("*") if p.is_file()}
+    assert curator.get_include_shared_dirs() is True
 
-    import tools.skill_manager_tool as smt
-    importlib.reload(smt)
-    result = json.loads(smt.skill_manage(
-        action="patch", name="clanker-e2e",
-        old_string="Intro.", new_string="Intro. (patched post-split)",
-    ))
-    assert result.get("success"), result
-    assert "(patched post-split)" in (
-        orch_env["big"] / "SKILL.md"
-    ).read_text(encoding="utf-8")
+    result = curator.run_curator_review(synchronous=True, consolidate=False)
+
+    after = {p.relative_to(shared): p.read_bytes() for p in shared.rglob("*") if p.is_file()}
+    assert after == before, result
+    assert _git(home, "log", "-1", "--pretty=%s").stdout.strip() == "baseline"
+    assert _git(home, "status", "--porcelain", "--untracked-files=all", "--", "skills-shared/").stdout == ""
+    backups = home / "skills" / ".curator_backups"
+    assert not (backups.is_dir() and any(p.name.startswith("shared-") for p in backups.iterdir()))
 
 
 def test_ac1_flag_off_run_is_no_op_on_shared(orch_env, monkeypatch):

@@ -660,19 +660,10 @@ def archive_skill(skill_name: str) -> Tuple[bool, str]:
     """Move a curator-eligible skill dir to ``.archive/`` (flattened; timestamp suffix on collision). Never hub;
     bundled built-ins only with ``curator.prune_builtins`` (and then suppressed from re-seeding)."""
     skill_dir = _find_skill_dir(skill_name)
-    if skill_dir is None and (ext_dir := _find_external_skill_dir(skill_name)) is not None:
-        # In-scope SHARED skills (``curator.include_shared_dirs``) walk the idle ladder (Ace 2026-10-21 02:47,
-        # t_776ae7bc) in ``agent.curator_shared.retire_shared_skill``: 120 d idle + no inbound pointer/pin/
-        # manifest -> <group>/.archive; else 60 d idle -> <group>-aux; else refused and it stays put.
-        from agent.skill_utils import is_shared_curatable_path
-        if not is_shared_curatable_path(ext_dir) or not is_curation_eligible(skill_name, ext_dir):
-            return False, _external_read_only_message(skill_name)
-        from agent.curator_shared import retire_shared_skill
-        ok, msg, _touched, action = retire_shared_skill(ext_dir, record=load_usage().get(skill_name),
-                                                        aliases=(skill_name,))
-        if action == "archived":
-            set_state(skill_name, STATE_ARCHIVED)
-        return ok, msg
+    if skill_dir is None and _find_external_skill_dir(skill_name) is not None:
+        # Shared/external skills are never moved here (Ace 2026-12-01, Discord 1577551686237683752): the
+        # weekly tier sweep owns <group>-aux, and there is no automatic archive of a shared skill.
+        return False, _external_read_only_message(skill_name)
     if not is_curation_eligible(skill_name, skill_dir):
         if is_protected_builtin(skill_name):
             return False, f"skill '{skill_name}' is a protected built-in; it backs load-bearing UX and is never archived or consolidated"
