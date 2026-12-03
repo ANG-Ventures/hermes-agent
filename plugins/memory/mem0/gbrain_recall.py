@@ -25,6 +25,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import math
 import os
 import socket
 import threading
@@ -252,7 +253,8 @@ def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]
             score = gate_score(r)
         except (TypeError, ValueError):
             score = 0.0
-        if score < float(min_score):
+        # NaN passes `<` (every NaN comparison is false) and +inf passes it outright; either makes the renderer raise.
+        if not math.isfinite(score) or score < float(min_score):
             continue
         slug = str(r.get("slug", "") or "")
         if not slug:
