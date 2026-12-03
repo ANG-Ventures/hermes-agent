@@ -38,9 +38,11 @@ WAIT_PREFIX = "studio_capability_only"
 # Body-sniffed capabilities that no longer establish a Studio placement on their own (rule 4).
 BODY_TIGHTENED = frozenset({"studio-state"})
 # CARD_NEEDS name -> the registry capability it stands for (recorded, not enforced, here).
+# sub_ssh (`sub-vps-N`) is vps-ssh, the Studio-only login to the sub VPSes (hermes-home#15416 split it out of
+# fleet-ssh, which pool hosts also hold; t_8fce12b1).
 NEED_CAPS = {
     "vault": "obsidian-vault", "skills_tree": "control-plane", "studio_relay": "studio-state",
-    "sub_ssh": "fleet-ssh", "studio_launchd": "control-plane", "studio_tree": "studio-state",
+    "sub_ssh": "vps-ssh", "studio_launchd": "control-plane", "studio_tree": "studio-state",
 }
 # portable() rules that are facts only the Studio serves, not files or a checkout.
 _STRUCTURAL = ("profile", "native_command", "host_reach", "linked", "workspace_of", "workspace_shared")
