@@ -3928,6 +3928,11 @@ def test_superseded_read_is_delivered_when_the_pr_merged(env):
     turns = [t.text for t in env["adapter"].handled]
     assert len(turns) == 1 and "child verdict superseded" in turns[0], turns
     assert "four findings" in turns[0] and "- own CI red the reader named" in turns[0]
+    # Prism 914ed5501793: the release-time re-check (a busy session's dequeue) keeps it too.
+    from gateway import kanban_wake_freshness as fresh
+
+    assert fresh.filter_event(env["adapter"].handled[0]) is False
+    assert env["adapter"].handled[0].text == turns[0]
 
 
 def test_derived_approve_next_to_a_rowless_comment_event_still_refuses(env):

@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
@@ -185,52 +186,224 @@ def log_dropped(task_id: str, kind: str, event_ts: Any, stage: str, status: Opti
 
 
 def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_ts: Any,
-               text: str, closed_news: bool = False) -> dict:
+               text: str, closed_news: bool = False, *, delegation_id: Optional[str] = None,
+               status: Optional[str] = None, action: Optional[str] = None, fork_died: bool = False) -> dict:
+    # t_a5b60f4b: wake_id / enqueued_at / status_at_enqueue / delegation feed the release log and the
+    # release-time checks (a card entry is built right before the wake is handed to the adapter).
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
-             "event_ts": event_ts, "text": text}
+             "event_ts": event_ts, "text": text, "wake_id": uuid.uuid4().hex[:12],
+             "enqueued_at": time.time(), "status_at_enqueue": status}
+    if delegation_id:
+        entry["delegation_id"] = str(delegation_id)
+        if action is not None:   # the boomerang handback's action (Prism 914ed5501793)
+            entry["handback_action"] = str(action)
+        if fork_died:   # a dead fork's original wake: the owner-comment rule does not apply (t_525de3f0)
+            entry["fork_died"] = True
     if closed_news:   # t_28b3f37c: the wake carries an owner notice, news on a done/archived card
         entry["closed_news"] = True
     return entry
 
 
-def filter_event(event: Any, *, now: Optional[float] = None) -> bool:
-    """Re-check a wake event's cards at dequeue. Returns True to DROP the event.
+# --- t_a5b60f4b: release log + release-time classes ---------------------------------------------
+#: One JSONL row per card of every kanban wake released to a session as a turn (or dropped at release),
+#: in ``<HERMES_HOME>/logs/kanban-wake-releases/<YYYY-MM-DD>.jsonl`` (local date of the release). A dropped
+#: boomerang row carries the turn's full text (``dropped_text``): ``grep <delegation id>`` that folder for it.
+RELEASE_LOG_DIR = "kanban-wake-releases"
+LIVE, STALE_TERMINAL, STALE_NOTICE = "live", "stale-terminal", "stale-notice"
+STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
+BUSY_META_KEY = "kanban_wake_busy_at_enqueue"
+#: The note busy-queue coalescing appends to a folded card wake (run_busy._coalesce_card_wake).
+_FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card folded into this one\]\Z")
+# (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
+_RELEASED: dict = {}
+_LOGGED: dict = {}
+_MEMO_MAX = 4096
+
+
+def release_log_dir():
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home() / "logs" / RELEASE_LOG_DIR
+
+
+def _log_release(row: dict) -> None:
+    """Append one row; best-effort (a failed write logs and never blocks the wake)."""
+    try:
+        root = release_log_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        day = time.strftime("%Y-%m-%d", time.localtime(row.get("released_at") or time.time()))
+        with open(root / f"{day}.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception as exc:
+        logger.warning("kanban wake release log not written (%s): %s", row.get("card"), exc)
+    logger.info("kanban_wake_release card=%s class=%s action=%s stage=%s wake=%s delegation=%s",
+                row.get("card"), row.get("class"), row.get("action"), row.get("stage"),
+                row.get("wake_id"), row.get("delegation"))
+
+
+#: Off switch, read per release (no restart): while this file exists under the fleet root, the two
+#: release-only drop classes (stale-superseded, redundant) are log-only. Rows keep their class.
+DROPS_OFF = ("state", "kanban-wake-release-drops-off")
+#: A deciding action by the home session (Apollo 2026-12-03 05:26 on t_a5b60f4b). A plain comment is
+#: not one: it shows neither a decision nor that the session read the wake.
+_DECIDING_KINDS = ("completed", "archived", "changes_requested", "sendback")
+
+
+def release_drops_off() -> bool:
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        return get_default_hermes_root().joinpath(*DROPS_OFF).exists()
+    except Exception as exc:
+        logger.debug("kanban wake freshness: drops-off switch unreadable (%s); drops stay on", exc)
+        return False
+
+
+def _session_acted(board: Optional[str], task_id: str, session_id: str, since: float) -> bool:
+    """True when the target session took a DECIDING action on the card after ``since``: complete,
+    archive, request-changes / sendback, or an operator APPROVE stamp (a comment carrying an APPROVE
+    review_coverage record). A plain comment does not count."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_close_on_guard import is_operator_approve_stamp
+
+    marks = ",".join("?" * len(_DECIDING_KINDS))
+    conn = kb.connect_readonly(board=board or None)
+    try:
+        if conn.execute(f"SELECT 1 FROM task_events WHERE task_id = ? AND actor_session_id = ? AND created_at > ? "
+                        f"AND kind IN ({marks}) LIMIT 1", (task_id, session_id, since, *_DECIDING_KINDS)).fetchone():
+            return True
+        # An approve stamp is a `commented` event; its comment row is written in the same txn and second.
+        stamps = conn.execute(
+            "SELECT c.author, c.body FROM task_comments c WHERE c.task_id = ? AND c.created_at > ? "
+            "AND c.body LIKE '%review_coverage%' AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = c.task_id "
+            "AND e.kind = 'commented' AND e.actor_session_id = ? AND e.created_at = c.created_at)",
+            (task_id, since, session_id)).fetchall()
+    finally:
+        conn.close()
+    return any(is_operator_approve_stamp(a, b) for a, b in stamps)
+
+
+def _remember(memo: dict, key: Any, value: Any) -> None:
+    if len(memo) >= _MEMO_MAX:
+        for old in list(memo)[: _MEMO_MAX // 2]:
+            memo.pop(old, None)
+    memo[key] = value
+
+
+def _classify(card: dict, status: Optional[str], session_id: str) -> str:
+    """The release class of one card of a wake (t_a5b60f4b). ``status`` None = unread (live)."""
+    if status is None:
+        return LIVE
+    kinds = list(card.get("kinds") or [])
+    news = card.get("closed_news") is True and status in FINAL_STATUSES
+    if kinds and not news and all(is_stale_notice(status, k) for k in kinds):
+        return STALE_TERMINAL if all(is_stale(status, k) for k in kinds) else STALE_NOTICE
+    did = card.get("delegation_id")
+    if did:
+        prior = _RELEASED.get((card.get("board") or "", card.get("task_id"), did))
+        if prior is not None and prior != card.get("wake_id"):
+            return REDUNDANT
+    since = card.get("enqueued_at")
+    if session_id and since is not None:
+        try:
+            if _session_acted(card.get("board"), str(card.get("task_id") or ""), session_id, float(since)):
+                return STALE_SUPERSEDED
+        except Exception as exc:
+            logger.debug("kanban wake freshness: acted read for %s failed (%s)", card.get("task_id"), exc)
+    return LIVE
+
+
+def _drops(card: dict, cls: str, drops_off: bool = False) -> bool:
+    """Terminal and notice classes drop every wake (t_07ffc6cb, t_05badfca). Superseded and redundant
+    drop a BOOMERANG wake (it carries a delegation; its read is already on the card); for every other
+    wake, and for every wake while the :data:`DROPS_OFF` switch is set, they are logged only."""
+    if card.get("delegation_id") and card.get("handback_action") not in (None, "surface"):
+        # Prism 914ed5501793: the same exemption as the send-time guard (_deliver_one): only a surface
+        # (or a legacy row with no action) goes stale. A superseded_read, a lost-wake resurface or a write
+        # receipt is delivered on a moved card on purpose, and it is the only copy of the child's read.
+        return False
+    if cls in (STALE_TERMINAL, STALE_NOTICE):
+        return True
+    if cls == STALE_SUPERSEDED and card.get("fork_died"):
+        # Prism 914ed5501793 (round 2): the child died before handling the wake, so the home session
+        # still owes that turn; an owner action after enqueue does not cover it (send-time t_525de3f0).
+        return False
+    return cls in (STALE_SUPERSEDED, REDUNDANT) and bool(card.get("delegation_id")) and not drops_off
+
+
+def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "dequeue") -> bool:
+    """Re-check a wake event's cards at release. Returns True to DROP the event.
 
     Narrows ``event.text`` to the cards that are still live when only some went
     stale. Leaves the event alone when it carries no card metadata or when its
-    text no longer equals the rendered cards (a human message merged into it).
+    text no longer equals the rendered cards (a human message merged into it);
+    a busy-queue fold note at the end does not count as a merge. Every card of a
+    wake is logged once to the release log with its class (t_a5b60f4b).
     """
     if filter_obligations(event, now=now):
         return True
-    cards = (getattr(event, "metadata", None) or {}).get(META_KEY)
+    metadata = getattr(event, "metadata", None) or {}
+    cards = metadata.get(META_KEY)
     if not cards or not isinstance(cards, list):
         return False
-    if (getattr(event, "text", None) or "") != "\n\n".join(str(c.get("text") or "") for c in cards):
-        return False
-    live = []
+    text = _FOLD_NOTE.sub("", getattr(event, "text", None) or "")
+    merged = text != "\n\n".join(str(c.get("text") or "") for c in cards)
+    session_id = str(metadata.get("gateway_session_id") or "")
+    released_at = time.time() if now is None else now
+    drops_off = release_drops_off()
+    live, rows = [], []
     for card in cards:
         try:
             status = read_status(card.get("board"), str(card.get("task_id") or ""))
         except Exception as exc:
             logger.debug("kanban wake freshness: cannot read %s (%s); keeping it",
                          card.get("task_id"), exc)
+            status = None
+        cls = _classify(card, status, session_id)
+        drop = not merged and _drops(card, cls, drops_off)
+        if drop and cls in (STALE_TERMINAL, STALE_NOTICE):
+            for k in card.get("kinds") or []:
+                log_dropped(str(card.get("task_id")), k, card.get("event_ts"), stage, status, now)
+        if not drop:
             live.append(card)
+        rows.append((card, cls, status, drop))
+    if not merged and len(live) != len(cards):
+        if live:
+            event.text = "\n\n".join(str(c.get("text") or "") for c in live)
+            event.metadata[META_KEY] = live
+    for card, cls, status, drop in rows:
+        wake_id = card.get("wake_id")
+        action = "dropped" if drop else "delivered"
+        prior = _LOGGED.get(wake_id) if wake_id else None
+        # One row per wake and outcome: a second check of the same wake writes nothing more, except that a
+        # wake logged delivered and dropped by a later check gets its drop row; the last row per wake_id is
+        # the final outcome (Prism a385ed83c073).
+        if prior == "dropped" or prior == action:
             continue
-        kinds = list(card.get("kinds") or [])
-        news = card.get("closed_news") is True and status in FINAL_STATUSES
-        if kinds and not news and all(is_stale_notice(status, k) for k in kinds):
-            for k in kinds:
-                log_dropped(str(card.get("task_id")), k, card.get("event_ts"), "dequeue",
-                            status, now)
-            continue
-        live.append(card)
-    if len(live) == len(cards):
-        return False
-    if not live:
-        return True
-    event.text = "\n\n".join(str(c.get("text") or "") for c in live)
-    event.metadata[META_KEY] = live
-    return False
+        if wake_id:
+            _remember(_LOGGED, wake_id, action)
+        memo_key = (card.get("board") or "", card.get("task_id"), card.get("delegation_id"))
+        if card.get("delegation_id"):
+            if not drop:
+                _remember(_RELEASED, memo_key, wake_id)
+            elif _RELEASED.get(memo_key) == wake_id:
+                _RELEASED.pop(memo_key, None)   # never released after all: a later wake is not redundant
+        _log_release({
+            "wake_id": wake_id, "card": card.get("task_id"), "board": card.get("board") or "default",
+            "kinds": card.get("kinds"), "delegation": card.get("delegation_id"),
+            "enqueued_at": card.get("enqueued_at"), "released_at": released_at,
+            "status_at_enqueue": card.get("status_at_enqueue"), "status_at_release": status,
+            "session_busy_at_enqueue": metadata.get(BUSY_META_KEY), "session_id": session_id or None,
+            "class": cls, "action": action, "stage": stage,
+            **({"handback_action": card["handback_action"]} if card.get("handback_action") else {}),
+            **({"fork_died": True} if card.get("fork_died") else {}),
+            **({"revises": prior} if prior else {}),
+            **({"drops_off": True} if drops_off and cls in (STALE_SUPERSEDED, REDUNDANT) else {}),
+            # Prism b2bc0ac2d618: a dropped boomerang turn is the only full copy of the child's read (the card
+            # comments carry the capped summary). Kept here, not on the card (child text stays out of comments).
+            **({"dropped_text": card.get("text")} if drop and card.get("delegation_id") else {}),
+            **({"merged": True} if merged else {})})
+    return not merged and not live
 
 
 async def drop_stale(event: Any) -> bool:

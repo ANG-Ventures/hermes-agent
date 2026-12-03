@@ -1549,6 +1549,23 @@ def _owner_notice_event(conn: Any, entry: dict) -> bool:
         return False
 
 
+def _closed_news(entry: dict) -> bool:
+    """:func:`_owner_notice_event` for a handback row (it carries the claimed ``event_id``); False when unreadable."""
+    if entry.get("event_id") is None:
+        return False
+    from hermes_cli import kanban_db as kb
+
+    try:
+        conn = _readonly(kb, entry.get("board"))
+        try:
+            return _owner_notice_event(conn, entry)
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.debug("kanban boomerang-wake: owner-notice read for %s failed: %s", entry.get("task_id"), exc)
+        return False
+
+
 def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
     """The ONE allowlisted write, signed as machine (B1), then the keyed receipt event."""
     tid, action = entry["task_id"], verdict["action"]
@@ -2650,6 +2667,11 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None) -> boo
             failure["permanent"] = _operator_home(home_sid)
             return False
         card = {"board": entry.get("board"), "task_id": entry["task_id"], "title": entry.get("title"),
+                # Prism 914ed5501793 r3: main-train's owner notice on a closed card is news, not stale at release.
+                "closed_news": await asyncio.to_thread(_closed_news, entry),
+                "delegation_id": entry.get("delegation_id"),   # t_a5b60f4b: release log + redundant check
+                "handback_action": entry.get("action"),   # Prism 914ed5501793: the release check's exemption
+                "fork_died": bool(entry.get("fork_died")),   # t_525de3f0 exception, kept at release
                 "items": [{"kind": entry.get("kind"), "trigger": "boomerang_wake_resurface",
                            "event_ts": entry.get("event_ts")}]}
         ok = await _ow.deliver_turn(runner, home, text if text is not None else str(entry.get("wake_text") or ""),
