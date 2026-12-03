@@ -206,7 +206,8 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
 
 # --- t_a5b60f4b: release log + release-time classes ---------------------------------------------
 #: One JSONL row per card of every kanban wake released to a session as a turn (or dropped at release),
-#: in ``<HERMES_HOME>/logs/kanban-wake-releases/<YYYY-MM-DD>.jsonl`` (local date of the release).
+#: in ``<HERMES_HOME>/logs/kanban-wake-releases/<YYYY-MM-DD>.jsonl`` (local date of the release). A dropped
+#: boomerang row carries the turn's full text (``dropped_text``): ``grep <delegation id>`` that folder for it.
 RELEASE_LOG_DIR = "kanban-wake-releases"
 LIVE, STALE_TERMINAL, STALE_NOTICE = "live", "stale-terminal", "stale-notice"
 STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
@@ -367,6 +368,9 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             **({"handback_action": card["handback_action"]} if card.get("handback_action") else {}),
             **({"fork_died": True} if card.get("fork_died") else {}),
             **({"revises": prior} if prior else {}),
+            # Prism b2bc0ac2d618: a dropped boomerang turn is the only full copy of the child's read (the card
+            # comments carry the capped summary). Kept here, not on the card (child text stays out of comments).
+            **({"dropped_text": card.get("text")} if drop and card.get("delegation_id") else {}),
             **({"merged": True} if merged else {})})
     return not merged and not live
 

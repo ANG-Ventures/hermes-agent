@@ -1219,8 +1219,10 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                                   max((i.get("event_ts") or 0 for i in c.get("items") or []),
                                       default=None),
                                   text if one else render_prompt([c]),
-                                  closed_news=any(_fresh.closed_card_news(i.get("kind"), i.get("payload"))
-                                                  for i in c.get("items") or []),
+                                  # Prism 914ed5501793 r3: a boomerang card says so itself (resurface).
+                                  closed_news=c.get("closed_news") is True
+                                  or any(_fresh.closed_card_news(i.get("kind"), i.get("payload"))
+                                         for i in c.get("items") or []),
                                   delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]),
                                   action=c.get("handback_action"), fork_died=bool(c.get("fork_died")))
                 for c in cards or []

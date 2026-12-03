@@ -214,3 +214,40 @@ def test_dead_fork_original_wake_survives_an_owner_action_but_not_a_terminal_car
     _done(tid)
     assert fresh.filter_event(ev2) is True
     assert [(r["class"], r["action"]) for r in _rows(env)][-1] == ("stale-terminal", "dropped")
+
+
+def test_main_train_owner_notice_on_a_done_card_is_delivered_at_release(env):
+    """Prism 914ed5501793 round 3: main-train's owner notice wakes the owner of a CLOSED card on purpose.
+    The boomerang turn (action surface) carries that classification to the release check."""
+    tid = _card(env)
+    _done(tid)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, tid, "mechanical_wake", {"by": "card-mechanical-wake", "source": "main-train",
+                                                        "episode": "main-train-owner:o/r#5:mt-1"})
+        eid = conn.execute("SELECT MAX(id) FROM task_events").fetchone()[0]
+    entry = {"task_id": tid, "board": None, "home_sid": env["owner"].session_id, "kind": "mechanical_wake",
+             "title": "pq kex", "event_ts": 1, "event_id": eid, "delegation_id": "del-mt", "action": "surface",
+             "route": {"platform": "discord", "chat_id": CHAT}}
+    assert asyncio.run(bw.resurface(env["runner"], entry, FINDING)) is True
+    ev = env["adapter"].handled[-1]
+    assert fresh.filter_event(ev) is False and ev.text == FINDING
+    (row,) = _rows(env)
+    assert (row["action"], row["status_at_release"]) == ("delivered", "done")
+
+
+def test_dropped_boomerang_turn_keeps_its_full_read_in_the_release_row(env):
+    """Prism b2bc0ac2d618: the card comments carry only the capped summary; the dropped turn's full text
+    (evidence included) stays retrievable in the release log row, keyed by the delegation."""
+    tid = _card(env)
+    _review(tid)
+    text = FINDING + "\nevidence:\n- ARM64 smoke suite never ran"
+    entry = {"task_id": tid, "board": None, "home_sid": env["owner"].session_id, "kind": "review_requested",
+             "title": "pq kex", "event_ts": 1, "delegation_id": "del-ev", "action": "surface",
+             "route": {"platform": "discord", "chat_id": CHAT}}
+    assert asyncio.run(bw.resurface(env["runner"], entry, text)) is True
+    ev = env["adapter"].handled[-1]
+    _session_acts(tid, env["owner"].session_id, at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    assert fresh.filter_event(ev) is True
+    (row,) = _rows(env)
+    assert (row["class"], row["action"], row["delegation"]) == ("stale-superseded", "dropped", "del-ev")
+    assert "ARM64 smoke suite never ran" in row["dropped_text"]
