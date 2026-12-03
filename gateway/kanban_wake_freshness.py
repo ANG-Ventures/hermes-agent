@@ -187,7 +187,7 @@ def log_dropped(task_id: str, kind: str, event_ts: Any, stage: str, status: Opti
 
 def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_ts: Any,
                text: str, closed_news: bool = False, *, delegation_id: Optional[str] = None,
-               status: Optional[str] = None) -> dict:
+               status: Optional[str] = None, action: Optional[str] = None) -> dict:
     # t_a5b60f4b: wake_id / enqueued_at / status_at_enqueue / delegation feed the release log and the
     # release-time checks (a card entry is built right before the wake is handed to the adapter).
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
@@ -195,6 +195,8 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
              "enqueued_at": time.time(), "status_at_enqueue": status}
     if delegation_id:
         entry["delegation_id"] = str(delegation_id)
+        if action is not None:   # the boomerang handback's action (Prism 914ed5501793)
+            entry["handback_action"] = str(action)
     if closed_news:   # t_28b3f37c: the wake carries an owner notice, news on a done/archived card
         entry["closed_news"] = True
     return entry
@@ -283,6 +285,11 @@ def _drops(card: dict, cls: str) -> bool:
     """Terminal and notice classes drop every wake (t_07ffc6cb, t_05badfca). Superseded and redundant
     drop a BOOMERANG wake (it carries a delegation; its read is already on the card); for every other
     wake they are logged only."""
+    if card.get("delegation_id") and card.get("handback_action") not in (None, "surface"):
+        # Prism 914ed5501793: the same exemption as the send-time guard (_deliver_one): only a surface
+        # (or a legacy row with no action) goes stale. A superseded_read, a lost-wake resurface or a write
+        # receipt is delivered on a moved card on purpose, and it is the only copy of the child's read.
+        return False
     if cls in (STALE_TERMINAL, STALE_NOTICE):
         return True
     return cls in (STALE_SUPERSEDED, REDUNDANT) and bool(card.get("delegation_id"))
@@ -329,19 +336,30 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             event.metadata[META_KEY] = live
     for card, cls, status, drop in rows:
         wake_id = card.get("wake_id")
-        if wake_id and wake_id in _LOGGED:
-            continue   # the same wake seen again by a second release check: one row per wake
+        action = "dropped" if drop else "delivered"
+        prior = _LOGGED.get(wake_id) if wake_id else None
+        # One row per wake and outcome: a second check of the same wake writes nothing more, except that a
+        # wake logged delivered and dropped by a later check gets its drop row; the last row per wake_id is
+        # the final outcome (Prism a385ed83c073).
+        if prior == "dropped" or prior == action:
+            continue
         if wake_id:
-            _remember(_LOGGED, wake_id, True)
-        if not drop and card.get("delegation_id"):
-            _remember(_RELEASED, (card.get("board") or "", card.get("task_id"), card["delegation_id"]), wake_id)
+            _remember(_LOGGED, wake_id, action)
+        memo_key = (card.get("board") or "", card.get("task_id"), card.get("delegation_id"))
+        if card.get("delegation_id"):
+            if not drop:
+                _remember(_RELEASED, memo_key, wake_id)
+            elif _RELEASED.get(memo_key) == wake_id:
+                _RELEASED.pop(memo_key, None)   # never released after all: a later wake is not redundant
         _log_release({
             "wake_id": wake_id, "card": card.get("task_id"), "board": card.get("board") or "default",
             "kinds": card.get("kinds"), "delegation": card.get("delegation_id"),
             "enqueued_at": card.get("enqueued_at"), "released_at": released_at,
             "status_at_enqueue": card.get("status_at_enqueue"), "status_at_release": status,
             "session_busy_at_enqueue": metadata.get(BUSY_META_KEY), "session_id": session_id or None,
-            "class": cls, "action": "dropped" if drop else "delivered", "stage": stage,
+            "class": cls, "action": action, "stage": stage,
+            **({"handback_action": card["handback_action"]} if card.get("handback_action") else {}),
+            **({"revises": prior} if prior else {}),
             **({"merged": True} if merged else {})})
     return not merged and not live
 

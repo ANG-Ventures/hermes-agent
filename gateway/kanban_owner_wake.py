@@ -1221,7 +1221,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                                   text if one else render_prompt([c]),
                                   closed_news=any(_fresh.closed_card_news(i.get("kind"), i.get("payload"))
                                                   for i in c.get("items") or []),
-                                  delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]))
+                                  delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]),
+                                  action=c.get("handback_action"))
                 for c in cards or []
             ],
         },

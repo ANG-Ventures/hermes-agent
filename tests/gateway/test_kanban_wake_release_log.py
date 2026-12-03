@@ -159,3 +159,36 @@ def test_merged_human_text_is_never_dropped_but_logged(env):
     assert fresh.filter_event(ev) is False
     (row,) = _rows(env)
     assert (row["class"], row["action"], row.get("merged")) == ("stale-terminal", "delivered", True)
+
+
+def test_wake_logged_delivered_then_dropped_by_a_later_check_gets_its_drop_row(env):
+    """Prism a385ed83c073: a wake that passed one release check and went stale before a later one ends
+    with a drop row (the last row per wake_id is the outcome), and its delegation is not memoised as
+    released, so a later wake of the same delegation is not called redundant."""
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid, delegation="del-p1")
+    assert fresh.filter_event(ev, stage="admit") is False
+    _done(tid)
+    assert fresh.filter_event(ev, stage="dequeue") is True
+    assert fresh.filter_event(ev, stage="dequeue") is True, "a third check writes nothing more"
+    rows = _rows(env)
+    assert [(r["class"], r["action"]) for r in rows] == [("live", "delivered"), ("stale-terminal", "dropped")]
+    assert rows[1]["wake_id"] == rows[0]["wake_id"] and rows[1]["revises"] == "delivered"
+    assert ("", tid, "del-p1") not in fresh._RELEASED
+
+
+def test_non_surface_boomerang_handback_is_not_dropped_at_release(env):
+    """Prism 914ed5501793: a superseded_read (or a lost-wake resurface) handback is sent on a moved card on
+    purpose; the release check logs its class and delivers it, like the send-time guard."""
+    tid = _card(env)
+    _review(tid)
+    entry = {"task_id": tid, "board": None, "home_sid": env["owner"].session_id, "kind": "review_requested",
+             "title": "pq kex", "event_ts": 1, "delegation_id": "del-sr", "action": bw.SUPERSEDED_READ,
+             "route": {"platform": "discord", "chat_id": CHAT}}
+    assert asyncio.run(bw.resurface(env["runner"], entry, FINDING)) is True
+    ev = env["adapter"].handled[-1]
+    _done(tid)
+    assert fresh.filter_event(ev) is False and ev.text == FINDING
+    (row,) = _rows(env)
+    assert (row["class"], row["action"], row["handback_action"]) == ("stale-terminal", "delivered", "superseded_read")
