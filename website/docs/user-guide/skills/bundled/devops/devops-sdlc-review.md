@@ -96,8 +96,10 @@ the record. `battery` is optional (CI owns
 suites); when given it must be a nonempty string. `head_sha` is the reviewed PR head
 (7-40 hex) or `n/a: <reason>` for a card with no PR. To APPROVE a PR card, call
 `kanban_complete(metadata={"head_sha": "<reviewed head>"})`: that writes the
-APPROVE record card-sourced land requests need (without it they refuse with
-NO_REVIEW_OF_RECORD). The required lens list lives
+card's APPROVE record at that head. No card-sourced land request reads it any
+more: since the retired lander (hermes-agent#635) no card writes a land
+request, and `kanban_terminal_pending.land_intent` always returns None. The
+required lens list lives
 in `hermes_cli/kanban_review_schema.py`. Approval is unaffected by this gate.
 
 ### Lens variation for ad-hoc review fan-outs
