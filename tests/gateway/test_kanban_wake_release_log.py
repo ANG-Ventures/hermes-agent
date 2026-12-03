@@ -192,3 +192,25 @@ def test_non_surface_boomerang_handback_is_not_dropped_at_release(env):
     assert fresh.filter_event(ev) is False and ev.text == FINDING
     (row,) = _rows(env)
     assert (row["class"], row["action"], row["handback_action"]) == ("stale-terminal", "delivered", "superseded_read")
+
+
+def test_dead_fork_original_wake_survives_an_owner_action_but_not_a_terminal_card(env):
+    """Prism 914ed5501793 round 2: a review child died (context_length_exceeded); _fail queues its
+    ORIGINAL wake with no action and fork_died. The owner's session comments while the wake waits: the
+    wake is still delivered (the turn is still owed). Once the card is done it is dropped as terminal."""
+    tid = _card(env)
+    _review(tid)
+    entry = {"task_id": tid, "board": None, "home_sid": env["owner"].session_id, "kind": "review_requested",
+             "title": "pq kex", "event_ts": 1, "delegation_id": "del-dead", "action": None, "fork_died": True,
+             "route": {"platform": "discord", "chat_id": CHAT}}
+    assert asyncio.run(bw.resurface(env["runner"], entry, "original wake text")) is True
+    ev = env["adapter"].handled[-1]
+    _session_acts(tid, env["owner"].session_id, at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    assert fresh.filter_event(ev) is False and ev.text == "original wake text"
+    (row,) = _rows(env)
+    assert (row["class"], row["action"], row.get("fork_died")) == ("stale-superseded", "delivered", True)
+    assert asyncio.run(bw.resurface(env["runner"], dict(entry, delegation_id="del-dead2"), "again")) is True
+    ev2 = env["adapter"].handled[-1]
+    _done(tid)
+    assert fresh.filter_event(ev2) is True
+    assert [(r["class"], r["action"]) for r in _rows(env)][-1] == ("stale-terminal", "dropped")

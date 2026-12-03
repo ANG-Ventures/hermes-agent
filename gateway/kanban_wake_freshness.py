@@ -187,7 +187,7 @@ def log_dropped(task_id: str, kind: str, event_ts: Any, stage: str, status: Opti
 
 def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_ts: Any,
                text: str, closed_news: bool = False, *, delegation_id: Optional[str] = None,
-               status: Optional[str] = None, action: Optional[str] = None) -> dict:
+               status: Optional[str] = None, action: Optional[str] = None, fork_died: bool = False) -> dict:
     # t_a5b60f4b: wake_id / enqueued_at / status_at_enqueue / delegation feed the release log and the
     # release-time checks (a card entry is built right before the wake is handed to the adapter).
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
@@ -197,6 +197,8 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
         entry["delegation_id"] = str(delegation_id)
         if action is not None:   # the boomerang handback's action (Prism 914ed5501793)
             entry["handback_action"] = str(action)
+        if fork_died:   # a dead fork's original wake: the owner-comment rule does not apply (t_525de3f0)
+            entry["fork_died"] = True
     if closed_news:   # t_28b3f37c: the wake carries an owner notice, news on a done/archived card
         entry["closed_news"] = True
     return entry
@@ -292,6 +294,10 @@ def _drops(card: dict, cls: str) -> bool:
         return False
     if cls in (STALE_TERMINAL, STALE_NOTICE):
         return True
+    if cls == STALE_SUPERSEDED and card.get("fork_died"):
+        # Prism 914ed5501793 (round 2): the child died before handling the wake, so the home session
+        # still owes that turn; an owner action after enqueue does not cover it (send-time t_525de3f0).
+        return False
     return cls in (STALE_SUPERSEDED, REDUNDANT) and bool(card.get("delegation_id"))
 
 
@@ -359,6 +365,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             "session_busy_at_enqueue": metadata.get(BUSY_META_KEY), "session_id": session_id or None,
             "class": cls, "action": action, "stage": stage,
             **({"handback_action": card["handback_action"]} if card.get("handback_action") else {}),
+            **({"fork_died": True} if card.get("fork_died") else {}),
             **({"revises": prior} if prior else {}),
             **({"merged": True} if merged else {})})
     return not merged and not live

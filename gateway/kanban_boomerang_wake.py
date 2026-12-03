@@ -2652,6 +2652,7 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None) -> boo
         card = {"board": entry.get("board"), "task_id": entry["task_id"], "title": entry.get("title"),
                 "delegation_id": entry.get("delegation_id"),   # t_a5b60f4b: release log + redundant check
                 "handback_action": entry.get("action"),   # Prism 914ed5501793: the release check's exemption
+                "fork_died": bool(entry.get("fork_died")),   # t_525de3f0 exception, kept at release
                 "items": [{"kind": entry.get("kind"), "trigger": "boomerang_wake_resurface",
                            "event_ts": entry.get("event_ts")}]}
         ok = await _ow.deliver_turn(runner, home, text if text is not None else str(entry.get("wake_text") or ""),
