@@ -241,17 +241,46 @@ def _log_release(row: dict) -> None:
                 row.get("wake_id"), row.get("delegation"))
 
 
-def _session_acted(board: Optional[str], task_id: str, session_id: str, since: float) -> bool:
-    """True when the target session wrote to the card (comment, approve, complete, ...) after ``since``."""
-    from hermes_cli import kanban_db as kb
+#: Off switch, read per release (no restart): while this file exists under the fleet root, the two
+#: release-only drop classes (stale-superseded, redundant) are log-only. Rows keep their class.
+DROPS_OFF = ("state", "kanban-wake-release-drops-off")
+#: A deciding action by the home session (Apollo 2026-12-03 05:26 on t_a5b60f4b). A plain comment is
+#: not one: it shows neither a decision nor that the session read the wake.
+_DECIDING_KINDS = ("completed", "archived", "changes_requested", "sendback")
 
+
+def release_drops_off() -> bool:
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        return get_default_hermes_root().joinpath(*DROPS_OFF).exists()
+    except Exception as exc:
+        logger.debug("kanban wake freshness: drops-off switch unreadable (%s); drops stay on", exc)
+        return False
+
+
+def _session_acted(board: Optional[str], task_id: str, session_id: str, since: float) -> bool:
+    """True when the target session took a DECIDING action on the card after ``since``: complete,
+    archive, request-changes / sendback, or an operator APPROVE stamp (a comment carrying an APPROVE
+    review_coverage record). A plain comment does not count."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_close_on_guard import is_operator_approve_stamp
+
+    marks = ",".join("?" * len(_DECIDING_KINDS))
     conn = kb.connect_readonly(board=board or None)
     try:
-        row = conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND actor_session_id = ? "
-                           "AND created_at > ? LIMIT 1", (task_id, session_id, since)).fetchone()
+        if conn.execute(f"SELECT 1 FROM task_events WHERE task_id = ? AND actor_session_id = ? AND created_at > ? "
+                        f"AND kind IN ({marks}) LIMIT 1", (task_id, session_id, since, *_DECIDING_KINDS)).fetchone():
+            return True
+        # An approve stamp is a `commented` event; its comment row is written in the same txn and second.
+        stamps = conn.execute(
+            "SELECT c.author, c.body FROM task_comments c WHERE c.task_id = ? AND c.created_at > ? "
+            "AND c.body LIKE '%review_coverage%' AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = c.task_id "
+            "AND e.kind = 'commented' AND e.actor_session_id = ? AND e.created_at = c.created_at)",
+            (task_id, since, session_id)).fetchall()
     finally:
         conn.close()
-    return row is not None
+    return any(is_operator_approve_stamp(a, b) for a, b in stamps)
 
 
 def _remember(memo: dict, key: Any, value: Any) -> None:
@@ -284,10 +313,10 @@ def _classify(card: dict, status: Optional[str], session_id: str) -> str:
     return LIVE
 
 
-def _drops(card: dict, cls: str) -> bool:
+def _drops(card: dict, cls: str, drops_off: bool = False) -> bool:
     """Terminal and notice classes drop every wake (t_07ffc6cb, t_05badfca). Superseded and redundant
     drop a BOOMERANG wake (it carries a delegation; its read is already on the card); for every other
-    wake they are logged only."""
+    wake, and for every wake while the :data:`DROPS_OFF` switch is set, they are logged only."""
     if card.get("delegation_id") and card.get("handback_action") not in (None, "surface"):
         # Prism 914ed5501793: the same exemption as the send-time guard (_deliver_one): only a surface
         # (or a legacy row with no action) goes stale. A superseded_read, a lost-wake resurface or a write
@@ -299,7 +328,7 @@ def _drops(card: dict, cls: str) -> bool:
         # Prism 914ed5501793 (round 2): the child died before handling the wake, so the home session
         # still owes that turn; an owner action after enqueue does not cover it (send-time t_525de3f0).
         return False
-    return cls in (STALE_SUPERSEDED, REDUNDANT) and bool(card.get("delegation_id"))
+    return cls in (STALE_SUPERSEDED, REDUNDANT) and bool(card.get("delegation_id")) and not drops_off
 
 
 def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "dequeue") -> bool:
@@ -321,6 +350,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
     merged = text != "\n\n".join(str(c.get("text") or "") for c in cards)
     session_id = str(metadata.get("gateway_session_id") or "")
     released_at = time.time() if now is None else now
+    drops_off = release_drops_off()
     live, rows = [], []
     for card in cards:
         try:
@@ -330,7 +360,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
                          card.get("task_id"), exc)
             status = None
         cls = _classify(card, status, session_id)
-        drop = not merged and _drops(card, cls)
+        drop = not merged and _drops(card, cls, drops_off)
         if drop and cls in (STALE_TERMINAL, STALE_NOTICE):
             for k in card.get("kinds") or []:
                 log_dropped(str(card.get("task_id")), k, card.get("event_ts"), stage, status, now)
@@ -368,6 +398,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             **({"handback_action": card["handback_action"]} if card.get("handback_action") else {}),
             **({"fork_died": True} if card.get("fork_died") else {}),
             **({"revises": prior} if prior else {}),
+            **({"drops_off": True} if drops_off and cls in (STALE_SUPERSEDED, REDUNDANT) else {}),
             # Prism b2bc0ac2d618: a dropped boomerang turn is the only full copy of the child's read (the card
             # comments carry the capped summary). Kept here, not on the card (child text stays out of comments).
             **({"dropped_text": card.get("text")} if drop and card.get("delegation_id") else {}),

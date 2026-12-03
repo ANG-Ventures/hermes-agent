@@ -51,6 +51,23 @@ def _session_acts(tid, session_id, kind="commented", at=None):
                      "WHERE id = (SELECT MAX(id) FROM task_events)", (session_id,))
 
 
+STAMP = ("apollo manual: APPROVE @ fe42b8e\nreview_coverage: {\"verdict\": \"APPROVE\", \"head_sha\": \"%s\", "
+         "\"pr\": \"o/r#1\", \"reviewer\": \"apollo\", \"by\": \"apollo/operator\"}" % ("f" * 40))
+
+
+def _session_approves(tid, session_id, at):
+    """operator_approve's stamp: a comment carrying an APPROVE review_coverage record, plus its
+    `commented` event from the operator's session, both at ``at``."""
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'default', ?, ?)",
+                     (tid, STAMP, at))
+    _session_acts(tid, session_id, at=at)
+
+
+def _enq(ev):
+    return int(ev.metadata[fresh.META_KEY][0]["enqueued_at"])
+
+
 def _done(tid):
     with kb.connect_closing() as conn, kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
@@ -90,21 +107,98 @@ def test_replay_t_2474d68d_wake_released_after_card_done_is_dropped(env):
 
 
 def test_replay_mid_turn_superseded_wake_dropped_while_card_still_in_review(env):
-    """The 02:54 -> 02:58 window: the operator's session acted on the card after the wake was queued."""
+    """The 02:54 -> 02:58 window: the operator's session APPROVED the card after the wake was queued."""
     tid = _card(env)
     _review(tid)
     ev = _surface(env, tid)
-    _session_acts(tid, env["owner"].session_id, at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    _session_approves(tid, env["owner"].session_id, at=_enq(ev) + 5)
     assert fresh.filter_event(ev, stage="dequeue") is True
     (row,) = _rows(env)
     assert (row["class"], row["action"], row["status_at_release"]) == ("stale-superseded", "dropped", "review")
+
+
+def test_plain_comment_by_the_session_leaves_the_wake_live(env):
+    """Apollo 05:26: a plain comment is not a decision (on 12-03 a clock-correction comment on t_2474d68d
+    landed seconds before the reader surfaced). The wake is delivered, class live."""
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)
+    _session_acts(tid, env["owner"].session_id, kind="commented", at=_enq(ev) + 5)
+    assert fresh.filter_event(ev) is False and ev.text == FINDING
+    (row,) = _rows(env)
+    assert (row["class"], row["action"]) == ("live", "delivered")
+
+
+@pytest.mark.parametrize("kind", ["completed", "archived", "changes_requested", "sendback"])
+def test_deciding_action_by_the_session_drops_the_wake(env, kind):
+    tid = _card(env)
+    _review(tid)                                   # card status left at review: the class is the action's
+    ev = _surface(env, tid)
+    _session_acts(tid, env["owner"].session_id, kind=kind, at=_enq(ev) + 5)
+    assert fresh.filter_event(ev) is True
+    (row,) = _rows(env)
+    assert (row["class"], row["action"]) == ("stale-superseded", "dropped")
+
+
+def test_approve_stamp_by_another_session_or_before_enqueue_does_not_supersede(env):
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)
+    _session_approves(tid, "some-other-session", at=_enq(ev) + 5)
+    _session_approves(tid, env["owner"].session_id, at=_enq(ev) - 5)
+    assert fresh.filter_event(ev) is False
+    assert [(r["class"], r["action"]) for r in _rows(env)] == [("live", "delivered")]
+
+
+def _drops_off(on):
+    from hermes_constants import get_default_hermes_root
+
+    flag = get_default_hermes_root().joinpath(*fresh.DROPS_OFF)
+    if on:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.touch()
+    else:
+        flag.unlink(missing_ok=True)
+
+
+def test_off_switch_makes_superseded_and_redundant_log_only_read_per_release(env):
+    """Apollo 05:26 (b): the switch file is read at each release, no restart; rows keep their class."""
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid, delegation="del-off")
+    _session_approves(tid, env["owner"].session_id, at=_enq(ev) + 5)
+    _drops_off(True)
+    assert fresh.filter_event(ev) is False and ev.text == FINDING       # superseded: delivered
+    again = _surface(env, tid, delegation="del-off")
+    assert fresh.filter_event(again) is False                          # redundant: delivered
+    rows = _rows(env)
+    assert [(r["class"], r["action"], r.get("drops_off")) for r in rows] == [
+        ("stale-superseded", "delivered", True), ("redundant", "delivered", True)]
+    _drops_off(False)                                                  # switch back, same process
+    third = _surface(env, tid, delegation="del-off")
+    assert fresh.filter_event(third) is True
+    assert (_rows(env)[-1]["class"], _rows(env)[-1]["action"]) == ("redundant", "dropped")
+
+
+def test_off_switch_leaves_terminal_drops_alone(env):
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)
+    _done(tid)
+    _drops_off(True)
+    try:
+        assert fresh.filter_event(ev) is True
+    finally:
+        _drops_off(False)
+    (row,) = _rows(env)
+    assert (row["class"], row["action"], row.get("drops_off")) == ("stale-terminal", "dropped", None)
 
 
 def test_live_boomerang_wake_is_delivered_and_logged_once(env):
     tid = _card(env)
     _review(tid)
     ev = _surface(env, tid)
-    _session_acts(tid, "some-other-session", at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    _session_approves(tid, "some-other-session", at=_enq(ev) + 5)
     assert fresh.filter_event(ev, stage="admit") is False and ev.text == FINDING
     assert fresh.filter_event(ev, stage="dequeue") is False, "a second check of the same wake"
     (row,) = _rows(env)
@@ -128,7 +222,7 @@ def test_non_boomerang_wake_acted_on_is_logged_but_still_delivered(env):
     card = {"board": None, "task_id": tid, "title": "t", "items": [{"kind": "review_requested", "trigger": "review_requested", "event_ts": 1}]}
     assert asyncio.run(_deliver(env, entry, card)) is True
     ev = env["adapter"].handled[-1]
-    _session_acts(tid, env["owner"].session_id, at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    _session_approves(tid, env["owner"].session_id, at=_enq(ev) + 5)
     assert fresh.filter_event(ev) is False
     (row,) = _rows(env)
     assert (row["class"], row["action"], row["delegation"]) == ("stale-superseded", "delivered", None)
@@ -205,7 +299,7 @@ def test_dead_fork_original_wake_survives_an_owner_action_but_not_a_terminal_car
              "route": {"platform": "discord", "chat_id": CHAT}}
     assert asyncio.run(bw.resurface(env["runner"], entry, "original wake text")) is True
     ev = env["adapter"].handled[-1]
-    _session_acts(tid, env["owner"].session_id, at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    _session_approves(tid, env["owner"].session_id, at=_enq(ev) + 5)
     assert fresh.filter_event(ev) is False and ev.text == "original wake text"
     (row,) = _rows(env)
     assert (row["class"], row["action"], row.get("fork_died")) == ("stale-superseded", "delivered", True)
@@ -246,7 +340,7 @@ def test_dropped_boomerang_turn_keeps_its_full_read_in_the_release_row(env):
              "route": {"platform": "discord", "chat_id": CHAT}}
     assert asyncio.run(bw.resurface(env["runner"], entry, text)) is True
     ev = env["adapter"].handled[-1]
-    _session_acts(tid, env["owner"].session_id, at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    _session_approves(tid, env["owner"].session_id, at=_enq(ev) + 5)
     assert fresh.filter_event(ev) is True
     (row,) = _rows(env)
     assert (row["class"], row["action"], row["delegation"]) == ("stale-superseded", "dropped", "del-ev")
