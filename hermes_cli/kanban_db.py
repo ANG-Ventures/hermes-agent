@@ -5985,16 +5985,17 @@ def body_repos(body: Optional[str]) -> set[str]:
 
 def _factory_first_cfg() -> tuple[bool, set[str]]:
     try:
-        value, _source = _kanban_review_setting("factory_first", None)
+        ff_cfg, _source = _kanban_review_setting("factory_first", None)
     except Exception:
         return False, set()  # unreadable config never blocks a mint
-    if isinstance(value, bool):
-        value = {"enabled": value}
-    if not isinstance(value, dict) or not value.get("enabled", True):
+    if isinstance(ff_cfg, bool):
+        ff_cfg = {"enabled": ff_cfg}
+    # ``ff_cfg`` (not ``value``): the config-key scanner treats ``value.get`` as a top-level kanban.* read.
+    if not isinstance(ff_cfg, dict) or not ff_cfg.get("enabled", True):
         return False, set()
     # A board-home override that only flips ``enabled`` back on keeps the default repo list (Prism 9e3827c2bb3b).
-    if "repos" in value:
-        repos = value["repos"]
+    if "repos" in ff_cfg:
+        repos = ff_cfg["repos"]
     else:
         from hermes_cli.config_defaults import DEFAULT_CONFIG
 
