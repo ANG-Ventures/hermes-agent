@@ -5960,7 +5960,9 @@ def check_mint_moratorium(created_by: Optional[str], creator_task_id: Optional[s
 # ({enabled, repos}); escape ``factory-fallback: <reason>`` in the body. Exempt: worker follow-ups
 # (``creator_task_id`` set: the minting run's own card) and ``main-red:`` / ``main-tip red:`` titles.
 _FACTORY_REPO_LINE_RE = re.compile(r"^[ \t>*_`-]*repos?[*_`]*[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
-_FACTORY_REPO_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# Not preceded by a path character, so the later segments of ``~/Projects/x`` or ``owner/repo/tree/main``
+# are not read as more repos (Prism 5e91bc1f002f).
+_FACTORY_REPO_TOKEN_RE = re.compile(r"(?<![\w.~/-])[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _FACTORY_FALLBACK_RE = re.compile(r"^[ \t>*_`-]*factory-fallback:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 FACTORY_FALLBACK_MIN_CHARS = 10
 FACTORY_EXEMPT_TITLE_PREFIXES = ("main-red:", "main-tip red:")
@@ -5986,12 +5988,18 @@ def _factory_first_cfg() -> tuple[bool, set[str]]:
         value, _source = _kanban_review_setting("factory_first", None)
     except Exception:
         return False, set()  # unreadable config never blocks a mint
+    if isinstance(value, bool):
+        value = {"enabled": value}
     if not isinstance(value, dict) or not value.get("enabled", True):
         return False, set()
-    repos = value.get("repos") or []
-    if isinstance(repos, str):
-        repos = [repos]
-    return True, {str(r).strip().lower() for r in repos if str(r).strip()}
+    # A board-home override that only flips ``enabled`` back on keeps the default repo list (Prism 9e3827c2bb3b).
+    if "repos" in value:
+        repos = value["repos"]
+    else:
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+        repos = DEFAULT_CONFIG["kanban"]["factory_first"]["repos"]
+    return True, {str(r).strip().lower() for r in repos or [] if str(r).strip()}
 
 
 def check_factory_first(title: Optional[str], body: Optional[str], creator_task_id: Optional[str] = None) -> None:
@@ -6006,7 +6014,7 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
     repos = body_repos(body)
     if not repos or not repos <= factory:
         return
-    if any(len(m.group(1)) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
+    if any(len(m.group(1).strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
         return
     raise FactoryFirstError(
         "factory first: %s is a factory repo; file this as a Linear issue in team FAC (skill factory-spec), not a "

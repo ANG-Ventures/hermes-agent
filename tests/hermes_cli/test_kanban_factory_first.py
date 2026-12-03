@@ -100,3 +100,36 @@ def test_worker_follow_up_and_main_red_exempt(kanban_home):
                               creator_task_id=parent)
         assert kb.create_task(conn, title="main-red: fleet-ops-scripts pytest", body=FOS, created_by="apollo")
         assert kb.create_task(conn, title="main-tip red: fos-ci", body=FOS, created_by="apollo")
+
+
+@pytest.mark.parametrize("body", [
+    "Repo: ANG-Ventures/fleet-ops-scripts (~/Projects/fleet-ops-scripts)\n",
+    "Repo: ANG-Ventures/fleet-ops-scripts at /home/ace/src/fleet-ops-scripts\n",
+    "Repo: https://github.com/ANG-Ventures/fleet-ops-scripts/tree/main\n",
+])
+def test_checkout_path_on_repo_line_is_not_a_second_repo(kanban_home, body):
+    """Prism 5e91bc1f002f: a local path after the repo is not counted as another repo."""
+    assert kb.body_repos(body) == {"ang-ventures/fleet-ops-scripts"}
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title="x", body=body, created_by="apollo")
+
+
+@pytest.mark.parametrize("cfg", [
+    "kanban:\n  factory_first:\n    enabled: true\n",
+    "kanban:\n  factory_first: true\n",
+])
+def test_switch_back_on_without_repos_uses_default_repos(kanban_home, cfg):
+    """Prism 9e3827c2bb3b: re-enabling with no repos key keeps the default list, not an empty one."""
+    (kanban_home / "config.yaml").write_text(cfg)
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title="x", body=FOS, created_by="apollo")
+
+
+def test_crlf_does_not_pad_short_fallback(kanban_home):
+    """Prism 3e929f4b20fa: a trailing CR is not counted toward the 10-char minimum."""
+    body = (FOS + "\nfactory-fallback: urgent   \r\n").replace("\n", "\r\n")
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title="x", body=body, created_by="apollo")
