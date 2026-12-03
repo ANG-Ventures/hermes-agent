@@ -2021,3 +2021,14 @@ def test_staged_carry_refuses_when_ignored_files_changed_during_the_copy(kanban_
         kwh.carry_clones(_host(), str(ws), clones, kanban_home / "fleet", runner=runner, reservation="r-test",
                          staged=staged)
     assert cloned == []
+
+
+def test_sub_vps_ssh_need_records_vps_ssh_not_fleet_ssh():
+    """t_8fce12b1: hermes-home#15416 split the sub VPS logins into the Studio-only `vps-ssh` capability; a card the
+    studio_needs sniff places for `ssh sub-vps-3` records that capability, not the pool-served `fleet-ssh`."""
+    from hermes_cli import kanban_studio_capability as ksc
+    from hermes_cli import kanban_worker_pool as kwp
+    assert ksc.NEED_CAPS["sub_ssh"] == "vps-ssh"
+    rec = ksc.justify(rule=kwp.STUDIO_NEEDS_RULE, affinity={}, body="ssh sub-vps-3 'uptime'", skills=(),
+                      assignee="alpha", cmap=_cmap())
+    assert rec == {"capability": "vps-ssh", "source": "body", "evidence": "sub_ssh", "kind": "capability"}, rec
