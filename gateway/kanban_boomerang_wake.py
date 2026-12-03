@@ -2650,6 +2650,7 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None) -> boo
             failure["permanent"] = _operator_home(home_sid)
             return False
         card = {"board": entry.get("board"), "task_id": entry["task_id"], "title": entry.get("title"),
+                "delegation_id": entry.get("delegation_id"),   # t_a5b60f4b: release log + redundant check
                 "items": [{"kind": entry.get("kind"), "trigger": "boomerang_wake_resurface",
                            "event_ts": entry.get("event_ts")}]}
         ok = await _ow.deliver_turn(runner, home, text if text is not None else str(entry.get("wake_text") or ""),

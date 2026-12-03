@@ -1,0 +1,161 @@
+"""t_a5b60f4b: every kanban/boomerang wake released to a session is logged with a class, and a
+boomerang wake queued behind a busy turn is re-checked when it is released.
+
+Replay of t_2474d68d (board default, 2026-12-03 PST): the review reader surfaced at 02:54:03 while
+the operator's session was mid-turn on the card; the wake waited in the busy queue; the operator
+approved (02:58:38) and completed the card (03:02:57) inside that turn; at about 03:03 the wake was
+released as a NEW turn asking for a ruling on a done card. The release-time check
+(``kanban_wake_freshness.filter_event``) did nothing for it, because the boomerang turn's text is the
+child's finding while the card entry carried the owner-wake prompt, and the check only acts when the
+two are equal.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from gateway import kanban_boomerang_wake as bw
+from gateway import kanban_wake_freshness as fresh
+from hermes_cli import kanban_db as kb
+
+from tests.gateway.test_kanban_owner_wake import CHAT, _card, env  # noqa: F401
+
+@pytest.fixture(autouse=True)
+def _fresh_memo():
+    fresh._RELEASED.clear()
+    fresh._LOGGED.clear()
+    yield
+    fresh._RELEASED.clear()
+    fresh._LOGGED.clear()
+
+
+FINDING = ("[boomerang-wake] child surfaced t_x (own_repo_review_human, fork, 590s): PR CI ran 29 of 93 "
+           "suite tests; operator ruling needed before any approve")
+
+
+def _review(tid):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'review', assignee = 'human:apollo' WHERE id = ?", (tid,))
+        kb._append_event(conn, tid, "review_requested", {"reviewer": "human:apollo"})
+
+
+def _session_acts(tid, session_id, kind="commented", at=None):
+    """A board write by the operator's session: the row carries its actor_session_id."""
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, tid, kind, {"author": "default"})
+        if at is not None:
+            conn.execute("UPDATE task_events SET created_at = ? WHERE id = (SELECT MAX(id) FROM task_events)", (at,))
+        conn.execute("UPDATE task_events SET actor_profile = 'default', actor_session_id = ? "
+                     "WHERE id = (SELECT MAX(id) FROM task_events)", (session_id,))
+
+
+def _done(tid):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
+        kb._append_event(conn, tid, "completed", {"summary": "merged"})
+
+
+def _surface(env, tid, delegation="del-20261203-024409-0097"):
+    """The real send path of a surfaced read: resurface -> deliver_turn -> adapter.handle_message."""
+    entry = {"task_id": tid, "board": None, "home_sid": env["owner"].session_id, "kind": "review_requested",
+             "title": "pq kex", "event_ts": 1, "delegation_id": delegation,
+             "route": {"platform": "discord", "chat_id": CHAT}}
+    assert asyncio.run(bw.resurface(env["runner"], entry, FINDING)) is True
+    return env["adapter"].handled[-1]
+
+
+def _rows(env):
+    root = fresh.release_log_dir()
+    return [json.loads(line) for p in sorted(root.glob("*.jsonl")) for line in p.read_text().splitlines()]
+
+
+def test_replay_t_2474d68d_wake_released_after_card_done_is_dropped(env):
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)                       # 02:54:03 queued behind the operator's turn
+    sid = env["owner"].session_id
+    _session_acts(tid, sid)                       # 02:58:38 approve comment
+    _done(tid)                                    # 03:02:57 completed
+    assert fresh.filter_event(ev, stage="dequeue") is True, "a wake about a done card is not a turn"
+    rows = _rows(env)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["class"] == "stale-terminal" and row["action"] == "dropped"
+    assert row["card"] == tid and row["delegation"] == "del-20261203-024409-0097"
+    assert row["status_at_enqueue"] == "review" and row["status_at_release"] == "done"
+    assert row["enqueued_at"] and row["released_at"] >= row["enqueued_at"] and row["wake_id"]
+    assert row["session_busy_at_enqueue"] is False
+
+
+def test_replay_mid_turn_superseded_wake_dropped_while_card_still_in_review(env):
+    """The 02:54 -> 02:58 window: the operator's session acted on the card after the wake was queued."""
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)
+    _session_acts(tid, env["owner"].session_id, at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    assert fresh.filter_event(ev, stage="dequeue") is True
+    (row,) = _rows(env)
+    assert (row["class"], row["action"], row["status_at_release"]) == ("stale-superseded", "dropped", "review")
+
+
+def test_live_boomerang_wake_is_delivered_and_logged_once(env):
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)
+    _session_acts(tid, "some-other-session", at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    assert fresh.filter_event(ev, stage="admit") is False and ev.text == FINDING
+    assert fresh.filter_event(ev, stage="dequeue") is False, "a second check of the same wake"
+    (row,) = _rows(env)
+    assert (row["class"], row["action"], row["stage"]) == ("live", "delivered", "admit")
+
+
+def test_second_wake_of_the_same_delegation_is_redundant(env):
+    tid = _card(env)
+    _review(tid)
+    first = _surface(env, tid, delegation="del-r")
+    assert fresh.filter_event(first) is False
+    again = _surface(env, tid, delegation="del-r")
+    assert fresh.filter_event(again) is True
+    assert [(r["class"], r["action"]) for r in _rows(env)] == [("live", "delivered"), ("redundant", "dropped")]
+
+
+def test_non_boomerang_wake_acted_on_is_logged_but_still_delivered(env):
+    tid = _card(env)
+    _review(tid)
+    entry = env["owner"]
+    card = {"board": None, "task_id": tid, "title": "t", "items": [{"kind": "review_requested", "trigger": "review_requested", "event_ts": 1}]}
+    assert asyncio.run(_deliver(env, entry, card)) is True
+    ev = env["adapter"].handled[-1]
+    _session_acts(tid, env["owner"].session_id, at=int(ev.metadata[fresh.META_KEY][0]["enqueued_at"]) + 5)
+    assert fresh.filter_event(ev) is False
+    (row,) = _rows(env)
+    assert (row["class"], row["action"], row["delegation"]) == ("stale-superseded", "delivered", None)
+
+
+async def _deliver(env, entry, card):
+    from gateway import kanban_owner_wake as ow
+
+    return await ow.deliver_turn(env["runner"], entry, ow.render_prompt([card]), [card])
+
+
+def test_folded_wake_is_still_rechecked(env):
+    """run_busy._coalesce_card_wake appends a fold note; that is not a merged human message."""
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)
+    ev.text += "\n\n[2 earlier notices for this card folded into this one]"
+    _done(tid)
+    assert fresh.filter_event(ev) is True
+
+
+def test_merged_human_text_is_never_dropped_but_logged(env):
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)
+    ev.text += "\nAce: also check the relay"
+    _done(tid)
+    assert fresh.filter_event(ev) is False
+    (row,) = _rows(env)
+    assert (row["class"], row["action"], row.get("merged")) == ("stale-terminal", "delivered", True)

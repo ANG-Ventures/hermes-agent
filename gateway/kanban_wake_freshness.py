@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
@@ -185,52 +186,164 @@ def log_dropped(task_id: str, kind: str, event_ts: Any, stage: str, status: Opti
 
 
 def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_ts: Any,
-               text: str, closed_news: bool = False) -> dict:
+               text: str, closed_news: bool = False, *, delegation_id: Optional[str] = None,
+               status: Optional[str] = None) -> dict:
+    # t_a5b60f4b: wake_id / enqueued_at / status_at_enqueue / delegation feed the release log and the
+    # release-time checks (a card entry is built right before the wake is handed to the adapter).
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
-             "event_ts": event_ts, "text": text}
+             "event_ts": event_ts, "text": text, "wake_id": uuid.uuid4().hex[:12],
+             "enqueued_at": time.time(), "status_at_enqueue": status}
+    if delegation_id:
+        entry["delegation_id"] = str(delegation_id)
     if closed_news:   # t_28b3f37c: the wake carries an owner notice, news on a done/archived card
         entry["closed_news"] = True
     return entry
 
 
-def filter_event(event: Any, *, now: Optional[float] = None) -> bool:
-    """Re-check a wake event's cards at dequeue. Returns True to DROP the event.
+# --- t_a5b60f4b: release log + release-time classes ---------------------------------------------
+#: One JSONL row per card of every kanban wake released to a session as a turn (or dropped at release),
+#: in ``<HERMES_HOME>/logs/kanban-wake-releases/<YYYY-MM-DD>.jsonl`` (local date of the release).
+RELEASE_LOG_DIR = "kanban-wake-releases"
+LIVE, STALE_TERMINAL, STALE_NOTICE = "live", "stale-terminal", "stale-notice"
+STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
+BUSY_META_KEY = "kanban_wake_busy_at_enqueue"
+#: The note busy-queue coalescing appends to a folded card wake (run_busy._coalesce_card_wake).
+_FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card folded into this one\]\Z")
+# (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
+_RELEASED: dict = {}
+_LOGGED: dict = {}
+_MEMO_MAX = 4096
+
+
+def release_log_dir():
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home() / "logs" / RELEASE_LOG_DIR
+
+
+def _log_release(row: dict) -> None:
+    """Append one row; best-effort (a failed write logs and never blocks the wake)."""
+    try:
+        root = release_log_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        day = time.strftime("%Y-%m-%d", time.localtime(row.get("released_at") or time.time()))
+        with open(root / f"{day}.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception as exc:
+        logger.warning("kanban wake release log not written (%s): %s", row.get("card"), exc)
+    logger.info("kanban_wake_release card=%s class=%s action=%s stage=%s wake=%s delegation=%s",
+                row.get("card"), row.get("class"), row.get("action"), row.get("stage"),
+                row.get("wake_id"), row.get("delegation"))
+
+
+def _session_acted(board: Optional[str], task_id: str, session_id: str, since: float) -> bool:
+    """True when the target session wrote to the card (comment, approve, complete, ...) after ``since``."""
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect_readonly(board=board or None)
+    try:
+        row = conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND actor_session_id = ? "
+                           "AND created_at > ? LIMIT 1", (task_id, session_id, since)).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+
+def _remember(memo: dict, key: Any, value: Any) -> None:
+    if len(memo) >= _MEMO_MAX:
+        for old in list(memo)[: _MEMO_MAX // 2]:
+            memo.pop(old, None)
+    memo[key] = value
+
+
+def _classify(card: dict, status: Optional[str], session_id: str) -> str:
+    """The release class of one card of a wake (t_a5b60f4b). ``status`` None = unread (live)."""
+    if status is None:
+        return LIVE
+    kinds = list(card.get("kinds") or [])
+    news = card.get("closed_news") is True and status in FINAL_STATUSES
+    if kinds and not news and all(is_stale_notice(status, k) for k in kinds):
+        return STALE_TERMINAL if all(is_stale(status, k) for k in kinds) else STALE_NOTICE
+    did = card.get("delegation_id")
+    if did:
+        prior = _RELEASED.get((card.get("board") or "", card.get("task_id"), did))
+        if prior is not None and prior != card.get("wake_id"):
+            return REDUNDANT
+    since = card.get("enqueued_at")
+    if session_id and since is not None:
+        try:
+            if _session_acted(card.get("board"), str(card.get("task_id") or ""), session_id, float(since)):
+                return STALE_SUPERSEDED
+        except Exception as exc:
+            logger.debug("kanban wake freshness: acted read for %s failed (%s)", card.get("task_id"), exc)
+    return LIVE
+
+
+def _drops(card: dict, cls: str) -> bool:
+    """Terminal and notice classes drop every wake (t_07ffc6cb, t_05badfca). Superseded and redundant
+    drop a BOOMERANG wake (it carries a delegation; its read is already on the card); for every other
+    wake they are logged only."""
+    if cls in (STALE_TERMINAL, STALE_NOTICE):
+        return True
+    return cls in (STALE_SUPERSEDED, REDUNDANT) and bool(card.get("delegation_id"))
+
+
+def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "dequeue") -> bool:
+    """Re-check a wake event's cards at release. Returns True to DROP the event.
 
     Narrows ``event.text`` to the cards that are still live when only some went
     stale. Leaves the event alone when it carries no card metadata or when its
-    text no longer equals the rendered cards (a human message merged into it).
+    text no longer equals the rendered cards (a human message merged into it);
+    a busy-queue fold note at the end does not count as a merge. Every card of a
+    wake is logged once to the release log with its class (t_a5b60f4b).
     """
     if filter_obligations(event, now=now):
         return True
-    cards = (getattr(event, "metadata", None) or {}).get(META_KEY)
+    metadata = getattr(event, "metadata", None) or {}
+    cards = metadata.get(META_KEY)
     if not cards or not isinstance(cards, list):
         return False
-    if (getattr(event, "text", None) or "") != "\n\n".join(str(c.get("text") or "") for c in cards):
-        return False
-    live = []
+    text = _FOLD_NOTE.sub("", getattr(event, "text", None) or "")
+    merged = text != "\n\n".join(str(c.get("text") or "") for c in cards)
+    session_id = str(metadata.get("gateway_session_id") or "")
+    released_at = time.time() if now is None else now
+    live, rows = [], []
     for card in cards:
         try:
             status = read_status(card.get("board"), str(card.get("task_id") or ""))
         except Exception as exc:
             logger.debug("kanban wake freshness: cannot read %s (%s); keeping it",
                          card.get("task_id"), exc)
+            status = None
+        cls = _classify(card, status, session_id)
+        drop = not merged and _drops(card, cls)
+        if drop and cls in (STALE_TERMINAL, STALE_NOTICE):
+            for k in card.get("kinds") or []:
+                log_dropped(str(card.get("task_id")), k, card.get("event_ts"), stage, status, now)
+        if not drop:
             live.append(card)
-            continue
-        kinds = list(card.get("kinds") or [])
-        news = card.get("closed_news") is True and status in FINAL_STATUSES
-        if kinds and not news and all(is_stale_notice(status, k) for k in kinds):
-            for k in kinds:
-                log_dropped(str(card.get("task_id")), k, card.get("event_ts"), "dequeue",
-                            status, now)
-            continue
-        live.append(card)
-    if len(live) == len(cards):
-        return False
-    if not live:
-        return True
-    event.text = "\n\n".join(str(c.get("text") or "") for c in live)
-    event.metadata[META_KEY] = live
-    return False
+        rows.append((card, cls, status, drop))
+    if not merged and len(live) != len(cards):
+        if live:
+            event.text = "\n\n".join(str(c.get("text") or "") for c in live)
+            event.metadata[META_KEY] = live
+    for card, cls, status, drop in rows:
+        wake_id = card.get("wake_id")
+        if wake_id and wake_id in _LOGGED:
+            continue   # the same wake seen again by a second release check: one row per wake
+        if wake_id:
+            _remember(_LOGGED, wake_id, True)
+        if not drop and card.get("delegation_id"):
+            _remember(_RELEASED, (card.get("board") or "", card.get("task_id"), card["delegation_id"]), wake_id)
+        _log_release({
+            "wake_id": wake_id, "card": card.get("task_id"), "board": card.get("board") or "default",
+            "kinds": card.get("kinds"), "delegation": card.get("delegation_id"),
+            "enqueued_at": card.get("enqueued_at"), "released_at": released_at,
+            "status_at_enqueue": card.get("status_at_enqueue"), "status_at_release": status,
+            "session_busy_at_enqueue": metadata.get(BUSY_META_KEY), "session_id": session_id or None,
+            "class": cls, "action": "dropped" if drop else "delivered", "stage": stage,
+            **({"merged": True} if merged else {})})
+    return not merged and not live
 
 
 async def drop_stale(event: Any) -> bool:

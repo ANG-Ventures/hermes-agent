@@ -1168,6 +1168,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
 
     Returns the adapter's admission receipt (``event._gateway_accepted is True``): False when the
     turn was not taken, e.g. a busy session whose queue is at ``_BUSY_QUEUE_MAX_PENDING``."""
+    import asyncio
+
     from gateway.platforms.base import MessageEvent, MessageType
     from gateway.wake_kind import KANBAN, kanban_wake_sub, single_card, wake_meta
 
@@ -1176,6 +1178,18 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
     if adapter is None:
         raise RuntimeError(f"no live adapter for {getattr(source.platform, 'value', source.platform)}")
     _items = [i for c in cards or [] for i in c.get("items") or []]
+    # t_a5b60f4b: the release log records the card's status and whether the session was mid-turn here.
+    statuses: dict = {}
+    for c in cards or []:
+        try:
+            statuses[c["task_id"]] = await asyncio.to_thread(_fresh.read_status, c.get("board"), c["task_id"])
+        except Exception:
+            statuses[c["task_id"]] = None
+    try:
+        busy = runner._running_agents.get(entry.session_key) is not None  # noqa: SLF001
+    except Exception:
+        busy = None
+    one = len(cards or []) == 1
     event = MessageEvent(
         text=text,
         message_type=MessageType.TEXT,
@@ -1195,15 +1209,19 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
             # verified compression lineage and still drops it after a /new
             # (_resolve_async_delegation_session; Prism P1).
             "gateway_session_id": entry.session_id,
-            # Re-checked when a busy session dequeues the turn (t_07ffc6cb).
+            _fresh.BUSY_META_KEY: busy,
+            # Re-checked when a busy session dequeues the turn (t_07ffc6cb). t_a5b60f4b: a one-card turn's
+            # entry carries the turn's own text (a boomerang turn is the child's finding, not render_prompt);
+            # the re-check acts only when the event text equals its cards' text.
             _fresh.META_KEY: [
                 _fresh.card_entry(c.get("board"), c["task_id"],
                                   [i.get("kind") for i in c.get("items") or []],
                                   max((i.get("event_ts") or 0 for i in c.get("items") or []),
                                       default=None),
-                                  render_prompt([c]),
+                                  text if one else render_prompt([c]),
                                   closed_news=any(_fresh.closed_card_news(i.get("kind"), i.get("payload"))
-                                                  for i in c.get("items") or []))
+                                                  for i in c.get("items") or []),
+                                  delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]))
                 for c in cards or []
             ],
         },
