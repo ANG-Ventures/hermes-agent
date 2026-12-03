@@ -186,6 +186,8 @@ cd "$REPO_ROOT"
 echo "▶ pre-compiling bytecode cache"
 "$PYTHON" -m compileall -q -j 0 -- $(git ls-files '*.py') >/dev/null 2>&1 || true
 
+bash "$SCRIPT_DIR/persist_git_alternates.sh" "$REPO_ROOT"
+
 echo "▶ launching test runner"
 exec env -i \
   PATH="$PATH" \
