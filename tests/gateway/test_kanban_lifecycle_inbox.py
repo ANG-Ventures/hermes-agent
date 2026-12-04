@@ -97,7 +97,7 @@ SEND_BACK = {"reason": "SEND-BACK, one round", "reviewer": "human:apollo",
 
 
 def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None, mode="notify+wake", then=(),
-          run_meta=None):
+          run_meta=None, ready_child=False):
     """A card homed in ``home`` with a subscriber row on "apollo-chat" and one ``kind`` event, then
     the ``then`` events ``(kind, payload, actor)`` in order (all claimed by the same tick). ``run_meta``:
     the first event rides an ended run carrying that ``task_runs.metadata``."""
@@ -118,6 +118,11 @@ def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None,
                 conn.execute("UPDATE task_events SET actor_session_id=? WHERE id=(SELECT max(id) FROM task_events "
                              "WHERE task_id=?)", (a, task_id))
                 conn.commit()
+        if ready_child:   # a child gated only on this card, which is now done: ready to arm
+            kb.create_task(conn, boomerang_wake=False, title="gated child", assignee="daedalus",
+                           session_id=home, parents=[task_id])
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (task_id,))
+            conn.commit()
         return task_id
     finally:
         conn.close()
@@ -478,3 +483,34 @@ def test_dispatcher_run_ids_reads_the_run_marker(env, monkeypatch):
         assert ns.is_home_actor(evs[0], SESSION_A, ns.dispatcher_run_ids(conn, evs)) is False
     finally:
         conn.close()
+
+
+# Prism 318321aaa910 (round 3): a send-back the board records as machine-written (``operator_kind: machine``,
+# a merge-pass soft gate run from the home's terminal) carries the home's stamp but is a route: delivered.
+def test_machine_send_back_stamped_with_home_is_delivered(env, monkeypatch):
+    payload = {**SEND_BACK, "operator": "merge-pass: prism soft gate", "operator_kind": "machine"}
+    _, adapter, calls = _tick(env, monkeypatch, main=False, payload=payload, actor=SESSION_A)
+    assert [c["op"] for c in calls] == ["record", "ack"]
+    assert adapter.sent == [] and len(adapter.handled) == 1
+
+
+def test_human_operator_send_back_stamped_with_home_is_still_suppressed(env, monkeypatch):
+    payload = {**SEND_BACK, "operator": "apollo: one round", "operator_kind": "human"}
+    _, adapter, calls = _tick(env, monkeypatch, main=False, payload=payload, actor=SESSION_A)
+    assert calls == [] and adapter.sent == [] and adapter.handled == []
+
+
+# Prism 2b14404c2794 (round 3): the home's own close that leaves a gated child ready keeps the wake (the child
+# id and "arm or dispatch" are new to the home); the close's inbox item stays out.
+def test_home_close_that_readies_a_child_still_wakes_without_inbox(env, monkeypatch):
+    done = {"summary": "closed by the operator", "result_len": 0}
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind="completed", payload=done, actor=SESSION_A,
+                              ready_child=True)
+    assert calls == [] and adapter.sent == []
+    assert len(adapter.handled) == 1
+    conn = kbc.connect()
+    try:
+        child = [t for t in kb.list_tasks(conn) if t.title == "gated child"][0]
+    finally:
+        conn.close()
+    assert child.id in str(adapter.handled[0].text)

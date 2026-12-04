@@ -2332,6 +2332,7 @@ class GatewayKanbanWatchersMixin:
                                         _ev.id for _ev in _home_cand
                                         if _ns.is_home_actor(_ev, _home_sid, _disp_runs)
                                     }
+                                    _home_noise: set = set()   # wake_noise ids set by the home-echo rule
                                     for _ev in events:
                                         if _ev.kind != "changes_requested":
                                             continue
@@ -2385,6 +2386,7 @@ class GatewayKanbanWatchersMixin:
                                             # its receipt already and never wakes.
                                             if _ev.id in _home_echo and _ev.id not in suppressed:
                                                 wake_noise[_ev.id] = _ns.REASON_OWN_ECHO
+                                                _home_noise.add(_ev.id)
                                                 continue
                                             if _s5 and _ns.is_auto_route(_ev, _suppress_cfg):
                                                 wake_noise[_ev.id] = _ns.REASON_AUTO_ROUTE
@@ -2435,6 +2437,11 @@ class GatewayKanbanWatchersMixin:
                                                 _kids = []
                                             if _kids:
                                                 ready_state[_ev.id] = _kids
+                                                # t_68aa9e4a (Prism 2b14404c2794): the home's own close
+                                                # that made children ready still wakes, for the children
+                                                # ("arm or dispatch"); its inbox item stays out.
+                                                if _ev.id in _home_noise:
+                                                    wake_noise.pop(_ev.id, None)
                                     # Boomerang v2 P3b (spec §5.5): events whose wake a
                                     # boomerang-wake child takes instead. AFTER the suppressor;
                                     # only while the stop file is absent (read every tick).

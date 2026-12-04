@@ -180,6 +180,12 @@ def is_home_actor(event: Any, home_session_id: Optional[str],
     actor = _s(get("actor_session_id"))
     if not (actor and actor == _s(home_session_id) and _s(get("kind")) in HOME_DECISION_KINDS):
         return False
+    # Prism 318321aaa910: a send-back the board records as machine-written (request_changes
+    # ``operator_kind: machine``, e.g. a merge-pass soft gate run from the home terminal) is a route,
+    # not the home's decision.
+    payload = get("payload")
+    if isinstance(payload, dict) and _s(payload.get("operator_kind")) == "machine":
+        return False
     return get("run_id") not in set(dispatcher_runs)
 
 
