@@ -62,6 +62,7 @@ def _stage(origin: Path, home: Path, *extra: str) -> tuple[subprocess.CompletedP
     return result, frames[0]
 
 
+@pytest.mark.slow_test(180, reason="Three real install.ps1 -Stage repository runs under PowerShell 5.1; Windows-only job measured file wall p95 65s, past 60s in 2 of 29 main runs")
 def test_rerun_parks_local_work_and_pins_only_branch_commits(tmp_path):
     origin = tmp_path / "origin"
     origin.mkdir()

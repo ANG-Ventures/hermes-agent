@@ -12,6 +12,7 @@ import pytest
 INSTALLER = Path(__file__).resolve().parents[3] / "scripts" / "install.ps1"
 
 
+@pytest.mark.slow_test(180, reason="Three real install.ps1 stages incl. the PortableGit download+extract; Windows-only job measured file wall p95 73s, max 81s, past 60s in 3 of 29 main runs")
 @pytest.mark.platforms("windows")
 def test_stage_processes_restore_pinned_git_and_never_fall_back(tmp_path):
     powershell = shutil.which("powershell.exe")
