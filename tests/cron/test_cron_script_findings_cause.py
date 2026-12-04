@@ -123,3 +123,12 @@ def test_same_finding_with_the_same_stderr_tail_is_a_repeat():
 def test_no_marker_with_stderr_keeps_byte_equality():
     err = "Script exited with code 2\nstderr:\nCANNOT-ASSESS: VPN tunnel is not up\nstdout:\nx: ok"
     assert failure_key(err) == err
+
+
+def test_long_findings_do_not_push_the_stderr_tail_out_of_the_incident_signature():
+    # Prism 3fdd9cca7a72: the incident signature reads only the first 200 normalised chars
+    out = "Script exited with code 1\nstdout:\nFINDINGS: " + "x" * 200
+    a, b = (_with_stderr(out, f"KeyError: {k}") for k in "ab")
+    assert failure_key(a) != failure_key(b)
+    assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
+    assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], _with_stderr(out, "  keyerror: A "))

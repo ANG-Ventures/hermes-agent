@@ -89,10 +89,11 @@ def _stderr_tail_fingerprint(error: str) -> Optional[str]:
 def failure_key(error: Optional[str]) -> Optional[str]:
     """What "the same error" compares: exit line + findings (+ a fingerprint of stderr's last line,
     so a new crash beside an unchanged finding is a new error, t_7597d9ad) when the script printed
-    FINDINGS, else the error unchanged (byte equality, as before)."""
+    FINDINGS, else the error unchanged (byte equality, as before). The fingerprint goes before the
+    findings: the incident signature reads only a bounded prefix, and long findings would push it out."""
     found = script_findings(error)
     if found is None:
         return error
-    key = f"{error.splitlines()[0]}\n{found}"
     tail = _stderr_tail_fingerprint(error)
-    return f"{key}\nstderr-tail:{tail}" if tail else key
+    mid = f"stderr-tail:{tail}\n" if tail else ""
+    return f"{error.splitlines()[0]}\n{mid}{found}"
