@@ -365,3 +365,148 @@ def test_operator_own_echo_predicate():
     assert ns.is_operator_own_echo({**ev, "kind": "completed"}, OP_HOME, "default") is False
     for kind in ("archived", "changes_requested", "review_requested"):
         assert ns.is_operator_own_echo({**ev, "kind": kind}, OP_HOME, "default") is True
+
+
+# --- t_0b3f66c2: display.kanban_own_echo_muted_chats ------------------------
+
+
+def _display_cfg(**display):
+    path = get_hermes_home() / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = (yaml.safe_load(path.read_text()) if path.exists() else {}) or {}
+    cfg.setdefault("display", {}).update(display)
+    path.write_text(yaml.safe_dump(cfg))
+    _cfg()  # invalidate the config cache
+
+
+_COVERAGE = json.dumps({"lenses": {"contract": "done", "execution": "done", "cross-vendor": "done", "mutation": "done"},
+                        "findings": 1, "items": ["rebase onto main"], "review_minutes": 1,
+                        "batch_id": "n/a: test", "head_sha": "n/a: test"})
+
+
+def _sendback(conn, *, actor_sid, actor_profile):
+    """A card in review (worker handback), then a send-back by ``actor_sid``."""
+    tid = _card(conn)
+    kb.claim_task(conn, tid)
+    run_id = kb.get_task(conn, tid).current_run_id
+    with kb.mutation_actor(session_ids=["20261204_000001_worker"], profile="worker", surface="worker"):
+        assert kb.request_review(conn, tid, summary="PR open", reviewer="argus", expected_run_id=run_id) is True
+    kbn.claim_unseen_events_for_sub(conn, task_id=tid, platform="discord", chat_id=CHAT, kinds=["review_requested"])
+    with kb.mutation_actor(session_ids=[actor_sid], profile=actor_profile, surface="gateway"):
+        assert kb.claim_review_task(conn, tid) is not None
+        review_run = kb.get_task(conn, tid).current_run_id
+        ok, _err = kb.request_changes(conn, tid, reason="Operator send-back: rebase. PUSH.",
+                                      expected_run_id=review_run, coverage=_COVERAGE)
+        assert ok, _err
+    return tid
+
+
+def _sendback_lines(adapter):
+    return [m for m in adapter.sent if "review requested changes" in m["text"]]
+
+
+def test_own_sendback_line_posts_without_the_setting(board, monkeypatch):
+    """Baseline (the 2026-12-04 #logs echo): the wake is withheld, the line still posts."""
+    conn = kbc.connect()
+    try:
+        tid = _sendback(conn, actor_sid=HOME_SID, actor_profile="default")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    assert len(_sendback_lines(adapter)) == 1, adapter.sent
+    assert adapter.handled == []
+
+
+def test_own_sendback_line_is_muted_in_a_listed_chat(board, monkeypatch):
+    _display_cfg(kanban_own_echo_muted_chats=[CHAT])
+    conn = kbc.connect()
+    try:
+        tid = _sendback(conn, actor_sid=HOME_SID, actor_profile="default")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    assert _sendback_lines(adapter) == [], adapter.sent
+    assert adapter.sent == [] and adapter.handled == []
+    conn = kbc.connect()
+    try:
+        receipts = [r for r in _events(conn, tid, ns.EVENT_KIND) if r.payload["path"] == "notifier"]
+        assert len(receipts) == 1 and receipts[0].payload["reason"] == ns.REASON_OWN_ECHO
+        _, unseen = kbn.unseen_events_for_sub(conn, task_id=tid, platform="discord", chat_id=CHAT,
+                                              kinds=["changes_requested"])
+        assert unseen == []
+    finally:
+        conn.close()
+
+
+
+def test_own_sendback_is_silent_when_the_muted_chat_is_also_the_lifecycle_channel(board, monkeypatch):
+    """Prism 2a2c4c89aa93: #logs is both the operator's chat and kanban.lifecycle_channel.
+    The suppressed path must not re-post the tagged line into the same muted chat."""
+    _cfg(lifecycle_channel=f"discord:{CHAT}", lifecycle_digest_seconds=0)
+    _display_cfg(kanban_own_echo_muted_chats=[CHAT])
+    conn = kbc.connect()
+    try:
+        tid = _sendback(conn, actor_sid=HOME_SID, actor_profile="default")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    assert _sendback_lines(adapter) == [], adapter.sent
+    conn = kbc.connect()
+    try:
+        receipts = [r for r in _events(conn, tid, ns.EVENT_KIND) if r.payload["path"] == "notifier"]
+        assert len(receipts) == 1 and receipts[0].payload["reason"] == ns.REASON_OWN_ECHO
+    finally:
+        conn.close()
+
+
+def test_muted_own_sendback_still_goes_tagged_to_a_different_lifecycle_channel(board, monkeypatch):
+    _cfg(lifecycle_channel="discord:chat-log", lifecycle_digest_seconds=0)
+    _display_cfg(kanban_own_echo_muted_chats=[CHAT])
+    conn = kbc.connect()
+    try:
+        _sendback(conn, actor_sid=HOME_SID, actor_profile="default")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    lines = _sendback_lines(adapter)
+    assert [m["chat_id"] for m in lines] == ["chat-log"], adapter.sent
+    assert "suppressed:" + ns.REASON_OWN_ECHO in lines[0]["text"]
+
+def test_someone_elses_sendback_still_posts_in_a_listed_chat(board, monkeypatch):
+    _display_cfg(kanban_own_echo_muted_chats=[CHAT])
+    conn = kbc.connect()
+    try:
+        _sendback(conn, actor_sid="20261204_000002_reviewer", actor_profile="argus")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    assert len(_sendback_lines(adapter)) == 1, adapter.sent
+
+
+def test_own_sendback_line_posts_in_an_unlisted_chat(board, monkeypatch):
+    _display_cfg(kanban_own_echo_muted_chats=["some-other-chat"])
+    conn = kbc.connect()
+    try:
+        _sendback(conn, actor_sid=HOME_SID, actor_profile="default")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    assert len(_sendback_lines(adapter)) == 1, adapter.sent
+
+
+def test_own_echo_line_muted_predicate():
+    ev = {"id": 7, "kind": "changes_requested", "actor_session_id": HOME_SID}
+    assert ns.own_echo_line_muted(ev, HOME_SID, (), CHAT, {CHAT}) is True
+    assert ns.own_echo_line_muted(ev, HOME_SID, (), CHAT, set()) is False          # unset: unchanged
+    assert ns.own_echo_line_muted(ev, HOME_SID, (), "elsewhere", {CHAT}) is False
+    assert ns.own_echo_line_muted({**ev, "actor_session_id": "x"}, HOME_SID, (), CHAT, {CHAT}) is False
+    assert ns.own_echo_line_muted({**ev, "actor_session_id": "x"}, HOME_SID, {7}, CHAT, {CHAT}) is True
+    assert ns.own_echo_line_muted({**ev, "kind": "blocked"}, HOME_SID, (), CHAT, {CHAT}) is False
+    assert ns.own_echo_muted_chats({}) == frozenset()
+    assert ns.own_echo_muted_chats({"display": {"kanban_own_echo_muted_chats": [123, "abc"]}}) == {"123", "abc"}
