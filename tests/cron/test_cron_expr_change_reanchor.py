@@ -231,6 +231,31 @@ def test_parked_instant_under_current_expr_is_not_reanchored(home, parked):
     assert stored["next_run_expr"] == "40 */2 * * *"
 
 
+def test_quota_hold_planned_after_unscanned_edit_is_kept(home, monkeypatch):
+    """Prism 07d1cea44d0f: mark_job_run computes the successor from the edited expr; a quota hold
+    that coalesces onto a legal occurrence (no quota_hold_cron_expr) must not be re-anchored
+    back into the closed window by a stale stamp."""
+    from cron.jobs import create_job, get_due_jobs, get_job, mark_job_run
+
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 6, 0, tzinfo=LA))
+    job = create_job(prompt="x", schedule="0 7 * * *", name="daily")
+    assert get_due_jobs() == []
+    assert get_job(job["id"])["next_run_expr"] == "0 7 * * *"
+    _set_expr(job["id"], "0 9 * * *")
+    at_0855 = lambda: datetime(2026, 12, 3, 8, 55, tzinfo=LA)  # noqa: E731
+    monkeypatch.setattr("cron.jobs._hermes_now", at_0855)
+    monkeypatch.setattr("cron.quota_hold._hermes_now", at_0855)  # the hold window's clock
+    assert mark_job_run(job["id"], False, "quota 429", quota_hold_seconds=7200)
+    held = get_job(job["id"])["next_run_at"]
+    assert datetime.fromisoformat(held) == datetime(2026, 12, 4, 9, 0, tzinfo=LA)
+
+    assert get_due_jobs() == []
+    stored = get_job(job["id"])
+    assert stored["next_run_at"] == held
+    assert stored["next_run_expr"] == "0 9 * * *"
+
+
 def test_stamp_is_a_runtime_field():
     from cron import runtime_state
 

@@ -5281,6 +5281,9 @@ def _advance_after_run(job: Dict[str, Any], now: str) -> None:
     if kind == "interval":
         next_slot = _next_interval_slot(job["schedule"], fire_at, datetime.fromisoformat(now), tick)
     job["next_run_at"] = next_slot or compute_next_run(job["schedule"], now)
+    # Successor computed from the current expr: stamp it BEFORE plan_hold/plan_retry park it
+    # (Prism 07d1cea44d0f), or the next scan re-anchors past a held slot.
+    _stamp_next_run_expr(job)
     if job["next_run_at"] is not None:
         if job.get("state") != "paused":
             job["state"] = "scheduled"
@@ -5694,6 +5697,7 @@ def advance_next_runs(job_ids) -> int:
             if new_next and new_next != job.get("next_run_at"):
                 _record_interval_fire(job, now_dt, tick=True)
                 job["next_run_at"] = new_next
+                _stamp_next_run_expr(job)
                 advanced += 1
         if advanced:
             save_jobs(jobs)
@@ -5781,6 +5785,7 @@ def claim_job_for_fire(
                 nxt = compute_next_run(job["schedule"], now.isoformat())
                 if nxt:
                     job["next_run_at"] = nxt
+                    _stamp_next_run_expr(job)
                     save_jobs(jobs)
             return False
         if watermark:
@@ -5790,6 +5795,7 @@ def claim_job_for_fire(
             nxt = compute_next_run(job["schedule"], watermark) if recurring else None
             if nxt:
                 job["next_run_at"] = nxt
+                _stamp_next_run_expr(job)
                 save_jobs(jobs)
             return False
         was_enabled = job.get("enabled", True)
@@ -5805,6 +5811,7 @@ def claim_job_for_fire(
             if nxt:
                 _record_interval_fire(job, now)
                 job["next_run_at"] = nxt
+                _stamp_next_run_expr(job)
         save_jobs(jobs)
         if force:
             _journal_toggled(was_enabled, job, reason="forced run")
