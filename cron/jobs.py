@@ -4600,6 +4600,17 @@ def _apply_schedule_update(updated: Dict[str, Any], updates: Dict[str, Any], job
     if updated.get("state") != "paused":
         updated["next_run_at"] = _next_run_or_reject_past_oneshot(
             updated_schedule, updated.get("name", job_id), updated_schedule, "update ")
+        _stamp_next_run_expr(updated)
+
+
+def _stamp_next_run_expr(record: Dict[str, Any]) -> None:
+    """Record the cron expr a next_run_at was just computed from, so the due scan's expr-change
+    guard (_reanchor_changed_cron_expr) does not re-anchor past that fresh slot (Prism
+    b423c60e6753). Only callers that compute the slot from the current schedule stamp; a
+    definition-only reload keeps the old stamp and is re-anchored by the scan."""
+    schedule = record.get("schedule") or {}
+    if schedule.get("kind") == "cron" and schedule.get("expr") and record.get("next_run_at"):
+        record[NEXT_RUN_EXPR_KEY] = schedule["expr"]
 
 
 def _fill_missing_next_run(updated: Dict[str, Any]) -> None:
@@ -4618,6 +4629,7 @@ def _fill_missing_next_run(updated: Dict[str, Any]) -> None:
             f"Requested one-shot time {run_at} is in the past "
             f"(grace window: {ONESHOT_GRACE_SECONDS}s) and cannot be scheduled.")
     updated["next_run_at"] = next_run
+    _stamp_next_run_expr(updated)
 
 
 def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -4815,13 +4827,19 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
         raise ValueError(
             f"Cannot resume: one-shot time {run_at} is in the past "
             f"(grace window: {ONESHOT_GRACE_SECONDS}s) and will never fire.")
-    return update_job(job["id"], {
+    updates = {
         "enabled": True,
         "state": "scheduled",
         "paused_at": None,
         "paused_reason": None,
         "next_run_at": next_run_at,
-    })
+    }
+    if next_run_at != stored_next:  # recomputed from the current schedule, not the kept slot
+        fresh = {"schedule": job["schedule"], "next_run_at": next_run_at}
+        _stamp_next_run_expr(fresh)
+        if NEXT_RUN_EXPR_KEY in fresh:
+            updates[NEXT_RUN_EXPR_KEY] = fresh[NEXT_RUN_EXPR_KEY]
+    return update_job(job["id"], updates)
 
 
 def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[Dict[str, Any]]:

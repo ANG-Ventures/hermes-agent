@@ -130,6 +130,38 @@ def test_unstamped_record_on_lattice_adopts_stamp(home):
     assert stored["next_run_expr"] == "40 */2 * * *"
 
 
+def test_update_job_schedule_edit_keeps_its_first_new_slot(home, monkeypatch):
+    """`update_job` computes next_run_at from the NEW expr, so it stamps that expr too: an edit
+    whose first new slot comes due before the next scan must fire it, not re-anchor past it
+    (Prism b423c60e6753)."""
+    from cron.jobs import get_due_jobs, get_job, update_job
+
+    jid = _job_on_three_day_expr()
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 20, 39, 50, tzinfo=LA))
+    update_job(jid, {"schedule": "40 */2 * * *"})
+    stored = get_job(jid)
+    assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 3, 20, 40, tzinfo=LA)
+    assert stored["next_run_expr"] == "40 */2 * * *"
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 20, 40, 5, tzinfo=LA))
+
+    assert [j["id"] for j in get_due_jobs()] == [jid]
+
+
+def test_resume_after_paused_expr_change_stamps_the_recomputed_slot(home):
+    from cron.jobs import get_job, pause_job, resume_job
+
+    jid = _job_on_three_day_expr()
+    pause_job(jid, "test")
+    _set_expr(jid, "40 */2 * * *")
+    resume_job(jid)
+
+    stored = get_job(jid)
+    assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 3, 20, 40, tzinfo=LA)
+    assert stored["next_run_expr"] == "40 */2 * * *"
+
+
 def test_stamp_is_a_runtime_field():
     from cron import runtime_state
 
