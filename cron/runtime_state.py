@@ -88,6 +88,7 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #                                                                last_delivery_queued
 #   cron/monitor.py check_monitor                                monitor_state
 #   cron/shutdown_replay.py mark_replay_pending / consume_replay_markers  replay_pending
+#   due scan (_reanchor_changed_cron_expr)                       next_run_expr
 #   note_fire_forward_failure                                    last_fire_error
 # ``repeat.completed`` is the one nested key: ``repeat.times`` is definition, ``completed`` is
 # bumped on every recurring run. ``state``/``enabled``/``paused_*`` stay definitions: they are
@@ -100,7 +101,7 @@ RUNTIME_FIELDS = frozenset({
     "preflight_alerted", "restart_requeue", "restart_requeue_count", "interval_fire_at",
     "interval_fire_tick",
     "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "monitor_state",
-    "replay_pending",
+    "replay_pending", "next_run_expr",
 })
 REPEAT_COMPLETED = "repeat.completed"
 

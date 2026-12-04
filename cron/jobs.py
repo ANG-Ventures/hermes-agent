@@ -4600,6 +4600,17 @@ def _apply_schedule_update(updated: Dict[str, Any], updates: Dict[str, Any], job
     if updated.get("state") != "paused":
         updated["next_run_at"] = _next_run_or_reject_past_oneshot(
             updated_schedule, updated.get("name", job_id), updated_schedule, "update ")
+        _stamp_next_run_expr(updated)
+
+
+def _stamp_next_run_expr(record: Dict[str, Any]) -> None:
+    """Record the cron expr a next_run_at was just computed from, so the due scan's expr-change
+    guard (_reanchor_changed_cron_expr) does not re-anchor past that fresh slot (Prism
+    b423c60e6753). Only callers that compute the slot from the current schedule stamp; a
+    definition-only reload keeps the old stamp and is re-anchored by the scan."""
+    schedule = record.get("schedule") or {}
+    if schedule.get("kind") == "cron" and schedule.get("expr") and record.get("next_run_at"):
+        record[NEXT_RUN_EXPR_KEY] = schedule["expr"]
 
 
 def _fill_missing_next_run(updated: Dict[str, Any]) -> None:
@@ -4618,6 +4629,7 @@ def _fill_missing_next_run(updated: Dict[str, Any]) -> None:
             f"Requested one-shot time {run_at} is in the past "
             f"(grace window: {ONESHOT_GRACE_SECONDS}s) and cannot be scheduled.")
     updated["next_run_at"] = next_run
+    _stamp_next_run_expr(updated)
 
 
 def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -4798,11 +4810,12 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
         return None
     stored_next = job.get("next_run_at")
     stored_dt = _parse_aware(stored_next) if stored_next else None
-    if (
+    kept_elapsed = (
         job["schedule"].get("kind") in {"cron", "interval"}
         and stored_dt is not None
         and _instant_at_or_before(stored_dt, _hermes_now())
-    ):
+    )
+    if kept_elapsed:
         next_run_at = stored_next
         logger.info(
             "Job '%s' resumed with occurrence %s that elapsed while paused kept due; the next "
@@ -4815,13 +4828,21 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
         raise ValueError(
             f"Cannot resume: one-shot time {run_at} is in the past "
             f"(grace window: {ONESHOT_GRACE_SECONDS}s) and will never fire.")
-    return update_job(job["id"], {
+    updates = {
         "enabled": True,
         "state": "scheduled",
         "paused_at": None,
         "paused_reason": None,
         "next_run_at": next_run_at,
-    })
+    }
+    # Stamp whenever the slot was recomputed, even if it equals the stored one (Prism
+    # f2c55d45349b); only the kept elapsed slot keeps the stamp of the expr that computed it.
+    if not kept_elapsed:
+        fresh = {"schedule": job["schedule"], "next_run_at": next_run_at}
+        _stamp_next_run_expr(fresh)
+        if NEXT_RUN_EXPR_KEY in fresh:
+            updates[NEXT_RUN_EXPR_KEY] = fresh[NEXT_RUN_EXPR_KEY]
+    return update_job(job["id"], updates)
 
 
 def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -5260,6 +5281,9 @@ def _advance_after_run(job: Dict[str, Any], now: str) -> None:
     if kind == "interval":
         next_slot = _next_interval_slot(job["schedule"], fire_at, datetime.fromisoformat(now), tick)
     job["next_run_at"] = next_slot or compute_next_run(job["schedule"], now)
+    # Successor computed from the current expr: stamp it BEFORE plan_hold/plan_retry park it
+    # (Prism 07d1cea44d0f), or the next scan re-anchors past a held slot.
+    _stamp_next_run_expr(job)
     if job["next_run_at"] is not None:
         if job.get("state") != "paused":
             job["state"] = "scheduled"
@@ -5673,6 +5697,7 @@ def advance_next_runs(job_ids) -> int:
             if new_next and new_next != job.get("next_run_at"):
                 _record_interval_fire(job, now_dt, tick=True)
                 job["next_run_at"] = new_next
+                _stamp_next_run_expr(job)
                 advanced += 1
         if advanced:
             save_jobs(jobs)
@@ -5760,6 +5785,7 @@ def claim_job_for_fire(
                 nxt = compute_next_run(job["schedule"], now.isoformat())
                 if nxt:
                     job["next_run_at"] = nxt
+                    _stamp_next_run_expr(job)
                     save_jobs(jobs)
             return False
         if watermark:
@@ -5769,6 +5795,7 @@ def claim_job_for_fire(
             nxt = compute_next_run(job["schedule"], watermark) if recurring else None
             if nxt:
                 job["next_run_at"] = nxt
+                _stamp_next_run_expr(job)
                 save_jobs(jobs)
             return False
         was_enabled = job.get("enabled", True)
@@ -5784,6 +5811,7 @@ def claim_job_for_fire(
             if nxt:
                 _record_interval_fire(job, now)
                 job["next_run_at"] = nxt
+                _stamp_next_run_expr(job)
         save_jobs(jobs)
         if force:
             _journal_toggled(was_enabled, job, reason="forced run")
@@ -6191,6 +6219,56 @@ def _reanchor_stale_cron(d: _DueJob) -> bool:
     return False
 
 
+# The cron expr the stored next_run_at was last checked against (runtime field, t_fa36ee76).
+NEXT_RUN_EXPR_KEY = "next_run_expr"
+
+
+def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
+    """Re-anchor a cron job whose expr changed since its next_run_at was stamped; True when
+    re-anchored (caller skips this tick, never fires).
+
+    Runs on every scan, due or not, so a registry/deploy change takes effect on the first tick
+    that loads it. Without it a future slot of the OLD expr was kept until it came due
+    (_reanchor_stale_cron only checks due instants): 13 h and six missed 2-hourly runs on
+    2026-12-03/04. Stamped or not, a DUE slot that is also a slot of the current expr is owed and
+    is left to the normal due handling (it fires); so is a parked instant. Only a slot off the
+    current lattice, or a future slot that is not the current expr's next one (monthly -> daily),
+    is re-anchored from now. A record with no stamp keeps a future on-lattice slot (first deploy)."""
+    expr = d.schedule.get("expr")
+    stamped = d.job.get(NEXT_RUN_EXPR_KEY)
+    if not expr or stamped == expr:
+        return False
+    from cron.quota_hold import is_recovery_fire
+    from cron.unreachable_retry import is_retry_fire
+
+    def adopt() -> bool:
+        d.job[NEXT_RUN_EXPR_KEY] = expr
+        d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
+        return False
+
+    # A quota-hold / unreachable-retry instant parked under the CURRENT expr is not a schedule
+    # slot, stamped or not (both checks fingerprint the current expr, so one parked under an
+    # edited-away expr still re-anchors).
+    if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
+        return adopt()
+    on_lattice = _classify_stale_cron_next_run(
+        d.schedule, d.raw_next_run_dt, d.next_run_dt) != STALE_CRON_EXPR_EDIT
+    if on_lattice and (stamped is None or not _instant_after(d.next_run_dt, d.scan.now)):
+        return adopt()
+    new_next = d.recompute_next()
+    if not new_next:
+        return False
+    if new_next == d.next_run:
+        return adopt()
+    logger.info(
+        "Job '%s' cron expression changed (%r -> %r); next_run_at %s belongs to the old "
+        "schedule; re-anchoring to %s without firing.",
+        d.label, stamped, expr, d.next_run, new_next)
+    d.job.update({"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
+    d.scan.persist(d.job["id"], **{"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
+    return True
+
+
 def _fast_forward_missed_recurring(d: _DueJob, grace: int) -> bool:
     """Re-anchor accumulated misses; return whether catch-up was explicitly disabled.
 
@@ -6409,6 +6487,9 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         job["next_run_at"] = next_run = d.next_run = resumed
         d.raw_next_run_dt = datetime.fromisoformat(resumed)
         d.next_run_dt = _ensure_aware(d.raw_next_run_dt)
+    # After the watermark resume: a re-anchor from now would skip the make-up slots it restores.
+    if kind == "cron" and not manual_run and _reanchor_changed_cron_expr(d):
+        return False
     if kind == "cron" and not manual_run and _repair_timezone_shifted_cron(d):
         return False
     if not manual_run:  # a staggered restart re-fire is pending: leave its stamp alone
