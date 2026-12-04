@@ -96,9 +96,11 @@ SEND_BACK = {"reason": "SEND-BACK, one round", "reviewer": "human:apollo",
              "implementer": "daedalus", "status": "ready"}
 
 
-def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None, mode="notify+wake", then=()):
+def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None, mode="notify+wake", then=(),
+          run_meta=None):
     """A card homed in ``home`` with a subscriber row on "apollo-chat" and one ``kind`` event, then
-    the ``then`` events ``(kind, payload, actor)`` in order (all claimed by the same tick)."""
+    the ``then`` events ``(kind, payload, actor)`` in order (all claimed by the same tick). ``run_meta``:
+    the first event rides an ended run carrying that ``task_runs.metadata``."""
     conn = kbc.connect()
     try:
         task_id = kb.create_task(conn, boomerang_wake=False, title="card under test",
@@ -106,8 +108,12 @@ def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None,
         kbn.add_notify_sub(conn, task_id=task_id, platform="telegram", chat_id="apollo-chat",
                            chat_type="group", delivery_mode=mode, user_id="ace", notifier_profile="default",
                            delivery_metadata={"chat_type": "group"})
-        for k, p, a in ((kind, SEND_BACK if payload is None else payload, actor), *then):
-            kb._append_event(conn, task_id, kind=k, payload=p)
+        for i, (k, p, a) in enumerate(((kind, SEND_BACK if payload is None else payload, actor), *then)):
+            run_id = None
+            if run_meta is not None and i == 0:
+                with kb.write_txn(conn):
+                    run_id = kb._synthesize_ended_run(conn, task_id, outcome=k, metadata=run_meta)
+            kb._append_event(conn, task_id, kind=k, payload=p, run_id=run_id)
             if a:
                 conn.execute("UPDATE task_events SET actor_session_id=? WHERE id=(SELECT max(id) FROM task_events "
                              "WHERE task_id=?)", (a, task_id))
@@ -391,6 +397,9 @@ def test_is_home_actor():
     ("gave_up", {"error": "spawn failed 3x"}),
     ("blocked", {"reason": "worker progress stalled for 900s"}),          # the dispatcher's stall escalation
     ("review_requested", {"summary": "timed-out handback: PR o/r#1 @abc (dispatcher: the worker hit max_runtime)"}),
+    # Prism afa84f9bd529: the same handback auto-routed by complete_task (review_policy none, PR open): the
+    # event keeps only the route's first line. Not a decision kind, so delivered whatever the text says.
+    ("review_requested", {"summary": "auto-routed: PR o/r#1 still open"}),
 ])
 def test_fault_stamped_with_the_home_session_keeps_its_delivery(env, monkeypatch, kind, payload):
     _, other, other_calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=WORKER)
@@ -406,9 +415,10 @@ def test_fault_stamped_with_the_home_session_keeps_its_delivery(env, monkeypatch
 def test_home_decision_kinds_are_named_and_exclude_faults():
     from gateway import kanban_notify_suppress as ns
 
-    assert ns.HOME_DECISION_KINDS == {"changes_requested", "review_requested", "completed", "archived",
+    assert ns.HOME_DECISION_KINDS == {"changes_requested", "completed", "archived",
                                       "assigned", "scheduled", "commented"}
-    for fault in ("crashed", "timed_out", "gave_up", "stalled", "block_loop_detected", "blocked", "unblocked"):
+    for fault in ("crashed", "timed_out", "gave_up", "stalled", "block_loop_detected", "blocked", "unblocked",
+                  "review_requested"):
         assert ns.is_home_actor({"actor_session_id": SESSION_A, "kind": fault}, SESSION_A) is False
 
 
@@ -428,3 +438,43 @@ def test_surviving_send_back_reason_is_still_quoted(env, monkeypatch):
     """Control for the test above: another session's send-back keeps its reason in the wake."""
     _, adapter, _ = _tick(env, monkeypatch, main=False, actor=CHILD_OF_A)
     assert len(adapter.handled) == 1 and "SEND-BACK, one round" in str(adapter.handled[0].text)
+
+
+# Apollo 11:51 / Prism afa84f9bd529: the source check reads the board's recorded writer (the event's run_id ->
+# task_runs.metadata ``actor: dispatcher`` / ``timed_out_handback``), never the summary text. A decision kind
+# the dispatcher wrote with the home's stamp (its timed-out handback completed in place under review_policy
+# none) is delivered; the operator's own decision on a run with no dispatcher marker is still suppressed.
+DISPATCHER_RUN = {"actor": "dispatcher", "timed_out_handback": True, "pr_url": "o/r#1", "head_sha": "abc"}
+
+
+@pytest.mark.parametrize("run_meta", [DISPATCHER_RUN, {"timed_out_handback": True}, {"actor": "dispatcher"}],
+                         ids=["both", "timed_out_handback", "actor"])
+def test_dispatcher_written_decision_stamped_with_home_is_delivered(env, monkeypatch, run_meta):
+    payload = {"summary": "PR o/r#1 merged", "result_len": 0}       # no dispatcher text at all
+    _, other, other_calls = _tick(env, monkeypatch, main=False, kind="completed", payload=payload,
+                                  actor=WORKER, run_meta=run_meta)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind="completed", payload=payload,
+                              actor=SESSION_A, run_meta=run_meta)
+    assert [c["op"] for c in calls] == [c["op"] for c in other_calls] == ["record", "ack"]
+    assert len(adapter.handled) == len(other.handled) == 1
+
+
+def test_operator_send_back_on_a_plain_run_is_still_suppressed(env, monkeypatch):
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=SESSION_A,
+                              run_meta={"reviewer": "human:apollo"})
+    assert calls == [] and adapter.sent == [] and adapter.handled == []
+
+
+def test_dispatcher_run_ids_reads_the_run_marker(env, monkeypatch):
+    from gateway import kanban_notify_suppress as ns
+
+    _tick(env, monkeypatch, main=False, kind="completed", payload={"summary": "x"}, actor=SESSION_A,
+          run_meta=DISPATCHER_RUN)
+    conn = kbc.connect()
+    try:
+        evs = [e for e in kb.list_events(conn, kb.list_tasks(conn)[0].id) if e.kind == "completed"]
+        assert ns.dispatcher_run_ids(conn, evs) == {evs[0].run_id}
+        assert ns.is_home_actor(evs[0], SESSION_A) is True                       # kind + actor alone
+        assert ns.is_home_actor(evs[0], SESSION_A, ns.dispatcher_run_ids(conn, evs)) is False
+    finally:
+        conn.close()

@@ -2320,11 +2320,18 @@ class GatewayKanbanWatchersMixin:
                                     # recorded). No wake, no lifecycle-inbox item. Wake-only / api_server
                                     # subs (the wake is the only delivery) keep today's routing.
                                     # Kill switch: kanban.notify_suppress.enabled.
-                                    _home_echo = {
-                                        _ev.id for _ev in events if _ns.is_home_actor(_ev, _home_sid)
-                                    } if _suppress_cfg.enabled and (
+                                    # Decision kinds only, and never a run the dispatcher wrote.
+                                    _home_on = bool(_home_sid) and _suppress_cfg.enabled and (
                                         sub.get("delivery_mode") or "notify"
-                                    ) != "wake" and platform != "api_server" else set()
+                                    ) != "wake" and platform != "api_server"
+                                    _home_cand = [
+                                        _ev for _ev in events if _ns.is_home_actor(_ev, _home_sid)
+                                    ] if _home_on else []
+                                    _disp_runs = _ns.dispatcher_run_ids(conn, _home_cand) if _home_cand else ()
+                                    _home_echo = {
+                                        _ev.id for _ev in _home_cand
+                                        if _ns.is_home_actor(_ev, _home_sid, _disp_runs)
+                                    }
                                     for _ev in events:
                                         if _ev.kind != "changes_requested":
                                             continue

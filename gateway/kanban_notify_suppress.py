@@ -126,26 +126,53 @@ def is_own_echo(event: Any, home_session_id: Optional[str], is_home: bool) -> bo
     return bool(is_home and actor and actor == _s(home_session_id) and kind in OWN_ECHO_KINDS)
 
 
-# t_68aa9e4a: the kinds only the home's own verbs write (send-back, request-review/hand to a
-# reviewer, complete, archive, assign, schedule, comment). Everything else, above all the worker-
-# and dispatcher-fault kinds (crashed, timed_out, gave_up, stalled, block_loop_detected) and the
-# kinds the dispatcher also writes (blocked on a stall escalation, unblocked on a deferred card),
-# keeps today's delivery even when stamped with the home's id: a ``hermes kanban dispatch`` run
+# t_68aa9e4a: a closed list of the kinds that are an operator's own decision: send-back,
+# complete, archive, assign, schedule, comment. Everything else keeps today's delivery whoever is
+# stamped: the worker- and dispatcher-fault kinds (crashed, timed_out, gave_up, stalled,
+# block_loop_detected), the kinds the dispatcher also writes (blocked on a stall escalation,
+# unblocked on a deferred card) and review_requested (a worker handback, the dispatcher's
+# timed-out handback, complete_task's auto-route of an open PR). A ``hermes kanban dispatch`` run
 # from the home's terminal stamps its rows with the home's HERMES_SESSION_ID
-# (hermes_cli/kanban_db.py _event_actor).
+# (hermes_cli/kanban_db.py _event_actor), so the session stamp alone never decides.
 HOME_DECISION_KINDS = frozenset({
-    "changes_requested", "review_requested", "completed", "archived",
-    "assigned", "scheduled", "commented",
+    "changes_requested", "completed", "archived", "assigned", "scheduled", "commented",
 })
-# The dispatcher's own summaries on a decision kind (its timed-out handback routes a
-# ``review_requested`` / ``completed`` through request_review): a fault, never an echo.
-_DISPATCHER_SUMMARY_PREFIXES = ("timed-out handback:",)
 
 
-def is_home_actor(event: Any, home_session_id: Optional[str]) -> bool:
+def dispatcher_run_ids(conn: sqlite3.Connection, events: Iterable[Any]) -> frozenset:
+    """Run ids, among ``events``' ``task_events.run_id``, that the DISPATCHER wrote: the run's
+    ``task_runs.metadata`` carries ``actor: dispatcher`` or ``timed_out_handback`` (set by
+    kanban_db_dispatch._route_timed_out_handback; request_review / complete_task carry it into the
+    run they end or synthesize). The event's own ``run_id`` -> that run's recorded writer is the
+    field apart from the session stamp. Read failure: empty set (the caller then keys on kind and
+    actor only)."""
+    ids = sorted({int(r) for r in (getattr(e, "run_id", None) for e in events) if r is not None})
+    if not ids:
+        return frozenset()
+    try:
+        rows = conn.execute(
+            f"SELECT id, metadata FROM task_runs WHERE id IN ({','.join('?' * len(ids))})", ids,
+        ).fetchall()
+    except sqlite3.Error as exc:
+        logger.debug("notify_suppress: dispatcher run read failed: %s", exc)
+        return frozenset()
+    out = set()
+    for rid, meta in rows:
+        try:
+            md = json.loads(meta) if meta else None
+        except (TypeError, ValueError):
+            md = None
+        if isinstance(md, dict) and (md.get("actor") == "dispatcher" or md.get("timed_out_handback")):
+            out.add(int(rid))
+    return frozenset(out)
+
+
+def is_home_actor(event: Any, home_session_id: Optional[str],
+                  dispatcher_runs: Iterable[int] = ()) -> bool:
     """t_68aa9e4a: the card's own home session made ``event`` (``actor_session_id`` == the card's
-    ``session_id``) and it is one of the home's own decisions (:data:`HOME_DECISION_KINDS`),
-    whichever chat the subscription sits in. Depends only on who acted and what was recorded.
+    ``session_id``), its kind is an operator decision (:data:`HOME_DECISION_KINDS`), and its run
+    was not written by the dispatcher (``run_id`` not in ``dispatcher_runs``, from
+    :func:`dispatcher_run_ids`), whichever chat the subscription sits in. No summary text is read.
     Children of the home (forks, boomerang readers, delegations) stamp their own session id, so
     they are not it (measured 2026-12-04: 554 of 554 home-stamped events were the home's own
     tool calls)."""
@@ -153,9 +180,7 @@ def is_home_actor(event: Any, home_session_id: Optional[str]) -> bool:
     actor = _s(get("actor_session_id"))
     if not (actor and actor == _s(home_session_id) and _s(get("kind")) in HOME_DECISION_KINDS):
         return False
-    payload = get("payload")
-    summary = _s(payload.get("summary")) if isinstance(payload, dict) else ""
-    return not summary.startswith(_DISPATCHER_SUMMARY_PREFIXES)
+    return get("run_id") not in set(dispatcher_runs)
 
 
 OWN_ECHO_MUTED_CHATS_KEY = "kanban_own_echo_muted_chats"
