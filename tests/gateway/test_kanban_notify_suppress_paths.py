@@ -440,6 +440,42 @@ def test_own_sendback_line_is_muted_in_a_listed_chat(board, monkeypatch):
         conn.close()
 
 
+
+def test_own_sendback_is_silent_when_the_muted_chat_is_also_the_lifecycle_channel(board, monkeypatch):
+    """Prism 2a2c4c89aa93: #logs is both the operator's chat and kanban.lifecycle_channel.
+    The suppressed path must not re-post the tagged line into the same muted chat."""
+    _cfg(lifecycle_channel=f"discord:{CHAT}", lifecycle_digest_seconds=0)
+    _display_cfg(kanban_own_echo_muted_chats=[CHAT])
+    conn = kbc.connect()
+    try:
+        tid = _sendback(conn, actor_sid=HOME_SID, actor_profile="default")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    assert _sendback_lines(adapter) == [], adapter.sent
+    conn = kbc.connect()
+    try:
+        receipts = [r for r in _events(conn, tid, ns.EVENT_KIND) if r.payload["path"] == "notifier"]
+        assert len(receipts) == 1 and receipts[0].payload["reason"] == ns.REASON_OWN_ECHO
+    finally:
+        conn.close()
+
+
+def test_muted_own_sendback_still_goes_tagged_to_a_different_lifecycle_channel(board, monkeypatch):
+    _cfg(lifecycle_channel="discord:chat-log", lifecycle_digest_seconds=0)
+    _display_cfg(kanban_own_echo_muted_chats=[CHAT])
+    conn = kbc.connect()
+    try:
+        _sendback(conn, actor_sid=HOME_SID, actor_profile="default")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    lines = _sendback_lines(adapter)
+    assert [m["chat_id"] for m in lines] == ["chat-log"], adapter.sent
+    assert "suppressed:" + ns.REASON_OWN_ECHO in lines[0]["text"]
+
 def test_someone_elses_sendback_still_posts_in_a_listed_chat(board, monkeypatch):
     _display_cfg(kanban_own_echo_muted_chats=[CHAT])
     conn = kbc.connect()
