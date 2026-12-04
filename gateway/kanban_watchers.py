@@ -2655,6 +2655,10 @@ class GatewayKanbanWatchersMixin:
                     # exists on the board.
                     wake_handoff = ""
                     wake_review_detail = ""
+                    # t_68aa9e4a (Prism 98904128b3f3): the event each wake text came from, so the
+                    # wake quotes only events that survive the wake filter.
+                    _handoff_by_ev: dict = {}
+                    _review_detail_by_ev: dict = {}
                     # Events whose passive line was confirmed delivered; only
                     # these may have their wake skipped as a self-echo.
                     _sent_event_ids: set[int] = set()
@@ -2681,12 +2685,12 @@ class GatewayKanbanWatchersMixin:
                                 lines = payload_summary.strip().splitlines()
                                 h = lines[0][:200] if lines else payload_summary[:200]
                                 handoff = f"\n{h}"
-                                wake_handoff = h
+                                wake_handoff = _handoff_by_ev[ev.id] = h
                             elif task and task.result:
                                 lines = task.result.strip().splitlines()
                                 r = lines[0][:160] if lines else task.result[:160]
                                 handoff = f"\n{r}"
-                                wake_handoff = r
+                                wake_handoff = _handoff_by_ev[ev.id] = r
                             superseded_by = (
                                 ev.payload.get("superseded_by") if ev.payload else None
                             )
@@ -2779,7 +2783,7 @@ class GatewayKanbanWatchersMixin:
                                 # a bare "ready for review" has to re-read the
                                 # board to learn what was implemented.
                                 lines = summary.strip().splitlines()
-                                wake_handoff = (
+                                wake_handoff = _handoff_by_ev[ev.id] = (
                                     lines[0][:200] if lines else summary[:200]
                                 )
                             msg = (
@@ -2808,7 +2812,7 @@ class GatewayKanbanWatchersMixin:
                                     "implementer": implementer, "board_tag": board_tag,
                                     "batch": _gate.get("batch") or "",
                                 }
-                                wake_review_detail = f"landed; close on: {gate_text}"
+                                wake_review_detail = _review_detail_by_ev[ev.id] = f"landed; close on: {gate_text}"
                             else:
                                 provenance = ""
                                 if reviewer:
@@ -2819,7 +2823,7 @@ class GatewayKanbanWatchersMixin:
                                     f"🛑 {board_tag}Kanban {sub['task_id']} review requested "
                                     f"changes/BLOCK: {reason_text}{provenance}"
                                 )
-                                wake_review_detail = reason_text
+                                wake_review_detail = _review_detail_by_ev[ev.id] = reason_text
                         elif kind == "block_loop_detected":
                             # A task re-blocked for the same cause past the
                             # recurrence limit and was routed to `triage` for a
@@ -3235,9 +3239,9 @@ class GatewayKanbanWatchersMixin:
                                             _ns.record_suppressed, board_slug, sub["task_id"], ev,
                                             _noise[ev.id], "notifier-wake"):
                                     _noise.pop(ev.id, None)
-                        _wake_kinds = (
+                        _wake_evs = (
                             {
-                                ev.kind for ev in d["events"]
+                                ev.id: ev.kind for ev in d["events"]
                                 if ev.kind in _WAKE_KINDS and ev.id not in _self_ids
                                 and ev.id not in _suppressed_ids and ev.id not in _noise
                             }
@@ -3246,11 +3250,12 @@ class GatewayKanbanWatchersMixin:
                             if (wake_agent or _defer_pending)
                             # load-exempt: only the auto events, for the child; the
                             # rest still go nowhere (cleared below if no claim takes them).
-                            else ({ev.kind for ev in d["events"] if ev.id in d["auto"]
+                            else ({ev.id: ev.kind for ev in d["events"] if ev.id in d["auto"]
                                    and ev.kind in _WAKE_KINDS and ev.id not in _self_ids
                                    and ev.id not in _suppressed_ids and ev.id not in _noise}
-                                  if _ah_load_exempt else set())
+                                  if _ah_load_exempt else {})
                         )
+                        _wake_kinds = set(_wake_evs.values())
                         if _wake_kinds:
                             # t_07ffc6cb: re-read the card at SEND time; a wake
                             # about a card now done/archived is dropped.
@@ -3338,6 +3343,13 @@ class GatewayKanbanWatchersMixin:
                             )
                             if d.get("home"):
                                 _synth += "\n" + d["home"]
+                            # t_68aa9e4a (Prism 98904128b3f3): quote only events that survived the
+                            # wake filter; a suppressed send-back's reason never rides another wake.
+                            _live = [i for i, k in _wake_evs.items() if k in _wake_kinds]
+                            wake_handoff = next((_handoff_by_ev[i] for i in reversed(_live)
+                                                 if i in _handoff_by_ev), "")
+                            wake_review_detail = next((_review_detail_by_ev[i] for i in reversed(_live)
+                                                       if i in _review_detail_by_ev), "")
                             # Graph-safe wake turn (#70752): carry the worker's
                             # completion handoff into the synthetic turn and
                             # label it as an automatic notification so the woken

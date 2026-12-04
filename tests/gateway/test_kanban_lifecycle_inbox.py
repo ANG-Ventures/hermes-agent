@@ -96,8 +96,9 @@ SEND_BACK = {"reason": "SEND-BACK, one round", "reviewer": "human:apollo",
              "implementer": "daedalus", "status": "ready"}
 
 
-def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None, mode="notify+wake"):
-    """A card homed in ``home`` with a subscriber row on "apollo-chat" and one ``kind`` event."""
+def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None, mode="notify+wake", then=()):
+    """A card homed in ``home`` with a subscriber row on "apollo-chat" and one ``kind`` event, then
+    the ``then`` events ``(kind, payload, actor)`` in order (all claimed by the same tick)."""
     conn = kbc.connect()
     try:
         task_id = kb.create_task(conn, boomerang_wake=False, title="card under test",
@@ -105,11 +106,12 @@ def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None,
         kbn.add_notify_sub(conn, task_id=task_id, platform="telegram", chat_id="apollo-chat",
                            chat_type="group", delivery_mode=mode, user_id="ace", notifier_profile="default",
                            delivery_metadata={"chat_type": "group"})
-        kb._append_event(conn, task_id, kind=kind, payload=SEND_BACK if payload is None else payload)
-        if actor:
-            conn.execute("UPDATE task_events SET actor_session_id=? WHERE task_id=? AND kind=?",
-                         (actor, task_id, kind))
-            conn.commit()
+        for k, p, a in ((kind, SEND_BACK if payload is None else payload, actor), *then):
+            kb._append_event(conn, task_id, kind=k, payload=p)
+            if a:
+                conn.execute("UPDATE task_events SET actor_session_id=? WHERE id=(SELECT max(id) FROM task_events "
+                             "WHERE task_id=?)", (a, task_id))
+                conn.commit()
         return task_id
     finally:
         conn.close()
@@ -333,8 +335,9 @@ def test_home_session_own_event_on_foreign_sub_no_wake_no_inbox_no_post(env, mon
     assert adapter.handled == []                                  # and no wake
 
 
-@pytest.mark.parametrize("actor", [SUB_SESSION + "x", CHILD_OF_A, None])
+@pytest.mark.parametrize("actor", [SUB_SESSION + "x", CHILD_OF_A, None], ids=["other-session", "child-of-home", "none"])
 def test_same_send_back_by_another_session_still_inboxes_and_wakes(env, monkeypatch, actor):
+    """Includes the child of the home (fork, wake reader, delegation): its own id, so not the home's own."""
     _, adapter, calls = _tick(env, monkeypatch, main=False, actor=actor)
     assert [c["op"] for c in calls] == ["record", "ack"]
     assert adapter.sent == [] and len(adapter.handled) == 1
@@ -370,8 +373,58 @@ def test_home_session_own_event_with_inbox_switched_off_posts_as_before(env, mon
 def test_is_home_actor():
     from gateway import kanban_notify_suppress as ns
 
-    assert ns.is_home_actor({"actor_session_id": SESSION_A}, SESSION_A) is True
-    assert ns.is_home_actor({"actor_session_id": CHILD_OF_A}, SESSION_A) is False
-    assert ns.is_home_actor({"actor_session_id": None}, SESSION_A) is False
-    assert ns.is_home_actor({"actor_session_id": ""}, "") is False
-    assert ns.is_home_actor({"actor_session_id": SESSION_A}, None) is False
+    sb = {"kind": "changes_requested"}
+    assert ns.is_home_actor({**sb, "actor_session_id": SESSION_A}, SESSION_A) is True
+    assert ns.is_home_actor({**sb, "actor_session_id": CHILD_OF_A}, SESSION_A) is False
+    assert ns.is_home_actor({**sb, "actor_session_id": None}, SESSION_A) is False
+    assert ns.is_home_actor({**sb, "actor_session_id": ""}, "") is False
+    assert ns.is_home_actor({**sb, "actor_session_id": SESSION_A}, None) is False
+
+
+# t_68aa9e4a send-back (Apollo 11:11, Prism f76e1326414b): a ``hermes kanban dispatch`` run from the home's
+# terminal stamps the rows it writes with the home's session id (hermes_cli/kanban_db.py _event_actor reads
+# HERMES_SESSION_ID outside the gateway). A fault is never the home's own decision: same delivery as when any
+# other session is stamped, whoever the stamp names.
+@pytest.mark.parametrize("kind,payload", [
+    ("crashed", {"error": "worker exited 1", "exit_code": 1}),
+    ("timed_out", {"error": "max_runtime 1800s"}),
+    ("gave_up", {"error": "spawn failed 3x"}),
+    ("blocked", {"reason": "worker progress stalled for 900s"}),          # the dispatcher's stall escalation
+    ("review_requested", {"summary": "timed-out handback: PR o/r#1 @abc (dispatcher: the worker hit max_runtime)"}),
+])
+def test_fault_stamped_with_the_home_session_keeps_its_delivery(env, monkeypatch, kind, payload):
+    _, other, other_calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=WORKER)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=SESSION_A)
+    assert [(c["op"], c.get("sev")) for c in calls] == [(c["op"], c.get("sev")) for c in other_calls]
+    assert len(adapter.sent) == len(other.sent)
+    assert len(adapter.handled) == len(other.handled)
+    if kind in ("crashed", "timed_out"):
+        assert [c["op"] for c in calls] == ["record"] and calls[0]["sev"] == "warn"   # the inbox item, unacked
+        assert len(adapter.handled) == 1                                              # and the wake
+
+
+def test_home_decision_kinds_are_named_and_exclude_faults():
+    from gateway import kanban_notify_suppress as ns
+
+    assert ns.HOME_DECISION_KINDS == {"changes_requested", "review_requested", "completed", "archived",
+                                      "assigned", "scheduled", "commented"}
+    for fault in ("crashed", "timed_out", "gave_up", "stalled", "block_loop_detected", "blocked", "unblocked"):
+        assert ns.is_home_actor({"actor_session_id": SESSION_A, "kind": fault}, SESSION_A) is False
+
+
+# Prism 98904128b3f3: the home's own send-back and a worker's handback claimed by one tick. The worker's wake
+# goes out; it must not quote the suppressed send-back's reason.
+def test_suppressed_send_back_is_not_quoted_in_a_later_wake(env, monkeypatch):
+    handback = ("completed", {"summary": "PR open, CI green", "result_len": 0}, WORKER)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=SESSION_A, then=(handback,))
+    assert len(adapter.handled) == 1
+    text = str(adapter.handled[0].text)
+    assert "PR open, CI green" in text
+    assert "SEND-BACK, one round" not in text
+    assert [c["op"] for c in calls] == ["record", "ack"]          # the handback's inbox item only
+
+
+def test_surviving_send_back_reason_is_still_quoted(env, monkeypatch):
+    """Control for the test above: another session's send-back keeps its reason in the wake."""
+    _, adapter, _ = _tick(env, monkeypatch, main=False, actor=CHILD_OF_A)
+    assert len(adapter.handled) == 1 and "SEND-BACK, one round" in str(adapter.handled[0].text)

@@ -126,14 +126,36 @@ def is_own_echo(event: Any, home_session_id: Optional[str], is_home: bool) -> bo
     return bool(is_home and actor and actor == _s(home_session_id) and kind in OWN_ECHO_KINDS)
 
 
+# t_68aa9e4a: the kinds only the home's own verbs write (send-back, request-review/hand to a
+# reviewer, complete, archive, assign, schedule, comment). Everything else, above all the worker-
+# and dispatcher-fault kinds (crashed, timed_out, gave_up, stalled, block_loop_detected) and the
+# kinds the dispatcher also writes (blocked on a stall escalation, unblocked on a deferred card),
+# keeps today's delivery even when stamped with the home's id: a ``hermes kanban dispatch`` run
+# from the home's terminal stamps its rows with the home's HERMES_SESSION_ID
+# (hermes_cli/kanban_db.py _event_actor).
+HOME_DECISION_KINDS = frozenset({
+    "changes_requested", "review_requested", "completed", "archived",
+    "assigned", "scheduled", "commented",
+})
+# The dispatcher's own summaries on a decision kind (its timed-out handback routes a
+# ``review_requested`` / ``completed`` through request_review): a fault, never an echo.
+_DISPATCHER_SUMMARY_PREFIXES = ("timed-out handback:",)
+
+
 def is_home_actor(event: Any, home_session_id: Optional[str]) -> bool:
     """t_68aa9e4a: the card's own home session made ``event`` (``actor_session_id`` == the card's
-    ``session_id``), whichever chat the subscription sits in. Depends only on who acted. Children of
-    the home (forks, boomerang readers, delegations) stamp their own session id, so they are not it
-    (measured 2026-12-04: 554 of 554 home-stamped events were the home's own tool calls)."""
-    actor = _s(getattr(event, "actor_session_id", None) if not isinstance(event, dict)
-               else event.get("actor_session_id"))
-    return bool(actor and actor == _s(home_session_id))
+    ``session_id``) and it is one of the home's own decisions (:data:`HOME_DECISION_KINDS`),
+    whichever chat the subscription sits in. Depends only on who acted and what was recorded.
+    Children of the home (forks, boomerang readers, delegations) stamp their own session id, so
+    they are not it (measured 2026-12-04: 554 of 554 home-stamped events were the home's own
+    tool calls)."""
+    get = (event.get if isinstance(event, dict) else (lambda k: getattr(event, k, None)))
+    actor = _s(get("actor_session_id"))
+    if not (actor and actor == _s(home_session_id) and _s(get("kind")) in HOME_DECISION_KINDS):
+        return False
+    payload = get("payload")
+    summary = _s(payload.get("summary")) if isinstance(payload, dict) else ""
+    return not summary.startswith(_DISPATCHER_SUMMARY_PREFIXES)
 
 
 OWN_ECHO_MUTED_CHATS_KEY = "kanban_own_echo_muted_chats"
