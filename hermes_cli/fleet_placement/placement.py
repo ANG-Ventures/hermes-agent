@@ -309,6 +309,9 @@ class HostSpec:
     # t_31911eb0: ((axis, N | "P%"), ...) from hosts.<id>.fleet_cap, the host's ONE cap on fleet work
     # (admission.Limits.fleet_cap); () = no cap
     fleet_cap: tuple = ()
+    # t_6eb55df0: a managed-only row (_admitted_to_no_work) kept only because another row takes pressure from it: a
+    # pressure source, never a placement target (policy_refusal ``closed:managed-only``, Prism 96cc3be46241)
+    managed_only: bool = False
 
     @property
     def cpu_capacity(self) -> float:
@@ -717,6 +720,16 @@ def active_scorer(doc_scorer=None) -> str:
     return doc_scorer or DEFAULT_SCORER
 
 
+def _admitted_to_no_work(h: Mapping) -> bool:
+    """A row registered for management only: lifecycle state ``prepared``, no lanes, no consumer eligible (the
+    dell-rugged row, t_4122a76d). It takes no placement, so its missing cores/threads are not a table defect.
+    Lanes alone are not the test: mac-studio, studio-arm and nas carry lanes [] and are active candidates."""
+    lc = h.get("lifecycle")
+    if not isinstance(lc, dict) or lc.get("state") != "prepared" or lc.get("lanes"):
+        return False
+    return not any(isinstance(v, dict) and v.get("eligible") is True for v in (h.get("consumers") or {}).values())
+
+
 def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[str] = None, root: Optional[Path] = None) -> HostTable:
     """The host table. Each host's cores / threads / clock come from ``inventory`` ({host: discovered row}; default
     read_inventory(inventory_path(table))) first, the table second (FWA R2a). A host with neither, or whose discovered
@@ -746,7 +759,13 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
         if scorer == "v2" else {}
     inv = read_inventory(inventory_path(p)) if inventory is None else inventory
     hosts = {}
+    # a managed-only row that another row takes pressure from stays: the guest check below would close the guest with
+    # it (Prism be84387fc8d6, t_6eb55df0). It is kept as a pressure source only: policy_refusal closes it to every
+    # consumer (managed_only).
+    parents = {h.get("pressure_from") for h in doc["hosts"].values()}
     for hid, h in doc["hosts"].items():
+        if _admitted_to_no_work(h) and hid not in parents:
+            continue        # a managed-only host (dell-rugged) is no candidate: left out silently (t_3f0eaa24)
         f = host_facts(hid, h, inv)
         pressure_from = h.get("pressure_from")
         vm_cpus = None
@@ -803,7 +822,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
                                if isinstance(v, dict) and v.get("eligible") is True),
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
-            fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())))
+            fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h))
     for hid, s in list(hosts.items()):
         # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
         # machine never bypasses the AC-only gate (Prism ed3ec771df33)
@@ -1117,6 +1136,8 @@ def policy_refusal(spec: HostSpec, consumer: str, excluded: Optional[str], admit
     -> the refusal reason, or None. headroom() (so choose()) and may_start() both call this; never copy the checks."""
     if excluded:
         return f"excluded:{excluded}"
+    if spec.managed_only:
+        return "closed:managed-only"
     if spec.pressure_from and consumer not in spec.enrolled:
         return "closed:guest-not-enrolled"
     ceiling = spec.ceiling_for(consumer)
