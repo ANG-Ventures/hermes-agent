@@ -239,6 +239,9 @@ _PROXY_VENDOR_PRICING_LANE = {
     # Google snapshot rows, the same numbers the gemini-bridge ids get
     # (t_673e956a). Antigravity's renamed ids go through _ANTIGRAVITY_GEMINI_ALIASES.
     "google": "google",
+    # Claude via cpa's ``claude`` openai-compatibility entry, which forwards to the
+    # bpr relay on :18811 (cpa holds no Claude auth of its own): priced as bpr is.
+    "anthropic": "claude-bpr",
 }
 
 # Vendor key (_infer_vendor_from_model) -> (display vendor, upstream provider a
@@ -3348,7 +3351,11 @@ def is_known_model(
     # Dynamic-catalog and endpoint-metadata routes are out of scope (see above).
     if route.billing_mode not in {"official_docs_snapshot", "unknown"}:
         return True
-    if route.provider == "openrouter" or route.base_url:
+    # A proxy-lane turn (cpa + aliases) re-routed to its vendor's snapshot lane
+    # carries the PROXY's endpoint URL, not a catalog's: keep the snapshot check.
+    _prov = (provider or "").strip().lower()
+    _via_proxy = (_resolve_notional_custom_lane(_prov) or _prov) in NOTIONAL_PROXY_PROVIDERS
+    if route.provider == "openrouter" or (route.base_url and not _via_proxy):
         return True
     try:
         return _lookup_official_docs_pricing(route) is not None

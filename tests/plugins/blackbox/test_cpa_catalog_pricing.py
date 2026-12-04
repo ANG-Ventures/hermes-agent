@@ -11,7 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
+from agent.usage_pricing import (
+    _PROXY_VENDOR_PRICING_LANE,
+    CanonicalUsage,
+    estimate_usage_cost,
+)
 
 _FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "cpa_models_2026-09-28.json").read_text()
@@ -36,8 +40,10 @@ def test_every_cpa_chat_id_prices_estimated(provider, model):
     assert result.amount_usd is not None and result.amount_usd > 0
 
 
-def test_non_proxy_vendor_on_cpa_stays_unpriced():
+def test_non_proxy_vendor_on_cpa_stays_unpriced(monkeypatch):
     # #1411: a vendor with no proxy pricing lane is not priced via cpa.
+    # anthropic now has a lane (t_ede6c670); drop it to keep exercising the no-lane branch.
+    monkeypatch.delitem(_PROXY_VENDOR_PRICING_LANE, "anthropic")
     result = estimate_usage_cost("claude-opus-4-5", _USAGE, provider="cpa")
     assert result.status == "unknown", result
 
