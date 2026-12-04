@@ -146,3 +146,32 @@ def test_root_receipt_missing_names_the_env_and_the_full_reload_once():
     assert line and "PLACEMENT_ROOT_RECEIPT" in line and "FULL-reload" in line
     assert root_receipt_missing({"PLACEMENT_ROOT_RECEIPT": "  "}) == line
     assert root_receipt_missing({"PLACEMENT_ROOT_RECEIPT": "/x/placement-root.json"}) is None
+
+
+_NO_POSIX = r'''import os, sys
+sys.modules["fcntl"] = None          # import raises ImportError, as on native Windows
+sys.modules["pwd"] = None
+for name in ("O_DIRECTORY", "O_NOFOLLOW", "getuid"):
+    if hasattr(os, name):
+        delattr(os, name)
+from hermes_cli import kanban_load_gate as klg
+assert klg.unified_admit({}) is True and klg.unified_admit({"KANBAN_UNIFIED_ADMIT": "0"}) is False
+from hermes_cli.fleet_placement import admission_demand as dm
+assert dm.fcntl is None and dm.pwd is None
+print("ok")
+'''
+
+
+def test_gateway_drain_path_imports_admission_demand_without_fcntl():
+    """t_af257407: native Windows has no fcntl/pwd. The gateway's drain path (kanban_gate_tick.publish_demand ->
+    unified_admit) imports the vendored admission_demand; a top-level ``import fcntl`` there left the gateway stuck in
+    draining (Windows E2E test_gateway_stop_drains_gracefully, run 47419422815)."""
+    import os
+    import subprocess
+    import sys
+
+    repo = PKG.parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (str(repo), os.environ.get("PYTHONPATH")) if p)}
+    out = subprocess.run([sys.executable, "-c", _NO_POSIX], env=env, cwd=repo, capture_output=True, text=True,
+                         timeout=120)
+    assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr[-2000:]
