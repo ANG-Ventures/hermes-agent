@@ -30,11 +30,9 @@ import errno
 import secrets
 import stat
 import dataclasses
-import fcntl
 import hashlib
 import json
 import math
-import pwd
 import re
 import os
 import sys
@@ -42,6 +40,19 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional
+
+# fcntl/pwd are POSIX-only. Native Windows (the hermes-agent vendored copy runs in its gateway) must still IMPORT this
+# module: unified() and the readers sit on the gateway's drain path (t_af257407). Without them the durable store
+# refuses (_writer raises, _owner_uid names no owner), it never writes unlocked; the flock-hold diagnostics line is
+# dropped.
+try:
+    import fcntl
+except ImportError:  # native Windows
+    fcntl = None
+try:
+    import pwd
+except ImportError:  # native Windows
+    pwd = None
 
 try:
     from . import admission
@@ -194,7 +205,9 @@ def _name(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", value) is not None
 
 
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# getattr: Windows lacks both flags; its os.open takes no dir_fd and cannot open a directory, so the store never
+# reaches an open with the weaker flags there (and every POSIX host has both).
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _NONCE = ".placement-root-generation"
 _ACTIVE_DIRECTORIES: contextvars.ContextVar[tuple] = contextvars.ContextVar("allocation_active_directories", default=())
 #: Per-request stage clock (t_bb190bec). allocd installs a callable for one request: clock(label) charges the time
@@ -359,6 +372,8 @@ def _note_hold(lock: str, log_path, waited: float, held: float) -> None:
                 "proc": os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else sys.executable,
                 "caller": _hold_caller(), "route": getattr(clock, "route", None),
                 "consumer": getattr(clock, "consumer", None)}
+        if fcntl is None:  # no flock (native Windows): drop the diagnostics line, never rotate unlocked
+            return
         path = Path(log_path)
         data = (json.dumps(line, sort_keys=True) + "\n").encode()
         # The log is shared across processes: check, rotate and append under one sidecar flock, so a second
@@ -721,6 +736,8 @@ def make_dirs_durable(directory, *, mode=0o777, through=None) -> None:
 
 @contextlib.contextmanager
 def _writer(root=None, timeout_s=None, *, directory=None):
+    if fcntl is None:  # native Windows: refuse, never write the demand store without the writer flock
+        raise OSError(errno.ENOTSUP, "demand writer requires flock (POSIX)")
     try:
         scope = root_directory(_root(root), DEMAND_REL) if directory is None else contextlib.nullcontext(directory)
         with scope as directory:
@@ -786,6 +803,8 @@ def _owned(path, workload, root=None, *, uid=...):
 
 def _owner_uid(workload, root=None):
     """The configured filesystem owner of ``workload``'s store (UID), None when the policy names no resolvable one."""
+    if pwd is None:  # native Windows: no POSIX owner, so no store is ever 'owned' (reads hold nothing back)
+        return None
     owners = _read_policy(_root(root) / PRIORITY_REL).get("owners", {})
     owner = owners.get(workload, os.getuid()) if isinstance(owners, dict) else os.getuid()
     try:
@@ -810,7 +829,7 @@ def _existing(path, workload, root=None, *, uid=...):
     # another owner, read_demand would hide whatever we write, so EVERY write is refused before any mutation, whether
     # the store is absent or already exists (never accept-then-hide; t_430834ff). An existing store must also carry
     # the configured owner.
-    if uid != os.getuid() or (not absent and not _owned(path, workload, root, uid=uid)):
+    if uid is None or uid != os.getuid() or (not absent and not _owned(path, workload, root, uid=uid)):
         # Carry only immutable delivery facts through lock unwinding, never an open fd.
         raise OwnershipRefused(str(path), workload, _root(root))
     if absent:
