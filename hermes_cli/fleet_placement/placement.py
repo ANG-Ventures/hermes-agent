@@ -908,6 +908,10 @@ class Sample:
     # t_31911eb0: the sampler's ``fleet`` block, the MEASURED use of all fleet work on the host (fleet_cap's input)
     fleet_cpus: Optional[float] = None
     fleet_ram_gb: Optional[float] = None
+    # t_89e21f3d: the member loop's ``operator_reach`` block, {ok, endpoint}: could the host itself open the operator's
+    # control endpoint (join.studio_ssh) this tick. None = not measured (Linux push path, an older member bundle)
+    operator_reach: Optional[bool] = None
+    operator_endpoint: Optional[str] = None
 
     @property
     def load(self) -> Optional[float]:
@@ -1004,6 +1008,7 @@ def samples_from_pressure(doc: Mapping, *, now: float, stale_after_s: Optional[f
             slo_breach=row.get("slo_breach") if isinstance(row.get("slo_breach"), bool) else None,
             **_power_fields(row.get("power")),
             **_fleet_fields(row.get("fleet")),
+            **_reach_fields(row.get("operator_reach")),
         )
         if row.get("status") not in (None, "fresh"):
             s.status, s.note = "absent", str(row.get("status"))
@@ -1041,6 +1046,29 @@ def _fleet_fields(f) -> dict:
     f = f if isinstance(f, dict) else {}
     return {"fleet_cpus": float(f["cpus"]) if _num(f.get("cpus")) and f["cpus"] >= 0 else None,
             "fleet_ram_gb": float(f["ram_gb"]) if _num(f.get("ram_gb")) and f["ram_gb"] >= 0 else None}
+
+
+def _reach_fields(r) -> dict:
+    """Sample kwargs from a member row's ``operator_reach`` block ({ok, endpoint}); a non-bool ``ok`` is None."""
+    r = r if isinstance(r, dict) else {}
+    ok, ep = r.get("ok"), r.get("endpoint")
+    return {"operator_reach": ok if isinstance(ok, bool) else None,
+            "operator_endpoint": ep if isinstance(ep, str) else None}
+
+
+#: consumers whose runs are fleet workers: they mint credentials and read state through the operator host (t_89e21f3d)
+REACH_CONSUMERS = ("kanban", "athena", "factory")
+
+
+def reach_refusal(consumer: str, sample: Sample) -> Optional[str]:
+    """A worker host that cannot reach the operator host is not admissible (t_89e21f3d). 2026-12-04 09:05-09:24 the
+    laptop sat on another network that also uses 192.168.1.0/24, its sample still arrived over Tailscale (fresh, band
+    ok), and 17 worker runs placed there could not open the Studio's ssh (credential mint rc 255) and blocked. The
+    member loop measures the host->operator direction each tick; ``ok: false`` closes the worker consumers until a
+    tick reads it back. Not measured (None) = no gate: Linux hosts and older member bundles do not publish it."""
+    if consumer not in REACH_CONSUMERS or sample.operator_reach is not False:
+        return None
+    return "closed:away (no reach to the operator host " + (sample.operator_endpoint or "unnamed") + ")"
 
 
 def power_refusal(spec: HostSpec, sample: Sample) -> Optional[str]:
@@ -1305,7 +1333,7 @@ def headroom(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, consume
         if now - float(sample.at) > stale_after_s:
             h.reason = f"closed:stale (sample {now - float(sample.at):.0f}s old at decision time)"
             return h
-    refused = power_refusal(spec, sample)
+    refused = power_refusal(spec, sample) or reach_refusal(consumer, sample)
     if refused:
         h.reason = refused
         return h
@@ -1740,7 +1768,7 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
     if not _num(sample.at) or now - float(sample.at) > stale_after_s:
         return False, "closed:stale (sample time missing or older than %gs)" % stale_after_s
     spec = table.hosts[hid]
-    refused = power_refusal(spec, sample)
+    refused = power_refusal(spec, sample) or reach_refusal(consumer, sample)
     if refused:
         return False, refused
     fp = table.footprint(consumer, footprint if footprint is not None else (job.footprint if job else None),
