@@ -1810,8 +1810,26 @@ class GatewayBusySessionMixin:
             self._enqueue_fifo(quick_key, _queued_event, adapter)
             queue_mgmt.log_items(self, "add", quick_key, [_queued_event])
         depth = self._queue_depth(quick_key, adapter=adapter)
+        held = queue_mgmt.held_note(self, quick_key)
+        if not held and self._queue_ack_muted(source):
+            return None  # t_0b3f66c2: queued as usual; the ack is muted in this chat
         return (t("gateway.queue.queued") + (t("gateway.queue.queued_depth", depth=depth) if depth > 1 else "")
-                + queue_mgmt.held_note(self, quick_key))
+                + held)
+
+    def _queue_ack_muted(self, source) -> bool:
+        """``display.queue_ack_muted_chats`` lists chat ids where the busy ``/queue`` ack ("Queued for
+        the next turn.") is not posted; the prompt is queued either way. Unset or ``[]`` = none."""
+        from gateway.run import _load_gateway_config
+        try:
+            configured = ((_load_gateway_config() or {}).get("display") or {}).get("queue_ack_muted_chats")
+        except Exception:
+            return False
+        if not configured:
+            return False
+        if not isinstance(configured, (list, tuple, set)):
+            configured = [configured]
+        chat_id = str(getattr(source, "chat_id", "") or "")
+        return bool(chat_id) and chat_id in {str(c) for c in configured if c}
 
     async def _busy_steer_command(self, event: MessageEvent, quick_key: str, source):
         # /steer lands BETWEEN tool-call iterations of the same run (appended to the last tool

@@ -674,3 +674,48 @@ def test_user_reset_counts_a_popped_unclaimed_follow_up(rig):
     qm.before_scope_clear(runner, KEY, "session_reset")
     assert qm.take_reset_drop_suffix(runner, KEY).strip().startswith("Dropped 1 ")
     assert qm.claim_inflight(runner, KEY, ev) is False   # the old chain must not run it
+
+
+# --------------------------------------------------------------------------- t_0b3f66c2: queue ack mute
+
+@pytest.mark.asyncio
+async def test_queue_ack_posts_without_the_setting(rig, monkeypatch):
+    runner, adapter = rig
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda *a, **k: {"display": {}})
+    reply = await runner._busy_queue_command(_cmd("/q next thing"), KEY, _source())
+    assert reply == "Queued for the next turn."
+    assert _active(runner, adapter) == ["next thing"]
+
+
+@pytest.mark.asyncio
+async def test_queue_ack_is_muted_in_a_listed_chat_and_still_queues(rig, monkeypatch):
+    runner, adapter = rig
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_load_gateway_config",
+                        lambda *a, **k: {"display": {"queue_ack_muted_chats": [7]}})
+    assert await runner._busy_queue_command(_cmd("/q next thing"), KEY, _source()) is None
+    assert await runner._busy_queue_command(_cmd("/queue and another"), KEY, _source()) is None
+    assert _active(runner, adapter) == ["next thing", "and another"]       # queueing unchanged
+
+
+@pytest.mark.asyncio
+async def test_queue_ack_posts_in_an_unlisted_chat(rig, monkeypatch):
+    runner, adapter = rig
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_load_gateway_config",
+                        lambda *a, **k: {"display": {"queue_ack_muted_chats": ["999"]}})
+    assert await runner._busy_queue_command(_cmd("/q next thing"), KEY, _source()) == "Queued for the next turn."
+
+
+@pytest.mark.asyncio
+async def test_queue_ack_mute_keeps_the_held_note(rig, monkeypatch):
+    """Items held after /stop: the reply says so even in a muted chat (it is not a receipt)."""
+    runner, adapter = rig
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_load_gateway_config",
+                        lambda *a, **k: {"display": {"queue_ack_muted_chats": ["7"]}})
+    _seed(runner, adapter, "a")
+    qm.hold_user_items(runner, KEY, adapter)
+    reply = await runner._busy_queue_command(_cmd("/q next thing"), KEY, _source())
+    assert reply and reply.startswith("Queued for the next turn.") and len(reply) > len("Queued for the next turn.")

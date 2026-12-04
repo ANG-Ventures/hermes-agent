@@ -126,6 +126,43 @@ def is_own_echo(event: Any, home_session_id: Optional[str], is_home: bool) -> bo
     return bool(is_home and actor and actor == _s(home_session_id) and kind in OWN_ECHO_KINDS)
 
 
+OWN_ECHO_MUTED_CHATS_KEY = "kanban_own_echo_muted_chats"
+
+
+def own_echo_muted_chats(user_config: Optional[dict] = None) -> frozenset:
+    """``display.kanban_own_echo_muted_chats``: chat ids where the LINE of a session's own
+    send-back is withheld too, not only its wake (t_0b3f66c2: #logs got the operator's own
+    ``🛑 … review requested changes/BLOCK`` echoes). Unset or ``[]`` = none (behaviour unchanged).
+    ``user_config`` None = the live config.yaml."""
+    if user_config is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+
+            user_config = load_config_readonly() or {}
+        except Exception:
+            return frozenset()
+    display = (user_config or {}).get("display") if isinstance(user_config, dict) else None
+    raw = display.get(OWN_ECHO_MUTED_CHATS_KEY) if isinstance(display, dict) else None
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, (list, tuple, set)):
+        raw = [raw]
+    return frozenset(str(c) for c in raw if c)
+
+
+def own_echo_line_muted(event: Any, home_session_id: Optional[str], self_event_ids: Iterable[int],
+                        chat_id: Any, muted_chats: Iterable[str]) -> bool:
+    """True when ``event`` is a ``changes_requested`` its receiver's own session made (the actor
+    is the card's home session, or lives in the subscriber chat) and the chat the line would post
+    to is listed in :data:`OWN_ECHO_MUTED_CHATS_KEY`. A send-back by anyone else still posts."""
+    if str(chat_id or "") not in set(muted_chats or ()):
+        return False
+    g = (lambda k: event.get(k)) if isinstance(event, dict) else (lambda k: getattr(event, k, None))
+    if _s(g("kind")) != "changes_requested":
+        return False
+    return g("id") in set(self_event_ids or ()) or is_own_echo(event, home_session_id, True)
+
+
 def is_operator_own_echo(event: Any, home_session_id: Optional[str], receiver_profile: Optional[str]) -> bool:
     """:func:`is_own_echo` for an ``operator:<name>`` home (t_fa08b93d).
 

@@ -2468,6 +2468,8 @@ class GatewayKanbanWatchersMixin:
 
                 deliveries = await asyncio.to_thread(_collect)
                 lifecycle_channel = _resolve_lifecycle_channel() if deliveries else None
+                # t_0b3f66c2: chats where a session's own send-back posts no line.
+                _own_echo_muted = _ns.own_echo_muted_chats() if deliveries else frozenset()
                 # kanban.lifecycle_digest_seconds (t_d62bd921): batch routed lines.
                 _digest_window = (
                     _resolve_lifecycle_digest_seconds() if lifecycle_channel else 0
@@ -2885,6 +2887,12 @@ class GatewayKanbanWatchersMixin:
                         # (held with the digest when one is configured) and a
                         # notify_suppressed receipt lands on the card; the
                         # wake below skips it. No lifecycle channel: receipt only.
+                        # t_0b3f66c2: the session's own send-back, in a chat listed in
+                        # display.kanban_own_echo_muted_chats, posts no line there either.
+                        if _own_echo_muted and ev.id not in (d.get("suppressed") or {}) and _ns.own_echo_line_muted(
+                                ev, getattr(task, "session_id", None) if task else None,
+                                d.get("self_event_ids"), send_chat_id, _own_echo_muted):
+                            d.setdefault("suppressed", {})[ev.id] = _ns.REASON_OWN_ECHO
                         _why_suppressed = (d.get("suppressed") or {}).get(ev.id)
                         if _why_suppressed and not await _to_thread_process_service(
                             _ns.record_suppressed, board_slug, sub["task_id"], ev,
