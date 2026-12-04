@@ -6191,6 +6191,46 @@ def _reanchor_stale_cron(d: _DueJob) -> bool:
     return False
 
 
+# The cron expr the stored next_run_at was last checked against (runtime field, t_fa36ee76).
+NEXT_RUN_EXPR_KEY = "next_run_expr"
+
+
+def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
+    """Re-anchor a cron job whose expr changed since its next_run_at was stamped; True when
+    re-anchored (caller skips this tick, never fires).
+
+    Runs on every scan, due or not, so a registry/deploy change takes effect on the first tick
+    that loads it. Without it a future slot of the OLD expr was kept until it came due
+    (_reanchor_stale_cron only checks due instants): 13 h and six missed 2-hourly runs on
+    2026-12-03/04. A record with no stamp (pre-fix, or new) adopts the current expr unless its
+    slot is off the current lattice for the expr-edit reason, then re-anchors the same way."""
+    expr = d.schedule.get("expr")
+    stamped = d.job.get(NEXT_RUN_EXPR_KEY)
+    if not expr or stamped == expr:
+        return False
+    if stamped is None:
+        stale = _classify_stale_cron_next_run(
+            d.schedule, d.raw_next_run_dt, d.next_run_dt) == STALE_CRON_EXPR_EDIT
+        if stale:
+            from cron.quota_hold import is_recovery_fire
+            from cron.unreachable_retry import is_retry_fire
+            stale = not (is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run))
+        if not stale:
+            d.job[NEXT_RUN_EXPR_KEY] = expr
+            d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
+            return False
+    new_next = d.recompute_next()
+    if not new_next:
+        return False
+    logger.info(
+        "Job '%s' cron expression changed (%r -> %r); next_run_at %s belongs to the old "
+        "schedule; re-anchoring to %s without firing.",
+        d.label, stamped, expr, d.next_run, new_next)
+    d.job.update({"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
+    d.scan.persist(d.job["id"], **{"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
+    return True
+
+
 def _fast_forward_missed_recurring(d: _DueJob, grace: int) -> bool:
     """Re-anchor accumulated misses; return whether catch-up was explicitly disabled.
 
@@ -6375,6 +6415,8 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     # into both fields, and any rewrite of next_run_at (edit, re-anchor, fire-claim advance) must
     # invalidate the marker. Do not "fix" this with _ensure_aware normalization.
     manual_run = job.get("manual_run_at") == next_run
+    if kind == "cron" and not manual_run and _reanchor_changed_cron_expr(d):
+        return False
     from cron.occurrences import (
         LedgerUnavailable, completed_occurrence_at, rewound_watermark, scheduled_instant)
 

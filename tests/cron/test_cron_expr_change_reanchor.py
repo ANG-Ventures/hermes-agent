@@ -1,0 +1,136 @@
+"""A changed cron expr re-anchors next_run_at on the first scan that loads it (t_fa36ee76).
+
+Before: the stored next_run_at of the OLD expr was kept until that slot came due (the stale guard
+only looks at due instants). Job 4a4c5802580b went from "10 7 */3 * *" to "40 */2 * * *" at
+2026-12-03 19:15 and kept 12-04 07:10: 13 h and six missed runs. Real store, temp HERMES_HOME.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+LA = ZoneInfo("America/Los_Angeles")
+# The incident: the registry change landed at 19:15 on 12-03.
+_RELOAD_AT = datetime(2026, 12, 3, 19, 16, tzinfo=LA)
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    import hermes_time
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_TIMEZONE", "America/Los_Angeles")
+    hermes_time.reset_cache()
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: _RELOAD_AT)
+    yield tmp_path
+    hermes_time.reset_cache()
+
+
+def _set_expr(job_id: str, expr: str) -> None:
+    """Registry reload: the definition's expr changes, runtime fields are untouched."""
+    from cron.jobs import load_jobs, save_jobs
+
+    jobs = load_jobs()
+    for j in jobs:
+        if j["id"] == job_id:
+            j["schedule"] = {"kind": "cron", "expr": expr}
+    save_jobs(jobs)
+
+
+def _job_on_three_day_expr() -> str:
+    from cron.jobs import create_job, get_due_jobs, get_job
+
+    job = create_job(prompt="x", schedule="10 7 */3 * *", name="keepalive")
+    assert get_due_jobs() == []  # first scan stamps the expr the slot was computed for
+    stored = get_job(job["id"])
+    assert stored["next_run_expr"] == "10 7 */3 * *"
+    assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 4, 7, 10, tzinfo=LA)
+    return job["id"]
+
+
+def test_three_day_to_two_hour_reanchors_at_reload_without_firing(home):
+    from cron.jobs import get_due_jobs, get_job
+
+    jid = _job_on_three_day_expr()
+    _set_expr(jid, "40 */2 * * *")
+
+    due = get_due_jobs()
+
+    assert due == []  # nothing fires at reload
+    stored = get_job(jid)
+    assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 3, 20, 40, tzinfo=LA)
+    assert stored["next_run_expr"] == "40 */2 * * *"
+
+
+def test_new_slot_fires_after_reanchor(home, monkeypatch):
+    from cron.jobs import get_due_jobs
+
+    jid = _job_on_three_day_expr()
+    _set_expr(jid, "40 */2 * * *")
+    assert get_due_jobs() == []
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 20, 40, 5, tzinfo=LA))
+
+    assert [j["id"] for j in get_due_jobs()] == [jid]
+
+
+def test_old_slot_on_new_lattice_is_still_reanchored(home):
+    """Monthly -> daily: the monthly slot IS a daily occurrence, so a lattice check alone keeps
+    it (up to a month); the stored expr catches it."""
+    from cron.jobs import create_job, get_due_jobs, get_job
+
+    job = create_job(prompt="x", schedule="0 9 1 * *", name="monthly")
+    get_due_jobs()
+    _set_expr(job["id"], "0 9 * * *")
+
+    assert get_due_jobs() == []
+    assert datetime.fromisoformat(get_job(job["id"])["next_run_at"]) == datetime(
+        2026, 12, 4, 9, 0, tzinfo=LA)
+
+
+def test_unchanged_expr_keeps_slot(home):
+    from cron.jobs import get_due_jobs, get_job
+
+    jid = _job_on_three_day_expr()
+    before = get_job(jid)["next_run_at"]
+    get_due_jobs()
+    assert get_job(jid)["next_run_at"] == before
+
+
+def test_unstamped_record_with_old_lattice_slot_reanchors(home):
+    """A record from before the stamp existed, changed before the deploy: its future old-expr
+    slot is off the new lattice, so the first scan re-anchors it without firing."""
+    from cron.jobs import create_job, get_due_jobs, get_job, load_jobs, save_jobs
+
+    job = create_job(prompt="x", schedule="10 7 */3 * *", name="legacy")
+    jobs = load_jobs()
+    for j in jobs:
+        if j["id"] == job["id"]:
+            j.pop("next_run_expr", None)
+            j["schedule"] = {"kind": "cron", "expr": "40 */2 * * *"}
+    save_jobs(jobs)
+
+    assert get_due_jobs() == []
+    stored = get_job(job["id"])
+    assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 3, 20, 40, tzinfo=LA)
+    assert stored["next_run_expr"] == "40 */2 * * *"
+
+
+def test_unstamped_record_on_lattice_adopts_stamp(home):
+    from cron.jobs import create_job, get_due_jobs, get_job
+
+    job = create_job(prompt="x", schedule="40 */2 * * *", name="fresh")
+    before = get_job(job["id"])["next_run_at"]
+    assert get_due_jobs() == []
+    stored = get_job(job["id"])
+    assert stored["next_run_at"] == before
+    assert stored["next_run_expr"] == "40 */2 * * *"
+
+
+def test_stamp_is_a_runtime_field():
+    from cron import runtime_state
+
+    assert "next_run_expr" in runtime_state.RUNTIME_FIELDS
