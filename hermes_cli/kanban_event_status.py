@@ -83,8 +83,9 @@ def stamp(
     """Return ``payload`` with the board's ``status_after`` for a status-changing ``kind`` (a new dict; the caller's
     is never mutated). ``tasks.status`` is read unless ``landing`` (board code only: the status a writer that appends
     before its UPDATE lands in) is given; either way it overwrites any ``status_after`` the caller put in the payload.
-    Any other kind, a non-dict payload, the switch off, a card row that is gone, or ANY exception returns ``payload``
-    unchanged."""
+    Any other kind, a non-dict payload, or the switch off returns ``payload`` unchanged. With the switch on, a caller's
+    ``status_after`` is dropped BEFORE the read, so a card row that is gone or ANY exception in the read returns the
+    payload without it: the board's stamp or no stamp, never the caller's."""
     try:
         if kind not in STATUS_CHANGING_KINDS:
             return payload
@@ -92,15 +93,19 @@ def stamp(
             return payload
         if not enabled():
             return payload
+    except Exception:
+        return payload
+    cleaned = without_status_after(payload)
+    try:
         value = landing
         if value is None:
             row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
-                return payload
+                return cleaned
             value = row[0]
-        return {**(payload or {}), STATUS_AFTER_KEY: value}
+        return {**(cleaned or {}), STATUS_AFTER_KEY: value}
     except Exception:
-        return payload
+        return cleaned
 
 
 def status_after(payload: Any) -> Optional[str]:

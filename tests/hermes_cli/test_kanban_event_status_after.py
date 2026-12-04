@@ -775,6 +775,53 @@ def test_a_failing_stamp_read_does_not_roll_back_the_claim(conn, monkeypatch):
     assert kes.stamp(conn, tid, "claimed", given) is given
 
 
+def test_caller_status_after_with_a_failing_read_leaves_no_stamp(conn, monkeypatch):
+    """Outside read 670 round 2: switch on, a caller's ``status_after`` in the payload, the status read fails. The
+    reader's probe: a CI-red sendback carrying ``status_after='done'`` with the read denied committed ``ready`` and
+    recorded ``done``. The row must carry the board's stamp or none, never the caller's."""
+    import sqlite3
+
+    tid = _in_review(conn)
+    armed = {"n": 0}
+
+    def deny_once(action, arg1, arg2, _db, _trigger):
+        if armed["n"] and action == sqlite3.SQLITE_READ and arg1 == "tasks" and arg2 == "status":
+            armed["n"] -= 1
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    real_enabled = kes.enabled
+
+    def arming_enabled():
+        armed["n"] = 1
+        return real_enabled()
+
+    payload = {
+        "v": 1, "key": "example/repo#44@" + "a" * 40 + ":ci-red:lints-fast", "repo": "example/repo", "pr": 44,
+        "head": "a" * 40, "source": "ci-red", "reason": "ci-red:lints-fast", "retry": "after_change",
+        "summary": "lints-fast red", "evidence": {"failing_ids": ["tests/test_x.py::test_y"]}, "round": 1,
+        "status_after": "done",
+    }
+    conn.set_authorizer(deny_once)
+    monkeypatch.setattr(kes, "enabled", arming_enabled)
+    try:
+        assert kb.request_sendback(conn, tid, payload=payload) == (True, "requeued")
+    finally:
+        conn.set_authorizer(None)
+    assert armed["n"] == 0  # the denial fired
+    assert kb.get_task(conn, tid).status == "ready"
+    assert kes.STATUS_AFTER_KEY not in _last(conn, tid, "sendback").payload
+    # the unit, both failure exits: a gone card row and a raising read drop the caller's key
+    monkeypatch.setattr(kes, "enabled", real_enabled)
+    assert kes.stamp(conn, "t_gone", "claimed", {"note": "x", "status_after": "done"}) == {"note": "x"}
+
+    class Boom:
+        def execute(self, *_a, **_k):
+            raise sqlite3.OperationalError("boom")
+
+    assert kes.stamp(Boom(), tid, "claimed", {"note": "x", "status_after": "done"}) == {"note": "x"}
+
+
 def test_workspace_refusal_note_still_dedupes(conn, monkeypatch):
     """The dispatcher's per-tick refusal note compares the stored payload with a fresh one: ``status_after`` on the
     stored row must not defeat that dedupe (one row per episode, not one per tick)."""
