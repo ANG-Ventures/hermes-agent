@@ -4810,11 +4810,12 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
         return None
     stored_next = job.get("next_run_at")
     stored_dt = _parse_aware(stored_next) if stored_next else None
-    if (
+    kept_elapsed = (
         job["schedule"].get("kind") in {"cron", "interval"}
         and stored_dt is not None
         and _instant_at_or_before(stored_dt, _hermes_now())
-    ):
+    )
+    if kept_elapsed:
         next_run_at = stored_next
         logger.info(
             "Job '%s' resumed with occurrence %s that elapsed while paused kept due; the next "
@@ -4834,7 +4835,9 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
         "paused_reason": None,
         "next_run_at": next_run_at,
     }
-    if next_run_at != stored_next:  # recomputed from the current schedule, not the kept slot
+    # Stamp whenever the slot was recomputed, even if it equals the stored one (Prism
+    # f2c55d45349b); only the kept elapsed slot keeps the stamp of the expr that computed it.
+    if not kept_elapsed:
         fresh = {"schedule": job["schedule"], "next_run_at": next_run_at}
         _stamp_next_run_expr(fresh)
         if NEXT_RUN_EXPR_KEY in fresh:
@@ -6226,17 +6229,18 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
     stamped = d.job.get(NEXT_RUN_EXPR_KEY)
     if not expr or stamped == expr:
         return False
-    if stamped is None:
-        stale = _classify_stale_cron_next_run(
-            d.schedule, d.raw_next_run_dt, d.next_run_dt) == STALE_CRON_EXPR_EDIT
-        if stale:
-            from cron.quota_hold import is_recovery_fire
-            from cron.unreachable_retry import is_retry_fire
-            stale = not (is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run))
-        if not stale:
-            d.job[NEXT_RUN_EXPR_KEY] = expr
-            d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
-            return False
+    from cron.quota_hold import is_recovery_fire
+    from cron.unreachable_retry import is_retry_fire
+
+    # A quota-hold / unreachable-retry instant parked under the CURRENT expr is not a schedule
+    # slot, stamped or not (both checks fingerprint the current expr, so one parked under an
+    # edited-away expr still re-anchors).
+    parked = is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run)
+    if parked or (stamped is None and _classify_stale_cron_next_run(
+            d.schedule, d.raw_next_run_dt, d.next_run_dt) != STALE_CRON_EXPR_EDIT):
+        d.job[NEXT_RUN_EXPR_KEY] = expr
+        d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
+        return False
     new_next = d.recompute_next()
     if not new_next:
         return False

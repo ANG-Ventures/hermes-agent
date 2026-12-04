@@ -162,6 +162,75 @@ def test_resume_after_paused_expr_change_stamps_the_recomputed_slot(home):
     assert stored["next_run_expr"] == "40 */2 * * *"
 
 
+def test_resume_stamps_even_when_new_expr_gives_the_same_slot(home, monkeypatch):
+    """Prism f2c55d45349b: Friday-only -> weekdays, paused over Friday 09:00. The recomputed slot
+    equals the stored one, so a timestamp-inequality test left the old stamp and the first scan
+    at 09:00:05 re-anchored past the run to Monday."""
+    from cron.jobs import create_job, get_due_jobs, get_job, pause_job, resume_job
+
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 12, 0, tzinfo=LA))
+    job = create_job(prompt="x", schedule="0 9 * * 5", name="weekly")
+    assert get_due_jobs() == []
+    assert datetime.fromisoformat(get_job(job["id"])["next_run_at"]) == datetime(
+        2026, 12, 4, 9, 0, tzinfo=LA)
+    pause_job(job["id"], "test")
+    _set_expr(job["id"], "0 9 * * 1-5")
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 8, 59, 50, tzinfo=LA))
+    resume_job(job["id"])
+    assert get_job(job["id"])["next_run_expr"] == "0 9 * * 1-5"
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 9, 0, 5, tzinfo=LA))
+
+    assert [j["id"] for j in get_due_jobs()] == [job["id"]]
+
+
+def test_resume_kept_elapsed_slot_keeps_old_stamp(home, monkeypatch):
+    """An elapsed slot kept by resume belongs to whatever expr computed it: the stamp is left
+    alone, so an expr edited while paused still re-anchors it without firing."""
+    from cron.jobs import get_due_jobs, get_job, pause_job, resume_job
+
+    jid = _job_on_three_day_expr()
+    pause_job(jid, "test")
+    _set_expr(jid, "40 */2 * * *")
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 7, 15, tzinfo=LA))
+    resume_job(jid)
+    assert get_job(jid)["next_run_expr"] == "10 7 */3 * *"
+
+    assert get_due_jobs() == []
+    assert datetime.fromisoformat(get_job(jid)["next_run_at"]) == datetime(
+        2026, 12, 4, 8, 40, tzinfo=LA)
+
+
+@pytest.mark.parametrize("parked", ["quota_hold", "unreachable_retry"])
+def test_parked_instant_under_current_expr_is_not_reanchored(home, parked):
+    """A quota-hold / unreachable-retry instant parked under the CURRENT expr (e.g. after a
+    manual run, which skips the guard) is not a schedule slot: the stale stamp must not re-anchor
+    past it. The parked instant is kept and the stamp adopts the current expr."""
+    from cron.jobs import get_due_jobs, get_job, load_jobs, save_jobs
+
+    jid = _job_on_three_day_expr()
+    parked_at = datetime(2026, 12, 3, 21, 7, tzinfo=LA).isoformat()
+    jobs = load_jobs()
+    for j in jobs:
+        if j["id"] == jid:
+            j["schedule"] = {"kind": "cron", "expr": "40 */2 * * *"}
+            j["next_run_at"] = parked_at
+            if parked == "quota_hold":
+                j["quota_hold_until"] = parked_at
+                j["quota_hold_cron_expr"] = "40 */2 * * *"
+            else:
+                j["unreachable_retry"] = {"at": parked_at, "expr": "40 */2 * * *"}
+    save_jobs(jobs)
+
+    assert get_due_jobs() == []
+    stored = get_job(jid)
+    assert stored["next_run_at"] == parked_at
+    assert stored["next_run_expr"] == "40 */2 * * *"
+
+
 def test_stamp_is_a_runtime_field():
     from cron import runtime_state
 
