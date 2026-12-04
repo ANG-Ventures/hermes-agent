@@ -153,3 +153,25 @@ def test_signature_without_stderr_tail_is_unchanged_from_the_prefix_rule():
     for err in (_err("studio install deferred by an open lease"), "Script exited with code 2\nstderr:\nboom"):
         want = hashlib.sha256(JOB["id"].encode() + _normalize_error(failure_key(err))[:200].encode()).hexdigest()[:12]
         assert _error_signature(JOB["id"], err) == want
+
+
+def test_findings_differing_only_past_char_200_are_different_incidents():
+    # ruling:t_7597d9ad-signature (b): a FINDINGS block is signed whole, no cut
+    out = "Script exited with code 1\nstdout:\nFINDINGS: " + "x" * 300
+    a, b = (_with_stderr(out + k, "KeyError: image") for k in "ab")
+    assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
+    assert _error_signature(JOB["id"], out + "a") != _error_signature(JOB["id"], out + "b")  # no stderr too
+    assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], _with_stderr(out + "a", "keyerror:  image"))
+
+
+def test_no_marker_output_differing_only_past_char_200_keeps_one_signature():
+    # Pinned on purpose (ruling:t_7597d9ad-signature): raw output with no FINDINGS marker varies run
+    # to run (counters, ids, timings), so only its first 200 normalised chars sign. Do not widen it.
+    import hashlib
+
+    from cron.incidents import _normalize_error
+    head = "Script exited with code 1\nstdout:\n" + "status line " * 20
+    a, b = head + "run took 3.1s id=aa11", head + "run took 9.7s id=ff42"
+    assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], b)
+    want = hashlib.sha256(JOB["id"].encode() + _normalize_error(a)[:200].encode()).hexdigest()[:12]
+    assert _error_signature(JOB["id"], a) == want
