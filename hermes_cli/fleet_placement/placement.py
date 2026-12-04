@@ -764,7 +764,10 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
     # consumer (managed_only).
     parents = {h.get("pressure_from") for h in doc["hosts"].values()}
     for hid, h in doc["hosts"].items():
-        if _admitted_to_no_work(h) and hid not in parents:
+        # the row that resolves as `local` stays too (t_388244df, Prism cae904cd9c93): the dispatcher's load gate
+        # reads its kanban ceiling through that alias, so dropping it turns `eligible: false` into no ceiling at all
+        local = "local" in {hid.lower(), *(str(a).lower() for a in h.get("aliases") or [])}
+        if _admitted_to_no_work(h) and hid not in parents and not local:
             continue        # a managed-only host (dell-rugged) is no candidate: left out silently (t_3f0eaa24)
         f = host_facts(hid, h, inv)
         pressure_from = h.get("pressure_from")
@@ -798,7 +801,11 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             why = f"threads {own_f['threads']} < cores {own_f['cores']}"
         elif float(h["cores_reserve"]) >= f["cores"]:
             why = f"cores_reserve {h['cores_reserve']:g} >= cores {f['cores']}"
-        if why:
+        if why and local and _admitted_to_no_work(h):
+            # the managed-only local row keeps its zero kanban ceiling without hardware facts (Prism 260677bcef61):
+            # 0c.0t = unknown, never measured; policy_refusal closes it to every consumer before any CPU arithmetic
+            f = {"cores": 0, "threads": 0}
+        elif why:
             _print_once((hid, why), f"placement: host {hid} left out of the table (closed): {why}")
             continue
         cores, threads = int(f["cores"]), int(f["threads"])
