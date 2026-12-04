@@ -52,6 +52,9 @@ def odd_home(tmp_path_factory, provider):
     return {"sb": sb, "origin": origin, "root": root, "install": first}
 
 
+@pytest.mark.slow_test(150, reason="a real hermes update, two turns and a gateway start in the call: "
+                       "est. p95 55-75 s on GitHub-hosted (file p95 175 s over 28 main runs minus the "
+                       "101-122 s install fixture); stopped at the 60 s wall in main run 47402600271")
 def test_install_update_gateway_and_turn_under_a_non_ascii_spaced_home(odd_home, provider):
     sb, first = odd_home["sb"], odd_home["install"]
     assert ODD_DIR in str(sb.home), "harness: sandbox HOME is not under the odd directory"

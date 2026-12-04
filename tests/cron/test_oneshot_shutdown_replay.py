@@ -63,8 +63,11 @@ _OWNER = textwrap.dedent(
         os._exit(0)
 
     signal.signal(signal.SIGTERM, on_term)
+    # Not time.sleep: a SIGTERM landing just before the sleep starts would not wake it (t_af257407).
+    from tests._fixtures.signal_wait import arm_signal_wakeup, wait_for_signal
+    wake = arm_signal_wakeup()
     print("RUNNING", row["id"], flush=True)
-    time.sleep(600)
+    wait_for_signal(wake, 600)
     """
 )
 
