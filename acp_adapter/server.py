@@ -799,9 +799,11 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             os.environ["HERMES_SESSION_ID"] = session_id
 
             # Auto-titling fires in the turn prologue; push the title now as a session-info update.
+            # Build the coroutine ON the loop: created here (title thread) it leaks unawaited once the loop
+            # is closed, and its RuntimeWarning during interpreter shutdown hung the exit (t_af257407).
             def _notify_title_update(_title: str, _source: str) -> None:
-                if conn:
-                    loop.call_soon_threadsafe(asyncio.create_task, self._send_session_info_update(session_id))
+                if conn and not loop.is_closed():
+                    loop.call_soon_threadsafe(lambda: asyncio.create_task(self._send_session_info_update(session_id)))
 
             agent._on_session_title = _notify_title_update
             try:

@@ -229,6 +229,11 @@ def main(argv: list[str] | None = None) -> None:
         # ended-session guard keeps prune/archive away from them (#118216). A
         # later load/resume reopens the row (acp_adapter.session._restore).
         agent.session_manager.end_all_sessions()
+        # The auto-title thread is a daemon: left running into interpreter finalization it froze holding
+        # a lock (the warnings mutex) the main thread's shutdown GC then waited on forever (t_af257407).
+        from agent.title_generator import wait_for_title_upgrades
+
+        wait_for_title_upgrades()
 
 
 if __name__ == "__main__":
