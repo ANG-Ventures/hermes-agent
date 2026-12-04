@@ -375,6 +375,15 @@ def test_build_router_wires_bridge_knobs(tmp_path):
     assert ex._fallback_ref == "op://V/f/secret"
 
 
+def test_default_fallback_is_studio_loopback_bridge(tmp_path):
+    """The gemini fallback defaults to the host's own bridge on loopback, never ACE-AI's
+    192.168.1.216:18813 (retired in provider-relay V3 Phase P step S2, t_a081836e)."""
+    cfg = {"mem0_capture_router": {"enabled": True, "staging_dir": str(tmp_path / "s")}}
+    ex = build_router_from_config(cfg)._extractor
+    assert ex._fallback_url == "http://127.0.0.1:18813/v1/chat/completions"
+    assert BridgeExtractor()._fallback_url == ex._fallback_url
+
+
 def test_secret_cache_ttl_and_single_mint():
     """TTL'd secret cache + per-ref lock: concurrent first calls mint ONCE; expiry re-mints
     (Greptile #250 P2 x2)."""
