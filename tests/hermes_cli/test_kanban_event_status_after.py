@@ -160,6 +160,20 @@ def test_review_requested(conn):
     _assert_after(conn, tid, "review_requested", "review")
 
 
+def test_review_requested_by_reopen_to_review(conn):
+    """Prism 65d30e76b311: ``reopen --to review`` writes its handoff BEFORE the UPDATE (same txn); the handoff must
+    still name ``review``, not the ``done`` it was read from."""
+    tid, run_id = _running(conn)
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "review_requested", {"implementer": "dev", "reviewer": "human:apollo",
+                                                        "pr_url": PR, "head_sha": "a" * 40})
+        kb._end_run(conn, tid, outcome="completed", status="done", metadata={"pr_url": PR})
+        conn.execute("UPDATE tasks SET status='done', claim_lock=NULL WHERE id=?", (tid,))
+    assert kb.reopen_task(conn, tid, actor="operator", reason="candidate still open", to_status="review") == (True, None)
+    _assert_after(conn, tid, "review_requested", "review")
+    _assert_after(conn, tid, "reopened", "review")
+
+
 @covers("changes_requested")
 def test_changes_requested(conn, monkeypatch):
     """The operator send-back on a parked review (test_kanban_review_sendback's recipe)."""

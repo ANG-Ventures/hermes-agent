@@ -1,6 +1,8 @@
 """Review-entry provenance for operator-reopened candidates."""
 from __future__ import annotations
 
+from hermes_cli import kanban_event_status as _kes
+
 
 def record_reopened_candidate(conn, task_id, *, actor, reviewer, reason, run_id):
     from hermes_cli import kanban_db as kb
@@ -36,6 +38,8 @@ def record_reopened_candidate(conn, task_id, *, actor, reviewer, reason, run_id)
         "provenance": "implementation_run" if run is not None else "operator-bound",
         "actor": actor,
         **{key: identity[key] for key in ("pr_url", "head_sha") if identity.get(key)},
+        # Written before reopen_task's UPDATE to review (same txn): name the status it lands in (t_52958ca7).
+        **({_kes.STATUS_AFTER_KEY: "review"} if _kes.enabled() else {}),
     }, run_id=run_id)
 
 
