@@ -2,11 +2,16 @@
 
 import asyncio
 import json
+import sys
 
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig, _apply_env_overrides
 from gateway.platforms.msgraph_webhook import AIOHTTP_AVAILABLE, MSGraphWebhookAdapter
+
+# anyio's pytest plugin is not autoloaded (pyproject addopts: -p no:anyio); this file loads it.
+# A run that clears addopts autoloads it already, and loading it twice is an error.
+pytest_plugins = [] if "anyio.pytest_plugin" in sys.modules else ["anyio.pytest_plugin"]
 
 
 def _make_adapter(**extra_overrides) -> MSGraphWebhookAdapter:

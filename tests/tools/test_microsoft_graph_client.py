@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import httpx
 import pytest
@@ -13,6 +14,10 @@ from tools.microsoft_graph_client import (
     MicrosoftGraphClient,
     MicrosoftGraphClientError,
 )
+
+# anyio's pytest plugin is not autoloaded (pyproject addopts: -p no:anyio); this file loads it.
+# A run that clears addopts autoloads it already, and loading it twice is an error.
+pytest_plugins = [] if "anyio.pytest_plugin" in sys.modules else ["anyio.pytest_plugin"]
 
 
 def _make_provider() -> MicrosoftGraphTokenProvider:

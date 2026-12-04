@@ -14,6 +14,10 @@ from starlette.concurrency import run_in_threadpool
 
 from hermes_cli import kanban_db as kb
 
+# anyio's pytest plugin is not autoloaded (pyproject addopts: -p no:anyio); this file loads it.
+# A run that clears addopts autoloads it already, and loading it twice is an error.
+pytest_plugins = [] if "anyio.pytest_plugin" in sys.modules else ["anyio.pytest_plugin"]
+
 OK = 200
 BOARD_PATH = "/api/plugins/kanban/board?board=default"  # S7: the SPA always names the board
 STATUS_PATH = "/probe"

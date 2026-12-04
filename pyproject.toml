@@ -872,6 +872,7 @@ tools = ["bot_desktop/launcher.sh", "bot_desktop/wallpaper.png"]
 testpaths = ["tests"]
 empty_parameter_set_mark = "fail_at_collect"
 markers = [
+  "anyio: run the coroutine test via anyio (the file loads anyio.pytest_plugin through pytest_plugins; it is not autoloaded)",
   "integration: marks tests requiring external services (API keys, Modal, etc.)",
   "live: secrets-gated canaries against REAL LLM provider APIs (spends money; select with -m live)",
   "real_concurrent_gate: opt out of the autouse stub that disables _detect_concurrent_hermes_instances",
@@ -886,7 +887,9 @@ markers = [
   "platforms(*specs, arch=None, arch_negate=False): run only on hosts matching at least one spec — linux/macos/windows/posix/any, 'not X' negation, optional arch filter",
 ]
 # integration tests take way too long to run in the normal CI environments
-addopts = "-m 'not integration and not live'"
+# -p no:anyio: anyio's pytest11 plugin cost every test process its import; the
+# files that use @pytest.mark.anyio load it themselves through pytest_plugins.
+addopts = "-m 'not integration and not live' -p no:anyio"
 
 [tool.ty.environment]
 python-version = "3.13"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -9,6 +10,10 @@ from plugins.teams_pipeline.meetings import (
     resolve_meeting_reference,
 )
 from plugins.teams_pipeline.models import MeetingArtifact, TeamsMeetingRef
+
+# anyio's pytest plugin is not autoloaded (pyproject addopts: -p no:anyio); this file loads it.
+# A run that clears addopts autoloads it already, and loading it twice is an error.
+pytest_plugins = [] if "anyio.pytest_plugin" in sys.modules else ["anyio.pytest_plugin"]
 
 
 class FakeGraphClient:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -18,6 +19,10 @@ from plugins.teams_pipeline.meetings import (
 from plugins.teams_pipeline.models import MeetingArtifact
 from plugins.teams_pipeline.pipeline import TeamsMeetingPipeline
 from plugins.teams_pipeline.store import TeamsPipelineStore
+
+# anyio's pytest plugin is not autoloaded (pyproject addopts: -p no:anyio); this file loads it.
+# A run that clears addopts autoloads it already, and loading it twice is an error.
+pytest_plugins = [] if "anyio.pytest_plugin" in sys.modules else ["anyio.pytest_plugin"]
 
 
 class FakeGraphClient:

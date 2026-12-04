@@ -14,6 +14,10 @@ from hermes_cli import resource_limits
 from hermes_cli import dashboard_procs
 from hermes_cli import main_dashboard
 
+# anyio's pytest plugin is not autoloaded (pyproject addopts: -p no:anyio); this file loads it.
+# A run that clears addopts autoloads it already, and loading it twice is an error.
+pytest_plugins = [] if "anyio.pytest_plugin" in sys.modules else ["anyio.pytest_plugin"]
+
 
 class _FakeResource:
     RLIMIT_NOFILE = 7

@@ -10,6 +10,7 @@ ten minutes, so the throwaway can be the one that survives.
 from __future__ import annotations
 
 import json
+import sys
 import types
 import weakref
 
@@ -19,6 +20,10 @@ from gateway.config import Platform
 from gateway.session import SessionSource
 from gateway.run import GatewayRunner
 from gateway.run_turn_runner import TurnRunner
+
+# anyio's pytest plugin is not autoloaded (pyproject addopts: -p no:anyio); this file loads it.
+# A run that clears addopts autoloads it already, and loading it twice is an error.
+pytest_plugins = [] if "anyio.pytest_plugin" in sys.modules else ["anyio.pytest_plugin"]
 
 
 def _attach(lane):
