@@ -144,6 +144,24 @@ def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch)
     monkeypatch.setattr(inv, "_apply_capabilities", lambda _rows, **_kwargs: None)
     monkeypatch.setattr(inv, "_apply_featured", lambda _rows, **_kwargs: None)
     monkeypatch.setattr(inv, "_pricing_prewarm_threads", {})
+    # Hermetic models.dev: with a cold registry, _strip_aggregator_overlaps -> is_routing_aggregator
+    # -> get_provider fetched https://models.dev/api.json on this thread (2.65 s in a cProfile on
+    # ci-box, t_5ed2f92b). A warm registry keeps the picker on its cache path; the seam records
+    # any fetch that still gets through.
+    from agent import models_dev as mdev
+
+    models_dev_fetches: list[str] = []
+
+    def no_models_dev_network(**_kwargs):
+        models_dev_fetches.append(current_thread().name)
+        raise AssertionError("models.dev network fetch in a hermetic test")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", no_models_dev_network)
+    monkeypatch.setattr(mdev, "_models_dev_cache", {
+        "openrouter": {"id": "openrouter", "name": "OpenRouter", "env": ["OPENROUTER_API_KEY"],
+                       "api": "https://openrouter.ai/api/v1", "models": {}},
+    })
+    monkeypatch.setattr(mdev, "_models_dev_cache_time", float("inf"))
 
     try:
         payload = inv.build_model_options_payload(
@@ -161,6 +179,7 @@ def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch)
         assert "pricing" not in payload["providers"][0]
         assert fetch_started.wait(timeout=30), "pricing should prewarm in the background"
         assert not fetch_finished.is_set()
+        assert models_dev_fetches == [], f"models.dev fetched on {models_dev_fetches}"
     finally:
         threads = list(inv._pricing_prewarm_threads.values())
         release_fetch.set()

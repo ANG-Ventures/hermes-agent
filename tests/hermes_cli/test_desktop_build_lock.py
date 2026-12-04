@@ -178,17 +178,21 @@ def test_gui_releases_lock_before_packaged_electron_handoff(tmp_path, monkeypatc
     assert exc.value.code == 0
 
 
-@pytest.mark.slow_test(
-    90,
-    reason="runs the real failing desktop build under the lock; measured in ci-runner-ang-hermes:1 "
-    "--cpus 4 on ci-box: 58 s alone (x1.5 = 87), 110 s beside 7 busy workers (t_44dcc531)",
-)
 def test_gui_releases_lock_after_build_failure(tmp_path, monkeypatch, capsys):
     """A failed build must not deadlock the next `hermes desktop`."""
     root = _checkout(tmp_path)
     monkeypatch.setattr("hermes_cli.main.PROJECT_ROOT", root, raising=False)
+    # The npm toolchain ensure and the node-deps prep are not this test's subject:
+    # unstubbed, source_build_env downloads uv + node over the network (pm.ensure)
+    # and blew the 90 s cap on main run 47414862639 (t_5ed2f92b).
+    steps: list[str] = []
+    monkeypatch.setattr("hermes_cli.source_build.source_build_env",
+                        lambda env, **_kw: (steps.append("env"), {"PATH": "/usr/bin"})[1])
+    monkeypatch.setattr("hermes_cli.source_build.prepare_source_dependencies",
+                        lambda *_a, **_kw: steps.append("deps"))
 
     def failing_build(*_args, **_kwargs):
+        steps.append("build")
         raise RuntimeError("tsc missing: ENOTEMPTY node_modules race")
 
     with patch("hermes_cli.main_desktop._desktop_launch_env", return_value=({}, [])), \
@@ -198,6 +202,8 @@ def test_gui_releases_lock_after_build_failure(tmp_path, monkeypatch, capsys):
         cli_desktop.cmd_gui(_args(build_only=True))
 
     assert exc.value.code == 1
+    assert steps == ["env", "deps", "build"], "the failure must come from the build step under the lock"
+    assert "tsc missing" in capsys.readouterr().out
     successor = DesktopBuildLock(root)
     assert successor.acquire() is True, "build lock was not released after a failed build"
     successor.release()

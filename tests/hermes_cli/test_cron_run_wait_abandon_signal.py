@@ -172,10 +172,11 @@ def test_slow_record_within_hook_budget_lands_before_exit(tmp_path):
 def test_record_wait_follows_configured_hook_budget(tmp_path):
     """The wait is the configured hook budget plus a margin, not a constant: with a 1 s budget a
     15 s recorder is abandoned and the process exits well before the record would land."""
-    rc, out, elapsed = _run_and_sigterm(tmp_path, "delay=15", hook_callback_timeout=1)
+    rc, out, _ = _run_and_sigterm(tmp_path, "delay=15", hook_callback_timeout=1)
     assert rc == 128 + signal.SIGTERM
+    # State, not a stopwatch (t_5ed2f92b): had the handler waited the 15 s out, the recorder
+    # would have written hooks.json before the exit.
     assert not out.exists()
-    assert elapsed < 15
 
 
 @pytest.mark.platforms("posix")
