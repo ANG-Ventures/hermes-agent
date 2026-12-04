@@ -582,3 +582,49 @@ def test_model_options_cold_models_dev_never_fetches_on_the_request_path(monkeyp
             thread.join(timeout=10)
     # The cold registry is refreshed by the background prewarm, off the request thread.
     assert fetch_threads and request_thread.name not in fetch_threads, fetch_threads
+
+
+def test_model_options_cold_models_dev_real_listing_never_fetches_on_the_request_path(monkeypatch, tmp_path):
+    """Same cold-cache, unreachable-network case through the REAL list_authenticated_providers
+    (Prism 0fdf4a5be6b9 on #686): provider discovery read models.dev with a foreground
+    fetch_models_dev() before any row was built. The read path must stay cache-only."""
+    from agent import models_dev as mdev
+
+    request_thread = current_thread()
+    fetch_threads: list[str] = []
+    request_path_fetches: list[str] = []
+
+    def unreachable(**_kwargs):
+        fetch_threads.append(current_thread().name)
+        if current_thread() is request_thread:
+            request_path_fetches.append(current_thread().name)
+        raise OSError("models.dev unreachable (test seam)")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", unreachable)
+    monkeypatch.setattr(mdev, "_get_cache_path", lambda: tmp_path / "models_dev_cache.json")
+    monkeypatch.setattr(mdev, "_get_etag_path", lambda: tmp_path / "models_dev_cache.etag")
+    monkeypatch.setattr(mdev, "_models_dev_cache", {})
+    monkeypatch.setattr(mdev, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(mdev, "_models_dev_retry_after", 0)
+    monkeypatch.setattr(mdev, "_models_dev_refresh_in_flight", False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-not-a-real-key")
+    monkeypatch.setattr(models_pricing, "get_pricing_for_provider", lambda *_a, **_kw: {})
+    monkeypatch.setattr(inv, "_pricing_prewarm_threads", {})
+
+    try:
+        payload = inv.build_model_options_payload(
+            inv.ConfigContext(
+                current_provider="openrouter", current_model="vendor/model", current_base_url="",
+                user_providers={}, custom_providers=[],
+            )
+        )
+        assert request_path_fetches == [], "models.dev fetched on the request thread"
+        assert "openrouter" in {r["slug"] for r in payload["providers"]}
+    finally:
+        for thread in list(inv._pricing_prewarm_threads.values()):
+            thread.join(timeout=10)
+        for thread in __import__("threading").enumerate():
+            if thread.name == "models-dev-refresh":
+                thread.join(timeout=10)
+    # The cold registry is warmed off the request thread.
+    assert fetch_threads and request_thread.name not in fetch_threads, fetch_threads

@@ -848,7 +848,8 @@ def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
         configured = user_providers.get(hermes_id) if isinstance(user_providers, dict) else None
         configured_models = _declared_model_ids(configured.get("models")) if isinstance(configured, dict) else []
         model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
-        pinfo = get_provider_info(mdev_id)
+        # Zero-arg form on the blocking path: test sites stub get_provider_info with one-arg lambdas.
+        pinfo = get_provider_info(mdev_id, allow_network=False) if b.non_blocking_catalogs else get_provider_info(mdev_id)
         display_name = pconfig.name if pconfig and pconfig.name else (pinfo.name if pinfo else mdev_id)
         b.add_builtin_row(
             hermes_id, display_name, b.current_provider in (hermes_id, mdev_id), model_ids, "built-in")
@@ -1253,7 +1254,15 @@ def list_authenticated_providers(
     current_base_url = str(current_base_url or "").strip()
     current_model = str(current_model or "").strip()
     user_providers = stringify_provider_map(user_providers)
-    data = fetch_models_dev()
+    if non_blocking_catalogs:
+        # GUI read path: memory/disk cache only. A cold registry warms on a background thread, so
+        # the first open never waits on models.dev (5 s connect + 10 s read timeout) (t_61c97038).
+        data = fetch_models_dev(allow_network=False)
+        if not data:
+            from agent.models_dev import _start_background_refresh_models_dev
+            _start_background_refresh_models_dev()
+    else:
+        data = fetch_models_dev()
 
     # A single excluded entry like ``copilot`` hides the provider under every key it surfaces
     # as (hermes_id / mdev_id / canonical slug).
