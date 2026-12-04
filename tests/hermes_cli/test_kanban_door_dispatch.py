@@ -108,9 +108,11 @@ def fleet(tmp_path, monkeypatch):
     from hermes_cli import fleet_placement
     try:
         demand = fleet_placement.admission_demand
-    except ImportError:  # POSIX-only module (fcntl/pwd): no placement root to provision on native Windows
-        pass
-    else:
+    except ImportError:  # older vendored copy imported fcntl/pwd at module top: no import on native Windows
+        demand = None
+    # Native Windows imports the module (fcntl optional since 83a854ea0d47) but cannot os.open() a directory, so
+    # provision_root raises PermissionError there: no placement root to provision without flock.
+    if demand is not None and demand.fcntl is not None:
         demand._receipt_path(root.absolute())
     # The orphan sweep walks the HOST process table and realpath()s every init-parented process's cwd, which reads
     # the real hermes home; this file tests the door, not the sweep.
