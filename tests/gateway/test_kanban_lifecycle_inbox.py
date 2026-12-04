@@ -96,8 +96,11 @@ SEND_BACK = {"reason": "SEND-BACK, one round", "reviewer": "human:apollo",
              "implementer": "daedalus", "status": "ready"}
 
 
-def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None, mode="notify+wake"):
-    """A card homed in ``home`` with a subscriber row on "apollo-chat" and one ``kind`` event."""
+def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None, mode="notify+wake", then=(),
+          run_meta=None, ready_child=False):
+    """A card homed in ``home`` with a subscriber row on "apollo-chat" and one ``kind`` event, then
+    the ``then`` events ``(kind, payload, actor)`` in order (all claimed by the same tick). ``run_meta``:
+    the first event rides an ended run carrying that ``task_runs.metadata``."""
     conn = kbc.connect()
     try:
         task_id = kb.create_task(conn, boomerang_wake=False, title="card under test",
@@ -105,10 +108,20 @@ def _card(*, home=SESSION_A, kind="changes_requested", payload=None, actor=None,
         kbn.add_notify_sub(conn, task_id=task_id, platform="telegram", chat_id="apollo-chat",
                            chat_type="group", delivery_mode=mode, user_id="ace", notifier_profile="default",
                            delivery_metadata={"chat_type": "group"})
-        kb._append_event(conn, task_id, kind=kind, payload=SEND_BACK if payload is None else payload)
-        if actor:
-            conn.execute("UPDATE task_events SET actor_session_id=? WHERE task_id=? AND kind=?",
-                         (actor, task_id, kind))
+        for i, (k, p, a) in enumerate(((kind, SEND_BACK if payload is None else payload, actor), *then)):
+            run_id = None
+            if run_meta is not None and i == 0:
+                with kb.write_txn(conn):
+                    run_id = kb._synthesize_ended_run(conn, task_id, outcome=k, metadata=run_meta)
+            kb._append_event(conn, task_id, kind=k, payload=p, run_id=run_id)
+            if a:
+                conn.execute("UPDATE task_events SET actor_session_id=? WHERE id=(SELECT max(id) FROM task_events "
+                             "WHERE task_id=?)", (a, task_id))
+                conn.commit()
+        if ready_child:   # a child gated only on this card, which is now done: ready to arm
+            kb.create_task(conn, boomerang_wake=False, title="gated child", assignee="daedalus",
+                           session_id=home, parents=[task_id])
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (task_id,))
             conn.commit()
         return task_id
     finally:
@@ -309,3 +322,195 @@ def test_inbox_delivery_clears_the_send_failure_streak(env, monkeypatch):
                                       ({"lifecycle_inbox": True}, True), (None, True)])
 def test_parse_enabled(cfg, want):
     assert li.parse_enabled(cfg) is want
+
+
+# t_68aa9e4a: an event the card's OWN home session made is an own echo wherever the subscription sits:
+# no wake and no inbox item (the subscriber chat here is "apollo-chat", the home is SESSION_A in "alerts-chat").
+# Measured on the live board 2026-12-04 (session 20261111_224326_f1a10ee6, 7 days): all 554 lifecycle events
+# stamped with the home's id trace to that session's own tool call naming the card; its 2057 child sessions
+# (review forks, boomerang readers, delegations) wrote under their OWN ids (1 event). So a child is "another
+# session" here, and keeps today's routing.
+CHILD_OF_A = "20261204_075415_73323b"   # a fork of SESSION_A: its own id, its parent's origin chat
+WORKER = "20261204_093000_aaaaaa"       # a kanban worker's session
+
+
+@pytest.mark.parametrize("kind,payload", [
+    ("changes_requested", None),
+    ("completed", {"summary": "closed by the operator", "result_len": 0}),
+])
+def test_home_session_own_event_on_foreign_sub_no_wake_no_inbox_no_post(env, monkeypatch, kind, payload):
+    # Before this change: one inbox item (record+ack) and one wake for this exact tick.
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=SESSION_A)
+    assert calls == []                                            # no inbox item
+    assert adapter.sent == []                                     # and no post in the subscriber chat
+    assert adapter.handled == []                                  # and no wake
+
+
+@pytest.mark.parametrize("actor", [SUB_SESSION + "x", CHILD_OF_A, None], ids=["other-session", "child-of-home", "none"])
+def test_same_send_back_by_another_session_still_inboxes_and_wakes(env, monkeypatch, actor):
+    """Includes the child of the home (fork, wake reader, delegation): its own id, so not the home's own."""
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=actor)
+    assert [c["op"] for c in calls] == ["record", "ack"]
+    assert adapter.sent == [] and len(adapter.handled) == 1
+
+
+@pytest.mark.parametrize("kind,payload", [
+    ("completed", {"summary": "PR open, CI green", "result_len": 0}),
+    ("review_requested", {"summary": "PR open, CI green"}),
+])
+def test_worker_handback_on_foreign_card_routes_as_main(env, monkeypatch, kind, payload):
+    _, base, _ = _tick(env, monkeypatch, main=True, kind=kind, payload=payload, actor=WORKER)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=WORKER)
+    assert [c["op"] for c in calls] == ["record", "ack"]
+    assert len(adapter.handled) == len(base.handled)
+    if kind == "completed":
+        assert len(adapter.handled) == 1
+
+
+def test_home_session_own_event_on_wake_only_sub_keeps_todays_wake(env, monkeypatch):
+    """A wake-only sub's wake IS its delivery (d9c37a52d911): unchanged."""
+    _, base, _ = _tick(env, monkeypatch, main=True, actor=SESSION_A, mode="wake")
+    _, adapter, _ = _tick(env, monkeypatch, main=False, actor=SESSION_A, mode="wake")
+    assert len(adapter.handled) == len(base.handled) == 1
+
+
+def test_home_session_own_event_with_inbox_switched_off_posts_as_before(env, monkeypatch):
+    monkeypatch.setattr(li, "resolve_enabled", lambda profile=None, multiplex=False: False)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=SESSION_A)
+    assert len(adapter.sent) == 1 and calls == []
+    assert adapter.handled == []                                  # the wake rule does not hang on the switch
+
+
+def test_is_home_actor():
+    from gateway import kanban_notify_suppress as ns
+
+    sb = {"kind": "changes_requested"}
+    assert ns.is_home_actor({**sb, "actor_session_id": SESSION_A}, SESSION_A) is True
+    assert ns.is_home_actor({**sb, "actor_session_id": CHILD_OF_A}, SESSION_A) is False
+    assert ns.is_home_actor({**sb, "actor_session_id": None}, SESSION_A) is False
+    assert ns.is_home_actor({**sb, "actor_session_id": ""}, "") is False
+    assert ns.is_home_actor({**sb, "actor_session_id": SESSION_A}, None) is False
+
+
+# t_68aa9e4a send-back (Apollo 11:11, Prism f76e1326414b): a ``hermes kanban dispatch`` run from the home's
+# terminal stamps the rows it writes with the home's session id (hermes_cli/kanban_db.py _event_actor reads
+# HERMES_SESSION_ID outside the gateway). A fault is never the home's own decision: same delivery as when any
+# other session is stamped, whoever the stamp names.
+@pytest.mark.parametrize("kind,payload", [
+    ("crashed", {"error": "worker exited 1", "exit_code": 1}),
+    ("timed_out", {"error": "max_runtime 1800s"}),
+    ("gave_up", {"error": "spawn failed 3x"}),
+    ("blocked", {"reason": "worker progress stalled for 900s"}),          # the dispatcher's stall escalation
+    ("review_requested", {"summary": "timed-out handback: PR o/r#1 @abc (dispatcher: the worker hit max_runtime)"}),
+    # Prism afa84f9bd529: the same handback auto-routed by complete_task (review_policy none, PR open): the
+    # event keeps only the route's first line. Not a decision kind, so delivered whatever the text says.
+    ("review_requested", {"summary": "auto-routed: PR o/r#1 still open"}),
+])
+def test_fault_stamped_with_the_home_session_keeps_its_delivery(env, monkeypatch, kind, payload):
+    _, other, other_calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=WORKER)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=SESSION_A)
+    assert [(c["op"], c.get("sev")) for c in calls] == [(c["op"], c.get("sev")) for c in other_calls]
+    assert len(adapter.sent) == len(other.sent)
+    assert len(adapter.handled) == len(other.handled)
+    if kind in ("crashed", "timed_out"):
+        assert [c["op"] for c in calls] == ["record"] and calls[0]["sev"] == "warn"   # the inbox item, unacked
+        assert len(adapter.handled) == 1                                              # and the wake
+
+
+def test_home_decision_kinds_are_named_and_exclude_faults():
+    from gateway import kanban_notify_suppress as ns
+
+    assert ns.HOME_DECISION_KINDS == {"changes_requested", "completed", "archived",
+                                      "assigned", "scheduled", "commented"}
+    for fault in ("crashed", "timed_out", "gave_up", "stalled", "block_loop_detected", "blocked", "unblocked",
+                  "review_requested"):
+        assert ns.is_home_actor({"actor_session_id": SESSION_A, "kind": fault}, SESSION_A) is False
+
+
+# Prism 98904128b3f3: the home's own send-back and a worker's handback claimed by one tick. The worker's wake
+# goes out; it must not quote the suppressed send-back's reason.
+def test_suppressed_send_back_is_not_quoted_in_a_later_wake(env, monkeypatch):
+    handback = ("completed", {"summary": "PR open, CI green", "result_len": 0}, WORKER)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=SESSION_A, then=(handback,))
+    assert len(adapter.handled) == 1
+    text = str(adapter.handled[0].text)
+    assert "PR open, CI green" in text
+    assert "SEND-BACK, one round" not in text
+    assert [c["op"] for c in calls] == ["record", "ack"]          # the handback's inbox item only
+
+
+def test_surviving_send_back_reason_is_still_quoted(env, monkeypatch):
+    """Control for the test above: another session's send-back keeps its reason in the wake."""
+    _, adapter, _ = _tick(env, monkeypatch, main=False, actor=CHILD_OF_A)
+    assert len(adapter.handled) == 1 and "SEND-BACK, one round" in str(adapter.handled[0].text)
+
+
+# Apollo 11:51 / Prism afa84f9bd529: the source check reads the board's recorded writer (the event's run_id ->
+# task_runs.metadata ``actor: dispatcher`` / ``timed_out_handback``), never the summary text. A decision kind
+# the dispatcher wrote with the home's stamp (its timed-out handback completed in place under review_policy
+# none) is delivered; the operator's own decision on a run with no dispatcher marker is still suppressed.
+DISPATCHER_RUN = {"actor": "dispatcher", "timed_out_handback": True, "pr_url": "o/r#1", "head_sha": "abc"}
+
+
+@pytest.mark.parametrize("run_meta", [DISPATCHER_RUN, {"timed_out_handback": True}, {"actor": "dispatcher"}],
+                         ids=["both", "timed_out_handback", "actor"])
+def test_dispatcher_written_decision_stamped_with_home_is_delivered(env, monkeypatch, run_meta):
+    payload = {"summary": "PR o/r#1 merged", "result_len": 0}       # no dispatcher text at all
+    _, other, other_calls = _tick(env, monkeypatch, main=False, kind="completed", payload=payload,
+                                  actor=WORKER, run_meta=run_meta)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind="completed", payload=payload,
+                              actor=SESSION_A, run_meta=run_meta)
+    assert [c["op"] for c in calls] == [c["op"] for c in other_calls] == ["record", "ack"]
+    assert len(adapter.handled) == len(other.handled) == 1
+
+
+def test_operator_send_back_on_a_plain_run_is_still_suppressed(env, monkeypatch):
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=SESSION_A,
+                              run_meta={"reviewer": "human:apollo"})
+    assert calls == [] and adapter.sent == [] and adapter.handled == []
+
+
+def test_dispatcher_run_ids_reads_the_run_marker(env, monkeypatch):
+    from gateway import kanban_notify_suppress as ns
+
+    _tick(env, monkeypatch, main=False, kind="completed", payload={"summary": "x"}, actor=SESSION_A,
+          run_meta=DISPATCHER_RUN)
+    conn = kbc.connect()
+    try:
+        evs = [e for e in kb.list_events(conn, kb.list_tasks(conn)[0].id) if e.kind == "completed"]
+        assert ns.dispatcher_run_ids(conn, evs) == {evs[0].run_id}
+        assert ns.is_home_actor(evs[0], SESSION_A) is True                       # kind + actor alone
+        assert ns.is_home_actor(evs[0], SESSION_A, ns.dispatcher_run_ids(conn, evs)) is False
+    finally:
+        conn.close()
+
+
+# Prism 318321aaa910 (round 3): a send-back the board records as machine-written (``operator_kind: machine``,
+# a merge-pass soft gate run from the home's terminal) carries the home's stamp but is a route: delivered.
+def test_machine_send_back_stamped_with_home_is_delivered(env, monkeypatch):
+    payload = {**SEND_BACK, "operator": "merge-pass: prism soft gate", "operator_kind": "machine"}
+    _, adapter, calls = _tick(env, monkeypatch, main=False, payload=payload, actor=SESSION_A)
+    assert [c["op"] for c in calls] == ["record", "ack"]
+    assert adapter.sent == [] and len(adapter.handled) == 1
+
+
+def test_human_operator_send_back_stamped_with_home_is_still_suppressed(env, monkeypatch):
+    payload = {**SEND_BACK, "operator": "apollo: one round", "operator_kind": "human"}
+    _, adapter, calls = _tick(env, monkeypatch, main=False, payload=payload, actor=SESSION_A)
+    assert calls == [] and adapter.sent == [] and adapter.handled == []
+
+
+# Prism 2b14404c2794 (round 3): the home's own close that leaves a gated child ready keeps the wake (the child
+# id and "arm or dispatch" are new to the home); the close's inbox item stays out.
+def test_home_close_that_readies_a_child_still_wakes_without_inbox(env, monkeypatch):
+    done = {"summary": "closed by the operator", "result_len": 0}
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind="completed", payload=done, actor=SESSION_A,
+                              ready_child=True)
+    assert calls == [] and adapter.sent == []
+    assert len(adapter.handled) == 1
+    conn = kbc.connect()
+    try:
+        child = [t for t in kb.list_tasks(conn) if t.title == "gated child"][0]
+    finally:
+        conn.close()
+    assert child.id in str(adapter.handled[0].text)
