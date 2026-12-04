@@ -40,6 +40,7 @@ from cron.worker_bootstrap import WORKER_MARKER
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
+from cron.script_findings import failure_key, findings_in_lines
 from agent.inactivity_watch import (
     POLL_INTERVAL_SECONDS,
     build_activity_diagnostic,
@@ -347,7 +348,7 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
     """
     if not job.get("no_agent") or not error:
         return None
-    if job.get("last_status") == "error" and job.get("last_error") == error:
+    if job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
         streak = int(job.get("error_repeat_streak") or 0) + 1
     else:
         streak = 1
@@ -430,7 +431,12 @@ def _script_exit_page(job_name: str, error: str) -> str:
     out_lines, err_lines = clean(sections["stdout"]), clean(sections["stderr"])
     cause_src = out_lines or err_lines or clean(sections["head"])
     lines = [f"⚠️ **{job_name}** · rc={rc}"]
-    if cause_src:
+    # t_c7381202: a printed FINDINGS block is the cause, not a routine status line above it.
+    found = findings_in_lines(sections["stdout"]) or findings_in_lines(sections["stderr"])
+    if found:
+        lines.append(clip(found[0]))
+        took = found[1]
+    elif cause_src:
         cause = _LEAD_GLYPHS_RE.sub("", cause_src[0]).replace("**", "").strip() or cause_src[0]
         took = 1
         if cause.startswith("Traceback (most recent call last)"):
@@ -441,7 +447,8 @@ def _script_exit_page(job_name: str, error: str) -> str:
         lines.append(clip(cause))
     else:
         took = 0
-    rest = (out_lines + err_lines)[took:]
+    # with findings, the script's own ask may sit above or below the block
+    rest = (out_lines + err_lines) if found else (out_lines + err_lines)[took:]
     ai = next((i for i, x in enumerate(rest) if _ASK_LINE_RE.match(x)), None)
     used = 0
     if ai is not None:

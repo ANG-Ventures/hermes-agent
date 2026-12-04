@@ -1,0 +1,84 @@
+"""The FINDINGS a no_agent script printed, and the "same error" key built from them (t_c7381202).
+
+House scripts that exit 1 with a report often open with a routine status line and print the
+actual finding further down, as a marker line plus items::
+
+    bump: pin 8957e5f8 browsers main 8957e5f8 (no open PR) -> none      <- routine
+    ...
+    browsers-pin-follow: FINDINGS                                        <- marker (block form)
+      - studio install deferred by an open lease                         <- item
+
+or inline: ``host-lanes-drift: FINDINGS: ace-ai:K37, ace-media:K1``. Quoting line 1 as the cause
+sent a reader after a healthy monitor, and keying "same error" on the whole output (or its first
+200 chars) either split one finding across runs whose status lines changed or merged different
+findings that shared a status line. Output without a marker is left to the callers' old rules.
+"""
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+# "<who>: FINDINGS", "FINDINGS:", "x: FINDINGS: a, b". Uppercase word only, so prose such as
+# "1 finding(s)" or "NEW FINDINGS (2 class(es), listed above)" (no items here) is not a marker.
+_MARKER_RE = re.compile(r"^(?P<head>(?:.*?:\s*)?FINDINGS)\s*(?::\s*(?P<inline>.*))?$")
+_ITEM_RE = re.compile(r"^(?:\s+\S|\s*[-•*·]\s+\S)")
+_BULLET_RE = re.compile(r"^\s*[-•*·]\s+")
+_EXIT_RE = re.compile(r"^Script exited with code (-?\d+)\b")
+
+
+def _sections(error: str) -> dict:
+    out: dict = {"head": [], "stderr": [], "stdout": []}
+    cur = "head"
+    for ln in (error or "").splitlines()[1:]:
+        if ln in ("stdout:", "stderr:"):
+            cur = ln[:-1]
+            continue
+        out[cur].append(ln)
+    return out
+
+
+def findings_in_lines(lines) -> Optional[tuple]:
+    """``(text, n_lines)`` for the first FINDINGS marker in LINES and its items, else None.
+
+    TEXT is one line: ``<marker>: <item>; <item>`` (block form) or the marker line as printed
+    (inline form). N_LINES is how many non-empty input lines it consumed."""
+    lines = list(lines)
+    for i, raw in enumerate(lines):
+        m = _MARKER_RE.match(raw.strip())
+        if not m:
+            continue
+        inline = (m.group("inline") or "").strip()
+        if inline:
+            return re.sub(r"\s+", " ", raw.strip()), 1
+        items = []
+        for nxt in lines[i + 1:]:
+            if not nxt.strip():
+                continue
+            if not _ITEM_RE.match(nxt):
+                break
+            items.append(_BULLET_RE.sub("", nxt).strip())
+        if items:
+            text = f"{m.group('head').strip()}: " + "; ".join(items)
+            return re.sub(r"\s+", " ", text), 1 + len(items)
+    return None
+
+
+def script_findings(error: Optional[str]) -> Optional[str]:
+    """The finding text of a ``Script exited with code N`` error (stdout first, then stderr)."""
+    if not error or not _EXIT_RE.match(error):
+        return None
+    sec = _sections(error)
+    for name in ("stdout", "stderr"):
+        hit = findings_in_lines(sec[name])
+        if hit:
+            return hit[0]
+    return None
+
+
+def failure_key(error: Optional[str]) -> Optional[str]:
+    """What "the same error" compares: exit line + findings when the script printed FINDINGS,
+    else the error unchanged (byte equality, as before)."""
+    found = script_findings(error)
+    if found is None:
+        return error
+    return f"{error.splitlines()[0]}\n{found}"
