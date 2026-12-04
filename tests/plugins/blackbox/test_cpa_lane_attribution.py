@@ -105,10 +105,24 @@ def test_proxy_unknown_model_stays_unpriced():
 
 
 @pytest.mark.parametrize("provider", _PROXIES)
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-4-6"])
+def test_proxy_claude_turn_prices_like_claude_bpr(provider, model):
+    # cpa's claude entry forwards to the bpr relay; the turn prices as bpr would.
+    usage = CanonicalUsage(input_tokens=70, output_tokens=26_560,
+                           cache_read_tokens=5_828_759, cache_write_tokens=228_271)
+    via_proxy = estimate_usage_cost(model, usage, provider=provider)
+    native = estimate_usage_cost(model, usage, provider="claude-bpr")
+    assert via_proxy.status == "estimated" and via_proxy.amount_usd is not None
+    assert via_proxy.amount_usd == native.amount_usd
+
+
+@pytest.mark.parametrize("provider", _PROXIES)
 @pytest.mark.parametrize("model", ["claude-opus-4-5", "claude-sonnet-4-6"])
-def test_proxy_vendor_without_pricing_lane_stays_unpriced(provider, model):
+def test_proxy_vendor_without_pricing_lane_stays_unpriced(provider, model, monkeypatch):
     # The served vendor is recognised and has a direct-lane rate, but no proxy
-    # pricing lane: the vendor fallback must not borrow that rate.
+    # pricing lane: the vendor fallback must not borrow that rate. Every known
+    # vendor has a lane today, so drop anthropic's to keep the guard exercised.
+    monkeypatch.delitem(_PROXY_VENDOR_PRICING_LANE, "anthropic")
     assert _infer_vendor_from_model(model) not in _PROXY_VENDOR_PRICING_LANE
     usage = CanonicalUsage(input_tokens=1_000, output_tokens=100)
     result = estimate_usage_cost(model, usage, provider=provider)

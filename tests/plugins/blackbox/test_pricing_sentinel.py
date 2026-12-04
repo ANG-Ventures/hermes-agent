@@ -491,7 +491,9 @@ def test_alert_message_carries_model_provider_and_card():
     text = sentinel.render_alert("claude-opus-9", "claude-apr")
     assert "claude-opus-9" in text
     assert "claude-apr" in text
-    assert "t_2e382a4b" in text
+    # Names where the fix goes, not the sentinel's own (archived) build card.
+    assert "t_2e382a4b" not in text
+    assert "_PROXY_VENDOR_PRICING_LANE" in text and "agent/usage_pricing.py" in text
     assert "rate ingestion needed" in text.lower()
 
 

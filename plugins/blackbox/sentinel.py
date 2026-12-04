@@ -50,7 +50,14 @@ logger = logging.getLogger(__name__)
 # rather than back to the session that happened to trip it.
 ALERTS_CHANNEL_ID = "1480528231286181948"
 
+# The card that BUILT the sentinel (closed, archived). Log provenance only: the
+# alert names where the fix goes instead, since a reader followed this id to a
+# card that no longer exists on any board (t_ede6c670).
 CARD_REF = "t_2e382a4b"
+FIX_HINT = (
+    "add the rate in agent/usage_pricing.py (_OFFICIAL_DOCS_PRICING), or for a "
+    "proxy lane map its vendor in _PROXY_VENDOR_PRICING_LANE; then rerun tokens-reprice-sweep"
+)
 
 # Cost statuses that mean "we could not price this turn". "partial" is
 # deliberately EXCLUDED: a partial turn priced at least one call, so its model
@@ -100,7 +107,7 @@ def render_alert(model: str, provider: str) -> str:
         f"• Model: {model or '(empty)'}\n"
         f"• Provider: {provider or '(empty)'}\n"
         "• First unpriced turn recorded — rate ingestion needed.\n"
-        f"• See card {CARD_REF}"
+        f"• Fix: {FIX_HINT}"
     )
 
 

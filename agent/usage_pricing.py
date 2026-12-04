@@ -239,6 +239,9 @@ _PROXY_VENDOR_PRICING_LANE = {
     # Google snapshot rows, the same numbers the gemini-bridge ids get
     # (t_673e956a). Antigravity's renamed ids go through _ANTIGRAVITY_GEMINI_ALIASES.
     "google": "google",
+    # Claude via cpa's ``claude`` openai-compatibility entry, which forwards to the
+    # bpr relay on :18811 (cpa holds no Claude auth of its own): priced as bpr is.
+    "anthropic": "claude-bpr",
 }
 
 # Vendor key (_infer_vendor_from_model) -> (display vendor, upstream provider a
