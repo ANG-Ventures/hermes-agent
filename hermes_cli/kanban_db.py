@@ -9326,9 +9326,10 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
 
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
-    run_id: Optional[int] = None,
+    run_id: Optional[int] = None, _status_after: Optional[str] = None,
 ) -> None:
-    """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
+    """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped).
+    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in."""
     if kind in _RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS or kind in _RESPAWN_GUARD_CONTINUATION_KINDS or (
         kind == "dependency_wait" and (payload or {}).get("kind") == "dependency"
     ) or (kind == "reclaimed" and (payload or {}).get("manual") is True):
@@ -9338,7 +9339,7 @@ def _append_event(
         payload["after_comment_id"] = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM task_comments WHERE task_id = ?", (task_id,),
         ).fetchone()[0]
-    payload = _kes.stamp(conn, task_id, kind, payload)  # resulting status, same txn (t_52958ca7)
+    payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _event_actor()
     boot = _boot_evidence() if kind in _BOOT_EVIDENCE_KINDS else None
     if kind == "review_requested":

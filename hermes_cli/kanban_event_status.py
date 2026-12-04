@@ -6,9 +6,29 @@ kind (``claimed`` -> running, ``completed`` -> done, ``promoted`` -> ready or re
 transaction, after the writer's status UPDATE. Callers: :func:`hermes_cli.kanban_db._append_event` (every event the
 board API writes) and the two raw event writers, the dashboard's direct status move and the board import.
 
-Additive only. Existing keys (``status``, ``to_status``, ``retry_status``, ``source_status``) keep their meaning, a
-row written before this change simply has no ``status_after`` (read it with :func:`status_after`, which returns
-``None`` then), and a payload that already names ``status_after`` is left as the caller wrote it.
+Additive only. Existing keys (``status``, ``to_status``, ``retry_status``, ``source_status``) keep their meaning, and
+a row written before this change simply has no ``status_after`` (read it with :func:`status_after`, which returns
+``None`` then).
+
+The stamp is the board's, never the caller's: a ``status_after`` already in the payload (a producer record spread
+into a ``sendback``, say) is overwritten with ``tasks.status``. The one board writer that appends before its UPDATE
+(``reopen --to review``'s handoff) names the status it lands in through ``_append_event``'s private
+``_status_after`` argument, not through the payload.
+
+The stamp never fails a status change: any exception while stamping returns the payload unchanged (no stamp), so
+the writer's transaction commits exactly as it would without this module.
+
+Each step is stamped with its own result. A transaction that moves a card twice (an operator send-back on an
+unclaimed review card writes ``claimed`` with ``running``, then ``changes_requested`` with ``ready``) stamps both;
+the trace checker checks steps, and the last stamped event of a transaction equals the committed status.
+
+Rows that carry no stamp, by design (they do not go through :func:`stamp`, and their writers are not changed here):
+the provisional ``review_requested`` and the ``needs_operator`` rows written by the SQL lifecycle triggers
+(``kanban_lifecycle_guards``; a board writer that follows adopts and stamps the provisional review row, a raw-only
+writer leaves it unstamped, and the human-ready demotion is stamped on the ``assigned``/``created`` row beside it);
+the raw ``review_requested``/``needs_operator``/``blocked``/``lifecycle_repaired`` rows of the legacy repair
+(``kanban_lifecycle_repair``); and journal replay, which re-inserts recorded payloads as they were. Read those with
+:func:`status_after` (``None``) and fall back to the event kind.
 
 Off switch: ``kanban.event_status_after: false`` in the board home's ``config.yaml`` (default on). An unreadable
 config leaves it on: the key only adds information.
@@ -41,6 +61,8 @@ STATUS_CHANGING_KINDS: frozenset[str] = frozenset({
     "protocol_violation", "cohort_death", "infra_unavailable", "system_interrupted", "provider_rejected",
     "workspace_refused", "stranded_by_mount_loss", "stalled_reclaimed", "reconciled",
     "door_held", "door_fault", "placement_reroute",
+    # continuation: origin host unreachable, fenced running -> retry status (kanban_continuation.interrupt_lost_hosts)
+    "HOST_LOST",
 })
 
 
@@ -55,22 +77,30 @@ def enabled() -> bool:
     return value is not False and str(value).strip().lower() not in ("off", "false", "0", "no")
 
 
-def stamp(conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict]) -> Optional[dict]:
-    """Return ``payload`` with ``status_after`` added for a status-changing ``kind`` (a new dict; the caller's is
-    never mutated). Any other kind, the switch off, a payload that already names the key, or a card row that is
-    gone returns ``payload`` unchanged."""
-    if kind not in STATUS_CHANGING_KINDS:
+def stamp(
+    conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict], *, landing: Optional[str] = None,
+) -> Optional[dict]:
+    """Return ``payload`` with the board's ``status_after`` for a status-changing ``kind`` (a new dict; the caller's
+    is never mutated). ``tasks.status`` is read unless ``landing`` (board code only: the status a writer that appends
+    before its UPDATE lands in) is given; either way it overwrites any ``status_after`` the caller put in the payload.
+    Any other kind, a non-dict payload, the switch off, a card row that is gone, or ANY exception returns ``payload``
+    unchanged."""
+    try:
+        if kind not in STATUS_CHANGING_KINDS:
+            return payload
+        if payload is not None and not isinstance(payload, dict):
+            return payload
+        if not enabled():
+            return payload
+        value = landing
+        if value is None:
+            row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return payload
+            value = row[0]
+        return {**(payload or {}), STATUS_AFTER_KEY: value}
+    except Exception:
         return payload
-    if isinstance(payload, dict) and STATUS_AFTER_KEY in payload:
-        return payload
-    if payload is not None and not isinstance(payload, dict):
-        return payload
-    if not enabled():
-        return payload
-    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    if row is None:
-        return payload
-    return {**(payload or {}), STATUS_AFTER_KEY: row[0]}
 
 
 def status_after(payload: Any) -> Optional[str]:

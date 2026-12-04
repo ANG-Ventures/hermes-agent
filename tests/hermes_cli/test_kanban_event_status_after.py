@@ -613,6 +613,23 @@ def test_quota_crash_repaired(conn):
     _assert_after(conn, tid, "quota_crash_repaired", "ready")
 
 
+@covers("HOST_LOST")
+def test_host_lost(conn, monkeypatch):
+    """Outside read 670 #4: origin host unreachable three ticks -> fenced running -> retry status."""
+    from hermes_cli import kanban_continuation as kc
+
+    tid, run_id = _running(conn)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET host='ace-media' WHERE id=?", (run_id,))
+        conn.execute("UPDATE tasks SET worker_pid=12345, claim_lock=? WHERE id=?", (kb._host_prefix() + "fixture", tid))
+    monkeypatch.setattr(kb, "_worker_owner_window", lambda *a: None)
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", lambda *a, **kw: {"terminated": True})
+    for now in (100, 160, 220):
+        lost = kc.interrupt_lost_hosts(conn, {}, now=now)
+    assert lost == [tid]
+    _assert_after(conn, tid, "HOST_LOST", "ready")
+
+
 @covers("imported")
 def test_imported(tmp_path, monkeypatch):
     """A board import parks a worktree card in triage; its ``imported`` row says so."""
@@ -695,11 +712,67 @@ def test_other_kinds_are_untouched_and_the_callers_payload_is_not_mutated(conn):
     assert _last(conn, tid, "claimed").payload == {"note": "x", "status_after": "ready"}
 
 
-def test_explicit_status_after_wins(conn):
+def test_caller_status_after_is_overwritten_by_the_boards(conn):
+    """Outside read 670 #1: the stamp is the board's. A payload that already names ``status_after`` gets the card's
+    real status; only board code passes a landing status, and only through ``_append_event(_status_after=...)``."""
     tid = kb.create_task(conn, title="t", assignee="dev")
     with kb.write_txn(conn):
         kb._append_event(conn, tid, "promoted", {"status_after": "review"})
+    assert kes.status_after(_last(conn, tid, "promoted").payload) == "ready"
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "promoted", {"status_after": "done"}, _status_after="review")
     assert kes.status_after(_last(conn, tid, "promoted").payload) == "review"
+
+
+def test_sendback_producer_status_after_does_not_win(conn):
+    """Outside read 670 #1, the reader's probe: a valid CI-red sendback whose producer record carries
+    ``status_after='done'`` commits the card in ``ready`` and the event must say ``ready``."""
+    tid = _in_review(conn)
+    payload = {
+        "v": 1, "key": "example/repo#44@" + "a" * 40 + ":ci-red:lints-fast", "repo": "example/repo", "pr": 44,
+        "head": "a" * 40, "source": "ci-red", "reason": "ci-red:lints-fast", "retry": "after_change",
+        "summary": "lints-fast red", "evidence": {"failing_ids": ["tests/test_x.py::test_y"]}, "round": 1,
+        "status_after": "done",
+    }
+    assert kb.request_sendback(conn, tid, payload=payload) == (True, "requeued")
+    _assert_after(conn, tid, "sendback", "ready")
+
+
+def test_a_failing_stamp_read_does_not_roll_back_the_claim(conn, monkeypatch):
+    """Outside read 670 #2: deny the stamp's ``tasks.status`` read (SQLite authorizer, armed by the switch check right
+    before it, after the real claim UPDATE). The claim still commits, with an unstamped ``claimed`` event."""
+    import sqlite3
+
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    armed = {"n": 0}
+
+    def deny_once(action, arg1, arg2, _db, _trigger):
+        if armed["n"] and action == sqlite3.SQLITE_READ and arg1 == "tasks" and arg2 == "status":
+            armed["n"] -= 1
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    real_enabled = kes.enabled
+
+    def arming_enabled():
+        armed["n"] = 1
+        return real_enabled()
+
+    conn.set_authorizer(deny_once)
+    monkeypatch.setattr(kes, "enabled", arming_enabled)
+    try:
+        task = kb.claim_task(conn, tid)
+    finally:
+        conn.set_authorizer(None)
+    assert task is not None
+    assert armed["n"] == 0  # the denial fired
+    assert kb.get_task(conn, tid).status == "running"
+    ev = _last(conn, tid, "claimed")
+    assert kes.STATUS_AFTER_KEY not in ev.payload
+    # and the unit: any exception inside stamp() returns the payload as given
+    monkeypatch.setattr(kes, "enabled", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    given = {"note": "x"}
+    assert kes.stamp(conn, tid, "claimed", given) is given
 
 
 def test_workspace_refusal_note_still_dedupes(conn, monkeypatch):
