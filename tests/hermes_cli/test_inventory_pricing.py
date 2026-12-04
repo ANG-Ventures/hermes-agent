@@ -5,8 +5,7 @@ columns + Free/Pro badges and gate paid models on free Nous accounts, the
 same way the `hermes model` CLI picker does.
 """
 
-from threading import Event
-from time import monotonic
+from threading import Event, current_thread
 
 import hermes_cli.inventory as inv
 import hermes_cli.models as models_mod
@@ -107,14 +106,24 @@ def test_apply_pricing_omits_sale_when_original_not_cheaper(monkeypatch):
 
 def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch):
     """A cold pricing endpoint must not delay the first picker payload."""
+    # Thread identity and event order, not a stopwatch: a network fetch made on the caller's
+    # thread is the regression; one in the background is held open until the test releases it,
+    # so the payload must come back while that fetch is still unfinished.
+    request_thread = current_thread()
+    fetched_on_request_path = Event()
     fetch_started = Event()
+    fetch_finished = Event()
     release_fetch = Event()
 
     def fake_pricing(_slug, *, force_refresh=False, cached_only=False):
         if cached_only:
             return {}
+        if current_thread() is request_thread:
+            fetched_on_request_path.set()
+            return {}
         fetch_started.set()
-        release_fetch.wait(timeout=5)
+        release_fetch.wait(timeout=30)
+        fetch_finished.set()
         return {}
 
     row = {
@@ -137,7 +146,6 @@ def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch)
     monkeypatch.setattr(inv, "_pricing_prewarm_threads", {})
 
     try:
-        started_at = monotonic()
         payload = inv.build_model_options_payload(
             inv.ConfigContext(
                 current_provider="openrouter",
@@ -147,11 +155,12 @@ def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch)
                 custom_providers=[],
             )
         )
-        elapsed = monotonic() - started_at
+        assert not fetched_on_request_path.is_set(), "cold pricing fetch ran on the request path"
+        assert not fetch_finished.is_set(), "picker payload waited for the cold pricing fetch"
         assert payload["providers"][0]["slug"] == "openrouter"
         assert "pricing" not in payload["providers"][0]
-        assert elapsed < 2.0, f"cold picker blocked for {elapsed:.2f}s"
-        assert fetch_started.wait(timeout=1), "pricing should prewarm in the background"
+        assert fetch_started.wait(timeout=30), "pricing should prewarm in the background"
+        assert not fetch_finished.is_set()
     finally:
         threads = list(inv._pricing_prewarm_threads.values())
         release_fetch.set()
