@@ -280,11 +280,14 @@ def get_label(provider_id: str, *, allow_network: bool = True) -> str:
 
 
 def is_aggregator(provider: str) -> bool:
-    """Return True when the provider is a multi-model aggregator."""
+    """Return True when the provider is a multi-model aggregator.
+
+    Cache-only: the flag comes from HERMES_OVERLAYS (models.dev carries no aggregator field), so a
+    cold models.dev cache must not cost a foreground fetch on the picker / ``/model`` path."""
     provider_norm = normalize_provider(provider or "")
     if provider_norm.startswith("custom:"):
         return True
-    pdef = get_provider(provider_norm)
+    pdef = get_provider(provider_norm, allow_network=False)
     return pdef.is_aggregator if pdef else False
 
 
