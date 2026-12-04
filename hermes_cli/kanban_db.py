@@ -46,6 +46,7 @@ from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN as _HEAD_SHA_PATTER
 from hermes_cli.kanban_review_schema import validate_v2_fields as _validate_review_v2  # noqa: E402
 from hermes_cli import kanban_review_schema as _review_schema  # noqa: E402
 from hermes_cli import kanban_delegations_board as _kdb  # noqa: E402
+from hermes_cli import kanban_event_status as _kes  # noqa: E402  (status_after on events, t_52958ca7)
 _log = logging.getLogger(__name__)
 
 
@@ -9337,6 +9338,7 @@ def _append_event(
         payload["after_comment_id"] = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM task_comments WHERE task_id = ?", (task_id,),
         ).fetchone()[0]
+    payload = _kes.stamp(conn, task_id, kind, payload)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _event_actor()
     boot = _boot_evidence() if kind in _BOOT_EVIDENCE_KINDS else None
     if kind == "review_requested":
@@ -17922,7 +17924,7 @@ def _workspace_admission_refused(conn, task_id, result, *, board, dry_run):
                 if (
                     previous is None
                     or previous[0] != event_kind
-                    or json.loads(previous[1]) != payload
+                    or _kes.without_status_after(json.loads(previous[1])) != payload
                 ):
                     _append_event(conn, task_id, event_kind, payload)
         return True

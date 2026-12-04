@@ -99,7 +99,7 @@ def test_reroute_then_needs_input_never_triage(board, monkeypatch):
     ev = _events(tid, pff.REROUTE_EVENT)
     assert ev[0].pop("after_comment_id") == 0          # continuation causality snapshot (360354deb8ab)
     assert ev == [{"from": "ace-ai", "cap": "browser-session", "run_id": run1, "token": "BROWSER_RAIL_ABSENT",
-                   "to": "ready"}]
+                   "to": "ready", "status_after": "ready"}]
     with kb.connect_closing() as conn:
         assert any(c.body.startswith("re-routed: browser-session, ran on ace-ai")
                    for c in kb.list_comments(conn, tid))

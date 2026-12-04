@@ -2638,6 +2638,9 @@ DEFAULT_CONFIG = {
         # mutating a card homed in another session; "warn" lets it proceed
         # with one stderr line. Any other value means "refuse".
         "home_guard": "refuse",
+        # Status-changing events carry ``status_after``, the card's status at the end of the step
+        # (hermes_cli/kanban_event_status.py, t_52958ca7). False = the off switch: payloads as before.
+        "event_status_after": True,
         "auto_decompose": True,
         # Max triage tasks decomposed per tick, bounding the aux-LLM burst from a bulk load. Excess
         # defers to the next tick.

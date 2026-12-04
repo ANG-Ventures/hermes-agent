@@ -33,6 +33,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_event_status
 from hermes_cli.archive_safe import (
     archive_root_dirs,
     copy_regular_files,
@@ -340,7 +341,8 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
             conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
                 "VALUES (?, NULL, 'imported', ?, ?)",
-                (row["id"], json.dumps({"board": slug, "parked": row["id"] in parked}, ensure_ascii=False), now),
+                (row["id"], json.dumps(kanban_event_status.stamp(
+                    conn, row["id"], "imported", {"board": slug, "parked": row["id"] in parked}), ensure_ascii=False), now),
             )
 
     return {"attachments": rehomed, "parked": len(parked)}, warnings

@@ -238,7 +238,7 @@ def test_escalation_event_excludes_provenance_only_children(
             e.payload for e in kb.list_events(conn, parent)
             if e.kind == "triage_stranded_subtree"
         )
-        assert payload == {"stranded": [blocked_child], "count": 1}
+        assert payload == {"stranded": [blocked_child], "count": 1, "status_after": "triage"}
 
 
 def test_escalation_without_children_emits_no_stranding_event(
@@ -407,6 +407,7 @@ def test_triage_resolve_records_who_and_why(kanban_home: Path) -> None:
             "reason": "talked to the author; retry is fine",
             "actor": "ace",
             "after_comment_id": max(c.id for c in comments),
+            "status_after": "todo",
         }
         bodies = [c.body for c in comments]
         assert any(b.startswith("TRIAGE-RESOLVE -> todo:") for b in bodies)
