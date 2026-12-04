@@ -48,14 +48,18 @@ _CHILD = textwrap.dedent(
 
     hold_lock = "hold-lock" in sys.argv[2:]
 
+    # Not time.sleep: a SIGTERM landing just before the sleep starts would not wake it (t_af257407).
+    from tests._fixtures.signal_wait import arm_signal_wakeup, wait_for_signal
+    wake = arm_signal_wakeup()
+
     def _fake_run_job_now(job_id, verbose=True):
         with sched._live_cron_agents_lock:
             sched._live_cron_agents[id(agent)] = agent
             if hold_lock:  # signal lands while the main thread holds the registry lock
                 print("READY", flush=True)
-                time.sleep(60)
+                wait_for_signal(wake, 60)
         print("READY", flush=True)
-        time.sleep(60)
+        wait_for_signal(wake, 60)
         return {"success": True, "job_id": job_id}
 
     sched.run_job_now = _fake_run_job_now
