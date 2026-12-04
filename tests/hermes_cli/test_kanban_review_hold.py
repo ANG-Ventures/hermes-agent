@@ -43,13 +43,13 @@ def _handback(conn):
 
 
 def _stream(conn, tid):
-    """(kind, payload minus volatile ids) for every event after the claim."""
+    """(kind, payload minus volatile ids and t_52958ca7's ``status_after``) for every event after the claim."""
     rows = conn.execute("SELECT kind, payload FROM task_events WHERE task_id=? ORDER BY id", (tid,)).fetchall()
     out = []
     for r in rows:
         p = json.loads(r["payload"]) if r["payload"] else None
         if isinstance(p, dict):
-            p = {k: v for k, v in p.items() if k not in ("lock", "expires", "run_id", "review_exit_id")}
+            p = {k: v for k, v in p.items() if k not in ("lock", "expires", "run_id", "review_exit_id", "status_after")}
         out.append((r["kind"], p))
     return out
 

@@ -29,6 +29,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
+from hermes_cli import kanban_event_status
 from hermes_cli.kanban_identity import safe_comment_provenance
 from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
@@ -988,7 +989,9 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             # Worker already proven gone above; nothing left to terminate.
         conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
-            (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
+            (task_id, run_id, json.dumps(kanban_event_status.stamp(
+                conn, task_id, "status", {"status": effective_status, "requested_status": new_status})),
+             int(time.time())))
         if reopening_satisfied_parent:
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.

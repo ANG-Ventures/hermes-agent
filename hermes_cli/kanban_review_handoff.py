@@ -36,7 +36,8 @@ def record_reopened_candidate(conn, task_id, *, actor, reviewer, reason, run_id)
         "provenance": "implementation_run" if run is not None else "operator-bound",
         "actor": actor,
         **{key: identity[key] for key in ("pr_url", "head_sha") if identity.get(key)},
-    }, run_id=run_id)
+    # Written before reopen_task's UPDATE to review (same txn): name the status it lands in (t_52958ca7).
+    }, run_id=run_id, _status_after="review")
 
 
 def missing_handoff(conn, task_id):
