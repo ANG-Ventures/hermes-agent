@@ -2316,6 +2316,15 @@ class GatewayKanbanWatchersMixin:
                                             if _red:
                                                 suppressed[_ev.id] = _why
                                     close_gates: dict = {}
+                                    # t_68aa9e4a: events the card's own home session made (who acted, as
+                                    # recorded). No wake, no lifecycle-inbox item. Wake-only / api_server
+                                    # subs (the wake is the only delivery) keep today's routing.
+                                    # Kill switch: kanban.notify_suppress.enabled.
+                                    _home_echo = {
+                                        _ev.id for _ev in events if _ns.is_home_actor(_ev, _home_sid)
+                                    } if _suppress_cfg.enabled and (
+                                        sub.get("delivery_mode") or "notify"
+                                    ) != "wake" and platform != "api_server" else set()
                                     for _ev in events:
                                         if _ev.kind != "changes_requested":
                                             continue
@@ -2362,6 +2371,12 @@ class GatewayKanbanWatchersMixin:
                                                     _s5 and _ns.is_operator_own_echo(
                                                         _ev, _home_sid,
                                                         sub.get("notifier_profile") or notifier_profile)):
+                                                wake_noise[_ev.id] = _ns.REASON_OWN_ECHO
+                                                continue
+                                            # t_68aa9e4a: the card's home session made it, and the sub
+                                            # sits in another chat: no wake. A line-suppressed event has
+                                            # its receipt already and never wakes.
+                                            if _ev.id in _home_echo and _ev.id not in suppressed:
                                                 wake_noise[_ev.id] = _ns.REASON_OWN_ECHO
                                                 continue
                                             if _s5 and _ns.is_auto_route(_ev, _suppress_cfg):
@@ -2447,6 +2462,7 @@ class GatewayKanbanWatchersMixin:
                                         "wake_noise": wake_noise,
                                         "ready_state": ready_state,
                                         "self_event_ids": _self_ids,
+                                        "home_echo_ids": _home_echo,
                                         "suppressed": suppressed,
                                         **({"auto": auto} if auto else {}),
                                     })
@@ -2995,6 +3011,19 @@ class GatewayKanbanWatchersMixin:
                         # t_16b4b185: a notice for a card whose home session is ANOTHER
                         # chat is the card's agent-inbox item, not a post here. Counted
                         # as delivered like a sent line, so the wake/cursor run as on main.
+                        if _routed is None and ev.id in (d.get("home_echo_ids") or ()) \
+                                and _li.foreign_card(kind, d.get("home_res"), sub) \
+                                and await _to_thread_process_service(
+                                    _li.resolve_enabled, sub_profile,
+                                    bool(getattr(getattr(self, "config", None), "multiplex_profiles", False))):
+                            # t_68aa9e4a: the home session made it itself; no inbox item, one log row.
+                            # Inbox switched off: posts as before (the block below).
+                            logger.info("kanban lifecycle-inbox: %s event %s for %s made by its home session %s; "
+                                        "own echo, no inbox item and no post", kind, ev.id, sub["task_id"],
+                                        getattr(task, "session_id", None))
+                            _sent_event_ids.add(ev.id)
+                            sub_fail_counts.pop(sub_key, None)
+                            continue
                         if _routed is None and _li.foreign_card(kind, d.get("home_res"), sub) and (
                             await _to_thread_process_service(
                                 _li.record, sub["task_id"], getattr(task, "session_id", None), kind, ev.id,

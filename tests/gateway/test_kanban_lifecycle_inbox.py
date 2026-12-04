@@ -309,3 +309,69 @@ def test_inbox_delivery_clears_the_send_failure_streak(env, monkeypatch):
                                       ({"lifecycle_inbox": True}, True), (None, True)])
 def test_parse_enabled(cfg, want):
     assert li.parse_enabled(cfg) is want
+
+
+# t_68aa9e4a: an event the card's OWN home session made is an own echo wherever the subscription sits:
+# no wake and no inbox item (the subscriber chat here is "apollo-chat", the home is SESSION_A in "alerts-chat").
+# Measured on the live board 2026-12-04 (session 20261111_224326_f1a10ee6, 7 days): all 554 lifecycle events
+# stamped with the home's id trace to that session's own tool call naming the card; its 2057 child sessions
+# (review forks, boomerang readers, delegations) wrote under their OWN ids (1 event). So a child is "another
+# session" here, and keeps today's routing.
+CHILD_OF_A = "20261204_075415_73323b"   # a fork of SESSION_A: its own id, its parent's origin chat
+WORKER = "20261204_093000_aaaaaa"       # a kanban worker's session
+
+
+@pytest.mark.parametrize("kind,payload", [
+    ("changes_requested", None),
+    ("completed", {"summary": "closed by the operator", "result_len": 0}),
+])
+def test_home_session_own_event_on_foreign_sub_no_wake_no_inbox_no_post(env, monkeypatch, kind, payload):
+    # Before this change: one inbox item (record+ack) and one wake for this exact tick.
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=SESSION_A)
+    assert calls == []                                            # no inbox item
+    assert adapter.sent == []                                     # and no post in the subscriber chat
+    assert adapter.handled == []                                  # and no wake
+
+
+@pytest.mark.parametrize("actor", [SUB_SESSION + "x", CHILD_OF_A, None])
+def test_same_send_back_by_another_session_still_inboxes_and_wakes(env, monkeypatch, actor):
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=actor)
+    assert [c["op"] for c in calls] == ["record", "ack"]
+    assert adapter.sent == [] and len(adapter.handled) == 1
+
+
+@pytest.mark.parametrize("kind,payload", [
+    ("completed", {"summary": "PR open, CI green", "result_len": 0}),
+    ("review_requested", {"summary": "PR open, CI green"}),
+])
+def test_worker_handback_on_foreign_card_routes_as_main(env, monkeypatch, kind, payload):
+    _, base, _ = _tick(env, monkeypatch, main=True, kind=kind, payload=payload, actor=WORKER)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, kind=kind, payload=payload, actor=WORKER)
+    assert [c["op"] for c in calls] == ["record", "ack"]
+    assert len(adapter.handled) == len(base.handled)
+    if kind == "completed":
+        assert len(adapter.handled) == 1
+
+
+def test_home_session_own_event_on_wake_only_sub_keeps_todays_wake(env, monkeypatch):
+    """A wake-only sub's wake IS its delivery (d9c37a52d911): unchanged."""
+    _, base, _ = _tick(env, monkeypatch, main=True, actor=SESSION_A, mode="wake")
+    _, adapter, _ = _tick(env, monkeypatch, main=False, actor=SESSION_A, mode="wake")
+    assert len(adapter.handled) == len(base.handled) == 1
+
+
+def test_home_session_own_event_with_inbox_switched_off_posts_as_before(env, monkeypatch):
+    monkeypatch.setattr(li, "resolve_enabled", lambda profile=None, multiplex=False: False)
+    _, adapter, calls = _tick(env, monkeypatch, main=False, actor=SESSION_A)
+    assert len(adapter.sent) == 1 and calls == []
+    assert adapter.handled == []                                  # the wake rule does not hang on the switch
+
+
+def test_is_home_actor():
+    from gateway import kanban_notify_suppress as ns
+
+    assert ns.is_home_actor({"actor_session_id": SESSION_A}, SESSION_A) is True
+    assert ns.is_home_actor({"actor_session_id": CHILD_OF_A}, SESSION_A) is False
+    assert ns.is_home_actor({"actor_session_id": None}, SESSION_A) is False
+    assert ns.is_home_actor({"actor_session_id": ""}, "") is False
+    assert ns.is_home_actor({"actor_session_id": SESSION_A}, None) is False

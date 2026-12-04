@@ -184,9 +184,11 @@ def test_worker_completed_is_not_suppressed(board, monkeypatch):
     assert len(adapter.sent) == 1 and len(adapter.handled) == 1
 
 
-def test_foreign_subscriber_still_gets_the_home_operators_close(board, monkeypatch):
-    """Prism 03f8b8156055: another chat subscribed to the card is NOT the home; the home
-    operator's close is news to it. Line + wake delivered, no receipt."""
+def test_foreign_subscriber_gets_no_echo_of_the_home_operators_close(board, monkeypatch):
+    """t_68aa9e4a (supersedes Prism 03f8b8156055 for the home's OWN events): another chat
+    subscribed to the card is not the home, but the home session made this close itself, so it
+    is no news. No line, no inbox item, no wake; one wake receipt. The line-suppression rule
+    (t_4c7da648) still applies only in the home chat: its receipt is not written here."""
     conn = kbc.connect()
     try:
         tid = _card(conn, chat="chat-other")
@@ -196,11 +198,11 @@ def test_foreign_subscriber_still_gets_the_home_operators_close(board, monkeypat
         conn.close()
     adapter = Adapter()
     asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
-    assert len(adapter.sent) == 1 and adapter.sent[0]["chat_id"] == "chat-other"
-    assert len(adapter.handled) == 1
+    assert adapter.sent == [] and adapter.handled == []
     conn = kbc.connect()
     try:
-        assert _events(conn, tid, ns.EVENT_KIND) == []
+        receipts = _events(conn, tid, ns.EVENT_KIND)
+        assert [(r.payload["reason"], r.payload["path"]) for r in receipts] == [(ns.REASON_OWN_ECHO, "notifier-wake")]
     finally:
         conn.close()
 
@@ -278,8 +280,8 @@ def test_thread_home_foreign_actor_close_is_delivered(board, monkeypatch):
         conn.close()
 
 
-def test_thread_home_close_still_reaches_a_foreign_thread_subscriber(board, monkeypatch):
-    """Prism 03f8b8156055 holds for threads: a different thread is not the home."""
+def test_thread_home_close_is_no_echo_in_a_foreign_thread_subscriber(board, monkeypatch):
+    """t_68aa9e4a holds for threads: the home thread's own close is no news to another thread."""
     conn = kbc.connect()
     try:
         tid = _thread_card(conn, chat="1558761637211800000", thread="1558761637211800000")
@@ -289,7 +291,27 @@ def test_thread_home_close_still_reaches_a_foreign_thread_subscriber(board, monk
         conn.close()
     adapter = Adapter()
     asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
-    assert len(adapter.sent) == 1
+    assert adapter.sent == [] and adapter.handled == []
+    conn = kbc.connect()
+    try:
+        assert [r.payload["path"] for r in _events(conn, tid, ns.EVENT_KIND)] == ["notifier-wake"]
+    finally:
+        conn.close()
+
+
+def test_foreign_subscriber_still_gets_another_sessions_close(board, monkeypatch):
+    """Prism 03f8b8156055 still holds for any actor that is not the home session."""
+    conn = kbc.connect()
+    try:
+        tid = _card(conn, chat="chat-other")
+        with kb.mutation_actor(session_ids=["20261204_000000_worker"], profile="worker", surface="cli"):
+            kb.complete_task(conn, tid, summary="closed by the assignee's session")
+    finally:
+        conn.close()
+    adapter = Adapter()
+    asyncio.run(_one_tick(monkeypatch, _runner(adapter)))
+    assert len(adapter.sent) == 1 and adapter.sent[0]["chat_id"] == "chat-other"
+    assert len(adapter.handled) == 1
     conn = kbc.connect()
     try:
         assert _events(conn, tid, ns.EVENT_KIND) == []

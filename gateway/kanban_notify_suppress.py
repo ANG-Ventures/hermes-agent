@@ -126,6 +126,16 @@ def is_own_echo(event: Any, home_session_id: Optional[str], is_home: bool) -> bo
     return bool(is_home and actor and actor == _s(home_session_id) and kind in OWN_ECHO_KINDS)
 
 
+def is_home_actor(event: Any, home_session_id: Optional[str]) -> bool:
+    """t_68aa9e4a: the card's own home session made ``event`` (``actor_session_id`` == the card's
+    ``session_id``), whichever chat the subscription sits in. Depends only on who acted. Children of
+    the home (forks, boomerang readers, delegations) stamp their own session id, so they are not it
+    (measured 2026-12-04: 554 of 554 home-stamped events were the home's own tool calls)."""
+    actor = _s(getattr(event, "actor_session_id", None) if not isinstance(event, dict)
+               else event.get("actor_session_id"))
+    return bool(actor and actor == _s(home_session_id))
+
+
 OWN_ECHO_MUTED_CHATS_KEY = "kanban_own_echo_muted_chats"
 
 
