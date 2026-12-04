@@ -6230,8 +6230,10 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
     Runs on every scan, due or not, so a registry/deploy change takes effect on the first tick
     that loads it. Without it a future slot of the OLD expr was kept until it came due
     (_reanchor_stale_cron only checks due instants): 13 h and six missed 2-hourly runs on
-    2026-12-03/04. A record with no stamp (pre-fix, or new) adopts the current expr unless its
-    slot is off the current lattice for the expr-edit reason, then re-anchors the same way."""
+    2026-12-03/04. Stamped or not, a DUE slot that is also a slot of the current expr is owed and
+    is left to the normal due handling (it fires); so is a parked instant. Only a slot off the
+    current lattice, or a future slot that is not the current expr's next one (monthly -> daily),
+    is re-anchored from now. A record with no stamp keeps a future on-lattice slot (first deploy)."""
     expr = d.schedule.get("expr")
     stamped = d.job.get(NEXT_RUN_EXPR_KEY)
     if not expr or stamped == expr:
@@ -6239,18 +6241,25 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
     from cron.quota_hold import is_recovery_fire
     from cron.unreachable_retry import is_retry_fire
 
-    # A quota-hold / unreachable-retry instant parked under the CURRENT expr is not a schedule
-    # slot, stamped or not (both checks fingerprint the current expr, so one parked under an
-    # edited-away expr still re-anchors).
-    parked = is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run)
-    if parked or (stamped is None and _classify_stale_cron_next_run(
-            d.schedule, d.raw_next_run_dt, d.next_run_dt) != STALE_CRON_EXPR_EDIT):
+    def adopt() -> bool:
         d.job[NEXT_RUN_EXPR_KEY] = expr
         d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
         return False
+
+    # A quota-hold / unreachable-retry instant parked under the CURRENT expr is not a schedule
+    # slot, stamped or not (both checks fingerprint the current expr, so one parked under an
+    # edited-away expr still re-anchors).
+    if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
+        return adopt()
+    on_lattice = _classify_stale_cron_next_run(
+        d.schedule, d.raw_next_run_dt, d.next_run_dt) != STALE_CRON_EXPR_EDIT
+    if on_lattice and (stamped is None or not _instant_after(d.next_run_dt, d.scan.now)):
+        return adopt()
     new_next = d.recompute_next()
     if not new_next:
         return False
+    if new_next == d.next_run:
+        return adopt()
     logger.info(
         "Job '%s' cron expression changed (%r -> %r); next_run_at %s belongs to the old "
         "schedule; re-anchoring to %s without firing.",
@@ -6444,8 +6453,6 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     # into both fields, and any rewrite of next_run_at (edit, re-anchor, fire-claim advance) must
     # invalidate the marker. Do not "fix" this with _ensure_aware normalization.
     manual_run = job.get("manual_run_at") == next_run
-    if kind == "cron" and not manual_run and _reanchor_changed_cron_expr(d):
-        return False
     from cron.occurrences import (
         LedgerUnavailable, completed_occurrence_at, rewound_watermark, scheduled_instant)
 
@@ -6480,6 +6487,9 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         job["next_run_at"] = next_run = d.next_run = resumed
         d.raw_next_run_dt = datetime.fromisoformat(resumed)
         d.next_run_dt = _ensure_aware(d.raw_next_run_dt)
+    # After the watermark resume: a re-anchor from now would skip the make-up slots it restores.
+    if kind == "cron" and not manual_run and _reanchor_changed_cron_expr(d):
+        return False
     if kind == "cron" and not manual_run and _repair_timezone_shifted_cron(d):
         return False
     if not manual_run:  # a staggered restart re-fire is pending: leave its stamp alone

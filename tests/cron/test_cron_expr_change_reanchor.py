@@ -256,6 +256,90 @@ def test_quota_hold_planned_after_unscanned_edit_is_kept(home, monkeypatch):
     assert stored["next_run_expr"] == "0 9 * * *"
 
 
+def test_resume_late_kept_elapsed_slot_on_new_lattice_fires(home, monkeypatch):
+    """Operator send-back (a): Friday-only -> weekdays edited while paused, resumed at Friday
+    09:00:30. resume keeps the elapsed Friday 09:00 slot with the OLD stamp; that slot is also a
+    slot of the new expr, so it is owed and fires once instead of moving to Monday."""
+    from cron.jobs import create_job, get_due_jobs, get_job, pause_job, resume_job
+
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 12, 0, tzinfo=LA))
+    job = create_job(prompt="x", schedule="0 9 * * 5", name="weekly")
+    assert get_due_jobs() == []
+    pause_job(job["id"], "test")
+    _set_expr(job["id"], "0 9 * * 1-5")
+    late = lambda: datetime(2026, 12, 4, 9, 0, 30, tzinfo=LA)  # noqa: E731
+    monkeypatch.setattr("cron.jobs._hermes_now", late)
+    resume_job(job["id"])
+    assert get_job(job["id"])["next_run_expr"] == "0 9 * * 5"
+
+    assert [j["id"] for j in get_due_jobs()] == [job["id"]]
+    assert get_job(job["id"])["next_run_expr"] == "0 9 * * 1-5"
+
+
+def test_expr_change_across_restart_fires_owed_slot_once(home, monkeypatch):
+    """Operator send-back (b): '0 9 * * 1-5' -> '0 9,13 * * 1-5' while the gateway is down over
+    09:00. The stored 09:00 slot is a slot of both exprs: the boot scan fires it, once."""
+    from cron.jobs import create_job, get_due_jobs, get_job
+
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 12, 0, tzinfo=LA))
+    job = create_job(prompt="x", schedule="0 9 * * 1-5", name="weekday")
+    assert get_due_jobs() == []
+    assert get_job(job["id"])["next_run_expr"] == "0 9 * * 1-5"
+    _set_expr(job["id"], "0 9,13 * * 1-5")
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 9, 5, tzinfo=LA))
+
+    assert [j["id"] for j in get_due_jobs()] == [job["id"]]
+    assert get_job(job["id"])["next_run_expr"] == "0 9,13 * * 1-5"
+
+
+def test_due_old_slot_off_new_lattice_still_reanchors_without_firing(home, monkeypatch):
+    """The card's case with the old slot already due at the scan: 07:10 is not a slot of
+    '40 */2 * * *', so it is re-anchored to 08:40 without firing."""
+    from cron.jobs import get_due_jobs, get_job
+
+    jid = _job_on_three_day_expr()
+    _set_expr(jid, "40 */2 * * *")
+    monkeypatch.setattr(
+        "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 7, 15, tzinfo=LA))
+
+    assert get_due_jobs() == []
+    assert datetime.fromisoformat(get_job(jid)["next_run_at"]) == datetime(
+        2026, 12, 4, 8, 40, tzinfo=LA)
+
+
+def test_expr_check_runs_after_watermark_resume(tmp_path, monkeypatch):
+    """A rewound store (older snapshot) whose stale slot is off the new lattice: the watermark
+    resume restores the missed new-expr slot after the newest completed one; the changed-expr
+    check must not run first and re-anchor from now past that make-up run."""
+    import hermes_time
+    from cron import executions, jobs
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_TIMEZONE", "America/Los_Angeles")
+    hermes_time.reset_cache()
+    with jobs.use_cron_store(tmp_path / "cron"):
+        job = jobs.create_job(prompt="x", schedule="30 * * * *", name="hourly")
+        now = jobs._hermes_now()
+        ran = (now - timedelta(hours=3)).replace(minute=30, second=0, microsecond=0)
+        row = executions.create_execution(
+            job["id"], source="builtin", scheduled_instant=ran.isoformat())
+        executions.mark_execution_running(row["id"])
+        executions.finish_execution(row["id"], success=True)
+        stale = (ran - timedelta(hours=2)).replace(minute=0)  # off the :30 lattice
+        stored = jobs.load_jobs()
+        for j in stored:
+            if j["id"] == job["id"]:
+                j["next_run_at"] = stale.isoformat()
+                j["next_run_expr"] = "0 */2 * * *"
+        jobs.save_jobs(stored)
+
+        assert [j["id"] for j in jobs.get_due_jobs()] == [job["id"]]
+    hermes_time.reset_cache()
+
+
 def test_stamp_is_a_runtime_field():
     from cron import runtime_state
 
