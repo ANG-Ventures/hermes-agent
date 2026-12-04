@@ -158,6 +158,9 @@ def sample_fields(load5: Optional[float], remote_now: Optional[float], text: str
     # ``unmeasured:fleet_cap_*`` on every probe. Malformed = None, placement._fleet_fields' rule.
     out.update(placement._fleet_fields(doc.get("fleet")))
     out["mem_total_gb"] = _num(doc.get("mem_total_gb"))
+    # t_89e21f3d reach gate (Prism 6b2431641c99): the member loop's ``operator_reach`` block. Dropped here, a fresh
+    # probe's ok:false never reached reach_refusal() and a host with no way to the operator kept taking workers.
+    out.update(placement._reach_fields(doc.get("operator_reach")))
     at = _num(doc.get("at"))
     if at is None or remote_now is None or not math.isfinite(remote_now):
         out["sample_status"] = "stale"
@@ -184,6 +187,8 @@ def sample_from_detail(d: Mapping) -> Optional[placement.Sample]:
         sleep_disabled=d.get("sleep_disabled") if isinstance(d.get("sleep_disabled"), bool) else None,
         fleet_cpus=_num(d.get("fleet_cpus")), fleet_ram_gb=_num(d.get("fleet_ram_gb")),
         mem_total_gb=_num(d.get("mem_total_gb")),
+        operator_reach=d.get("operator_reach") if isinstance(d.get("operator_reach"), bool) else None,
+        operator_endpoint=d.get("operator_endpoint") if isinstance(d.get("operator_endpoint"), str) else None,
         **{k: _num(d.get(k)) for k in V2_FIELDS + UTIL_FIELDS})
 
 

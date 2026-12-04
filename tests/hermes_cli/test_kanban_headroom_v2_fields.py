@@ -95,3 +95,15 @@ def test_probe_carries_the_fleet_block_to_a_fleet_capped_host():
         assert not h.eligible and h.reason.startswith("closed:unmeasured:fleet_cap_cpus"), h.reason
     _, h = verdict((("ram_gb", "50%"),), fleet={"cpus": 0, "ram_gb": 0})                     # no measured total
     assert not h.eligible and "unmeasured:fleet_cap_ram_gb" in h.reason, h.reason
+
+
+def test_probe_carries_the_operator_reach_block():
+    """Prism 6b2431641c99 (t_6c06df85): sample_fields()/sample_from_detail() dropped ``operator_reach``, so a fresh
+    probe's ok:false never closed the worker consumers (reach_refusal returned None)."""
+    away = kh.sample_from_detail(_detail(operator_reach={"ok": False, "endpoint": "studio-mint"}))
+    assert (away.operator_reach, away.operator_endpoint) == (False, "studio-mint")
+    assert placement.reach_refusal("kanban", away) == "closed:away (no reach to the operator host studio-mint)"
+    home = kh.sample_from_detail(_detail(operator_reach={"ok": True, "endpoint": "studio-mint"}))
+    assert placement.reach_refusal("kanban", home) is None
+    unmeasured = kh.sample_from_detail(_detail(operator_reach={"ok": "yes"}))
+    assert unmeasured.operator_reach is None and placement.reach_refusal("kanban", unmeasured) is None
