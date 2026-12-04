@@ -263,7 +263,7 @@ class BridgeExtractor:
         self,
         *,
         primary_url: str = "http://127.0.0.1:18812/v1/chat/completions",
-        fallback_url: str = "http://192.168.1.216:18813/v1/chat/completions",
+        fallback_url: str = "http://127.0.0.1:18813/v1/chat/completions",
         model: str = "gpt-6-astra",
         fallback_model: Optional[str] = None,
         primary_secret_ref: str = "op://p5fyqekdzsdp7rmdk3n4kjecse/codex-bridge/secret",
@@ -724,7 +724,7 @@ def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
             primary_url=str(router_cfg.get(
                 "primary_url", "http://127.0.0.1:18812/v1/chat/completions")),
             fallback_url=str(router_cfg.get(
-                "fallback_url", "http://192.168.1.216:18813/v1/chat/completions")),
+                "fallback_url", "http://127.0.0.1:18813/v1/chat/completions")),
             primary_secret_ref=str(router_cfg.get(
                 "primary_secret_ref", "op://p5fyqekdzsdp7rmdk3n4kjecse/codex-bridge/secret")),
             fallback_secret_ref=str(router_cfg.get(
