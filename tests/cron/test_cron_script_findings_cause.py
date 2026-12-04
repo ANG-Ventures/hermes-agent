@@ -132,3 +132,24 @@ def test_long_findings_do_not_push_the_stderr_tail_out_of_the_incident_signature
     assert failure_key(a) != failure_key(b)
     assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
     assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], _with_stderr(out, "  keyerror: A "))
+
+
+def test_stderr_tail_does_not_displace_findings_in_the_incident_signature():
+    # Prism 3fdd9cca7a72 round 2: findings differing late in the 200-char budget stay distinct
+    out = "Script exited with code 1\nstdout:\nFINDINGS: " + "x" * 150
+    a, b = (_with_stderr(out + k, "KeyError: image") for k in "ab")
+    assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
+    # same long findings: different stderr -> different signature, same stderr -> same
+    long_out = "Script exited with code 1\nstdout:\nFINDINGS: " + "y" * 400
+    c, d, e = (_with_stderr(long_out, s) for s in ("KeyError: a", "KeyError: b", "keyerror:  a "))
+    assert _error_signature(JOB["id"], c) != _error_signature(JOB["id"], d)
+    assert _error_signature(JOB["id"], c) == _error_signature(JOB["id"], e)
+
+
+def test_signature_without_stderr_tail_is_unchanged_from_the_prefix_rule():
+    import hashlib
+
+    from cron.incidents import _normalize_error
+    for err in (_err("studio install deferred by an open lease"), "Script exited with code 2\nstderr:\nboom"):
+        want = hashlib.sha256(JOB["id"].encode() + _normalize_error(failure_key(err))[:200].encode()).hexdigest()[:12]
+        assert _error_signature(JOB["id"], err) == want

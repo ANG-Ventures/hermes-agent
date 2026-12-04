@@ -86,14 +86,20 @@ def _stderr_tail_fingerprint(error: str) -> Optional[str]:
     return hashlib.sha256(_normalize_error(tail[-1]).encode()).hexdigest()[:12]
 
 
+def failure_key_parts(error: Optional[str]) -> tuple:
+    """``(body, stderr_tail)``: BODY is exit line + findings when the script printed FINDINGS, else
+    the error unchanged; STDERR_TAIL is the fingerprint of stderr's last line beside a FINDINGS
+    block (t_7597d9ad), else None. Kept apart so the incident signature can bound BODY and still
+    sign the whole fingerprint (Prism 3fdd9cca7a72)."""
+    found = script_findings(error)
+    if found is None:
+        return error, None
+    return f"{error.splitlines()[0]}\n{found}", _stderr_tail_fingerprint(error)
+
+
 def failure_key(error: Optional[str]) -> Optional[str]:
     """What "the same error" compares: exit line + findings (+ a fingerprint of stderr's last line,
     so a new crash beside an unchanged finding is a new error, t_7597d9ad) when the script printed
-    FINDINGS, else the error unchanged (byte equality, as before). The fingerprint goes before the
-    findings: the incident signature reads only a bounded prefix, and long findings would push it out."""
-    found = script_findings(error)
-    if found is None:
-        return error
-    tail = _stderr_tail_fingerprint(error)
-    mid = f"stderr-tail:{tail}\n" if tail else ""
-    return f"{error.splitlines()[0]}\n{mid}{found}"
+    FINDINGS, else the error unchanged (byte equality, as before)."""
+    body, tail = failure_key_parts(error)
+    return f"{body}\nstderr-tail:{tail}" if tail else body
