@@ -50,6 +50,7 @@ def test_bundle_only_requests_store_for_stable(tmp_path, tag, commit, store):
     assert not any('publish-appinstaller' in call for call in calls)
 
 
+@pytest.mark.slow_test(180, reason="Native Windows desktop build selection; Windows-only job measured file wall p95 63s, max 104s, past 60s in 1 of 29 main runs")
 @pytest.mark.platforms('windows')
 def test_native_windows_build_selects_store_only_for_stable(tmp_path):
     jobs = _workflow()['jobs']

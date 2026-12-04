@@ -58,6 +58,7 @@ def _read_progress(url: str, deadline: float) -> dict[str, object]:
     )
 
 
+@pytest.mark.slow_test(240, reason="Real windows.ps1 self-test with a 30s held stage; its own deadlines sum to ~200s. Windows-only job: first attempt past 60s in 29 of 29 main runs, quiet retry 42-46s")
 def test_progress_advances_while_the_orchestrator_blocks(tmp_path: Path) -> None:
     powershell = shutil.which("powershell.exe")
     assert powershell, "Windows updater tests require Windows PowerShell."

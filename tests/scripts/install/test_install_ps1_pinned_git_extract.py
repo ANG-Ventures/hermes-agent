@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 INSTALLER = ROOT / "scripts" / "install.ps1"
 
 
+@pytest.mark.slow_test(180, reason="Downloads and self-extracts the real PortableGit pin; Windows-only job (16 workers, 4 cores) measured file wall p95 57s, max 66s+ (failed both attempts at the 60s limit, run 47379618782)")
 @pytest.mark.platforms("windows")
 def test_pinned_git_extracts_without_a_bzip2_capable_tar(tmp_path):
     driver = tmp_path / "driver.ps1"
