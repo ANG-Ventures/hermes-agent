@@ -31,6 +31,7 @@ from pathlib import Path
 from hermes_constants import get_hermes_home
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
 from cron.env_settings import cron_env_setting
+from cron.script_findings import failure_key
 from cron import runtime_state as _rs
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
@@ -5193,12 +5194,12 @@ def _record_run_outcome(
     # host in its other OS / outside its window). The job did not run, so it is neither a failure nor a
     # success: last_status "deferred", failure_streak left where it was (t_5c58441f).
     deferred = not success and status is None and is_deferred_exit(error)
-    # Consecutive failures carrying the IDENTICAL error string — read (before this write) by
+    # Consecutive failures carrying the same error (failure_key: the FINDINGS when printed, t_c7381202) — read (before this write) by
     # the scheduler's repeated-error page gate, which pages a stuck no_agent job once instead
     # of per tick (t_04822736). Any success or changed error resets.
     if success or not error or deferred:
         job["error_repeat_streak"] = 0
-    elif job.get("last_status") == "error" and job.get("last_error") == error:
+    elif job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
         job["error_repeat_streak"] = int(job.get("error_repeat_streak") or 0) + 1
     else:
         job["error_repeat_streak"] = 1

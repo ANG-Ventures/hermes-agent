@@ -124,8 +124,11 @@ def _redact_error(error: str) -> str:
 
 
 def _error_signature(job_id: str, error: str) -> str:
-    """Dedup key: stable for same job + same normalized error prefix."""
-    normalized = _normalize_error(error)[:_MAX_SIGNATURE_ERROR_CHARS]
+    """Dedup key: stable for same job + same normalized error prefix. A script that printed
+    FINDINGS signs on them, not on a status line above them (t_c7381202)."""
+    from cron.script_findings import failure_key
+
+    normalized = _normalize_error(failure_key(error) or "")[:_MAX_SIGNATURE_ERROR_CHARS]
     return hashlib.sha256(job_id.encode() + normalized.encode()).hexdigest()[:12]
 
 
