@@ -3351,7 +3351,11 @@ def is_known_model(
     # Dynamic-catalog and endpoint-metadata routes are out of scope (see above).
     if route.billing_mode not in {"official_docs_snapshot", "unknown"}:
         return True
-    if route.provider == "openrouter" or route.base_url:
+    # A proxy-lane turn (cpa + aliases) re-routed to its vendor's snapshot lane
+    # carries the PROXY's endpoint URL, not a catalog's: keep the snapshot check.
+    _prov = (provider or "").strip().lower()
+    _via_proxy = (_resolve_notional_custom_lane(_prov) or _prov) in NOTIONAL_PROXY_PROVIDERS
+    if route.provider == "openrouter" or (route.base_url and not _via_proxy):
         return True
     try:
         return _lookup_official_docs_pricing(route) is not None

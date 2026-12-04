@@ -117,6 +117,15 @@ def test_proxy_claude_turn_prices_like_claude_bpr(provider, model):
 
 
 @pytest.mark.parametrize("provider", _PROXIES)
+@pytest.mark.parametrize("model", ["claude-opus-99-testonly", "grok-99-testonly", "gemini-99-testonly"])
+def test_proxy_snapshot_miss_is_unknown_even_with_endpoint_url(provider, model):
+    # A proxy turn carries the proxy's own endpoint URL (MoA physical calls pass it);
+    # that URL is not a catalog, so a mapped lane's snapshot miss must still read unknown.
+    assert is_known_model(model, provider=provider, base_url="http://127.0.0.1:18812/v1") is False
+    assert is_known_model("claude-opus-5-5", provider=provider, base_url="http://127.0.0.1:18812/v1") is True
+
+
+@pytest.mark.parametrize("provider", _PROXIES)
 @pytest.mark.parametrize("model", ["claude-opus-4-5", "claude-sonnet-4-6"])
 def test_proxy_vendor_without_pricing_lane_stays_unpriced(provider, model, monkeypatch):
     # The served vendor is recognised and has a direct-lane rate, but no proxy
