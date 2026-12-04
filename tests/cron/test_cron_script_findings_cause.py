@@ -84,3 +84,94 @@ def test_no_findings_marker_keeps_the_old_rules():
                  "x: FINDINGS"):  # a block marker with no items
         assert script_findings(f"Script exited with code 1\nstderr:\n{text}") is None
     assert failure_key(None) is None and script_findings("Script timed out after 5s: x") is None
+
+
+def _with_stderr(err: str, stderr: str) -> str:
+    head, rest = err.split("\n", 1)
+    return f"{head}\nstderr:\n{stderr}\n{rest}"
+
+
+def test_same_finding_with_a_new_stderr_tail_is_a_new_error():
+    # t_7597d9ad: a later step crashing beside an unchanged finding is not "the same error"
+    finding = "studio install deferred by an open lease"
+    a = _with_stderr(_err(finding), "warning: lease probe slow")
+    b = _with_stderr(_err(finding), "Traceback (most recent call last):\n  File \"x.py\", line 3\nKeyError: 'image'")
+    assert script_findings(a) == script_findings(b)  # the cause line is still the finding
+    assert failure_key(a) != failure_key(b)
+    assert failure_key(_err(finding)) != failure_key(b)  # a crash appearing beside the finding too
+    assert _repeated_script_error_page(dict(JOB, last_status="error", last_error=a, error_repeat_streak=2), b) is None
+    job = dict(JOB, last_status="error", last_error=a, error_repeat_streak=2)
+    _record_run_outcome(job, False, b, None, None, "2026-12-04T06:21:48")
+    assert job["error_repeat_streak"] == 1
+    assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
+
+
+def test_same_finding_with_the_same_stderr_tail_is_a_repeat():
+    finding = "studio install deferred by an open lease"
+    a = _with_stderr(_err(finding, status="bump: pin 476b066d -> none"), "step 1 ok\nKeyError: 'image'")
+    # earlier stderr lines and whitespace/case in the tail do not split the streak
+    b = _with_stderr(_err(finding, status="bump: pin 8957e5f8 -> none"), "step 1 ok (2s)\n  keyerror:   'image'  ")
+    assert failure_key(a) == failure_key(b)
+    job = dict(JOB, last_status="error", last_error=a, error_repeat_streak=1)
+    _record_run_outcome(job, False, b, None, None, "2026-12-04T06:21:48")
+    assert job["error_repeat_streak"] == 2
+    assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], b)
+    assert "stuck: same error 3 runs in a row" in _repeated_script_error_page(
+        dict(JOB, last_status="error", last_error=a, error_repeat_streak=2), b)
+
+
+def test_no_marker_with_stderr_keeps_byte_equality():
+    err = "Script exited with code 2\nstderr:\nCANNOT-ASSESS: VPN tunnel is not up\nstdout:\nx: ok"
+    assert failure_key(err) == err
+
+
+def test_long_findings_do_not_push_the_stderr_tail_out_of_the_incident_signature():
+    # Prism 3fdd9cca7a72: the incident signature reads only the first 200 normalised chars
+    out = "Script exited with code 1\nstdout:\nFINDINGS: " + "x" * 200
+    a, b = (_with_stderr(out, f"KeyError: {k}") for k in "ab")
+    assert failure_key(a) != failure_key(b)
+    assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
+    assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], _with_stderr(out, "  keyerror: A "))
+
+
+def test_stderr_tail_does_not_displace_findings_in_the_incident_signature():
+    # Prism 3fdd9cca7a72 round 2: findings differing late in the 200-char budget stay distinct
+    out = "Script exited with code 1\nstdout:\nFINDINGS: " + "x" * 150
+    a, b = (_with_stderr(out + k, "KeyError: image") for k in "ab")
+    assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
+    # same long findings: different stderr -> different signature, same stderr -> same
+    long_out = "Script exited with code 1\nstdout:\nFINDINGS: " + "y" * 400
+    c, d, e = (_with_stderr(long_out, s) for s in ("KeyError: a", "KeyError: b", "keyerror:  a "))
+    assert _error_signature(JOB["id"], c) != _error_signature(JOB["id"], d)
+    assert _error_signature(JOB["id"], c) == _error_signature(JOB["id"], e)
+
+
+def test_signature_without_stderr_tail_is_unchanged_from_the_prefix_rule():
+    import hashlib
+
+    from cron.incidents import _normalize_error
+    for err in (_err("studio install deferred by an open lease"), "Script exited with code 2\nstderr:\nboom"):
+        want = hashlib.sha256(JOB["id"].encode() + _normalize_error(failure_key(err))[:200].encode()).hexdigest()[:12]
+        assert _error_signature(JOB["id"], err) == want
+
+
+def test_findings_differing_only_past_char_200_are_different_incidents():
+    # ruling:t_7597d9ad-signature (b): a FINDINGS block is signed whole, no cut
+    out = "Script exited with code 1\nstdout:\nFINDINGS: " + "x" * 300
+    a, b = (_with_stderr(out + k, "KeyError: image") for k in "ab")
+    assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
+    assert _error_signature(JOB["id"], out + "a") != _error_signature(JOB["id"], out + "b")  # no stderr too
+    assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], _with_stderr(out + "a", "keyerror:  image"))
+
+
+def test_no_marker_output_differing_only_past_char_200_keeps_one_signature():
+    # Pinned on purpose (ruling:t_7597d9ad-signature): raw output with no FINDINGS marker varies run
+    # to run (counters, ids, timings), so only its first 200 normalised chars sign. Do not widen it.
+    import hashlib
+
+    from cron.incidents import _normalize_error
+    head = "Script exited with code 1\nstdout:\n" + "status line " * 20
+    a, b = head + "run took 3.1s id=aa11", head + "run took 9.7s id=ff42"
+    assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], b)
+    want = hashlib.sha256(JOB["id"].encode() + _normalize_error(a)[:200].encode()).hexdigest()[:12]
+    assert _error_signature(JOB["id"], a) == want

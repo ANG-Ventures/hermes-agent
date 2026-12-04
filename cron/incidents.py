@@ -125,10 +125,18 @@ def _redact_error(error: str) -> str:
 
 def _error_signature(job_id: str, error: str) -> str:
     """Dedup key: stable for same job + same normalized error prefix. A script that printed
-    FINDINGS signs on them, not on a status line above them (t_c7381202)."""
-    from cron.script_findings import failure_key
+    FINDINGS signs on them, not on a status line above them (t_c7381202), and signs the WHOLE
+    findings text: it is the script's own stable statement, so no cut decides identity. Raw output
+    with no marker varies run to run, so it keeps the 200-char cut. The stderr-tail fingerprint
+    beside the findings is signed after the body (t_7597d9ad, ruling:t_7597d9ad-signature)."""
+    from cron.script_findings import failure_key_parts, script_findings
 
-    normalized = _normalize_error(failure_key(error) or "")[:_MAX_SIGNATURE_ERROR_CHARS]
+    body, tail = failure_key_parts(error)
+    normalized = _normalize_error(body or "")
+    if script_findings(error) is None:
+        normalized = normalized[:_MAX_SIGNATURE_ERROR_CHARS]
+    if tail:
+        normalized += f"\nstderr-tail:{tail}"
     return hashlib.sha256(job_id.encode() + normalized.encode()).hexdigest()[:12]
 
 
