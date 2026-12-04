@@ -15,6 +15,7 @@ findings that shared a status line. Output without a marker is left to the calle
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Optional
 
@@ -75,10 +76,23 @@ def script_findings(error: Optional[str]) -> Optional[str]:
     return None
 
 
+def _stderr_tail_fingerprint(error: str) -> Optional[str]:
+    """12-hex fingerprint of stderr's last non-empty line (incident normalising), else None."""
+    tail = [ln for ln in _sections(error)["stderr"] if ln.strip()]
+    if not tail:
+        return None
+    from cron.incidents import _normalize_error
+
+    return hashlib.sha256(_normalize_error(tail[-1]).encode()).hexdigest()[:12]
+
+
 def failure_key(error: Optional[str]) -> Optional[str]:
-    """What "the same error" compares: exit line + findings when the script printed FINDINGS,
-    else the error unchanged (byte equality, as before)."""
+    """What "the same error" compares: exit line + findings (+ a fingerprint of stderr's last line,
+    so a new crash beside an unchanged finding is a new error, t_7597d9ad) when the script printed
+    FINDINGS, else the error unchanged (byte equality, as before)."""
     found = script_findings(error)
     if found is None:
         return error
-    return f"{error.splitlines()[0]}\n{found}"
+    key = f"{error.splitlines()[0]}\n{found}"
+    tail = _stderr_tail_fingerprint(error)
+    return f"{key}\nstderr-tail:{tail}" if tail else key

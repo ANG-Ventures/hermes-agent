@@ -84,3 +84,42 @@ def test_no_findings_marker_keeps_the_old_rules():
                  "x: FINDINGS"):  # a block marker with no items
         assert script_findings(f"Script exited with code 1\nstderr:\n{text}") is None
     assert failure_key(None) is None and script_findings("Script timed out after 5s: x") is None
+
+
+def _with_stderr(err: str, stderr: str) -> str:
+    head, rest = err.split("\n", 1)
+    return f"{head}\nstderr:\n{stderr}\n{rest}"
+
+
+def test_same_finding_with_a_new_stderr_tail_is_a_new_error():
+    # t_7597d9ad: a later step crashing beside an unchanged finding is not "the same error"
+    finding = "studio install deferred by an open lease"
+    a = _with_stderr(_err(finding), "warning: lease probe slow")
+    b = _with_stderr(_err(finding), "Traceback (most recent call last):\n  File \"x.py\", line 3\nKeyError: 'image'")
+    assert script_findings(a) == script_findings(b)  # the cause line is still the finding
+    assert failure_key(a) != failure_key(b)
+    assert failure_key(_err(finding)) != failure_key(b)  # a crash appearing beside the finding too
+    assert _repeated_script_error_page(dict(JOB, last_status="error", last_error=a, error_repeat_streak=2), b) is None
+    job = dict(JOB, last_status="error", last_error=a, error_repeat_streak=2)
+    _record_run_outcome(job, False, b, None, None, "2026-12-04T06:21:48")
+    assert job["error_repeat_streak"] == 1
+    assert _error_signature(JOB["id"], a) != _error_signature(JOB["id"], b)
+
+
+def test_same_finding_with_the_same_stderr_tail_is_a_repeat():
+    finding = "studio install deferred by an open lease"
+    a = _with_stderr(_err(finding, status="bump: pin 476b066d -> none"), "step 1 ok\nKeyError: 'image'")
+    # earlier stderr lines and whitespace/case in the tail do not split the streak
+    b = _with_stderr(_err(finding, status="bump: pin 8957e5f8 -> none"), "step 1 ok (2s)\n  keyerror:   'image'  ")
+    assert failure_key(a) == failure_key(b)
+    job = dict(JOB, last_status="error", last_error=a, error_repeat_streak=1)
+    _record_run_outcome(job, False, b, None, None, "2026-12-04T06:21:48")
+    assert job["error_repeat_streak"] == 2
+    assert _error_signature(JOB["id"], a) == _error_signature(JOB["id"], b)
+    assert "stuck: same error 3 runs in a row" in _repeated_script_error_page(
+        dict(JOB, last_status="error", last_error=a, error_repeat_streak=2), b)
+
+
+def test_no_marker_with_stderr_keeps_byte_equality():
+    err = "Script exited with code 2\nstderr:\nCANNOT-ASSESS: VPN tunnel is not up\nstdout:\nx: ok"
+    assert failure_key(err) == err
