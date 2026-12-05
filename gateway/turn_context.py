@@ -15,6 +15,9 @@ from typing import Any, Callable, List, Optional
 class TurnContext:
     # read-only turn identity / wiring
     source: Any = None
+    # A person's leftover steer this turn handed back with nothing queued: the object marked in flight
+    # (queue_mgmt.mark_inflight) until its follow-up turn claims it (t_1eb0a176, G5).
+    leftover_steer: Any = None
     reply_expected: Optional[bool] = None
     # Effective policy only: never rewrite the opening row's persisted provenance.
     human_engaged: bool = False

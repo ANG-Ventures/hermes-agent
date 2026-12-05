@@ -334,7 +334,8 @@ def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
         if any(h is event for h in held):
             return 0
         event._queue_released = False
-        held.insert(0, event)
+        # A leftover steer goes back to its recorded place, as /stop's hold_unread_steer puts it (R2).
+        held.insert(leftover_steer_index(runner, held) if getattr(event, "_leftover_steer", False) else 0, event)
         logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=inflight", key, len(held))
         log_items(runner, "hold", key, [event])
         return 1

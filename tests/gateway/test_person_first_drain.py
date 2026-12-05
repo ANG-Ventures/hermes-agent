@@ -610,6 +610,107 @@ async def test_stop_held_steer_carries_the_turn_channel_prompt_and_survives_the_
         held.text, "m-r", "Reply in French", held.metadata)
 
 
+# ------------------------------------------------------------------ no loss window left (t_1eb0a176 finish)
+# One mechanism: a person's leftover steer the turn handed back is marked in flight (the store a popped
+# follow-up uses) from the moment the gateway reads the turn's result until its follow-up turn claims it.
+# Any invalidation (/stop, busy /queue run, /new) reclaims it into held like any popped follow-up.
+
+def _blocking_tts(rig):
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def blocking(turn_ctx, adapter):
+        entered.set()
+        await gate.wait()
+    rig.runner._run_agent_finalize_streaming_tts = blocking
+    return entered, gate
+
+
+@pytest.mark.asyncio
+async def test_g5_stop_during_reply_delivery_holds_an_empty_queue_leftover_and_queue_run_runs_it_once(
+        monkeypatch, tmp_path):
+    """G5 (amended): steer X unread at turn end, nothing queued, /stop while the reply is being sent.
+    X is held (text unchanged, as-is marker kept), the stopped turn never runs it, /queue run runs it once."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    rig.pause_on_stop = True
+    rig.adapter.block_text, rig.adapter.send_entered = "answer ping", asyncio.Event()
+    rig.adapter.send_gate = asyncio.Event()
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.gates["ping"].set()
+    await _wait(rig.adapter.send_entered)
+    await rig.adapter.handle_message(_msg("/stop"))
+    rig.adapter.send_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held(rig) == ["X steered"]
+    held = rig.runner._session_state(KEY).conversation.held_queue[0]
+    assert held._leftover_steer is True and held.internal is False
+    assert rig.runner._session_state(KEY).conversation.inflight_followup is None
+    rig.adapter.block_text = None
+    await rig.adapter.handle_message(_msg("/queue run"))
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping", "X steered"]
+    assert _held(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_g5_empty_queue_leftover_without_stop_runs_once_and_leaves_no_mark(monkeypatch, tmp_path):
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.gates["ping"].set()
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping", "X steered"]
+    assert rig.runner._session_state(KEY).conversation.inflight_followup is None
+    assert _held(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_b_stop_after_the_agent_handed_back_the_steer_before_the_turn_end_step_holds_it(
+        monkeypatch, tmp_path):
+    """(B): the agent already drained X into its result; /stop lands before the gateway's turn-end step
+    (here: while the streaming-TTS finalizer awaits). X is held, not dropped, and runs once on /queue run."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    rig.pause_on_stop = True
+    entered, gate = _blocking_tts(rig)
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.gates["ping"].set()
+    await _wait(entered)
+    await rig.adapter.handle_message(_msg("/stop"))
+    gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held(rig) == ["X steered"]
+    await rig.adapter.handle_message(_msg("/queue run"))
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping", "X steered"]
+
+
+@pytest.mark.asyncio
+async def test_b_superseded_turn_end_holds_the_handed_back_steer_instead_of_dropping_it(monkeypatch, tmp_path):
+    """The stale-generation skip with no reclaim (the generation moved on without an invalidation):
+    the handed-back steer is put into held, never dropped."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    entered, gate = _blocking_tts(rig)
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.gates["ping"].set()
+    await _wait(entered)
+    rig.runner._begin_session_run_generation(KEY)        # superseded, not invalidated: no reclaim ran
+    gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held(rig) == ["X steered"]
+    assert rig.runner._session_state(KEY).conversation.inflight_followup is None
+
+
 @pytest.mark.asyncio
 async def test_c_busy_queue_run_holds_then_releases_an_unread_steer_in_its_place(stop_rig):
     """(C) /queue run while busy = interrupt (hold everything) then release. An unread person steer is
