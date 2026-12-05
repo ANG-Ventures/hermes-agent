@@ -57,7 +57,18 @@ def person_first(runner: Any, items: List[Any]) -> List[Any]:
     text debounce or a photo merge into the head slot, ``merge_pending_message_event``) counts as a
     person item: moving a later person message ahead of it would run the older text second."""
     person = [is_person_item(runner, e) for e in items]
-    return [e for e, p in zip(items, person) if p] + [e for e, p in zip(items, person) if not p]
+    people = [e for e, p in zip(items, person) if p]
+    if all(isinstance(getattr(e, "_arrival_seq", None), int) for e in people):
+        # Among person items, arrival order (a leftover steer requeued at turn end, a held prompt
+        # released back, an adapter put-back: each goes to its arrival place, t_1eb0a176).
+        people.sort(key=lambda e: e._arrival_seq)
+    return people + [e for e, p in zip(items, person) if not p]
+
+
+def arrived_before(a: Any, b: Any) -> bool:
+    """True when both events carry an arrival sequence and *a* was created first."""
+    sa, sb = getattr(a, "_arrival_seq", None), getattr(b, "_arrival_seq", None)
+    return isinstance(sa, int) and isinstance(sb, int) and sa < sb
 
 
 def is_person_item(runner: Any, event: Any) -> bool:

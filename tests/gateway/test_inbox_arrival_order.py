@@ -36,6 +36,13 @@ def _wake(mid, kind="delegation"):
                         message_type=MessageType.TEXT, internal=True, wake_kind=kind)
 
 
+def _took(pending_event, pending):
+    """The person messages a turn took: its id, or the steered ids of a requeued leftover (no id)."""
+    if pending_event is None or pending_event.message_id is None:
+        return pending.split("\n")
+    return [pending_event.message_id]
+
+
 def _turn_id(pending_event, pending):
     if pending_event is None:
         return pending
@@ -124,12 +131,12 @@ async def test_1128_0707_straddle_leftover_steer_runs_before_the_later_queued_me
     assert len(agent.steered) == 1
     order = []
     pending_event, pending = await _drain(runner, adapter, {"final_response": "ok", "pending_steer": "X older"})
-    order.append(pending_event.message_id if pending_event is not None else pending)
+    order.extend(_took(pending_event, pending))
     while True:
         pending_event, pending = await _drain(runner, adapter, {"final_response": "ok"})
         if pending_event is None and pending is None:
             break
-        order.append(pending_event.message_id if pending_event is not None else pending)
+        order.extend(_took(pending_event, pending))
     assert order == ["X older", "1576253094721757387", "1576253100000000000"]
 
 
@@ -225,7 +232,7 @@ async def test_invariant_no_turn_starts_while_an_older_person_message_waits(rig,
         result = {"final_response": "ok"}
         if pending_event is None and pending is None:
             break
-        got = [pending_event.message_id] if pending_event is not None else pending.split("\n")
+        got = _took(pending_event, pending)
         assert got == undelivered[:len(got)], f"{pattern}: turn took {got}, oldest waiting {undelivered[0]}"
         undelivered = undelivered[len(got):]
     assert undelivered == []
@@ -265,7 +272,7 @@ async def test_invariant_no_internal_item_starts_while_a_person_message_waits(ri
             assert person_left == [], f"{pattern}: internal {pending_event.message_id} ran while {person_left} waited"
             wake_seen.append(pending_event.message_id)
             continue
-        got = [pending_event.message_id] if pending_event is not None else pending.split("\n")
+        got = _took(pending_event, pending)
         assert got == person_left[:len(got)], f"{pattern}: turn took {got}, oldest waiting {person_left[0]}"
         person_left = person_left[len(got):]
     assert person_left == [] and wake_seen == wakes
