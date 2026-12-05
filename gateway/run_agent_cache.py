@@ -702,7 +702,17 @@ class GatewayAgentCacheMixin:
         # base behaviour), and the reset reply counts it: take it out before the interrupt so the old
         # turn's finalizer cannot hand it back into the new conversation.
         _drops_steer = invalidation_reason == "new_command"
-        if (_holds_queue or _drops_steer) and running_agent is not None:
+        # A held steer runs in the stopped session's own conversation (#698 F3): a chat-scope or
+        # thread-sibling /stop must not hold it under the /stop sender's source. Use the stopped turn's
+        # own source; without one, and when the sender's source is another session, leave the steer in
+        # the agent as base did (its hard cancel drops it) rather than move it across.
+        _hold_source = getattr(getattr(state.turn, "event", None), "source", None) if state else None
+        if _hold_source is None:
+            try:
+                _hold_source = source if self._session_key_for_source(source) == session_key else None
+            except Exception:
+                _hold_source = None
+        if ((_holds_queue and _hold_source is not None) or _drops_steer) and running_agent is not None:
             # Owner's ruling (Discord 1578843603524919358): /stop holds a person's unread steer instead
             # of dropping it. Taken BEFORE the interrupt: the stopped turn's hard cancel then finds an
             # empty buffer, and the agent can never also deliver it. A busy /queue run holds everything
@@ -743,7 +753,7 @@ class GatewayAgentCacheMixin:
                 logger.warning("queue hold skipped on /stop for %s", session_key, exc_info=True)
             if _unread_steer is not None:
                 try:
-                    self._hold_unread_steer(session_key, source, *_unread_steer)
+                    self._hold_unread_steer(session_key, _hold_source, *_unread_steer)
                 except Exception:
                     logger.warning("unread steer hold failed on /stop for %s", session_key, exc_info=True)
         _stop_clock.mark("hold")
