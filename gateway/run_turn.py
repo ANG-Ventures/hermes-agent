@@ -2661,7 +2661,8 @@ class GatewayTurnMixin:
                 # human turn may be followed by an internal startup-resume on the next process.
                 await self._persist_prompt_pins(session_key, _run_start_session_id)
             event._goal_execution_started = True
-            inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start")
+            inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start",
+                                      entered_at=_msg_start_time)
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
                 session_id=_run_start_session_id, session_key=session_key,
@@ -4257,7 +4258,8 @@ class GatewayTurnMixin:
                 _mark_turn(turn_ctx.session_key, turn_ctx.run_generation)
 
     def _queue_leftover_steer(self, text: str, source: SessionSource, session_key: str, *,
-                              display_metadata: Dict[str, Any], internal: bool = False) -> None:
+                              display_metadata: Dict[str, Any], internal: bool = False,
+                              arrival_seq: Optional[int] = None) -> None:
         """Append a leftover /steer to the session's /queue overflow (behind the pending follow-up);
         a leftover "/stop" or "/new" must never reach the agent."""
         parts = text.strip().split(None, 1)
@@ -4271,11 +4273,12 @@ class GatewayTurnMixin:
                         "commands must not be passed as agent input", cmd_word,
                     )
                     return
-        self._session_state(session_key).conversation.queued_events.append(
-            MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
-                         wake_kind=STEER if internal else None, metadata=dict(display_metadata or {}),
-                         message_id=_leftover_steer_message_id(display_metadata))
-        )
+        leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
+                                wake_kind=STEER if internal else None, metadata=dict(display_metadata or {}),
+                                message_id=_leftover_steer_message_id(display_metadata))
+        if arrival_seq is not None:
+            leftover._arrival_seq = arrival_seq   # the steered message's place, not this rebuild's
+        self._session_state(session_key).conversation.queued_events.append(leftover)
         logger.info(
             "Leftover /steer queued behind pending follow-up for session %s (%d chars)",
             session_key, len(text),
@@ -4285,6 +4288,31 @@ class GatewayTurnMixin:
                                       depth=lambda: self._queue_depth(
                                           session_key, adapter=self._delivery_adapter_for(source)),
                                       path="leftover_steer")
+            self._person_items_first(session_key, self._delivery_adapter_for(source))
+
+    def _leftover_steer_runs_first(self, result: Any, adapter: Any, session_key: str) -> bool:
+        """True when a person's leftover /steer must run before the queued follow-ups (t_1eb0a176).
+
+        Queued person messages: a person's steer is accepted only while no person message is queued
+        for the session (a later one is held behind a queued one, ``_has_queued_human_followup``), so
+        a queued person message found here arrived AFTER the leftover was accepted; running the queue
+        head first put the older text behind it (11-28 07:07 straddle).
+        Queued internal items: Ace's ruling (2026-12-05, Discord 1578762217061490730) puts his unread
+        message ahead of internal wake-ups too (12-04 11:43 and 13:40: the leftover waited ~50 s and
+        ~9 min behind boomerang/process wakes). So ANY queued item yields to it.
+        The drain requeues it at its arrival place among the person items (an older queued or
+        released person message stays ahead of it) and takes the head. Kept on the old path: an interrupted result (its interrupt text is read in the dequeue
+        branch), an internal leftover (it is itself an internal item), a leftover that looks like a
+        /command (the guards below may discard it, which would strand the queue) and a draining
+        process (everything is spooled for the next boot). The old path queues the leftover on the
+        overflow, where ``_person_items_first`` still puts it ahead of internal items."""
+        steer = result.get("pending_steer") if isinstance(result, dict) else None
+        return bool(
+            isinstance(steer, str) and steer.strip() and not steer.strip().startswith("/")
+            and not result.get("_pending_steer_internal") and not result.get("interrupted")
+            and not getattr(self, "_draining", False)
+            and self._session_has_queued_event(session_key, adapter)
+        )
 
     async def _run_agent_drain_pending(
         self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str],
@@ -4298,7 +4326,22 @@ class GatewayTurnMixin:
         )
         pending_event = None
         pending = None
+        steer_seq = self._take_person_steer_seq(session_key) if result else None
+        steer_requeued = bool(result and adapter and session_key
+                              and self._leftover_steer_runs_first(result, adapter, session_key))
+        if steer_requeued:
+            # The unread steer goes into the queue at its arrival place among the person items (ahead
+            # of every internal item); the dequeue below takes the head. As a queued item it is in a
+            # store, and once popped it is marked in flight, so a /stop before its turn starts holds it
+            # like any queued prompt (Prism 2040fb3f1969 / eaa2f892d942). Its arrival place keeps an
+            # OLDER queued or released person message ahead of it (Prism b3956477fcf5); with no
+            # recorded place it goes ahead of every queued item, as before.
+            self._queue_leftover_steer(result["pending_steer"], source, session_key,
+                                       display_metadata=result.get(_LEFTOVER_STEER_META) or {},
+                                       arrival_seq=0 if steer_seq is None else steer_seq)
         if result and adapter and session_key:
+            # Person messages before internal wakes (Ace 2026-12-05); a no-op when already in order.
+            self._person_items_first(session_key, adapter)
             pending_event = _dequeue_pending_event(adapter, session_key)
             # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
             # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
@@ -4342,7 +4385,7 @@ class GatewayTurnMixin:
 
         # Leftover /steer (arrived after the last tool batch): deliver as the next user turn.
         _steer_internal = bool(result and result.get("_pending_steer_internal"))
-        if result and not pending and not pending_event and result.get("pending_steer"):
+        if result and not pending and not pending_event and result.get("pending_steer") and not steer_requeued:
             pending = result.get("pending_steer")
             if _steer_internal:
                 # A steered completion re-seated as text runs as the internal wake it was, not as a
@@ -4354,13 +4397,14 @@ class GatewayTurnMixin:
                                           depth=lambda: self._queue_depth(session_key, adapter=adapter),
                                           path="leftover_steer")
             logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
-        elif result and result.get("pending_steer") and adapter and session_key:
+        elif result and result.get("pending_steer") and adapter and session_key and not steer_requeued:
             # Fork (2026-09-29): a follow-up already owns the next turn. Queue the leftover steer
             # behind it instead of dropping it — on the overflow tail, never the head slot (the
             # depth-cap branch re-seats pending_event in the head slot and would overwrite it; the
             # next drain promotes the overflow head). Same slash-command guard as the pending text.
             self._queue_leftover_steer(result["pending_steer"], source, session_key, internal=_steer_internal,
-                                       display_metadata=result.get(_LEFTOVER_STEER_META) or {})
+                                       display_metadata=result.get(_LEFTOVER_STEER_META) or {},
+                                       arrival_seq=None if _steer_internal else steer_seq)
 
         # Safety net: a pending slash command is never passed to the agent as user input.
         if pending and pending.strip().startswith("/"):

@@ -144,9 +144,14 @@ def test_full_queue_of_watch_notifications_still_admits_a_wake_or_user_message(m
     runner._queue_or_replace_pending_event(KEY, event)
     assert event._gateway_accepted is True
     queued = _queued(runner, adapter)
-    assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING and queued[-1] is event
-    # The oldest OVERFLOW watch was evicted; the head slot is never evicted.
-    assert [e.text for e in queued[:2]] == ["watch 0", "watch 2"]
+    assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING
+    # A wake joins the tail; a user message goes ahead of every queued watch notice (person
+    # messages run before internal wake-ups, Ace 2026-12-05, t_1eb0a176).
+    assert (queued[-1] if internal else queued[0]) is event
+    # The oldest OVERFLOW watch was evicted; the head slot is never evicted; nothing else is lost.
+    watches = [e.text for e in queued if e is not event]
+    assert watches[:2] == ["watch 0", "watch 2"]
+    assert watches == ["watch 0", *(f"watch {n}" for n in range(2, runner._BUSY_QUEUE_MAX_PENDING))]
 
 
 def test_human_input_merged_into_a_head_watch_notice_is_never_evicted(monkeypatch, tmp_path):
@@ -181,7 +186,12 @@ def test_an_unmerged_head_watch_notice_is_evicted_when_it_is_the_only_one(monkey
     assert late._gateway_accepted is True
     queued = _queued(runner, adapter)
     assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING
-    assert [e.text for e in queued[:1]] == ["[kanban wake] t_0"] and queued[-1] is late
+    # A wake joins the tail; a user message goes ahead of the queued wakes (t_1eb0a176).
+    assert (queued[-1] if internal else queued[0]) is late
+    # The head watch notice was evicted and t_0 took its place; no wake was lost or reordered.
+    wakes = [e.text for e in queued if e is not late]
+    assert wakes[:1] == ["[kanban wake] t_0"]
+    assert wakes == [f"[kanban wake] t_{n}" for n in range(runner._BUSY_QUEUE_MAX_PENDING - 1)]
     assert not any(e.metadata.get(WATCH_NOTIFICATION_META) for e in queued)
 
 

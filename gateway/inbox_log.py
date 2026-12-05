@@ -34,16 +34,24 @@ Internal wakes write no line.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
 
 def log_disposition(disposition: str, session_key: Any, event: Any, *, depth: Any = None,
-                    path: str = "-", into: Optional[Any] = None, source: Any = None) -> None:
+                    path: str = "-", into: Optional[Any] = None, source: Any = None,
+                    entered_at: Optional[float] = None) -> None:
     """One INFO line for *event* when it is a person's message. *depth* may be a callable, read here
     so a failing depth read is dropped with the line instead of reaching the caller. With
-    ``event=None``, *source* logs an event-less line (``msg_id=-``); the caller skips internal ones."""
+    ``event=None``, *source* logs an event-less line (``msg_id=-``); the caller skips internal ones.
+
+    *entered_at* (``time.time()`` when the message's turn handler was entered, i.e. its ``inbound
+    message:`` line) adds ``entered_ago_s=<seconds>``: a turn-start line is written only after media
+    preparation (vision pre-analysis, STT), up to ~50 s later, and messages queued meanwhile arrived
+    AFTER this one. Without it a reader that dates arrival by first line sees a false overtake
+    (t_1eb0a176: all 16 Matrix "reorders" of 11-28..12-05)."""
     try:
         if event is None:
             if source is None:
@@ -55,10 +63,11 @@ def log_disposition(disposition: str, session_key: Any, event: Any, *, depth: An
         mid = getattr(event, "message_id", None)
         if callable(depth):
             depth = depth()
+        entered = "" if entered_at is None else f" entered_ago_s={max(0.0, time.time() - entered_at):.1f}"
         logger.info(
-            "inbox_disposition disposition=%s session=%s platform=%s msg_id=%s depth=%s path=%s%s",
+            "inbox_disposition disposition=%s session=%s platform=%s msg_id=%s depth=%s path=%s%s%s",
             disposition, session_key, platform, "-" if mid in (None, "") else mid,
-            "-" if depth is None else depth, path, "" if into is None else f" into={into}",
+            "-" if depth is None else depth, path, "" if into is None else f" into={into}", entered,
         )
     except Exception:
         pass

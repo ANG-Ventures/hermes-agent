@@ -4,6 +4,7 @@ A leaf module: adapters, helpers and the runner import it, so it must not import
 gateway.platforms.*.
 """
 
+import itertools
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -30,6 +31,11 @@ class ProcessingOutcome(Enum):
     SUCCESS = "success"
     FAILURE = "failure"
     CANCELLED = "cancelled"
+
+
+# Process-wide creation order of MessageEvents (t_1eb0a176): the arrival order among one person's
+# messages. Not a dataclass field, so ``dataclasses.replace`` copies, equality and repr ignore it.
+_ARRIVAL_SEQ = itertools.count(1)
 
 
 @dataclass
@@ -118,6 +124,9 @@ class MessageEvent:
     _queue_released: bool = field(default=False, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._arrival_seq = next(_ARRIVAL_SEQ)
 
     def absorb_reply_expected(self, other: "MessageEvent") -> None:
         """One turn now answers *other* too: an addressed message wins, then an unknown one."""

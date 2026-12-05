@@ -384,7 +384,9 @@ async def test_merged_mode_releases_all_held_items_as_one_turn(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-async def test_merged_mode_keeps_system_wake_as_its_own_turn_first(monkeypatch, tmp_path):
+async def test_merged_mode_keeps_system_wake_as_its_own_turn_after_the_prompts(monkeypatch, tmp_path):
+    """The wake is never merged into the released prompts. Since Ace's ruling (2026-12-05,
+    t_1eb0a176) the released prompts run first and the wake runs after them; it used to run first."""
     rig = _Rig(monkeypatch, tmp_path)
     rig.runner._queue_release_mode = "merged"
     rig.runner._is_goal_continuation_event = lambda e: False
@@ -395,7 +397,7 @@ async def test_merged_mode_keeps_system_wake_as_its_own_turn_first(monkeypatch, 
     rig.runner._session_state(KEY).conversation.queued_events.append(wake)
     await rig.adapter.handle_message(_msg("/queue run"))
     await rig.settle(expect=2)
-    assert rig.calls == ["[wake] batch done", "a\n\nb"]
+    assert rig.calls == ["a\n\nb", "[wake] batch done"]
 
 
 @pytest.mark.asyncio

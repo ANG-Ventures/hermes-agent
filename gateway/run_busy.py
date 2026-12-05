@@ -330,6 +330,30 @@ class GatewayBusySessionMixin:
                 pending_slot[session_key] = queued_event
         queued_event._gateway_accepted = True
         inbox_log.log_disposition("queued", session_key, queued_event, depth=lambda: self._queue_depth(session_key, adapter=adapter), path="fifo")
+        self._person_items_first(session_key, adapter)
+
+    def _person_items_first(self, session_key: str, adapter: Any) -> bool:
+        """Put every queued person message ahead of every queued internal item, each group kept in
+        its own arrival order (stable). Returns True when it moved anything.
+
+        Ace's ruling (Discord 1578762217061490730, 2026-12-05): his messages go first, ahead of
+        internal wake-ups (a finished background job, cron or boomerang wakes, goal continuations).
+        Internal items are never dropped or re-ordered among themselves: they run as soon as no
+        person message is waiting in this session (t_1eb0a176). The slot keeps its armed/unarmed
+        state, so this never starts a turn by itself."""
+        from gateway import queue_mgmt
+        items = queue_mgmt.active_items(self, session_key, adapter)
+        if len(items) < 2:
+            return False
+        ordered = queue_mgmt.person_first(self, items)
+        if all(a is b for a, b in zip(ordered, items)):
+            return False
+        if not queue_mgmt.rewrite_active(self, session_key, adapter, ordered, arm=None):
+            return False
+        internal = sum(1 for e in ordered if not queue_mgmt.is_person_item(self, e))
+        logger.info("Person messages moved ahead of internal wakes in queue for session %s (%d person, %d internal)",
+                    session_key, len(items) - internal, internal)
+        return True
 
     def _promote_queued_event(
         self, session_key: str, adapter: Any, pending_event: Optional["MessageEvent"]
@@ -367,6 +391,20 @@ class GatewayBusySessionMixin:
         queued = [head, *(self._overflow_queue(session_key) or ())]
         return any(item is not None and not getattr(item, "internal", False) for item in queued)
 
+    def _note_person_steer(self, session_key: str, event: Any) -> None:
+        """Record the arrival place of a person's message steered into the running turn (t_1eb0a176)."""
+        seq = getattr(event, "_arrival_seq", None)
+        if session_key and isinstance(seq, int) and not getattr(event, "internal", False):
+            self._session_state(session_key).conversation.person_steer_seq = seq
+
+    def _take_person_steer_seq(self, session_key: Optional[str]) -> Optional[int]:
+        """Read and clear the arrival place of the last person steer (one per turn end)."""
+        state = self._peek_session_state(session_key) if session_key else None
+        if state is None:
+            return None
+        seq, state.conversation.person_steer_seq = state.conversation.person_steer_seq, None
+        return seq
+
     def _session_has_queued_event(self, session_key: str, adapter: Any) -> bool:
         """True when anything (a person's message or an internal wake) is queued for the session."""
         if (getattr(adapter, "_pending_messages", None) or {}).get(session_key) is not None:
@@ -380,7 +418,8 @@ class GatewayBusySessionMixin:
             "is still queued, so this one queues behind it to keep arrival order", verb, session_key,
         )
 
-    def _rescue_orphaned_overflow(self, session_key: str, adapter: Any) -> Optional["MessageEvent"]:
+    def _rescue_orphaned_overflow(self, session_key: str, adapter: Any,
+                                  incoming: Any = None) -> Optional["MessageEvent"]:
         """Pop the oldest orphaned FIFO overflow event for an idle session (None if nothing to rescue).
 
         ``queued_events`` drains only at the post-turn promotion site; a busy window ending without
@@ -398,6 +437,20 @@ class GatewayBusySessionMixin:
             pending_slot = getattr(adapter, "_pending_messages", None)
             if not isinstance(pending_slot, dict) or pending_slot.get(session_key):
                 return None  # slot occupied (busy) or no slot storage — promotion owns this
+            # Person messages before internal wakes (Ace 2026-12-05, t_1eb0a176). The adapter's own
+            # slot pops (late arrival, back-off retry, the /stop and /new tail) hand a person's message
+            # here with the internal items it was sorted ahead of still in overflow; rescuing the
+            # oldest of those would run an internal wake first. A person's incoming message runs now
+            # unless an older person message is orphaned; the post-turn drain promotes the rest.
+            # An incoming person message the adapter just popped from the slot is OLDER than the
+            # person messages left in overflow behind it: it runs now (Prism 8751b5653312).
+            from gateway import queue_mgmt
+            self._person_items_first(session_key, adapter)
+            overflow = self._overflow_queue(session_key)
+            if (incoming is not None and overflow and queue_mgmt.is_person_item(self, incoming)
+                    and (not queue_mgmt.is_person_item(self, overflow[0])
+                         or queue_mgmt.arrived_before(incoming, overflow[0]))):
+                return None
             head = overflow.pop(0)
             # Keep the slot occupied so the drain promotes in order and a mid-chain arrival routes
             # to overflow instead of jumping the queue (same invariant as _promote_queued_event).
@@ -904,7 +957,10 @@ class GatewayBusySessionMixin:
         merge) is never evicted, since that would drop the input (Prism cbbd6b0a5f80); overflow
         items are never merge targets."""
         overflow = self._overflow_queue(session_key)
-        index = next((i for i, item in enumerate(overflow or ()) if _is_watch_notification_event(item)), None)
+        # A watch that absorbed a person's text is never evicted, in overflow either: person-first
+        # ordering can move it out of the head slot (Prism 9a6becca10bc).
+        index = next((i for i, item in enumerate(overflow or ()) if _is_watch_notification_event(item)
+                      and not getattr(item, "_absorbed_person_input", False)), None)
         if index is not None:
             overflow.pop(index)
         else:
@@ -1332,11 +1388,15 @@ class GatewayBusySessionMixin:
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
             if verb == "steer":
-                return self._steer_running_agent(running_agent, call_text, event=event,
-                                                 internal=bool(getattr(event, "internal", False)))
-            # A redirect may land in the steer buffer (tool phase), so it is a buffer entry too.
-            return steer_with_provenance(running_agent, getattr(running_agent, verb), call_text,
-                                         internal=bool(getattr(event, "internal", False)), event=event)
+                accepted = self._steer_running_agent(running_agent, call_text, event=event,
+                                                     internal=bool(getattr(event, "internal", False)))
+            else:
+                # A redirect may land in the steer buffer (tool phase), so it is a buffer entry too.
+                accepted = steer_with_provenance(running_agent, getattr(running_agent, verb), call_text,
+                                                 internal=bool(getattr(event, "internal", False)), event=event)
+            if accepted:
+                self._note_person_steer(session_key, event)
+            return accepted
         except Exception as exc:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)
             return False
@@ -1859,6 +1919,8 @@ class GatewayBusySessionMixin:
         try:
             accepted = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event),
                                                  event=event)
+            if accepted:
+                self._note_person_steer(quick_key, event)
         except Exception as exc:
             logger.warning("Steer failed for session %s: %s", quick_key, exc)
             return t("gateway.steer.failed", error=exc)

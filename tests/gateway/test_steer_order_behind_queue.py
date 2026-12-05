@@ -399,13 +399,13 @@ async def test_human_message_in_overflow_queue_holds_a_steer(rig, caplog):
     runner, adapter, agent, *_ = rig
     wake, doc = _kanban_wake(), _document()
     runner._queue_or_replace_pending_event(SK, wake)       # slot: internal wake
-    runner._queue_or_replace_pending_event(SK, doc)        # overflow: a person's file
-    assert adapter._pending_messages[SK] is wake and list(runner._overflow_queue(SK)) == [doc]
+    runner._queue_or_replace_pending_event(SK, doc)        # a person's file goes ahead of it (t_1eb0a176)
+    assert adapter._pending_messages[SK] is doc and list(runner._overflow_queue(SK)) == [wake]
     caplog.set_level(logging.INFO, logger="gateway")
     text = _text("look at the file", "m6")
     outcome = await _busy(runner, text, "steer", agent)
     assert agent.steered == [] and outcome.steered is False
-    assert list(runner._overflow_queue(SK)) == [doc, text]
+    assert list(runner._overflow_queue(SK)) == [text, wake]   # person items first, then the wake
     assert len(_lines(caplog, HELD_LOG)) == 1
 
 
@@ -529,7 +529,7 @@ async def test_fast_path_voice_interrupt_with_a_pending_wake_keeps_the_voice_not
     voice = _voice()
     await runner._hm_busy_interrupt(voice, _source(), agent, SK)
     assert len(agent.interrupted) == 1                     # still interrupts the turn
-    assert adapter._pending_messages[SK] is wake and list(runner._overflow_queue(SK)) == [voice]
+    assert adapter._pending_messages[SK] is voice and list(runner._overflow_queue(SK)) == [wake]   # person first
 
 
 @pytest.mark.asyncio

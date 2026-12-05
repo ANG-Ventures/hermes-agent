@@ -63,6 +63,9 @@ class ConversationState:
     held_queue: List[Any] = field(default_factory=list)
     # Follow-up the drain popped that no turn has claimed yet (queue_mgmt.mark_inflight).
     inflight_followup: Any = None
+    # Arrival sequence of the person message last steered into the running turn (t_1eb0a176): the
+    # turn-end drain requeues an unread leftover steer at that place among the person items.
+    person_steer_seq: Optional[int] = None
     automatic_turns_paused: Optional[bool] = None  # None: hydrate the durable /stop marker
     sidecar_notes: List[str] = field(default_factory=list)  # one-shot must-deliver notes
     ephemeral_pin: Optional[Tuple[Any, ...]] = None  # pinned session-context (change_key, text, redact_pii)
