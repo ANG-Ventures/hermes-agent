@@ -5960,10 +5960,15 @@ def check_mint_moratorium(created_by: Optional[str], creator_task_id: Optional[s
 # a factory repo is a Linear FAC issue (skill factory-spec), not a card. Config ``kanban.factory_first``
 # ({enabled, repos}); escape ``factory-fallback: <reason>`` in the body. Exempt: worker follow-ups
 # (``creator_task_id`` set: the minting run's own card) and ``main-red:`` / ``main-tip red:`` titles.
-_FACTORY_REPO_LINE_RE = re.compile(r"^[ \t>*_`-]*repos?[*_`]*[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
-# Not preceded by a path character, so the later segments of ``~/Projects/x`` or ``owner/repo/tree/main``
-# are not read as more repos (Prism 5e91bc1f002f).
-_FACTORY_REPO_TOKEN_RE = re.compile(r"(?<![\w.~/-])[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# ``Repo:`` / ``Repos:`` / ``Repository:`` / ``Repositories:``. A quoted (``>``) line is not the card's own Repo line.
+_FACTORY_REPO_LINE_RE = re.compile(r"^[ \t*_`-]*repo(?:s|sitory|sitories)?[*_`]*[ \t]*:(.*)$",
+                                   re.IGNORECASE | re.MULTILINE)
+# GitHub URL prefixes (https, ssh://, scp-style git@) reduced to ``owner/name...`` (Prism 5e91bc1f002f).
+_FACTORY_GH_URL_RE = re.compile(r"(?:https?://(?:www\.)?|ssh://(?:git@)?|git@)github\.com[:/]", re.IGNORECASE)
+_FACTORY_OWNER_NAME_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/.*)?$")
+# Words on a Repo line that name nothing; anything else the parser cannot resolve makes the card admitted.
+_FACTORY_FILLER_WORDS = frozenset({"and", "&", "+", "at", "in", "on", "pr", "only", "main", "branch", "checkout",
+                                   "-", "--"})
 _FACTORY_FALLBACK_RE = re.compile(r"^[ \t>*_`-]*factory-fallback:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 FACTORY_FALLBACK_MIN_CHARS = 10
 FACTORY_EXEMPT_TITLE_PREFIXES = ("main-red:", "main-tip red:")
@@ -5974,13 +5979,34 @@ class FactoryFirstError(ValueError):
 
 
 def body_repos(body: Optional[str]) -> set[str]:
-    """Lower-cased ``owner/name`` repos named on the body's ``Repo:`` / ``Repos:`` lines."""
+    """Lower-cased ``owner/name`` repos named on the body's (unquoted) ``Repo:`` lines.
+
+    When in doubt, admit (t_bc3a9caf): a word on a Repo line that does not resolve to a repo on that line (a bare
+    second name, a path whose last segment is not a named repo, a non-GitHub URL) is returned verbatim, so the set
+    is never a subset of the factory repos and the card is admitted."""
     repos: set[str] = set()
     for m in _FACTORY_REPO_LINE_RE.finditer(body or ""):
-        text = re.sub(r"https?://github\.com/", "", m.group(1), flags=re.IGNORECASE)
-        for tok in _FACTORY_REPO_TOKEN_RE.findall(text):
-            tok = tok.rstrip(".").lower()
-            repos.add(tok[:-4] if tok.endswith(".git") else tok)
+        text = _FACTORY_GH_URL_RE.sub("", m.group(1))
+        words = [w.strip("*_`\"'<>").rstrip(".:").strip("*_`\"'<>") for w in re.split(r"[\s,;()\[\]{}|]+", text)]
+        line_repos: dict[str, str] = {}
+        rest: list[str] = []
+        for w in words:
+            om = _FACTORY_OWNER_NAME_RE.match(w) if not w.startswith((".", "~", "/")) else None
+            if om:
+                name = om.group(2).lower()
+                name = name[:-4] if name.endswith(".git") else name
+                line_repos["%s/%s" % (om.group(1).lower(), name)] = name
+            elif w:
+                rest.append(w)
+        names = set(line_repos.values())
+        repos.update(line_repos)
+        for w in rest:
+            lw = w.lower()
+            if lw in _FACTORY_FILLER_WORDS or re.fullmatch(r"#\d+", lw):
+                continue
+            if "://" not in lw and lw.rstrip("/").rsplit("/", 1)[-1] in names:
+                continue  # the checkout path / bare name of a repo already named on this line
+            repos.add(lw)
     return repos
 
 

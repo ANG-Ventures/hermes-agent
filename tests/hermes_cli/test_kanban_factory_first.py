@@ -115,6 +115,33 @@ def test_checkout_path_on_repo_line_is_not_a_second_repo(kanban_home, body):
             kb.create_task(conn, title="x", body=body, created_by="apollo")
 
 
+@pytest.mark.parametrize("body", [
+    # 1. a bare second repo name on the Repo line
+    "Repo: ANG-Ventures/fleet-ops-scripts and hermes-home\n",
+    # 2. a second repo given as a home path
+    "Repo: ANG-Ventures/fleet-ops-scripts, ~/.hermes (hermes-home)\n",
+    # 3. the real heading is ``Repository:``; the quoted ``> Repo:`` line is not the card's Repo line
+    "Repository: ANG-Ventures/hermes-home\n\n> Repo: ANG-Ventures/fleet-ops-scripts\n",
+], ids=["bare-second-name", "second-repo-home-path", "repository-heading-quoted-repo"])
+def test_repo_line_not_provably_factory_only_is_admitted(kanban_home, body):
+    """t_bc3a9caf: when in doubt, admit. Anything on the Repo line that does not resolve to the factory repo."""
+    assert not kb.body_repos(body) <= {"ang-ventures/fleet-ops-scripts"}
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="x", body=body, created_by="apollo")
+
+
+@pytest.mark.parametrize("body", [
+    "Repo: ssh://git@github.com/ANG-Ventures/fleet-ops-scripts.git\n",
+    "Repo: git@github.com:ANG-Ventures/fleet-ops-scripts.git\n",
+], ids=["ssh-url", "scp-url"])
+def test_ssh_github_url_resolves_to_owner_name(kanban_home, body):
+    """t_bc3a9caf / Prism P2 5e91bc1f002f: an ssh:// GitHub URL is the repo, not ``github.com/<owner>``."""
+    assert kb.body_repos(body) == {"ang-ventures/fleet-ops-scripts"}
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title="x", body=body, created_by="apollo")
+
+
 @pytest.mark.parametrize("cfg", [
     "kanban:\n  factory_first:\n    enabled: true\n",
     "kanban:\n  factory_first: true\n",
