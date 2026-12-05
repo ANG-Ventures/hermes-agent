@@ -672,6 +672,23 @@ def note_reset_drop(runner: Any, key: str, count: int) -> None:
         logger.warning("queue_mgmt reset-drop note failed for %s", key, exc_info=True)
 
 
+def note_user_reset(runner: Any, key: str) -> None:
+    """Record the run generation at a user reset (/new, /reset, /resume). Never raises."""
+    try:
+        state = runner._peek_session_state(key)
+        if state is not None:
+            runner.__dict__.setdefault("_user_reset_generation", {})[key] = int(state.persistent.run_generation)
+    except Exception:
+        logger.warning("queue_mgmt user-reset note failed for %s", key, exc_info=True)
+
+
+def reset_since_turn_start(runner: Any, key: Optional[str], generation: Optional[int]) -> bool:
+    """True when a user reset happened after the turn of ``generation`` started: its leftover steer
+    belongs to the old conversation and is dropped, never carried into the new one (#698 F2)."""
+    recorded = runner.__dict__.get("_user_reset_generation", {}).get(key) if key else None
+    return recorded is not None and generation is not None and int(generation) <= recorded
+
+
 def take_reset_drop_suffix(runner: Any, key: str) -> str:
     """Consume the recorded drop count as a reply line. Never raises."""
     try:
@@ -698,6 +715,7 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]
         overflow = list(overflow_raw) if isinstance(overflow_raw, list) else []
         users_overflow = [e for e in overflow if not is_system_event(runner, e)]
         if reason in USER_RESET_REASONS:
+            note_user_reset(runner, key)
             note_reset_drop(runner, key, len(held) + len(users_overflow))
             log_items(runner, "reset_drop", key, held + users_overflow)
             return None

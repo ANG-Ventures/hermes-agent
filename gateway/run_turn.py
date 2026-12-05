@@ -4340,6 +4340,12 @@ class GatewayTurnMixin:
         if (not session_key or adapter is None or not isinstance(text, str) or not text.strip()
                 or result.get("_pending_steer_internal") or result.get(_LEFTOVER_STEER_PLACED)):
             return
+        if queue_mgmt.reset_since_turn_start(self, session_key, turn_ctx.run_generation):
+            # /new, /reset or /resume during this turn: the steer belongs to the old conversation and
+            # is dropped there (base behaviour, Apollo's ruling on #698 F2), never held or carried.
+            result.pop("pending_steer", None)
+            logger.info("queue_mgmt op=reset_drop session=%s dropped=1 from=leftover_steer", session_key)
+            return
         if self._insert_leftover_steer(result, adapter, turn_ctx.source, session_key, turn_ctx.channel_prompt):
             result[_LEFTOVER_STEER_PLACED] = True
             return

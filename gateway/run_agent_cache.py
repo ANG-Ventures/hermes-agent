@@ -698,7 +698,11 @@ class GatewayAgentCacheMixin:
         _unread_steer = None
         _holds_queue = (str(invalidation_reason or "").startswith("stop_command")
                         or invalidation_reason == "queue_run")
-        if _holds_queue and running_agent is not None:
+        # /new and /reset drop an unread steer with the old conversation (Apollo's ruling on #698 F2, the
+        # base behaviour), and the reset reply counts it: take it out before the interrupt so the old
+        # turn's finalizer cannot hand it back into the new conversation.
+        _drops_steer = invalidation_reason == "new_command"
+        if (_holds_queue or _drops_steer) and running_agent is not None:
             # Owner's ruling (Discord 1578843603524919358): /stop holds a person's unread steer instead
             # of dropping it. Taken BEFORE the interrupt: the stopped turn's hard cancel then finds an
             # empty buffer, and the agent can never also deliver it. A busy /queue run holds everything
@@ -713,6 +717,11 @@ class GatewayAgentCacheMixin:
         )
         _stop_clock.mark("bump")
         _reason = str(invalidation_reason or "")
+        if _drops_steer and _unread_steer is not None and not self._leftover_steer_is_command(_unread_steer[0]):
+            from gateway import queue_mgmt
+            queue_mgmt.note_reset_drop(self, session_key, 1)
+            logger.info("queue_mgmt op=reset_drop session=%s dropped=1 from=unread_steer", session_key)
+            _unread_steer = None
         if release_running_state and state is not None and state.turn.agent is not None:
             # Synchronous, right after the bump: the slot stays held through the awaits below, and
             # a command sent in that window waits for the release instead of being rejected.
