@@ -825,3 +825,170 @@ def test_no_sort_or_creation_counter_in_queue_code():
     assert hits == []
     for rel in ("gateway/queue_mgmt.py",):
         assert not re.search(r"\bsort(ed)?\(", (root / rel).read_text(encoding="utf-8"))
+
+
+# ------------------------------------------------------------------ independent read of #698 (F1, F2, F3, F5, F6)
+
+def _leftover(runner, text):
+    """A person's unread steer as the turn end builds it (as-is marker, its own event)."""
+    return runner._leftover_steer_event(text, _source(), {}, None)
+
+
+@pytest.mark.asyncio
+async def test_f1_photo_sent_while_a_leftover_steer_waits_in_the_slot_runs_as_its_own_item_after_it(rig, tmp_path):
+    """F1: [A, X] with X promoted into the slot while A runs; a photo then arrives. It must not merge into
+    X (X runs as-is, so its media would never be prepared): it queues behind X as its own item."""
+    from tests.gateway.test_steer_order_behind_queue import _photo
+    runner, adapter, *_ = rig
+    x = _leftover(runner, "X steered")
+    adapter._pending_messages[SK] = x
+    photo = _photo(tmp_path / "p.png", "p1", "look at this")
+    runner._queue_or_replace_pending_event(SK, photo)
+    assert adapter._pending_messages[SK] is x and x.media_urls == [] and x.text == "X steered"
+    assert x._leftover_steer is True and x.message_type == MessageType.TEXT
+    assert runner._overflow_queue(SK) == [photo]
+    assert await _drain(runner, adapter, {"final_response": "ok"}) == ["X steered", "look at this"]
+
+
+@pytest.mark.asyncio
+async def test_f1_merged_release_never_merges_into_a_held_leftover_steer(rig):
+    """F1, merged release route: held [X, voice note B]; /queue run under ``merged`` must not fold B into
+    X's as-is copy (B would never be transcribed): X and B each keep their own turn, X first."""
+    from tests.gateway.test_steer_order_behind_queue import _voice
+    runner, adapter, *_ = rig
+    runner._queue_release_mode = "merged"
+    runner._is_goal_continuation_event = lambda e: False
+    x, voice = _leftover(runner, "X steered"), _voice("v1")
+    runner._session_state(SK).conversation.held_queue[:] = [x, voice]
+    qm.restage_held(runner, SK, adapter)
+    items = qm.active_items(runner, SK, adapter)
+    assert items == [x, voice]
+    assert x._leftover_steer is True and x.media_urls == [] and voice._leftover_steer is False
+
+
+def test_f1_adapter_merge_into_a_leftover_steer_drops_the_as_is_mark(rig):
+    """F1: a merge site that cannot queue separately (the adapter's own slot merge) must not leave the
+    merged item marked as-is: the absorbed media would skip preparation."""
+    from gateway.platforms.base import merge_pending_message_event
+    runner, *_ = rig
+    x = _leftover(runner, "X steered")
+    slot = {SK: x}
+    merge_pending_message_event(slot, SK, _document("d1"))
+    assert slot[SK].media_urls == ["/tmp/report.pdf"]
+    assert slot[SK]._leftover_steer is False
+
+
+def test_f1_merged_copy_never_inherits_the_as_is_mark(rig):
+    runner, *_ = rig
+    merged = qm.merge_user_events([_leftover(runner, "X steered"), _document("d1")])
+    assert merged.media_urls == ["/tmp/report.pdf"] and merged._leftover_steer is False
+
+
+@pytest.mark.asyncio
+async def test_f2_new_drops_an_unread_steer_and_counts_it_in_the_reset_note(stop_rig):
+    """F2 (Apollo's ruling, base behaviour): /new while the turn runs drops the old conversation's unread
+    steer, never holds or carries it, and the /new reply's drop note counts it."""
+    from agent.turn_recovery import abort_turn_on_interrupt
+    from gateway.run import _INTERRUPT_REASON_RESET
+    runner, adapter, agent = stop_rig
+    assert (await _busy(runner, _recorded("old thought", "m-o"), "steer", agent)).steered
+    await runner._interrupt_and_clear_session(SK, _source(), interrupt_reason=_INTERRUPT_REASON_RESET,
+                                              invalidation_reason="new_command")
+    abort_turn_on_interrupt(agent, [], None, 1, abort_message="stopped", interrupt_text="stopped")
+    assert agent._pending_steer is None and agent._drain_pending_steer() is None
+    assert qm.held_list(runner, SK) == [] and qm.active_items(runner, SK, adapter) == []
+    assert qm.take_reset_drop_suffix(runner, SK) == "\nDropped 1 queued prompt(s) with the old conversation."
+
+
+@pytest.mark.asyncio
+async def test_f2_new_after_the_agent_handed_back_the_steer_does_not_carry_it_into_the_new_conversation(
+        monkeypatch, tmp_path):
+    """F2: the agent's finalizer already drained X into its result when /new reset the conversation. The
+    stale turn must not put X into the new conversation's queue or held store."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.runner._invalidate_session_run_generation(KEY, reason="new_command")   # what /new does, in order
+    rig.runner._clear_conversation_scope(KEY, reason="session_reset")
+    rig.gates["ping"].set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held(rig) == [] and qm.active_items(rig.runner, KEY, rig.adapter) == []
+    assert rig.runner._session_state(KEY).conversation.inflight_followup is None
+
+
+def _sibling_source():
+    from gateway.session import SessionSource
+    from gateway.config import Platform
+    return SessionSource(platform=Platform.DISCORD, chat_id="chat-1", chat_type="dm", user_id="ace",
+                         thread_id="other-thread")
+
+
+@pytest.mark.asyncio
+async def test_f3_sibling_stop_holds_the_steer_under_its_own_session_source(stop_rig):
+    """F3: a /stop sent from another thread stops this session (chat-scope fallback). The held steer keeps
+    the stopped turn's own source, so released it runs in its own conversation, not the /stop sender's."""
+    from gateway.run import _INTERRUPT_REASON_STOP
+    runner, adapter, agent = stop_rig
+    assert runner._session_key_for_source(_sibling_source()) != SK
+    runner._session_state(SK).turn.event = _text("ping", "p")      # the stopped turn's own message
+    assert (await _busy(runner, _recorded("mine", "m-b"), "steer", agent)).steered
+    await runner._interrupt_and_clear_session(SK, _sibling_source(), interrupt_reason=_INTERRUPT_REASON_STOP,
+                                              invalidation_reason="stop_command")
+    held = qm.held_list(runner, SK)
+    assert [e.text for e in held] and held[0].source == _source()
+    assert runner._session_key_for_source(held[0].source) == SK
+
+
+@pytest.mark.asyncio
+async def test_f3_sibling_stop_without_the_stopped_turn_source_leaves_the_steer_where_base_did(stop_rig):
+    """F3 fallback: with no source of the stopped session's own, the steer is not moved under the /stop
+    sender's source; it stays in the stopped agent, whose hard cancel drops it (the base behaviour)."""
+    from gateway.run import _INTERRUPT_REASON_STOP
+    runner, adapter, agent = stop_rig
+    assert (await _busy(runner, _recorded("mine", "m-b"), "steer", agent)).steered
+    await runner._interrupt_and_clear_session(SK, _sibling_source(), interrupt_reason=_INTERRUPT_REASON_STOP,
+                                              invalidation_reason="stop_command")
+    assert qm.held_list(runner, SK) == []
+
+
+@pytest.mark.asyncio
+async def test_f5_stale_turn_reclaims_the_handed_back_steer_at_its_recorded_place(monkeypatch, tmp_path):
+    """F5: /queue A, then /steer X (A marked ahead of it); A is held and the turn is superseded before the
+    gateway reads the result that hands X back. The stale skip reclaims X at its recorded place: held A, X
+    (the place markers must still be there when it reclaims; clearing them first put X at the front)."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    await rig.adapter.handle_message(_msg("/queue A"))
+    qm.record_steer_place(rig.runner, KEY, rig.adapter, _msg("X steered"))   # the steer verb accepted X
+    rig.runner._session_state(KEY).conversation.automatic_turns_paused = True
+    qm.hold_user_items(rig.runner, KEY, rig.adapter)                          # A held, as /stop holds it
+    rig.runner._begin_session_run_generation(KEY)                             # the turn is now stale
+    rig.gates["ping"].set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held(rig) == ["A", "X steered"]
+
+
+@pytest.mark.asyncio
+async def test_f6_stop_during_the_shutdown_spool_does_not_also_hold_the_leftover(rig):
+    """F6: shutting down, the drain spools the empty-queue leftover for the boot replay; a /stop landing
+    during that await must not also put it into held (held is spooled too: it would replay twice)."""
+    runner, adapter, *_ = rig
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    runner._draining = True
+    x = _leftover(runner, "X late")
+    qm.mark_inflight(runner, SK, x)
+    spooled = []
+
+    async def spool(key, event, text, source):
+        runner._invalidate_session_run_generation(SK, reason="stop_command")   # /stop's reclaim
+        spooled.append(event.text if event is not None else text)
+    runner._preserve_followup_across_restart = spool
+    await runner._run_agent_drain_pending({"final_response": "ok", "pending_steer": "X late"}, adapter,
+                                          _source(), SK, leftover=x)
+    assert spooled == ["X late"]
+    assert qm.held_list(runner, SK) == []
