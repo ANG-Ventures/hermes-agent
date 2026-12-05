@@ -81,12 +81,13 @@ async def test_forty_wakes_for_five_cards_leave_five_queued_and_keep_the_user_in
         queued = _queued(runner, adapter, key)
         texts = [e.text for e in queued]
         assert len(queued) == 6, texts           # one slot per card + the user message
-        assert [(e.metadata or {}).get("card_id") for e in queued[:5]] == CARDS
-        for card, event in zip(CARDS, queued[:5]):
+        # Ace's ruling (2026-12-05, t_1eb0a176): the person's message goes ahead of the internal
+        # wakes queued before it; the card wakes keep their own order behind it.
+        assert queued[0].text == "human between wakes" and not queued[0].internal
+        assert [(e.metadata or {}).get("card_id") for e in queued[1:]] == CARDS
+        for card, event in zip(CARDS, queued[1:]):
             assert event.text.startswith(f"[kanban] {card} notice 7"), event.text   # newest text
             assert "7 earlier notices for this card" in event.text
-        # The user message keeps its place behind the cards that were queued before it.
-        assert queued[5].text == "human between wakes" and not queued[5].internal
     finally:
         release.set()
         await adapter.disconnect()
