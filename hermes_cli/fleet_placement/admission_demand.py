@@ -209,10 +209,11 @@ def _name(value):
 # reaches an open with the weaker flags there (and every POSIX host has both).
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 #: The fleet root (receipt, provisioning, root_directory) is held by directory fds. Native Windows has none: os.open
-#: refuses a directory (EACCES) and takes no dir_fd, so there is no fleet root there (t_af257407). Those entry
-#: points refuse with ENOTSUP before touching the filesystem; the path-based readers (read_demand,
-#: published_unified) still work.
-DIR_FDS = os.open in os.supports_dir_fd
+#: refuses a directory (EACCES), takes no dir_fd and has no O_DIRECTORY, so there is no fleet root there
+#: (t_af257407). Those entry points refuse with ENOTSUP before touching the filesystem; the path-based readers
+#: (read_demand, published_unified) still work. Keyed on O_DIRECTORY, which the walk uses unconditionally, not on
+#: os.supports_dir_fd: a wrapped os.open (test harnesses) drops out of that set on POSIX.
+DIR_FDS = hasattr(os, "O_DIRECTORY")
 _NONCE = ".placement-root-generation"
 _ACTIVE_DIRECTORIES: contextvars.ContextVar[tuple] = contextvars.ContextVar("allocation_active_directories", default=())
 #: Per-request stage clock (t_bb190bec). allocd installs a callable for one request: clock(label) charges the time

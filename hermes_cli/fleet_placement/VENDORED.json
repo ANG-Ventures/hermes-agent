@@ -13,8 +13,8 @@
     },
     "admission_demand.py": {
       "source_path": "scripts/lib/admission_demand.py",
-      "source_ref": "594c47d1d74233fabb538d2708dc22d5d6f6f62e",
-      "sha256": "5d32c07a3b602a56c8812fb01bcf42621d9abf9d456f585f9ace45d526b65f46"
+      "source_ref": "0a9b51e08791029d1351de9012591890016dab68",
+      "sha256": "241fafea7604fdf00619fc5747f618df72f66a83dc78a1a95cc684cc1d5471ea"
     },
     "alloc_client.py": {
       "source_path": "scripts/lib/alloc_client.py",
