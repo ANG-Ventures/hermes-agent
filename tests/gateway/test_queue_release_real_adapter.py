@@ -384,7 +384,9 @@ async def test_merged_mode_releases_all_held_items_as_one_turn(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-async def test_merged_mode_keeps_system_wake_as_its_own_turn_first(monkeypatch, tmp_path):
+async def test_merged_mode_keeps_system_wake_as_its_own_turn_after_the_people(monkeypatch, tmp_path):
+    """The wake keeps its own turn. Since t_1eb0a176 (owner's ruling R1, Apollo's ruling on the held
+    release) it runs AFTER the released person prompts; it used to run first."""
     rig = _Rig(monkeypatch, tmp_path)
     rig.runner._queue_release_mode = "merged"
     rig.runner._is_goal_continuation_event = lambda e: False
@@ -395,7 +397,7 @@ async def test_merged_mode_keeps_system_wake_as_its_own_turn_first(monkeypatch, 
     rig.runner._session_state(KEY).conversation.queued_events.append(wake)
     await rig.adapter.handle_message(_msg("/queue run"))
     await rig.settle(expect=2)
-    assert rig.calls == ["[wake] batch done", "a\n\nb"]
+    assert rig.calls == ["a\n\nb", "[wake] batch done"]
 
 
 @pytest.mark.asyncio
