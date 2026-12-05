@@ -504,6 +504,7 @@ def merge_user_events(events: List[Any]) -> Any:
     head.text = MERGE_SEPARATOR.join(t for t in texts if t)
     if len(events) > 1:
         inbound_record.mark_merged(head)   # t_118d31b1 / Prism 7fb14e749eb2: no longer one message
+        head._leftover_steer = False       # a merged copy is prepared like any message (F1, #698)
     for e in events[1:]:
         if getattr(e, "media_urls", None):
             head.media_urls.extend(e.media_urls)
@@ -538,8 +539,9 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         return 0
     released = len(users) + len(system)
     # Merged mode merges only plain person items; with an absorbed wake among them each item keeps its turn.
+    # A held leftover steer is never a merge target either (F1, #698): each item keeps its own turn.
     merged = (release_mode(runner) == "merged" and len(users) > 1
-              and not any(is_system_event(runner, e) for e in users))
+              and not any(is_system_event(runner, e) or getattr(e, "_leftover_steer", False) for e in users))
     originals = list(users)
     if merged:
         users = [merge_user_events(users)]

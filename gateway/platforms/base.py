@@ -2188,6 +2188,7 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
         if both_photo or existing.media_urls or incoming_has_media:
             inbound_record.mark_merged(existing)   # t_118d31b1 / Prism 7fb14e749eb2
             _note_absorbed_person_input(existing, event)
+            existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if both_photo or incoming_has_media:
                 existing.media_urls.extend(event.media_urls)
                 existing.media_types.extend(event.media_types)
@@ -2209,6 +2210,7 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
         if merge_text and both_text:
             inbound_record.mark_merged(existing)
             _note_absorbed_person_input(existing, event)
+            existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             existing.absorb_reply_expected(event)

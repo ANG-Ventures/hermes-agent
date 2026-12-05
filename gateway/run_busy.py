@@ -781,7 +781,9 @@ class GatewayBusySessionMixin:
         # ``merge_text=False``, which silently OVERWROTE the single pending slot when consecutive text
         # messages arrived in ``busy_input_mode: queue``.
         existing = pending_slot.get(session_key) if isinstance(pending_slot, dict) else None
-        same_security_context = existing is not None and (
+        # A leftover steer runs with its text as-is (no inbound preparation), so it is never a merge
+        # target: absorbed media would never reach the agent. The photo takes its own slot behind it.
+        same_security_context = existing is not None and not getattr(existing, "_leftover_steer", False) and (
             getattr(existing, "internal", False) == getattr(event, "internal", False)
             and getattr(existing, "allow_gateway_control", True)
             == getattr(event, "allow_gateway_control", True)
