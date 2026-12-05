@@ -208,6 +208,23 @@ def test_home_credential_and_agent_state_paths_named_in_a_body_are_refused(board
     assert bundled == sorted(items[name(r)]["attachment"] for r in ordinary)
 
 
+@pytest.mark.parametrize("store,target", [(".claude", "agent-data"), (".config/gh", "gh-real")])
+def test_store_symlinked_elsewhere_in_home_is_refused_by_its_real_location(tmp_path, store, target):
+    """Prism 3e95d4408089: ``~/.claude`` -> ``~/agent-data``; naming ``~/agent-data/settings.json`` still refuses."""
+    home = tmp_path / "home"
+    (home / target).mkdir(parents=True)
+    (home / target / "settings.json").write_text('{"theme":"dark"}')
+    (home / store).parent.mkdir(parents=True, exist_ok=True)
+    (home / store).symlink_to(home / target)
+    (home / "notes.txt").write_text("plain")
+    manifest, blobs = eb.build_bundle(f"See ~/{target}/settings.json and ~/notes.txt", session_id=None, home=home)
+    items = {i["path"]: i for i in manifest["items"]}
+    assert items[f"~/{target}/settings.json"]["status"] == "refused", items
+    assert f"~/{store}" in items[f"~/{target}/settings.json"]["reason"]
+    assert items["~/notes.txt"]["status"] == "bundled"
+    assert [n for n, _ in blobs] == [items["~/notes.txt"]["attachment"]]
+
+
 def test_over_the_cap_is_listed_by_name_and_hash_only(board, monkeypatch):
     _set_policy(board, "on")
     monkeypatch.setattr(eb, "CAP_BYTES", 64)

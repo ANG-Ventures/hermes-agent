@@ -206,6 +206,13 @@ def _home_refusal(path: Path, homes: tuple[Path, ...]) -> Optional[str]:
         for sub in _HOME_CREDENTIAL_PATHS:
             if rel == sub or rel.startswith(sub + "/"):
                 return f"home credential or agent-state store (~/{sub})"
+    # The store's own real location: ``~/.claude`` -> ``~/agent-data`` refuses ``~/agent-data/x`` (Prism 3e95d4408089).
+    real = Path(os.path.realpath(path))
+    for home in homes:
+        for sub in _HOME_CREDENTIAL_PATHS:
+            store = Path(os.path.realpath(home / sub))
+            if real == store or store in real.parents:
+                return f"home credential or agent-state store (~/{sub})"
     return None
 
 
