@@ -421,6 +421,43 @@ def test_stop_mid_turn_still_hard_cancels_an_unread_steer():
     assert out["interrupted"] is True
 
 
+def _absorbed(text: str) -> MessageEvent:
+    wake = _wake(text)
+    wake._absorbed_person_input = True
+    return wake
+
+
+def test_d_hold_keeps_an_absorbed_wake_with_the_people_in_its_place(rig):
+    """(D) R5: hold uses the pick's predicate (queue_mgmt.is_person_item). Not paused, an absorbed wake
+    is held like the person text it carries, in its place."""
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    absorbed, later = _absorbed("[wake] w\n\nplease check"), _text("later", "p")
+    assert qm.rewrite_active(runner, SK, adapter, [absorbed, later, _wake("plain wake")])
+    qm.hold_user_items(runner, SK, adapter)
+    assert _held_texts(runner) == [absorbed.text, "later"]
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == ["plain wake"]
+
+
+def test_d_release_puts_an_absorbed_wake_before_later_people(rig):
+    """(D) R5: restage_held releases people first by the same predicate: the absorbed wake keeps its
+    place ahead of a person who wrote later; a plain wake still goes behind the people."""
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    absorbed = _absorbed("[wake] w\n\nplease check")
+    runner._session_state(SK).conversation.held_queue[:] = [absorbed, _wake("plain wake"), _text("later", "p")]
+    assert qm.restage_held(runner, SK, adapter) == 3
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == [absorbed.text, "later", "plain wake"]
+
+
+def test_d_turn_end_release_counts_an_absorbed_wake_as_a_person_item(rig):
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    runner._session_state(SK).conversation.automatic_turns_paused = False
+    runner._session_state(SK).conversation.held_queue[:] = [_absorbed("[wake] w\n\nplease check")]
+    assert qm.release_on_turn_end(runner, SK, adapter) == 1
+
+
 def test_no_sort_or_creation_counter_in_queue_code():
     """I1 (amendment 11): order is list position; nothing re-derives it from a counter or a sort."""
     root = Path(__file__).resolve().parents[2]
