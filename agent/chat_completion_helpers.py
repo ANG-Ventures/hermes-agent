@@ -4401,6 +4401,10 @@ def _announce_fallback_switch(
                 reason=reason, error_context=error_context,
                 cooldown_s=_cool, extra={**(_policy_extra or {}), **_same_err},
             )
+            if display_reason is not None and display_reason != reason:
+                # Display-only class (Codex safety text): the banner's label and
+                # rider both read it; trigger_class and the policy never do.
+                _ledger_row["display_reason"] = getattr(display_reason, "value", display_reason)
         except Exception:
             logger.warning("fallback ledger row build failed", exc_info=True)
         # Kanban worker: put the swap on the card's run (t_4fe0700a) so

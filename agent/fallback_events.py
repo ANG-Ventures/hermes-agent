@@ -73,6 +73,9 @@ _RELAY_CLASSES = frozenset(
 ERR_HEAD_MAX = 160
 _PENDING_MAX_AGE_S = 900.0
 
+# Head of the relay's pinned-sub refusal body (claude-pool ``_PIN_REFUSED_PREFIX``).
+PIN_REFUSED = "pinned sub unavailable: "
+
 # Ordered text table (§4.1). First match wins; each row is (class, needles).
 # Order matters where one message could match two rows: the relay's own
 # unreachable / capacity wording is checked before generic "rate limit".
@@ -430,6 +433,13 @@ def classify_text(text: Optional[str], *, http_status: Optional[int] = None,
     if cpa is not None:
         return cpa
     t = (text or "").lower()
+    for cls in ("quota_seat", "quota_model"):
+        # The relay's pinned-sub refusal names its own reason; a quota reason is
+        # that quota class, as the relay states it under v2 (claude-pool
+        # t_f03e39fc). A lane without v2 headers rendered "unclassified error"
+        # under a "provider overloaded" label (t_b163e2e6).
+        if PIN_REFUSED + cls + ";" in t:
+            return cls
     for cls, needles in _TEXT_TABLE:
         if any(n in t for n in needles) or (cls == "quota_seat" and _model_cap(t)):
             return cls
