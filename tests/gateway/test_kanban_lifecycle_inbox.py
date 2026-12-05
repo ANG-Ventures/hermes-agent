@@ -514,3 +514,22 @@ def test_home_close_that_readies_a_child_still_wakes_without_inbox(env, monkeypa
     finally:
         conn.close()
     assert child.id in str(adapter.handled[0].text)
+
+
+# t_faf81629: a second notice on a card whose item is already acked to it must ack again. The ack stamps the
+# inbox's send counter (acked_sends); acked only at the first notice, the item kept sends > acked_sends, and the
+# inbox tick re-opened it as a new item when the card closed (6 of 48 items in 48 h, up to 22 h after the event).
+ACKED_STUB_LIB = STUB_LIB.replace(
+    'return {"id": "item1", "state": "open", "owner": None}',
+    'n = sum(1 for _ in self.f.open()) if self.f.exists() else 0\n'
+    '        return {"id": "item1", "state": "acked" if n > 1 else "open", "owner": "t_card" if n > 1 else None}')
+
+
+@pytest.mark.parametrize("kind,acks", [("changes_requested", 2), ("crashed", 0)])
+def test_every_notice_acks_even_when_already_acked_to_the_card(env, monkeypatch, kind, acks):
+    (env["root"] / "scripts" / "lib" / "agent_inbox.py").write_text(ACKED_STUB_LIB)
+    monkeypatch.setattr(li, "resolve_enabled", lambda *a, **k: True)
+    for ev in (1, 2):
+        assert li.record("t_card", SESSION_A, kind, ev, f"notice {ev}") == "item1"
+    ops = [c["op"] for c in _calls(env["root"])]
+    assert ops.count("record") == 2 and ops.count("ack") == acks
