@@ -657,3 +657,42 @@ def test_cold_models_dev_listing_keeps_api_key_provider_identity(monkeypatch, tm
     assert "xai-oauth" not in slugs, slugs
     current = [r["slug"] for r in rows if r.get("is_current")]
     assert current == ["xai"], current
+
+
+def test_cold_models_dev_background_warm_keeps_the_callers_profile(monkeypatch, tmp_path):
+    """Cold-cache warm-up started from the picker read path (Prism 7eb6be1ccbd3 r3 on #686): the
+    models-dev-refresh daemon thread did not inherit the caller's profile context, so a secondary
+    profile's open fetched with the launch profile's home (``models_dev.url``, cache dir)."""
+    import threading
+
+    from agent import models_dev as mdev
+    from hermes_cli.model_switch import list_authenticated_providers
+    from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+
+    seen_homes: list = []
+    done = threading.Event()
+
+    def unreachable(**_kwargs):
+        seen_homes.append(get_hermes_home())
+        done.set()
+        raise OSError("models.dev unreachable (test seam)")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", unreachable)
+    monkeypatch.setattr(mdev, "_models_dev_cache", {})
+    monkeypatch.setattr(mdev, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(mdev, "_models_dev_retry_after", 0)
+    monkeypatch.setattr(mdev, "_models_dev_refresh_in_flight", False)
+
+    profile_b = tmp_path / "profile-b"
+    profile_b.mkdir()
+    assert get_hermes_home() != profile_b
+    token = set_hermes_home_override(str(profile_b))
+    try:
+        list_authenticated_providers(current_provider="", non_blocking_catalogs=True)
+    finally:
+        reset_hermes_home_override(token)
+    assert done.wait(timeout=10), "cold registry never warmed in the background"
+    for thread in threading.enumerate():
+        if thread.name == "models-dev-refresh":
+            thread.join(timeout=10)
+    assert seen_homes == [profile_b], seen_homes

@@ -8,6 +8,7 @@ pass ``allow_network=False`` and never do I/O. A corrupt/empty disk cache is
 quarantined, never served as ``{}``. ``models_dev.url`` in config.yaml = mirror."""
 
 import contextlib
+import contextvars
 import json
 import logging
 import re
@@ -425,7 +426,10 @@ def _start_background_refresh_models_dev() -> None:
         if _models_dev_refresh_in_flight:
             return
         _models_dev_refresh_in_flight = True
-    thread = threading.Thread(target=_background_refresh_models_dev, name="models-dev-refresh", daemon=True)
+    # Run in the caller's context so a profile-scoped caller refreshes with its own home
+    # (models_dev.url, cache dir), not the launch profile's (Prism 7eb6be1ccbd3, t_61c97038).
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(_background_refresh_models_dev,),
+                              name="models-dev-refresh", daemon=True)
     try:
         thread.start()
     except Exception as e:
