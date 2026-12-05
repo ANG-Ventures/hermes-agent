@@ -2287,6 +2287,25 @@ def _endpoint_speaks_anthropic_messages(base_url: str) -> bool:
     return hostname == "api.anthropic.com" or bool(hostname == "api.kimi.com" and "/coding" in normalized)
 
 
+_REWRAP_NEVER_CARRY = frozenset({"authorization", "x-api-key"})
+
+
+def _headers_lost_by_rewrap(client_obj: Any, real_client: Any) -> Dict[str, str]:
+    """Headers the OpenAI client was built with that the rebuilt Anthropic client lacks.
+
+    The OpenAI client carries the provider profile's ``default_headers`` (a relay pin's
+    ``x-hermes-pin-sub``, a mode header); ``build_anthropic_client`` never sees them, so the
+    rewrap dropped them and a pinned aux call reached the relay unpinned (t_29c22379).
+    Additive only: a header the Anthropic builder set wins, and credentials never move."""
+    src = getattr(client_obj, "_custom_headers", None)
+    if not isinstance(src, dict) or not src:
+        return {}
+    have = {str(k).lower() for k in (getattr(real_client, "_custom_headers", None) or {})}
+    return {k: v for k, v in src.items()
+            if isinstance(v, str) and str(k).lower() not in have
+            and str(k).lower() not in _REWRAP_NEVER_CARRY}
+
+
 def _maybe_wrap_anthropic(
     client_obj: Any, model: str, api_key: str, base_url: str, api_mode: Optional[str] = None
 ) -> Any:
@@ -2319,6 +2338,9 @@ def _maybe_wrap_anthropic(
         return client_obj
     try:
         real_client = build_anthropic_client(api_key, base_url)
+        carried = _headers_lost_by_rewrap(client_obj, real_client)
+        if carried:
+            real_client = real_client.with_options(default_headers=carried)
     except Exception as exc:
         logger.warning(
             "Failed to build Anthropic client for %s (%s) — falling back to "
