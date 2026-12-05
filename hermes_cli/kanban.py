@@ -969,6 +969,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
         problems = [] if (args.title or "").strip() else ["title: missing or empty"]
         if not getattr(args, "assignee", None):
             problems.append("assignee: none (the card sits in ready until assigned)")
+        from hermes_cli import kanban_operator_read as _kor
+        if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
+            problems.append(f"body: {operator_read}")
         with kbc.connect_closing() as conn:
             print(kvi.why_report(conn, "create", None, problems))
         return 0

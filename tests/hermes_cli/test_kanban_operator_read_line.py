@@ -97,6 +97,17 @@ def test_operator_worker_create_without_exactly_one_line_is_refused(operator, bo
     assert _ids() == []
 
 
+def test_create_preflight_reports_the_operator_read_refusal(operator, capsys):
+    """--why predicts the same refusal the real create gives (Prism b748f13994b2)."""
+    assert _create(NEITHER, "daedalus", "--why") == 0
+    out = capsys.readouterr().out
+    assert "input: body: an operator-minted worker card needs exactly one of" in out
+    assert "no refusal predicted" not in out
+    assert _create(REQUIRED, "daedalus", "--why") == 0
+    assert "no refusal predicted" in capsys.readouterr().out
+    assert _ids() == []
+
+
 @pytest.mark.parametrize("assignee", ["human", "human:apollo"])
 def test_human_assignee_is_unaffected(operator, assignee):
     assert _create(NEITHER, assignee) == 0
