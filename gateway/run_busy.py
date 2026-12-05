@@ -957,7 +957,10 @@ class GatewayBusySessionMixin:
         merge) is never evicted, since that would drop the input (Prism cbbd6b0a5f80); overflow
         items are never merge targets."""
         overflow = self._overflow_queue(session_key)
-        index = next((i for i, item in enumerate(overflow or ()) if _is_watch_notification_event(item)), None)
+        # A watch that absorbed a person's text is never evicted, in overflow either: person-first
+        # ordering can move it out of the head slot (Prism 9a6becca10bc).
+        index = next((i for i, item in enumerate(overflow or ()) if _is_watch_notification_event(item)
+                      and not getattr(item, "_absorbed_person_input", False)), None)
         if index is not None:
             overflow.pop(index)
         else:

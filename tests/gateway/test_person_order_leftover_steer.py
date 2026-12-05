@@ -128,3 +128,43 @@ async def test_a_fresh_arrival_still_rescues_an_older_orphaned_person_message(mo
     rig.runner._session_state(KEY).conversation.queued_events.append(_msg("orphan"))
     await rig.adapter.handle_message(_msg("fresh"))
     assert await _ran(rig, expect=2) == ["orphan", "fresh"]
+
+
+def test_watch_carrying_person_text_is_not_evicted_after_it_leaves_the_head(monkeypatch, tmp_path):
+    """Prism 9a6becca10bc: a person's text merged into a head watch notice; an older person prompt
+    then goes ahead of it (arrival order), so the mixed watch sits in OVERFLOW. Filling the queue to
+    its cap with wakes must not evict it (and the person's text with it)."""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageEvent
+    from tests.gateway.test_watch_notification_queue_pressure import KEY as WK, SOURCE, _event, _queued, _runner
+    runner, adapter, _ = _runner(monkeypatch, tmp_path)
+    older = MessageEvent(text="older prompt", source=SOURCE)          # created first: arrived first
+    runner._queue_or_replace_pending_event(WK, _event("watch hit", watch=True))
+    merge_pending_message_event(adapter._pending_messages, WK,
+                                MessageEvent(text="please check the logs", source=SOURCE), merge_text=True)
+    mixed = adapter._pending_messages[WK]
+    assert "please check the logs" in mixed.text
+    runner._session_state(WK).conversation.queued_events.append(older)
+    runner._person_items_first(WK, adapter)
+    assert adapter._pending_messages[WK] is older and runner._overflow_queue(WK)[0] is mixed
+    for i in range(40):
+        runner._queue_or_replace_pending_event(WK, _event(f"wake {i}"))
+    assert any(e is mixed for e in _queued(runner, adapter))
+
+
+def test_prism_9a6becca10bc_repro_mixed_head_watch_survives_the_cap(monkeypatch, tmp_path):
+    """Prism's exact repro: head watch + merged person text, a person document, 30 wakes, one more
+    wake at the cap. The mixed watch counts as a person item (stays the head) and is not evicted."""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageEvent
+    from tests.gateway.test_watch_notification_queue_pressure import KEY as WK, SOURCE, _event, _queued, _runner
+    runner, adapter, _ = _runner(monkeypatch, tmp_path)
+    runner._queue_or_replace_pending_event(WK, _event("watch hit", watch=True))
+    merge_pending_message_event(adapter._pending_messages, WK,
+                                MessageEvent(text="please check the logs", source=SOURCE), merge_text=True)
+    mixed = adapter._pending_messages[WK]
+    runner._queue_or_replace_pending_event(WK, MessageEvent(text="", source=SOURCE, media_urls=["/tmp/r.pdf"]))
+    for i in range(31):
+        runner._queue_or_replace_pending_event(WK, _event(f"wake {i}"))
+    assert adapter._pending_messages[WK] is mixed
+    assert any(e is mixed for e in _queued(runner, adapter))
