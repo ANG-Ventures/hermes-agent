@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Seq
 
 from agent import fallback_sticky_store as _store_mod
 from agent.fallback_sticky_store import StickyKey, StickyState, StickyStore, StoreUnreadable
+from agent.relay_lanes import is_relay_pinned
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,10 @@ TRANSIENT_CLASSES = frozenset({"conn"})
 UNSEATED_RETURN_CLASSES = TRANSIENT_CLASSES | {NO_FIRST_BYTE_BUDGET_CLASS}
 TRANSIENT_BRANCH = "transient"
 USER_ROUTE_BRANCH = "user_route"
+# A relay pin (``claude-dtlx-7``) refused for quota has no seat signal (no
+# /eligibility, not a direct pin): once the quota cooldown passes, the primary is
+# retried; a seat still out refuses at once and re-arms the cooldown (t_b163e2e6).
+PIN_COOLDOWN_BRANCH = "pin_cooldown"
 
 MIN = 60.0
 HOUR = 3600.0
@@ -930,6 +935,12 @@ def restore_allowed(state: Optional[StickyState], now: float, *, probe: bool = F
         return Decision(True, TRANSIENT_BRANCH,
                         f"transient cause ({state.cls}); cooldown elapsed, "
                         "primary has no seat signal")
+    _pin = primary_provider or state.primary_provider
+    if (state.cls in RELAY_QUOTA_CLASSES and is_relay_pinned(_pin)
+            and not has_seat_signal(_pin)):
+        return Decision(True, PIN_COOLDOWN_BRANCH,
+                        f"pinned seat quota ({state.cls}); cooldown elapsed, "
+                        "primary has no seat signal")
     reasons: List[str] = []
     exp: Optional[float] = None
     verdict: Optional[str] = None
@@ -1678,6 +1689,11 @@ def _cause_phrase(row: Mapping[str, Any]) -> str:
 def _seat_token(row: Mapping[str, Any], seat_names: bool) -> str:
     seat = row.get("seat")
     cls = row.get("trigger_class")
+    if (not seat and cls in RELAY_QUOTA_CLASSES and is_relay_pinned(row.get("from_provider"))
+            and not is_direct_pin(row.get("from_provider"))):
+        # A pin's refusal speaks for its one seat; the relay never re-routed it,
+        # so it says nothing about the rest of the pool (t_b163e2e6).
+        return str(row.get("from_provider")) if seat_names else "a sub"
     if (cls == "quota_model" and not is_direct_pin(row.get("from_provider"))
             and (not seat or row.get("pool_wide"))):
         return "all subs"
@@ -2154,6 +2170,7 @@ FABLE_CAP_HEAD = "Fable weekly cap"
 
 # FailoverReasons whose head label is read off the HTTP status / exception alone
 # ("provider overloaded" for any 503): a cause claim only the ledger class can back.
+CODEX_SAFETY_TEXT = "this request was blocked by our safety systems"
 _STATUS_CAUSE_REASONS = frozenset({"overloaded", "server_error", "pool_stalled",
                                    "session_busy", "pool_pressure", "timeout"})
 
@@ -2198,7 +2215,10 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
             return entry.cause
     if (cls in (None, "unclassified") and cause == UNCLASSIFIED_CAUSE
             and row.get("reason") in _STATUS_CAUSE_REASONS
-            and (row.get("err_head") or row.get("http_status") is not None)):
+            and (row.get("err_head") or row.get("http_status") is not None)
+            # The Codex safety 500 keeps its display label (error_classifier
+            # ``display_reason``): that text is a classification.
+            and CODEX_SAFETY_TEXT not in str(row.get("err_head") or "").lower()):
         # The ledger read the error and could not class it, so a status-derived
         # capacity/connection label ("provider overloaded" for any 503) is a
         # claim nothing backs: label and detail come from the one class
@@ -2324,6 +2344,8 @@ def format_recovery_rider(row: Mapping[str, Any], *, seat_names: bool = True) ->
         return f"cause was transient ({cause}); retrying primary ({expect}), {dwell}"
     if branch == USER_ROUTE_BRANCH:
         return f"cleared by /model ({expect}), {dwell}"
+    if branch == PIN_COOLDOWN_BRANCH:
+        return f"pinned seat's quota cooldown passed; retrying primary ({expect}), {dwell}"
     return f"branch ?{on_seat} ({expect}), {dwell}"
 
 

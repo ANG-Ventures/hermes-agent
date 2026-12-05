@@ -124,3 +124,60 @@ def test_no_error_evidence_keeps_the_reason_label():
     # there is, so the override stays out (test_fallback_reason_threading pins the label).
     row = {"trigger_class": "unclassified", "class_source": "text", "reason": "overloaded"}
     assert fp.head_label_override(row) is None
+
+
+# ── Prism round 1 on #697 ────────────────────────────────────────────────────
+
+PIN_QUOTA_MODEL = "pinned sub unavailable: quota_model; a pinned request is never re-routed"
+
+
+def _pin_row(cls, body):
+    return {"trigger_class": cls, "class_source": "text", "reason": "overloaded",
+            "http_status": 503, "err_head": f"Error code: 503 - {{'error': '{body}'}}",
+            "from_provider": "claude-dtlx-7", "seat": None, "hop": None}
+
+
+@pytest.mark.parametrize("cls,body", [("quota_model", PIN_QUOTA_MODEL),
+                                      ("quota_seat", PIN_QUOTA_SEAT)])
+def test_pin_refusal_never_claims_all_subs(cls, body):
+    # 1ba2bb169bd8: the relay did not re-route the pinned request, so its refusal says
+    # nothing about the rest of the pool.
+    row = _pin_row(cls, body)
+    assert fp._seat_token(row, True) == "claude-dtlx-7"
+    rider = fp.format_cause_rider(row)
+    assert "all subs" not in rider, rider
+
+
+def test_pooled_seatless_quota_model_is_still_pool_wide():
+    row = {**_pin_row("quota_model", "x"), "from_provider": "claude-alr"}
+    assert fp._seat_token(row, True) == "all subs"
+
+
+def _pin_state(cls, now, **kw):
+    from agent.fallback_sticky_store import StickyState
+
+    return StickyState(primary_provider="claude-dtlx-7", primary_model="claude-opus-5-5",
+                       fallback_provider="claude-dtlr", fallback_model="claude-opus-5-5",
+                       cls=cls, active=True, entered_at=now - 600,
+                       last_fallback_call_epoch=now - 30, **kw)
+
+
+@pytest.mark.parametrize("cls", ["quota_seat", "quota_model"])
+def test_pin_quota_episode_returns_after_cooldown(cls):
+    # 45c2619ec882: no /eligibility and no direct-pin bench exist for a relay pin, so
+    # without this an active uncompacted session never retries the recovered pin.
+    now = 1_800_000_000.0
+    held = fp.restore_allowed(_pin_state(cls, now, until_epoch=now + 60), now, probe=True)
+    assert not held.allowed
+    d = fp.restore_allowed(_pin_state(cls, now, until_epoch=now - 1), now, probe=True)
+    assert d.allowed and d.branch == fp.PIN_COOLDOWN_BRANCH, d
+    assert "retrying primary" in fp.format_recovery_rider(
+        {"return_branch": fp.PIN_COOLDOWN_BRANCH, "trigger_class": cls})
+
+
+def test_codex_safety_500_keeps_its_display_label():
+    # 3379550860e8: the safety text is a classification (error_classifier.display_reason).
+    row = {"trigger_class": "unclassified", "class_source": "text", "reason": "server_error",
+           "http_status": 500,
+           "err_head": "Error code: 500 - This request was blocked by our safety systems."}
+    assert fp.head_label_override(row) is None
