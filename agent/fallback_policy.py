@@ -2152,6 +2152,12 @@ def _fable_cap_busy(row: Mapping[str, Any]) -> Optional[dict]:
 FABLE_CAP_HEAD = "Fable weekly cap"
 
 
+# FailoverReasons whose head label is read off the HTTP status / exception alone
+# ("provider overloaded" for any 503): a cause claim only the ledger class can back.
+_STATUS_CAUSE_REASONS = frozenset({"overloaded", "server_error", "pool_stalled",
+                                   "session_busy", "pool_pressure", "timeout"})
+
+
 def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     """The one head-label byte change (§4.8): relay-sourced conn/pool_pressure
     name the real cause instead of the status-derived ``rate limit``. When
@@ -2166,8 +2172,12 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     door = door_head(row)
     if door:
         return door
+    from agent.fallback_events import PIN_REFUSED
+
     relay_sourced = (row.get("class_source") in ("relay_header", "relay_stream", "relay_probe")
-                     or bool(row.get("relay_synthetic")))
+                     or bool(row.get("relay_synthetic"))
+                     # The relay's own pinned-sub refusal, on a lane without v2 headers.
+                     or PIN_REFUSED in str(row.get("err_head") or "").lower())
     cause = _cause_phrase(row)
     if (cause in ("relay unavailable", "relay quota exhausted", "relay transport unavailable")
             or (cause == "relay busy" and cls in ("quota_model", "quota_seat"))):
@@ -2186,6 +2196,15 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
         # t_94a2b0e4).
         if entry.cause:
             return entry.cause
+    if (cls in (None, "unclassified") and cause == UNCLASSIFIED_CAUSE
+            and row.get("reason") in _STATUS_CAUSE_REASONS
+            and (row.get("err_head") or row.get("http_status") is not None)):
+        # The ledger read the error and could not class it, so a status-derived
+        # capacity/connection label ("provider overloaded" for any 503) is a
+        # claim nothing backs: label and detail come from the one class
+        # (t_b163e2e6). With no error evidence at all the reason is the only
+        # classification there is, and it keeps its label.
+        return UNCLASSIFIED_CAUSE
     windowed = (_window_cause(row, str(row.get("err_head") or "").lower())
                 if cls in ("quota_model", "quota_seat", "rate_upstream") else None)
     if cls == NO_FIRST_BYTE_BUDGET_CLASS:
