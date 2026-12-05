@@ -2157,8 +2157,8 @@ class EphemeralReply(str):
 
 def _note_absorbed_person_input(existing: MessageEvent, event: MessageEvent) -> None:
     """An internal head that absorbs a person's message now carries that message: it counts as a
-    person item for the drain's person-first selection and is never evicted (queue_mgmt.is_person_item,
-    t_1eb0a176, R5)."""
+    person item for the drain's person-first selection, and the overflow eviction skips it
+    (queue_mgmt.is_person_item, t_1eb0a176, R5)."""
     if getattr(existing, "internal", False) and not getattr(event, "internal", False):
         existing._absorbed_person_input = True
 
