@@ -225,7 +225,8 @@ def create_command(capability: str, board: Optional[str] = None, *, dated: Optio
     title = f"Pool hosts: install what {capability} work needs so it runs off the Studio"
     # no shell shapes (``>``, ``|``...) in the text: an agent pasting this into its terminal is refused them
     body = (f"capability-gap: {capability}\nInstall the tools, models or checkout this work needs on a pool host; "
-            f"prove one card of this kind runs there. Skill: fleet-host-gap-handling.")
+            f"prove one card of this kind runs there. Skill: fleet-host-gap-handling.\n"
+            f"operator-read: required")  # an operator-token create of a worker card needs the line (t_c2f03490)
     return (f"hermes kanban {b}create {shlex.quote(title)} --assignee daedalus --idempotency-key {shlex.quote(idem)} "
             f"--body {shlex.quote(body)}")
 

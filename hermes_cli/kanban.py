@@ -988,6 +988,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
     studio_pin = _ksbp.refusal(args.body)
     if studio_pin and not studio_pin_ok:
         return _err(f"kanban create: {studio_pin}", 2)
+    from hermes_cli import kanban_operator_read as _kor
+    if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
+        return _err(f"kanban create: {operator_read}", 2)
     max_retries = getattr(args, "max_retries", None)
     if max_retries is not None and max_retries < 1:
         print(
