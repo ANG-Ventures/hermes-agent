@@ -458,6 +458,36 @@ def test_d_turn_end_release_counts_an_absorbed_wake_as_a_person_item(rig):
     assert qm.release_on_turn_end(runner, SK, adapter) == 1
 
 
+@pytest.mark.asyncio
+async def test_e_held_steer_keeps_its_as_is_marker_across_the_restart_loader(stop_rig, monkeypatch):
+    """(E) The held steer's spool record carries the as-is marker; the real boot loader restores it, so
+    after a restart it still runs with its text unchanged (no @-expansion, prefix or refusal)."""
+    from gateway.fork_ext import restart_followups as rf
+    from gateway.fork_ext.restart_followups import event_fields
+    runner, adapter, agent = stop_rig
+    assert (await _busy(runner, _recorded("ask @ace:matrix.example", "$ev2:matrix.example"), "steer",
+                        agent)).steered
+    await _stop_turn(runner, agent)
+    held = qm.held_list(runner, SK)[0]
+    fields, bad = event_fields(held)
+    assert bad is None
+    record = {"session_key": SK, "text": held.text, "source": held.source.to_dict(), "event": fields,
+              "reason": "queue_held", "_spool_path": "spool-1"}
+    runner._session_state(SK).conversation.held_queue[:] = []
+    monkeypatch.setattr(rf, "take_followups", lambda *a, **k: ([record], 0))
+    monkeypatch.setattr(rf, "acknowledge_followup", lambda *a, **k: None)
+    runner._note_held_platform_message = lambda *a, **k: None
+    await runner._load_restart_followups()
+    back = qm.held_list(runner, SK)[0]
+    assert back.text == held.text and back._leftover_steer is True
+
+    async def refusing_prepare(*, event, **_kw):
+        return None if "@" in (event.text or "") else event.text
+    monkeypatch.setattr(runner, "_prepare_inbound_message_text", refusing_prepare)
+    assert await runner._prepare_profile_scoped_inbound_message_text(
+        event=back, source=_source(), history=[], session_key=SK) == held.text
+
+
 def test_no_sort_or_creation_counter_in_queue_code():
     """I1 (amendment 11): order is list position; nothing re-derives it from a counter or a sort."""
     root = Path(__file__).resolve().parents[2]
