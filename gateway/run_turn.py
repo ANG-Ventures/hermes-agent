@@ -4485,8 +4485,10 @@ class GatewayTurnMixin:
                         pending = None
 
         if (leftover is not None and session_key and pending_event is not leftover
-                and not (pending_event is None and pending == leftover.text)):
-            queue_mgmt.claim_inflight(self, session_key, leftover)   # queued elsewhere or discarded: unmark
+                and not (pending_event is None and pending == leftover.text and not self._draining)):
+            # Queued elsewhere, discarded, or about to be spooled for the boot replay: unmark. Draining,
+            # a /stop during the spool await below must not also hold it (held is spooled too, #698 F6).
+            queue_mgmt.claim_inflight(self, session_key, leftover)
 
         if self._draining and (pending_event or pending):
             # Fork: never silently drop it (2026-09-23: 4 follow-ups lost). The draining process
