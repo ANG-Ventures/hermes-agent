@@ -4286,23 +4286,30 @@ class GatewayTurnMixin:
                                       depth=lambda: self._queue_depth(
                                           session_key, adapter=self._delivery_adapter_for(source)),
                                       path="leftover_steer")
+            self._person_items_first(session_key, self._delivery_adapter_for(source))
 
     def _leftover_steer_runs_first(self, result: Any, adapter: Any, session_key: str) -> bool:
         """True when a person's leftover /steer must run before the queued follow-ups (t_1eb0a176).
 
-        A person's steer is accepted only while no person message is queued for the session (a
-        later one is held behind a queued one, ``_has_queued_human_followup``). So a queued person
-        message found here arrived AFTER the leftover was accepted; running the queue head first
-        put the older text behind it (11-28 07:07 straddle). Leave the queue untouched and let the
-        leftover be the next turn; the next drain takes the head. Interrupts, internal leftovers, a
-        leftover that looks like a /command (the guards below may discard it, which would strand the
-        queue) and a draining process keep the old order."""
+        Queued person messages: a person's steer is accepted only while no person message is queued
+        for the session (a later one is held behind a queued one, ``_has_queued_human_followup``), so
+        a queued person message found here arrived AFTER the leftover was accepted; running the queue
+        head first put the older text behind it (11-28 07:07 straddle).
+        Queued internal items: Ace's ruling (2026-12-05, Discord 1578762217061490730) puts his unread
+        message ahead of internal wake-ups too (12-04 11:43 and 13:40: the leftover waited ~50 s and
+        ~9 min behind boomerang/process wakes). So ANY queued item yields to it.
+        Leave the queue untouched and let the leftover be the next turn; the next drain takes the
+        head. Kept on the old path: an interrupted result (its interrupt text is read in the dequeue
+        branch), an internal leftover (it is itself an internal item), a leftover that looks like a
+        /command (the guards below may discard it, which would strand the queue) and a draining
+        process (everything is spooled for the next boot). The old path queues the leftover on the
+        overflow, where ``_person_items_first`` still puts it ahead of internal items."""
         steer = result.get("pending_steer") if isinstance(result, dict) else None
         return bool(
             isinstance(steer, str) and steer.strip() and not steer.strip().startswith("/")
             and not result.get("_pending_steer_internal") and not result.get("interrupted")
             and not getattr(self, "_draining", False)
-            and self._has_queued_human_followup(session_key, adapter)
+            and self._session_has_queued_event(session_key, adapter)
         )
 
     async def _run_agent_drain_pending(
@@ -4318,6 +4325,8 @@ class GatewayTurnMixin:
         pending_event = None
         pending = None
         if result and adapter and session_key and not self._leftover_steer_runs_first(result, adapter, session_key):
+            # Person messages before internal wakes (Ace 2026-12-05); a no-op when already in order.
+            self._person_items_first(session_key, adapter)
             pending_event = _dequeue_pending_event(adapter, session_key)
             # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
             # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).

@@ -330,6 +330,30 @@ class GatewayBusySessionMixin:
                 pending_slot[session_key] = queued_event
         queued_event._gateway_accepted = True
         inbox_log.log_disposition("queued", session_key, queued_event, depth=lambda: self._queue_depth(session_key, adapter=adapter), path="fifo")
+        self._person_items_first(session_key, adapter)
+
+    def _person_items_first(self, session_key: str, adapter: Any) -> bool:
+        """Put every queued person message ahead of every queued internal item, each group kept in
+        its own arrival order (stable). Returns True when it moved anything.
+
+        Ace's ruling (Discord 1578762217061490730, 2026-12-05): his messages go first, ahead of
+        internal wake-ups (a finished background job, cron or boomerang wakes, goal continuations).
+        Internal items are never dropped or re-ordered among themselves: they run as soon as no
+        person message is waiting in this session (t_1eb0a176). The slot keeps its armed/unarmed
+        state, so this never starts a turn by itself."""
+        from gateway import queue_mgmt
+        items = queue_mgmt.active_items(self, session_key, adapter)
+        if len(items) < 2:
+            return False
+        system = [queue_mgmt.is_system_event(self, e) for e in items]
+        ordered = [e for e, s in zip(items, system) if not s] + [e for e, s in zip(items, system) if s]
+        if all(a is b for a, b in zip(ordered, items)):
+            return False
+        if not queue_mgmt.rewrite_active(self, session_key, adapter, ordered, arm=None):
+            return False
+        logger.info("Person messages moved ahead of internal wakes in queue for session %s (%d person, %d internal)",
+                    session_key, system.count(False), system.count(True))
+        return True
 
     def _promote_queued_event(
         self, session_key: str, adapter: Any, pending_event: Optional["MessageEvent"]

@@ -10,6 +10,11 @@ line now carries ``entered_ago_s`` so a reader can date it.
 The one real person-over-person reorder in the window is the 11-28 07:07 straddle: a steer accepted
 by the running turn but not read before it ended was put on the queue's TAIL, behind a message that
 arrived after it. The drain now runs that leftover first.
+
+Ace's ruling (Discord 1578762217061490730, 2026-12-05 05:17 PT): his messages go first, ahead of
+internal wake-ups too. 12-04 11:43 and 13:40: an unread steer waited ~50 s and ~9 min behind
+boomerang/process wakes. An unread person steer, and any queued person message, now runs before
+every queued internal item; internal items keep their own order and run once no person waits.
 """
 from __future__ import annotations
 
@@ -19,9 +24,33 @@ import logging
 import pytest
 
 from gateway import inbox_log
+from gateway.platforms.event import MessageEvent, MessageType
 from tests.gateway.test_steer_order_behind_queue import (  # noqa: F401  (rig is a fixture)
     SK, _busy, _document, _photo, _source, _text, rig,
 )
+
+
+def _wake(mid, kind="delegation"):
+    """An internal wake (boomerang/background-job completion) as the gateway queues it."""
+    return MessageEvent(text=f"[boomerang-wake] {mid}", source=_source(), message_id=mid,
+                        message_type=MessageType.TEXT, internal=True, wake_kind=kind)
+
+
+def _turn_id(pending_event, pending):
+    if pending_event is None:
+        return pending
+    return pending_event.message_id or pending_event.text   # a requeued leftover carries no id here
+
+
+async def _drain_all(runner, adapter, first_result):
+    order, result = [], first_result
+    for _ in range(20):
+        pending_event, pending = await _drain(runner, adapter, result)
+        result = {"final_response": "ok"}
+        if pending_event is None and pending is None:
+            break
+        order.append((_turn_id(pending_event, pending), bool(getattr(pending_event, "internal", False))))
+    return order
 
 
 def _lines(caplog):
@@ -116,6 +145,64 @@ async def test_interrupted_or_command_leftovers_keep_the_old_order(rig):
     assert runner._leftover_steer_runs_first({"pending_steer": "x", "_pending_steer_internal": True}, adapter, SK) is False
 
 
+@pytest.mark.asyncio
+async def test_1204_1143_leftover_steer_runs_before_the_internal_follow_up(rig):
+    """12-04 11:43:54 (Discord): an internal follow-up was queued; X1 (11:41:59) and X2 (11:43:39) were
+    steered into the running turn and not read; the turn ended and the leftover was requeued
+    ``depth=1`` behind the internal item, which ran first (leftover turn 11:44:43, ~50 s late)."""
+    runner, adapter, agent, *_ = rig
+    _arm_drain(adapter)
+    runner._queue_or_replace_pending_event(SK, _wake("internal-followup", "process"))
+    assert (await _busy(runner, _text("X1", "1578496610823049247"), "steer", agent)).steered
+    assert (await _busy(runner, _text("X2", "1578497030186336276"), "steer", agent)).steered
+    order = await _drain_all(runner, adapter, {"final_response": "ok", "pending_steer": "X1\nX2"})
+    assert order == [("X1\nX2", False), ("internal-followup", True)]
+    assert runner._queue_depth(SK, adapter=adapter) == 0
+
+
+@pytest.mark.asyncio
+async def test_1204_1340_leftover_steer_runs_before_four_queued_internal_wakes(rig):
+    """12-04 13:40:35 (Discord): X steered at 13:40:30 and unread; the leftover was requeued ``depth=5``
+    behind four internal wakes (boomerang / process) and ran at 13:49:25, ~9 min late. The wakes
+    keep their own order after it."""
+    runner, adapter, agent, *_ = rig
+    _arm_drain(adapter)
+    wakes = ["boomerang-1", "boomerang-2", "process-3", "boomerang-4"]
+    for w in wakes:
+        runner._queue_or_replace_pending_event(SK, _wake(w))
+    assert (await _busy(runner, _text("X", "1578526435004518572"), "steer", agent)).steered
+    order = await _drain_all(runner, adapter, {"final_response": "ok", "pending_steer": "X"})
+    assert order == [("X", False)] + [(w, True) for w in wakes]
+
+
+@pytest.mark.asyncio
+async def test_queued_person_message_runs_before_internal_wakes_queued_ahead_of_it(rig):
+    """The other direction: a person's QUEUED message (a file, not steerable) behind internal wakes
+    runs first; the wakes keep their order and run once no person message waits."""
+    runner, adapter, agent, *_ = rig
+    _arm_drain(adapter)
+    runner._queue_or_replace_pending_event(SK, _wake("w1"))
+    await _busy(runner, _document("d1"), "steer", agent)
+    runner._queue_or_replace_pending_event(SK, _wake("w2", "process"))
+    await _busy(runner, _document("d2"), "steer", agent)
+    order = await _drain_all(runner, adapter, {"final_response": "ok"})
+    assert order == [("d1", False), ("d2", False), ("w1", True), ("w2", True)]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_leftover_still_goes_ahead_of_queued_internal_wakes(rig):
+    """Kept exception (interrupt): the drain still takes the queue head, but the requeued leftover is
+    placed ahead of the internal wakes, not on the tail."""
+    runner, adapter, agent, *_ = rig
+    _arm_drain(adapter)
+    for w in ("w1", "w2", "w3"):
+        runner._queue_or_replace_pending_event(SK, _wake(w))
+    order = await _drain_all(runner, adapter, {"final_response": "", "interrupted": True, "pending_steer": "X"})
+    assert order[0] == ("w1", True)            # the one turn an interrupt still gives the head
+    assert order[1] == ("X", False)
+    assert [o[0] for o in order[2:]] == ["w2", "w3"]
+
+
 @pytest.mark.parametrize("pattern", ["".join(p) for n in range(1, 6) for p in itertools.product("td", repeat=n)])
 @pytest.mark.asyncio
 async def test_invariant_no_turn_starts_while_an_older_person_message_waits(rig, pattern):
@@ -142,4 +229,44 @@ async def test_invariant_no_turn_starts_while_an_older_person_message_waits(rig,
         assert got == undelivered[:len(got)], f"{pattern}: turn took {got}, oldest waiting {undelivered[0]}"
         undelivered = undelivered[len(got):]
     assert undelivered == []
+    assert runner._queue_depth(SK, adapter=adapter) == 0
+
+
+@pytest.mark.parametrize("pattern", [
+    "".join(p) for n in range(1, 5) for p in itertools.product("tdw", repeat=n) if "w" in p])
+@pytest.mark.asyncio
+async def test_invariant_no_internal_item_starts_while_a_person_message_waits(rig, pattern):
+    """Every arrival order of steerable texts (t), queued files (d) and internal wakes (w) during a
+    running turn, in steer mode: no internal item starts a turn while an unread person steer or a
+    queued person message exists for the session; person messages run oldest first; internal items
+    keep their own order and all of them run in the end (nothing starves or drops)."""
+    runner, adapter, agent, *_ = rig
+    _arm_drain(adapter)
+    persons, wakes, steered = [], [], []
+    for i, kind in enumerate(pattern):
+        mid = f"{kind}{i}"
+        if kind == "w":
+            runner._queue_or_replace_pending_event(SK, _wake(mid))
+            wakes.append(mid)
+            continue
+        event = _text(mid, mid) if kind == "t" else _document(mid)
+        if (await _busy(runner, event, "steer", agent)).steered:
+            steered.append(mid)
+        persons.append(mid)
+    leftover = "\n".join(steered)
+    result = {"final_response": "ok", **({"pending_steer": leftover} if leftover else {})}
+    person_left, wake_seen = list(persons), []
+    for _ in range(len(pattern) + 1):
+        pending_event, pending = await _drain(runner, adapter, result)
+        result = {"final_response": "ok"}
+        if pending_event is None and pending is None:
+            break
+        if getattr(pending_event, "internal", False):
+            assert person_left == [], f"{pattern}: internal {pending_event.message_id} ran while {person_left} waited"
+            wake_seen.append(pending_event.message_id)
+            continue
+        got = [pending_event.message_id] if pending_event is not None else pending.split("\n")
+        assert got == person_left[:len(got)], f"{pattern}: turn took {got}, oldest waiting {person_left[0]}"
+        person_left = person_left[len(got):]
+    assert person_left == [] and wake_seen == wakes
     assert runner._queue_depth(SK, adapter=adapter) == 0
