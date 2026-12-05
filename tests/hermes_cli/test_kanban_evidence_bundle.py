@@ -174,6 +174,40 @@ def test_agent_read_denylist_credential_stores_are_refused(board):
     assert list(_attachments(board, tid)) == [eb.MANIFEST_NAME]
 
 
+# t_189c0063: t_59be7254's body named two Claude Code home files as a bug subject and both were attached.
+_HOME_STORES = (
+    ".claude/settings.json", ".claude/.credentials.json", ".claude.json", ".claude.json.backup",
+    ".codex/auth.json", ".codex/config.toml", ".netrc", ".npmrc", ".git-credentials",
+    ".hermes/.env", ".hermes/state/secrets/funpay-cookies.json", ".hermes/.op-service-token",
+    ".hermes/profiles/x/.env", ".hermes/profiles/x/home/.claude/settings.json",
+    ".config/gh/hosts.yml", ".config/op/config", ".ssh/config", ".aws/config",
+)
+
+
+@pytest.mark.parametrize("spelling", ["tilde", "absolute"])
+def test_home_credential_and_agent_state_paths_named_in_a_body_are_refused(board, spelling):
+    """Each store is refused BY PATH with a manifest line (its plain content passes the secret scanner);
+    an ordinary home file, including one elsewhere under ~/.config, still bundles."""
+    _set_policy(board, "on")
+    home = board["home"]
+    ordinary = (".config/other/settings.json", "notes/plan.md")
+    for rel in (*_HOME_STORES, *ordinary):
+        p = home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"theme": "dark", "numStartups": 3}\n', encoding="utf-8")
+    name = (lambda rel: f"~/{rel}") if spelling == "tilde" else (lambda rel: str(home / rel))
+    tid, task = _card(board, "subject of the bug: " + " and ".join(name(r) for r in (*_HOME_STORES, *ordinary)))
+    _attach(board, task)
+    items = {i["path"]: i for i in _manifest(board, tid)["items"]}
+    refused = {r: items[name(r)].get("reason") for r in _HOME_STORES if items[name(r)]["status"] != "refused"}
+    assert refused == {}, f"bundled, not refused: {refused}"
+    for rel in _HOME_STORES:
+        assert items[name(rel)]["reason"] not in ("not found on the dispatch host", "secret scanner match"), rel
+    assert [items[name(r)]["status"] for r in ordinary] == ["bundled", "bundled"]
+    bundled = sorted(a for a in _attachments(board, tid) if a != eb.MANIFEST_NAME)
+    assert bundled == sorted(items[name(r)]["attachment"] for r in ordinary)
+
+
 def test_over_the_cap_is_listed_by_name_and_hash_only(board, monkeypatch):
     _set_policy(board, "on")
     monkeypatch.setattr(eb, "CAP_BYTES", 64)
