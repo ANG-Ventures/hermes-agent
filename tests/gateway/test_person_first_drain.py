@@ -669,6 +669,24 @@ async def test_g5_empty_queue_leftover_without_stop_runs_once_and_leaves_no_mark
 
 
 @pytest.mark.asyncio
+async def test_g5_stop_while_the_leftover_runs_does_not_hold_it_a_second_time(monkeypatch, tmp_path):
+    """Amendment 2: the follow-up claims the marked leftover right before it runs. A /stop during that
+    turn interrupts it; it must not also put X back into held (it would run twice)."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    rig.gates["X steered"] = threading.Event()
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.first_started.clear()
+    rig.gates["ping"].set()
+    await _wait(rig.first_started)                       # X is the running turn now
+    await rig.adapter.handle_message(_msg("/stop"))
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping", "X steered"]
+    assert _held(rig) == []
+
+
+@pytest.mark.asyncio
 async def test_b_stop_after_the_agent_handed_back_the_steer_before_the_turn_end_step_holds_it(
         monkeypatch, tmp_path):
     """(B): the agent already drained X into its result; /stop lands before the gateway's turn-end step
