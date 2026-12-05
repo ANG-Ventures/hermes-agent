@@ -5956,6 +5956,74 @@ def check_mint_moratorium(created_by: Optional[str], creator_task_id: Optional[s
         "\"<why this card must exist now>\"." % (flag, by), by, flag)
 
 
+# Factory first (t_c341e866, Ace 2026-12-03, Discord 1577588095984083007): a new code task whose whole write scope is
+# a factory repo is a Linear FAC issue (skill factory-spec), not a card. Config ``kanban.factory_first``
+# ({enabled, repos}); escape ``factory-fallback: <reason>`` in the body. Exempt: worker follow-ups
+# (``creator_task_id`` set: the minting run's own card) and ``main-red:`` / ``main-tip red:`` titles.
+_FACTORY_REPO_LINE_RE = re.compile(r"^[ \t>*_`-]*repos?[*_`]*[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+# Not preceded by a path character, so the later segments of ``~/Projects/x`` or ``owner/repo/tree/main``
+# are not read as more repos (Prism 5e91bc1f002f).
+_FACTORY_REPO_TOKEN_RE = re.compile(r"(?<![\w.~/-])[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_FACTORY_FALLBACK_RE = re.compile(r"^[ \t>*_`-]*factory-fallback:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+FACTORY_FALLBACK_MIN_CHARS = 10
+FACTORY_EXEMPT_TITLE_PREFIXES = ("main-red:", "main-tip red:")
+
+
+class FactoryFirstError(ValueError):
+    """``create_task`` refused: the body's ``Repo:`` lines name only factory repos and carry no fallback line."""
+
+
+def body_repos(body: Optional[str]) -> set[str]:
+    """Lower-cased ``owner/name`` repos named on the body's ``Repo:`` / ``Repos:`` lines."""
+    repos: set[str] = set()
+    for m in _FACTORY_REPO_LINE_RE.finditer(body or ""):
+        text = re.sub(r"https?://github\.com/", "", m.group(1), flags=re.IGNORECASE)
+        for tok in _FACTORY_REPO_TOKEN_RE.findall(text):
+            tok = tok.rstrip(".").lower()
+            repos.add(tok[:-4] if tok.endswith(".git") else tok)
+    return repos
+
+
+def _factory_first_cfg() -> tuple[bool, set[str]]:
+    try:
+        ff_cfg, _source = _kanban_review_setting("factory_first", None)
+    except Exception:
+        return False, set()  # unreadable config never blocks a mint
+    if isinstance(ff_cfg, bool):
+        ff_cfg = {"enabled": ff_cfg}
+    # ``ff_cfg`` (not ``value``): the config-key scanner treats ``value.get`` as a top-level kanban.* read.
+    if not isinstance(ff_cfg, dict) or not ff_cfg.get("enabled", True):
+        return False, set()
+    # A board-home override that only flips ``enabled`` back on keeps the default repo list (Prism 9e3827c2bb3b).
+    if "repos" in ff_cfg:
+        repos = ff_cfg["repos"]
+    else:
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+        repos = DEFAULT_CONFIG["kanban"]["factory_first"]["repos"]
+    return True, {str(r).strip().lower() for r in repos or [] if str(r).strip()}
+
+
+def check_factory_first(title: Optional[str], body: Optional[str], creator_task_id: Optional[str] = None) -> None:
+    """Raise :class:`FactoryFirstError` when the card's only repos are factory repos and no fallback is stated."""
+    if creator_task_id:
+        return
+    if (title or "").strip().lower().startswith(FACTORY_EXEMPT_TITLE_PREFIXES):
+        return
+    enabled, factory = _factory_first_cfg()
+    if not enabled or not factory:
+        return
+    repos = body_repos(body)
+    if not repos or not repos <= factory:
+        return
+    if any(len(m.group(1).strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
+        return
+    raise FactoryFirstError(
+        "factory first: %s is a factory repo; file this as a Linear issue in team FAC (skill factory-spec), not a "
+        "kanban card. If the factory cannot take it, add a body line 'factory-fallback: <why>' (%d+ chars)."
+        % (", ".join(sorted(repos)), FACTORY_FALLBACK_MIN_CHARS))
+
+
 def mint_cap_ledger_path(conn: sqlite3.Connection) -> Optional[Path]:
     """``<board db>.mint-cap.jsonl`` beside the connection's own db file; None for an in-memory/unnamed db.
 
@@ -6702,6 +6770,12 @@ def create_task(
                              idempotency_key=idempotency_key)
             raise
         moratorium_forced = {"created_by": exc.created_by, "reason": force_reason}
+    try:
+        check_factory_first(title, body, creator_task_id)
+    except FactoryFirstError:
+        _ledger_mint_cap(conn, "factory_first_refused", created_by=(created_by or "").strip(),
+                         title=(title or "")[:120], idempotency_key=idempotency_key)
+        raise
 
     now = int(time.time())
 
