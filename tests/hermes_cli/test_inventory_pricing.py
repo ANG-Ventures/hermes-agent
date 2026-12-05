@@ -7,9 +7,22 @@ same way the `hermes model` CLI picker does.
 
 from threading import Event, current_thread
 
+import pytest
+
 import hermes_cli.inventory as inv
 import hermes_cli.models as models_mod
 from hermes_cli import models_pricing
+
+
+@pytest.fixture(autouse=True)
+def _models_dev_offline(monkeypatch):
+    """The prewarm worker warms models.dev after pricing; keep that off the real network here."""
+    from agent import models_dev as mdev
+
+    def offline(**_kwargs):
+        raise OSError("models.dev offline in test_inventory_pricing")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", offline)
 
 
 def _patch_pricing(monkeypatch, *, free_tier, pricing, unavailable=None):
@@ -504,3 +517,182 @@ def test_cached_only_dynamic_pricing_is_profile_scoped(tmp_path, monkeypatch):
     assert in_profile(tmp_path / "b", endpoint_a, cached_only=True) == expected_b
 
 
+
+
+def test_model_options_cold_models_dev_never_fetches_on_the_request_path(monkeypatch, tmp_path):
+    """Cold models.dev (no memory, no disk cache) and an unreachable network: the picker payload
+    still comes back, and no models.dev fetch runs on the caller's thread (t_61c97038). Before,
+    _strip_aggregator_overlaps -> is_aggregator -> get_provider(allow_network=True) made a
+    foreground fetch here, bounded only by requests' (5 s connect, 10 s read) timeout."""
+    from agent import models_dev as mdev
+
+    request_thread = current_thread()
+    fetch_threads: list[str] = []
+    request_path_fetches: list[str] = []
+
+    def unreachable(**_kwargs):
+        fetch_threads.append(current_thread().name)
+        if current_thread() is request_thread:
+            request_path_fetches.append(current_thread().name)
+        raise OSError("models.dev unreachable (test seam)")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", unreachable)
+    monkeypatch.setattr(mdev, "_get_cache_path", lambda: tmp_path / "models_dev_cache.json")
+    monkeypatch.setattr(mdev, "_get_etag_path", lambda: tmp_path / "models_dev_cache.etag")
+    monkeypatch.setattr(mdev, "_models_dev_cache", {})
+    monkeypatch.setattr(mdev, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(mdev, "_models_dev_retry_after", 0)
+    monkeypatch.setattr(mdev, "_models_dev_refresh_in_flight", False)
+
+    rows = [
+        {"slug": "openrouter", "name": "OpenRouter", "models": ["vendor/model", "shared/model"],
+         "total_models": 2, "is_current": True, "is_user_defined": False, "source": "built-in"},
+        {"slug": "anthropic", "name": "Anthropic", "models": ["claude-x"], "total_models": 1,
+         "is_current": False, "is_user_defined": False, "source": "built-in"},
+        {"slug": "custom:proxy", "name": "proxy", "models": ["shared/model"], "total_models": 1,
+         "is_current": False, "is_user_defined": True, "source": "user-config",
+         "api_url": "http://127.0.0.1:9/v1"},
+    ]
+    monkeypatch.setattr(models_pricing, "get_pricing_for_provider", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        "hermes_cli.model_switch.list_authenticated_providers",
+        lambda **_kwargs: [dict(r, models=list(r["models"])) for r in rows],
+    )
+    monkeypatch.setattr(inv, "_moa_provider_row", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(inv, "_apply_capabilities", lambda _rows, **_kwargs: None)
+    monkeypatch.setattr(inv, "_apply_featured", lambda _rows, **_kwargs: None)
+    monkeypatch.setattr(inv, "_pricing_prewarm_threads", {})
+
+    try:
+        payload = inv.build_model_options_payload(
+            inv.ConfigContext(
+                current_provider="openrouter", current_model="vendor/model", current_base_url="",
+                user_providers={}, custom_providers=[],
+            )
+        )
+        assert request_path_fetches == [], "models.dev fetched on the request thread"
+        by_slug = {r["slug"]: r for r in payload["providers"]}
+        # Aggregator detection still works from the Hermes overlay with no models.dev data:
+        # the user proxy's model is stripped from OpenRouter, never from its own row.
+        assert by_slug["openrouter"]["models"] == ["vendor/model"]
+        assert by_slug["custom:proxy"]["models"] == ["shared/model"]
+        assert by_slug["anthropic"]["models"] == ["claude-x"]
+    finally:
+        for thread in list(inv._pricing_prewarm_threads.values()):
+            thread.join(timeout=10)
+    # The cold registry is refreshed by the background prewarm, off the request thread.
+    assert fetch_threads and request_thread.name not in fetch_threads, fetch_threads
+
+
+def test_model_options_cold_models_dev_real_listing_never_fetches_on_the_request_path(monkeypatch, tmp_path):
+    """Same cold-cache, unreachable-network case through the REAL list_authenticated_providers
+    (Prism 0fdf4a5be6b9 on #686): provider discovery read models.dev with a foreground
+    fetch_models_dev() before any row was built. The read path must stay cache-only."""
+    from agent import models_dev as mdev
+
+    request_thread = current_thread()
+    fetch_threads: list[str] = []
+    request_path_fetches: list[str] = []
+
+    def unreachable(**_kwargs):
+        fetch_threads.append(current_thread().name)
+        if current_thread() is request_thread:
+            request_path_fetches.append(current_thread().name)
+        raise OSError("models.dev unreachable (test seam)")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", unreachable)
+    monkeypatch.setattr(mdev, "_get_cache_path", lambda: tmp_path / "models_dev_cache.json")
+    monkeypatch.setattr(mdev, "_get_etag_path", lambda: tmp_path / "models_dev_cache.etag")
+    monkeypatch.setattr(mdev, "_models_dev_cache", {})
+    monkeypatch.setattr(mdev, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(mdev, "_models_dev_retry_after", 0)
+    monkeypatch.setattr(mdev, "_models_dev_refresh_in_flight", False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-not-a-real-key")
+    monkeypatch.setattr(models_pricing, "get_pricing_for_provider", lambda *_a, **_kw: {})
+    monkeypatch.setattr(inv, "_pricing_prewarm_threads", {})
+
+    try:
+        payload = inv.build_model_options_payload(
+            inv.ConfigContext(
+                current_provider="openrouter", current_model="vendor/model", current_base_url="",
+                user_providers={}, custom_providers=[],
+            )
+        )
+        assert request_path_fetches == [], "models.dev fetched on the request thread"
+        assert "openrouter" in {r["slug"] for r in payload["providers"]}
+    finally:
+        for thread in list(inv._pricing_prewarm_threads.values()):
+            thread.join(timeout=10)
+        for thread in __import__("threading").enumerate():
+            if thread.name == "models-dev-refresh":
+                thread.join(timeout=10)
+    # The cold registry is warmed off the request thread.
+    assert fetch_threads and request_thread.name not in fetch_threads, fetch_threads
+
+
+def test_cold_models_dev_listing_keeps_api_key_provider_identity(monkeypatch, tmp_path):
+    """Cold models.dev cache on the read path (Prism 7eb6be1ccbd3 on #686): section 1 yielded no
+    candidates, so the overlay lap inverted the many-to-one models.dev map (xai, xai-oauth -> xai)
+    and emitted ``xai-oauth`` for a plain ``XAI_API_KEY``. The api-key row must stay ``xai``."""
+    from agent import models_dev as mdev
+    from hermes_cli.model_switch import list_authenticated_providers
+
+    def unreachable(**_kwargs):
+        raise OSError("models.dev unreachable (test seam)")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", unreachable)
+    monkeypatch.setattr(mdev, "_start_background_refresh_models_dev", lambda *a, **kw: None)
+    monkeypatch.setattr(mdev, "_get_cache_path", lambda: tmp_path / "models_dev_cache.json")
+    monkeypatch.setattr(mdev, "_get_etag_path", lambda: tmp_path / "models_dev_cache.etag")
+    monkeypatch.setattr(mdev, "_models_dev_cache", {})
+    monkeypatch.setattr(mdev, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(mdev, "_models_dev_retry_after", 0)
+    for var in ("OPENROUTER_API_KEY", "XAI_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-key")
+
+    rows = list_authenticated_providers(current_provider="xai", non_blocking_catalogs=True)
+    slugs = {r["slug"] for r in rows}
+    assert "xai" in slugs, slugs
+    assert "xai-oauth" not in slugs, slugs
+    current = [r["slug"] for r in rows if r.get("is_current")]
+    assert current == ["xai"], current
+
+
+def test_cold_models_dev_background_warm_keeps_the_callers_profile(monkeypatch, tmp_path):
+    """Cold-cache warm-up started from the picker read path (Prism 7eb6be1ccbd3 r3 on #686): the
+    models-dev-refresh daemon thread did not inherit the caller's profile context, so a secondary
+    profile's open fetched with the launch profile's home (``models_dev.url``, cache dir)."""
+    import threading
+
+    from agent import models_dev as mdev
+    from hermes_cli.model_switch import list_authenticated_providers
+    from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+
+    seen_homes: list = []
+    done = threading.Event()
+
+    def unreachable(**_kwargs):
+        seen_homes.append(get_hermes_home())
+        done.set()
+        raise OSError("models.dev unreachable (test seam)")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", unreachable)
+    monkeypatch.setattr(mdev, "_models_dev_cache", {})
+    monkeypatch.setattr(mdev, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(mdev, "_models_dev_retry_after", 0)
+    monkeypatch.setattr(mdev, "_models_dev_refresh_in_flight", False)
+
+    profile_b = tmp_path / "profile-b"
+    profile_b.mkdir()
+    assert get_hermes_home() != profile_b
+    token = set_hermes_home_override(str(profile_b))
+    try:
+        list_authenticated_providers(current_provider="", non_blocking_catalogs=True)
+    finally:
+        reset_hermes_home_override(token)
+    assert done.wait(timeout=10), "cold registry never warmed in the background"
+    for thread in threading.enumerate():
+        if thread.name == "models-dev-refresh":
+            thread.join(timeout=10)
+    assert seen_homes == [profile_b], seen_homes

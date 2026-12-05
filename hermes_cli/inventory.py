@@ -841,6 +841,13 @@ def _prewarm_pricing_async(
         def _worker() -> None:
             try:
                 _apply_pricing(worker_rows)
+                # The request path reads models.dev cache-only; warm a cold registry here, after
+                # pricing (no-op when fresh, background refresh when stale, 5-min backoff when down).
+                try:
+                    from agent.models_dev import fetch_models_dev
+                    fetch_models_dev()
+                except Exception:
+                    pass
             finally:
                 with _pricing_prewarm_lock:
                     if _pricing_prewarm_threads.get(prewarm_key) is current_thread():
