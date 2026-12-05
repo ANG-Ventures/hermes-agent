@@ -157,8 +157,9 @@ PSI_CPU_BUSY_FLOOR = 0.5
 
 def psi_cpu_exempt(busy, floor: float = PSI_CPU_BUSY_FLOOR) -> bool:
     """True = busy (fraction of all CPUs) is measured and under ``floor``: PSI cpu is quota throttling there, not host
-    contention. Unmeasured busy is never exempt (fail closed); floor <= 0 = never (the rule before t_d7881247)."""
-    return _num(floor) and floor > 0 and _num(busy) and float(busy) < float(floor)
+    contention. Unmeasured busy is never exempt (fail closed), nor is a busy fraction outside 0..1, which cannot be a
+    real reading (t_ceac26cb); floor <= 0 = never (the rule before t_d7881247)."""
+    return _num(floor) and floor > 0 and _num(busy) and 0.0 <= float(busy) <= 1.0 and float(busy) < float(floor)
 
 
 @dataclasses.dataclass(frozen=True)
