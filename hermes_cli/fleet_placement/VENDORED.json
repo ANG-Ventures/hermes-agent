@@ -2,7 +2,7 @@
   "_doc": "Byte copies of hermes-home files (card t_29403e19). Never edit the copies; re-vendor and update this pin. tests/hermes_cli/test_fleet_placement_vendored.py checks each sha256 and fails once vendored_at is older than max_age_days. Fork-side differences live in __init__.py (the state root), never in a copy.",
   "source_repo": "ANG-Ventures/hermes-home",
   "source_ref": "83a854ea0d4752b3b37fcc55def112bbebe620f7",
-  "source_note": "Automated byte-equal five-file re-vendor from the named home main commit.",
+  "source_note": "Automated byte-equal five-file re-vendor from the named home main commit; admission_demand.py re-vendored alone from its own source_ref (t_af257407, Windows dir-fd refusal).",
   "vendored_at": "2026-12-04",
   "max_age_days": 21,
   "files": {
@@ -13,8 +13,8 @@
     },
     "admission_demand.py": {
       "source_path": "scripts/lib/admission_demand.py",
-      "source_ref": "83a854ea0d4752b3b37fcc55def112bbebe620f7",
-      "sha256": "61fcba77b6b33e8755feedc8193d2410e4281cc70d5a7aad41f8fc28288299c6"
+      "source_ref": "594c47d1d74233fabb538d2708dc22d5d6f6f62e",
+      "sha256": "5d32c07a3b602a56c8812fb01bcf42621d9abf9d456f585f9ace45d526b65f46"
     },
     "alloc_client.py": {
       "source_path": "scripts/lib/alloc_client.py",

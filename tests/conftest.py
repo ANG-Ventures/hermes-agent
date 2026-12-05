@@ -1333,6 +1333,8 @@ def _provisioned_placement_roots(_hermetic_environment, monkeypatch):
         dm = getattr(pkg, "admission_demand")  # binds the adapter's root, as production does
     except ImportError:  # POSIX-only module (fcntl): nothing to provision on Windows
         return
+    if not dm.DIR_FDS:  # native Windows: no directory fds, so no fleet root to provision (provision_root refuses)
+        return
     orig = getattr(dm, "_receipt_path", None)
     if orig is None or getattr(orig, "_t77_provisioning", False):
         return
