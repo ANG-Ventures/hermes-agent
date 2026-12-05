@@ -49,6 +49,73 @@ def is_system_event(runner: Any, event: Any) -> bool:
     return bool(getattr(event, "internal", False)) or runner._is_goal_continuation_event(event)
 
 
+def is_person_item(runner: Any, event: Any) -> bool:
+    """A person's message, or an internal item that absorbed one (``_absorbed_person_input``: the busy
+    text debounce or a photo merge into an internal head). One predicate for the drain's selection,
+    the steer-place markers and the overflow-eviction guard (t_1eb0a176, R5)."""
+    return not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
+
+
+def select_person_first(runner: Any, key: str, adapter: Any) -> bool:
+    """Move the FIRST person item, by position, to the front of the active queue; every other item
+    keeps its position. This is a selection, not a sort: among a person's items position decides
+    (arrival, ``/queue move``, the held release, the leftover-steer insertion), and internal items
+    keep their own order. Owner's ruling (Discord 1578762217061490730, t_1eb0a176): a person's
+    messages run before internal wake-ups. The slot keeps its armed state. True when it moved one."""
+    items = active_items(runner, key, adapter)
+    first = next((n for n, e in enumerate(items) if is_person_item(runner, e)), 0)
+    if first <= 0:
+        return False
+    if not rewrite_active(runner, key, adapter, [items[first]] + items[:first] + items[first + 1:], arm=None):
+        return False
+    logger.info("queue_mgmt op=person_first session=%s from_pos=%d depth=%d", key, first + 1, len(items))
+    return True
+
+
+_AHEAD_OF_STEER = "_ahead_of_steer"
+
+
+def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any) -> None:
+    """On the first accepted person steer since the last drain, mark every person item queued or held
+    at that moment: each arrived before the steer, so an unread leftover of it runs behind the last of
+    them (``leftover_steer_index``). The mark rides the object, so ``/queue move``, the held release,
+    the put-back and ``merge_user_events`` keep it. Later steers before the drain do not move it."""
+    if not key or event is None or getattr(event, "internal", False):
+        return
+    conversation = runner._session_state(key).conversation
+    if conversation.steer_place_recorded:
+        return
+    conversation.steer_place_recorded = True
+    for e in list(held_list(runner, key) or ()) + active_items(runner, key, adapter):
+        if is_person_item(runner, e):
+            try:
+                setattr(e, _AHEAD_OF_STEER, True)
+            except Exception:
+                pass
+
+
+def leftover_steer_index(runner: Any, items: List[Any]) -> int:
+    """Where an unread leftover steer goes in *items*: right after the last item marked by
+    ``record_steer_place``, else 0 (no place recorded: ahead of everything queued)."""
+    marked = [n for n, e in enumerate(items) if getattr(e, _AHEAD_OF_STEER, False)]
+    return marked[-1] + 1 if marked else 0
+
+
+def clear_steer_place(runner: Any, key: Optional[str], adapter: Any) -> None:
+    """Every turn-end drain (and the stale-generation skip) ends the recorded steer place."""
+    state = runner._peek_session_state(key) if key else None
+    if state is None:
+        return
+    state.conversation.steer_place_recorded = False
+    for e in (list(state.conversation.held_queue or ()) + active_items(runner, key, adapter)
+              + [state.conversation.inflight_followup]):
+        if e is not None and getattr(e, _AHEAD_OF_STEER, False):
+            try:
+                setattr(e, _AHEAD_OF_STEER, False)
+            except Exception:
+                pass
+
+
 def preview(event: Any) -> str:
     text = " ".join(str(getattr(event, "text", "") or "").split())
     tag = ""
@@ -456,7 +523,9 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     (spec D16/I9: single door); this function never starts a task. None = no slot storage.
 
     Under ``display.queue_release_mode: merged`` every released user item becomes ONE event (one
-    turn, one answer); system events keep their own turns ahead of it. The armed head carries
+    turn, one answer); system events keep their own turns, BEHIND the user items (owner's ruling,
+    Discord 1578762217061490730, t_1eb0a176: a person's messages run before internal wake-ups; a
+    wake parked after /stop used to run first on every /queue run). The armed head carries
     ``_queue_released`` so the inbound FIFO rescue never reorders the rest ahead of it (D1)."""
     held = held_list(runner, key)
     active = active_items(runner, key, adapter)
@@ -475,7 +544,7 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
             e._queue_released = True
         except Exception:
             pass
-    if not rewrite_active(runner, key, adapter, system + users, arm=True):
+    if not rewrite_active(runner, key, adapter, users + system, arm=True):
         for e in users:
             try:
                 e._queue_released = False
@@ -486,8 +555,8 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         del held[:]
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
-    log_items(runner, "release", key, [e for e in combined if is_system_event(runner, e)]
-              + [e for e in combined if not is_system_event(runner, e)])
+    log_items(runner, "release", key, [e for e in combined if not is_system_event(runner, e)]
+              + [e for e in combined if is_system_event(runner, e)])
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
         for e in originals[1:]:

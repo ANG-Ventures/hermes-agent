@@ -904,7 +904,10 @@ class GatewayBusySessionMixin:
         merge) is never evicted, since that would drop the input (Prism cbbd6b0a5f80); overflow
         items are never merge targets."""
         overflow = self._overflow_queue(session_key)
-        index = next((i for i, item in enumerate(overflow or ()) if _is_watch_notification_event(item)), None)
+        # A watch that absorbed a person's text is never evicted, in overflow either: the leftover-steer
+        # insertion and the depth-cap put-back can move it out of the head slot (Prism 9a6becca10bc).
+        index = next((i for i, item in enumerate(overflow or ()) if _is_watch_notification_event(item)
+                      and not getattr(item, "_absorbed_person_input", False)), None)
         if index is not None:
             overflow.pop(index)
         else:
@@ -1332,11 +1335,17 @@ class GatewayBusySessionMixin:
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
             if verb == "steer":
-                return self._steer_running_agent(running_agent, call_text, event=event,
-                                                 internal=bool(getattr(event, "internal", False)))
-            # A redirect may land in the steer buffer (tool phase), so it is a buffer entry too.
-            return steer_with_provenance(running_agent, getattr(running_agent, verb), call_text,
-                                         internal=bool(getattr(event, "internal", False)), event=event)
+                accepted = self._steer_running_agent(running_agent, call_text, event=event,
+                                                     internal=bool(getattr(event, "internal", False)))
+            else:
+                # A redirect may land in the steer buffer (tool phase), so it is a buffer entry too.
+                accepted = steer_with_provenance(running_agent, getattr(running_agent, verb), call_text,
+                                                 internal=bool(getattr(event, "internal", False)), event=event)
+            if accepted and event is not None:
+                # Its place, should it be unread at turn end: behind the person items already waiting.
+                from gateway import queue_mgmt
+                queue_mgmt.record_steer_place(self, session_key, self._delivery_adapter_for(event.source), event)
+            return accepted
         except Exception as exc:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)
             return False
@@ -1859,6 +1868,9 @@ class GatewayBusySessionMixin:
         try:
             accepted = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event),
                                                  event=event)
+            if accepted:   # its place if unread at turn end (t_1eb0a176)
+                from gateway import queue_mgmt
+                queue_mgmt.record_steer_place(self, quick_key, self._delivery_adapter_for(source), event)
         except Exception as exc:
             logger.warning("Steer failed for session %s: %s", quick_key, exc)
             return t("gateway.steer.failed", error=exc)

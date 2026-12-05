@@ -185,8 +185,10 @@ async def test_leftover_steer_not_dropped_when_followup_is_queued(monkeypatch, t
     _runner, _adapter, calls, _result = await _drive(monkeypatch, tmp_path, script)
 
     messages = [c["message"] for c in calls]
-    assert messages[:2] == ["first", "queued follow-up"]
-    assert any("late steer text" in m for m in messages[2:]), messages
+    # t_1eb0a176: this pending_steer is injected with no steer accepted through the gateway, so no
+    # place was recorded; the expectation pins the no-place default (the leftover goes ahead of every
+    # queued item), not arrival order as such. The follow-up still runs, right after.
+    assert messages[:3] == ["first", "late steer text", "queued follow-up"], messages
 
 
 @pytest.mark.asyncio
@@ -293,11 +295,13 @@ async def test_leftover_steer_slash_command_not_queued(monkeypatch, tmp_path, co
 
 @pytest.mark.asyncio
 async def test_leftover_steer_stays_on_parent_key_when_followup_runs_elsewhere(monkeypatch, tmp_path):
-    """Documented behaviour: the leftover steer belongs to the PARENT
-    conversation, so when the queued follow-up's source maps to a different
-    next_session_key it is kept in the parent key's overflow (delivered on
-    that key's next drain, i.e. late) -- never injected into the other
-    conversation and never dropped."""
+    """The leftover steer belongs to the PARENT conversation: when the queued
+    follow-up's source maps to a different next_session_key, the leftover never
+    reaches the other conversation and is never dropped. Since t_1eb0a176 it runs
+    first, on the parent key, instead of waiting in the parent key's overflow for
+    that key's next drain. The pending_steer is injected with no steer accepted
+    through the gateway, so this pins the no-place-recorded default (ahead of
+    every queued item), not arrival order as such."""
     other_source = SessionSource(
         platform=Platform.TELEGRAM,
         chat_id="-2002",
@@ -321,12 +325,11 @@ async def test_leftover_steer_stays_on_parent_key_when_followup_runs_elsewhere(m
     )
 
     messages = [c["message"] for c in calls]
-    assert messages[:2] == ["first", "queued follow-up"]
-    assert not any("late steer text" in m for m in messages), messages
+    assert messages[:3] == ["first", "late steer text", "queued follow-up"], messages
     parent_overflow = [
         e.text for e in runner._session_state(SESSION_KEY).conversation.queued_events
     ]
-    assert parent_overflow == ["late steer text"]
+    assert parent_overflow == []
     other_key = runner._session_key_for_source(other_source)
     other_state = runner._peek_session_state(other_key)
     other_overflow = [e.text for e in other_state.conversation.queued_events] if other_state else []

@@ -1,0 +1,436 @@
+"""A person's messages run before internal wake-ups, picked at the turn-end drain (card t_1eb0a176).
+
+Owner's rulings (Discord 1578762217061490730): R1 a person's messages run before internal wake-ups,
+including an unread mid-turn steer; R2 a person's own messages keep arrival order; R3 nothing a person
+sent is lost; R4 operator queue commands keep their meaning; R5 an internal item that absorbed a
+person's text keeps that text's place; R6 per-message context survives requeue.
+
+Spec: person-first-design-note.md option A, as amended by its independent read. Order is list
+position only: the drain SELECTS the first person item (no sort, no creation counter) and inserts an
+unread leftover steer once, at the place recorded when the first steer was accepted (item markers).
+Measured cases replayed here: the 11-28 straddle and the 12-04 11:43 / 13:40 / 17:26 steer-behind-wake
+waits. Prism's repros from the abandoned PR #692 (83692b03, 1348f424, 314e0137, 9a6becca) must pass.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from gateway import queue_mgmt as qm
+from gateway.platforms.event import MessageEvent, MessageType
+from hermes_cli.queue_verbs import parse_queue_payload
+from tests.gateway.test_queue_release_real_adapter import KEY, _held, _msg, _Rig, _wait
+from tests.gateway.test_steer_order_behind_queue import (  # noqa: F401  (rig is a fixture)
+    SK, _busy, _document, _source, _text, rig,
+)
+
+
+def _wake(text: str) -> MessageEvent:
+    return MessageEvent(text=text, message_type=MessageType.TEXT, source=_source(), message_id=text,
+                        internal=True)
+
+
+def _label(event, pending):
+    if event is None:
+        return pending
+    return event.text or event.message_id
+
+
+async def _drain(runner, adapter, first_result, **kw):
+    """Drive the real drain until the queue is empty; the label of each next turn, in order."""
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    order, result = [], first_result
+    for _ in range(12):
+        event, pending = await runner._run_agent_drain_pending(result, adapter, _source(), SK, **kw)
+        kw = {}
+        result = {"final_response": "ok"}
+        if event is None and pending is None:
+            break
+        order.append(_label(event, pending))
+        if event is not None:
+            qm.claim_inflight(runner, SK, event)   # the follow-up turn claims what the drain marked
+    return order
+
+
+# ------------------------------------------------------------------ measured cases (replays)
+
+@pytest.mark.asyncio
+async def test_1128_straddle_steer_runs_before_the_later_queued_file(rig):
+    """11-28 07:07: X steered (unread at turn end), then file Y queued. X arrived first: X, then Y."""
+    runner, adapter, agent, *_ = rig
+    assert (await _busy(runner, _text("X older", "x"), "steer", agent)).steered
+    assert not (await _busy(runner, _document("Y"), "steer", agent)).steered
+    assert await _drain(runner, adapter, {"final_response": "ok", "pending_steer": "X older"}) == ["X older", "Y"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wakes", [1, 4], ids=["1204-1143-one-wake", "1204-1340-1726-four-wakes"])
+async def test_1204_unread_steer_runs_before_queued_wakes(rig, wakes):
+    """12-04 11:43, 13:40, 17:26: the unread steer waited behind 1 and behind 4 queued wake-ups."""
+    runner, adapter, agent, *_ = rig
+    assert (await _busy(runner, _text("X", "x"), "steer", agent)).steered
+    for i in range(wakes):
+        runner._queue_or_replace_pending_event(SK, _wake(f"w{i + 1}"))
+    order = await _drain(runner, adapter, {"final_response": "ok", "pending_steer": "X"})
+    assert order == ["X"] + [f"w{i + 1}" for i in range(wakes)]
+
+
+# ------------------------------------------------------------------ the selection (I2, I3)
+
+@pytest.mark.asyncio
+async def test_persons_run_before_wakes_each_in_position_order(rig):
+    """w1, d1, w2, d2 queued: d1, d2, w1, w2 (persons first; wakes keep their own order)."""
+    runner, adapter, *_ = rig
+    for event in (_wake("w1"), _text("d1", "d1"), _wake("w2"), _text("d2", "d2")):
+        runner._queue_or_replace_pending_event(SK, event)
+    assert await _drain(runner, adapter, {"final_response": "ok"}) == ["d1", "d2", "w1", "w2"]
+
+
+@pytest.mark.asyncio
+async def test_prism_83692b03_queue_move_survives(rig):
+    """/queue move is position: w, A, B then `move 3 2` gives w, B, A; the drain runs B, A, w."""
+    runner, adapter, *_ = rig
+    for event in (_wake("w"), _text("A", "a"), _text("B", "b")):
+        runner._queue_or_replace_pending_event(SK, event)
+    qm.apply_management(runner, parse_queue_payload("move 3 2"), SK, adapter)
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == ["w", "B", "A"]
+    assert await _drain(runner, adapter, {"final_response": "ok"}) == ["B", "A", "w"]
+
+
+@pytest.mark.asyncio
+async def test_selection_also_applies_in_the_drop_stale_loop(rig, monkeypatch):
+    """A stale wake is dropped at the head; a person arriving during that await runs before w2."""
+    runner, adapter, *_ = rig
+    stale, w2, d = _wake("stale"), _wake("w2"), _text("d", "d")
+    runner._queue_or_replace_pending_event(SK, stale)
+    runner._queue_or_replace_pending_event(SK, w2)
+
+    async def drop_stale(event):
+        if event is stale:
+            runner._queue_or_replace_pending_event(SK, d)
+            return True
+        return False
+
+    monkeypatch.setattr("gateway.kanban_wake_freshness.drop_stale", drop_stale)
+    assert await _drain(runner, adapter, {"final_response": "ok"}) == ["d", "w2"]
+
+
+@pytest.mark.asyncio
+async def test_absorbed_watch_keeps_its_place_ahead_of_a_later_person(rig):
+    """R5: a wake that absorbed a person's text counts as a person item: it is not skipped."""
+    from gateway.platforms.base import merge_pending_message_event
+    runner, adapter, *_ = rig
+    head = MessageEvent(text="", message_type=MessageType.PHOTO, source=_source(), message_id="watch",
+                        internal=True, media_urls=["/tmp/a.png"], media_types=["image/png"])
+    adapter._pending_messages[SK] = head
+    merge_pending_message_event(adapter._pending_messages, SK,
+                                MessageEvent(text="look at this", message_type=MessageType.PHOTO,
+                                             source=_source(), message_id="p1", media_urls=["/tmp/b.png"],
+                                             media_types=["image/png"]))
+    assert adapter._pending_messages[SK] is head and getattr(head, "_absorbed_person_input", False)
+    runner._session_state(SK).conversation.queued_events.extend([_wake("w2"), _text("B", "b")])
+    assert await _drain(runner, adapter, {"final_response": "ok"}) == ["look at this", "B", "w2"]
+
+
+# ------------------------------------------------------------------ the leftover's place (I4, I5)
+
+@pytest.mark.asyncio
+async def test_queued_then_steered_then_held_text_runs_in_arrival_order(rig):
+    """Reader's amendment 1: /queue A, explicit /steer X, then busy text B (held behind A): A, X, B."""
+    runner, adapter, agent, *_ = rig
+    await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    assert len(agent.steered) == 1
+    assert not (await _busy(runner, _text("B", "b"), "steer", agent)).steered
+    order = await _drain(runner, adapter, {"final_response": "ok", "pending_steer": agent.steered[0]})
+    assert order == ["A", agent.steered[0], "B"]
+
+
+@pytest.mark.asyncio
+async def test_queued_then_steered_runs_the_older_queued_prompt_first(rig):
+    """Prism b3956477 repro kept: /queue A then /steer B, unread: A, then B."""
+    runner, adapter, agent, *_ = rig
+    await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
+    await runner._busy_steer_command(_text("/steer B", "sB"), SK, _source())
+    order = await _drain(runner, adapter, {"final_response": "ok", "pending_steer": agent.steered[0]})
+    assert order == ["A", agent.steered[0]]
+
+
+@pytest.mark.asyncio
+async def test_stop_held_prompt_then_steer_then_later_file_run_in_arrival_order(rig):
+    """Amendment 1, held variant: /stop-held H, steer X, a later file C; turn end: H, X, C."""
+    runner, adapter, agent, *_ = rig
+    assert qm.rewrite_active(runner, SK, adapter, [_text("H", "h")])
+    qm.hold_user_items(runner, SK, adapter)                          # state after a /stop
+    assert (await _busy(runner, _text("X", "x"), "steer", agent)).steered
+    assert not (await _busy(runner, _document("C"), "steer", agent)).steered
+    qm.release_on_turn_end(runner, SK, adapter)                      # the real turn-end call
+    order = await _drain(runner, adapter, {"final_response": "ok", "completed": True, "pending_steer": "X"})
+    assert order == ["H", "X", "C"]
+
+
+@pytest.mark.asyncio
+async def test_batch_steer_x1_queue_a_steer_x2_runs_x1_x2_then_a(rig):
+    """Prism 314e0137 (known gap, kept as the note describes): /steer X1, /queue A, /steer X2, all
+    unread. The agent's buffer is one string, placed where X1 was accepted: X1+X2, then A."""
+    runner, adapter, agent, *_ = rig
+    await runner._busy_steer_command(_text("/steer X1", "s1"), SK, _source())
+    await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
+    await runner._busy_steer_command(_text("/steer X2", "s2"), SK, _source())
+    batch = "\n".join(agent.steered)
+    assert await _drain(runner, adapter, {"final_response": "ok", "pending_steer": batch}) == [batch, "A"]
+
+
+@pytest.mark.asyncio
+async def test_markers_are_cleared_by_every_drain(rig):
+    """Amendment 2: the recorded place lives until the next drain, which clears it unconditionally."""
+    runner, adapter, agent, *_ = rig
+    await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())   # X was read mid-turn
+    assert await _drain(runner, adapter, {"final_response": "ok"}) == ["A"]
+    # Next turn: a wake and an unread steer accepted with no person queued run steer first.
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+    await runner._busy_steer_command(_text("/steer Y", "sY"), SK, _source())
+    order = await _drain(runner, adapter, {"final_response": "ok", "pending_steer": agent.steered[-1]})
+    assert order == [agent.steered[-1], "w"]
+
+
+@pytest.mark.asyncio
+async def test_draining_spools_the_leftover_and_leaves_the_wake_queued(rig):
+    """Amendment 4: no draining exclusion. The selected leftover is spooled; the wake stays queued
+    for the shutdown flush."""
+    runner, adapter, agent, *_ = rig
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+    runner._draining = True
+    runner._preserve_followup_across_restart = AsyncMock()
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    event, pending = await runner._run_agent_drain_pending(
+        {"final_response": "ok", "pending_steer": "X"}, adapter, _source(), SK)
+    assert (event, pending) == (None, None)
+    spooled = runner._preserve_followup_across_restart.await_args.args[1]
+    assert spooled is not None and spooled.text == "X"
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == ["w"]
+
+
+@pytest.mark.asyncio
+async def test_empty_queue_leftover_stays_eventless(rig):
+    """I8: with nothing queued the leftover path is main's: eventless, text as-is."""
+    runner, adapter, *_ = rig
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    event, pending = await runner._run_agent_drain_pending(
+        {"final_response": "ok", "pending_steer": "X"}, adapter, _source(), SK)
+    assert event is None and pending == "X"
+
+
+# ------------------------------------------------------------------ R6: per-message context
+
+@pytest.mark.asyncio
+async def test_prism_1348f424_requeued_steer_keeps_channel_prompt_and_pin(monkeypatch):
+    """A leftover steer with a process wake queued: the steer's turn gets the turn's channel prompt,
+    the pin is not overwritten, and the wake turn after it reads the unchanged pin."""
+    from gateway.turn_context import TurnContext
+    from tests.gateway.test_internal_event_pin_wiring import (
+        KEY as PK, _capture, _drive, _human_thread_source, _make_runner,
+    )
+    runner = _make_runner(monkeypatch)
+    calls: list = []
+    _capture(runner, calls)
+    runner._run_agent_deliver_first_response = AsyncMock()
+    runner._refresh_agent_cache_message_count = AsyncMock()
+    runner._session_key_for_source = lambda source: PK
+
+    async def prepare(*, event, **_kw):
+        return event.text
+
+    runner._prepare_profile_scoped_inbound_message_text = prepare
+    source = _human_thread_source()
+    await _drive(runner, ((False, source),), channel_prompt="Reply in French")
+    pin_before = runner._peek_session_state(PK).conversation.channel_pin
+    assert pin_before[0] == "Reply in French"
+    adapter = SimpleNamespace(_active_sessions={}, _pending_messages={
+        PK: MessageEvent(text="[process] job done", source=source, internal=True)})
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    first = calls[0]
+    turn_ctx = TurnContext(source=first["source"], context_prompt=first["context_prompt"],
+                           channel_prompt=first["channel_prompt"], session_key=PK,
+                           session_id=first["session_id"], run_generation=1, history=[])
+    result = {"final_response": "done", "messages": [], "pending_steer": "and in short sentences"}
+    event, pending = await runner._run_agent_drain_pending(result, adapter, source, PK,
+                                                           channel_prompt=turn_ctx.channel_prompt)
+    assert event is not None and event.text == "and in short sentences"
+    assert event.channel_prompt == "Reply in French"
+    await runner._run_agent_queued_followup(turn_ctx, adapter, pending, event, "done", result, None)
+    assert calls[1]["message"].endswith("and in short sentences")
+    assert calls[1]["channel_prompt"] == "Reply in French"
+    assert runner._peek_session_state(PK).conversation.channel_pin == pin_before
+    event, pending = await runner._run_agent_drain_pending({"final_response": "ok", "messages": []},
+                                                           adapter, source, PK)
+    assert event is not None and event.internal
+    await runner._run_agent_queued_followup(turn_ctx, adapter, pending, event, "done", result, None)
+    assert calls[2]["channel_prompt"] == "Reply in French"
+
+
+# ------------------------------------------------------------------ real turn loop (_Rig)
+
+def _rig_with_unread_steer(monkeypatch, tmp_path, steer_text):
+    rig = _Rig(monkeypatch, tmp_path)
+    rig.gates = {"ping": threading.Event()}
+    rig.gate_completes.add("ping")
+    agent_cls = sys.modules["run_agent"].AIAgent
+    plain = agent_cls.run_conversation
+
+    def with_unread_steer(self, message, *a, **kw):
+        out = plain(self, message, *a, **kw)
+        return {**out, "pending_steer": steer_text} if message == "ping" else out
+
+    monkeypatch.setattr(agent_cls, "run_conversation", with_unread_steer)
+    return rig
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steer_text", [
+    'X {"origin": {"user_id": "@ace:matrix.org"}} see @file:/tmp/huge.log',
+    "/Users/x is wrong",
+], ids=["matrix-at-reference", "slash-path-text"])
+async def test_leftover_runs_with_its_text_as_is_and_is_never_consumed(monkeypatch, tmp_path, steer_text):
+    """Amendments 3 and 4: a leftover with a wake queued runs before the wake with its text unchanged.
+    Inbound preparation (sender prefix, @-expansion, refusal) is not applied to it: here preparation
+    refuses (returns None) any text with an @ reference, and the leftover still runs."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, steer_text)
+    real_prepare = rig.runner._prepare_profile_scoped_inbound_message_text
+
+    async def refusing_prepare(*, event, **kw):
+        if "@" in (event.text or ""):
+            return None
+        return await real_prepare(event=event, **kw)
+
+    rig.runner._prepare_profile_scoped_inbound_message_text = refusing_prepare
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    wake = _msg("[wake] batch done")
+    wake.internal = True
+    rig.runner._queue_or_replace_pending_event(KEY, wake)
+    rig.gates["ping"].set()
+    await rig.settle(expect=3)
+    assert rig.calls == ["ping", steer_text, "[wake] batch done"]
+
+
+@pytest.mark.asyncio
+async def test_leftover_that_is_a_real_command_is_discarded(monkeypatch, tmp_path):
+    """The one discard kept: a leftover that resolves to a gateway command never reaches the agent."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "/stop")
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    wake = _msg("[wake] batch done")
+    wake.internal = True
+    rig.runner._queue_or_replace_pending_event(KEY, wake)
+    rig.gates["ping"].set()
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping", "[wake] batch done"]
+
+
+@pytest.mark.asyncio
+async def test_stop_during_reply_delivery_holds_the_prioritized_unread_steer(monkeypatch, tmp_path):
+    """Kept from PR #692 (rewritten): ping ends with steer X unread, `/queue z` arrived meanwhile,
+    the reply send blocks and /stop lands. Both person inputs are held, X (older) first. This covers
+    the delivery window only, not a /stop while the turn runs (known gap)."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    rig.pause_on_stop = True
+    rig.adapter.block_text, rig.adapter.send_entered = "answer ping", asyncio.Event()
+    rig.adapter.send_gate = asyncio.Event()
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    await rig.adapter.handle_message(_msg("/queue z"))
+    rig.gates["ping"].set()
+    await _wait(rig.adapter.send_entered)
+    await rig.adapter.handle_message(_msg("/stop"))
+    rig.adapter.send_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held(rig) == ["X steered", "z"]
+
+
+# ------------------------------------------------------------------ held release (Apollo ruling i)
+
+def test_queue_run_releases_held_prompts_ahead_of_a_parked_wake(rig):
+    """R1 over the old system-first release: held a, b and a wake parked after /stop: a, b, wake."""
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    assert qm.rewrite_active(runner, SK, adapter, [_text("a", "a"), _text("b", "b")])
+    qm.hold_user_items(runner, SK, adapter)
+    runner._session_state(SK).conversation.queued_events.append(_wake("w"))
+    assert qm.restage_held(runner, SK, adapter) == 3
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == ["a", "b", "w"]
+
+
+# ------------------------------------------------------------------ R5 eviction guard
+
+def test_watch_carrying_person_text_is_not_evicted_from_overflow(monkeypatch, tmp_path):
+    """Prism 9a6becca: a head watch that absorbed a person's text can sit in OVERFLOW (the depth-cap
+    put-back moves the slot occupant to the overflow front). Filling the queue to its cap with wakes
+    must not evict it, and the person's text with it."""
+    from gateway.platforms.base import merge_pending_message_event
+    from tests.gateway.test_watch_notification_queue_pressure import KEY as WK, SOURCE, _event, _queued, _runner
+    runner, adapter, _ = _runner(monkeypatch, tmp_path)
+    runner._queue_or_replace_pending_event(WK, _event("watch hit", watch=True))
+    merge_pending_message_event(adapter._pending_messages, WK,
+                                MessageEvent(text="please check the logs", source=SOURCE), merge_text=True)
+    mixed = adapter._pending_messages[WK]
+    assert "please check the logs" in mixed.text
+    assert qm.rewrite_active(runner, WK, adapter, [MessageEvent(text="older prompt", source=SOURCE), mixed])
+    assert runner._overflow_queue(WK)[0] is mixed
+    for i in range(40):
+        runner._queue_or_replace_pending_event(WK, _event(f"wake {i}"))
+    assert any(e is mixed for e in _queued(runner, adapter))
+
+
+def test_prism_9a6becca10bc_repro_mixed_head_watch_survives_the_cap(monkeypatch, tmp_path):
+    """Prism's exact repro: head watch + merged person text, a person document, 31 wakes."""
+    from gateway.platforms.base import merge_pending_message_event
+    from tests.gateway.test_watch_notification_queue_pressure import KEY as WK, SOURCE, _event, _queued, _runner
+    runner, adapter, _ = _runner(monkeypatch, tmp_path)
+    runner._queue_or_replace_pending_event(WK, _event("watch hit", watch=True))
+    merge_pending_message_event(adapter._pending_messages, WK,
+                                MessageEvent(text="please check the logs", source=SOURCE), merge_text=True)
+    mixed = adapter._pending_messages[WK]
+    runner._queue_or_replace_pending_event(WK, MessageEvent(text="", source=SOURCE, media_urls=["/tmp/r.pdf"]))
+    for i in range(31):
+        runner._queue_or_replace_pending_event(WK, _event(f"wake {i}"))
+    assert adapter._pending_messages[WK] is mixed
+    assert any(e is mixed for e in _queued(runner, adapter))
+
+
+# ------------------------------------------------------------------ pins and invariants
+
+def test_stop_mid_turn_still_hard_cancels_an_unread_steer():
+    """Apollo ruling (ii): main's /stop behaviour stays as it is in this PR (known gap, owner asked):
+    an interrupted exit drops the agent's unread steer buffer (agent/turn_recovery.py)."""
+    from agent.turn_recovery import abort_turn_on_interrupt
+    agent = MagicMock()
+    out = abort_turn_on_interrupt(agent, [], None, 1, abort_message="stopped", interrupt_text="stopped")
+    agent.clear_interrupt.assert_called_once_with(hard_cancel=True)
+    assert out["interrupted"] is True
+
+
+def test_no_sort_or_creation_counter_in_queue_code():
+    """I1 (amendment 11): order is list position; nothing re-derives it from a counter or a sort."""
+    root = Path(__file__).resolve().parents[2]
+    banned = re.compile(r"_arrival_seq|person_steer_seq|_note_person_steer|\bperson_first\(|_person_items_first")
+    hits = []
+    for path in list((root / "gateway").rglob("*.py")) + list((root / "tests" / "gateway").rglob("*.py")):
+        if path.name == Path(__file__).name:
+            continue
+        if banned.search(path.read_text(encoding="utf-8", errors="replace")):
+            hits.append(str(path.relative_to(root)))
+    assert hits == []
+    for rel in ("gateway/queue_mgmt.py",):
+        assert not re.search(r"\bsort(ed)?\(", (root / rel).read_text(encoding="utf-8"))
