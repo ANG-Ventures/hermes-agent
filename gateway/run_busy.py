@@ -205,6 +205,35 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     return {}
 
 
+def take_unread_person_steer(agent: Any) -> Optional[Tuple[str, dict]]:
+    """/stop with a person's steer still unread (owner's ruling, Discord 1578843603524919358, t_1eb0a176):
+    take it out of *agent*'s buffer under the provenance lock the drain also holds, so the stopped turn's
+    hard-cancel wipe finds nothing and the agent can never also deliver it. Returns ``(text,
+    display_metadata)``; ``None`` when nothing is buffered, when no steer went through the gateway, or
+    when every entry is internal (left for the wipe: today's drop). In a mixed buffer only the person
+    entries are returned; the internal ones are dropped as today. Text no entry accounts for (a steer
+    that bypassed the gateway) counts as a person's, as in ``leftover_steer_is_internal``."""
+    attrs = getattr(agent, "__dict__", None)
+    lock = attrs.get(_STEER_LOCK_ATTR) if isinstance(attrs, dict) else None
+    if lock is None:
+        return None
+    from gateway import inbound_record
+    with lock:
+        with getattr(agent, "_pending_steer_lock", None) or contextlib.nullcontext():
+            text = getattr(agent, "_pending_steer", None)
+            if not isinstance(text, str) or not text.strip():
+                return None
+            entries = [e for e in attrs.get(_STEER_ENTRIES_ATTR) or () if isinstance(e, tuple) and len(e) >= 2]
+            people = [e for e in entries if not e[1]]
+            accounted = "\n".join(str(e[0]) for e in entries) == text.strip()
+            if accounted and not people:
+                return None
+            agent._pending_steer = None
+        attrs.pop(_STEER_ENTRIES_ATTR, None)
+    held = "\n".join(str(e[0]) for e in people) if accounted else text
+    return held, inbound_record.steer_display_metadata(held, people if accounted else entries)
+
+
 def leftover_steer_display_metadata(agent: Any, leftover: Optional[str]) -> dict:
     """The record a leftover steer (``result["pending_steer"]``) carries into the next user turn. Read it
     BEFORE :func:`leftover_steer_is_internal`, which retires the snapshots (t_b8fbfc54)."""
@@ -781,7 +810,9 @@ class GatewayBusySessionMixin:
         # ``merge_text=False``, which silently OVERWROTE the single pending slot when consecutive text
         # messages arrived in ``busy_input_mode: queue``.
         existing = pending_slot.get(session_key) if isinstance(pending_slot, dict) else None
-        same_security_context = existing is not None and (
+        # A leftover steer runs with its text as-is (no inbound preparation), so it is never a merge
+        # target: absorbed media would never reach the agent. The photo takes its own slot behind it.
+        same_security_context = existing is not None and not getattr(existing, "_leftover_steer", False) and (
             getattr(existing, "internal", False) == getattr(event, "internal", False)
             and getattr(existing, "allow_gateway_control", True)
             == getattr(event, "allow_gateway_control", True)
@@ -904,7 +935,10 @@ class GatewayBusySessionMixin:
         merge) is never evicted, since that would drop the input (Prism cbbd6b0a5f80); overflow
         items are never merge targets."""
         overflow = self._overflow_queue(session_key)
-        index = next((i for i, item in enumerate(overflow or ()) if _is_watch_notification_event(item)), None)
+        # A watch that absorbed a person's text is never evicted, in overflow either: the leftover-steer
+        # insertion and the depth-cap put-back can move it out of the head slot (Prism 9a6becca10bc).
+        index = next((i for i, item in enumerate(overflow or ()) if _is_watch_notification_event(item)
+                      and not getattr(item, "_absorbed_person_input", False)), None)
         if index is not None:
             overflow.pop(index)
         else:
@@ -1332,11 +1366,17 @@ class GatewayBusySessionMixin:
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
             if verb == "steer":
-                return self._steer_running_agent(running_agent, call_text, event=event,
-                                                 internal=bool(getattr(event, "internal", False)))
-            # A redirect may land in the steer buffer (tool phase), so it is a buffer entry too.
-            return steer_with_provenance(running_agent, getattr(running_agent, verb), call_text,
-                                         internal=bool(getattr(event, "internal", False)), event=event)
+                accepted = self._steer_running_agent(running_agent, call_text, event=event,
+                                                     internal=bool(getattr(event, "internal", False)))
+            else:
+                # A redirect may land in the steer buffer (tool phase), so it is a buffer entry too.
+                accepted = steer_with_provenance(running_agent, getattr(running_agent, verb), call_text,
+                                                 internal=bool(getattr(event, "internal", False)), event=event)
+            if accepted and event is not None:
+                # Its place, should it be unread at turn end: behind the person items already waiting.
+                from gateway import queue_mgmt
+                queue_mgmt.record_steer_place(self, session_key, self._delivery_adapter_for(event.source), event)
+            return accepted
         except Exception as exc:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)
             return False
@@ -1859,6 +1899,9 @@ class GatewayBusySessionMixin:
         try:
             accepted = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event),
                                                  event=event)
+            if accepted:   # its place if unread at turn end (t_1eb0a176)
+                from gateway import queue_mgmt
+                queue_mgmt.record_steer_place(self, quick_key, self._delivery_adapter_for(source), event)
         except Exception as exc:
             logger.warning("Steer failed for session %s: %s", quick_key, exc)
             return t("gateway.steer.failed", error=exc)

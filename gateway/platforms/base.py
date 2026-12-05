@@ -2155,6 +2155,14 @@ class EphemeralReply(str):
         return str.__str__(self)
 
 
+def _note_absorbed_person_input(existing: MessageEvent, event: MessageEvent) -> None:
+    """An internal head that absorbs a person's message now carries that message: it counts as a
+    person item for the drain's person-first selection, and the overflow eviction skips it
+    (queue_mgmt.is_person_item, t_1eb0a176, R5)."""
+    if getattr(existing, "internal", False) and not getattr(event, "internal", False):
+        existing._absorbed_person_input = True
+
+
 def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], session_key: str,
                                 event: MessageEvent, *, merge_text: bool = False) -> None:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
@@ -2179,6 +2187,8 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
             inbound_record.mark_merged(existing)   # t_118d31b1 / Prism 7fb14e749eb2
+            _note_absorbed_person_input(existing, event)
+            existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if both_photo or incoming_has_media:
                 existing.media_urls.extend(event.media_urls)
                 existing.media_types.extend(event.media_types)
@@ -2199,6 +2209,8 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
             inbound_record.mark_merged(existing)
+            _note_absorbed_person_input(existing, event)
+            existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             existing.absorb_reply_expected(event)

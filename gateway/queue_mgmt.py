@@ -49,6 +49,73 @@ def is_system_event(runner: Any, event: Any) -> bool:
     return bool(getattr(event, "internal", False)) or runner._is_goal_continuation_event(event)
 
 
+def is_person_item(runner: Any, event: Any) -> bool:
+    """A person's message, or an internal item that absorbed one (``_absorbed_person_input``: the busy
+    text debounce or a photo merge into an internal head). One predicate for the drain's selection,
+    the steer-place markers and the overflow-eviction guard (t_1eb0a176, R5)."""
+    return not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
+
+
+def select_person_first(runner: Any, key: str, adapter: Any) -> bool:
+    """Move the FIRST person item, by position, to the front of the active queue; every other item
+    keeps its position. This is a selection, not a sort: among a person's items position decides
+    (arrival, ``/queue move``, the held release, the leftover-steer insertion), and internal items
+    keep their own order. Owner's ruling (Discord 1578762217061490730, t_1eb0a176): a person's
+    messages run before internal wake-ups. The slot keeps its armed state. True when it moved one."""
+    items = active_items(runner, key, adapter)
+    first = next((n for n, e in enumerate(items) if is_person_item(runner, e)), 0)
+    if first <= 0:
+        return False
+    if not rewrite_active(runner, key, adapter, [items[first]] + items[:first] + items[first + 1:], arm=None):
+        return False
+    logger.info("queue_mgmt op=person_first session=%s from_pos=%d depth=%d", key, first + 1, len(items))
+    return True
+
+
+_AHEAD_OF_STEER = "_ahead_of_steer"
+
+
+def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any) -> None:
+    """On the first accepted person steer since the last drain, mark every person item queued or held
+    at that moment: each arrived before the steer, so an unread leftover of it runs behind the last of
+    them (``leftover_steer_index``). The mark rides the object, so ``/queue move``, the held release,
+    the put-back and ``merge_user_events`` keep it. Later steers before the drain do not move it."""
+    if not key or event is None or getattr(event, "internal", False):
+        return
+    conversation = runner._session_state(key).conversation
+    if conversation.steer_place_recorded:
+        return
+    conversation.steer_place_recorded = True
+    for e in list(held_list(runner, key) or ()) + active_items(runner, key, adapter):
+        if is_person_item(runner, e):
+            try:
+                setattr(e, _AHEAD_OF_STEER, True)
+            except Exception:
+                pass
+
+
+def leftover_steer_index(runner: Any, items: List[Any]) -> int:
+    """Where an unread leftover steer goes in *items*: right after the last item marked by
+    ``record_steer_place``, else 0 (no place recorded: ahead of everything queued)."""
+    marked = [n for n, e in enumerate(items) if getattr(e, _AHEAD_OF_STEER, False)]
+    return marked[-1] + 1 if marked else 0
+
+
+def clear_steer_place(runner: Any, key: Optional[str], adapter: Any) -> None:
+    """Every turn-end drain (and the stale-generation skip) ends the recorded steer place."""
+    state = runner._peek_session_state(key) if key else None
+    if state is None:
+        return
+    state.conversation.steer_place_recorded = False
+    for e in (list(state.conversation.held_queue or ()) + active_items(runner, key, adapter)
+              + [state.conversation.inflight_followup]):
+        if e is not None and getattr(e, _AHEAD_OF_STEER, False):
+            try:
+                setattr(e, _AHEAD_OF_STEER, False)
+            except Exception:
+                pass
+
+
 def preview(event: Any) -> str:
     text = " ".join(str(getattr(event, "text", "") or "").split())
     tag = ""
@@ -133,12 +200,13 @@ def hold_user_items(runner: Any, key: str, adapter: Any) -> int:
     try:
         active = active_items(runner, key, adapter)
         paused = runner._session_state(key).conversation.automatic_turns_paused is True
-        users = [e for e in active if paused or not is_system_event(runner, e)]
+        # One person predicate with the pick (R5): an absorbed wake is held with the people.
+        users = [e for e in active if paused or is_person_item(runner, e)]
         if users:
             held_store = runner._session_state(key).conversation.held_queue
             before = len(held_store)
             held_store.extend(users)
-            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and is_system_event(runner, e)]):
+            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and not is_person_item(runner, e)]):
                 del held_store[before:]
                 return before
             logger.info("queue_mgmt op=hold session=%s moved=%d held=%d", key, len(users), len(held_store))
@@ -147,6 +215,20 @@ def hold_user_items(runner: Any, key: str, adapter: Any) -> int:
     except Exception:
         logger.warning("queue_mgmt hold failed for %s; queue left as-is", key, exc_info=True)
         return 0
+
+
+def hold_unread_steer(runner: Any, key: str, event: Any) -> int:
+    """/stop with a person's steer still unread (owner's ruling, Discord 1578843603524919358): hold it
+    like a queued prompt instead of dropping it, at the place recorded when the first steer was accepted
+    (``leftover_steer_index``: behind the person items waiting then, ahead of later ones). It leaves by
+    the held store's own release paths (/queue run, the turn-end release), people before wake-ups.
+    Returns its 1-based position."""
+    held = runner._session_state(key).conversation.held_queue
+    place = leftover_steer_index(runner, held)
+    held.insert(place, event)
+    logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=unread_steer pos=%d", key, len(held), place + 1)
+    log_items(runner, "hold", key, [event])
+    return place + 1
 
 
 async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) -> bool:
@@ -191,10 +273,10 @@ async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) ->
     if not _unpark(runner, key, event):
         return True  # a /queue verb removed or rewrote it meanwhile; that verb owns it now
     state = runner._session_state(key).conversation
-    wakes = [e for e in state.held_queue if is_system_event(runner, e)]
+    wakes = [e for e in state.held_queue if not is_person_item(runner, e)]
     if wakes and not rewrite_active(runner, key, adapter, active_items(runner, key, adapter) + wakes):
         raise RuntimeError("Cannot resume held notifications: adapter queue unavailable")
-    state.held_queue[:] = [e for e in state.held_queue if not is_system_event(runner, e)]
+    state.held_queue[:] = [e for e in state.held_queue if is_person_item(runner, e)]
     log_items(runner, "resume_wake", key, wakes, with_preview=False)
     state.automatic_turns_paused = False
     return False
@@ -220,7 +302,7 @@ def mark_inflight(runner: Any, key: str, event: Any) -> None:
     sets it, None or a system event clears it. Nothing is written on the event. Never raises."""
     try:
         state = runner._session_state(key).conversation
-        state.inflight_followup = event if event is not None and not is_system_event(runner, event) else None
+        state.inflight_followup = event if event is not None and is_person_item(runner, event) else None
     except Exception:
         logger.debug("queue_mgmt inflight mark failed for %s", key, exc_info=True)
 
@@ -229,7 +311,7 @@ def claim_inflight(runner: Any, key: str, event: Any) -> bool:
     """The follow-up turn takes ``event``: True only when the mark IS this event (then cleared). A
     reclaim cleared the mark, so a reclaimed event is refused and never runs twice. System events
     are never marked and always pass."""
-    if is_system_event(runner, event):
+    if not is_person_item(runner, event):
         return True
     state = runner._peek_session_state(key)
     if state is None or getattr(state.conversation, "inflight_followup", None) is not event:
@@ -252,7 +334,8 @@ def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
         if any(h is event for h in held):
             return 0
         event._queue_released = False
-        held.insert(0, event)
+        # A leftover steer goes back to its recorded place, as /stop's hold_unread_steer puts it (R2).
+        held.insert(leftover_steer_index(runner, held) if getattr(event, "_leftover_steer", False) else 0, event)
         logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=inflight", key, len(held))
         log_items(runner, "hold", key, [event])
         return 1
@@ -436,6 +519,7 @@ def merge_user_events(events: List[Any]) -> Any:
     head.text = MERGE_SEPARATOR.join(t for t in texts if t)
     if len(events) > 1:
         inbound_record.mark_merged(head)   # t_118d31b1 / Prism 7fb14e749eb2: no longer one message
+        head._leftover_steer = False       # a merged copy is prepared like any message (F1, #698)
     for e in events[1:]:
         if getattr(e, "media_urls", None):
             head.media_urls.extend(e.media_urls)
@@ -456,17 +540,23 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     (spec D16/I9: single door); this function never starts a task. None = no slot storage.
 
     Under ``display.queue_release_mode: merged`` every released user item becomes ONE event (one
-    turn, one answer); system events keep their own turns ahead of it. The armed head carries
+    turn, one answer); system events keep their own turns, BEHIND the user items (owner's ruling,
+    Discord 1578762217061490730, t_1eb0a176: a person's messages run before internal wake-ups; a
+    wake parked after /stop used to run first on every /queue run). The armed head carries
     ``_queue_released`` so the inbound FIFO rescue never reorders the rest ahead of it (D1)."""
     held = held_list(runner, key)
     active = active_items(runner, key, adapter)
     combined = list(held or []) + active
-    system = [e for e in combined if is_system_event(runner, e)]
-    users = [e for e in combined if not is_system_event(runner, e)]
+    # The pick's predicate (R5): an absorbed wake is released in its place among the people.
+    system = [e for e in combined if not is_person_item(runner, e)]
+    users = [e for e in combined if is_person_item(runner, e)]
     if not users and not system:
         return 0
     released = len(users) + len(system)
-    merged = release_mode(runner) == "merged" and len(users) > 1
+    # Merged mode merges only plain person items; with an absorbed wake among them each item keeps its turn.
+    # A held leftover steer is never a merge target either (F1, #698): each item keeps its own turn.
+    merged = (release_mode(runner) == "merged" and len(users) > 1
+              and not any(is_system_event(runner, e) or getattr(e, "_leftover_steer", False) for e in users))
     originals = list(users)
     if merged:
         users = [merge_user_events(users)]
@@ -475,7 +565,7 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
             e._queue_released = True
         except Exception:
             pass
-    if not rewrite_active(runner, key, adapter, system + users, arm=True):
+    if not rewrite_active(runner, key, adapter, users + system, arm=True):
         for e in users:
             try:
                 e._queue_released = False
@@ -486,8 +576,7 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         del held[:]
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
-    log_items(runner, "release", key, [e for e in combined if is_system_event(runner, e)]
-              + [e for e in combined if not is_system_event(runner, e)])
+    log_items(runner, "release", key, originals + system)
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
         for e in originals[1:]:
@@ -506,7 +595,7 @@ def release_on_turn_end(runner: Any, key: str, adapter: Any) -> int:
         state = runner._peek_session_state(key)
         if state is None or state.conversation.automatic_turns_paused is True:
             return 0
-        if not any(not is_system_event(runner, e) for e in state.conversation.held_queue):
+        if not any(is_person_item(runner, e) for e in state.conversation.held_queue):
             return 0
         return restage_held(runner, key, adapter, trigger="turn_end") or 0
     except Exception:
@@ -583,6 +672,23 @@ def note_reset_drop(runner: Any, key: str, count: int) -> None:
         logger.warning("queue_mgmt reset-drop note failed for %s", key, exc_info=True)
 
 
+def note_user_reset(runner: Any, key: str) -> None:
+    """Record the run generation at a user reset (/new, /reset, /resume). Never raises."""
+    try:
+        state = runner._peek_session_state(key)
+        if state is not None:
+            runner.__dict__.setdefault("_user_reset_generation", {})[key] = int(state.persistent.run_generation)
+    except Exception:
+        logger.warning("queue_mgmt user-reset note failed for %s", key, exc_info=True)
+
+
+def reset_since_turn_start(runner: Any, key: Optional[str], generation: Optional[int]) -> bool:
+    """True when a user reset happened after the turn of ``generation`` started: its leftover steer
+    belongs to the old conversation and is dropped, never carried into the new one (#698 F2)."""
+    recorded = runner.__dict__.get("_user_reset_generation", {}).get(key) if key else None
+    return recorded is not None and generation is not None and int(generation) <= recorded
+
+
 def take_reset_drop_suffix(runner: Any, key: str) -> str:
     """Consume the recorded drop count as a reply line. Never raises."""
     try:
@@ -609,6 +715,7 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]
         overflow = list(overflow_raw) if isinstance(overflow_raw, list) else []
         users_overflow = [e for e in overflow if not is_system_event(runner, e)]
         if reason in USER_RESET_REASONS:
+            note_user_reset(runner, key)
             note_reset_drop(runner, key, len(held) + len(users_overflow))
             log_items(runner, "reset_drop", key, held + users_overflow)
             return None

@@ -695,11 +695,43 @@ class GatewayAgentCacheMixin:
             getattr(store, "_entries", {}).get(session_key), "session_id", None)
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
+        _unread_steer = None
+        _holds_queue = (str(invalidation_reason or "").startswith("stop_command")
+                        or invalidation_reason == "queue_run")
+        # /new and /reset drop an unread steer with the old conversation (Apollo's ruling on #698 F2, the
+        # base behaviour), and the reset reply counts it: take it out before the interrupt so the old
+        # turn's finalizer cannot hand it back into the new conversation.
+        _drops_steer = invalidation_reason == "new_command"
+        # A held steer runs in the stopped session's own conversation (#698 F3): a chat-scope or
+        # thread-sibling /stop must not hold it under the /stop sender's source. Use the stopped turn's
+        # own source; without one, and when the sender's source is another session, leave the steer in
+        # the agent as base did (its hard cancel drops it) rather than move it across.
+        _hold_source = getattr(getattr(state.turn, "event", None), "source", None) if state else None
+        if _hold_source is None:
+            try:
+                _hold_source = source if self._session_key_for_source(source) == session_key else None
+            except Exception:
+                _hold_source = None
+        if ((_holds_queue and _hold_source is not None) or _drops_steer) and running_agent is not None:
+            # Owner's ruling (Discord 1578843603524919358): /stop holds a person's unread steer instead
+            # of dropping it. Taken BEFORE the interrupt: the stopped turn's hard cancel then finds an
+            # empty buffer, and the agent can never also deliver it. A busy /queue run holds everything
+            # first too (then releases the held store in order), so it takes the steer the same way (R3).
+            try:
+                from gateway.run_busy import take_unread_person_steer
+                _unread_steer = take_unread_person_steer(running_agent)
+            except Exception:
+                logger.warning("unread steer not taken on /stop for %s", session_key, exc_info=True)
         _generation_at_interrupt = self._interrupt_running_turn(
             session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
         )
         _stop_clock.mark("bump")
         _reason = str(invalidation_reason or "")
+        if _drops_steer and _unread_steer is not None and not self._leftover_steer_is_command(_unread_steer[0]):
+            from gateway import queue_mgmt
+            queue_mgmt.note_reset_drop(self, session_key, 1)
+            logger.info("queue_mgmt op=reset_drop session=%s dropped=1 from=unread_steer", session_key)
+            _unread_steer = None
         if release_running_state and state is not None and state.turn.agent is not None:
             # Synchronous, right after the bump: the slot stays held through the awaits below, and
             # a command sent in that window waits for the release instead of being rejected.
@@ -719,6 +751,11 @@ class GatewayAgentCacheMixin:
                     queue_mgmt.hold_user_items(self, session_key, _hold_adapter)
             except Exception:
                 logger.warning("queue hold skipped on /stop for %s", session_key, exc_info=True)
+            if _unread_steer is not None:
+                try:
+                    self._hold_unread_steer(session_key, _hold_source, *_unread_steer)
+                except Exception:
+                    logger.warning("unread steer hold failed on /stop for %s", session_key, exc_info=True)
         _stop_clock.mark("hold")
         from gateway.run import _AGENT_PENDING_SENTINEL
         # The turn's hard interrupt reaches only its in-turn children. Background delegations were
