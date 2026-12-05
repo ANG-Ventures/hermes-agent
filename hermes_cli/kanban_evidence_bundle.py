@@ -208,11 +208,27 @@ def _home_refusal(path: Path, homes: tuple[Path, ...]) -> Optional[str]:
                 return f"home credential or agent-state store (~/{sub})"
     # The store's own real location: ``~/.claude`` -> ``~/agent-data`` refuses ``~/agent-data/x`` (Prism 3e95d4408089).
     real = Path(os.path.realpath(path))
+    store_ids: dict[tuple[int, int], str] = {}
     for home in homes:
         for sub in _HOME_CREDENTIAL_PATHS:
             store = Path(os.path.realpath(home / sub))
             if real == store or store in real.parents:
                 return f"home credential or agent-state store (~/{sub})"
+            try:
+                st = os.stat(store)
+            except OSError:
+                continue
+            store_ids.setdefault((st.st_dev, st.st_ino), sub)
+    # The same store under another spelling realpath does not fold (case on APFS): match by file identity
+    # (Prism 4b069cb0eb00). Distinct directories on a case-sensitive volume have distinct inodes and still bundle.
+    for p in (real, *real.parents):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        sub = store_ids.get((st.st_dev, st.st_ino))
+        if sub is not None:
+            return f"home credential or agent-state store (~/{sub})"
     return None
 
 

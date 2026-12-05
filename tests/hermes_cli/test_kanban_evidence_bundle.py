@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -223,6 +224,29 @@ def test_store_symlinked_elsewhere_in_home_is_refused_by_its_real_location(tmp_p
     assert f"~/{store}" in items[f"~/{target}/settings.json"]["reason"]
     assert items["~/notes.txt"]["status"] == "bundled"
     assert [n for n, _ in blobs] == [items["~/notes.txt"]["attachment"]]
+
+
+def test_store_target_named_in_another_case_is_refused_by_file_identity(tmp_path, monkeypatch):
+    """Prism 4b069cb0eb00: on case-insensitive APFS ``~/agent-data`` IS ``~/Agent-Data`` (the target of
+    ``~/.claude``), but ``realpath`` keeps the spelling it was given. Modelled on Linux: ``agent-data`` is an
+    alias of ``Agent-Data`` that ``realpath`` does not fold, exactly as macOS does not fold case."""
+    home = tmp_path / "home"
+    (home / "Agent-Data").mkdir(parents=True)
+    (home / "Agent-Data" / "settings.json").write_text('{"theme":"dark"}')
+    (home / ".claude").symlink_to(home / "Agent-Data")
+    (home / "agent-data").symlink_to(home / "Agent-Data")
+    (home / "agent-data-other").mkdir()
+    (home / "agent-data-other" / "settings.json").write_text('{"theme":"dark"}')
+    alias, real_rp = str(home / "agent-data"), os.path.realpath
+    monkeypatch.setattr(eb.os.path, "realpath",
+                        lambda p, **kw: str(p) if str(p) == alias or str(p).startswith(alias + "/") else real_rp(p, **kw))
+    manifest, blobs = eb.build_bundle("See ~/agent-data/settings.json and ~/agent-data-other/settings.json",
+                                      session_id=None, home=home)
+    items = {i["path"]: i for i in manifest["items"]}
+    assert items["~/agent-data/settings.json"]["status"] == "refused", items
+    assert "~/.claude" in items["~/agent-data/settings.json"]["reason"]
+    assert items["~/agent-data-other/settings.json"]["status"] == "bundled"  # a distinct directory still bundles
+    assert [n for n, _ in blobs] == [items["~/agent-data-other/settings.json"]["attachment"]]
 
 
 def test_over_the_cap_is_listed_by_name_and_hash_only(board, monkeypatch):
