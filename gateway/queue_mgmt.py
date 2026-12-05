@@ -216,6 +216,20 @@ def hold_user_items(runner: Any, key: str, adapter: Any) -> int:
         return 0
 
 
+def hold_unread_steer(runner: Any, key: str, event: Any) -> int:
+    """/stop with a person's steer still unread (owner's ruling, Discord 1578843603524919358): hold it
+    like a queued prompt instead of dropping it, at the place recorded when the first steer was accepted
+    (``leftover_steer_index``: behind the person items waiting then, ahead of later ones). It leaves by
+    the held store's own release paths (/queue run, the turn-end release), people before wake-ups.
+    Returns its 1-based position."""
+    held = runner._session_state(key).conversation.held_queue
+    place = leftover_steer_index(runner, held)
+    held.insert(place, event)
+    logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=unread_steer pos=%d", key, len(held), place + 1)
+    log_items(runner, "hold", key, [event])
+    return place + 1
+
+
 async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) -> bool:
     """Park automatic arrivals after /stop; only a human turn resumes automatic work."""
     state = runner._session_state(key).conversation

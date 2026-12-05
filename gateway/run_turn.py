@@ -4313,10 +4313,7 @@ class GatewayTurnMixin:
             return False
         if self._leftover_steer_is_command(text):
             return True
-        meta = result.get(_LEFTOVER_STEER_META) or {}
-        leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta),
-                                message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt)
-        leftover._leftover_steer = True
+        leftover = self._leftover_steer_event(text, source, result.get(_LEFTOVER_STEER_META) or {}, channel_prompt)
         place = queue_mgmt.leftover_steer_index(self, items)
         if not queue_mgmt.rewrite_active(self, session_key, adapter, items[:place] + [leftover] + items[place:],
                                          arm=None):
@@ -4326,6 +4323,28 @@ class GatewayTurnMixin:
         inbox_log.log_disposition("requeued-leftover-steer", session_key, None, source=source,
                                   depth=lambda: self._queue_depth(session_key, adapter=adapter),
                                   path="leftover_steer")
+        return True
+
+    @staticmethod
+    def _leftover_steer_event(text: str, source: SessionSource, meta: Dict[str, Any],
+                              channel_prompt: Optional[str]) -> MessageEvent:
+        """A person's unread steer as the event it runs as: its text as-is (``_leftover_steer``), its
+        record, its message id where one exists, and the turn's channel prompt (R6, Prism 1348f424)."""
+        event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta),
+                             message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt)
+        event._leftover_steer = True
+        return event
+
+    def _hold_unread_steer(self, session_key: str, source: SessionSource, text: str, meta: Dict[str, Any]) -> bool:
+        """/stop took a person's unread steer out of the agent (``run_busy.take_unread_person_steer``):
+        hold it in the held store (owner's ruling, Discord 1578843603524919358). A real command keeps
+        today's drop. The channel prompt is the stopped turn's (the session's channel pin)."""
+        from gateway import queue_mgmt
+        if self._leftover_steer_is_command(text):
+            return False
+        pin = self._session_state(session_key).conversation.channel_pin
+        event = self._leftover_steer_event(text, source, meta, pin[0] if pin else None)
+        queue_mgmt.hold_unread_steer(self, session_key, event)
         return True
 
     def _select_and_dequeue(self, session_key: str, adapter: Any) -> Any:

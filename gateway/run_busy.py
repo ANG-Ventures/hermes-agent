@@ -205,6 +205,35 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     return {}
 
 
+def take_unread_person_steer(agent: Any) -> Optional[Tuple[str, dict]]:
+    """/stop with a person's steer still unread (owner's ruling, Discord 1578843603524919358, t_1eb0a176):
+    take it out of *agent*'s buffer under the provenance lock the drain also holds, so the stopped turn's
+    hard-cancel wipe finds nothing and the agent can never also deliver it. Returns ``(text,
+    display_metadata)``; ``None`` when nothing is buffered, when no steer went through the gateway, or
+    when every entry is internal (left for the wipe: today's drop). In a mixed buffer only the person
+    entries are returned; the internal ones are dropped as today. Text no entry accounts for (a steer
+    that bypassed the gateway) counts as a person's, as in ``leftover_steer_is_internal``."""
+    attrs = getattr(agent, "__dict__", None)
+    lock = attrs.get(_STEER_LOCK_ATTR) if isinstance(attrs, dict) else None
+    if lock is None:
+        return None
+    from gateway import inbound_record
+    with lock:
+        with getattr(agent, "_pending_steer_lock", None) or contextlib.nullcontext():
+            text = getattr(agent, "_pending_steer", None)
+            if not isinstance(text, str) or not text.strip():
+                return None
+            entries = [e for e in attrs.get(_STEER_ENTRIES_ATTR) or () if isinstance(e, tuple) and len(e) >= 2]
+            people = [e for e in entries if not e[1]]
+            accounted = "\n".join(str(e[0]) for e in entries) == text.strip()
+            if accounted and not people:
+                return None
+            agent._pending_steer = None
+        attrs.pop(_STEER_ENTRIES_ATTR, None)
+    held = "\n".join(str(e[0]) for e in people) if accounted else text
+    return held, inbound_record.steer_display_metadata(held, people if accounted else entries)
+
+
 def leftover_steer_display_metadata(agent: Any, leftover: Optional[str]) -> dict:
     """The record a leftover steer (``result["pending_steer"]``) carries into the next user turn. Read it
     BEFORE :func:`leftover_steer_is_internal`, which retires the snapshots (t_b8fbfc54)."""

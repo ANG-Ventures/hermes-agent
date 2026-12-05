@@ -695,6 +695,16 @@ class GatewayAgentCacheMixin:
             getattr(store, "_entries", {}).get(session_key), "session_id", None)
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
+        _unread_steer = None
+        if str(invalidation_reason or "").startswith("stop_command") and running_agent is not None:
+            # Owner's ruling (Discord 1578843603524919358): /stop holds a person's unread steer instead
+            # of dropping it. Taken BEFORE the interrupt: the stopped turn's hard cancel then finds an
+            # empty buffer, and the agent can never also deliver it.
+            try:
+                from gateway.run_busy import take_unread_person_steer
+                _unread_steer = take_unread_person_steer(running_agent)
+            except Exception:
+                logger.warning("unread steer not taken on /stop for %s", session_key, exc_info=True)
         _generation_at_interrupt = self._interrupt_running_turn(
             session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
         )
@@ -719,6 +729,11 @@ class GatewayAgentCacheMixin:
                     queue_mgmt.hold_user_items(self, session_key, _hold_adapter)
             except Exception:
                 logger.warning("queue hold skipped on /stop for %s", session_key, exc_info=True)
+            if _unread_steer is not None:
+                try:
+                    self._hold_unread_steer(session_key, source, *_unread_steer)
+                except Exception:
+                    logger.warning("unread steer hold failed on /stop for %s", session_key, exc_info=True)
         _stop_clock.mark("hold")
         from gateway.run import _AGENT_PENDING_SENTINEL
         # The turn's hard interrupt reaches only its in-turn children. Background delegations were

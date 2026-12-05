@@ -411,14 +411,203 @@ def test_prism_9a6becca10bc_repro_mixed_head_watch_survives_the_cap(monkeypatch,
 
 # ------------------------------------------------------------------ pins and invariants
 
-def test_stop_mid_turn_still_hard_cancels_an_unread_steer():
-    """Apollo ruling (ii): main's /stop behaviour stays as it is in this PR (known gap, owner asked):
-    an interrupted exit drops the agent's unread steer buffer (agent/turn_recovery.py)."""
+# ------------------------------------------------------------------ /stop holds an unread person steer
+# Owner's ruling (Discord 1578843603524919358, 2026-12-05): a person's mid-turn message the turn has not
+# read when he sends /stop "should be held, not dropped, and it should be released at the next point that
+# it would naturally be released". It replaces the earlier pin of main's drop (agent/turn_recovery.py
+# abort_turn_on_interrupt -> clear_interrupt(hard_cancel=True)), which these tests now run for real.
+
+from agent.interrupt_control import InterruptControlMixin  # noqa: E402
+
+
+class _BufAgent(InterruptControlMixin):
+    """A running agent with the REAL steer buffer, drain and hard-cancel wipe (agent/interrupt_control.py)."""
+
+    _supports_active_turn_redirect = True
+    log_prefix = ""
+    quiet_mode = True
+    session_id = "sess-stop"
+
+    def __init__(self):
+        self._pending_steer = None
+        self._pending_steer_lock = threading.Lock()
+        self._pending_redirect = None
+        self._pending_redirect_lock = threading.Lock()
+        self._interrupt_requested = False
+        self._interrupt_message = self._tool_interrupt_reason = None
+        self._execution_thread_id = None
+        self._interrupt_thread_signal_pending = False
+        self.interrupts: list = []
+
+    def interrupt(self, message=None, **_kw):
+        self.interrupts.append(message)
+        return True
+
+    def hard_interrupt(self, message=None, **_kw):
+        self.interrupts.append(message)
+
+    def _vprint(self, *_a, **_kw):
+        pass
+
+    def _drop_trailing_empty_response_scaffolding(self, messages):
+        pass
+
+    def _persist_session(self, *_a, **_kw):
+        pass
+
+
+@pytest.fixture
+def stop_rig(rig):
+    runner, adapter, _stub, *_ = rig
+    agent = _BufAgent()
+    runner._session_state(SK).turn.agent = agent
+    runner._async_session_store = AsyncMock()          # /queue run's stop-marker read and clear
+    runner.session_store = runner._async_session_store._store
+    return runner, adapter, agent
+
+
+async def _stop_turn(runner, agent):
+    """The real busy /stop (``_interrupt_and_clear_session``), then the stopped turn's real exit."""
     from agent.turn_recovery import abort_turn_on_interrupt
-    agent = MagicMock()
+    from gateway.run import _INTERRUPT_REASON_STOP
+    await runner._interrupt_and_clear_session(SK, _source(), interrupt_reason=_INTERRUPT_REASON_STOP,
+                                              invalidation_reason="stop_command")
     out = abort_turn_on_interrupt(agent, [], None, 1, abort_message="stopped", interrupt_text="stopped")
-    agent.clear_interrupt.assert_called_once_with(hard_cancel=True)
     assert out["interrupted"] is True
+
+
+def _recorded(text: str, mid: str) -> MessageEvent:
+    """A person's message as the adapter hands it over: with its inbound record (t_b8fbfc54)."""
+    event = _text(text, mid)
+    event.metadata = {"inbound_record": {"message_id": mid}}
+    return event
+
+
+def _held_texts(runner):
+    return [e.text for e in qm.held_list(runner, SK) or []]
+
+
+@pytest.mark.asyncio
+async def test_stop_holds_an_unread_person_steer_and_the_stopped_turn_never_runs_it(stop_rig):
+    runner, adapter, agent = stop_rig
+    assert (await _busy(runner, _recorded("check the rail", "m-x"), "steer", agent)).steered
+    buffered = agent._pending_steer
+    await _stop_turn(runner, agent)
+    held = qm.held_list(runner, SK)
+    assert [e.text for e in held] == [buffered]                  # held, text unchanged, not lost
+    assert held[0].message_id == "m-x" and held[0].internal is False
+    assert agent._pending_steer is None and agent._drain_pending_steer() is None   # the agent cannot run it
+    assert qm.active_items(runner, SK, adapter) == []            # not run: nothing armed
+
+
+@pytest.mark.asyncio
+async def test_stop_held_steer_keeps_its_arrival_place_and_queue_run_releases_it_there(stop_rig):
+    """Queued A before the steer, busy text B after it: held A, X, B; /queue run releases A, X, B."""
+    runner, adapter, agent = stop_rig
+    await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    buffered = agent._pending_steer
+    assert not (await _busy(runner, _text("B", "b"), "steer", agent)).steered
+    await _stop_turn(runner, agent)
+    assert _held_texts(runner) == ["A", buffered, "B"]
+    await qm.release(runner, SK, _source(), adapter, busy=False)
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == ["A", buffered, "B"]
+    assert qm.held_list(runner, SK) == []
+
+
+@pytest.mark.asyncio
+async def test_stop_held_steer_runs_once_at_the_natural_turn_end_release(stop_rig):
+    runner, adapter, agent = stop_rig
+    await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    buffered = agent._pending_steer
+    await _stop_turn(runner, agent)
+    adapter._pending_messages[SK] = _wake("[wake] parked")   # a wake waiting when he resumes
+    runner._session_state(SK).conversation.automatic_turns_paused = False   # his next message resumed
+    qm.release_on_turn_end(runner, SK, adapter)                              # that turn completed
+    order = await _drain(runner, adapter, {"final_response": "ok", "completed": True})
+    assert order == ["A", buffered, "[wake] parked"]
+    assert order.count(buffered) == 1 and agent._drain_pending_steer() is None   # no double delivery
+
+
+@pytest.mark.asyncio
+async def test_stop_holds_two_unread_steers_as_the_one_message_the_turn_would_have_read(stop_rig):
+    runner, adapter, agent = stop_rig
+    assert (await _busy(runner, _recorded("one", "m1"), "steer", agent)).steered
+    assert (await _busy(runner, _recorded("two", "m2"), "steer", agent)).steered
+    buffered = agent._pending_steer
+    await _stop_turn(runner, agent)
+    held = qm.held_list(runner, SK)
+    assert [e.text for e in held] == [buffered]                  # one buffer, as the leftover path has it
+    assert held[0].message_id is None                            # two messages: no single id approves it
+
+
+@pytest.mark.asyncio
+async def test_stop_held_matrix_steer_keeps_its_at_user_server_text_on_every_release_path(stop_rig, monkeypatch):
+    """An @user:server text must not be @-expanded, prefixed or refused when the held item runs, whether
+    the drain takes it or the adapter dispatches it as a fresh turn (/queue run on an idle session)."""
+    runner, adapter, agent = stop_rig
+    assert (await _busy(runner, _recorded("ask @ace:matrix.example about it", "$ev1:matrix.example"), "steer",
+                        agent)).steered
+    buffered = agent._pending_steer
+    await _stop_turn(runner, agent)
+    held = qm.held_list(runner, SK)[0]
+    assert held.text == buffered and held.message_id == "$ev1:matrix.example"
+
+    async def refusing_prepare(*, event, **_kw):
+        return None if "@" in (event.text or "") else event.text
+    monkeypatch.setattr(runner, "_prepare_inbound_message_text", refusing_prepare)
+    text = await runner._prepare_profile_scoped_inbound_message_text(
+        event=held, source=_source(), history=[], session_key=SK)
+    assert text == buffered
+
+
+@pytest.mark.asyncio
+async def test_stop_still_drops_an_internal_steer(stop_rig):
+    from gateway.run_busy import steer_with_provenance
+    runner, adapter, agent = stop_rig
+    assert steer_with_provenance(agent, agent.steer, "[wake] batch done", internal=True, event=None)
+    await _stop_turn(runner, agent)
+    assert qm.held_list(runner, SK) == [] and agent._pending_steer is None
+
+
+@pytest.mark.asyncio
+async def test_stop_holds_only_the_person_part_of_a_mixed_buffer(stop_rig):
+    from gateway.run_busy import steer_with_provenance
+    runner, adapter, agent = stop_rig
+    assert steer_with_provenance(agent, agent.steer, "[wake] batch done", internal=True, event=None)
+    assert (await _busy(runner, _text("and this", "m-p"), "steer", agent)).steered
+    person = agent._pending_steer.split("\n", 1)[1]
+    await _stop_turn(runner, agent)
+    assert _held_texts(runner) == [person]
+
+
+@pytest.mark.asyncio
+async def test_stop_still_drops_a_steer_that_is_a_real_command(stop_rig):
+    from gateway.run_busy import _provenance_lock
+    runner, adapter, agent = stop_rig
+    assert _provenance_lock(agent) is not None
+    assert agent.steer("/new")                        # a producer that bypasses the gateway's verbs
+    await _stop_turn(runner, agent)
+    assert qm.held_list(runner, SK) == [] and agent._pending_steer is None
+
+
+@pytest.mark.asyncio
+async def test_stop_held_steer_carries_the_turn_channel_prompt_and_survives_the_restart_spool(stop_rig):
+    """Held items are spooled at shutdown and restored to the held store at boot (run.py, reason
+    queue_held). The held steer's spool record keeps its text, id, channel prompt and record."""
+    from gateway.fork_ext.restart_followups import event_fields, event_kwargs
+    runner, adapter, agent = stop_rig
+    runner._session_state(SK).conversation.channel_pin = ("Reply in French", None)
+    assert (await _busy(runner, _recorded("and the rail?", "m-r"), "steer", agent)).steered
+    await _stop_turn(runner, agent)
+    held = qm.held_list(runner, SK)[0]
+    assert held.channel_prompt == "Reply in French"
+    fields, bad = event_fields(held)
+    assert bad is None
+    back = MessageEvent(text=held.text, source=held.source, **event_kwargs(fields))   # as the boot loader does
+    assert (back.text, back.message_id, back.channel_prompt, back.metadata) == (
+        held.text, "m-r", "Reply in French", held.metadata)
 
 
 def test_no_sort_or_creation_counter_in_queue_code():
