@@ -200,12 +200,13 @@ def hold_user_items(runner: Any, key: str, adapter: Any) -> int:
     try:
         active = active_items(runner, key, adapter)
         paused = runner._session_state(key).conversation.automatic_turns_paused is True
-        users = [e for e in active if paused or not is_system_event(runner, e)]
+        # One person predicate with the pick (R5): an absorbed wake is held with the people.
+        users = [e for e in active if paused or is_person_item(runner, e)]
         if users:
             held_store = runner._session_state(key).conversation.held_queue
             before = len(held_store)
             held_store.extend(users)
-            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and is_system_event(runner, e)]):
+            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and not is_person_item(runner, e)]):
                 del held_store[before:]
                 return before
             logger.info("queue_mgmt op=hold session=%s moved=%d held=%d", key, len(users), len(held_store))
@@ -272,10 +273,10 @@ async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) ->
     if not _unpark(runner, key, event):
         return True  # a /queue verb removed or rewrote it meanwhile; that verb owns it now
     state = runner._session_state(key).conversation
-    wakes = [e for e in state.held_queue if is_system_event(runner, e)]
+    wakes = [e for e in state.held_queue if not is_person_item(runner, e)]
     if wakes and not rewrite_active(runner, key, adapter, active_items(runner, key, adapter) + wakes):
         raise RuntimeError("Cannot resume held notifications: adapter queue unavailable")
-    state.held_queue[:] = [e for e in state.held_queue if not is_system_event(runner, e)]
+    state.held_queue[:] = [e for e in state.held_queue if is_person_item(runner, e)]
     log_items(runner, "resume_wake", key, wakes, with_preview=False)
     state.automatic_turns_paused = False
     return False
@@ -301,7 +302,7 @@ def mark_inflight(runner: Any, key: str, event: Any) -> None:
     sets it, None or a system event clears it. Nothing is written on the event. Never raises."""
     try:
         state = runner._session_state(key).conversation
-        state.inflight_followup = event if event is not None and not is_system_event(runner, event) else None
+        state.inflight_followup = event if event is not None and is_person_item(runner, event) else None
     except Exception:
         logger.debug("queue_mgmt inflight mark failed for %s", key, exc_info=True)
 
@@ -310,7 +311,7 @@ def claim_inflight(runner: Any, key: str, event: Any) -> bool:
     """The follow-up turn takes ``event``: True only when the mark IS this event (then cleared). A
     reclaim cleared the mark, so a reclaimed event is refused and never runs twice. System events
     are never marked and always pass."""
-    if is_system_event(runner, event):
+    if not is_person_item(runner, event):
         return True
     state = runner._peek_session_state(key)
     if state is None or getattr(state.conversation, "inflight_followup", None) is not event:
@@ -544,12 +545,15 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     held = held_list(runner, key)
     active = active_items(runner, key, adapter)
     combined = list(held or []) + active
-    system = [e for e in combined if is_system_event(runner, e)]
-    users = [e for e in combined if not is_system_event(runner, e)]
+    # The pick's predicate (R5): an absorbed wake is released in its place among the people.
+    system = [e for e in combined if not is_person_item(runner, e)]
+    users = [e for e in combined if is_person_item(runner, e)]
     if not users and not system:
         return 0
     released = len(users) + len(system)
-    merged = release_mode(runner) == "merged" and len(users) > 1
+    # Merged mode merges only plain person items; with an absorbed wake among them each item keeps its turn.
+    merged = (release_mode(runner) == "merged" and len(users) > 1
+              and not any(is_system_event(runner, e) for e in users))
     originals = list(users)
     if merged:
         users = [merge_user_events(users)]
@@ -569,8 +573,7 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         del held[:]
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
-    log_items(runner, "release", key, [e for e in combined if not is_system_event(runner, e)]
-              + [e for e in combined if is_system_event(runner, e)])
+    log_items(runner, "release", key, originals + system)
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
         for e in originals[1:]:
@@ -589,7 +592,7 @@ def release_on_turn_end(runner: Any, key: str, adapter: Any) -> int:
         state = runner._peek_session_state(key)
         if state is None or state.conversation.automatic_turns_paused is True:
             return 0
-        if not any(not is_system_event(runner, e) for e in state.conversation.held_queue):
+        if not any(is_person_item(runner, e) for e in state.conversation.held_queue):
             return 0
         return restage_held(runner, key, adapter, trigger="turn_end") or 0
     except Exception:
