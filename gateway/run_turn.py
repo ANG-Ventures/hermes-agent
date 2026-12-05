@@ -2661,7 +2661,8 @@ class GatewayTurnMixin:
                 # human turn may be followed by an internal startup-resume on the next process.
                 await self._persist_prompt_pins(session_key, _run_start_session_id)
             event._goal_execution_started = True
-            inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start")
+            inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start",
+                                      entered_at=_msg_start_time)
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
                 session_id=_run_start_session_id, session_key=session_key,
@@ -4286,6 +4287,24 @@ class GatewayTurnMixin:
                                           session_key, adapter=self._delivery_adapter_for(source)),
                                       path="leftover_steer")
 
+    def _leftover_steer_runs_first(self, result: Any, adapter: Any, session_key: str) -> bool:
+        """True when a person's leftover /steer must run before the queued follow-ups (t_1eb0a176).
+
+        A person's steer is accepted only while no person message is queued for the session (a
+        later one is held behind a queued one, ``_has_queued_human_followup``). So a queued person
+        message found here arrived AFTER the leftover was accepted; running the queue head first
+        put the older text behind it (11-28 07:07 straddle). Leave the queue untouched and let the
+        leftover be the next turn; the next drain takes the head. Interrupts, internal leftovers, a
+        leftover that looks like a /command (the guards below may discard it, which would strand the
+        queue) and a draining process keep the old order."""
+        steer = result.get("pending_steer") if isinstance(result, dict) else None
+        return bool(
+            isinstance(steer, str) and steer.strip() and not steer.strip().startswith("/")
+            and not result.get("_pending_steer_internal") and not result.get("interrupted")
+            and not getattr(self, "_draining", False)
+            and self._has_queued_human_followup(session_key, adapter)
+        )
+
     async def _run_agent_drain_pending(
         self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str],
         session_id: Optional[str] = None,
@@ -4298,7 +4317,7 @@ class GatewayTurnMixin:
         )
         pending_event = None
         pending = None
-        if result and adapter and session_key:
+        if result and adapter and session_key and not self._leftover_steer_runs_first(result, adapter, session_key):
             pending_event = _dequeue_pending_event(adapter, session_key)
             # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
             # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
