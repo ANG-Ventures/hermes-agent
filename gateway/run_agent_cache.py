@@ -696,10 +696,13 @@ class GatewayAgentCacheMixin:
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
         _unread_steer = None
-        if str(invalidation_reason or "").startswith("stop_command") and running_agent is not None:
+        _holds_queue = (str(invalidation_reason or "").startswith("stop_command")
+                        or invalidation_reason == "queue_run")
+        if _holds_queue and running_agent is not None:
             # Owner's ruling (Discord 1578843603524919358): /stop holds a person's unread steer instead
             # of dropping it. Taken BEFORE the interrupt: the stopped turn's hard cancel then finds an
-            # empty buffer, and the agent can never also deliver it.
+            # empty buffer, and the agent can never also deliver it. A busy /queue run holds everything
+            # first too (then releases the held store in order), so it takes the steer the same way (R3).
             try:
                 from gateway.run_busy import take_unread_person_steer
                 _unread_steer = take_unread_person_steer(running_agent)

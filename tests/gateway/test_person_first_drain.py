@@ -610,6 +610,22 @@ async def test_stop_held_steer_carries_the_turn_channel_prompt_and_survives_the_
         held.text, "m-r", "Reply in French", held.metadata)
 
 
+@pytest.mark.asyncio
+async def test_c_busy_queue_run_holds_then_releases_an_unread_steer_in_its_place(stop_rig):
+    """(C) /queue run while busy = interrupt (hold everything) then release. An unread person steer is
+    part of everything: released in its place (A before it), once; the agent cannot also run it."""
+    from agent.turn_recovery import abort_turn_on_interrupt
+    runner, adapter, agent = stop_rig
+    await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    buffered = agent._pending_steer
+    await qm.release(runner, SK, _source(), adapter, busy=True)
+    abort_turn_on_interrupt(agent, [], None, 1, abort_message="stopped", interrupt_text="stopped")
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == ["A", buffered]
+    assert qm.held_list(runner, SK) == []
+    assert agent._pending_steer is None and agent._drain_pending_steer() is None
+
+
 def _absorbed(text: str) -> MessageEvent:
     wake = _wake(text)
     wake._absorbed_person_input = True
