@@ -345,14 +345,14 @@ class GatewayBusySessionMixin:
         items = queue_mgmt.active_items(self, session_key, adapter)
         if len(items) < 2:
             return False
-        system = [queue_mgmt.is_system_event(self, e) for e in items]
-        ordered = [e for e, s in zip(items, system) if not s] + [e for e, s in zip(items, system) if s]
+        ordered = queue_mgmt.person_first(self, items)
         if all(a is b for a, b in zip(ordered, items)):
             return False
         if not queue_mgmt.rewrite_active(self, session_key, adapter, ordered, arm=None):
             return False
+        internal = sum(1 for e in ordered if not queue_mgmt.is_person_item(self, e))
         logger.info("Person messages moved ahead of internal wakes in queue for session %s (%d person, %d internal)",
-                    session_key, system.count(False), system.count(True))
+                    session_key, len(items) - internal, internal)
         return True
 
     def _promote_queued_event(
@@ -404,7 +404,8 @@ class GatewayBusySessionMixin:
             "is still queued, so this one queues behind it to keep arrival order", verb, session_key,
         )
 
-    def _rescue_orphaned_overflow(self, session_key: str, adapter: Any) -> Optional["MessageEvent"]:
+    def _rescue_orphaned_overflow(self, session_key: str, adapter: Any,
+                                  incoming: Any = None) -> Optional["MessageEvent"]:
         """Pop the oldest orphaned FIFO overflow event for an idle session (None if nothing to rescue).
 
         ``queued_events`` drains only at the post-turn promotion site; a busy window ending without
@@ -422,6 +423,17 @@ class GatewayBusySessionMixin:
             pending_slot = getattr(adapter, "_pending_messages", None)
             if not isinstance(pending_slot, dict) or pending_slot.get(session_key):
                 return None  # slot occupied (busy) or no slot storage — promotion owns this
+            # Person messages before internal wakes (Ace 2026-12-05, t_1eb0a176). The adapter's own
+            # slot pops (late arrival, back-off retry, the /stop and /new tail) hand a person's message
+            # here with the internal items it was sorted ahead of still in overflow; rescuing the
+            # oldest of those would run an internal wake first. A person's incoming message runs now
+            # unless an older person message is orphaned; the post-turn drain promotes the rest.
+            from gateway import queue_mgmt
+            self._person_items_first(session_key, adapter)
+            overflow = self._overflow_queue(session_key)
+            if (incoming is not None and overflow and queue_mgmt.is_person_item(self, incoming)
+                    and not queue_mgmt.is_person_item(self, overflow[0])):
+                return None
             head = overflow.pop(0)
             # Keep the slot occupied so the drain promotes in order and a mid-chain arrival routes
             # to overflow instead of jumping the queue (same invariant as _promote_queued_event).

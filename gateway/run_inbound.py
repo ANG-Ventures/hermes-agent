@@ -1533,7 +1533,7 @@ class GatewayInboundMixin:
                 # it as orphaned ran item 2 ahead of item 1 (live E2E 2026-10-13 01:45, follow-up D1).
                 event._queue_released = False
                 return event, source, is_internal
-            _rescued = self._rescue_orphaned_overflow(_quick_key, _orphan_adapter)
+            _rescued = self._rescue_orphaned_overflow(_quick_key, _orphan_adapter, incoming=event)
             if _rescued is None:
                 return event, source, is_internal
             # Into the slot when the chain was a single orphan (post-turn drain picks it up),

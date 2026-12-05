@@ -49,6 +49,22 @@ def is_system_event(runner: Any, event: Any) -> bool:
     return bool(getattr(event, "internal", False)) or runner._is_goal_continuation_event(event)
 
 
+def person_first(runner: Any, items: List[Any]) -> List[Any]:
+    """Person messages ahead of internal items, each group in its own order (stable).
+
+    Ace's ruling (Discord 1578762217061490730, 2026-12-05): a person's queued messages run before
+    internal wake-ups (t_1eb0a176). An internal item that absorbed a person's message (the busy
+    text debounce or a photo merge into the head slot, ``merge_pending_message_event``) counts as a
+    person item: moving a later person message ahead of it would run the older text second."""
+    person = [is_person_item(runner, e) for e in items]
+    return [e for e, p in zip(items, person) if p] + [e for e, p in zip(items, person) if not p]
+
+
+def is_person_item(runner: Any, event: Any) -> bool:
+    """A person's message, or an internal item that absorbed one (see ``person_first``)."""
+    return not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
+
+
 def preview(event: Any) -> str:
     text = " ".join(str(getattr(event, "text", "") or "").split())
     tag = ""
@@ -456,8 +472,10 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     (spec D16/I9: single door); this function never starts a task. None = no slot storage.
 
     Under ``display.queue_release_mode: merged`` every released user item becomes ONE event (one
-    turn, one answer); system events keep their own turns ahead of it. The armed head carries
-    ``_queue_released`` so the inbound FIFO rescue never reorders the rest ahead of it (D1)."""
+    turn, one answer); system events keep their own turns, behind the user items (Ace's ruling
+    2026-12-05, t_1eb0a176: person messages run before internal wake-ups; they used to go ahead).
+    The armed head carries ``_queue_released`` so the inbound FIFO rescue never reorders the rest
+    ahead of it (D1)."""
     held = held_list(runner, key)
     active = active_items(runner, key, adapter)
     combined = list(held or []) + active
@@ -475,7 +493,7 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
             e._queue_released = True
         except Exception:
             pass
-    if not rewrite_active(runner, key, adapter, system + users, arm=True):
+    if not rewrite_active(runner, key, adapter, person_first(runner, system + users), arm=True):
         for e in users:
             try:
                 e._queue_released = False
@@ -486,8 +504,7 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         del held[:]
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
-    log_items(runner, "release", key, [e for e in combined if is_system_event(runner, e)]
-              + [e for e in combined if not is_system_event(runner, e)])
+    log_items(runner, "release", key, person_first(runner, combined))
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
         for e in originals[1:]:
