@@ -208,12 +208,6 @@ def _name(value):
 # getattr: Windows lacks both flags; its os.open takes no dir_fd and cannot open a directory, so the store never
 # reaches an open with the weaker flags there (and every POSIX host has both).
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-#: The fleet root (receipt, provisioning, root_directory) is held by directory fds. Native Windows has none: os.open
-#: refuses a directory (EACCES), takes no dir_fd and has no O_DIRECTORY, so there is no fleet root there
-#: (t_af257407). Those entry points refuse with ENOTSUP before touching the filesystem; the path-based readers
-#: (read_demand, published_unified) still work. Keyed on O_DIRECTORY, which the walk uses unconditionally, not on
-#: os.supports_dir_fd: a wrapped os.open (test harnesses) drops out of that set on POSIX.
-DIR_FDS = hasattr(os, "O_DIRECTORY")
 _NONCE = ".placement-root-generation"
 _ACTIVE_DIRECTORIES: contextvars.ContextVar[tuple] = contextvars.ContextVar("allocation_active_directories", default=())
 #: Per-request stage clock (t_bb190bec). allocd installs a callable for one request: clock(label) charges the time
@@ -265,11 +259,6 @@ def validate_active_directories():
 def _identity(fd):
     st = os.fstat(fd)
     return [st.st_dev, st.st_ino]
-
-
-def _require_dir_fds(what: str) -> None:
-    if not DIR_FDS:
-        raise OSError(errno.ENOTSUP, f"{what} requires directory fds (POSIX); native Windows has no fleet root")
 
 
 class RootRefused(OSError):
@@ -451,7 +440,6 @@ def _open_receipt_parent(path):
 
     Only traversal fds are retained during lookup; no ancestor is read or synced.
     """
-    _require_dir_fds("receipt lookup")
     flags = (getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
              | os.O_DIRECTORY | os.O_NOFOLLOW)
     fd = os.open(path.anchor, flags)
@@ -499,7 +487,6 @@ def provision_root(root, *, anchor, receipt):
     Anchor and external receipt parent are operator-attested already durable directories.
     Re-run with the SAME inputs after interruption; never promote pending from runtime.
     """
-    _require_dir_fds("provision_root")
     root, anchor = _absolute(root), _absolute(anchor)
     receipt = _receipt_path(root, receipt)
     try:
@@ -663,7 +650,6 @@ _RECEIPT_SYNCED: set = set()
 
 @contextlib.contextmanager
 def root_directory(root, relative=Path("."), *, mode=0o755):
-    _require_dir_fds("root_directory")
     root = _absolute(root)
     receipt = _receipt_path(root, canonical=True)
     parts = Path(relative).parts

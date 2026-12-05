@@ -236,6 +236,11 @@ AUTHORIZE_REASONS = ("spent_expired", "auth", "invalid", "queued_behind", "capac
 _RAISED_REASONS = ("spent_expired", "auth", "invalid")
 #: token name of the operator capability that may mark a unit ASAP (mark_asap); the pair token alone never can
 ASAP_OPERATOR = "asap-operator"
+#: t_5950d921: token name of the capability that lets a SHARED consumer (allocd.P0_CAPABILITY_CONSUMERS: test-gate) ask
+#: /admit as class p0; sent as ADMIT_CAPABILITY_HEADER. The consumer token alone never can. Minted only on the Studio
+#: (`allocd.py --mint test-gate-p0`) for the deploy self-test; no pool host or worker root holds it.
+TEST_GATE_P0_CAPABILITY = "test-gate-p0"
+ADMIT_CAPABILITY_HEADER = "X-Admit-Capability"
 
 
 class RootRefused(Refused):
@@ -573,7 +578,7 @@ def publish_demand(workload: str, host: str, waiting: list, verdict: Mapping, *,
 def authorize_start(workload: str, host: str, unit_id: str, *, ttl_s: float = 90,
                     timeout: float = TIMEOUT_S, existing_reservation_id: Optional[str] = None,
                     existing_consumer: Optional[str] = None, local_venue_override: bool = False, root: Optional[Path] = None,
-                    job_class: Optional[str] = None) -> dict:
+                    job_class: Optional[str] = None, capability: Optional[str] = None) -> dict:
     """Consume ONE unit at the actual start boundary. No fallback; retry is idempotent.
 
     Return authorized, reservation_id, until, reused. A wait answer is {authorized: False, reason, detail} with
@@ -583,6 +588,8 @@ def authorize_start(workload: str, host: str, unit_id: str, *, ttl_s: float = 90
     renew/release use consumer=f'{workload}@{host}', with existing lease lifecycle.
     ``job_class``: the measured class the lease is estimated and recorded under (t_7e60c0e7; a class of the workload's
     family, else allocd answers invalid); None = the workload's base class.
+    ``capability``: the TEST_GATE_P0_CAPABILITY token (t_5950d921), sent as ADMIT_CAPABILITY_HEADER: the door ranks
+    this one start as asap; a wrong one is ``auth``.
     """
     identity = f"{workload}@{host}"
     try:
@@ -620,6 +627,8 @@ def authorize_start(workload: str, host: str, unit_id: str, *, ttl_s: float = 90
             raise AuthorizeRefused("auth", "protected existing reservation owner required")
         body.update(existing_reservation_id=existing_reservation_id, existing_consumer=existing_consumer)
         headers["X-Reservation-Authorization"] = f"Bearer {owner_token}"
+    if capability:
+        headers[ADMIT_CAPABILITY_HEADER] = f"Bearer {capability}"
     try:
         code, result = _call("/demand/authorize", body, timeout=timeout, token=tok, headers=headers, root=root)
     except Refused as exc:                 # 400 / 403: schema or identity, never a wait
@@ -863,7 +872,8 @@ def _fallback_admit(consumer: str, *, job_id: str, ttl_s: float, klass: Optional
 def admit(consumer: str, *, job_id: Optional[str] = None, ttl_s: float = 1800.0, klass: Optional[str] = None,
           footprint: Optional[Mapping] = None, job: Optional[Mapping] = None, previous: Optional[str] = None,
           timeout: float = TIMEOUT_S, fallback: bool = True, candidates: Optional[list] = None,
-          unified: bool = False, stale_after_s: Optional[float] = None, root: Optional[Path] = None) -> AdmitResult:
+          unified: bool = False, stale_after_s: Optional[float] = None, root: Optional[Path] = None,
+          capability: Optional[str] = None) -> AdmitResult:
     """Ask allocd for a host; on any liveness fault run the same scorer in-process (``fallback=False`` raises
     Unreachable instead: tests only). ``job`` = placement.Job fields (affinity, continuity, priority, core_class, footprint, profile).
     ``klass`` = "p0" for the reserve-entitled class (main/merge-queue CI, lander), else None.
@@ -871,7 +881,8 @@ def admit(consumer: str, *, job_id: Optional[str] = None, ttl_s: float = 1800.0,
     ``unified`` = ask allocd to run the ONE rule (admit_class) on its own ledger for the booked row; a grant that ran it
     carries ``unified: true`` in its detail (Prism 11efd32500fc). ``stale_after_s`` = the caller's sample freshness.
     Retry a deferred result with ``job_id=result.job_id``: allocd may have committed the timed-out request.
-    Raises ``Refused`` on a terminal answer (4xx, empty/unreadable token file): the fallback never runs for it."""
+    Raises ``Refused`` on a terminal answer (4xx, empty/unreadable token file): the fallback never runs for it.
+    ``capability`` = the TEST_GATE_P0_CAPABILITY token, sent as ADMIT_CAPABILITY_HEADER (t_5950d921)."""
     t0 = time.monotonic()
     tok = _token(consumer, root=root)                 # FIRST: an unreadable token refuses even with the router off
     job_id = job_id or f"anon-{uuid.uuid4().hex[:12]}"
@@ -886,7 +897,8 @@ def admit(consumer: str, *, job_id: Optional[str] = None, ttl_s: float = 1800.0,
     try:
         if (_fleet_root(root=root) / ROUTER_OFF_REL).exists():
             raise Unreachable("router-off file present")
-        code, out = _call("/admit", body, timeout=timeout, token=tok, root=root)
+        code, out = _call("/admit", body, timeout=timeout, token=tok, root=root,
+                          headers={ADMIT_CAPABILITY_HEADER: f"Bearer {capability}"} if capability else None)
         if code == 200 and isinstance(out, dict) and out.get("host") and out.get("reservation_id"):
             rid = out["reservation_id"]          # both non-empty (Prism 5f29877ec7ef): a 200 missing either is garbled
             _OWNER[_state_key(rid, root)] = consumer
