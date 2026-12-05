@@ -21,7 +21,8 @@ from typing import Optional
 
 # Same line shape as hermes-home operator_read.FLAG (leading markup allowed, line-anchored).
 REQUIRED_RE = re.compile(r"(?im)^\W*operator-read:\s*required\b")
-NOT_NEEDED_RE = re.compile(r"(?im)^\W*operator-read:\s*not-needed[ \t]*(?:--|\u2014)[ \t]*\S")
+# The reason needs a letter or digit on the same line: closing markup (``--**``) or ``_`` is not a reason.
+NOT_NEEDED_RE = re.compile(r"(?im)^\W*operator-read:\s*not-needed[ \t]*(?:--|\u2014)[^\n]*?[^\W_]")
 FORMS = "'operator-read: required' or 'operator-read: not-needed -- <reason>'"
 
 

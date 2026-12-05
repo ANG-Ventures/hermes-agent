@@ -69,7 +69,8 @@ def _ids():
         return [t.id for t in kb.list_tasks(conn)]
 
 
-@pytest.mark.parametrize("body", [REQUIRED, NOT_NEEDED, "x\n- **operator-read: required**\n"])
+@pytest.mark.parametrize("body", [REQUIRED, NOT_NEEDED, "x\n- **operator-read: required**\n",
+                                  "x\n- **operator-read: not-needed -- docs only**\n"])
 def test_operator_worker_create_with_one_line_is_accepted(operator, body):
     assert _create(body, "daedalus") == 0
     assert len(_ids()) == 1
@@ -80,6 +81,8 @@ def test_operator_worker_create_with_one_line_is_accepted(operator, body):
     BOTH,
     "x\noperator-read: not-needed\n",          # a reason is required
     "x\noperator-read: not-needed --  \n",
+    "x\n- **operator-read: not-needed --**\n",  # closing markup is not a reason (Prism 158547a3fd70)
+    "x\noperator-read: not-needed -- _\n",
     "x\nsee operator-read: required mid-sentence\n",  # not a line: the landing rule would not read it either
 ])
 def test_operator_worker_create_without_exactly_one_line_is_refused(operator, body, capsys):
