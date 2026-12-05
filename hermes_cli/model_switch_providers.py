@@ -312,7 +312,11 @@ def _iter_builtin_candidates(models_dev_data: dict, excluded: set, seen: set, g=
             continue
         pdata = models_dev_data.get(mdev_id)
         if not isinstance(pdata, dict):
-            continue
+            # Cold models.dev cache: keep registry-known providers, else the overlay lap claims
+            # the slug under its OAuth twin (xai -> xai-oauth) (Prism 7eb6be1ccbd3, t_61c97038).
+            if models_dev_data or hermes_id not in PROVIDER_REGISTRY:
+                continue
+            pdata = {}
         pconfig = PROVIDER_REGISTRY.get(hermes_id)
         if (pconfig and pconfig.auth_type != "api_key") or not is_runtime_provider_routable(hermes_id):
             continue

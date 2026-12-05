@@ -628,3 +628,32 @@ def test_model_options_cold_models_dev_real_listing_never_fetches_on_the_request
                 thread.join(timeout=10)
     # The cold registry is warmed off the request thread.
     assert fetch_threads and request_thread.name not in fetch_threads, fetch_threads
+
+
+def test_cold_models_dev_listing_keeps_api_key_provider_identity(monkeypatch, tmp_path):
+    """Cold models.dev cache on the read path (Prism 7eb6be1ccbd3 on #686): section 1 yielded no
+    candidates, so the overlay lap inverted the many-to-one models.dev map (xai, xai-oauth -> xai)
+    and emitted ``xai-oauth`` for a plain ``XAI_API_KEY``. The api-key row must stay ``xai``."""
+    from agent import models_dev as mdev
+    from hermes_cli.model_switch import list_authenticated_providers
+
+    def unreachable(**_kwargs):
+        raise OSError("models.dev unreachable (test seam)")
+
+    monkeypatch.setattr(mdev, "_fetch_models_dev_from_network", unreachable)
+    monkeypatch.setattr(mdev, "_start_background_refresh_models_dev", lambda *a, **kw: None)
+    monkeypatch.setattr(mdev, "_get_cache_path", lambda: tmp_path / "models_dev_cache.json")
+    monkeypatch.setattr(mdev, "_get_etag_path", lambda: tmp_path / "models_dev_cache.etag")
+    monkeypatch.setattr(mdev, "_models_dev_cache", {})
+    monkeypatch.setattr(mdev, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(mdev, "_models_dev_retry_after", 0)
+    for var in ("OPENROUTER_API_KEY", "XAI_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-key")
+
+    rows = list_authenticated_providers(current_provider="xai", non_blocking_catalogs=True)
+    slugs = {r["slug"] for r in rows}
+    assert "xai" in slugs, slugs
+    assert "xai-oauth" not in slugs, slugs
+    current = [r["slug"] for r in rows if r.get("is_current")]
+    assert current == ["xai"], current
