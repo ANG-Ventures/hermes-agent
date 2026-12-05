@@ -1571,6 +1571,11 @@ def _window_cause(row: Mapping[str, Any], t: str) -> Optional[str]:
 
 def _cause_phrase(row: Mapping[str, Any]) -> str:
     cls = row.get("trigger_class") or "unclassified"
+    if cls == "unclassified" and row.get("display_reason") == "content_policy_blocked":
+        # The caller's display class (Codex safety text, error_classifier
+        # ``display_reason``) names what the ledger could not: rider and label
+        # agree; routing still uses trigger_class (t_b163e2e6).
+        cls = "refusal"
     if cls == INVALID_RESPONSE_CLASS:
         return invalid_response_cause(row)
     if cls == LANE_INCAPABLE_CLASS and not _bridge_code(row):
@@ -2170,7 +2175,6 @@ FABLE_CAP_HEAD = "Fable weekly cap"
 
 # FailoverReasons whose head label is read off the HTTP status / exception alone
 # ("provider overloaded" for any 503): a cause claim only the ledger class can back.
-CODEX_SAFETY_TEXT = "this request was blocked by our safety systems"
 _STATUS_CAUSE_REASONS = frozenset({"overloaded", "server_error", "pool_stalled",
                                    "session_busy", "pool_pressure", "timeout"})
 
@@ -2215,10 +2219,7 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
             return entry.cause
     if (cls in (None, "unclassified") and cause == UNCLASSIFIED_CAUSE
             and row.get("reason") in _STATUS_CAUSE_REASONS
-            and (row.get("err_head") or row.get("http_status") is not None)
-            # The Codex safety 500 keeps its display label (error_classifier
-            # ``display_reason``): that text is a classification.
-            and CODEX_SAFETY_TEXT not in str(row.get("err_head") or "").lower()):
+            and (row.get("err_head") or row.get("http_status") is not None)):
         # The ledger read the error and could not class it, so a status-derived
         # capacity/connection label ("provider overloaded" for any 503) is a
         # claim nothing backs: label and detail come from the one class

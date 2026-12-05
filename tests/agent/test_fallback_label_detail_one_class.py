@@ -175,9 +175,58 @@ def test_pin_quota_episode_returns_after_cooldown(cls):
         {"return_branch": fp.PIN_COOLDOWN_BRANCH, "trigger_class": cls})
 
 
-def test_codex_safety_500_keeps_its_display_label():
-    # 3379550860e8: the safety text is a classification (error_classifier.display_reason).
+# ── Prism round 2 on #697 (dfe854f8a1f9) ─────────────────────────────────────
+
+SAFETY_MESSAGE = ("This request was blocked by our safety systems. "
+                  "Reason: Potentially unintended activity.")
+
+
+def _safety_error(status, body):
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://example.test/responses")
+    return openai.APIStatusError(
+        SAFETY_MESSAGE, response=httpx.Response(status, request=request), body=body)
+
+
+@pytest.mark.parametrize("status", [400, 500])
+@pytest.mark.parametrize("body", [None, {"error": {"message": SAFETY_MESSAGE}}],
+                         ids=["no-body", "json-body"])
+def test_codex_safety_label_and_detail_share_the_display_class(_home, monkeypatch, status, body):
+    # The real path: classify_api_error -> stash -> try_activate_fallback with the
+    # classifier's display_reason, as turn_api_error / turn_recovery call it.
+    from agent.chat_completion_helpers import try_activate_fallback
+    from agent.error_classifier import classify_api_error
+    from tests.agent.test_fallback_dead_letter_cause import _alr_agent
+    from tests.agent.test_fallback_events_ledger import _patch_resolver
+
+    _patch_resolver(monkeypatch)
+    err = _safety_error(status, body)
+    classified = classify_api_error(err, provider="openai-codex")
+    a = _alr_agent()
+    a._fallback_chain = [{"provider": "claude-dtlr", "model": "claude-opus-5-5"}]
+    a.fallback_model = list(a._fallback_chain)
+    fbe.stash_api_error(a, err, status)
+    assert try_activate_fallback(a, reason=classified.reason,
+                                 display_reason=classified.display_reason) is True
+    row = _rows(_home)[0]
+    text = row["notice_text"]
+    label, detail = _label_detail(text)
+    assert label == "safety refusal", text
+    assert "unclassified" not in text, text
+    a_cls, b_cls = _cls(label, detail)
+    assert a_cls == b_cls == "content", (a_cls, b_cls, text)
+    # Display only: the routing class and reason are the classifier's own.
+    assert row["reason"] == classified.reason.value, row
+    assert row["trigger_class"] == "unclassified", row
+
+
+def test_display_class_never_reaches_the_policy_class():
     row = {"trigger_class": "unclassified", "class_source": "text", "reason": "server_error",
-           "http_status": 500,
-           "err_head": "Error code: 500 - This request was blocked by our safety systems."}
+           "http_status": 500, "display_reason": "content_policy_blocked"}
+    assert fp._cause_phrase(row) == "content policy refusal"
     assert fp.head_label_override(row) is None
+    # Without the display class the same row is an unclassified error, label and detail.
+    del row["display_reason"]
+    assert fp.head_label_override(row) == fp.UNCLASSIFIED_CAUSE
