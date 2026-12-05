@@ -72,6 +72,11 @@ class FailoverReason(enum.Enum):
     # request is fine and the route frees when that turn ends: one short wait + same-route retry,
     # then fail over. Never a bad request (t_5d79bfea).
     session_busy = "session_busy"
+    # A per-seat pin (claude-alx-N, claude-dtlx-N, claude-btpx-N) was refused by the relay: 503
+    # ``pinned sub unavailable: <why>; a pinned request is never re-routed``. The seat cannot
+    # serve and the relay will not re-route, so a retry only repeats the refusal: fall back on the
+    # first answer and name the pinned seat's reason, never "provider overloaded" (t_d41de21a).
+    pin_refused = "pin_refused"
     overloaded = "overloaded"            # 503/529 — provider overloaded, backoff
     server_error = "server_error"        # 500/502 — internal server error, retry
     timeout = "timeout"                  # Connection/read timeout — rebuild client + retry
@@ -283,6 +288,10 @@ _CLAUDE_CLI_USAGE_CAP_RE = re.compile(
 # Relay deploy-drain token (claude-pool t_826861ab). Matched EXACTLY against the JSON body's
 # ``error`` value, never as a substring of free text.
 RELAY_DRAIN_ERROR = "draining-for-deploy"
+# The relay's pinned-sub refusal (claude-pool ``_PIN_REFUSED_PREFIX``): the reason follows it up
+# to ``;`` (``drain``, ``quota_seat``, ``reserved_by:<card>``, ...).
+PIN_REFUSED_PREFIX = "pinned sub unavailable:"
+_PIN_REFUSED_RE = re.compile(re.escape(PIN_REFUSED_PREFIX) + r"\s*([^;\"'}\n]*)", re.IGNORECASE)
 
 # Usage-limit patterns that need disambiguation (billing OR rate_limit), and
 # the signals that mark such a limit as transient (periodic quota, not billing).
@@ -625,6 +634,7 @@ _V_POOL_EXHAUSTED = _v(_R.pool_exhausted, should_rotate_credential=False, should
 _V_POOL_STALLED = _v(_R.pool_stalled, retryable=False, should_rotate_credential=False, should_fallback=True)
 _V_RELAY_DRAINING = _v(_R.relay_draining, should_rotate_credential=False, should_fallback=True)
 _V_RELAY_DOOR_DOWN = _v(_R.relay_door_down, should_rotate_credential=False, should_fallback=True)
+_V_PIN_REFUSED = _v(_R.pin_refused, retryable=False, should_rotate_credential=False, should_fallback=True)
 _V_SESSION_BUSY = _v(_R.session_busy, should_rotate_credential=False, should_fallback=True)
 _V_ACCOUNT_BLOCKED = _v(_R.account_blocked, retryable=False, should_rotate_credential=False, should_fallback=True)
 _V_EXTRA_USAGE_ONLY = _v(_R.extra_usage_only, retryable=False, should_rotate_credential=False, should_fallback=True)
@@ -1099,6 +1109,13 @@ def _relay_verdict(c: _Ctx) -> Optional[Verdict]:
         # "Prompt is too long" result. Read as transport it replays the same oversized request
         # until the retries run out (Agora 2026-11-07); let the status/text pipeline see it.
         return None
+    if (c.status_code in (None, 503) and relay_class not in ("quota_seat", "quota_model")
+            and (pin_refusal_reason(c.body) is not None
+                 or (c.status_code == 503 and pin_refusal_reason(c.msg) is not None))):
+        # The relay refused the pinned seat and never re-routes it. A v2 lane stamps ``conn``
+        # (retry in place), an un-negotiated one reads as ``overloaded`` (backoff + retry): both
+        # re-sent the same refused pin 2-3 times. A stated quota class keeps its own verdict.
+        return _V_PIN_REFUSED
     verdict = _RELAY_CLASS_VERDICTS.get(relay_class) if relay_class else None
     if verdict is not None:
         return verdict
@@ -1106,6 +1123,24 @@ def _relay_verdict(c: _Ctx) -> Optional[Verdict]:
         # Un-negotiated bytes get the class the relay states for them under error-class-v2.
         return _V_RELAY_POOL_PRESSURE
     return _V_STREAM_PARSE if isinstance(c.error, ProviderStreamParseError) else None
+
+
+def pin_refusal_reason(body: Any) -> Optional[str]:
+    """The relay's stated reason for refusing a pinned seat (``drain``, ``quota_seat``,
+    ``reserved_by:t_x``, ...) when ``body`` is its ``pinned sub unavailable: <why>`` refusal, else
+    None. Accepts the JSON dict, the SDK's bare ``error`` string, or text holding either. ``""`` =
+    the refusal with no reason. Never raises."""
+    try:
+        if isinstance(body, dict):
+            body = body.get("error")
+            if isinstance(body, dict):
+                body = body.get("message")
+        if not isinstance(body, str):
+            return None
+        m = _PIN_REFUSED_RE.search(body)
+        return m.group(1).strip() if m else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _relay_body_error(body: Any) -> str:

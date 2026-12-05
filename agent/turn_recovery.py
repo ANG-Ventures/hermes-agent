@@ -972,6 +972,7 @@ _NONRETRYABLE_LABELS = {
     FailoverReason.ssl_cert_verification: "The provider's security certificate could not be verified",
     # Only reached after the one-shot image shrink ran (recover_after_classification sets the flag first).
     FailoverReason.image_too_large: "Request still exceeded the provider's size limit after shrinking images",
+    FailoverReason.pin_refused: "The relay refused the pinned seat (a pinned request is never re-routed)",
 }
 
 

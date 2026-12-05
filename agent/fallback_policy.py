@@ -1253,6 +1253,40 @@ def door_rider(row: Mapping[str, Any]) -> str:
     return f"lane door {st} ({said}) ({LANE_INCAPABLE_NOT_ANTHROPIC})"
 
 
+# t_d41de21a: the relay refused a per-seat pin (``pinned sub unavailable: <why>``). The head says
+# the pinned seat is unavailable; the tail says why, in words, never naming the seat, the lane or a
+# card (the header already names the route; owner ruling 2026-10-17). A reason not listed here is
+# shown as the relay wrote it.
+PIN_REFUSED_HEAD = "pinned seat unavailable"
+PIN_REFUSAL_PHRASES = {
+    "drain": "drained",
+    "quota_seat": "out of quota",
+    "quota_model": "out of quota",
+    "ineligible": "not eligible",
+    "unknown_sub": "not in the pool",
+}
+
+
+def pin_refusal_head(row: Mapping[str, Any]) -> Optional[str]:
+    """``pinned seat unavailable`` for a row the relay refused as a pinned seat, else None."""
+    return PIN_REFUSED_HEAD if isinstance(row.get("pin_refusal"), str) else None
+
+
+def pin_refusal_rider(row: Mapping[str, Any]) -> str:
+    """``pinned seat drained`` / ``pinned seat reserved`` / ...; an unknown reason verbatim
+    (bounded): ``pinned seat unavailable: <why>``."""
+    from agent.fallback_cause import _bounded
+
+    why = str(row.get("pin_refusal") or "").strip()
+    key = why.lower()
+    if key.startswith("reserved_by:"):
+        return "pinned seat reserved"
+    phrase = PIN_REFUSAL_PHRASES.get(key)
+    if phrase:
+        return f"pinned seat {phrase}"
+    return f"{PIN_REFUSED_HEAD}: {_bounded(why, 60)}" if why else PIN_REFUSED_HEAD
+
+
 def _lane_incapable_cause(row: Mapping[str, Any]) -> str:
     """``lane cannot serve tools`` / ``... images`` from the body's machine code
     (``row["lane_code"]``); the generic shape wording without one."""
@@ -1882,6 +1916,8 @@ def _cause_body(row: Mapping[str, Any], seat_names: bool,
     if door_head(row):
         # The lane door stated its own cause (t_ee435256): never "cause not stated".
         return f"{prefix}{door_rider(row)}, {window}", ()
+    if pin_refusal_head(row):
+        return f"{prefix}{pin_refusal_rider(row)}, {window}", ()
     if row.get("trigger_class") == NO_FIRST_BYTE_BUDGET_CLASS:
         return f"{prefix}{_budget_cut_body(row, seat_names)}, {window}", ()
     _fl = row.get("floor") if isinstance(row.get("floor"), Mapping) else {}
@@ -2166,6 +2202,9 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     door = door_head(row)
     if door:
         return door
+    pin = pin_refusal_head(row)
+    if pin:
+        return pin
     relay_sourced = (row.get("class_source") in ("relay_header", "relay_stream", "relay_probe")
                      or bool(row.get("relay_synthetic")))
     cause = _cause_phrase(row)

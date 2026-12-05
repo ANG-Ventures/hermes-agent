@@ -1696,6 +1696,15 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
         door = front_hop_cause(headers, body)
         if door is not None and "door_cause" not in row:
             row["door_cause"] = door
+        # t_d41de21a: the relay refused the pinned seat and said why (notice only, not a
+        # ledger column): the banner names that reason, not "provider overloaded".
+        from agent.error_classifier import pin_refusal_reason
+
+        pin_why = pin_refusal_reason(body)
+        if pin_why is None and status == 503:
+            pin_why = pin_refusal_reason(text)
+        if pin_why is not None and status in (None, 503) and "pin_refusal" not in row:
+            row["pin_refusal"] = pin_why
         elig = pool_eligible(headers)
         if elig is not None and "pool_eligible" not in row:
             row["pool_eligible"] = elig
