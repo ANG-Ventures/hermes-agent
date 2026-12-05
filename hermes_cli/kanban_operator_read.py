@@ -22,8 +22,16 @@ from typing import Optional
 # Same line shape as hermes-home operator_read.FLAG (leading markup allowed, line-anchored).
 REQUIRED_RE = re.compile(r"(?im)^\W*operator-read:\s*required\b")
 # The reason needs a letter or digit on the same line: closing markup (``--**``) or ``_`` is not a reason.
-NOT_NEEDED_RE = re.compile(r"(?im)^\W*operator-read:\s*not-needed[ \t]*(?:--|\u2014)[^\n]*?[^\W_]")
+NOT_NEEDED_RE = re.compile(r"(?im)^\W*operator-read:\s*not-needed[ \t]*(?:--|\u2014)(?P<reason>[^\n]*)$")
+_REASON_CHAR_RE = re.compile(r"[^\W_]")
+# The refusal message's own placeholder, pasted as is, is not a reason either.
+PLACEHOLDER = "<reason>"
 FORMS = "'operator-read: required' or 'operator-read: not-needed -- <reason>'"
+
+
+def _is_reason(text: str) -> bool:
+    """A reason holds a letter or digit and is not the ``<reason>`` placeholder."""
+    return bool(_REASON_CHAR_RE.search(text)) and PLACEHOLDER not in text.casefold()
 
 
 def applies(assignee: Optional[str], created_by: Optional[str]) -> bool:
@@ -31,8 +39,7 @@ def applies(assignee: Optional[str], created_by: Optional[str]) -> bool:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_parser import HUMAN_CREATED_BY
 
-    who = (assignee or "").strip().lower()
-    if not who or who == "human" or who.startswith("human:"):
+    if not (assignee or "").strip() or kb.is_human_reviewer(assignee):
         return False
     if (created_by or HUMAN_CREATED_BY) != HUMAN_CREATED_BY:
         return False
@@ -46,7 +53,7 @@ def refusal(body: Optional[str], assignee: Optional[str], created_by: Optional[s
     if not applies(assignee, created_by):
         return None
     required = bool(REQUIRED_RE.search(body or ""))
-    not_needed = bool(NOT_NEEDED_RE.search(body or ""))
+    not_needed = any(_is_reason(m.group("reason")) for m in NOT_NEEDED_RE.finditer(body or ""))
     if required != not_needed:
         return None
     what = "carries both" if required else "carries neither"

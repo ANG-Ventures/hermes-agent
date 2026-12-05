@@ -83,6 +83,10 @@ def test_operator_worker_create_with_one_line_is_accepted(operator, body):
     "x\noperator-read: not-needed --  \n",
     "x\n- **operator-read: not-needed --**\n",  # closing markup is not a reason (Prism 158547a3fd70)
     "x\noperator-read: not-needed -- _\n",
+    "x\noperator-read: not-needed --`\n",
+    "x\noperator-read: not-needed ---\n",
+    "x\noperator-read: not-needed -- .\n",
+    "x\noperator-read: not-needed -- <reason>\n",  # the refusal message's placeholder, pasted as is
     "x\nsee operator-read: required mid-sentence\n",  # not a line: the landing rule would not read it either
 ])
 def test_operator_worker_create_without_exactly_one_line_is_refused(operator, body, capsys):
