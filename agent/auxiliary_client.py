@@ -2290,19 +2290,35 @@ def _endpoint_speaks_anthropic_messages(base_url: str) -> bool:
 _REWRAP_NEVER_CARRY = frozenset({"authorization", "x-api-key"})
 
 
-def _headers_lost_by_rewrap(client_obj: Any, real_client: Any) -> Dict[str, str]:
-    """Headers the OpenAI client was built with that the rebuilt Anthropic client lacks.
+def _origin(url: Any) -> Optional[Tuple[str, str, int]]:
+    """(scheme, host, port) of a client base URL; None when it cannot be read."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(str(url or ""))
+        scheme, host = (parts.scheme or "").lower(), (parts.hostname or "").lower()
+        port = parts.port or {"http": 80, "https": 443}.get(scheme)
+    except ValueError:
+        return None
+    return (scheme, host, port) if scheme and host and port else None
 
-    The OpenAI client carries the provider profile's ``default_headers`` (a relay pin's
-    ``x-hermes-pin-sub``, a mode header); ``build_anthropic_client`` never sees them, so the
-    rewrap dropped them and a pinned aux call reached the relay unpinned (t_29c22379).
-    Additive only: a header the Anthropic builder set wins, and credentials never move."""
+
+def _headers_lost_by_rewrap(client_obj: Any, real_client: Any) -> Dict[str, str]:
+    """Hermes relay headers (``x-hermes-*``: the pin ``x-hermes-pin-sub``, mode headers) the
+    OpenAI client was built with that the rebuilt Anthropic client lacks (t_29c22379).
+
+    Carried only when the rebuilt client goes to the same scheme, host and port as the client it
+    replaces; any other header (a provider's ``extra_headers`` such as an access secret) is dropped
+    as before, so nothing provider-scoped can reach an override host. Credentials never move."""
     src = getattr(client_obj, "_custom_headers", None)
     if not isinstance(src, dict) or not src:
         return {}
+    src_origin = _origin(getattr(client_obj, "base_url", None))
+    if src_origin is None or src_origin != _origin(getattr(real_client, "base_url", None)):
+        return {}
     have = {str(k).lower() for k in (getattr(real_client, "_custom_headers", None) or {})}
     return {k: v for k, v in src.items()
-            if isinstance(v, str) and str(k).lower() not in have
+            if isinstance(v, str) and str(k).lower().startswith("x-hermes-")
+            and str(k).lower() not in have
             and str(k).lower() not in _REWRAP_NEVER_CARRY}
 
 
