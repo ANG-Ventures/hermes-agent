@@ -111,7 +111,8 @@ def fleet(tmp_path, monkeypatch):
     except ImportError:  # POSIX-only module (fcntl/pwd): no placement root to provision on native Windows
         pass
     else:
-        demand._receipt_path(root.absolute())
+        if demand.DIR_FDS:  # native Windows has no directory fds, so no fleet root (provision_root refuses)
+            demand._receipt_path(root.absolute())
     # The orphan sweep walks the HOST process table and realpath()s every init-parented process's cwd, which reads
     # the real hermes home; this file tests the door, not the sweep.
     monkeypatch.setattr(kb, "sweep_terminal_workspace_orphans", lambda conn, **kw: {})
