@@ -5262,10 +5262,11 @@ class GatewayTurnMixin:
                 logger.info("PHASE=stale_drain_skipped session=%s gen=%s", session_key, turn_ctx.run_generation)
                 pending_event, pending = None, None
                 from gateway import queue_mgmt
-                queue_mgmt.clear_steer_place(self, session_key, adapter)   # a drain that did not run
                 if turn_ctx.leftover_steer is not None:
-                    # Still marked: no invalidation reclaimed it (superseded). Held, not dropped (R3).
+                    # Still marked: no invalidation reclaimed it (superseded). Held, not dropped (R3), at
+                    # its recorded place: reclaim BEFORE the place markers are cleared (#698 F5).
                     queue_mgmt.reclaim_inflight(self, session_key, only=turn_ctx.leftover_steer)
+                queue_mgmt.clear_steer_place(self, session_key, adapter)   # a drain that did not run
             else:
                 if isinstance(result, dict):
                     if (result.get("completed") is True and not result.get("partial")
