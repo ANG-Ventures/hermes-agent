@@ -673,7 +673,7 @@ def note_reset_drop(runner: Any, key: str, count: int) -> None:
 
 
 def note_user_reset(runner: Any, key: str) -> None:
-    """Record the run generation at a user reset (/new, /reset, /resume). Never raises."""
+    """Record the run generation at a user reset (/new, /reset, /resume). Fails open (logs a warning)."""
     try:
         state = runner._peek_session_state(key)
         if state is not None:
@@ -684,7 +684,7 @@ def note_user_reset(runner: Any, key: str) -> None:
 
 def reset_since_turn_start(runner: Any, key: Optional[str], generation: Optional[int]) -> bool:
     """True when a user reset happened after the turn of ``generation`` started: its leftover steer
-    belongs to the old conversation and is dropped, never carried into the new one (#698 F2)."""
+    belongs to the old conversation and is dropped with it, not carried into the new one (#698 F2)."""
     recorded = runner.__dict__.get("_user_reset_generation", {}).get(key) if key else None
     return recorded is not None and generation is not None and int(generation) <= recorded
 
