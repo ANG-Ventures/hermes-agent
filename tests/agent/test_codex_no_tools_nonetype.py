@@ -94,10 +94,13 @@ def test_build_kwargs_keeps_required_codex_fields_without_tools(transport, codex
     kwargs = _build_kwargs_no_tools(transport, codex_messages)
 
     assert kwargs["model"] == "gpt-5.5"
-    assert kwargs["instructions"] == "You are Hermes."
+    from agent.transports.codex import _CODEX_INSTRUCTIONS_STUB
+
+    assert kwargs["instructions"] == _CODEX_INSTRUCTIONS_STUB  # system prompt rides input[0] (t_cc446f44)
     assert kwargs["store"] is False
     assert isinstance(kwargs["input"], list)
-    assert kwargs["input"] and kwargs["input"][0]["role"] == "user"
+    assert [item["role"] for item in kwargs["input"]] == ["developer", "user"]
+    assert kwargs["input"][0]["content"] == [{"type": "input_text", "text": "You are Hermes."}]
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------

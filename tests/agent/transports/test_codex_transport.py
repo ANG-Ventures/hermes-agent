@@ -331,7 +331,34 @@ class TestCodexBuildKwargs:
         ]
         kw = transport.build_kwargs(model="gpt-5.5", messages=messages, tools=[], is_codex_backend=is_codex_backend)
         kw = transport.preflight_kwargs(kw, sanitize_harmony_tokens=is_codex_backend)
-        assert [item["content"] for item in kw["input"]] == [expected_user, expected_assistant, expected_user]
+        conversation = [item for item in kw["input"] if item.get("role") != "developer"]  # codex: system prompt item
+        assert [item["content"] for item in conversation] == [expected_user, expected_assistant, expected_user]
+
+    @pytest.mark.parametrize("is_codex_backend", [True, False], ids=["codex", "other-route"])
+    def test_codex_backend_system_prompt_rides_input_not_instructions(self, transport, is_codex_backend):
+        """t_cc446f44: gpt-6.2 on the ChatGPT Codex backend leaves ``instructions`` out of the cached
+        prefix, so the system prompt goes out as the leading developer message (stable across calls,
+        survives the preflight the real call runs, keeps the content-addressed cache key)."""
+        system = "SYSTEM PROMPT " + "x" * 200
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": "hi"}]
+        tools = [{"type": "function", "function": {"name": "t", "description": "d", "parameters": {"type": "object"}}}]
+        build = lambda msgs: transport.preflight_kwargs(  # noqa: E731
+            transport.build_kwargs(model="gpt-6.2-sol", messages=msgs, tools=tools, session_id="s1",
+                                   is_codex_backend=is_codex_backend),
+            sanitize_harmony_tokens=is_codex_backend,
+        )
+        kw = build(messages)
+        later = build(messages + [{"role": "assistant", "content": "pong"}, {"role": "user", "content": "again"}])
+        from agent.transports.codex import _CODEX_INSTRUCTIONS_STUB, _cache_scope_from_session_id, _content_cache_key
+        assert kw["prompt_cache_key"] == _content_cache_key(
+            system, transport.convert_tools(tools), _cache_scope_from_session_id("s1"))
+        if is_codex_backend:
+            assert kw["instructions"] == later["instructions"] == _CODEX_INSTRUCTIONS_STUB
+            assert kw["input"][0] == {"role": "developer", "content": [{"type": "input_text", "text": system}]}
+            assert later["input"][: len(kw["input"])] == kw["input"]  # call N is a prefix of call N+1
+        else:
+            assert kw["instructions"] == system
+            assert all(item.get("role") != "developer" for item in kw["input"])
 
     @pytest.mark.parametrize("model", [
         "gpt-5.5",

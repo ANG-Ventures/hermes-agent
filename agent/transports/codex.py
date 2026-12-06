@@ -276,6 +276,8 @@ def _alias_wire_tools(
 _UNPROJECTABLE_DISABLE_WARNED: set[str] = set()
 # request_overrides is static config: warn about a dropped prompt_cache_options once, not every turn.
 _PROMPT_CACHE_OPTIONS_DROP_WARNED = False
+# ``instructions`` on the ChatGPT Codex backend once the system prompt rides input[0] (t_cc446f44).
+_CODEX_INSTRUCTIONS_STUB = "Follow the developer message."
 
 
 def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
@@ -723,6 +725,17 @@ class ResponsesApiTransport(ProviderTransport):
             ),
             "store": False,
         }
+        if is_codex_backend and not (kwargs["input"] and kwargs["input"][0].get("type") == "compaction"):
+            # gpt-6.2 on the ChatGPT Codex backend does not cache ``instructions`` as part of the prefix:
+            # every tool-loop call re-read the whole system prompt uncached (openai-codex <5m pairs read
+            # 76% of the prefix vs cliproxy's 99.7% on the same model, t_cc446f44). Send the system prompt
+            # as the leading developer message, as cliproxy does, and keep a constant neutral stub. A
+            # native-compaction checkpoint (opt-in, off fleet-wide) keeps its old shape.
+            kwargs["input"] = [
+                {"role": "developer", "content": [{"type": "input_text", "text": instructions}]},
+                *kwargs["input"],
+            ]
+            kwargs["instructions"] = _CODEX_INSTRUCTIONS_STUB
         # ``tools`` MUST be omitted when empty: the openai SDK iterates it without a None guard.
         if response_tools:
             kwargs["tools"] = response_tools
