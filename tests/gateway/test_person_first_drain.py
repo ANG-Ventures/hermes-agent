@@ -1034,3 +1034,21 @@ def test_99915b407188_a_failed_claim_of_a_person_item_logs_a_warning_with_sessio
     lines = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any(SK in m and "qY" in m and "held=no" in m for m in lines), lines
 
+
+def test_58340bd36fef_stop_holds_a_prioritized_absorbed_wake_taken_from_flight_and_it_runs_once(rig):
+    """58340bd36fef / 498b8685ebd2: slot = pure wake W, overflow = a wake that absorbed person text. The
+    selection takes the absorbed wake first and the drain marks it in flight; /stop's reclaim puts it in
+    held (not lost), and the follow-up's claim is then refused (it does not also run)."""
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    absorbed = _absorbed("[wake] w\n\nplease check")
+    assert qm.rewrite_active(runner, SK, adapter, [_wake("plain wake"), absorbed])
+    picked = runner._select_and_dequeue(SK, adapter)
+    assert picked is absorbed
+    qm.mark_inflight(runner, SK, picked)                                    # the drain's mark
+    runner._invalidate_session_run_generation(SK, reason="stop_command")   # /stop's reclaim
+    held = qm.held_list(runner, SK)
+    assert len(held) == 1 and held[0] is absorbed
+    assert qm.claim_inflight(runner, SK, absorbed) is False
+
