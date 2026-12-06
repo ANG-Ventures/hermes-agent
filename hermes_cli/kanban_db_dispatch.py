@@ -3218,7 +3218,7 @@ def _host_fault(exc: BaseException) -> Optional[dict]:
     if isinstance(exc, (RestartSafeScopeUnavailable, LocalLedgerUnavailable)):
         return {}
     if isinstance(exc, _kb._kwh.RemoteWorkspaceUnavailable):
-        _kb._kwh.note_board_fault(exc.host, exc.board, str(exc))
+        _kb._kwh.note_board_fault(exc.host, exc.board, str(exc), exc.workspace)
         return {"board_fault": {"host": exc.host, "board": exc.board}}
     # t_62763de9: the ssh to the pool host failed at the transport (mbp-2026 roaming off the LAN, 2026-11-30/12-01).
     # The host is skipped for HOST_FAULT_SECONDS on every board and the card spills on the next tick, uncharged.
@@ -8899,6 +8899,13 @@ def _dispatch_once_locked(
             WorkspaceUnavailable, validate_mount, validate_persisted, validate_target,
         )
         try:
+            # t_345a724f: a scratch path outside the pool board root (t_8a7ca846's August Studio home path) is one no
+            # pool host can mkdir; it re-derives under the root instead of paging the host as a board fault forever.
+            if placed_host is not None and not dry_run and claimed.id not in _carry_rows:
+                _foreign = _kb.foreign_scratch_root(claimed, board)
+                if _foreign is not None and _kb.reset_foreign_scratch_workspace(
+                        conn, claimed, _foreign, host=placed_host.name):
+                    claimed.workspace_path = None
             protected = _kb._validate_workspace_admission(
                 claimed, board=board, conn=conn,
             )

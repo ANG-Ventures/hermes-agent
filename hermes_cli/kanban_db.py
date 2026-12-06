@@ -17858,6 +17858,55 @@ def _reallocate_retired_scratch_workspace(conn, task: Task, retired: Path, reaso
     return True
 
 
+def foreign_scratch_root(task: Task, board: Optional[str] = None) -> Optional[Path]:
+    """The pool board root ``<kanban.workspaces_root>/<board>`` when ``task`` is a scratch card whose persisted path is
+    NOT under it, else None (t_345a724f).
+
+    Every pool host creates a placed card's workspace at the same absolute path under that root, so a scratch path
+    outside it (an August card's Studio home path, ``/Users/<u>/.hermes/kanban/boards/<b>/workspaces/<id>``) is one
+    no pool host can create: every placement failed its ``mkdir`` and paged, uncharged, forever (t_8a7ca846). None
+    with no configured root (a non-fleet install: nothing to compare against)."""
+    from hermes_cli.kanban_workspace_policy import WorkspaceUnavailable, configured_root
+
+    if (task.workspace_kind or "scratch") != "scratch" or not task.workspace_path:
+        return None
+    try:
+        root, _required = configured_root()
+    except WorkspaceUnavailable:
+        return None  # config itself is broken; do not guess
+    if root is None:
+        return None
+    slug = _normalize_board_slug(board) or get_current_board()
+    board_root = root / slug
+    if _lexical_root_anchor(Path(task.workspace_path).expanduser(), board_root) is not None:
+        return None
+    return board_root
+
+
+def reset_foreign_scratch_workspace(conn, task: Task, board_root: Path, *, host: str) -> bool:
+    """Drop a claimed scratch card's persisted path that ``host`` cannot create, so the dispatcher derives
+    ``<board_root>/<id>`` for it (t_345a724f). Fenced to the claimed run; scratch content is disposable."""
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET workspace_path = NULL WHERE id = ? AND workspace_path = ? "
+            "AND status = 'running' AND current_run_id IS ? "
+            "AND COALESCE(workspace_kind, 'scratch') = 'scratch'",
+            (task.id, task.workspace_path, task.current_run_id),
+        )
+        if not cur.rowcount:
+            return False
+        baseline = _reset_survivor_baseline(conn, task.id)
+        _append_event(conn, task.id, "workspace_reset", {
+            "actor": "dispatcher",
+            "reason": "foreign_host_path",
+            "host": host,
+            "board_root": str(board_root),
+            "previous_path": task.workspace_path,
+            "survivor_baseline": baseline,
+        }, run_id=task.current_run_id)
+    return True
+
+
 def _reset_survivor_baseline(conn, task_id: str) -> str:
     """Clear the record-once survivor baseline of a discarded scratch tree.
 
@@ -18181,22 +18230,33 @@ def reset_stranded_workspace(
         hint = " (reclaim it first)" if task.status == "running" else ""
         return False, f"task {task_id} is {task.status!r}; cannot reset its workspace{hint}"
     path = Path(task.workspace_path).expanduser()
-    if os.path.lexists(path):
-        return False, f"task {task_id} workspace {path} still exists; nothing is stranded"
-    try:
-        _validate_workspace_admission(task, board=board, conn=conn, dry_run=True)
-    except WorkspaceUnavailable as exc:
-        refusal = str(exc)
-        if not refusal.startswith("stranded_by_mount_loss:"):
-            return False, (
-                f"task {task_id} is refused as {refusal}; fix the workspace root "
-                "first (a remount may bring the path back)"
-            )
+    # t_345a724f: a path outside the pool board root is one no pool host can create; reset it unless it holds files
+    # here (the dispatcher leaves an empty dir behind on the Studio).
+    foreign = foreign_scratch_root(task, board)
+    if foreign is not None:
+        try:
+            held = os.path.lexists(path) and (path.is_symlink() or not path.is_dir() or any(os.scandir(path)))
+        except OSError:
+            held = True
+        if held:
+            return False, f"task {task_id} workspace {path} holds files; move them off before a reset"
     else:
-        return False, (
-            f"task {task_id} is not stranded: its path is outside every guarded "
-            "root, so the dispatcher recreates it itself"
-        )
+        if os.path.lexists(path):
+            return False, f"task {task_id} workspace {path} still exists; nothing is stranded"
+        try:
+            _validate_workspace_admission(task, board=board, conn=conn, dry_run=True)
+        except WorkspaceUnavailable as exc:
+            refusal = str(exc)
+            if not refusal.startswith("stranded_by_mount_loss:"):
+                return False, (
+                    f"task {task_id} is refused as {refusal}; fix the workspace root "
+                    "first (a remount may bring the path back)"
+                )
+        else:
+            return False, (
+                f"task {task_id} is not stranded: its path is outside every guarded "
+                "root, so the dispatcher recreates it itself"
+            )
     if dry_run:
         return True, None
     with write_txn(conn):
@@ -18210,14 +18270,15 @@ def reset_stranded_workspace(
         baseline = _reset_survivor_baseline(conn, task_id)
         _append_event(conn, task_id, "workspace_reset", {
             "actor": actor,
-            "reason": reason or "stranded_by_mount_loss",
+            "reason": reason or ("foreign_host_path" if foreign is not None else "stranded_by_mount_loss"),
             "previous_path": task.workspace_path,
             "survivor_baseline": baseline,
         })
+    why = (f"is outside the pool board root {foreign}" if foreign is not None
+           else "was lost with its volume (stranded_by_mount_loss)")
     add_comment(
         conn, task_id, actor,
-        f"Workspace reset: {task.workspace_path} was lost with its volume "
-        "(stranded_by_mount_loss). The dispatcher recreates an EMPTY scratch "
+        f"Workspace reset: {task.workspace_path} {why}. The dispatcher recreates an EMPTY scratch "
         "workspace on the next tick; resume from your remote branch/PR.",
     )
     return True, None

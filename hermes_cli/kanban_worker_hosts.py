@@ -80,9 +80,9 @@ class RemoteWorkspaceUnavailable(RuntimeError):
     board mount, a root-owned parent): a HOST fault, never the card's
     (t_9fb4d477). The dispatcher closes the run ``infrastructure: true``."""
 
-    def __init__(self, host: str, board: Optional[str], message: str):
+    def __init__(self, host: str, board: Optional[str], message: str, workspace: Optional[str] = None):
         super().__init__(message)
-        self.host, self.board = host, board
+        self.host, self.board, self.workspace = host, board, workspace
 
 
 class RemoteHostUnreachable(RuntimeError):
@@ -211,7 +211,7 @@ def prepare_remote_workspace(host: PoolHost, workspace: str,
             raise RemoteHostUnreachable(host.name, msg)
         if rc != _BOARD_ROOT_RC or not board:
             raise RuntimeError(msg)  # a card-path fault, or no pool board: not a board fact
-        raise RemoteWorkspaceUnavailable(host.name, board, msg)
+        raise RemoteWorkspaceUnavailable(host.name, board, msg, workspace)
     report = alternates_report(getattr(proc, "stdout", "") or "")
     for line in report:
         _log.warning("kanban: worker host %s: workspace git alternates %s", host.name, line)
@@ -407,9 +407,25 @@ def note_host_unreachable(host: str, why: str) -> None:
                  host, _kwp.HOST_FAULT_SECONDS, why)
 
 
-def note_board_fault(host: str, board: Optional[str], why: str) -> bool:
+def board_root_path(board: Optional[str]) -> Optional[str]:
+    """``<kanban.workspaces_root>/<board>``: the dir `fleet-host board-mounts` makes on every pool host, or None
+    (no configured root, or an unreadable config)."""
+    from hermes_cli.kanban_workspace_policy import WorkspaceUnavailable, configured_root
+
+    try:
+        root, _required = configured_root()
+    except WorkspaceUnavailable:
+        return None
+    return str(root / board) if root is not None and board else None
+
+
+def note_board_fault(host: str, board: Optional[str], why: str, workspace: Optional[str] = None) -> bool:
     """Quarantine the (host, board) pair for ``BOARD_FAULT_SECONDS`` and page
-    ONCE per quarantine episode (#alerts, warn). True when a page was sent."""
+    ONCE per quarantine episode (#alerts, warn). True when a page was sent.
+
+    The page names `fleet-host board-mounts` only when the dir the mkdir probed IS the board root that verb makes
+    (t_345a724f): a card path outside it (t_8a7ca846's Studio home path) read "46 ok" there while the page said to
+    run it."""
     from hermes_cli import kanban_worker_pool as _kwp
 
     if not board:
@@ -425,10 +441,17 @@ def note_board_fault(host: str, board: Optional[str], why: str) -> bool:
     script = _kbudget._notify_script_path()
     if script is None:
         return False  # a hermetic home never pages
+    root = board_root_path(board)
+    parent = os.path.dirname((workspace or "").rstrip("/"))
+    if root is not None and parent == root.rstrip("/"):
+        fix = (f"Fix: `fleet-host board-mounts {host} --apply` (creates the per-board "
+               f"workspace mount).")
+    else:
+        fix = (f"Not a missing board root: the card's workspace {workspace or '?'} is not under the board root "
+               f"{root or '(none configured)'}, so `fleet-host board-mounts` will not fix it.")
     body = (f"🧱 Kanban pool host {host} cannot host board '{board}': {why[:200]}. "
             f"Placement skips {host} for that board for {_kwp.BOARD_FAULT_SECONDS // 60} min and the card "
-            f"keeps its retries. Fix: `fleet-host board-mounts {host} --apply` (creates the per-board "
-            f"workspace mount).")
+            f"keeps its retries. {fix}")
     import sys
     return _kbudget._run_notify([sys.executable, script, "--sev", "warn", "--send", body]) is not False
 
