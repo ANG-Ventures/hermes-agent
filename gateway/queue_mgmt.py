@@ -738,6 +738,7 @@ def note_reset_drop(runner: Any, key: str, count: int) -> None:
 def take_reset_drop_suffix(runner: Any, key: str) -> str:
     """Consume the recorded drop count as a reply line. Never raises."""
     try:
+        runner.__dict__.get("_queue_reset_pending", set()).discard(key)   # a later late leftover: logged only
         count = runner.__dict__.get("_queue_reset_drops", {}).pop(key, 0)
         return ("\n" + t("gateway.queue.dropped_on_reset", count=count)) if count else ""
     except Exception:
@@ -763,6 +764,11 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]
         if reason in USER_RESET_REASONS:
             note_reset_drop(runner, key, len(held) + len(users_overflow))
             log_items(runner, "reset_drop", key, held + users_overflow)
+            try:   # a stopped turn's late leftover is then dropped and counted, not held (PR-B)
+                state.persistent.user_reset_generation = int(state.persistent.invalidated_run_generation)
+                runner.__dict__.setdefault("_queue_reset_pending", set()).add(key)
+            except Exception:
+                logger.warning("queue_mgmt reset generation not recorded for %s", key, exc_info=True)
             return None
         # Automatic resets have no reply target, so they must not drop anything (D5/D21): carry the
         # held items AND any active user items into the held store. An unknown reason is treated
