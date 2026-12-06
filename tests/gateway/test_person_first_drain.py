@@ -1028,11 +1028,11 @@ def test_99915b407188_a_failed_claim_of_a_person_item_logs_a_warning_with_sessio
     runner._is_goal_continuation_event = lambda e: False
     y = _text("Y queued", "qY")
     qm.mark_inflight(runner, SK, y)
-    qm.mark_inflight(runner, SK, _text("Z other", "qZ"))   # the record moved on: Y's claim fails
+    qm.mark_inflight(runner, SK, _text("Z other", "qZ"))   # the record moved on: Y went to held (2026-12-05)
     with caplog.at_level(logging.WARNING, logger="gateway.queue_mgmt"):
         assert qm.claim_inflight(runner, SK, y) is False
     lines = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any(SK in m and "qY" in m and "held=no" in m for m in lines), lines
+    assert any(SK in m and "qY" in m and "held=yes" in m for m in lines), lines
 
 
 def test_58340bd36fef_stop_holds_a_prioritized_absorbed_wake_taken_from_flight_and_it_runs_once(rig):
@@ -1074,3 +1074,111 @@ async def test_a8fedabe6cb6_late_stale_turn_keeps_the_current_turns_steer_place(
     assert conv.steer_place_recorded
     assert held_a and getattr(held_a[0], "_ahead_of_steer", False) is True
     assert _held(rig) == ["A", "X steered"]
+
+
+# ------------------------------------------------------------------ the in-flight gap (owner 2026-12-05, t_1eb0a176)
+# A turn marks its leftover steer X in flight after checking it is current; a supersede during a later
+# await of that turn (the reply-audio finalizer) does not reclaim it. The successor's drain then marks its
+# own follow-up. X must end in held (once), never written over; the successor's item runs once.
+
+async def _successor_drain(rig):
+    """The current turn's real post-turn drain (it pops and marks its own follow-up)."""
+    event, _ = await rig.runner._run_agent_drain_pending({"final_response": "ok"}, rig.adapter, _msg("s").source, KEY)
+    return event
+
+
+@pytest.mark.asyncio
+async def test_inflight_gap_successor_mark_during_the_reply_audio_await_holds_the_superseded_steer(
+        monkeypatch, tmp_path):
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    entered, gate = _blocking_tts(rig)
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.gates["ping"].set()
+    await _wait(entered)                                  # X is marked in flight; T1 awaits the reply audio
+    assert rig.runner._session_state(KEY).conversation.inflight_followup.text == "X steered"
+    rig.runner._begin_session_run_generation(KEY)        # superseded after its check: nothing reclaims X
+    await rig.adapter.handle_message(_msg("/queue Y"))
+    y = await _successor_drain(rig)                      # T2's drain pops Y and marks it
+    assert y is not None and y.text == "Y"
+    gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held(rig) == ["X steered"]                    # X is in held, once
+    assert qm.claim_inflight(rig.runner, KEY, y) is True  # the successor's follow-up runs
+    assert qm.claim_inflight(rig.runner, KEY, y) is False  # once
+    await rig.adapter.handle_message(_msg("/queue run"))
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping", "X steered"]             # released once
+    assert _held(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_inflight_gap_three_turns_each_item_is_held_or_runs_once(monkeypatch, tmp_path):
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    entered, gate = _blocking_tts(rig)
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.gates["ping"].set()
+    await _wait(entered)
+    rig.runner._begin_session_run_generation(KEY)        # T2 owns the session
+    await rig.adapter.handle_message(_msg("/queue Y"))
+    y = await _successor_drain(rig)                      # T2 marks Y
+    rig.runner._begin_session_run_generation(KEY)        # T3 owns it before T2 claimed Y
+    await rig.adapter.handle_message(_msg("/queue Z"))
+    z = await _successor_drain(rig)                      # T3 marks Z
+    assert (y.text, z.text) == ("Y", "Z")
+    assert qm.claim_inflight(rig.runner, KEY, y) is False  # Y left flight for held: T2 does not run it
+    assert qm.claim_inflight(rig.runner, KEY, z) is True   # T3 runs Z, once
+    gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert _held(rig) == ["X steered", "Y"]               # arrival order; each once
+    assert qm.claim_inflight(rig.runner, KEY, z) is False
+    await rig.adapter.handle_message(_msg("/queue run"))
+    await rig.settle(expect=3)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping", "X steered", "Y"]
+    assert _held(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_inflight_gap_control_one_leftover_through_the_reply_audio_await_runs_once(monkeypatch, tmp_path):
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    entered, gate = _blocking_tts(rig)
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.gates["ping"].set()
+    await _wait(entered)
+    gate.set()
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping", "X steered"]
+    assert _held(rig) == []
+    assert rig.runner._session_state(KEY).conversation.inflight_followup is None
+
+
+@pytest.mark.asyncio
+async def test_inflight_gap_own_leftover_inserted_behind_a_later_item_leaves_flight_by_its_claim(
+        monkeypatch, tmp_path, caplog):
+    """The turn's own marked leftover X is inserted at its place when A was queued (and marked ahead of the
+    steer) during the reply-audio await. X leaves the in-flight record by the drain's claim, before A is
+    marked: no refused claim, X not also held, each runs once in order."""
+    import logging
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    entered, gate = _blocking_tts(rig)
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    rig.gates["ping"].set()
+    await _wait(entered)
+    await rig.adapter.handle_message(_msg("/queue A"))
+    qm.record_steer_place(rig.runner, KEY, rig.adapter, _msg("X steered"))   # A counts as ahead of the steer
+    with caplog.at_level(logging.WARNING, logger="gateway.queue_mgmt"):
+        gate.set()
+        await rig.settle(expect=3)
+        await asyncio.sleep(0.2)
+    assert rig.calls == ["ping", "A", "X steered"]
+    assert _held(rig) == []
+    assert not [r for r in caplog.records if "claim_refused" in r.getMessage()]

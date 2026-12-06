@@ -306,10 +306,24 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
 
 def mark_inflight(runner: Any, key: str, event: Any) -> None:
     """The ONE record of a popped, unclaimed user follow-up (Apollo ruling on PR 573): a user event
-    sets it, None or a system event clears it. Nothing is written on the event. Never raises."""
+    sets it, None or a system event clears it. Nothing is written on the event. Never raises.
+
+    A person item leaves the record only by its claim or into held, so a write that finds a different
+    one still there holds it first (owner 2026-12-05, t_1eb0a176): a superseded turn's leftover steer
+    marked before the bump, then a successor's drain marking its own follow-up. A leftover goes to its
+    recorded place; any other item goes behind what is held (held items arrived before it, active ones
+    after). The writer's own earlier items are claimed by the drain before it writes, so this fires
+    only for another turn's item."""
     try:
         state = runner._session_state(key).conversation
-        state.inflight_followup = event if event is not None and is_person_item(runner, event) else None
+        new = event if event is not None and is_person_item(runner, event) else None
+        old = state.inflight_followup
+        if old is not None and old is not new:
+            held = state.held_queue
+            _hold_from_flight(runner, key, held, old,
+                              leftover_steer_index(runner, held) if getattr(old, "_leftover_steer", False)
+                              else len(held), "displaced")
+        state.inflight_followup = new
     except Exception:
         logger.debug("queue_mgmt inflight mark failed for %s", key, exc_info=True)
 
@@ -343,17 +357,23 @@ def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
             return 0
         state.conversation.inflight_followup = None
         held = state.conversation.held_queue
-        if any(h is event for h in held):
-            return 0
-        event._queue_released = False
         # A leftover steer goes back to its recorded place, as /stop's hold_unread_steer puts it (R2).
-        held.insert(leftover_steer_index(runner, held) if getattr(event, "_leftover_steer", False) else 0, event)
-        logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=inflight", key, len(held))
-        log_items(runner, "hold", key, [event])
-        return 1
+        return _hold_from_flight(runner, key, held, event, leftover_steer_index(runner, held)
+                                 if getattr(event, "_leftover_steer", False) else 0, "inflight")
     except Exception:
         logger.warning("queue_mgmt inflight reclaim failed for %s", key, exc_info=True)
         return 0
+
+
+def _hold_from_flight(runner: Any, key: str, held: List[Any], event: Any, place: int, origin: str) -> int:
+    """Put an item taken out of the in-flight record into held at *place*, unless held has it. 1 or 0."""
+    if any(h is event for h in held):
+        return 0
+    event._queue_released = False
+    held.insert(place, event)
+    logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=%s pos=%d", key, len(held), origin, place + 1)
+    log_items(runner, "hold", key, [event])
+    return 1
 
 
 # --------------------------------------------------------------------------- verbs

@@ -4415,14 +4415,21 @@ class GatewayTurnMixin:
                             and (result.get(_LEFTOVER_STEER_PLACED)
                                  or self._insert_leftover_steer(result, adapter, source, session_key,
                                                                 channel_prompt, leftover)))
+        if steer_queued and leftover is not None and session_key:
+            # Inserted into the queue at its place (or discarded as a command): it leaves the in-flight
+            # record by its claim here, before this drain marks what it pops (t_1eb0a176, 2026-12-05).
+            queue_mgmt.claim_inflight(self, session_key, leftover)
         queue_mgmt.clear_steer_place(self, session_key, adapter)   # the recorded place lives one drain
         if result and adapter and session_key:
             pending_event = self._select_and_dequeue(session_key, adapter)
-            queue_mgmt.mark_inflight(self, session_key, pending_event)   # popped: in no store now
+            if pending_event is not None:   # nothing popped: the record keeps this turn's marked leftover
+                queue_mgmt.mark_inflight(self, session_key, pending_event)   # popped: in no store now
             from gateway.kanban_wake_freshness import drop_stale
             while pending_event is not None and await drop_stale(pending_event):
+                queue_mgmt.claim_inflight(self, session_key, pending_event)   # dropped as stale: unmarked
                 pending_event = self._select_and_dequeue(session_key, adapter)
-                queue_mgmt.mark_inflight(self, session_key, pending_event)
+                if pending_event is not None:
+                    queue_mgmt.mark_inflight(self, session_key, pending_event)
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
                 if _is_control_interrupt_message(interrupt_message):
@@ -4490,10 +4497,12 @@ class GatewayTurnMixin:
                             "Discarding command '/%s' from pending queue — "
                             "commands must not be passed as agent input", _pending_cmd_word,
                         )
+                        if pending_event is not None and session_key:   # discarded, not held: unmark it
+                            queue_mgmt.claim_inflight(self, session_key, pending_event)
                         pending_event = None
                         pending = None
 
-        if (leftover is not None and session_key and pending_event is not leftover
+        if (leftover is not None and session_key and pending_event is not leftover and not steer_queued
                 and not (pending_event is None and pending == leftover.text and not self._draining)):
             # Queued elsewhere, discarded, or about to be spooled for the boot replay: unmark. Draining,
             # a /stop during the spool await below must not also hold it (held is spooled too, #698 F6).
@@ -4502,6 +4511,8 @@ class GatewayTurnMixin:
         if self._draining and (pending_event or pending):
             # Fork: never silently drop it (2026-09-23: 4 follow-ups lost). The draining process
             # may not start a new turn, so spool it for the next boot's startup-restore replay.
+            if pending_event is not None and session_key:   # spooled, not held as well (as #698 F6)
+                queue_mgmt.claim_inflight(self, session_key, pending_event)
             await self._preserve_followup_across_restart(
                 session_key, pending_event, pending, source
             )
