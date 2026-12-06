@@ -139,10 +139,19 @@ SPEED_REL = Path("var") / "placement" / "host-speed.json"     # written by R2b (
 SEED_MT_YIELD_SMT2 = 1.3     # Ace 10-18 09:48: ci-box 166 = 128 x 1.3 until measured; SMT2 hosts only, else 1.0
 # CLOSED on PSI cpu some avg10 >= 40 is closed_when (DEFAULT_CLOSED_WHEN, both scorers); v2 adds avg60 >= 25
 V2_PSI_CPU_SOME60 = 25.0
+# t_78b8cf5a: the table's top-level ``psi_cpu_busy_floor`` (0..1) is the cpu_busy under which utilization admission
+# ignores PSI cpu (both arms, both scorers: admission.Limits.psi_cpu_busy_floor). Absent = admission.PSI_CPU_BUSY_FLOOR
+# (0.5, the rule before this card); 0 = PSI cpu counts at any busy (the rule before t_e0fbc8c9).
+PSI_CPU_BUSY_FLOOR_KEY = "psi_cpu_busy_floor"
 # Intermittent hosts (t_58366dea, MBP-2026; Apollo ruling 2026-11-06 09:15): ``hosts.<h>.power_policy: ac_only`` closes
 # the host unless its CURRENT sample says it runs on AC and sleep is disabled. The sampler measures both (macOS IOKit
 # power source + pmset SleepDisabled); unmeasured = closed, like every other safety axis.
 POWER_POLICIES = ("ac_only",)
+# Serving hosts (t_163921b8, DGX Sparks; Apollo ruling 2026-12-04 09:41): ``hosts.<h>.serving_policy:
+# closed_while_serving`` closes the host for EVERY consumer while its CURRENT sample says a model is loaded (the
+# sampler's ``serving``: a vLLM process is running). Unmeasured = closed. Admission only: a job already running on
+# the host when serving starts is left alone, never drained.
+SERVING_POLICIES = ("closed_while_serving",)
 ALPHA_DEFAULT, ALPHA_FAST, ALPHA_WIDE = 0.5, 1.0, 0.0     # D2: P0/P1 or core_class fast = 1, wide = 0
 # FWA E2E F5 (t_e3384bea): the P0/P1 / core_class fast leg under v2 with a measured st_speed. "speed" (default) takes
 # the FASTEST eligible host (st_speed first, score as the tie-break), the docstring's rule; "score" is the kill switch
@@ -303,9 +312,13 @@ class HostSpec:
     vm_cpus: Optional[int] = None
     # t_58366dea: "ac_only" = closed unless the sample shows AC power and sleep disabled (power_refusal); None = no gate
     power_policy: Optional[str] = None
+    # t_163921b8: "closed_while_serving" = closed while the sample says a model is loaded (serving_refusal); None = no gate
+    serving_policy: Optional[str] = None
     # t_7566ba56: ((job_class, cpus), ...) from consumers.<c>.ramp_cpus: an unsettled lease of that class is charged its
     # measured first-90-s CPU (admission.Limits.ramp_cpus); () = full estimate. A malformed value is dropped, never fatal
     ramp_cpus: tuple = ()
+    # t_78b8cf5a: the table's top-level psi_cpu_busy_floor (admission.Limits.psi_cpu_busy_floor)
+    psi_cpu_busy_floor: float = admission.PSI_CPU_BUSY_FLOOR
     # t_31911eb0: ((axis, N | "P%"), ...) from hosts.<id>.fleet_cap, the host's ONE cap on fleet work
     # (admission.Limits.fleet_cap); () = no cap
     fleet_cap: tuple = ()
@@ -529,6 +542,15 @@ def validate(doc) -> List[str]:
             errs.append(f"hosts.{hid}.pressure_from must name another host in hosts that has its own sample")
         if isinstance(h, dict) and "power_policy" in h and h["power_policy"] not in POWER_POLICIES:
             errs.append(f"hosts.{hid}.power_policy must be one of {list(POWER_POLICIES)} when present")
+        if isinstance(h, dict) and "serving_policy" in h and h["serving_policy"] not in SERVING_POLICIES:
+            errs.append(f"hosts.{hid}.serving_policy must be one of {list(SERVING_POLICIES)} when present")
+        # t_a2c7feca: closed_while_serving reaches a CI runner only through the allocd door; spawn-only skips the door
+        cons = h.get("consumers") if isinstance(h, dict) else None
+        cci = cons.get("ci") if isinstance(cons, dict) else None
+        if isinstance(cci, dict) and cci.get("allocd") == "spawn-only" and \
+                h.get("serving_policy") == "closed_while_serving":
+            errs.append(f"hosts.{hid}.consumers.ci.allocd spawn-only skips the start door, so serving_policy "
+                        f"closed_while_serving would not hold CI runners: leave it unset or armed")
         if isinstance(h, dict) and h.get("default_preference", "normal") not in ("normal", "low"):
             errs.append(f"hosts.{hid}.default_preference must be normal|low (never an ordinal)")
         if isinstance(h, dict) and "yields_overrides" in h and not isinstance(h["yields_overrides"], bool):
@@ -546,6 +568,10 @@ def validate(doc) -> List[str]:
                 errs.append(f"hosts.{hid}.cpu_saturable must be true|false")
             elif h["cpu_saturable"] and _num(h.get("cores_reserve")) and h["cores_reserve"] > 0:
                 errs.append(f"hosts.{hid}: cpu_saturable with cores_reserve {h['cores_reserve']} > 0 (a saturable cpu axis keeps no cores back)")
+    if PSI_CPU_BUSY_FLOOR_KEY in doc:
+        bf = doc[PSI_CPU_BUSY_FLOOR_KEY]
+        if not _num(bf) or not 0 <= bf <= 1:
+            errs.append(f"{PSI_CPU_BUSY_FLOOR_KEY} must be a number 0..1 (a cpu_busy fraction), not {bf!r}")
     sc = doc.get("scorer", DEFAULT_SCORER)
     if sc not in SCORERS:
         errs.append(f"scorer must be one of {list(SCORERS)}, not {sc!r}")
@@ -825,11 +851,13 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             speed_src="measured" if "mt_yield" in meas else "seed",
             st_speed_src="measured" if "st_speed" in meas else "seed",
             pressure_from=h.get("pressure_from"), vm_cpus=vm_cpus, power_policy=h.get("power_policy"),
+            serving_policy=h.get("serving_policy"),
             enrolled=frozenset(c for c, v in h["consumers"].items()
                                if isinstance(v, dict) and v.get("eligible") is True),
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
-            fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h))
+            fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
+            psi_cpu_busy_floor=float(doc.get(PSI_CPU_BUSY_FLOOR_KEY, admission.PSI_CPU_BUSY_FLOOR)))
     for hid, s in list(hosts.items()):
         # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
         # machine never bypasses the AC-only gate (Prism ed3ec771df33)
@@ -839,6 +867,8 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             # Linux sample wins. This declares platform limits; it neither fabricates PSI nor changes freshness.
             hosts[hid] = dataclasses.replace(
                 s, power_policy=s.power_policy if s.power_policy is not None else src.get("power_policy"),
+                # the same for a serving source (t_163921b8): its guest shares the memory the model holds
+                serving_policy=s.serving_policy if s.serving_policy is not None else src.get("serving_policy"),
                 unmeasurable_axes=tuple(dict.fromkeys((*s.unmeasurable_axes, *src.get("unmeasurable_axes", [])))))
     for hid in [g for g, s in hosts.items() if s.pressure_from and s.pressure_from not in hosts]:
         # the guest is judged on its host's sample and in its host's resource domain: with that host closed it would
@@ -905,6 +935,8 @@ class Sample:
     # t_58366dea: the darwin sampler's ``power`` block; read only for a ``power_policy`` host (power_refusal)
     power_source: Optional[str] = None        # "ac" | "battery" | "ups"; None = unmeasured
     sleep_disabled: Optional[bool] = None     # pmset SleepDisabled (clamshell stays awake); None = unmeasured
+    # t_163921b8: the linux sampler's ``serving`` (a vLLM process is running); read only for a ``serving_policy`` host
+    serving: Optional[bool] = None            # None = unmeasured
     # t_31911eb0: the sampler's ``fleet`` block, the MEASURED use of all fleet work on the host (fleet_cap's input)
     fleet_cpus: Optional[float] = None
     fleet_ram_gb: Optional[float] = None
@@ -926,18 +958,24 @@ def sample_for(table: "HostTable", samples: Mapping[str, Optional[Sample]], hid:
     """``hid``'s sample (any of its names). For a ``pressure_from`` guest (t_59943ed5: studio-arm has no sampler and
     must be refused by the whole Studio's load like any worker) the source's sample, unless the guest's own (the
     mirror) is at least as new: a mirror is never fresher than the sample it copied, so an older mirror left by a
-    failed write never masks newer source pressure (Prism 901e6ec92ac9 / f50e486852d3)."""
+    failed write never masks newer source pressure (Prism 901e6ec92ac9 / f50e486852d3).
+    A guest never measures power (t_e9258559, shape A): when its own sample wins, its power fields are the source's
+    from a FRESH source sample, else unmeasured, so ac_only reads the box's charger whichever sample is newer."""
     own = next((v for k, v in samples.items() if table.resolve(k) == hid and v is not None), None)
     spec = table.hosts.get(hid)
     src = table.resolve(spec.pressure_from) if spec is not None and spec.pressure_from else None
     if not src or src == hid:
         return own
     up = sample_for(table, samples, src)
-    if up is None:
+    if up is not None and not (own is not None and _num(own.at) and _num(up.at) and float(own.at) >= float(up.at)):
+        return up
+    if own is None:
+        return None
+    live = up is not None and up.status == "fresh"
+    ps, sd = (up.power_source, up.sleep_disabled) if live else (None, None)
+    if (own.power_source, own.sleep_disabled) == (ps, sd):
         return own
-    if own is not None and _num(own.at) and _num(up.at) and float(own.at) >= float(up.at):
-        return own
-    return up
+    return dataclasses.replace(own, power_source=ps, sleep_disabled=sd)
 
 
 def domain_of(table: "HostTable", hid: str) -> set:
@@ -1007,6 +1045,7 @@ def samples_from_pressure(doc: Mapping, *, now: float, stale_after_s: Optional[f
             os=row.get("os") if isinstance(row.get("os"), str) else None,
             slo_breach=row.get("slo_breach") if isinstance(row.get("slo_breach"), bool) else None,
             **_power_fields(row.get("power")),
+            serving=row.get("serving") if isinstance(row.get("serving"), bool) else None,
             **_fleet_fields(row.get("fleet")),
             **_reach_fields(row.get("operator_reach")),
         )
@@ -1082,6 +1121,19 @@ def power_refusal(spec: HostSpec, sample: Sample) -> Optional[str]:
     if sample.sleep_disabled is not True:
         return "closed:sleep " + ("enabled" if sample.sleep_disabled is False else "unmeasured") \
             + " (power_policy ac_only needs SleepDisabled 1)"
+    return None
+
+
+def serving_refusal(spec: HostSpec, sample: Sample) -> Optional[str]:
+    """A serving host's gate (t_163921b8). ``serving_policy: closed_while_serving`` -> closed for every consumer
+    unless the sample says no model is loaded; an unmeasured value is closed, never assumed. Called beside
+    power_refusal, after the freshness check, so a missing or stale sample has already closed the host. Admission
+    only: work already running on the host when serving starts is left alone."""
+    if spec.serving_policy != "closed_while_serving":
+        return None
+    if sample.serving is not False:
+        return "closed:serving " + ("a model is loaded" if sample.serving is True else "unmeasured") \
+            + " (serving_policy closed_while_serving)"
     return None
 
 
@@ -1333,7 +1385,7 @@ def headroom(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, consume
         if now - float(sample.at) > stale_after_s:
             h.reason = f"closed:stale (sample {now - float(sample.at):.0f}s old at decision time)"
             return h
-    refused = power_refusal(spec, sample) or reach_refusal(consumer, sample)
+    refused = power_refusal(spec, sample) or serving_refusal(spec, sample) or reach_refusal(consumer, sample)
     if refused:
         h.reason = refused
         return h
@@ -1454,7 +1506,7 @@ def _limits(spec: HostSpec) -> "admission.Limits":
     return admission.Limits(mem_reserve_gb=spec.mem_reserve_gb,
                             cpu_saturable=spec.cpu_saturable and spec.scorer == "v1", r2c=spec.scorer == "v2",
                             unmeasurable=tuple(a for a in spec.unmeasurable_axes if a.startswith("psi_")),
-                            psi_cpu_busy_floor=admission.PSI_CPU_BUSY_FLOOR, ramp_cpus=spec.ramp_cpus,
+                            psi_cpu_busy_floor=spec.psi_cpu_busy_floor, ramp_cpus=spec.ramp_cpus,
                             fleet_cap=spec.fleet_cap)
 
 
@@ -1768,7 +1820,7 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
     if not _num(sample.at) or now - float(sample.at) > stale_after_s:
         return False, "closed:stale (sample time missing or older than %gs)" % stale_after_s
     spec = table.hosts[hid]
-    refused = power_refusal(spec, sample) or reach_refusal(consumer, sample)
+    refused = power_refusal(spec, sample) or serving_refusal(spec, sample) or reach_refusal(consumer, sample)
     if refused:
         return False, refused
     fp = table.footprint(consumer, footprint if footprint is not None else (job.footprint if job else None),
