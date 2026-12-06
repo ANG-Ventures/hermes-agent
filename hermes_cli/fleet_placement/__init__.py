@@ -22,8 +22,8 @@ __all__ = ["admission", "admission_demand", "placement", "work_estimate"]
 
 
 def __getattr__(name):
-    # admission_demand imports fcntl/pwd at module top (POSIX-only); loading it eagerly made
-    # `import gateway.run` fail on native Windows. It loads on first use instead, root bound here.
+    # admission_demand imports on native Windows (fcntl/pwd are optional), but its demand-store
+    # writers and root provisioning refuse there (ENOTSUP, no dir fds). Loaded on first use, root bound here.
     if name != "admission_demand":
         raise AttributeError(name)
     import importlib
