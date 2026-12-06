@@ -550,3 +550,48 @@ async def test_row16_a_failing_place_record_leaves_the_steer_accepted(rig, monke
     assert qm.active_items(runner, SK, adapter) == []                 # not queued as well: one run
     await runner._busy_steer_command(_text("/steer Y", "sY"), SK, _source())
     assert len(agent.steered) == 2 and qm.active_items(runner, SK, adapter) == []
+
+
+# ------------------------------------------------------------------ fixes after the independent read of ffd006e1
+# Each case asserts main's outcome on a path the read found worse than main (P0-1, P0-2, P1-1) or
+# changed without a row needing it (P2-1, P2-4).
+
+async def _leftover_in_the_head_slot(runner, adapter, agent):
+    """/queue A, /steer X unread at turn end: the drain pops A and X waits in the head slot."""
+    await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    x = agent.steered[-1]
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    event, _ = await runner._run_agent_drain_pending({"final_response": "ok", "pending_steer": x},
+                                                     adapter, _source(), SK)
+    assert event.text == "A" and qm.claim_inflight(runner, SK, event)
+    return x
+
+
+@pytest.mark.asyncio
+async def test_p0_1_photo_at_the_cap_merges_into_a_leftover_head_and_reaches_the_agent(rig, monkeypatch, tmp_path):
+    """At the queue cap main merges a photo into the head rather than refusing it. With a leftover
+    steer in the head slot the photo is merged too, the merged copy is prepared and the photo reaches
+    the agent. (Below the cap the photo is its own item: row 10.)"""
+    runner, adapter, agent, *_ = rig
+    runner._BUSY_QUEUE_MAX_PENDING = 3
+    x = await _leftover_in_the_head_slot(runner, adapter, agent)
+    for e in (_text("B", "b"), _text("C", "c")):
+        runner._queue_or_replace_pending_event(SK, e)
+    assert runner._queue_depth(SK, adapter=adapter) == 3                 # at the cap
+    runner._queue_or_replace_pending_event(SK, _photo(tmp_path / "p.png", "p1", "look at this"))
+    head = adapter._pending_messages[SK]
+    assert head.text.startswith(x) and str(tmp_path / "p.png") in head.media_urls
+    assert getattr(head, "_leftover_steer", False) is False
+    event, _ = await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, _source(), SK)
+    assert event is head and qm.claim_inflight(runner, SK, event)
+    seen = []
+
+    async def prepare(*, event, **_kw):
+        seen.append(list(event.media_urls))
+        return "PREPARED"
+    monkeypatch.setattr(runner, "_prepare_inbound_message_text", prepare)
+    assert await runner._prepare_profile_scoped_inbound_message_text(
+        event=event, source=_source(), history=[], session_key=SK) == "PREPARED"
+    assert seen == [[str(tmp_path / "p.png")]]
+    assert await _run(runner, adapter, {"final_response": "ok"}) == ["B", "C"]
