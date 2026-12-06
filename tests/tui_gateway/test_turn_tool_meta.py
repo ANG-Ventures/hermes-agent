@@ -249,7 +249,7 @@ class TestBusyRuleA:
         session, runs, _ = busy
         with caplog.at_level(logging.DEBUG):
             _busy_submit("A", queued=True, tool_meta=META)
-            _busy_submit("B", queued=True, tool_meta={"clanker/turn": "tok-b"})
+            _busy_submit("B", queued=True, tool_meta={"clanker/turn": "turn-fixture-tok-b"})
         assert "tool_meta ambiguous: busy admission (queued)" in caplog.text
         assert TURN_ID not in caplog.text
         assert _no_token_on(session)
@@ -331,7 +331,7 @@ class TestCorrectionAppliedToTheRunningTurn:
         def run_conversation(user_message, **kwargs):
             seen["before"] = forward_meta_for_server(True, True)
             resp = server._methods["prompt.submit"](
-                "r2", {"session_id": "idle-sid", "text": "make it blue", "tool_meta": {"clanker/turn": "tok-b"}})
+                "r2", {"session_id": "idle-sid", "text": "make it blue", "tool_meta": {"clanker/turn": "turn-fixture-tok-b"}})
             seen["status"] = resp["result"]["status"]
             seen["accepted"] = forward_meta_for_server(True, True)
             seen["drained"] = agent._drain_pending_steer()  # the loop applies the correction

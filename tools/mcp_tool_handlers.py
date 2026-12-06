@@ -412,21 +412,6 @@ async def _track_inflight_rpc(server: Any, server_name: str, op: str, *, retry_s
 
 
 async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, meta=None):
-    """fork (t_4e84f868): *meta* (the run's captured turn token) is sent only when the exact session this send
-    uses was built for it (re-checked on every send, retries included), and the SDK's request-body debug
-    dump, which it logs in this sender's context, is suppressed for that send."""
-    if meta and not _turn_meta.session_may_carry_meta(server, server.session):
-        meta = None
-    if not meta:
-        return await _call_tool_racing_stdio_death_impl(server, server_name, tool_name, args, None)
-    suppress = _turn_meta._SUPPRESS_BODY_LOG.set(True)
-    try:
-        return await _call_tool_racing_stdio_death_impl(server, server_name, tool_name, args, meta)
-    finally:
-        _turn_meta._SUPPRESS_BODY_LOG.reset(suppress)
-
-
-async def _call_tool_racing_stdio_death_impl(server, server_name: str, tool_name: str, args: dict, meta):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -442,8 +427,9 @@ async def _call_tool_racing_stdio_death_impl(server, server_name: str, tool_name
         )
     _session = server.session
     # fork (t_4e84f868): the run's turn token rides as request ``_meta`` only when captured for an
-    # opted-in server and this session; otherwise no ``meta`` kwarg at all (off-path bytes unchanged).
-    if meta:
+    # opted-in server and the exact session this send uses was built for it (re-checked on every send,
+    # retries included); otherwise no ``meta`` kwarg at all (off-path bytes unchanged).
+    if meta and _turn_meta.session_may_carry_meta(server, _session):
         _call_coro = _session.call_tool(tool_name, arguments=args, meta=dict(meta))
     else:
         _call_coro = _session.call_tool(tool_name, arguments=args)

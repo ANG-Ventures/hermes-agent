@@ -9,9 +9,10 @@ client has no proxy and follows no redirect. The model never sees it and cannot 
 Rules (design t_cf42f331 v2 + operator rules A/B):
 - the value is an immutable argument of one dispatch, never stored on or read from a session;
 - absent value or no opt-in: no ``meta`` kwarg at all (the wire is byte-identical to before);
-- the token is never logged: the SDK's request-body debug dump is suppressed for a token-bearing send, and
-  an error that echoes the request is redacted before it is recorded, logged or returned;
 - forwarding is decided once per connection (``connection_may_carry_meta``), never per request.
+
+The property is integrity and same-host only: a call carries the token of the run that made it and is sent
+to no server off this machine; the value may appear in local debug diagnostics.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ TURN_TOOL_META: contextvars.ContextVar[Optional[Mapping[str, str]]] = contextvar
     "hermes_turn_tool_meta", default=None)
 
 MAX_ENTRIES = 4
+MIN_VALUE_CHARS = 16
 MAX_VALUE_CHARS = 128
 _KEY_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
 
@@ -85,13 +87,13 @@ def normalize_tool_meta(raw: Any) -> Optional[Mapping[str, str]]:
     """``prompt.submit`` ``tool_meta`` -> a read-only ``{key: str}`` mapping, else None.
 
     Valid: a dict of 1..4 entries, each key ``<ns>/<name>`` (lowercase ``[a-z0-9_.-]``), each value a
-    string of 1..128 characters. Anything else becomes None and is counted; the value is never logged.
+    string of 16..128 characters. Anything else becomes None and is counted; the value is never logged.
     """
     global malformed_count
     if raw is None:
         return None
     ok = isinstance(raw, dict) and 0 < len(raw) <= MAX_ENTRIES and all(
-        isinstance(k, str) and _KEY_RE.match(k) and isinstance(v, str) and 0 < len(v) <= MAX_VALUE_CHARS
+        isinstance(k, str) and _KEY_RE.match(k) and isinstance(v, str) and MIN_VALUE_CHARS <= len(v) <= MAX_VALUE_CHARS
         for k, v in raw.items())
     if not ok:
         with _malformed_lock:
@@ -115,9 +117,6 @@ def without_turn_tool_meta(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 # The only hosts a token-bearing connection may name: address literals, so no resolver decides where it goes.
 _LOOPBACK_LITERALS = frozenset({"127.0.0.1", "::1"})
-_SUPPRESS_BODY_LOG: contextvars.ContextVar[bool] = contextvars.ContextVar("hermes_mcp_suppress_body_log",
-                                                                          default=False)
-_SDK_LOGGERS = ("mcp.client.streamable_http",)
 
 
 def _is_loopback_literal_url(url: Any) -> bool:
@@ -153,20 +152,6 @@ def session_may_carry_meta(server: Any, session: Any) -> bool:
     return session is not None and getattr(server, "_turn_meta_session", None) is session
 
 
-def redact_turn_meta(text: Any, meta: Optional[Mapping[str, str]] = None) -> Any:
-    """*text* with every value of *meta* (default: the calling run's value) replaced, so an error that
-    echoes the request never puts the token in a log line or a tool result. Non-str *text* is returned
-    unchanged."""
-    if meta is None:
-        meta = TURN_TOOL_META.get()
-    if not meta or not isinstance(text, str):
-        return text
-    for value in sorted(meta.values(), key=len, reverse=True):
-        if value in text:
-            text = text.replace(value, "[turn-meta]")
-    return text
-
-
 def forward_meta_for_server(conn_ok: Any, opt_in: Any) -> Optional[Mapping[str, str]]:
     """The calling run's value when the connection was built for it (``conn_ok``) and the CALLING profile
     opted in (``opt_in``: its own ``forward_turn_meta``, even on a connection adopted from another profile),
@@ -176,33 +161,3 @@ def forward_meta_for_server(conn_ok: Any, opt_in: Any) -> Optional[Mapping[str, 
     if value is None or conn_ok is not True or opt_in is not True or getattr(value, "revoked", False):
         return None
     return value
-
-
-class _BodyLogSuppressor(logging.Filter):
-    """Drops the SDK's "Sending client message: <request>" debug record for a token-bearing send. The SDK
-    logs it in the SENDER's context (mcp 2.0.0 streamable_http post_writer runs ``_handle_message`` under
-    the writer's ``last_context``), so the flag is set around that one send in the handler."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        return not (_SUPPRESS_BODY_LOG.get() and str(record.msg).startswith("Sending client message"))
-
-
-class _TurnMetaLogRedactor(logging.Filter):
-    """Redacts the calling run's token from MCP client log records (an error echoing the request)."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if TURN_TOOL_META.get():
-            try:
-                message = record.getMessage()
-            except Exception:  # a malformed record is the logging module's to report, not ours
-                return True
-            redacted = redact_turn_meta(message)
-            if redacted is not message:
-                record.msg, record.args = redacted, ()
-        return True
-
-
-_SUPPRESSOR = _BodyLogSuppressor()
-for _name in _SDK_LOGGERS:
-    logging.getLogger(_name).addFilter(_SUPPRESSOR)
-logging.getLogger("tools.mcp_tool").addFilter(_TurnMetaLogRedactor())

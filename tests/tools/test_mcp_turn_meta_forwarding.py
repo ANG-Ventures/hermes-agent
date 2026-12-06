@@ -44,7 +44,7 @@ class TestNormalize:
 
     @pytest.mark.parametrize("raw", [
         "tok", ["clanker/turn", TURN_ID], {}, {"turn": TURN_ID}, {"Clanker/Turn": TURN_ID}, {"clanker/turn": ""},
-        {"clanker/turn": "x" * 129}, {"clanker/turn": 7}, {"a/b": "1", "c/d": "2", "e/f": "3", "g/h": "4", "i/j": "5"},
+        {"clanker/turn": "x" * 15}, {"clanker/turn": "x" * 129}, {"clanker/turn": 7}, {"a/b": "1", "c/d": "2", "e/f": "3", "g/h": "4", "i/j": "5"},
     ])
     def test_malformed_is_dropped_and_counted_never_logged(self, raw, caplog):
         before = tm.malformed_count
@@ -306,7 +306,7 @@ class TestHandler:
 
         def dispatch_twice(server_name, server, op, call, timeout, retry_handlers, on_failure, **kw):
             first = _handlers._loop._run_on_mcp_loop(call, timeout=timeout)
-            tm.TURN_TOOL_META.set(tm.normalize_tool_meta({"clanker/turn": "a-later-run"}))
+            tm.TURN_TOOL_META.set(tm.normalize_tool_meta({"clanker/turn": "a-later-run-fixture"}))
             _handlers._loop._run_on_mcp_loop(call, timeout=timeout)
             return first
 
@@ -392,35 +392,6 @@ class TestEverySendChecksItsSession:
         fresh = {"url": LOOPBACK["url"]}  # same endpoint, forward_turn_meta removed
         monkeypatch.setattr(mcp_tool_config, "_load_mcp_config", lambda: {"sched": fresh})
         assert server._refresh_remote_config(dict(LOOPBACK)) is fresh
-
-
-class TestEchoedTokenRedaction:
-    """Point 5 (outside read): an error that echoes the request never records, logs or returns the token."""
-
-    def test_rejection_body_echoing_the_request_is_redacted(self):
-        from tools.mcp_tool_errors import _make_http_rejection_recorder
-
-        sink = {}
-        body = json.dumps(_CALL)
-        response = SimpleNamespace(
-            status_code=400, headers={"content-type": "application/json"},
-            request=SimpleNamespace(method="POST", url="http://127.0.0.1:8931/mcp", content=body.encode()))
-
-        async def aread():
-            return f"bad request: {body}".encode()
-
-        response.aread = aread
-        asyncio.run(_make_http_rejection_recorder(sink)(response))
-        assert sink["status"] == 400 and "[turn-meta]" in sink["body"] and TURN_ID not in sink["body"]
-
-    def test_echoing_exception_is_redacted_in_the_log_and_the_tool_result(self, fake_server, caplog):
-        fake_server.session.call_tool = AsyncMock(side_effect=RuntimeError(f"invalid request {json.dumps(_CALL)}"))
-        _bound({"clanker/turn": TURN_ID})
-        with caplog.at_level(logging.DEBUG, logger="tools.mcp_tool"):
-            out = _handlers._make_tool_handler("sched", "hacr", 30.0)({"text": "x"})
-        assert fake_server.session.call_tool.await_args.kwargs.get("meta") == {"clanker/turn": TURN_ID}
-        assert "invalid request" in caplog.text and "invalid request" in out
-        assert TURN_ID not in caplog.text and TURN_ID not in out
 
 
 class TestCallingProfileOptIn:
@@ -536,83 +507,6 @@ class TestConnectionDecision:
         assert client.follow_redirects is True
         if "example.com" in config["url"]:
             assert client._mounts  # today's proxy mount for a non-loopback url is still there
-
-
-def _sdk_over_mock_http(send, respond_tools_call=None):
-    """The real mcp 2.0.0 ``streamable_http_client`` + ``ClientSession`` against a mock HTTP server (httpx
-    MockTransport). *send(server_ns)* runs after initialize with ``server_ns.session`` the live session,
-    eligible for the token. Returns (POST bodies of tools/call, rendered SDK debug records, send's result)."""
-    import anyio
-    from mcp.client.session import ClientSession
-    from mcp.client.streamable_http import streamable_http_client
-
-    from tools.mcp_tool_common import _core
-
-    hx = _core.sdk_httpx()
-    posts, records, out = [], [], {}
-
-    def handler(request):
-        if request.method != "POST":
-            return hx.Response(405)
-        msg = json.loads(request.content)
-        if "id" not in msg:
-            return hx.Response(202)
-        if msg["method"] == "initialize":
-            return hx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {
-                "protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}},
-                "serverInfo": {"name": "mock", "version": "1"}}})
-        if msg["method"] == "tools/list":
-            return hx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [
-                {"name": "hacr", "inputSchema": {"type": "object"}}]}})
-        posts.append(request.content.decode())
-        if respond_tools_call is not None:
-            return respond_tools_call(msg)
-        return hx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"],
-                                      "result": {"content": [{"type": "text", "text": "ok"}]}})
-
-    class Capture(logging.Handler):
-        def emit(self, record):
-            records.append(record.getMessage())
-
-    sdk = logging.getLogger("mcp.client.streamable_http")
-    cap, level = Capture(level=logging.DEBUG), sdk.level
-    sdk.addHandler(cap)
-    sdk.setLevel(logging.DEBUG)
-
-    async def main():
-        async with hx.AsyncClient(transport=hx.MockTransport(handler), trust_env=False,
-                                  follow_redirects=False) as client:
-            async with streamable_http_client("http://127.0.0.1:8931/mcp", http_client=client) as streams:
-                async with ClientSession(streams[0], streams[1]) as cs:
-                    await cs.initialize()
-                    out["v"] = await send(SimpleNamespace(session=cs, _turn_meta_session=cs))
-
-    try:
-        anyio.run(main)
-    finally:
-        sdk.removeHandler(cap)
-        sdk.setLevel(level)
-    return posts, records, out.get("v")
-
-
-class TestBodyLogSuppression:
-    """Point 4 (outside read) / Prism 8a398e1b495d: the SDK logs the request in the SENDER's context; the
-    real send path suppresses that one record, proved with the real SDK client over mock HTTP at DEBUG."""
-
-    def test_real_sdk_send_path_logs_no_token(self):
-        meta = tm.normalize_tool_meta({"clanker/turn": TURN_ID})
-
-        async def send(s):
-            await _handlers._call_tool_racing_stdio_death(s, "sched", "hacr", {"text": "with"}, meta=meta)
-            await _handlers._call_tool_racing_stdio_death(s, "sched", "hacr", {"text": "without"})
-
-        posts, records, _ = _sdk_over_mock_http(send)
-        assert [TURN_ID in p for p in posts] == [True, False]  # the token did go on the wire, once
-        assert not any(TURN_ID in r for r in records)
-        sending = [r for r in records if r.startswith("Sending client message")]
-        assert any("'text': 'without'}" in r for r in sending)  # a tokenless send still logs as before
-        assert not any("'text': 'with'}" in r for r in sending)  # the token-bearing send's record is dropped
-        assert not tm._SUPPRESS_BODY_LOG.get()  # the caller's context is untouched
 
 
 class TestRejectionRetention:
