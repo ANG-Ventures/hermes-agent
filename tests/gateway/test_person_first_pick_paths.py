@@ -667,3 +667,63 @@ async def test_a7_a_place_record_failing_partway_puts_the_leftover_behind_people
             qm.record_steer_place(runner, SK, adapter, _text("X", "x"))
     order = await _run(runner, adapter, {"final_response": "ok", "pending_steer": "X"})
     assert order == ["A", "X", "w"]
+
+
+# ------------------------------------------------------------------ read 3 P2-1 (Prism 6a436054dbac)
+
+def _failed_photo():
+    """A photo whose download failed: PHOTO with no media, only its caption (Prism bad37f463754)."""
+    return MessageEvent(text="photo caption", source=_source(), message_id="img-failed",
+                        message_type=MessageType.PHOTO, media_urls=[], media_types=[])
+
+
+async def _photo_during_first_turn(runner, adapter, mode, first_result):
+    """Drain once (the first turn), then a failed photo arrives during that turn by the live busy
+    path for *mode*: queue and interrupt take the photo branch (run_inbound ``_hm_busy_slash_or_photo``);
+    steer reaches the agent-starting merge (``merge_text=True``). Returns the first turn's label and the
+    slot head the photo met."""
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    event, pending = await runner._run_agent_drain_pending(first_result, adapter, _source(), SK)
+    assert qm.claim_inflight(runner, SK, event)
+    head = adapter._pending_messages.get(SK)
+    runner._effective_busy_input_mode = lambda source: mode
+    if mode == "steer":
+        runner._hm_merge_pending_for_source(_source(), SK, _failed_photo(), merge_text=True)
+    else:
+        assert await runner._hm_busy_slash_or_photo(_failed_photo(), _source(), SK) == (True, None)
+    return _label(event, pending), head
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["queue", "interrupt", "steer"])
+async def test_p2_1_failed_photo_never_replaces_a_leftover_steer_in_the_slot(rig, mode):
+    """Read 3 P2-1: P1 and a wake W are queued, the person steers X, the agent never reads it. At turn
+    end X goes behind P1, so during P1's turn X is in the slot, where main's slot holds W. A photo
+    whose download failed then arrives: on main it replaces W; it must not replace X. X runs, and the
+    photo takes its own turn behind it."""
+    runner, adapter, agent, *_ = rig
+    runner._queue_or_replace_pending_event(SK, _text("P1", "p1"))
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    x = agent.steered[-1]
+    first, head = await _photo_during_first_turn(
+        runner, adapter, mode, {"final_response": "ok", "pending_steer": x})
+    assert first == "P1"
+    assert getattr(head, "_leftover_steer", False) and head.text == x
+    order = await _run(runner, adapter, {"final_response": "ok"})
+    assert order == [x, "photo caption", "w"]
+    _once([first] + order, ["P1", x, "photo caption"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["queue", "interrupt", "steer"])
+async def test_p2_1_control_failed_photo_replaces_a_wake_head_as_on_main(rig, mode):
+    """Control: when the slot head is not a leftover steer (here the wake W), the failed photo is
+    handled as on main: it replaces the head."""
+    runner, adapter, *_ = rig
+    runner._queue_or_replace_pending_event(SK, _text("P1", "p1"))
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+    first, head = await _photo_during_first_turn(runner, adapter, mode, {"final_response": "ok"})
+    assert first == "P1" and head.text == "w"
+    order = await _run(runner, adapter, {"final_response": "ok"})
+    assert order == ["photo caption"]

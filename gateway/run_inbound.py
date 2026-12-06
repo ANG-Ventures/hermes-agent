@@ -667,6 +667,12 @@ class GatewayInboundMixin:
         adapter = self._delivery_adapter_for(source)
         if adapter:
             _head = adapter._pending_messages.get(_quick_key)
+            if getattr(_head, "_leftover_steer", False) is True:
+                # A person's unread steer at the head: the merge would REPLACE it when it cannot merge
+                # (a photo whose download failed), where main's slot holds the next item. Queue behind
+                # it instead, which refuses a leftover head as a merge target (read 3 P2-1).
+                self._queue_or_replace_pending_event(_quick_key, event)
+                return
             merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
             inbox_log.log_slot_write(_quick_key, event, _head, adapter._pending_messages,
                                      depth=lambda: self._queue_depth(_quick_key, adapter=adapter),
