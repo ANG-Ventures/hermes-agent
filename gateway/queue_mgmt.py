@@ -92,14 +92,17 @@ def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any
     generation = _run_generation(runner, key)
     if getattr(conversation, "steer_place_recorded", False):
         clear_steer_place(runner, key, adapter)
+    # Collect before recording: a failure here leaves no place recorded, and the leftover then goes
+    # behind the people already queued, ahead of the wake-ups (the no-recorded-place ruling).
+    ahead = [e for e in list(held_list(runner, key) or ()) + active_items(runner, key, adapter)
+             if is_person_item(runner, e)]
     conversation.steer_place_recorded = True
     conversation.steer_place_generation = generation
-    for e in list(held_list(runner, key) or ()) + active_items(runner, key, adapter):
-        if is_person_item(runner, e):
-            try:
-                setattr(e, _AHEAD_OF_STEER, True)
-            except Exception:
-                pass
+    for e in ahead:
+        try:
+            setattr(e, _AHEAD_OF_STEER, True)
+        except Exception:
+            pass
 
 
 def leftover_steer_index(runner: Any, key: Optional[str], items: List[Any], *, generation: Any = None) -> int:

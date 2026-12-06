@@ -643,3 +643,23 @@ def test_p2_4_merged_release_with_an_absorbed_wake_merges_the_people_main_merges
     runner._session_state(SK).conversation.held_queue[:] = [_text("P1", "p1"), absorbed, _text("P2", "p2")]
     assert qm.restage_held(runner, SK, adapter) == 3
     assert [e.text for e in qm.active_items(runner, SK, adapter)] == [absorbed.text, "P1\n\nP2"]
+
+
+@pytest.mark.asyncio
+async def test_a7_a_place_record_failing_partway_puts_the_leftover_behind_people_ahead_of_wakes(rig, monkeypatch):
+    """A7 nit: a steer-place record that fails while it collects the queued items leaves no place
+    recorded, so the leftover runs behind the people already queued and ahead of the wake-ups (the
+    no-recorded-place ruling), not at the front."""
+    runner, adapter, *_ = rig
+    runner._queue_or_replace_pending_event(SK, _text("A", "a"))
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+
+    def boom(*a, **k):
+        raise RuntimeError("held store unreadable")
+
+    with monkeypatch.context() as m:
+        m.setattr(qm, "held_list", boom)
+        with pytest.raises(RuntimeError):
+            qm.record_steer_place(runner, SK, adapter, _text("X", "x"))
+    order = await _run(runner, adapter, {"final_response": "ok", "pending_steer": "X"})
+    assert order == ["A", "X", "w"]
