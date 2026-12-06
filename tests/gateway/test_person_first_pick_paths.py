@@ -612,3 +612,24 @@ async def test_p0_2_interrupt_message_runs_when_the_only_queued_wake_is_stale(ri
     order = await _run(runner, adapter, {"final_response": "ok", "interrupted": True,
                                          "interrupt_message": "M", "pending_steer": "X"})
     assert order == ["M", "X"]
+
+
+@pytest.mark.asyncio
+async def test_p1_1_merged_release_after_queue_move_keeps_the_leftover_behind_earlier_messages(rig):
+    """P0 held from an earlier /stop, /steer X unread, then B held after the steer and `/queue move 2 1`
+    (the verbs act on held): held is B, P0 and the merged release's head (B) arrived after the steer.
+    Main runs B+P0, then X. A busy /queue B lands in the adapter queue, not in held, so B is put in held
+    directly here (the read's reaching step; see the result file)."""
+    from hermes_cli.queue_verbs import parse_queue_payload
+    runner, adapter, agent, *_ = rig
+    runner._queue_release_mode = "merged"
+    runner._is_goal_continuation_event = lambda e: False
+    runner._session_state(SK).conversation.held_queue.append(_text("P0", "p0"))
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    x = agent.steered[-1]
+    runner._session_state(SK).conversation.held_queue.append(_text("B", "b"))
+    qm.apply_management(runner, parse_queue_payload("move 2 1"), SK, adapter)
+    assert [e.text for e in qm.held_list(runner, SK)] == ["B", "P0"]
+    qm.release_on_turn_end(runner, SK, adapter)
+    order = await _run(runner, adapter, {"final_response": "ok", "pending_steer": x})
+    assert order == ["B\n\nP0", x]
