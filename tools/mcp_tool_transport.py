@@ -252,6 +252,9 @@ class MCPServerTransportMixin:
         breaker state but leaves the session UNPROVEN: flapping transports handshake fine and drop
         moments later, so only keepalive/tool-call success clears the reconnect budget."""
         self.initialize_result = await self._negotiate_session(session, connect_timeout)
+        # fork (t_4e84f868): the turn token may ride only on THIS session, and only if its connection was
+        # built for it; every send re-checks the session it uses against this.
+        self._turn_meta_session = session if getattr(self, "_turn_meta_ok", False) is True else None
         self.session = session
         if mark_lifecycle:
             self._mark_lifecycle_started()
@@ -547,7 +550,7 @@ class MCPServerTransportMixin:
         """Streamable HTTP context manager: mcp >= 1.24.0 gets a caller-owned httpx client; on the
         deprecated API (mcp < 1.24.0) the SDK owns the client. ``turn_meta`` (fork t_4e84f868): this
         connection may carry the run's turn token, so its client reads no proxy from the environment, has
-        no proxy mount, follows no redirect, and the SDK's request-body debug dump is suppressed for it."""
+        no proxy mount and follows no redirect."""
         if not _core._MCP_NEW_HTTP:
             if strict_cfg_headers:  # fail closed: without an owned client redirects can't be hooked
                 raise ImportError(f"MCP server '{self.name}' requires mcp >= 1.24.0 to "
@@ -576,7 +579,6 @@ class MCPServerTransportMixin:
 
         @asynccontextmanager
         async def _owned_client_streams():  # the SDK skips cleanup when http_client is provided
-            _turn_meta._SUPPRESS_BODY_LOG.set(bool(turn_meta))  # copied into the SDK's writer task below
             async with _build_client(**client_kwargs) as http_client:
                 async with _core.streamable_http_client(url, http_client=http_client) as streams:
                     yield streams
@@ -613,7 +615,7 @@ class MCPServerTransportMixin:
             # HTTP attempt on reconnects instead of flapping into the retry budget.
             logger.info("MCP server '%s': using latched SSE fallback transport", self.name)
             return await self._serve_transport(self._sse_transport(*common), "SSE", float(connect_timeout))
-        turn_meta = _core._MCP_NEW_HTTP and _turn_meta.connection_may_carry_meta(self.name, config)
+        turn_meta = _core._MCP_NEW_HTTP and _turn_meta.connection_may_carry_meta(self.name, config, url)
         transport = self._streamable_http_transport(*common, configured_header_names, turn_meta=turn_meta)
         self._turn_meta_ok = turn_meta
         label = "HTTP" if _core._MCP_NEW_HTTP else "legacy HTTP"

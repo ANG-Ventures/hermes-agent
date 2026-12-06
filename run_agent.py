@@ -137,6 +137,7 @@ from model_tools import (
 )
 from tools.terminal_tool_lifecycle import cleanup_vm, get_active_env
 from tools.interrupt import set_interrupt as _set_interrupt
+from tools.mcp_turn_meta import without_turn_tool_meta
 from tools.browser_tool_lifecycle import cleanup_browser
 from tools.connectors.turn import agent_connection_surface, scoped_connection_surface
 
@@ -890,6 +891,7 @@ class AIAgent(
     from agent.background_review import _MEMORY_REVIEW_PROMPT, _SKILL_REVIEW_PROMPT, _COMBINED_REVIEW_PROMPT
     _summarize_background_review_actions = _forward_static("agent.background_review", "summarize_background_review_actions")
 
+    @without_turn_tool_meta  # fork t_4e84f868: the review (queued or launched) never carries the run's token
     def _spawn_background_review(self, messages_snapshot: List[Dict], review_memory: bool = False,
                                  review_skills: bool = False, focus: Optional[str] = None, explicit: bool = False) -> None:
         """Post-turn review entry point: decide WHEN, then spawn.
@@ -922,6 +924,7 @@ class AIAgent(
             return
         self._spawn_background_review_now(**kwargs)
 
+    @without_turn_tool_meta  # fork t_4e84f868: also the direct, deferred and requeued launches
     def _spawn_background_review_now(self, messages_snapshot: List[Dict], review_memory: bool = False,
                                      review_skills: bool = False, focus: Optional[str] = None,
                                      task_cfg: Optional[Dict[str, Any]] = None, _requeue_attempts: int = 0,

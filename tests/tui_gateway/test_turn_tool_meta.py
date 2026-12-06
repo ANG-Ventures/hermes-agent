@@ -109,6 +109,29 @@ class TestRunBinding:
             TURN_TOOL_META.reset(outer)
         assert runs == [("[goal continuation]", None)]
 
+    def test_revoked_at_turn_exit_for_a_worker_that_outlives_the_run(self, turn_env):
+        """Point 6 (outside read): a timeout-abandoned tool worker keeps a copied context; once the turn
+        exits, a NEW call from it carries no token."""
+        import contextvars
+
+        from tools.mcp_turn_meta import forward_meta_for_server
+
+        runs: list = []
+        abandoned = []
+        agent = _recording_agent(runs)
+        record = agent.run_conversation
+
+        def run_conversation(user_message, **kwargs):
+            abandoned.append(contextvars.copy_context())  # what a pool worker holds
+            assert abandoned[0].run(forward_meta_for_server, True, True) is not None  # live during the turn
+            return record(user_message, **kwargs)
+
+        agent.run_conversation = run_conversation
+        session = _session(agent=agent, running=True)
+        server._run_prompt_submit("rid", "sid", session, "go", tool_meta=server._turn_tool_meta(META))
+        assert runs == [("go", META)]
+        assert abandoned[0].run(forward_meta_for_server, True, True) is None
+
     def test_reset_when_the_turn_raises(self, turn_env):
         runs: list = []
         session = _session(agent=_recording_agent(runs, RuntimeError("provider down")), running=True)

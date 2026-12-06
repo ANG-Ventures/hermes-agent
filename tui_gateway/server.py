@@ -5223,6 +5223,10 @@ def _run_prompt_submit(
         try:
             return _run_body_bound()
         finally:
+            # Revoked at turn exit: a worker of this run that outlived it (a timed-out, abandoned tool
+            # thread holding a copied context) makes no new call with it.
+            if callable(getattr(tool_meta, "revoke", None)):
+                tool_meta.revoke()
             _TURN_TOOL_META.reset(tool_meta_token)
 
     def _run_body_bound():

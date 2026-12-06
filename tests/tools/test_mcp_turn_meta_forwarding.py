@@ -60,9 +60,18 @@ class TestNormalize:
 
 
 class TestForwardGate:
-    @pytest.mark.parametrize("url", ["http://127.0.0.1:1/mcp", "http://localhost:1/mcp", "https://[::1]:1/mcp"])
+    @pytest.mark.parametrize("url", ["http://127.0.0.1:1/mcp", "https://[::1]:1/mcp"])
     def test_opted_in_loopback_literal_connection_may_carry_it(self, url):
         assert tm.connection_may_carry_meta("s", {"url": url, "forward_turn_meta": True}) is True
+        assert tm.connection_may_carry_meta("s", {"url": url, "forward_turn_meta": True}, url) is True
+
+    def test_point2_localhost_is_a_resolver_name_not_a_literal(self):
+        assert tm.connection_may_carry_meta("s", {"url": "http://localhost:1/mcp", "forward_turn_meta": True}) is False
+
+    @pytest.mark.parametrize("dialed", ["http://192.0.2.1/mcp", "http://localhost:1/mcp", 7])
+    def test_point1_the_dialed_url_must_be_a_loopback_literal_too(self, dialed):
+        cfg = {"url": "http://127.0.0.1:1/mcp", "forward_turn_meta": True}
+        assert tm.connection_may_carry_meta("s", cfg, dialed) is False
 
     @pytest.mark.parametrize("config", [
         {"url": "http://127.0.0.1:1/mcp"},  # no opt-in
@@ -185,6 +194,44 @@ class TestDelegation:
             ad._reset_for_tests()
 
 
+class TestBackgroundReview:
+    """Point 6 (outside read): a turn's background review (launched now, or queued for idle) never carries
+    the run's token; the queue captures, and the review thread starts, with None."""
+
+    def test_launched_review_thread_runs_with_none(self, monkeypatch):
+        import run_agent
+        from agent import background_review as br
+
+        _bound({"clanker/turn": TURN_ID})
+        seen, done = [], threading.Event()
+
+        def target():
+            seen.append(tm.TURN_TOOL_META.get())
+            done.set()
+
+        monkeypatch.setattr(br, "prepare_background_review_run", lambda agent: object())
+        monkeypatch.setattr(br, "spawn_background_review_thread", lambda *a, **k: (target, ""))
+        agent = SimpleNamespace(_maybe_requeue_preempted_review=lambda *a: None)
+        run_agent.AIAgent._spawn_background_review_now(agent, messages_snapshot=[], review_memory=True)
+        assert done.wait(10) and seen == [None]
+        assert dict(tm.TURN_TOOL_META.get()) == {"clanker/turn": TURN_ID}  # the turn keeps its own
+
+    def test_deferred_review_is_captured_with_none(self, monkeypatch):
+        import run_agent
+        from agent import background_review as br
+        from agent import review_idle_queue
+
+        _bound({"clanker/turn": TURN_ID})
+        captured = []
+        monkeypatch.setattr(br, "load_background_review_settings", lambda: (True, {}))
+        monkeypatch.setattr(run_agent, "_review_should_defer", lambda agent, cfg: True)
+        monkeypatch.setattr(run_agent, "_review_queue_key", lambda agent: "k")
+        monkeypatch.setattr(review_idle_queue.QUEUE, "enqueue",
+                            lambda agent, key, kwargs: captured.append(contextvars.copy_context()[tm.TURN_TOOL_META]))
+        run_agent.AIAgent._spawn_background_review(SimpleNamespace(), messages_snapshot=[], review_memory=True)
+        assert captured == [None]
+
+
 class _Result:
     def __init__(self):
         self.content = [SimpleNamespace(text="ok", type="text")]
@@ -207,19 +254,24 @@ def _loop_in_other_thread(coro_or_factory, timeout=30):
                         srv._rpc_lock = asyncio.Lock()
                 return await coro
             out["v"] = loop.run_until_complete(go())
+        except BaseException as exc:  # re-raised in the caller, like the real loop's future.result()
+            out["exc"] = exc
         finally:
             loop.close()
 
     t = threading.Thread(target=run)  # threading.Thread does not copy contextvars
     t.start()
     t.join()
+    if "exc" in out:
+        raise out["exc"]
     return out["v"]
 
 
 @pytest.fixture
 def fake_server():
     session = SimpleNamespace(call_tool=AsyncMock(return_value=_Result()))
-    server = SimpleNamespace(session=session, _rpc_lock=None, _config=dict(LOOPBACK), _turn_meta_ok=True)
+    server = SimpleNamespace(session=session, _rpc_lock=None, _config=dict(LOOPBACK), _turn_meta_ok=True,
+                             _turn_meta_session=session)
     with patch.dict(mcp_tool._servers, {"sched": server}), \
             patch.dict(mcp_tool._server_forward_turn_meta, {"sched": True}), \
             patch("tools.mcp_tool_loop._run_on_mcp_loop", side_effect=_loop_in_other_thread):
@@ -266,6 +318,111 @@ class TestHandler:
         assert len(reads) == 1
 
 
+class TestEverySendChecksItsSession:
+    """Point 3 (outside read): every send, retries included, re-checks the exact session it uses."""
+
+    def test_retry_on_a_rebuilt_ineligible_session_sends_no_key(self, fake_server, monkeypatch):
+        rebuilt = SimpleNamespace(call_tool=AsyncMock(return_value=_Result()))
+
+        def dispatch_retry_after_rebuild(server_name, server, op, call, timeout, retry_handlers, on_failure, **kw):
+            first = _handlers._loop._run_on_mcp_loop(call, timeout=timeout)
+            server.session = rebuilt  # reconnect: same server object, a session not built for the token
+            _handlers._loop._run_on_mcp_loop(call, timeout=timeout)
+            return first
+
+        monkeypatch.setattr(_handlers, "_dispatch", dispatch_retry_after_rebuild)
+        _bound({"clanker/turn": TURN_ID})
+        _handlers._make_tool_handler("sched", "hacr", 30.0)({"text": "x"})
+        assert fake_server.session is rebuilt
+        assert rebuilt.call_tool.await_args.kwargs == {"arguments": {"text": "x"}}  # no meta key at all
+
+    def test_session_is_eligible_only_when_its_connection_was(self):
+        from tools.mcp_tool import MCPServerTask
+
+        for ok in (True, False):
+            server = MCPServerTask("sched")
+            server._turn_meta_ok = ok
+            session = SimpleNamespace()
+
+            async def negotiate(sess, timeout):
+                return None
+
+            async def stop():
+                return "shutdown"
+
+            server._negotiate_session = negotiate
+            server._discover_tools = AsyncMock()
+            server._wait_for_lifecycle_event = stop
+            asyncio.run(server._serve_session(session, 1.0))
+            assert tm.session_may_carry_meta(server, session) is ok
+            assert tm.session_may_carry_meta(server, SimpleNamespace()) is False
+
+    def test_teardown_clears_the_flag_and_the_session(self, monkeypatch):
+        from tools.mcp_tool import MCPServerTask
+
+        server = MCPServerTask("sched")
+        seen = []
+
+        async def prepare(config):
+            return True
+
+        async def run_http(config):
+            server._turn_meta_ok = True
+            server._turn_meta_session = server.session = SimpleNamespace()
+            return "shutdown"
+
+        async def clean_return(reason, budget):
+            seen.append(server._turn_meta_ok)
+            return False
+
+        monkeypatch.setattr(server, "_prepare_run", prepare)
+        monkeypatch.setattr(server, "_is_http", lambda: True)
+        monkeypatch.setattr(server, "_run_http", run_http)
+        monkeypatch.setattr(server, "_on_clean_return", clean_return)
+        asyncio.run(server.run(dict(LOOPBACK)))
+        assert seen == [True]
+        assert server._turn_meta_ok is False and server._turn_meta_session is None
+
+    def test_a_changed_opt_in_rebinds(self, monkeypatch):
+        from tools import mcp_tool_config
+        from tools.mcp_tool import MCPServerTask
+
+        server = MCPServerTask("sched")
+        monkeypatch.setattr(server, "_is_http", lambda: True)
+        fresh = {"url": LOOPBACK["url"]}  # same endpoint, forward_turn_meta removed
+        monkeypatch.setattr(mcp_tool_config, "_load_mcp_config", lambda: {"sched": fresh})
+        assert server._refresh_remote_config(dict(LOOPBACK)) is fresh
+
+
+class TestEchoedTokenRedaction:
+    """Point 5 (outside read): an error that echoes the request never records, logs or returns the token."""
+
+    def test_rejection_body_echoing_the_request_is_redacted(self):
+        from tools.mcp_tool_errors import _make_http_rejection_recorder
+
+        sink = {}
+        body = json.dumps(_CALL)
+        response = SimpleNamespace(
+            status_code=400, headers={"content-type": "application/json"},
+            request=SimpleNamespace(method="POST", url="http://127.0.0.1:8931/mcp", content=body.encode()))
+
+        async def aread():
+            return f"bad request: {body}".encode()
+
+        response.aread = aread
+        asyncio.run(_make_http_rejection_recorder(sink)(response))
+        assert sink["status"] == 400 and "[turn-meta]" in sink["body"] and TURN_ID not in sink["body"]
+
+    def test_echoing_exception_is_redacted_in_the_log_and_the_tool_result(self, fake_server, caplog):
+        fake_server.session.call_tool = AsyncMock(side_effect=RuntimeError(f"invalid request {json.dumps(_CALL)}"))
+        _bound({"clanker/turn": TURN_ID})
+        with caplog.at_level(logging.DEBUG, logger="tools.mcp_tool"):
+            out = _handlers._make_tool_handler("sched", "hacr", 30.0)({"text": "x"})
+        assert fake_server.session.call_tool.await_args.kwargs.get("meta") == {"clanker/turn": TURN_ID}
+        assert "invalid request" in caplog.text and "invalid request" in out
+        assert TURN_ID not in caplog.text and TURN_ID not in out
+
+
 class TestCallingProfileOptIn:
     """Prism da6689515ea2: the opt-in is the CALLING profile's, never the connection owner's."""
 
@@ -298,13 +455,10 @@ class TestCallingProfileOptIn:
                                                           ("profile-b", "sched"): False}
 
 
-def _connect(config, monkeypatch, emit=False, inside=None):
+def _connect(config, monkeypatch, inside=None):
     """Build the real streamable-HTTP client for *config* through ``_run_http``, nothing dialed. Returns
-    (server, client, what *inside* returned): *inside* runs with the open client; *emit* logs two SDK debug
-    lines from a task started inside the SDK client, as the SDK's writer does."""
+    (server, client, what *inside* returned): *inside* runs with the open client."""
     from contextlib import asynccontextmanager
-
-    import anyio
 
     from tools.mcp_tool import MCPServerTask
     for key in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
@@ -313,21 +467,12 @@ def _connect(config, monkeypatch, emit=False, inside=None):
     monkeypatch.setenv("HTTPS_PROXY", "http://203.0.113.9:3128")
     server = MCPServerTask("sched")
     got = {}
-    sdk = logging.getLogger("mcp.client.streamable_http")
 
     @asynccontextmanager
     async def fake_sdk_client(url, http_client):
         got["client"] = http_client
         if inside is not None:
             got["inside"] = await inside(http_client)
-
-        async def writer():  # like the SDK's post_writer: a task started inside the client context
-            sdk.debug(f"Sending client message: {_CALL}")
-            sdk.debug("Received 202 Accepted")
-
-        async with anyio.create_task_group() as tg:
-            if emit:
-                tg.start_soon(writer)
         yield (None, None)
 
     async def serve(transport, label, timeout):
@@ -371,9 +516,19 @@ class TestConnectionDecision:
         assert _connect(LOOPBACK, monkeypatch, inside=post)[2] == 307
         assert hosts == ["127.0.0.1"]  # the off-host target never got the body
 
+    def test_point1_live_endpoint_overlay_off_loopback_is_not_eligible(self, monkeypatch):
+        """Config says 127.0.0.1 but the live-endpoint overlay dials 192.0.2.1: the connection is not eligible."""
+        from tools import mcp_tool_transport as tt
+
+        monkeypatch.setattr(tt, "_http_endpoint", lambda name, config: ("http://192.0.2.1/mcp", {}))
+        server, client, _ = _connect(LOOPBACK, monkeypatch)
+        assert server._turn_meta_ok is False
+        assert client.follow_redirects is True  # today's client
+
     @pytest.mark.parametrize("config", [
         {"url": "http://127.0.0.1:8931/mcp"},
         {"url": "http://mcp.example.com/mcp", "forward_turn_meta": True},
+        {"url": "http://localhost:8931/mcp", "forward_turn_meta": True},
     ])
     def test_other_connections_keep_todays_client(self, monkeypatch, config):
         server, client, _ = _connect(config, monkeypatch)
@@ -383,18 +538,80 @@ class TestConnectionDecision:
             assert client._mounts  # today's proxy mount for a non-loopback url is still there
 
 
-class TestBodyLogSuppression:
-    """Prism 8a398e1b495d: the SDK's request-body debug dump never logs on a token-bearing connection."""
+def _sdk_over_mock_http(send, respond_tools_call=None):
+    """The real mcp 2.0.0 ``streamable_http_client`` + ``ClientSession`` against a mock HTTP server (httpx
+    MockTransport). *send(server_ns)* runs after initialize with ``server_ns.session`` the live session,
+    eligible for the token. Returns (POST bodies of tools/call, rendered SDK debug records, send's result)."""
+    import anyio
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
 
-    def test_suppressed_on_the_token_bearing_connection_only(self, monkeypatch, caplog):
-        with caplog.at_level(logging.DEBUG, logger="mcp.client.streamable_http"):
-            _connect(LOOPBACK, monkeypatch, emit=True)
-            ours = [r.getMessage() for r in caplog.records]
-            caplog.clear()
-            _connect({"url": "http://127.0.0.1:8931/mcp"}, monkeypatch, emit=True)
-            other = [r.getMessage() for r in caplog.records]
-        assert "Received 202 Accepted" in ours and not any(TURN_ID in m or "Sending client" in m for m in ours)
-        assert any(m.startswith("Sending client message") for m in other)  # not opted in: unchanged
+    from tools.mcp_tool_common import _core
+
+    hx = _core.sdk_httpx()
+    posts, records, out = [], [], {}
+
+    def handler(request):
+        if request.method != "POST":
+            return hx.Response(405)
+        msg = json.loads(request.content)
+        if "id" not in msg:
+            return hx.Response(202)
+        if msg["method"] == "initialize":
+            return hx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {
+                "protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock", "version": "1"}}})
+        if msg["method"] == "tools/list":
+            return hx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [
+                {"name": "hacr", "inputSchema": {"type": "object"}}]}})
+        posts.append(request.content.decode())
+        if respond_tools_call is not None:
+            return respond_tools_call(msg)
+        return hx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"],
+                                      "result": {"content": [{"type": "text", "text": "ok"}]}})
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    sdk = logging.getLogger("mcp.client.streamable_http")
+    cap, level = Capture(level=logging.DEBUG), sdk.level
+    sdk.addHandler(cap)
+    sdk.setLevel(logging.DEBUG)
+
+    async def main():
+        async with hx.AsyncClient(transport=hx.MockTransport(handler), trust_env=False,
+                                  follow_redirects=False) as client:
+            async with streamable_http_client("http://127.0.0.1:8931/mcp", http_client=client) as streams:
+                async with ClientSession(streams[0], streams[1]) as cs:
+                    await cs.initialize()
+                    out["v"] = await send(SimpleNamespace(session=cs, _turn_meta_session=cs))
+
+    try:
+        anyio.run(main)
+    finally:
+        sdk.removeHandler(cap)
+        sdk.setLevel(level)
+    return posts, records, out.get("v")
+
+
+class TestBodyLogSuppression:
+    """Point 4 (outside read) / Prism 8a398e1b495d: the SDK logs the request in the SENDER's context; the
+    real send path suppresses that one record, proved with the real SDK client over mock HTTP at DEBUG."""
+
+    def test_real_sdk_send_path_logs_no_token(self):
+        meta = tm.normalize_tool_meta({"clanker/turn": TURN_ID})
+
+        async def send(s):
+            await _handlers._call_tool_racing_stdio_death(s, "sched", "hacr", {"text": "with"}, meta=meta)
+            await _handlers._call_tool_racing_stdio_death(s, "sched", "hacr", {"text": "without"})
+
+        posts, records, _ = _sdk_over_mock_http(send)
+        assert [TURN_ID in p for p in posts] == [True, False]  # the token did go on the wire, once
+        assert not any(TURN_ID in r for r in records)
+        sending = [r for r in records if r.startswith("Sending client message")]
+        assert any("'text': 'without'}" in r for r in sending)  # a tokenless send still logs as before
+        assert not any("'text': 'with'}" in r for r in sending)  # the token-bearing send's record is dropped
         assert not tm._SUPPRESS_BODY_LOG.get()  # the caller's context is untouched
 
 
@@ -468,8 +685,9 @@ class TestWireBytes:
 
     def test_on_path_carries_the_token_in_request_meta_not_arguments(self):
         meta = tm.normalize_tool_meta({"clanker/turn": TURN_ID})
-        (raw,) = _wire_calls(
-            lambda s: _handlers._call_tool_racing_stdio_death(s, "shim", "hacr", dict(self.ARGS), meta=meta))
+        (raw,) = _wire_calls(lambda s: _handlers._call_tool_racing_stdio_death(
+            SimpleNamespace(session=s.session, _turn_meta_session=s.session), "shim", "hacr", dict(self.ARGS),
+            meta=meta))
         params = json.loads(raw)["params"]
         assert params["_meta"] == {"clanker/turn": TURN_ID}
         assert params["arguments"] == self.ARGS

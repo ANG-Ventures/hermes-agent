@@ -94,6 +94,19 @@ def _is_streamable_http_rejection(exc: BaseException) -> bool:
 _HTTP_REJECTION_BODY_CHARS = 300
 
 
+def _redact_request_meta(request, text: str) -> str:
+    """*text* with every string value of the request's ``params._meta`` (the run's turn token, fork
+    t_4e84f868) replaced. A request with no readable JSON ``_meta`` leaves *text* unchanged."""
+    try:
+        meta = json.loads(request.content)["params"]["_meta"]
+    except Exception:
+        return text
+    if not isinstance(meta, dict):
+        return text
+    from tools.mcp_turn_meta import redact_turn_meta
+    return redact_turn_meta(text, {k: v for k, v in meta.items() if isinstance(v, str) and v})
+
+
 def _make_http_rejection_recorder(sink: dict):
     """httpx response hook for the owned Streamable HTTP client: remembers the last 4xx/5xx the server
     sent (status, method, URL, head of the body). mcp >= 2.0 folds a non-2xx whose body it cannot
@@ -112,6 +125,8 @@ def _make_http_rejection_recorder(sink: dict):
                 body = " ".join(raw[:_HTTP_REJECTION_BODY_CHARS * 4].decode("utf-8", "replace").split())
             except Exception:  # the failure itself is still reported, just without the body
                 body = ""
+        # fork (t_4e84f868): a body that echoes the request must not keep the request's turn token.
+        body = _redact_request_meta(response.request, body)
         sink.update(status=response.status_code, method=response.request.method,
                     url=str(response.request.url), body=body[:_HTTP_REJECTION_BODY_CHARS])
 

@@ -83,8 +83,10 @@ def _env_ref_name(ref: str) -> str:
 
 
 def _sanitize_error(text: str) -> str:
-    """Replace credential-like patterns with [REDACTED] before text reaches the LLM."""
-    return _CREDENTIAL_PATTERN.sub("[REDACTED]", text)
+    """Replace credential-like patterns with [REDACTED] before text reaches the LLM, and the calling run's
+    turn token (fork t_4e84f868: an error that echoes the request) with [turn-meta]."""
+    from tools.mcp_turn_meta import redact_turn_meta
+    return _CREDENTIAL_PATTERN.sub("[REDACTED]", redact_turn_meta(text))
 
 
 def _exc_str(exc: BaseException) -> str:

@@ -304,7 +304,7 @@ class MCPServerRunMixin:
         self._error = exc
         self._ready.set()
 
-    _REMOTE_REBIND_KEYS = ("url", "auth", "oauth", "headers", "transport")
+    _REMOTE_REBIND_KEYS = ("url", "auth", "oauth", "headers", "transport", "forward_turn_meta")
 
     def _refresh_remote_config(self, config: dict) -> dict:
         """Before rebuilding a remote transport, re-read this server's definition from config.yaml and
@@ -371,6 +371,9 @@ class MCPServerRunMixin:
                     break
             finally:
                 self.session = None
+                # fork (t_4e84f868): a torn-down connection carries no turn token; the next build decides anew.
+                self._turn_meta_ok = False
+                self._turn_meta_session = None
                 # Stale PIDs must never fast-fail the NEXT transport's calls.
                 self._stdio_child_pids = set()
 
