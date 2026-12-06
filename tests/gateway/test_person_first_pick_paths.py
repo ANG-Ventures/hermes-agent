@@ -283,17 +283,6 @@ async def test_row05b_control_stop_holds_a_leftover_already_queued_and_it_runs_o
     assert order == [x]
 
 
-# ------------------------------------------------------------------ row 5c (better: R5)
-
-def test_row05c_stop_holds_an_absorbed_wake_with_the_people(rig):
-    runner, adapter, *_ = rig
-    runner._is_goal_continuation_event = lambda e: False
-    absorbed = _absorbed("[wake] w\n\nplease check")
-    assert qm.rewrite_active(runner, SK, adapter, [absorbed, _text("later", "p"), _wake("plain")])
-    qm.hold_user_items(runner, SK, adapter)
-    assert [e.text for e in qm.held_list(runner, SK)] == [absorbed.text, "later"]
-
-
 # ------------------------------------------------------------------ row 6b (same: as-is on the adapter path)
 
 @pytest.mark.asyncio

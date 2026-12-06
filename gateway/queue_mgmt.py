@@ -222,13 +222,12 @@ def hold_user_items(runner: Any, key: str, adapter: Any) -> int:
     try:
         active = active_items(runner, key, adapter)
         paused = runner._session_state(key).conversation.automatic_turns_paused is True
-        # One person predicate with the pick (R5): an absorbed wake is held with the people.
-        users = [e for e in active if paused or is_person_item(runner, e)]
+        users = [e for e in active if paused or not is_system_event(runner, e)]
         if users:
             held_store = runner._session_state(key).conversation.held_queue
             before = len(held_store)
             held_store.extend(users)
-            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and not is_person_item(runner, e)]):
+            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and is_system_event(runner, e)]):
                 del held_store[before:]
                 return before
             logger.info("queue_mgmt op=hold session=%s moved=%d held=%d", key, len(users), len(held_store))
@@ -281,10 +280,10 @@ async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) ->
     if not _unpark(runner, key, event):
         return True  # a /queue verb removed or rewrote it meanwhile; that verb owns it now
     state = runner._session_state(key).conversation
-    wakes = [e for e in state.held_queue if not is_person_item(runner, e)]
+    wakes = [e for e in state.held_queue if is_system_event(runner, e)]
     if wakes and not rewrite_active(runner, key, adapter, active_items(runner, key, adapter) + wakes):
         raise RuntimeError("Cannot resume held notifications: adapter queue unavailable")
-    state.held_queue[:] = [e for e in state.held_queue if is_person_item(runner, e)]
+    state.held_queue[:] = [e for e in state.held_queue if not is_system_event(runner, e)]
     log_items(runner, "resume_wake", key, wakes, with_preview=False)
     state.automatic_turns_paused = False
     return False
@@ -606,7 +605,7 @@ def release_on_turn_end(runner: Any, key: str, adapter: Any) -> int:
         state = runner._peek_session_state(key)
         if state is None or state.conversation.automatic_turns_paused is True:
             return 0
-        if not any(is_person_item(runner, e) for e in state.conversation.held_queue):
+        if not any(not is_system_event(runner, e) for e in state.conversation.held_queue):
             return 0
         return restage_held(runner, key, adapter, trigger="turn_end") or 0
     except Exception:

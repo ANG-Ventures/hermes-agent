@@ -433,16 +433,16 @@ def _absorbed(text: str) -> MessageEvent:
     return wake
 
 
-def test_d_hold_keeps_an_absorbed_wake_with_the_people_in_its_place(rig):
-    """(D) R5: hold uses the pick's predicate (queue_mgmt.is_person_item). Not paused, an absorbed wake
-    is held like the person text it carries, in its place."""
+def test_d_hold_leaves_an_absorbed_wake_active_as_on_main(rig):
+    """(D) /stop holds the people and leaves an absorbed wake in the queue, as on main: it is not held
+    with the people, so /stop and its lifting treat it exactly as main does (independent read, Scope)."""
     runner, adapter, *_ = rig
     runner._is_goal_continuation_event = lambda e: False
     absorbed, later = _absorbed("[wake] w\n\nplease check"), _text("later", "p")
     assert qm.rewrite_active(runner, SK, adapter, [absorbed, later, _wake("plain wake")])
     qm.hold_user_items(runner, SK, adapter)
-    assert _held_texts(runner) == [absorbed.text, "later"]
-    assert [e.text for e in qm.active_items(runner, SK, adapter)] == ["plain wake"]
+    assert _held_texts(runner) == ["later"]
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == [absorbed.text, "plain wake"]
 
 
 def test_d_release_puts_an_absorbed_wake_before_later_people(rig):
@@ -456,12 +456,31 @@ def test_d_release_puts_an_absorbed_wake_before_later_people(rig):
     assert [e.text for e in qm.active_items(runner, SK, adapter)] == [absorbed.text, "later", "plain wake"]
 
 
-def test_d_turn_end_release_counts_an_absorbed_wake_as_a_person_item(rig):
+def test_d_turn_end_release_ignores_a_held_absorbed_wake_as_on_main(rig):
+    """(D) Only a held person message triggers the turn-end release, as on main: a held absorbed wake
+    alone does not."""
     runner, adapter, *_ = rig
     runner._is_goal_continuation_event = lambda e: False
     runner._session_state(SK).conversation.automatic_turns_paused = False
     runner._session_state(SK).conversation.held_queue[:] = [_absorbed("[wake] w\n\nplease check")]
-    assert qm.release_on_turn_end(runner, SK, adapter) == 1
+    assert qm.release_on_turn_end(runner, SK, adapter) == 0
+
+
+@pytest.mark.asyncio
+async def test_d_lifting_stop_resumes_an_absorbed_wake_as_on_main():
+    """(D) Lifting /stop resumes every held wake, an absorbed one included, as on main; held keeps the
+    people (independent read, Scope: PR-A left the absorbed wake held)."""
+    from tests.gateway.test_interrupt_keeps_parked_internal_wake import _event, _gateway
+    from tests.gateway.test_stop_resume_nonstop_race import _paused
+    adapter, runner, source, key = _gateway()
+    state = _paused(runner, key)
+    absorbed = _event(source, "[wake] w\n\nplease check", internal=True)
+    absorbed._absorbed_person_input = True
+    earlier = _event(source, "earlier", internal=False)
+    state.conversation.held_queue[:] = [absorbed, earlier]
+    assert await qm.gate_stopped_event(runner, key, _event(source, "continue", internal=False), adapter) is False
+    assert state.conversation.held_queue == [earlier]
+    assert qm.active_items(runner, key, adapter) == [absorbed]
 
 
 @pytest.mark.asyncio
