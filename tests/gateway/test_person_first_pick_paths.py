@@ -80,13 +80,15 @@ async def test_row02_person_waiting_behind_a_wake_runs_first(rig):
 # ------------------------------------------------------------------ row 3a (control)
 
 @pytest.mark.asyncio
-async def test_row03a_control_unread_steer_with_nothing_queued_stays_eventless(rig):
+async def test_row03a_unread_steer_with_nothing_queued_is_one_event_and_runs_once(rig):
+    """PR-B (owner's ruling): the empty-queue leftover is one queued event, popped at once."""
     runner, adapter, agent, *_ = rig
     assert (await _busy(runner, _text("X", "x"), "steer", agent)).steered
     adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
     event, pending = await runner._run_agent_drain_pending(
         {"final_response": "ok", "pending_steer": "X"}, adapter, _source(), SK)
-    assert event is None and pending == "X"
+    assert event is not None and event.text == "X" and pending == "X"
+    assert qm.active_items(runner, SK, adapter) == []
 
 
 # ------------------------------------------------------------------ row 3b (control)
@@ -253,9 +255,10 @@ async def test_row04_control_queued_item_wins_over_interrupt_message(rig):
 
 # ------------------------------------------------------------------ rows 5 and 6 (control)
 
-def test_row05_row06_control_stop_and_busy_queue_run_drop_an_unread_steer():
-    """/stop and busy /queue run hard-cancel the turn, which drops the agent's unread steer buffer, as
-    on main (W1, PR-B). PR-A does not change agent/turn_recovery.py or the /stop path."""
+def test_row05_row06_the_hard_cancel_wipe_still_runs_and_stop_takes_first():
+    """The abort path still wipes the agent's steer buffer (agent/turn_recovery.py is unchanged). /stop
+    and busy /queue run now take the unread steer before the interrupt (PR-B), so the wipe finds it
+    empty; the matrix rows row01a and row10 drive that."""
     from unittest.mock import MagicMock
     from agent.turn_recovery import abort_turn_on_interrupt
     agent = MagicMock()

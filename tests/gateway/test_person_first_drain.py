@@ -221,13 +221,17 @@ async def test_draining_spools_the_leftover_and_leaves_the_wake_queued(rig):
 
 
 @pytest.mark.asyncio
-async def test_empty_queue_leftover_stays_eventless(rig):
-    """I8: with nothing queued the leftover path is main's: eventless, text as-is."""
+async def test_empty_queue_leftover_is_one_event_and_runs_once(rig):
+    """PR-B (owner's ruling, t_1eb0a176): with nothing queued the leftover is one queued event too,
+    popped at once into the in-flight mark, its text as-is; nothing is left queued."""
     runner, adapter, *_ = rig
     adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
     event, pending = await runner._run_agent_drain_pending(
         {"final_response": "ok", "pending_steer": "X"}, adapter, _source(), SK)
-    assert event is None and pending == "X"
+    assert event is not None and event.text == "X" and pending == "X"
+    assert getattr(event, "_leftover_steer", False) is True
+    assert runner._session_state(SK).conversation.inflight_followup is event
+    assert qm.active_items(runner, SK, adapter) == []
 
 
 # ------------------------------------------------------------------ R6: per-message context
@@ -341,8 +345,7 @@ async def test_leftover_that_is_a_real_command_is_discarded(monkeypatch, tmp_pat
 @pytest.mark.asyncio
 async def test_stop_during_reply_delivery_holds_the_prioritized_unread_steer(monkeypatch, tmp_path):
     """Kept from PR #692 (rewritten): ping ends with steer X unread, `/queue z` arrived meanwhile,
-    the reply send blocks and /stop lands. Both person inputs are held, X (older) first. This covers
-    the delivery window only, not a /stop while the turn runs (known gap)."""
+    the reply send blocks and /stop lands. Both person inputs are held, X (older) first."""
     rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
     rig.pause_on_stop = True
     rig.adapter.block_text, rig.adapter.send_entered = "answer ping", asyncio.Event()
@@ -413,9 +416,9 @@ def test_prism_9a6becca10bc_repro_mixed_head_watch_survives_the_cap(monkeypatch,
 
 # ------------------------------------------------------------------ pins and invariants
 
-def test_stop_mid_turn_still_hard_cancels_an_unread_steer():
-    """Apollo ruling (ii): main's /stop behaviour stays as it is in this PR (known gap, owner asked):
-    an interrupted exit drops the agent's unread steer buffer (agent/turn_recovery.py)."""
+def test_the_hard_cancel_wipe_still_runs_and_stop_takes_first():
+    """The abort path's buffer wipe is unchanged (agent/turn_recovery.py); /stop now takes the unread
+    steer before it requests the interrupt (PR-B), so the wipe finds the buffer empty."""
     from agent.turn_recovery import abort_turn_on_interrupt
     agent = MagicMock()
     out = abort_turn_on_interrupt(agent, [], None, 1, abort_message="stopped", interrupt_text="stopped")
