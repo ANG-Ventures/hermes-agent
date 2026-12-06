@@ -2360,7 +2360,10 @@ class GatewayInboundMixin:
         self, *, event: MessageEvent, source: SessionSource, history: List[Dict[str, Any]],
         session_key: Optional[str] = None, session_id: Optional[str] = None,
     ) -> Optional[str]:
-        """Run inbound preprocessing under the routed profile when multiplexed."""
+        """Run inbound preprocessing under the routed profile when multiplexed. A person's unread steer
+        (``_leftover_steer``: requeued at turn end) runs with its text as-is."""
+        if getattr(event, "_leftover_steer", False):
+            return event.text
         from gateway.run import _async_profile_runtime_scope
         kwargs = dict(event=event, source=source, history=history, session_key=session_key, session_id=session_id)
         if getattr(getattr(self, "config", None), "multiplex_profiles", False):

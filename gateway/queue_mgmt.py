@@ -75,17 +75,30 @@ def select_person_first(runner: Any, key: str, adapter: Any) -> bool:
 _AHEAD_OF_STEER = "_ahead_of_steer"
 
 
-def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any) -> None:
-    """On the first accepted person steer since the last drain, mark every person item queued or held
-    at that moment: each arrived before the steer, so an unread leftover of it runs behind the last of
-    them (``leftover_steer_index``). The mark rides the object, so ``/queue move``, the held release,
-    the put-back and ``merge_user_events`` keep it. Later steers before the drain do not move it."""
+def _run_generation(runner: Any, key: str) -> Any:
+    return getattr(getattr(runner._session_state(key), "persistent", None), "run_generation", None)
+
+
+def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any, *,
+                       buffer_was_empty: bool = False) -> None:
+    """On an accepted person steer, mark every person item queued or held at that moment: each arrived
+    before the steer, so an unread leftover of it runs behind the last of them (``leftover_steer_index``).
+    The mark rides the object, so ``/queue move``, the held release, the put-back and
+    ``merge_user_events`` keep it. A place is recorded once per batch of unread steers: a later steer
+    keeps it while the agent's steer buffer still holds an earlier one (one leftover string). It is
+    recorded again when the buffer was empty before this steer (*buffer_was_empty*: every earlier steer
+    was read, so this one starts the leftover), or when the place was recorded under another run
+    generation (stale, counted as absent)."""
     if not key or event is None or getattr(event, "internal", False):
         return
     conversation = runner._session_state(key).conversation
-    if conversation.steer_place_recorded:
-        return
+    generation = _run_generation(runner, key)
+    if getattr(conversation, "steer_place_recorded", False):
+        if not buffer_was_empty and getattr(conversation, "steer_place_generation", None) == generation:
+            return
+        clear_steer_place(runner, key, adapter)
     conversation.steer_place_recorded = True
+    conversation.steer_place_generation = generation
     for e in list(held_list(runner, key) or ()) + active_items(runner, key, adapter):
         if is_person_item(runner, e):
             try:
@@ -94,19 +107,33 @@ def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any
                 pass
 
 
-def leftover_steer_index(runner: Any, items: List[Any]) -> int:
-    """Where an unread leftover steer goes in *items*: right after the last item marked by
-    ``record_steer_place``, else 0 (no place recorded: ahead of everything queued)."""
-    marked = [n for n, e in enumerate(items) if getattr(e, _AHEAD_OF_STEER, False)]
-    return marked[-1] + 1 if marked else 0
+def leftover_steer_index(runner: Any, key: Optional[str], items: List[Any], *, generation: Any = None) -> int:
+    """Where an unread leftover steer goes in *items*. With a place recorded (by the ending turn's
+    generation, when given): right after the last item marked by ``record_steer_place``, else 0 (the
+    steer came before everything queued). With no place recorded (a steer that bypassed
+    ``record_steer_place``): behind the person items already queued, ahead of the internal ones."""
+    state = runner._peek_session_state(key) if key else None
+    conversation = getattr(state, "conversation", None)
+    recorded = bool(getattr(conversation, "steer_place_recorded", False)) and (
+        generation is None or getattr(conversation, "steer_place_generation", None) == generation)
+    if recorded:
+        marked = [n for n, e in enumerate(items) if getattr(e, _AHEAD_OF_STEER, False)]
+        return marked[-1] + 1 if marked else 0
+    people = [n for n, e in enumerate(items) if is_person_item(runner, e)]
+    return people[-1] + 1 if people else 0
 
 
-def clear_steer_place(runner: Any, key: Optional[str], adapter: Any) -> None:
-    """Every turn-end drain (and the stale-generation skip) ends the recorded steer place."""
+def clear_steer_place(runner: Any, key: Optional[str], adapter: Any, generation: Any = None) -> None:
+    """Every turn-end drain ends the recorded steer place. The stale-generation skip passes its
+    *generation* and ends only a place its own generation recorded (#698 Prism a8fedabe6cb6): the
+    current turn's place is left as it is."""
     state = runner._peek_session_state(key) if key else None
     if state is None:
         return
+    if generation is not None and getattr(state.conversation, "steer_place_generation", None) != generation:
+        return
     state.conversation.steer_place_recorded = False
+    state.conversation.steer_place_generation = None
     for e in (list(state.conversation.held_queue or ()) + active_items(runner, key, adapter)
               + [state.conversation.inflight_followup]):
         if e is not None and getattr(e, _AHEAD_OF_STEER, False):
@@ -539,9 +566,9 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         return 0
     released = len(users) + len(system)
     # Merged mode merges only plain person items; with an absorbed wake among them each item keeps its turn.
-    # A held leftover steer is never a merge target either (F1, #698): each item keeps its own turn.
+    # A held leftover steer merges like any person item: the merged copy is prepared (merge_user_events).
     merged = (release_mode(runner) == "merged" and len(users) > 1
-              and not any(is_system_event(runner, e) or getattr(e, "_leftover_steer", False) for e in users))
+              and not any(is_system_event(runner, e) for e in users))
     originals = list(users)
     if merged:
         users = [merge_user_events(users)]

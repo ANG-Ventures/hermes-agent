@@ -244,7 +244,7 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
 
 
 # init=False MessageEvent flags that ARE carried: set on the rebuilt event by ``restore_carried_flags``.
-CARRIED_FLAGS = ("_leftover_steer",)
+CARRIED_FLAGS = ("_leftover_steer", "_absorbed_person_input")
 
 
 def restore_carried_flags(event: Any, fields: Any) -> None:
