@@ -86,6 +86,8 @@ def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any
     if getattr(conversation, "steer_place_recorded", False):   # stand-in states predate the field
         return
     conversation.steer_place_recorded = True
+    conversation.steer_place_generation = getattr(getattr(runner._session_state(key), "persistent", None),
+                                                  "run_generation", None)
     for e in list(held_list(runner, key) or ()) + active_items(runner, key, adapter):
         if is_person_item(runner, e):
             try:
@@ -101,12 +103,17 @@ def leftover_steer_index(runner: Any, items: List[Any]) -> int:
     return marked[-1] + 1 if marked else 0
 
 
-def clear_steer_place(runner: Any, key: Optional[str], adapter: Any) -> None:
-    """Every turn-end drain (and the stale-generation skip) ends the recorded steer place."""
+def clear_steer_place(runner: Any, key: Optional[str], adapter: Any, generation: Any = None) -> None:
+    """Every turn-end drain ends the recorded steer place. The stale-generation skip passes its
+    *generation* and ends only a place its own turn recorded (#698 Prism a8fedabe6cb6): the current
+    turn's place is left as it is."""
     state = runner._peek_session_state(key) if key else None
     if state is None:
         return
+    if generation is not None and getattr(state.conversation, "steer_place_generation", None) != generation:
+        return
     state.conversation.steer_place_recorded = False
+    state.conversation.steer_place_generation = None
     for e in (list(state.conversation.held_queue or ()) + active_items(runner, key, adapter)
               + [state.conversation.inflight_followup]):
         if e is not None and getattr(e, _AHEAD_OF_STEER, False):

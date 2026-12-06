@@ -1052,3 +1052,25 @@ def test_58340bd36fef_stop_holds_a_prioritized_absorbed_wake_taken_from_flight_a
     assert len(held) == 1 and held[0] is absorbed
     assert qm.claim_inflight(runner, SK, absorbed) is False
 
+
+@pytest.mark.asyncio
+async def test_a8fedabe6cb6_late_stale_turn_keeps_the_current_turns_steer_place(monkeypatch, tmp_path):
+    """a8fedabe6cb6: the current turn (T2) accepted a steer, so A (queued before it) is marked. A late
+    stale turn (T1) reaching its stale skip clears only a place T1 itself recorded, so A keeps its mark
+    and T2's leftover still goes behind A (R2)."""
+    rig = _rig_with_unread_steer(monkeypatch, tmp_path, "X steered")
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    await rig.adapter.handle_message(_msg("/queue A"))
+    rig.runner._session_state(KEY).conversation.automatic_turns_paused = True
+    qm.hold_user_items(rig.runner, KEY, rig.adapter)                          # A held
+    rig.runner._begin_session_run_generation(KEY)                             # T2 owns it; T1 is stale
+    qm.record_steer_place(rig.runner, KEY, rig.adapter, _msg("Y steered"))   # T2 accepted a steer
+    rig.gates["ping"].set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    conv = rig.runner._session_state(KEY).conversation
+    held_a = [e for e in qm.held_list(rig.runner, KEY) if e.text == "A"]
+    assert conv.steer_place_recorded
+    assert held_a and getattr(held_a[0], "_ahead_of_steer", False) is True
+    assert _held(rig) == ["A", "X steered"]
