@@ -632,3 +632,14 @@ async def test_p1_1_merged_release_after_queue_move_keeps_the_leftover_behind_ea
     qm.release_on_turn_end(runner, SK, adapter)
     order = await _run(runner, adapter, {"final_response": "ok", "pending_steer": x})
     assert order == ["B\n\nP0", x]
+
+
+def test_p2_1_inflight_slot_treats_an_absorbed_wake_as_main_does(rig):
+    """The in-flight slot is main's: a wake (one that absorbed person text included) is never marked,
+    and its claim passes even when the slot holds something else."""
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    absorbed = _absorbed("[wake] w\n\nplease check")
+    qm.mark_inflight(runner, SK, absorbed)
+    assert runner._session_state(SK).conversation.inflight_followup is None
+    assert qm.claim_inflight(runner, SK, absorbed)

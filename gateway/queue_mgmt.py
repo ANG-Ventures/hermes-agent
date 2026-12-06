@@ -310,7 +310,7 @@ def mark_inflight(runner: Any, key: str, event: Any) -> None:
     sets it, None or a system event clears it. Nothing is written on the event. Never raises."""
     try:
         state = runner._session_state(key).conversation
-        state.inflight_followup = event if event is not None and is_person_item(runner, event) else None
+        state.inflight_followup = event if event is not None and not is_system_event(runner, event) else None
     except Exception:
         logger.debug("queue_mgmt inflight mark failed for %s", key, exc_info=True)
 
@@ -319,7 +319,7 @@ def claim_inflight(runner: Any, key: str, event: Any) -> bool:
     """The follow-up turn takes ``event``: True only when the mark IS this event (then cleared). A
     reclaim cleared the mark, so a reclaimed event is refused and never runs twice. System events
     are never marked and always pass."""
-    if not is_person_item(runner, event):
+    if is_system_event(runner, event):
         return True
     state = runner._peek_session_state(key)
     if state is None or getattr(state.conversation, "inflight_followup", None) is not event:
