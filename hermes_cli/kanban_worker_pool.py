@@ -615,7 +615,9 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
     advice, never a hold (None); a covering set still narrows the take.
     ``absent`` (t_8c6e92c4, :func:`absent_hosts`): hosts this tick's probe
     could not reach cover nothing, so an away roaming host never narrows the
-    take to itself while present hosts have room."""
+    take to itself while present hosts have room. A host whose fleet-roles
+    state is not ``active`` (draining, drained) takes no new work and is never
+    probed, so it covers nothing either (t_82dd9b0f)."""
     if honor_declared and declares_requirements(body):
         return None
     needs = card_needs(body)
@@ -624,7 +626,8 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
     caps = getattr(pool, "caps", None) or {}
     gone = {a.lower() for a in absent}
     hosts = tuple(h.name for h in (getattr(pool, "pool_hosts", ()) or ())
-                  if h.name.lower() not in gone and needs <= caps.get(h.name.lower(), frozenset()))
+                  if h.state == "active" and h.name.lower() not in gone
+                  and needs <= caps.get(h.name.lower(), frozenset()))
     return None if prose_advisory and not hosts else hosts
 
 

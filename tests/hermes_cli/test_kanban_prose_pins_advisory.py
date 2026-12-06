@@ -325,3 +325,50 @@ def test_present_covering_host_still_narrows_the_take(home, monkeypatch):
         tid = _card(conn, LAUNCHD)
         _res, spawned = _tick_on(conn, _away_plan(mbp_answers=True))
         assert spawned == [(tid, "mbp-2026")]
+
+
+# -- t_82dd9b0f: a covering host that is DRAINING is no candidate either ---------
+# 2026-12-06: t_270dce84's body quoted "`launchctl print` shows `last exit code = 1`"; the reach matrix gives
+# studio_launchd to mbp-2026 only, and mbp-2026 has been fleet-roles state "draining" since 11-11. A draining host
+# is never probed (reachable None, so absent_hosts() does not name it) and never takes new work, yet it still
+# narrowed the take to itself: 8 h ready, 0 runs, every tick `unified_admission (mbp-2026: closed:no sample)`.
+
+# The measured body line, verbatim.
+LAUNCHD_QUOTED = "The run it came from: the LaunchAgent. `launchctl print` shows `last exit code = 1`, runs = 1.\n"
+
+
+def _draining_plan(mbp_state: str):
+    hosts = [_host("ace-ai", 0),
+             kwp.PoolHost(name="mbp-2026", ssh_host="mbp-2026", ssh_user=kwp.SSH_USER, slots=2, capacity_pct=0.8,
+                          absence="required", profiles=("alpha",), state=mbp_state, enabled=True, priority=1)]
+    cfg = kwp.PoolConfig(hosts=("ace-ai", "mbp-2026"), profiles=("alpha",), pool_hosts=tuple(hosts),
+                         caps={"mbp-2026": frozenset({"studio_launchd"})})
+    p = kwp.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg)
+    p.band, p.spill_reason = "spilling", "load"
+    return p
+
+
+def test_draining_covering_host_does_not_narrow():
+    plan = _draining_plan("draining")
+    assert plan.detail["mbp-2026"]["reachable"] is None          # not probed: unknown, so not "absent"
+    assert kwp.card_needs(LAUNCHD_QUOTED) == frozenset({"studio_launchd"})
+    assert kwp.needs_allowed_hosts(LAUNCHD_QUOTED, plan.config, prose_advisory=True,
+                                   absent=kwp.absent_hosts(plan)) is None
+    assert kwp.needs_allowed_hosts(LAUNCHD_QUOTED, plan.config, absent=kwp.absent_hosts(plan)) == ()
+
+
+def test_card_needing_a_draining_hosts_cap_lands_on_an_active_host(home, monkeypatch):
+    _cfg(monkeypatch)
+    with kb.connect_closing() as conn:
+        tid = _card(conn, LAUNCHD_QUOTED)
+        res, spawned = _tick_on(conn, _draining_plan("draining"))
+        assert spawned == [(tid, "ace-ai")]
+        assert tid not in (res.placement_waits or {})
+
+
+def test_active_covering_host_still_narrows_after_the_drain_rule(home, monkeypatch):
+    _cfg(monkeypatch)
+    with kb.connect_closing() as conn:
+        tid = _card(conn, LAUNCHD_QUOTED)
+        _res, spawned = _tick_on(conn, _draining_plan("active"))
+        assert spawned == [(tid, "mbp-2026")]
