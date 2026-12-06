@@ -729,6 +729,43 @@ async def test_p2_1_control_failed_photo_replaces_a_wake_head_as_on_main(rig, mo
     assert order == ["photo caption"]
 
 
+# ------------------------------------------------------------------ after fix 3: residual (a), at the queue cap
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["queue", "interrupt", "steer"])
+async def test_fix4_a_failed_photo_at_the_cap_merges_into_a_leftover_steer(rig, mode):
+    """Residual (a): the P2-1 sequence at the queue cap (X in the slot, W behind it, nothing
+    evictable). A new slot would be refused; main replaces its head W. The photo whose download
+    failed merges into X instead, its caption after X's text, so neither is lost and X comes first."""
+    runner, adapter, agent, *_ = rig
+    runner._queue_or_replace_pending_event(SK, _text("P1", "p1"))
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    x = agent.steered[-1]
+    runner._BUSY_QUEUE_MAX_PENDING = 2          # X in the slot + W in the overflow: at the cap
+    first, head = await _photo_during_first_turn(
+        runner, adapter, mode, {"final_response": "ok", "pending_steer": x})
+    assert first == "P1" and head.text.startswith(x)       # the photo met X in the slot
+    assert runner._queue_depth(SK, adapter=adapter) == 2
+    merged = adapter._pending_messages[SK]
+    order = await _run(runner, adapter, {"final_response": "ok"})
+    assert order == [f"{x}\nphoto caption", "w"]
+    assert merged is head and getattr(merged, "_leftover_steer", False) is False   # prepared once
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["queue", "interrupt", "steer"])
+async def test_fix4_a_control_failed_photo_at_the_cap_replaces_a_wake_head_as_on_main(rig, mode):
+    """Control at the cap: with the wake W (not a leftover) in the slot the photo replaces it, as on main."""
+    runner, adapter, *_ = rig
+    runner._queue_or_replace_pending_event(SK, _text("P1", "p1"))
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+    runner._BUSY_QUEUE_MAX_PENDING = 1
+    first, head = await _photo_during_first_turn(runner, adapter, mode, {"final_response": "ok"})
+    assert first == "P1" and head.text == "w"
+    assert await _run(runner, adapter, {"final_response": "ok"}) == ["photo caption"]
+
+
 # ------------------------------------------------------------------ read 3 P3-1 (Prism a6bc3fea1be4)
 
 @pytest.mark.asyncio
