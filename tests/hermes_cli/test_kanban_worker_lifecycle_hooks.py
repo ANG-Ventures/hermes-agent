@@ -29,6 +29,12 @@ WORKER_HOOKS = (
     "on_kanban_worker_stale_claim",
 )
 
+def _signal_gone(pid, sig):
+    """The reclaim's SIGTERM finds the fake worker pid already gone. Without it the
+    reclaim signals the real pid 98765, which is a live thread on some hosts
+    (ACE-AI 2026-12-06), and the live-system guard refuses (t_f6ab6ac0)."""
+    raise ProcessLookupError(pid)
+
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -135,7 +141,7 @@ def test_stale_claim_reclaim_fires_hook(kanban_home, captured_hooks, monkeypatch
             (int(time.time()) - 100, tid),
         )
         conn.commit()
-        assert kb.release_stale_claims(conn) == 1
+        assert kb.release_stale_claims(conn, signal_fn=_signal_gone) == 1
     finally:
         conn.close()
 
@@ -181,7 +187,7 @@ def test_raising_callbacks_never_break_worker_lifecycle(
                 (int(time.time()) - 100, tid),
             )
             conn.commit()
-            assert kb.release_stale_claims(conn) == 1
+            assert kb.release_stale_claims(conn, signal_fn=_signal_gone) == 1
         finally:
             conn.close()
     finally:
