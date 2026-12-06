@@ -5212,7 +5212,10 @@ class GatewayTurnMixin:
                 pending_event, pending = None, None
                 from gateway import queue_mgmt
                 _stale_steer = result.get("pending_steer") if isinstance(result, dict) else None
-                if _stale_steer and session_key:
+                _persist = self._session_state(session_key).persistent if session_key else None
+                if (_stale_steer and _persist is not None   # stopped, and no turn started since: else main's drop
+                        and turn_ctx.run_generation <= int(getattr(_persist, "invalidated_run_generation", 0))
+                        and int(_persist.run_generation) == int(_persist.invalidated_run_generation) + 1):
                     # PR-B (t_1eb0a176): the stopped turn's unread steer is held at its place instead of
                     # discarded; after a /new or /reset it is dropped and counted (hold_leftover_steer).
                     from gateway.run_busy import leftover_steer_display_metadata, leftover_steer_is_internal
