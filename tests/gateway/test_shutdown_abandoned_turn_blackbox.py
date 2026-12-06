@@ -435,3 +435,83 @@ def test_loop_liveness_watchdog_exit_records_in_flight_turns(ledger, monkeypatch
     assert HOOKS == ["on_turn_abandoned"]
     # Prism #1631 P1: the watchdog snapshot fences review startup too.
     assert br.background_reviews_fenced()
+
+
+def test_live_delegate_child_of_an_idle_parent_is_covered(ledger, monkeypatch):
+    """2026-12-04 20:03: two boomerang-wake children (``...:sa-0-93ac43c2:99bad20a``,
+    ``...:sa-0-b84e1d93:0ee7813d``) ran under a snapshot parent that is in no running
+    map, so shutdown never saw them and their calls orphaned (t_29caf852)."""
+    from tools import delegate_tool_registry as reg
+
+    tid = "20261204_200008_155c66:sa-0-93ac43c2:99bad20a"
+    _in_flight_call(tid, http_status=200)
+    child = _agent(tid)
+    monkeypatch.setitem(reg._active_subagents, "sa-0-93ac43c2", {"subagent_id": "sa-0-93ac43c2", "agent": child})
+    assert _orphan_ids(ledger) == [tid], "precondition"
+
+    _shutdown(_runner(monkeypatch), {})
+
+    assert _orphan_ids(ledger) == []
+    assert _row(ledger, tid, "interrupted")[0] == 1
+
+
+def test_shutdown_watchdog_hard_exit_records_in_flight_turns(ledger, monkeypatch):
+    """2026-12-04 20:03:01: teardown wedged in cleanup_all_environments, the 50 s
+    shutdown watchdog os._exit'd before _finalize_shutdown_agents, and the in-flight
+    cron turn plus two subagent turns kept their calls with no turns row (t_29caf852).
+    Drives the REAL watchdog thread with the pre_exit the gateway arms."""
+    from cron import scheduler
+    from gateway import shutdown_watchdog as wd
+    from tools import delegate_tool_registry as reg
+    from agent import background_review as br
+
+    cron_tid = "cron_b972c9e3ed5d_20261204_200206:cron:b972c9e3ed5d:57b0078f:e9598972"
+    sub_tid = "20261204_200143_300208:sa-0-b84e1d93:0ee7813d"
+    _in_flight_call(cron_tid, http_status=200)
+    _in_flight_call(sub_tid, http_status=200)
+    monkeypatch.setitem(scheduler._live_cron_agents, "cron", _agent(cron_tid))
+    monkeypatch.setitem(reg._active_subagents, "sa-0-b84e1d93", {"subagent_id": "sa-0-b84e1d93", "agent": _agent(sub_tid)})
+    monkeypatch.setattr(br, "_review_exit_fence", threading.Event())
+    monkeypatch.setattr(br, "_live_review_agents", {})
+    assert _orphan_ids(ledger) == sorted([cron_tid, sub_tid]), "precondition"
+
+    exited = threading.Event()
+    monkeypatch.setattr(wd, "_hard_exit", lambda code: exited.set())
+    monkeypatch.setattr(wd, "_mark_exited_quietly", lambda *a, **k: None)
+    monkeypatch.setattr(wd, "_write_watchdog_dump", lambda *a, **k: None)
+    import gateway.status as gstatus
+    monkeypatch.setattr(gstatus, "remove_pid_file", lambda *a, **k: None)
+    monkeypatch.setattr(gstatus, "release_gateway_runtime_lock", lambda *a, **k: None)
+    runner = _runner(monkeypatch)
+    runner._snapshot_running_agents = lambda: {}
+
+    armed = wd.arm_shutdown_watchdog(
+        0.05, pre_exit=runner._record_abandoned_turns_before_watchdog_exit, pre_exit_timeout=10.0,
+    )
+    assert armed is not None
+    assert exited.wait(15.0), "watchdog never reached the hard exit"
+
+    assert _orphan_ids(ledger) == []
+    assert _row(ledger, cron_tid, "interrupted")[0] == 1
+    assert _row(ledger, sub_tid, "interrupted")[0] == 1
+
+
+def test_every_shutdown_watchdog_arm_site_passes_the_pre_exit_recorder():
+    """Both stop-path arm sites (initial + re-arm) skip under pytest, so pin the wiring
+    statically: a site without ``pre_exit`` reopens the 12-04 20:03 orphan path."""
+    import ast
+    from pathlib import Path
+
+    import gateway.run_shutdown as rs
+
+    tree = ast.parse(Path(rs.__file__).read_text(encoding="utf-8"))
+    sites = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Call)
+        and any(isinstance(a, ast.Constant) and a.value == "arm_shutdown_watchdog" for a in node.func.args)
+    ]
+    assert len(sites) == 2
+    for call in sites:
+        kw = {k.arg: k.value for k in call.keywords}
+        assert "pre_exit" in kw
+        assert "_record_abandoned_turns_before_watchdog_exit" in ast.unparse(kw["pre_exit"])
