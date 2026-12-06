@@ -5206,6 +5206,21 @@ class GatewayTurnMixin:
                 logger.info("PHASE=stale_drain_skipped session=%s gen=%s", session_key, turn_ctx.run_generation)
                 pending_event, pending = None, None
                 from gateway import queue_mgmt
+                _stale_steer = result.get("pending_steer") if isinstance(result, dict) else None
+                if _stale_steer and session_key:
+                    # PR-B (t_1eb0a176): the stopped turn's unread steer is held at its place instead of
+                    # discarded; after a /new or /reset it is dropped and counted (hold_leftover_steer).
+                    from gateway.run_busy import leftover_steer_display_metadata, leftover_steer_is_internal
+                    _steer_agent = turn_ctx.agent_holder[0] if turn_ctx.agent_holder else None
+                    _steer_meta = leftover_steer_display_metadata(_steer_agent, _stale_steer)
+                    if (leftover_steer_is_internal(_steer_agent, _stale_steer)
+                            or self._leftover_steer_names_a_command(_stale_steer)):
+                        logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)",
+                                    session_key)
+                    else:
+                        queue_mgmt.hold_leftover_steer(self, session_key, self._leftover_steer_event(
+                            _stale_steer, _steer_meta, source, turn_ctx.channel_prompt),
+                            generation=turn_ctx.run_generation)
                 queue_mgmt.clear_steer_place(self, session_key, adapter,   # a drain that did not run:
                                              generation=turn_ctx.run_generation)   # only its own place
             else:
@@ -5236,7 +5251,7 @@ class GatewayTurnMixin:
                 )
                 if session_key and pending_event is None:   # a discarded command or a spooled item
                     from gateway import queue_mgmt              # is no longer in flight; clear only
-                    queue_mgmt.mark_inflight(self, session_key, None)
+                    queue_mgmt.mark_inflight(self, session_key, None, generation=turn_ctx.run_generation)
             # Snapshot after drain awaits, before any queued/depth-cap return.
             # Either result object may be returned by the follow-up helper.
             for turn_result in (response, result):
