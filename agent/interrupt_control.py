@@ -12,6 +12,7 @@ from agent.interrupt_compat import request_hard_interrupt
 from agent.route_note_ingest import relabel_route_note_text
 from tools.interrupt import request_yield as _request_yield
 from tools.interrupt import set_interrupt as _set_interrupt
+from tools.mcp_turn_meta import revoke_current as _revoke_turn_tool_meta
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
@@ -362,6 +363,8 @@ class InterruptControlMixin:
         with _ic_lock(self, "_pending_redirect_lock"):
             text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             self._pending_redirect = None
+        if text:
+            _revoke_turn_tool_meta("redirect")
         return text
 
     def _drain_pending_steer(self) -> Optional[str]:
@@ -369,6 +372,8 @@ class InterruptControlMixin:
         with _ic_lock(self, "_pending_steer_lock"):
             text = _ic_slot(self, "_pending_steer_lock", "_pending_steer")
             self._pending_steer = None
+        if text:
+            _revoke_turn_tool_meta("steer")
         return text
 
     def _drain_pending_steer_and_close(self) -> Optional[str]:

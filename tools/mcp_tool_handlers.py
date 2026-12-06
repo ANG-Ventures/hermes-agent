@@ -624,8 +624,13 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         # Only a tool annotated readOnlyHint=True is replayed after session expiry; a 401 is always
         # pre-dispatch so the auth recoverer keeps its retry for every tool.
         read_only = _tool_is_read_only(server_name, tool_name)
-        # Captured ONCE here in the calling (run) thread; every retry of ``_call`` resends this value.
-        turn_meta = _turn_meta.forward_meta_for_server(server_name, getattr(server, "_config", None))
+        # Captured ONCE here in the calling (run) thread; every retry of ``_call`` resends this value. The
+        # opt-in is the CALLING profile's (like ``trust``); the loopback check is on the connection's url.
+        from tools.mcp_tool_scope import _server_key
+        _cfg = getattr(server, "_config", None)
+        turn_meta = _turn_meta.forward_meta_for_server(
+            server_name, _cfg.get("url") if isinstance(_cfg, dict) else None,
+            _core._server_forward_turn_meta.get(_server_key(server_name), False))
 
         async def _call():
             async with server._rpc_lock, _track_inflight_rpc(server, server_name, op, retry_safe=read_only):

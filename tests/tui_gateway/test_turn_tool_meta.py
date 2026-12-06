@@ -290,6 +290,41 @@ class TestBusyRuleA:
         assert outcomes[0] == outcomes[1]
 
 
+class TestCorrectionAppliedToTheRunningTurn:
+    """Prism ba2e7365010d: a steer leaves the running turn's binding in place, so the correction would ride
+    the ORIGINAL token. Once the agent applies it, the run's later MCP calls carry none (rule A)."""
+
+    def test_steer_applied_mid_run_drops_the_runs_token(self, idle, monkeypatch):
+        from agent.interrupt_control import InterruptControlMixin
+        from tools.mcp_turn_meta import forward_meta_for_server
+
+        session, _runs = idle
+        agent = type("Agent", (InterruptControlMixin,), {})()
+        agent.session_id, agent.ephemeral_system_prompt = "agent-sid", None
+        session["agent"] = agent
+        monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "steer")
+        url = "http://127.0.0.1:8931/mcp"
+        seen = {}
+
+        def run_conversation(user_message, **kwargs):
+            seen["before"] = forward_meta_for_server("sched", url, True)
+            resp = server._methods["prompt.submit"](
+                "r2", {"session_id": "idle-sid", "text": "make it blue", "tool_meta": {"clanker/turn": "tok-b"}})
+            seen["status"] = resp["result"]["status"]
+            seen["accepted"] = forward_meta_for_server("sched", url, True)
+            seen["drained"] = agent._drain_pending_steer()  # the loop applies the correction
+            seen["after"] = forward_meta_for_server("sched", url, True)
+            return {"final_response": "pong"}
+
+        agent.run_conversation = run_conversation
+        agent.clear_interrupt = lambda *a, **k: None
+        _submit_rpc("idle-sid", tool_meta=META)
+        assert seen["status"] == "steered", seen
+        assert seen["before"] == META and seen["accepted"] == META  # not applied yet: still the original's
+        assert seen["drained"] == "make it blue"
+        assert seen["after"] is None  # neither A nor B once the correction is in the turn
+
+
 # ── R3: contract and capability ──────────────────────────────────────────────────────────────────────
 
 

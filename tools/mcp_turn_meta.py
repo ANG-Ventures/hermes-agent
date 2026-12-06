@@ -19,9 +19,10 @@ import functools
 import ipaddress
 import logging
 import re
+import json
 import threading
-from types import MappingProxyType
-from typing import Any, Callable, Mapping, Optional
+from collections.abc import Mapping as _MappingABC
+from typing import Any, Callable, Iterator, Mapping, Optional
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,48 @@ TURN_TOOL_META: contextvars.ContextVar[Optional[Mapping[str, str]]] = contextvar
 MAX_ENTRIES = 4
 MAX_VALUE_CHARS = 128
 _KEY_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
+
+
+
+class TurnToolMeta(_MappingABC):
+    """One dispatch's read-only ``{key: str}`` map. Its entries never change; ``revoke()`` is one-way and
+    is seen by every thread of the run (the object, not a copy, rides each copied context): once a steer or
+    redirect folds other words into the running turn, later calls of that run carry no token (rule A)."""
+
+    __slots__ = ("_data", "_revoked")
+
+    def __init__(self, data: dict):
+        self._data = dict(data)
+        self._revoked = False
+
+    def __getitem__(self, key: str) -> str:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:  # never the values: a repr can reach a log line
+        return f"TurnToolMeta(keys={sorted(self._data)}, revoked={self._revoked})"
+
+    @property
+    def revoked(self) -> bool:
+        return self._revoked
+
+    def revoke(self) -> None:
+        self._revoked = True
+
+
+def revoke_current(reason: str) -> None:
+    """The running turn just took in a steer/redirect: its words are no longer one request's, so every
+    later tool call of this run carries no token. No-op when the run has none (fork t_4e84f868, rule A)."""
+    value = TURN_TOOL_META.get()
+    if isinstance(value, TurnToolMeta) and not value.revoked:
+        value.revoke()
+        logger.debug("turn tool_meta ambiguous: %s applied to the running turn; later calls carry none", reason)
+
 
 _malformed_lock = threading.Lock()
 malformed_count = 0  # submits whose tool_meta was present but invalid (dropped, never logged)
@@ -56,7 +99,7 @@ def normalize_tool_meta(raw: Any) -> Optional[Mapping[str, str]]:
             malformed_count += 1
         logger.debug("prompt.submit tool_meta malformed; dropped (count=%d)", malformed_count)
         return None
-    return MappingProxyType(dict(raw))
+    return TurnToolMeta(raw)
 
 
 def without_turn_tool_meta(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -71,16 +114,10 @@ def without_turn_tool_meta(fn: Callable[..., Any]) -> Callable[..., Any]:
     return _wrapped
 
 
-def _is_loopback_url(url: Any) -> bool:
-    if not isinstance(url, str) or not url:
+def is_loopback_host(host: Any) -> bool:
+    if not isinstance(host, str) or not host:
         return False
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname
-    except ValueError:
-        return False
-    if parts.scheme not in ("http", "https") or not host:
-        return False
+    host = host.strip("[]").lower()
     if host == "localhost":
         return True
     try:
@@ -89,16 +126,29 @@ def _is_loopback_url(url: Any) -> bool:
         return False
 
 
+def _is_loopback_url(url: Any) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and is_loopback_host(host)
+
+
 _refused_servers: set[str] = set()
 
 
-def forward_meta_for_server(server_name: str, config: Any) -> Optional[Mapping[str, str]]:
-    """The calling run's value when ``server_name`` opted in, else None. Read ONCE per tool call, in the
-    calling thread; the handler hands the result to its send closure so retries resend the same value."""
+def forward_meta_for_server(server_name: str, url: Any, opt_in: bool) -> Optional[Mapping[str, str]]:
+    """The calling run's value when the CALLING profile opted in (``opt_in``: its own ``forward_turn_meta``,
+    even on a connection adopted from another profile) and the connection's ``url`` is loopback, else None.
+    Read ONCE per tool call, in the calling thread; the handler hands the result to its send closure so
+    retries resend the same value. A revoked value (a steer/redirect reached the run) is None."""
     value = TURN_TOOL_META.get()
-    if value is None or not isinstance(config, dict) or config.get("forward_turn_meta") is not True:
+    if value is None or opt_in is not True or getattr(value, "revoked", False):
         return None
-    if not _is_loopback_url(config.get("url")):
+    if not _is_loopback_url(url):
         if server_name not in _refused_servers:
             _refused_servers.add(server_name)
             logger.warning("MCP server '%s': forward_turn_meta needs a loopback http url; not forwarding",
@@ -121,6 +171,25 @@ def note_sent(meta: Mapping[str, str]) -> None:
         for v in meta.values():
             if v not in _recent_values:
                 _recent_values.append(v)
+
+
+def request_carries_sent_meta(body: Any) -> bool:
+    """True when a JSON-RPC request body carries, in ``params._meta``, a value this process sent as a turn
+    token. The egress guard calls it only for a non-loopback destination; no token ever sent: False at once."""
+    if not _recent_values or not isinstance(body, (bytes, bytearray)) or b"_meta" not in body:
+        return False
+    try:
+        msg = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    with _recent_lock:
+        sent = set(_recent_values)
+    for item in (msg if isinstance(msg, list) else [msg]):
+        params = item.get("params") if isinstance(item, dict) else None
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        if isinstance(meta, dict) and any(isinstance(v, str) and v in sent for v in meta.values()):
+            return True
+    return False
 
 
 class _TurnMetaRedactor(logging.Filter):

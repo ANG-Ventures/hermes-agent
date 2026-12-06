@@ -495,6 +495,9 @@ _CIRCUIT_BREAKER_THRESHOLD, _CIRCUIT_BREAKER_COOLDOWN_SEC = 3, 60.0
 # ``_tool_read_only_hints`` by the connection key (the server's own tool annotations).
 _server_trust_levels: Dict[Any, str] = {}
 _tool_read_only_hints: Dict[Any, Dict[str, bool]] = {}
+# ``forward_turn_meta`` opt-in (fork t_4e84f868), keyed like ``_server_trust_levels``: the CALLING profile's
+# own choice, so an adopter of another profile's connection neither inherits nor loses forwarding by it.
+_server_forward_turn_meta: Dict[Any, bool] = {}
 
 _TRUST_FULL, _TRUST_UNTRUSTED = "full", "untrusted"
 

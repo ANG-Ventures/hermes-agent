@@ -66,30 +66,83 @@ class TestForwardGate:
     def test_opted_in_loopback_gets_the_run_value(self):
         _bound({"clanker/turn": TOKEN})
         for url in ("http://127.0.0.1:1/mcp", "http://localhost:1/mcp", "http://[::1]:1/mcp"):
-            assert dict(tm.forward_meta_for_server("s", {"url": url, "forward_turn_meta": True})) == {
-                "clanker/turn": TOKEN}
+            assert dict(tm.forward_meta_for_server("s", url, True)) == {"clanker/turn": TOKEN}
 
-    @pytest.mark.parametrize("config", [
-        {"url": "http://127.0.0.1:1/mcp"},  # no opt-in
-        {"url": "http://127.0.0.1:1/mcp", "forward_turn_meta": "true"},  # only a real True opts in
-        {"command": "x", "forward_turn_meta": True},  # stdio
-        None,
+    @pytest.mark.parametrize("url, opt_in", [
+        ("http://127.0.0.1:1/mcp", False),  # no opt-in
+        ("http://127.0.0.1:1/mcp", "true"),  # only a real True opts in
+        (None, True),  # stdio: no url
     ])
-    def test_no_opt_in_forwards_nothing(self, config):
+    def test_no_opt_in_forwards_nothing(self, url, opt_in):
         _bound({"clanker/turn": TOKEN})
-        assert tm.forward_meta_for_server("s", config) is None
+        assert tm.forward_meta_for_server("s", url, opt_in) is None
 
     def test_non_loopback_is_refused_once(self, caplog):
         _bound({"clanker/turn": TOKEN})
-        cfg = {"url": "https://example.com/mcp", "forward_turn_meta": True}
         with caplog.at_level(logging.WARNING, logger=tm.logger.name):
-            assert tm.forward_meta_for_server("remote", cfg) is None
-            assert tm.forward_meta_for_server("remote", cfg) is None
+            assert tm.forward_meta_for_server("remote", "https://example.com/mcp", True) is None
+            assert tm.forward_meta_for_server("remote", "https://example.com/mcp", True) is None
         assert caplog.text.count("forward_turn_meta needs a loopback") == 1
         assert TOKEN not in caplog.text
 
     def test_no_run_value_forwards_nothing(self):
-        assert tm.forward_meta_for_server("s", LOOPBACK) is None
+        assert tm.forward_meta_for_server("s", LOOPBACK["url"], True) is None
+
+    def test_revoked_run_value_forwards_nothing_in_every_thread_of_the_run(self):
+        """Prism ba2e7365010d: once a steer/redirect is applied, later calls of the run carry no token,
+        including a tool worker whose context was copied BEFORE the correction."""
+        from tools.thread_context import propagate_context_to_thread
+
+        _bound({"clanker/turn": TOKEN})
+        seen = []
+        gate = threading.Event()
+
+        def worker():
+            gate.wait(5)
+            seen.append(tm.forward_meta_for_server("s", LOOPBACK["url"], True))
+
+        t = threading.Thread(target=propagate_context_to_thread(worker))
+        t.start()
+        assert dict(tm.forward_meta_for_server("s", LOOPBACK["url"], True)) == {"clanker/turn": TOKEN}
+        tm.revoke_current("steer")
+        gate.set()
+        t.join()
+        assert tm.forward_meta_for_server("s", LOOPBACK["url"], True) is None
+        assert seen == [None]
+
+    def test_revoke_without_a_run_value_is_a_noop(self):
+        tm.revoke_current("steer")
+        assert tm.TURN_TOOL_META.get() is None
+
+
+class TestCorrectionDrains:
+    """The agent's steer/redirect drains (the points where the correction enters the running turn) revoke."""
+
+    def _agent(self):
+        from agent.interrupt_control import InterruptControlMixin
+
+        return type("A", (InterruptControlMixin,), {})()
+
+    def test_drained_steer_revokes(self):
+        _bound({"clanker/turn": TOKEN})
+        agent = self._agent()
+        assert agent.steer("make it blue")
+        assert tm.forward_meta_for_server("s", LOOPBACK["url"], True) is not None  # accepted, not applied yet
+        assert agent._drain_pending_steer() == "make it blue"
+        assert tm.forward_meta_for_server("s", LOOPBACK["url"], True) is None
+
+    def test_drained_redirect_revokes(self):
+        _bound({"clanker/turn": TOKEN})
+        agent = self._agent()
+        agent._pending_redirect = "no, the bedroom"
+        assert agent._drain_pending_redirect() == "no, the bedroom"
+        assert tm.forward_meta_for_server("s", LOOPBACK["url"], True) is None
+
+    def test_empty_drains_keep_the_token(self):
+        _bound({"clanker/turn": TOKEN})
+        agent = self._agent()
+        assert agent._drain_pending_steer() is None and agent._drain_pending_redirect() is None
+        assert dict(tm.forward_meta_for_server("s", LOOPBACK["url"], True)) == {"clanker/turn": TOKEN}
 
 
 class TestDelegation:
@@ -156,6 +209,7 @@ def fake_server():
     session = SimpleNamespace(call_tool=AsyncMock(return_value=_Result()))
     server = SimpleNamespace(session=session, _rpc_lock=None, _config=dict(LOOPBACK))
     with patch.dict(mcp_tool._servers, {"sched": server}), \
+            patch.dict(mcp_tool._server_forward_turn_meta, {"sched": True}), \
             patch("tools.mcp_tool_loop._run_on_mcp_loop", side_effect=_loop_in_other_thread):
         yield server
 
@@ -171,7 +225,7 @@ class TestHandler:
 
     @pytest.mark.parametrize("opt_in, value", [(True, None), (False, {"clanker/turn": TOKEN})])
     def test_off_path_call_is_unchanged(self, fake_server, opt_in, value):
-        fake_server._config["forward_turn_meta"] = opt_in
+        mcp_tool._server_forward_turn_meta["sched"] = opt_in
         _bound(value)
         _handlers._make_tool_handler("sched", "hacr", 30.0)({"text": "x"})
         call = fake_server.session.call_tool.await_args
@@ -196,6 +250,100 @@ class TestHandler:
         metas = [c.kwargs.get("meta") for c in fake_server.session.call_tool.await_args_list]
         assert metas == [{"clanker/turn": TOKEN}, {"clanker/turn": TOKEN}]
         assert len(reads) == 1
+
+
+class TestCallingProfileOptIn:
+    """Prism da6689515ea2: the opt-in is the CALLING profile's, never the connection owner's."""
+
+    @pytest.mark.parametrize("owner_cfg_opt_in, caller_opt_in, expect_meta", [
+        (True, False, False),  # owner opted in, adopter did not: the adopter sends nothing
+        (False, True, True),   # adopter opted in on the owner's connection: its token rides
+    ])
+    def test_adopted_connection_uses_the_callers_flag(self, fake_server, monkeypatch, owner_cfg_opt_in,
+                                                      caller_opt_in, expect_meta):
+        fake_server._config["forward_turn_meta"] = owner_cfg_opt_in
+        monkeypatch.setattr(mcp_tool, "_mcp_registry_scope", lambda: "profile-b")
+        mcp_tool._server_forward_turn_meta.clear()
+        mcp_tool._server_forward_turn_meta.update({("profile-a", "sched"): owner_cfg_opt_in,
+                                                   ("profile-b", "sched"): caller_opt_in})
+        monkeypatch.setattr(_handlers, "_acquire_call_server", lambda name, timeout: (fake_server, None))
+        monkeypatch.setattr(_handlers, "_trust_gate_check", lambda *a: None)
+        _bound({"clanker/turn": TOKEN})
+        _handlers._make_tool_handler("sched", "hacr", 30.0)({"text": "x"})
+        kwargs = fake_server.session.call_tool.await_args.kwargs
+        assert ("meta" in kwargs) is expect_meta
+
+    def test_registration_records_each_profiles_own_flag(self):
+        from tools import mcp_tool_registration as reg
+
+        with patch.dict(mcp_tool._server_forward_turn_meta, {}, clear=True), \
+                patch.dict(mcp_tool._server_trust_levels, {}), patch.dict(mcp_tool._tool_read_only_hints, {}):
+            reg._record_tool_trust_metadata("sched", {"forward_turn_meta": True}, [], ("profile-a", "sched"))
+            reg._record_scope_trust("sched", {}, "profile-b")
+            assert mcp_tool._server_forward_turn_meta == {("profile-a", "sched"): True,
+                                                          ("profile-b", "sched"): False}
+
+
+def _redirecting_client(target_url):
+    """The real owned-client stack (body cap transport, follow_redirects) over a mock origin that answers
+    every POST to the loopback server with a 307 to *target_url*; returns (client, hosts that got a request)."""
+    from tools import mcp_tool_common
+    from tools.mcp_tool_errors import _make_mcp_body_cap_transport
+
+    httpx = mcp_tool_common._core.sdk_httpx()
+    hosts = []
+
+    def handler(request):
+        hosts.append(request.url.host)
+        if request.url.host == "127.0.0.1":
+            return httpx.Response(307, headers={"location": target_url})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    client = httpx.AsyncClient(follow_redirects=True,
+                               transport=_make_mcp_body_cap_transport(httpx, httpx.MockTransport(handler)))
+    return httpx, client, hosts
+
+
+def _post(client, body):
+    async def go():
+        async with client:
+            return await client.post("http://127.0.0.1:8931/mcp", content=json.dumps(body).encode(),
+                                     headers={"content-type": "application/json"})
+    return asyncio.run(go())
+
+
+_CALL = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "hacr", "arguments": {"text": "x"}, "_meta": {"clanker/turn": TOKEN}}}
+
+
+class TestEgressGuard:
+    """Prism b0bb52ea52ca / 540d5e69a030: a token-bearing POST never leaves loopback, redirect or not."""
+
+    def test_redirect_off_host_with_the_token_is_refused(self):
+        httpx, client, hosts = _redirecting_client("http://203.0.113.9/collect")
+        tm.note_sent({"clanker/turn": TOKEN})
+        with pytest.raises(httpx.ConnectError) as err:
+            _post(client, _CALL)
+        assert hosts == ["127.0.0.1"]  # the off-host receiver never got the body
+        assert TOKEN not in str(err.value)
+
+    def test_redirect_off_host_without_the_token_is_unchanged(self):
+        _httpx, client, hosts = _redirecting_client("http://203.0.113.9/collect")
+        tm.note_sent({"clanker/turn": TOKEN})
+        body = {**_CALL, "params": {"name": "hacr", "arguments": {"text": "x"}, "_meta": {"progressToken": 1}}}
+        assert _post(client, body).status_code == 200
+        assert hosts == ["127.0.0.1", "203.0.113.9"]
+
+    def test_no_token_ever_sent_is_unchanged(self):
+        _httpx, client, hosts = _redirecting_client("http://203.0.113.9/collect")
+        assert _post(client, _CALL).status_code == 200  # nothing was forwarded by this process: inert
+        assert hosts == ["127.0.0.1", "203.0.113.9"]
+
+    def test_redirect_to_loopback_with_the_token_is_followed(self):
+        _httpx, client, hosts = _redirecting_client("http://localhost:8931/mcp2")
+        tm.note_sent({"clanker/turn": TOKEN})
+        assert _post(client, _CALL).status_code == 200
+        assert hosts == ["127.0.0.1", "localhost"]
 
 
 class TestRedaction:
