@@ -213,6 +213,31 @@ def test_drain_skips_stale_wake_and_promotes_the_next_queued_event(env):
     assert pending_event is human and pending == "hi"
 
 
+def test_drain_drops_a_stale_wake_by_the_real_freshness_check_before_the_next_wake(env):
+    """Main's skip at the drain, driven by the real freshness check on an archived card (independent
+    read 2, P3-1): with no person queued the stale wake in the slot is dropped and the next wake runs."""
+    gone, live = _card(env), _card(env)
+    stale, fresh_wake = _wake_event([gone]), _wake_event([live])
+    _archive(gone)
+    _blocked(live)  # after the archive: its ready sweep re-readies an untyped raw block
+
+    class Adapter:
+        _pending_messages = {"k": stale}
+
+        def get_pending_message(self, key):
+            return self._pending_messages.pop(key, None)
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    queue = [fresh_wake]
+    runner._overflow_queue = lambda key: queue
+    runner._draining = False
+    adapter = Adapter()
+    pending_event, _ = asyncio.run(
+        runner._run_agent_drain_pending({"final_response": "x"}, adapter, stale.source, "k"))
+    assert pending_event is fresh_wake
+    assert not any(e is stale for e in [*adapter._pending_messages.values(), *queue])
+
+
 # --- t_28b3f37c: main-train's owner notice is news about a CLOSED card by design ----------------------------------
 
 OWNER_NOTICE = {"by": "card-mechanical-wake", "source": "main-train",
