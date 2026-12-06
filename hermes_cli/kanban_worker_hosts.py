@@ -446,6 +446,9 @@ def note_board_fault(host: str, board: Optional[str], why: str, workspace: Optio
     if root is not None and parent == root.rstrip("/"):
         fix = (f"Fix: `fleet-host board-mounts {host} --apply` (creates the per-board "
                f"workspace mount).")
+    elif root is not None and parent.startswith(root.rstrip("/") + "/"):
+        fix = (f"Not a missing board root: mkdir probed {parent}, a dir below the board root {root}, "
+               f"so `fleet-host board-mounts` will not fix it.")  # Prism cb16458639c0
     else:
         fix = (f"Not a missing board root: the card's workspace {workspace or '?'} is not under the board root "
                f"{root or '(none configured)'}, so `fleet-host board-mounts` will not fix it.")

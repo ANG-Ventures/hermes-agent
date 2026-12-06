@@ -8901,8 +8901,23 @@ def _dispatch_once_locked(
         try:
             # t_345a724f: a scratch path outside the pool board root (t_8a7ca846's August Studio home path) is one no
             # pool host can mkdir; it re-derives under the root instead of paging the host as a board fault forever.
-            if placed_host is not None and not dry_run and claimed.id not in _carry_rows:
+            # A carry (planned this tick or done earlier) or an origin route holds the card's files at this path:
+            # never re-point those (Prism eba8633b57dc).
+            if placed_host is not None and not dry_run and claimed.id not in _carry_rows and route != "origin" \
+                    and not _kb._kwh.carried_host(conn, claimed.id, claimed.workspace_path):
                 _foreign = _kb.foreign_scratch_root(claimed, board)
+                _held = _kb.foreign_scratch_held(conn, claimed) if _foreign is not None else None
+                if _held is not None:
+                    # Earlier work may sit at that path: keep it, park the card ONCE (one blocked event, no mkdir,
+                    # no board-fault page per attempt; operator rule 2026-12-05 20:06).
+                    spillover.release(placed_host, _rid)  # nothing launched: refund
+                    _why = (f"workspace {claimed.workspace_path} is outside the pool board root {_foreign}, so no "
+                            f"pool host can create it, and {_held}. Move the work off, then "
+                            f"`hermes kanban workspace reset {claimed.id}` (or run it on the host that holds it).")
+                    if not _kb.block_task(conn, claimed.id, kind="needs_input", reason=_why,
+                                          expected_run_id=claimed.current_run_id):
+                        _kb._abort_lost_claim_spawn(conn, claimed, None)
+                    continue
                 if _foreign is not None and _kb.reset_foreign_scratch_workspace(
                         conn, claimed, _foreign, host=placed_host.name):
                     claimed.workspace_path = None

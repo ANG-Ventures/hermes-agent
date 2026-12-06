@@ -17872,15 +17872,53 @@ def foreign_scratch_root(task: Task, board: Optional[str] = None) -> Optional[Pa
         return None
     try:
         root, _required = configured_root()
+        if root is None:
+            return None
+        board_root = workspaces_root(board=board, stale_pin_ok=True)
     except WorkspaceUnavailable:
-        return None  # config itself is broken; do not guess
-    if root is None:
-        return None
-    slug = _normalize_board_slug(board) or get_current_board()
-    board_root = root / slug
+        return None  # config or the root itself is broken; do not guess
     if _lexical_root_anchor(Path(task.workspace_path).expanduser(), board_root) is not None:
         return None
     return board_root
+
+
+def foreign_scratch_held(conn, task: Task) -> Optional[str]:
+    """Why a foreign scratch path (:func:`foreign_scratch_root`) must be KEPT, or None when it may be cleared.
+
+    The operator's rule (t_345a724f, 2026-12-05 20:06): a reset never drops a path that holds earlier work. Clear it
+    only when the dir is absent or empty on the host that owns it (this host: the dispatcher's and the CLI's, the
+    Studio, when the path's parent exists here), or when no host here owns it AND no earlier run reached a handback.
+    Only a CONFIRMED-missing path is absent: ``lexists()`` is False on EACCES/EIO too (Prism e45eefccbf07)."""
+    import stat as _stat
+
+    path = Path(task.workspace_path).expanduser()
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            owned_here = _stat.S_ISDIR(os.stat(path.parent).st_mode)
+        except FileNotFoundError:
+            owned_here = False
+        except OSError as exc:
+            return f"its parent {path.parent} cannot be read ({exc.strerror})"
+        if owned_here:
+            return None
+        handback = conn.execute(
+            "SELECT id FROM task_runs WHERE task_id=? AND id IS NOT ? AND TRIM(COALESCE(summary, '')) <> '' "
+            "ORDER BY id DESC LIMIT 1", (task.id, task.current_run_id)).fetchone()
+        if handback is None:
+            return None
+        return (f"it is absent here and run {handback[0]} handed back work, which may sit on the host that ran it")
+    except OSError as exc:
+        return f"it cannot be read ({exc.strerror})"
+    if not _stat.S_ISDIR(st.st_mode):
+        return "it is not a directory"
+    try:
+        if any(os.scandir(path)):
+            return "it holds files"
+    except OSError as exc:
+        return f"it cannot be read ({exc.strerror})"
+    return None
 
 
 def reset_foreign_scratch_workspace(conn, task: Task, board_root: Path, *, host: str) -> bool:
@@ -18234,12 +18272,16 @@ def reset_stranded_workspace(
     # here (the dispatcher leaves an empty dir behind on the Studio).
     foreign = foreign_scratch_root(task, board)
     if foreign is not None:
+        held = foreign_scratch_held(conn, task)
+        if held is not None:
+            return False, f"task {task_id} workspace {path}: {held}; move the work off before a reset"
+        # A path under a guarded root keeps that root's mount check: a vanished mount is not an empty dir.
         try:
-            held = os.path.lexists(path) and (path.is_symlink() or not path.is_dir() or any(os.scandir(path)))
-        except OSError:
-            held = True
-        if held:
-            return False, f"task {task_id} workspace {path} holds files; move them off before a reset"
+            _validate_workspace_admission(task, board=board, conn=conn, dry_run=True)
+        except WorkspaceUnavailable as exc:
+            if not str(exc).startswith("stranded_by_mount_loss:"):
+                return False, (f"task {task_id} is refused as {exc}; fix the workspace root "
+                               "first (a remount may bring the path back)")
     else:
         if os.path.lexists(path):
             return False, f"task {task_id} workspace {path} still exists; nothing is stranded"
