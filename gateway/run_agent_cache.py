@@ -695,30 +695,61 @@ class GatewayAgentCacheMixin:
             getattr(store, "_entries", {}).get(session_key), "session_id", None)
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
-        _generation_at_interrupt = self._interrupt_running_turn(
-            session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
-        )
-        _stop_clock.mark("bump")
-        _reason = str(invalidation_reason or "")
-        if release_running_state and state is not None and state.turn.agent is not None:
-            # Synchronous, right after the bump: the slot stays held through the awaits below, and
-            # a command sent in that window waits for the release instead of being rejected.
-            state.turn.stopping = True
-        if _reason.startswith("stop_command"):
-            self._session_state(session_key).conversation.automatic_turns_paused = True
-        if _reason.startswith("stop_command") or _reason == "queue_run":
-            # /stop never drops a queued user prompt (spec 2026-10-12 D14). Move every user item out of
-            # the slot (a run-next trigger the post-command drain consumes) and the overflow into the
-            # held store, which no drain reads. Done BEFORE any await so no drain can run between the
-            # generation bump above and the hold. /stop holds internal wakes too; queue_run
-            # preserves its explicit release semantics. /new and /reset stay separate.
-            try:  # fail open: a queue_mgmt failure must never break /stop
-                from gateway import queue_mgmt
-                _hold_adapter = self._delivery_adapter_for(source)
-                if _hold_adapter is not None:
-                    queue_mgmt.hold_user_items(self, session_key, _hold_adapter)
-            except Exception:
-                logger.warning("queue hold skipped on /stop for %s", session_key, exc_info=True)
+        # PR-B (t_1eb0a176): take the agent's unread steer BEFORE the interrupt (the abort path wipes
+        # the buffer) and close steering; it is put down in the finally below, with no await between.
+        _take_reason = str(invalidation_reason or "")
+        _turn_ctx = getattr(getattr(state, "turn", None), "ctx", None) if state is not None else None
+        _taken = None
+        from gateway.run import _AGENT_PENDING_SENTINEL as _PENDING
+        if (running_agent is not None and running_agent is not _PENDING
+                and getattr(_turn_ctx, "source", None) is not None
+                and (_take_reason.startswith("stop_command") or _take_reason in ("queue_run", "new_command"))):
+            from gateway.run_busy import take_unread_person_steer
+            _taken = take_unread_person_steer(running_agent) + (state.persistent.run_generation,)
+        try:
+            _generation_at_interrupt = self._interrupt_running_turn(
+                session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
+            )
+            _stop_clock.mark("bump")
+            _reason = str(invalidation_reason or "")
+            if release_running_state and state is not None and state.turn.agent is not None:
+                # Synchronous, right after the bump: the slot stays held through the awaits below, and
+                # a command sent in that window waits for the release instead of being rejected.
+                state.turn.stopping = True
+            if _reason.startswith("stop_command"):
+                self._session_state(session_key).conversation.automatic_turns_paused = True
+            if _reason.startswith("stop_command") or _reason == "queue_run":
+                # /stop never drops a queued user prompt (spec 2026-10-12 D14). Move every user item out of
+                # the slot (a run-next trigger the post-command drain consumes) and the overflow into the
+                # held store, which no drain reads. Done BEFORE any await so no drain can run between the
+                # generation bump above and the hold. /stop holds internal wakes too; queue_run
+                # preserves its explicit release semantics. /new and /reset stay separate.
+                try:  # fail open: a queue_mgmt failure must never break /stop
+                    from gateway import queue_mgmt
+                    _hold_adapter = self._delivery_adapter_for(source)
+                    if _hold_adapter is not None:
+                        queue_mgmt.hold_user_items(self, session_key, _hold_adapter)
+                except Exception:
+                    logger.warning("queue hold skipped on /stop for %s", session_key, exc_info=True)
+        finally:
+            if _taken is not None and _taken[0]:
+                _text, _meta, _internal, _gen_before = _taken
+                try:
+                    from gateway import queue_mgmt
+                    if _internal or self._leftover_steer_names_a_command(_text):
+                        logger.info("Discarding the unread steer of %s on %s (internal or a command)",
+                                    session_key, _take_reason)
+                    else:
+                        _event = self._leftover_steer_event(_text, _meta, _turn_ctx.source,
+                                                            getattr(_turn_ctx, "channel_prompt", None))
+                        if _take_reason == "new_command":   # /new and /reset drop it and count it
+                            queue_mgmt.note_reset_drop(self, session_key, 1)
+                            queue_mgmt.log_items(self, "reset_drop", session_key, [_event])
+                        else:
+                            queue_mgmt.hold_leftover_steer(self, session_key, _event, generation=_gen_before)
+                except Exception:
+                    logger.error("unread steer of %s not put down on %s", session_key, _take_reason,
+                                 exc_info=True)
         _stop_clock.mark("hold")
         from gateway.run import _AGENT_PENDING_SENTINEL
         # The turn's hard interrupt reaches only its in-turn children. Background delegations were
