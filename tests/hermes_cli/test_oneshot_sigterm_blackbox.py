@@ -78,9 +78,17 @@ _CHILD_HEAD = textwrap.dedent(
 
         store.ledger_turn_usage = ledger_turn_usage
 
+    if scenario == "ignored":
+        # Launched under nohup: SIGHUP arrives inherited as SIG_IGN and must stay ignored.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
     def run_oneshot(*a, **k):
         # A turn in flight: the agent is published, then the stop arrives.
         publish_live_agent()
+        if scenario == "ignored":
+            os.kill(os.getpid(), signal.SIGHUP)
+            time.sleep(0.5)
+            return 0
         if scenario == "lock":
             # Main thread interrupted inside delegate registration (holds _active_subagents_lock).
             registry._active_subagents_lock.acquire()
@@ -139,3 +147,11 @@ def test_signal_while_main_thread_holds_a_record_lock_exits_within_the_bound(tmp
     proc, elapsed = _run_child(tmp_path, "lock")
     assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, proc.stderr[-2000:])
     assert elapsed < 20, elapsed
+
+
+@posix_only
+def test_inherited_sighup_ignore_survives_the_install(tmp_path):
+    # nohup-launched one-shot: SIGHUP is SIG_IGN on entry; the recorder must not replace it,
+    # so a hangup mid-turn neither interrupts the turn nor exits 129.
+    proc, _ = _run_child(tmp_path, "ignored")
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-2000:])

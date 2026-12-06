@@ -197,6 +197,9 @@ def _install_oneshot_abandon_on_signal() -> None:
         if signum is None:
             continue
         with contextlib.suppress(OSError, RuntimeError, ValueError):
+            # Inherited SIG_IGN (nohup) means the signal never ended the turn: leave it ignored.
+            if signal.getsignal(signum) is signal.SIG_IGN:
+                continue
             signal.signal(signum, _handler)
 
 
