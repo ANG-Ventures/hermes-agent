@@ -107,15 +107,46 @@ def test_pinned_refusal_banner_names_the_reason(why, tail):
         assert word not in tail_text, line
 
 
-def test_unknown_reason_is_shown_as_the_relay_wrote_it():
+def test_unknown_plain_token_reason_is_shown_in_words():
     line = banner(pin_error(pin_body("fable_drained")))
-    assert line == HEAD + f"pinned seat unavailable: fable_drained, {HHMMSS}"
+    assert line == HEAD + f"pinned seat unavailable: fable drained, {HHMMSS}"
 
 
-def test_reason_without_suffix_is_read_too():
-    # claude-pool: a dispatcher that cannot pin answers without the "; never re-routed" tail.
-    line = banner(pin_error({"error": "pinned sub unavailable: pinning unsupported"}))
-    assert line == HEAD + f"pinned seat unavailable: pinning unsupported, {HHMMSS}"
+@pytest.mark.parametrize("why", [
+    "pinning unsupported",  # claude-pool: a dispatcher that cannot pin (no "; never re-routed")
+    "held_by:t_0123abcd",  # could name a card
+    "seat-12 offline",
+    "Drained",
+    "a_reason_longer_than_twenty_four",
+])
+def test_unknown_reason_that_is_not_a_plain_token_gets_no_tail(why):
+    line = banner(pin_error({"error": f"pinned sub unavailable: {why}"}))
+    assert line == HEAD + f"pinned seat unavailable, {HHMMSS}"
+
+
+@pytest.mark.parametrize("body", [
+    {"error": "upstream overloaded; previous error: pinned sub unavailable: drain"},
+    {"error": {"message": "upstream overloaded", "last_error": "pinned sub unavailable: drain"}},
+])
+def test_marker_not_at_the_start_of_the_current_message_reads_as_today(body):
+    err = pin_error(body)
+    r = classify_api_error(err, provider=PIN, model="claude-haiku-5-5")
+    assert r.reason is FailoverReason.overloaded
+    line = banner(err)
+    assert line.startswith("🔄 Model fallback (provider overloaded): "), line
+    assert "pinned seat" not in line
+
+
+def test_sdk_text_is_unwrapped_when_there_is_no_structured_body():
+    from agent.error_classifier import pin_refusal_reason
+
+    assert pin_refusal_reason(
+        "Error code: 503 - {'error': 'pinned sub unavailable: drain; a pinned request is never re-routed'}"
+    ) == "drain"
+    assert pin_refusal_reason(
+        "Error code: 503 - {'error': 'upstream overloaded; previous error: pinned sub unavailable: drain'}"
+    ) is None
+    assert pin_refusal_reason('{"error": {"message": "x", "last_error": "pinned sub unavailable: drain"}}') is None
 
 
 def test_plain_503_reads_as_today():

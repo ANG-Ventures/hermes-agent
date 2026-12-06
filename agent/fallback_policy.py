@@ -1256,8 +1256,10 @@ def door_rider(row: Mapping[str, Any]) -> str:
 # t_d41de21a: the relay refused a per-seat pin (``pinned sub unavailable: <why>``). The head says
 # the pinned seat is unavailable; the tail says why, in words, never naming the seat, the lane or a
 # card (the header already names the route; owner ruling 2026-10-17). A reason not listed here is
-# shown as the relay wrote it.
+# shown only when it is a plain token (operator 2026-12-05: a string the relay invents later could
+# carry a seat or card), underscores read as spaces; anything else gets no tail.
 PIN_REFUSED_HEAD = "pinned seat unavailable"
+_PIN_REFUSAL_PLAIN_TOKEN = re.compile(r"[a-z_]{1,24}")
 PIN_REFUSAL_PHRASES = {
     "drain": "drained",
     "quota_seat": "out of quota",
@@ -1273,10 +1275,8 @@ def pin_refusal_head(row: Mapping[str, Any]) -> Optional[str]:
 
 
 def pin_refusal_rider(row: Mapping[str, Any]) -> str:
-    """``pinned seat drained`` / ``pinned seat reserved`` / ...; an unknown reason verbatim
-    (bounded): ``pinned seat unavailable: <why>``."""
-    from agent.fallback_cause import _bounded
-
+    """``pinned seat drained`` / ``pinned seat reserved`` / ...; an unknown plain-token reason as
+    ``pinned seat unavailable: <word>``; anything else ``pinned seat unavailable``."""
     why = str(row.get("pin_refusal") or "").strip()
     key = why.lower()
     if key.startswith("reserved_by:"):
@@ -1284,7 +1284,9 @@ def pin_refusal_rider(row: Mapping[str, Any]) -> str:
     phrase = PIN_REFUSAL_PHRASES.get(key)
     if phrase:
         return f"pinned seat {phrase}"
-    return f"{PIN_REFUSED_HEAD}: {_bounded(why, 60)}" if why else PIN_REFUSED_HEAD
+    if _PIN_REFUSAL_PLAIN_TOKEN.fullmatch(why):
+        return f"{PIN_REFUSED_HEAD}: {why.replace('_', ' ')}"
+    return PIN_REFUSED_HEAD
 
 
 def _lane_incapable_cause(row: Mapping[str, Any]) -> str:

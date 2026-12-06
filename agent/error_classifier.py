@@ -292,6 +292,8 @@ RELAY_DRAIN_ERROR = "draining-for-deploy"
 # to ``;`` (``drain``, ``quota_seat``, ``reserved_by:<card>``, ...).
 PIN_REFUSED_PREFIX = "pinned sub unavailable:"
 _PIN_REFUSED_RE = re.compile(re.escape(PIN_REFUSED_PREFIX) + r"\s*([^;\"'}\n]*)", re.IGNORECASE)
+# The OpenAI SDK's ``str(APIStatusError)``: ``Error code: 503 - {<body repr>}``.
+_SDK_ERROR_TEXT_RE = re.compile(r"^error code:\s*\d+\s*-\s*", re.IGNORECASE)
 
 # Usage-limit patterns that need disambiguation (billing OR rate_limit), and
 # the signals that mark such a limit as transient (periodic quota, not billing).
@@ -1111,7 +1113,8 @@ def _relay_verdict(c: _Ctx) -> Optional[Verdict]:
         return None
     if (c.status_code in (None, 503) and relay_class not in ("quota_seat", "quota_model")
             and (pin_refusal_reason(c.body) is not None
-                 or (c.status_code == 503 and pin_refusal_reason(c.msg) is not None))):
+                 or (not c.body and c.status_code == 503
+                     and pin_refusal_reason(str(c.error)) is not None))):
         # The relay refused the pinned seat and never re-routes it. A v2 lane stamps ``conn``
         # (retry in place), an un-negotiated one reads as ``overloaded`` (backoff + retry): both
         # re-sent the same refused pin 2-3 times. A stated quota class keeps its own verdict.
@@ -1127,20 +1130,45 @@ def _relay_verdict(c: _Ctx) -> Optional[Verdict]:
 
 def pin_refusal_reason(body: Any) -> Optional[str]:
     """The relay's stated reason for refusing a pinned seat (``drain``, ``quota_seat``,
-    ``reserved_by:t_x``, ...) when ``body`` is its ``pinned sub unavailable: <why>`` refusal, else
-    None. Accepts the JSON dict, the SDK's bare ``error`` string, or text holding either. ``""`` =
-    the refusal with no reason. Never raises."""
+    ``reserved_by:t_x``, ...) when the CURRENT error message of ``body`` STARTS with ``pinned sub
+    unavailable:``, else None. ``body`` is the JSON dict (its ``error`` string or
+    ``error.message``), or text: the SDK's ``Error code: 503 - {...}`` or a raw JSON body is
+    unwrapped to that message first. A message that only quotes an earlier refusal, or a marker in
+    another field (``last_error``), is not a refusal. ``""`` = the refusal with no reason. Never
+    raises."""
     try:
-        if isinstance(body, dict):
-            body = body.get("error")
-            if isinstance(body, dict):
-                body = body.get("message")
-        if not isinstance(body, str):
-            return None
-        m = _PIN_REFUSED_RE.search(body)
+        msg = _current_error_message(body)
+        m = _PIN_REFUSED_RE.match(msg.lstrip()) if msg is not None else None
         return m.group(1).strip() if m else None
     except Exception:  # noqa: BLE001
         return None
+
+
+def _current_error_message(body: Any) -> Optional[str]:
+    """The error message a body states for THIS failure: ``error`` (a string, or its
+    ``message``), else a top-level ``message``. Text is unwrapped from the SDK prefix and a JSON
+    or dict-repr body; text that is not a body is the message as is."""
+    if isinstance(body, str):
+        text = _SDK_ERROR_TEXT_RE.sub("", body.strip(), count=1)
+        if not text.startswith("{"):
+            return text
+        try:
+            body = json.loads(text)
+        except ValueError:
+            import ast
+
+            try:
+                body = ast.literal_eval(text)
+            except (ValueError, SyntaxError):
+                return None
+    if not isinstance(body, dict):
+        return None
+    err = body.get("error")
+    if isinstance(err, dict):
+        err = err.get("message")
+    if err is None:
+        err = body.get("message")
+    return err if isinstance(err, str) else None
 
 
 def _relay_body_error(body: Any) -> str:

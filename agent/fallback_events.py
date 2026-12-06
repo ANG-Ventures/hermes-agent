@@ -1701,7 +1701,8 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
         from agent.error_classifier import pin_refusal_reason
 
         pin_why = pin_refusal_reason(body)
-        if pin_why is None and status == 503:
+        if pin_why is None and not body and status == 503:
+            # Only with no structured body: the raw text, unwrapped to its current message.
             pin_why = pin_refusal_reason(text)
         if pin_why is not None and status in (None, 503) and "pin_refusal" not in row:
             row["pin_refusal"] = pin_why
