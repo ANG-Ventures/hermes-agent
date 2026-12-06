@@ -992,3 +992,45 @@ async def test_f6_stop_during_the_shutdown_spool_does_not_also_hold_the_leftover
                                           _source(), SK, leftover=x)
     assert spooled == ["X late"]
     assert qm.held_list(runner, SK) == []
+
+
+# ------------------------------------------------------------------ PR #698 last Prism keys (t_1eb0a176)
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_99915b407188_superseded_turn_holds_its_steer_and_keeps_the_successors_inflight_item(rig, queued):
+    """A superseded turn (T1) hands back steer X while the current turn's popped follow-up Y waits for its
+    claim. X is held at its recorded place; Y stays the one in-flight record and runs once; the current
+    owner's queue is not touched (X is not inserted there either). Nothing is lost (R3)."""
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    turn_ctx = SimpleNamespace(session_key=SK, run_generation=runner._begin_session_run_generation(SK),
+                               source=_source(), channel_prompt=None, leftover_steer=None)
+    runner._begin_session_run_generation(SK)            # T2 owns the session now: T1 is superseded
+    a = _text("A queued", "qA")
+    if queued:
+        assert qm.rewrite_active(runner, SK, adapter, [a])
+    y = _text("Y queued", "qY")
+    qm.mark_inflight(runner, SK, y)                     # T2's drain popped Y; its claim is pending
+    runner._place_leftover_steer(turn_ctx, {"final_response": "ok", "pending_steer": "X late"}, adapter)
+    assert runner._session_state(SK).conversation.inflight_followup is y
+    assert [e.text for e in qm.held_list(runner, SK)] == ["X late"]
+    assert qm.active_items(runner, SK, adapter) == ([a] if queued else [])
+    assert turn_ctx.leftover_steer is None
+    assert qm.claim_inflight(runner, SK, y) is True     # Y runs
+    assert qm.claim_inflight(runner, SK, y) is False    # once
+
+
+def test_99915b407188_a_failed_claim_of_a_person_item_logs_a_warning_with_session_and_message_id(rig, caplog):
+    """A person's follow-up whose claim fails is never dropped without a line saying so: the warning
+    names the session, the message id and whether held still has it."""
+    import logging
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    y = _text("Y queued", "qY")
+    qm.mark_inflight(runner, SK, y)
+    qm.mark_inflight(runner, SK, _text("Z other", "qZ"))   # the record moved on: Y's claim fails
+    with caplog.at_level(logging.WARNING, logger="gateway.queue_mgmt"):
+        assert qm.claim_inflight(runner, SK, y) is False
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(SK in m and "qY" in m and "held=no" in m for m in lines), lines
+

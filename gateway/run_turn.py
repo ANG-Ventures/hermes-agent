@@ -4346,6 +4346,15 @@ class GatewayTurnMixin:
             result.pop("pending_steer", None)
             logger.info("queue_mgmt op=reset_drop session=%s dropped=1 from=leftover_steer", session_key)
             return
+        if turn_ctx.run_generation is not None and not self._is_session_run_current(session_key,
+                                                                                    turn_ctx.run_generation):
+            # Superseded (#698 Prism 99915b407188): the queue and the in-flight record belong to the
+            # current turn now, so marking here would overwrite its popped follow-up. Held at its place.
+            if not self._leftover_steer_is_command(text, log=False):
+                queue_mgmt.hold_unread_steer(self, session_key, self._leftover_steer_event(
+                    text, turn_ctx.source, result.get(_LEFTOVER_STEER_META) or {}, turn_ctx.channel_prompt))
+            result[_LEFTOVER_STEER_PLACED] = True
+            return
         if self._insert_leftover_steer(result, adapter, turn_ctx.source, session_key, turn_ctx.channel_prompt):
             result[_LEFTOVER_STEER_PLACED] = True
             return

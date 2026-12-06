@@ -315,6 +315,11 @@ def claim_inflight(runner: Any, key: str, event: Any) -> bool:
         return True
     state = runner._peek_session_state(key)
     if state is None or getattr(state.conversation, "inflight_followup", None) is not event:
+        # Said out loud (#698 Prism 99915b407188): held=yes is a reclaim (it runs from held); held=no
+        # means the person's message is in no store.
+        in_held = state is not None and any(h is event for h in state.conversation.held_queue or ())
+        logger.warning("queue_mgmt op=claim_refused session=%s message_id=%s held=%s", key,
+                       getattr(event, "message_id", None), "yes" if in_held else "no")
         return False
     state.conversation.inflight_followup = None
     return True
