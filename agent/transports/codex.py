@@ -280,6 +280,26 @@ _PROMPT_CACHE_OPTIONS_DROP_WARNED = False
 _CODEX_INSTRUCTIONS_STUB = "Follow the developer message."
 
 
+def responses_system_prompt(kwargs: Any) -> Any:
+    """System prompt as sent in a Responses request: ``instructions``, or the leading developer
+    item's text when ``instructions`` is the Codex stub (``build_kwargs``, t_cc446f44)."""
+    instructions = kwargs.get("instructions") if isinstance(kwargs, dict) else None
+    if instructions != _CODEX_INSTRUCTIONS_STUB:
+        return instructions
+    items = kwargs.get("input")
+    first = items[0] if isinstance(items, list) and items else None
+    if not (isinstance(first, dict) and first.get("role") == "developer"):
+        return instructions
+    content = first.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    return instructions
+
+
 def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     """``(effort, enabled)`` for the request, effort clamped (never escalated) to the endpoint's vocabulary.
 
@@ -725,7 +745,17 @@ class ResponsesApiTransport(ProviderTransport):
             ),
             "store": False,
         }
-        if is_codex_backend and not (kwargs["input"] and kwargs["input"][0].get("type") == "compaction"):
+        _override_extra_body = request_overrides.get("extra_body")
+        _prompt_overridden = any(
+            field in request_overrides
+            or (isinstance(_override_extra_body, dict) and field in _override_extra_body)
+            for field in ("input", "instructions")
+        )
+        if (
+            is_codex_backend
+            and not _prompt_overridden  # a caller that sets either field owns the wire shape
+            and not (kwargs["input"] and kwargs["input"][0].get("type") == "compaction")
+        ):
             # gpt-6.2 on the ChatGPT Codex backend does not cache ``instructions`` as part of the prefix:
             # every tool-loop call re-read the whole system prompt uncached (openai-codex <5m pairs read
             # 76% of the prefix vs cliproxy's 99.7% on the same model, t_cc446f44). Send the system prompt

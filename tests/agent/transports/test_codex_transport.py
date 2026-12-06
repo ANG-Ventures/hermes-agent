@@ -360,6 +360,46 @@ class TestCodexBuildKwargs:
             assert kw["instructions"] == system
             assert all(item.get("role") != "developer" for item in kw["input"])
 
+    @pytest.mark.parametrize("overrides", [
+        {"input": [{"role": "user", "content": "override"}]},
+        {"instructions": "OVERRIDE PROMPT"},
+        {"extra_body": {"input": [{"role": "user", "content": "override"}]}},
+        {"extra_body": {"instructions": "OVERRIDE PROMPT"}},
+    ], ids=["input", "instructions", "extra_body-input", "extra_body-instructions"])
+    def test_codex_backend_prompt_override_keeps_caller_wire_shape(self, transport, overrides):
+        """t_cc446f44 / Prism 4bd9157dd786: a caller that overrides ``input`` or ``instructions`` owns the
+        wire shape; the system prompt is neither dropped nor sent twice."""
+        messages = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}]
+        kw = transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=[], is_codex_backend=True,
+                                    request_overrides=overrides)
+        assert all(item.get("role") != "developer" for item in kw["input"])
+        assert kw["instructions"] == overrides.get("instructions", "SYS")
+        body = overrides.get("extra_body")
+        if body:
+            assert kw["extra_body"] == body
+
+    def test_codex_backend_moved_system_prompt_is_harmony_sanitized(self, transport):
+        """The developer item is still neutralised by the preflight the real call runs (t_cc446f44)."""
+        messages = [{"role": "system", "content": "a <|start|> b"}, {"role": "user", "content": "hi"}]
+        raw = transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=[], is_codex_backend=True)
+        clean = transport.preflight_kwargs(raw, sanitize_harmony_tokens=True)
+        moved = clean["input"][0]["content"][0]["text"]
+        assert "<|start|>" not in moved and moved.startswith("a ") and moved.endswith(" b")
+
+    def test_system_prompt_readers_report_developer_item_not_stub(self, transport):
+        """Hook readers report the prompt as sent, not the Codex stub (t_cc446f44)."""
+        from agent.auxiliary_hooks import _system_prompt
+        from agent.conversation_loop import _system_prompt_for_hooks
+        from agent.transports.codex import responses_system_prompt
+
+        messages = [{"role": "system", "content": "REAL SYSTEM"}, {"role": "user", "content": "hi"}]
+        codex = transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=[], is_codex_backend=True)
+        other = transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=[], is_codex_backend=False)
+        for kw in (codex, other):
+            assert responses_system_prompt(kw) == "REAL SYSTEM"
+            assert _system_prompt_for_hooks(kw, kw["input"]) == "REAL SYSTEM"
+            assert _system_prompt(kw["input"], kw) == "REAL SYSTEM"
+
     @pytest.mark.parametrize("model", [
         "gpt-5.5",
         "openai.gpt-5.5-pro",
