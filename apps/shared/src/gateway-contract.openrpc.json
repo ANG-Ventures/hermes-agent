@@ -26257,6 +26257,16 @@
             "default": null,
             "title": "Room"
           },
+          "tool_meta": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tool Meta"
+          },
           "title_preview": {
             "anyOf": [
               {

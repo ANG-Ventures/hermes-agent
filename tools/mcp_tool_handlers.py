@@ -17,6 +17,7 @@ from tools.registry import invalidate_check_fn_cache, tool_error
 from tools.ansi_strip import strip_unicode_tags
 from tools.mcp_tool_common import _exc_str, _sanitize_error, mcp_field, _core
 from tools import mcp_tool_loop as _loop
+from tools import mcp_turn_meta as _turn_meta
 from tools.mcp_tool_content import (
     _MCP_HARD_RESULT_CAP_CHARS, _cache_mcp_audio_block, _cache_mcp_image_block,
     _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
@@ -410,7 +411,7 @@ async def _track_inflight_rpc(server: Any, server_name: str, op: str, *, retry_s
             inflight.discard(task)
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict):
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, meta=None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -425,7 +426,13 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
             in_flight=False,
         )
     _session = server.session
-    _call_coro = _session.call_tool(tool_name, arguments=args)
+    # fork (t_4e84f868): the run's turn token rides as request ``_meta`` only when captured for an
+    # opted-in server; otherwise no ``meta`` kwarg at all (the off-path request is byte-identical).
+    if meta:
+        _turn_meta.note_sent(meta)
+        _call_coro = _session.call_tool(tool_name, arguments=args, meta=dict(meta))
+    else:
+        _call_coro = _session.call_tool(tool_name, arguments=args)
     # Fast-fail watcher per transport: stdio watches child PIDs (#81995); HTTP pings the session
     # (server restart mid-call, #1659 / t_f2e3f8d4).
     _is_http_fn = getattr(server, "_is_http", None)
@@ -617,6 +624,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         # Only a tool annotated readOnlyHint=True is replayed after session expiry; a 401 is always
         # pre-dispatch so the auth recoverer keeps its retry for every tool.
         read_only = _tool_is_read_only(server_name, tool_name)
+        # Captured ONCE here in the calling (run) thread; every retry of ``_call`` resends this value.
+        turn_meta = _turn_meta.forward_meta_for_server(server_name, getattr(server, "_config", None))
 
         async def _call():
             async with server._rpc_lock, _track_inflight_rpc(server, server_name, op, retry_safe=read_only):
@@ -624,7 +633,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 server._tool_call_session_rejected = None  # the transport's 404 recorder fills it for THIS send
                 session = server.session
                 try:
-                    result = await _call_tool_racing_stdio_death(server, server_name, tool_name, args)
+                    result = await _call_tool_racing_stdio_death(
+                        server, server_name, tool_name, args, meta=turn_meta)
                 except BaseException as exc:
                     if (getattr(server, "_resend_blocked_session", None) is not session
                             and _session_rejection_is_for(getattr(server, "_tool_call_session_rejected", None),

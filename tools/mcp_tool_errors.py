@@ -554,7 +554,9 @@ def _make_session_rejection_recorder(server: Any):
         except Exception:  # streamed or non-JSON body: no evidence, stay outcome-uncertain
             return
         if isinstance(body, dict) and body.get("method") == "tools/call" and isinstance(body.get("params"), dict):
-            server._tool_call_session_rejected = body["params"]
+            # Retained without ``_meta`` (fork t_4e84f868: the run's turn token is never kept); the matcher
+            # compares tool name and arguments only.
+            server._tool_call_session_rejected = {k: v for k, v in body["params"].items() if k != "_meta"}
 
     return _record
 

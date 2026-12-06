@@ -42,6 +42,11 @@ class PromptSubmitParams(SessionParams):
     # sends on EVERY turn beside ``system_context``. Accepted and not read by the handler (the room
     # reaches the model via ``system_context`` / the text); forbidding it fails every turn (t_f146c725).
     room: str | None = None
+    # fork (turn_tool_meta capability, t_4e84f868): a caller-minted per-turn token map, e.g.
+    # {"clanker/turn": "<token>"}, bound to THIS run only and copied into MCP tools/call ``_meta`` for
+    # servers that opt in (``forward_turn_meta``). Open-typed on purpose: the handler normalizes it, and a
+    # stricter type here would make check_params_accepted log a malformed value (the token) on success.
+    tool_meta: JsonValue | None = None
     # Desktop-generated large-paste preview (first ~1000 chars); TITLE input only, never the model turn.
     title_preview: str | None = None
     truncate_before_user_ordinal: int | None = None

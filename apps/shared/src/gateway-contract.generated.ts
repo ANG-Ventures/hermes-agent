@@ -2618,6 +2618,7 @@ export interface PromptSubmitParams {
   voice_context?: string | null
   system_context?: string | null
   room?: string | null
+  tool_meta?: unknown | null
   title_preview?: string | null
   truncate_before_user_ordinal?: number | null
   truncate_before_row_id?: number | null

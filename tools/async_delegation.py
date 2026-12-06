@@ -1533,7 +1533,9 @@ def _dispatch_admitted(
     # reservation too: the stall monitor may finalize its registry record before it really exits.
     retirement.acquire()
     try:
-        future = executor.submit(propagate_context_to_thread(_worker))
+        # A background unit outlives its turn: it never forwards that turn's tool token (fork t_4e84f868).
+        from tools.mcp_turn_meta import without_turn_tool_meta
+        future = executor.submit(propagate_context_to_thread(without_turn_tool_meta(_worker)))
         if future is not None:
             future.add_done_callback(lambda _: retirement.release())
         else:

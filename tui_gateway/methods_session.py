@@ -472,8 +472,9 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
                  "project": _project_info_for_cwd(cwd), "lazy": True, "desktop_contract": DESKTOP_BACKEND_CONTRACT,
                  "profile_name": _response_profile_name(profile),
                  # Fork capabilities, feature-detected by clients: prompt.submit accepts
-                 # ``system_context``; session.create accepts ``cache_scope`` (echoed when applied).
-                 "turn_system_context": True, "declared_cache_scope": bool(cache_scope)}})
+                 # ``system_context`` and ``tool_meta`` (t_4e84f868); session.create accepts ``cache_scope``
+                 # (echoed when applied).
+                 "turn_system_context": True, "turn_tool_meta": True, "declared_cache_scope": bool(cache_scope)}})
 
 
 @method("session.create")

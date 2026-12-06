@@ -509,7 +509,8 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None):
 
 
 def _run_after_agent_ready(
-    rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author=None
+    rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author=None,
+    tool_meta=None,
 ):
     """Turn thread body: patient wait for a deferred build (a slow build must not eat the
     accepted in-flight message), then run."""
@@ -540,7 +541,7 @@ def _run_after_agent_ready(
             return
     _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
-        terminal_callback=hosted_terminal_callback, turn_author=turn_author)
+        terminal_callback=hosted_terminal_callback, turn_author=turn_author, tool_meta=tool_meta)
 
 
 _TRUNCATION_PARAMS = (
@@ -642,6 +643,9 @@ def _(rid, params: dict) -> dict:
     # this turn instead of the user text: a header line in the user message gets mirrored into a
     # share of replies.
     turn_system_context = _turn_system_context(params.get("system_context"))
+    # Fork (t_4e84f868): the caller's per-turn token for MCP ``_meta``. A local of THIS dispatch only:
+    # never written to the session, and only the idle claim below hands it to the run.
+    tool_meta = _turn_tool_meta(params.get("tool_meta"))
     has_truncation = any(params.get(k) is not None for k in _TRUNCATION_PARAMS)
     if has_truncation and isinstance(text, str):
         # A rewind replays what the transcript shows: re-expand a skill invocation or
@@ -685,6 +689,11 @@ def _(rid, params: dict) -> dict:
             # turn's session["turn_system_context"]); same-context text submits merge, others stay separate.
             system_context=turn_system_context)
         if busy_response is not None:
+            if tool_meta is not None:
+                # Rule A (t_cf42f331): admission is unchanged, so a queued/merged/steered/redirected/deduped
+                # submit cannot prove which run its words land in; that run carries no token.
+                logger.debug("prompt.submit tool_meta ambiguous: busy admission (%s); run carries none",
+                             (busy_response.get("result") or {}).get("status") or "dropped")
             return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
     requested_rebind_ids = (
@@ -700,7 +709,8 @@ def _(rid, params: dict) -> dict:
             logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
                          turn_author.get("id"))
         isolated_response = _submit_prompt_to_compute_host(
-            rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata)
+            rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
+            tool_meta=tool_meta)
         if not isolated_response.get("error"):
             # The truncation already happened inline above (memory + DB).
             isolated_response["result"].update(survivor_fields)
@@ -727,7 +737,8 @@ def _(rid, params: dict) -> dict:
         _start_agent_build(sid, session)
     run_thread = threading.Thread(
         target=lambda: _run_after_agent_ready(
-            rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author),
+            rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author,
+            tool_meta),
         daemon=True)
     # Handle lets session.interrupt tell a live turn from a stuck `running` flag. Started and published in
     # one _run_thread_lock section (the liveness readers take it, Prism 22606434c9d8), never before start()

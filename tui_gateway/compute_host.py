@@ -266,7 +266,9 @@ class ComputeHost:
             server._run_prompt_submit(
                 request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
                 display_metadata=(frame.get("display_metadata")
-                                  if isinstance(frame.get("display_metadata"), dict) else None))
+                                  if isinstance(frame.get("display_metadata"), dict) else None),
+                # This dispatch's turn token (fork t_4e84f868); never written to the child's session.
+                tool_meta=server._turn_tool_meta(frame.get("tool_meta")))
             run_thread = server._session_run_thread(session)
             if run_thread is not None and hasattr(run_thread, "join"):
                 while run_thread.is_alive():

@@ -20,7 +20,7 @@ import time
 import uuid
 from datetime import datetime, timezone  # noqa: F401  (timezone: split modules)
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Optional  # noqa: F401  (Callable: split modules)
+from typing import Any, Callable, Mapping, NamedTuple, Optional  # noqa: F401  (Callable: split modules)
 
 # Several of these look unused here but are resolved BARE by split-module bodies rebound onto this
 # namespace (method_ctx.bind_module) — deleting one breaks a handler at call time, not import time.
@@ -32,6 +32,7 @@ from hermes_cli.env_loader import load_hermes_dotenv
 from utils import file_signature, is_truthy_value
 from hermes_state_ids import new_session_id
 from tools.environments.local import hermes_subprocess_env
+from tools.mcp_turn_meta import TURN_TOOL_META as _TURN_TOOL_META, normalize_tool_meta as _turn_tool_meta  # noqa: F401  (fork t_4e84f868)
 from agent.fast_mode import STATIC_TIERS
 from agent.replay_cleanup import canonicalize_replay_history
 from agent.reasoning_effort import clamp_effort, route_supported_efforts
@@ -2422,6 +2423,8 @@ def _session_info(agent, session: dict | None = None) -> dict:
         "pinned": _session_live_pinned(session or {}, session_key) if session_key else False,
         # prompt.submit ``system_context`` capability (compute-host turn isolation).
         "turn_system_context": True,
+        # prompt.submit ``tool_meta`` capability (fork t_4e84f868): the run's token rides MCP ``_meta``.
+        "turn_tool_meta": True,
         "version": "", "release_date": "", "update_behind": None, "update_command": "",
         "usage": _session_usage_snapshot(session),
         "profile_name": profile_name_for_home(sess.get("profile_home")) or _current_profile_name(),
@@ -2872,7 +2875,7 @@ def _lazy_resume_info(cwd: str, *, model: str = "", provider: str = "", profile:
         "model": model or _session_default_model({"profile_home": _profile_home(profile)}),
         "tools": {}, "skills": {}, "lazy": True,
         "desktop_contract": DESKTOP_BACKEND_CONTRACT, "profile_name": _response_profile_name(profile),
-        "turn_system_context": True,
+        "turn_system_context": True, "turn_tool_meta": True,
         **({"provider": provider} if provider else {}),
     }
 
@@ -3135,8 +3138,8 @@ def _fallback_session_info(session: dict) -> dict:
     return {
         "cwd": cwd, "branch": git_probe.branch(cwd), "project": _project_info_for_cwd(cwd), "lazy": True,
         "model": _session_default_model(session), "skills": {}, "tools": {}, "desktop_contract": DESKTOP_BACKEND_CONTRACT,
-        # prompt.submit ``system_context`` capability; see _session_info.
-        "turn_system_context": True,
+        # prompt.submit ``system_context`` / ``tool_meta`` capabilities; see _session_info.
+        "turn_system_context": True, "turn_tool_meta": True,
     }
 
 
@@ -4576,7 +4579,7 @@ def _fail_inflight_turn(session: dict, error: Any, error_surface: Optional[dict]
 def _compute_host_turn_frame(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
-    display_metadata: dict | None = None) -> dict:
+    display_metadata: dict | None = None, tool_meta: Mapping[str, str] | None = None) -> dict:
     with session["history_lock"]:
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
@@ -4604,6 +4607,8 @@ def _compute_host_turn_frame(
         # prompt.submit ``system_context`` lives on the PARENT session; the child's _run_prompt_submit
         # reads it from its own session record, so it must ride the frame or isolated turns drop it.
         "system_context": session.get("turn_system_context") or "",
+        # fork (t_4e84f868): this dispatch's turn token, present only when the submit carried one.
+        **({"tool_meta": dict(tool_meta)} if tool_meta else {}),
         "auth_user_id": _session_auth_user_id(session),
         "queued_prompt_generation": queued_prompt_generation,
         # #101416: vouch that this process already holds the registry lease for this session, so
@@ -4643,16 +4648,18 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
 def _submit_prompt_to_compute_host(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
-    display_metadata: dict | None = None) -> dict:
+    display_metadata: dict | None = None, tool_meta: Mapping[str, str] | None = None) -> dict:
     cfg = _load_dashboard_process_isolation_config()
     frame = _compute_host_turn_frame(rid, sid, session, text, image_paths=image_paths,
                                      queued_prompt_generation=queued_prompt_generation,
-                                     display_kind=display_kind, display_metadata=display_metadata)
+                                     display_kind=display_kind, display_metadata=display_metadata,
+                                     tool_meta=tool_meta)
     # Caller JSON-RPC ids may repeat across sockets and turns. Use an opaque
     # dispatch lifetime token, installed before a fast child can send activity.
     turn_id = frame["turn_id"] = frame["request_id"] = uuid.uuid4().hex
     with _compute_host_inflight_turns_lock:  # desktop auto-resume: the in-flight frame is the resume seed
-        _compute_host_inflight_turns[sid] = dict(frame)
+        # The resume seed never keeps the turn token (fork t_4e84f868): its only reader takes ``text``.
+        _compute_host_inflight_turns[sid] = {k: v for k, v in frame.items() if k != "tool_meta"}
     with session["history_lock"]:
         session["_compute_host_turn_id"] = turn_id
         session.pop("_compute_host_activity_ns", None)
@@ -5158,7 +5165,9 @@ def _run_prompt_submit(
     display_metadata: dict | None = None, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
-    turn_author: dict | None = None) -> bool:
+    turn_author: dict | None = None, tool_meta: Mapping[str, str] | None = None) -> bool:
+    # ``tool_meta`` (fork t_4e84f868): this ONE dispatch's turn token for MCP ``_meta``. Only an idle
+    # prompt.submit (inline or compute-host child) passes it; every other entry runs with None.
     # Shared-checkout admission (fork C6, #1035): a maintenance update holding the gate defers the turn
     # instead of starting it; the client is told to resend. Checked FIRST, before the ownership/liveness
     # admission below claims the session lease, opens an inflight turn or touches the agent: a frozen
@@ -5208,6 +5217,15 @@ def _run_prompt_submit(
         _emit("message.start", sid)
 
     def run_body():
+        # Outermost: bind THIS dispatch's turn token (None included, so a context copied from another
+        # run can never leak in) and restore the prior value however the body exits (fork t_4e84f868).
+        tool_meta_token = _TURN_TOOL_META.set(tool_meta)
+        try:
+            return _run_body_bound()
+        finally:
+            _TURN_TOOL_META.reset(tool_meta_token)
+
+    def _run_body_bound():
         # RPC-dispatcher ContextVars do not follow onto this thread: rebind the transport
         # before any tool can commission a child (delegate_task captures it as authority).
         transport_token = bind_transport(session.get("transport"))
