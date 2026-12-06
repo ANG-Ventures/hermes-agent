@@ -130,23 +130,37 @@ def _cleanup_oneshot_runtime() -> None:
 
 
 def _record_abandoned_oneshot_turns(signum: int) -> None:
-    """Write the provisional ``turns`` row for the in-flight ``hermes -z`` turn (and live children)."""
+    """Write the provisional ``turns`` row for the in-flight ``hermes -z`` turn (and live children).
+
+    The parent is emitted first, on its own: the child lookups take ``_active_subagents_lock``, which the
+    interrupted main thread may hold, and the parent's row must not wait behind them (Prism 1bca894a8f3b).
+    Then stdout/stderr are flushed here, inside the handler's bounded join (Prism 9bea78ff57ed).
+    """
+    import contextlib
+
     try:
         import importlib
 
         from agent.turn_finalizer import emit_abandoned_session_ends
         from hermes_cli.oneshot import live_agent
 
-        agents = [live_agent()]
+        reason = f"signal_{int(signum)}"
+        parent = live_agent()
+        if parent is not None:
+            emit_abandoned_session_ends([parent], reason)
+        children = []
         for module, attr in (("tools.delegate_tool_registry", "live_subagent_agents"),
                              ("agent.background_review", "fence_background_reviews_and_snapshot")):
             try:
-                agents.extend(getattr(importlib.import_module(module), attr)())
+                children.extend(getattr(importlib.import_module(module), attr)())
             except Exception:
                 pass
-        emit_abandoned_session_ends([a for a in agents if a is not None], f"signal_{int(signum)}")
+        emit_abandoned_session_ends([a for a in children if a is not None], reason)
     except Exception:
         pass
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
 
 
 def _install_oneshot_abandon_on_signal() -> None:
@@ -187,9 +201,7 @@ def _install_oneshot_abandon_on_signal() -> None:
                                     name="oneshot-abandon-record", daemon=True)
         recorder.start()
         recorder.join(timeout=record_wait)
-        with contextlib.suppress(Exception):
-            sys.stdout.flush()
-            sys.stderr.flush()
+        # No flush here: an unbounded flush on a stalled pipe would block the exit; the recorder flushes.
         os._exit(128 + int(signum))
 
     for name in ("SIGTERM", "SIGHUP"):

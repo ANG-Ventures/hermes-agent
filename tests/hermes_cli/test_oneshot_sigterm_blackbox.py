@@ -82,6 +82,17 @@ _CHILD_HEAD = textwrap.dedent(
         # Launched under nohup: SIGHUP arrives inherited as SIG_IGN and must stay ignored.
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
+    if scenario == "stalled":
+        # stdout is a pipe whose reader stopped draining: flush() never returns.
+        class _StalledStream:
+            def write(self, data):
+                return len(data)
+
+            def flush(self):
+                threading.Event().wait()
+
+        sys.stdout = _StalledStream()
+
     def run_oneshot(*a, **k):
         # A turn in flight: the agent is published, then the stop arrives.
         publish_live_agent()
@@ -147,6 +158,17 @@ def test_signal_while_main_thread_holds_a_record_lock_exits_within_the_bound(tmp
     proc, elapsed = _run_child(tmp_path, "lock")
     assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, proc.stderr[-2000:])
     assert elapsed < 20, elapsed
+    # The parent is emitted before the child lookups that wait on that lock (Prism 1bca894a8f3b).
+    assert _turns_row(tmp_path) == (1,)
+
+
+@posix_only
+def test_stalled_stdout_does_not_block_the_exit(tmp_path):
+    # The flush runs inside the bounded join (Prism 9bea78ff57ed); on the main thread it hung forever.
+    proc, elapsed = _run_child(tmp_path, "stalled")
+    assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, proc.stderr[-2000:])
+    assert elapsed < 20, elapsed
+    assert _turns_row(tmp_path) == (1,)
 
 
 @posix_only
