@@ -132,8 +132,12 @@ async def test_row03d_queue_between_a_read_steer_and_an_unread_one_runs_first(ri
 
 
 @pytest.mark.asyncio
-async def test_row03d_control_unread_batch_keeps_the_first_steers_place(rig):
-    """Control for A3: while X1 is still in the agent's buffer, X2 does not move the place."""
+async def test_row03d_batch_corner_unread_x1_keeps_its_place_for_the_one_leftover_string(rig):
+    """Declared corner (Prism 314e0137, kept from the reviewed design): X1 is still unread in the agent's
+    buffer when /queue A and then X2 arrive. The buffer is ONE string, so it cannot sit both ahead of A
+    (X1) and behind it (X2): PR-A places it where X1 was accepted (X1+X2, A). Main appended it at the
+    tail (A, X1+X2). Neither is arrival order for both steers; this pins PR-A's choice and that X2 does
+    not move the place while X1 is unread (the A3 condition)."""
     runner, adapter, agent, *_ = rig
     await runner._busy_steer_command(_text("/steer X1", "s1"), SK, _source())
     agent._pending_steer = agent.steered[-1]                         # X1 still unread
