@@ -2598,9 +2598,9 @@ class GatewayTurnMixin:
 
     async def _handle_message_with_agent_admitted(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard and an admission slot."""
-        if getattr(event, "internal", False):
+        if getattr(event, "internal", False) and not getattr(event, "_absorbed_person_input", False):
             # t_07ffc6cb: a kanban wake that waited in the queue may be about a card
-            # that has since gone done/archived.
+            # that has since gone done/archived. One that absorbed a person's message is kept.
             from gateway.kanban_wake_freshness import drop_stale
             if await drop_stale(event):
                 return None
@@ -2661,7 +2661,8 @@ class GatewayTurnMixin:
                 # human turn may be followed by an internal startup-resume on the next process.
                 await self._persist_prompt_pins(session_key, _run_start_session_id)
             event._goal_execution_started = True
-            inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start")
+            inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start",
+                                      entered_at=_msg_start_time)
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
                 session_id=_run_start_session_id, session_key=session_key,
@@ -4286,29 +4287,96 @@ class GatewayTurnMixin:
                                           session_key, adapter=self._delivery_adapter_for(source)),
                                       path="leftover_steer")
 
+    @staticmethod
+    def _leftover_steer_names_a_command(text: str) -> bool:
+        """True when a leftover steer's first word resolves to a gateway command. Such a leftover takes
+        main's path (``_queue_leftover_steer``), which discards and logs it; ``/Users/x`` and other
+        text do not resolve."""
+        parts = (text or "").strip().split(None, 1)
+        cmd_word = parts[0][1:].lower() if parts and parts[0].startswith("/") else ""
+        if not cmd_word:
+            return False
+        try:
+            from hermes_cli.commands import resolve_command
+            return bool(resolve_command(cmd_word))
+        except Exception:
+            return False
+
+    def _insert_leftover_steer(self, result: Any, adapter: Any, source: SessionSource, session_key: str,
+                               channel_prompt: Optional[str], generation: Optional[int] = None) -> bool:
+        """A person's unread steer at turn end, with anything queued: insert it ONCE as an event at the
+        place recorded when the steer was accepted (``queue_mgmt.leftover_steer_index``). The selecting
+        dequeue then takes it like any queued item, so it is in a store or in flight, never loose. It
+        carries the turn's channel prompt (R6, Prism 1348f424) and runs with its text as-is
+        (``_leftover_steer``). True when inserted. With nothing queued, an internal leftover, or a
+        leftover that names a gateway command, False: main's paths (eventless, the overflow tail, or
+        main's command discard) are unchanged. With an interrupt message on the result, False as well:
+        main's path runs that message when no queued item does, then the leftover from the tail."""
+        from gateway import queue_mgmt
+        text = result.get("pending_steer") if isinstance(result, dict) else None
+        if not isinstance(text, str) or not text.strip() or result.get("_pending_steer_internal"):
+            return False
+        if result.get("interrupted") and result.get("interrupt_message"):
+            return False
+        items = queue_mgmt.active_items(self, session_key, adapter)
+        if not items or self._leftover_steer_names_a_command(text):
+            return False
+        meta = result.get(_LEFTOVER_STEER_META) or {}
+        leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta),
+                                message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt)
+        leftover._leftover_steer = True
+        place = queue_mgmt.leftover_steer_index(self, session_key, items, generation=generation)
+        if not queue_mgmt.rewrite_active(self, session_key, adapter, items[:place] + [leftover] + items[place:],
+                                         arm=None):
+            return False
+        logger.info("Leftover /steer queued at position %d of %d for session %s (%d chars)",
+                    place + 1, len(items) + 1, session_key, len(text))
+        inbox_log.log_disposition("requeued-leftover-steer", session_key, None, source=source,
+                                  depth=lambda: self._queue_depth(session_key, adapter=adapter),
+                                  path="leftover_steer")
+        return True
+
+    def _select_and_dequeue(self, session_key: str, adapter: Any) -> Any:
+        """The drain's one dequeue: the first person item by position becomes the next turn (owner's
+        ruling, t_1eb0a176), then the overflow head is promoted into the slot. Both dequeue sites of
+        the drain call this, the ``drop_stale`` loop included."""
+        from gateway import queue_mgmt
+        from gateway.run import _dequeue_pending_event
+        queue_mgmt.select_person_first(self, session_key, adapter)
+        # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
+        # recursive drain sees it (a mid-chain /queue can't jump the queue).
+        return self._promote_queued_event(session_key, adapter, _dequeue_pending_event(adapter, session_key))
+
     async def _run_agent_drain_pending(
         self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str],
-        session_id: Optional[str] = None,
+        session_id: Optional[str] = None, *, channel_prompt: Optional[str] = None,
+        generation: Optional[int] = None,
     ) -> Tuple[Any, Optional[str]]:
         """Dequeue the adapter's pending / interrupt / leftover-steer follow-up as ``(pending_event, pending)``.
 
-        Keyed by session_key (not source.chat_id) to match the adapter's storage keys."""
-        from gateway.run import (
-            _build_media_placeholder, _dequeue_pending_event, _is_control_interrupt_message
-        )
+        Keyed by session_key (not source.chat_id) to match the adapter's storage keys. *channel_prompt*
+        is the ending turn's, carried by a leftover steer that has to be queued (R6). *generation* is the
+        ending turn's run generation: a re-pop in the ``drop_stale`` loop happens only while it is
+        current."""
+        from gateway.run import _build_media_placeholder, _is_control_interrupt_message
+        from gateway import queue_mgmt
         pending_event = None
         pending = None
+        steer_queued = bool(result and adapter and session_key
+                            and self._insert_leftover_steer(result, adapter, source, session_key, channel_prompt,
+                                                            generation))
+        queue_mgmt.clear_steer_place(self, session_key, adapter)   # the recorded place lives one drain
         if result and adapter and session_key:
-            pending_event = _dequeue_pending_event(adapter, session_key)
-            # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
-            # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
-            pending_event = self._promote_queued_event(session_key, adapter, pending_event)
-            from gateway import queue_mgmt
+            pending_event = self._select_and_dequeue(session_key, adapter)
             queue_mgmt.mark_inflight(self, session_key, pending_event)   # popped: in no store now
             from gateway.kanban_wake_freshness import drop_stale
-            while pending_event is not None and await drop_stale(pending_event):
-                pending_event = self._promote_queued_event(
-                    session_key, adapter, _dequeue_pending_event(adapter, session_key))
+            # A person item (an absorbed wake included) is kept even when judged stale: its text runs.
+            while (pending_event is not None and await drop_stale(pending_event)
+                   and not queue_mgmt.is_person_item(self, pending_event)):
+                if generation is not None and not self._is_session_run_current(session_key, generation):
+                    pending_event = None   # superseded during the await: the stale wake is dropped, nothing popped
+                    break
+                pending_event = self._select_and_dequeue(session_key, adapter)
                 queue_mgmt.mark_inflight(self, session_key, pending_event)
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
@@ -4342,7 +4410,9 @@ class GatewayTurnMixin:
 
         # Leftover /steer (arrived after the last tool batch): deliver as the next user turn.
         _steer_internal = bool(result and result.get("_pending_steer_internal"))
-        if result and not pending and not pending_event and result.get("pending_steer"):
+        if steer_queued:
+            pass   # inserted at its place and dequeued like any queued item
+        elif result and not pending and not pending_event and result.get("pending_steer"):
             pending = result.get("pending_steer")
             if _steer_internal:
                 # A steered completion re-seated as text runs as the internal wake it was, not as a
@@ -4559,15 +4629,20 @@ class GatewayTurnMixin:
                     "Queued follow-up session-key resolution failed; reusing %s",
                     session_key or "?", exc_info=True,
                 )
-            next_message = await self._prepare_profile_scoped_inbound_message_text(
-                event=pending_event, source=next_source, history=updated_history, session_key=next_session_key,
-                session_id=session_id,
-            )
-            if next_message is None:
-                queue_mgmt.claim_inflight(self, session_key, pending_event)   # refused: consumed
-                return result
-            from gateway.run_inbound import strip_discord_triggering_note
-            next_persist_message = strip_discord_triggering_note(pending_event, next_message)
+            if getattr(pending_event, "_leftover_steer", False):
+                # A queued leftover steer runs with its text as-is, like the eventless leftover: no
+                # inbound preparation (no sender prefix, no @-expansion, never refused and consumed).
+                next_message = pending_event.text
+            else:
+                next_message = await self._prepare_profile_scoped_inbound_message_text(
+                    event=pending_event, source=next_source, history=updated_history,
+                    session_key=next_session_key, session_id=session_id,
+                )
+                if next_message is None:
+                    queue_mgmt.claim_inflight(self, session_key, pending_event)   # refused: consumed
+                    return result
+                from gateway.run_inbound import strip_discord_triggering_note
+                next_persist_message = strip_discord_triggering_note(pending_event, next_message)
             next_message_id = self._reply_anchor_for_event(pending_event)
             next_inbound_id = str(pending_event.message_id) if getattr(pending_event, "message_id", None) else None
             next_channel_prompt, next_source = self._pinned_channel_inputs(
@@ -5121,6 +5196,9 @@ class GatewayTurnMixin:
                 # them for the current owner (spec 2026-10-12 D15; narrower than reverted #814).
                 logger.info("PHASE=stale_drain_skipped session=%s gen=%s", session_key, turn_ctx.run_generation)
                 pending_event, pending = None, None
+                from gateway import queue_mgmt
+                queue_mgmt.clear_steer_place(self, session_key, adapter,   # a drain that did not run:
+                                             generation=turn_ctx.run_generation)   # only its own place
             else:
                 if isinstance(result, dict):
                     # Provenance of the leftover steer: internal only when the leftover is built from
@@ -5145,6 +5223,7 @@ class GatewayTurnMixin:
                         queue_mgmt.release_on_turn_end(self, session_key, adapter)
                 pending_event, pending = await self._run_agent_drain_pending(
                     result, adapter, source, session_key, turn_ctx.session_id,
+                    channel_prompt=turn_ctx.channel_prompt, generation=turn_ctx.run_generation,
                 )
                 if session_key and pending_event is None:   # a discarded command or a spooled item
                     from gateway import queue_mgmt              # is no longer in flight; clear only

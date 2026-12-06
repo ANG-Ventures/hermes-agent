@@ -667,6 +667,20 @@ class GatewayInboundMixin:
         adapter = self._delivery_adapter_for(source)
         if adapter:
             _head = adapter._pending_messages.get(_quick_key)
+            if getattr(_head, "_leftover_steer", False) is True:
+                # A person's unread steer at the head: the merge would REPLACE it when it cannot merge
+                # (a photo whose download failed), where main's slot holds the next item. Queue behind
+                # it instead, which refuses a leftover head as a merge target (read 3 P2-1).
+                if (self._queue_depth(_quick_key, adapter=adapter) < self._BUSY_QUEUE_MAX_PENDING
+                        or getattr(event, "internal", False)):
+                    self._queue_or_replace_pending_event(_quick_key, event)
+                    return
+                # At the queue cap a new slot is refused, where main merges into or replaces its head
+                # (a wake). A person's item merges into X, text after X's, as-is flag cleared. A photo
+                # whose download failed carries only its caption, so it merges as text, not replacing X.
+                if not event.media_urls:
+                    event.message_type = MessageType.TEXT
+                merge_text = True
             merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
             inbox_log.log_slot_write(_quick_key, event, _head, adapter._pending_messages,
                                      depth=lambda: self._queue_depth(_quick_key, adapter=adapter),
@@ -2360,7 +2374,10 @@ class GatewayInboundMixin:
         self, *, event: MessageEvent, source: SessionSource, history: List[Dict[str, Any]],
         session_key: Optional[str] = None, session_id: Optional[str] = None,
     ) -> Optional[str]:
-        """Run inbound preprocessing under the routed profile when multiplexed."""
+        """Run inbound preprocessing under the routed profile when multiplexed. A person's unread steer
+        (``_leftover_steer``: requeued at turn end) runs with its text as-is."""
+        if getattr(event, "_leftover_steer", False):
+            return event.text
         from gateway.run import _async_profile_runtime_scope
         kwargs = dict(event=event, source=source, history=history, session_key=session_key, session_id=session_id)
         if getattr(getattr(self, "config", None), "multiplex_profiles", False):

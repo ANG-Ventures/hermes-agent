@@ -295,7 +295,7 @@ async def test_leftover_steer_slash_command_not_queued(monkeypatch, tmp_path, co
 async def test_leftover_steer_stays_on_parent_key_when_followup_runs_elsewhere(monkeypatch, tmp_path):
     """Documented behaviour: the leftover steer belongs to the PARENT
     conversation, so when the queued follow-up's source maps to a different
-    next_session_key it is kept in the parent key's overflow (delivered on
+    next_session_key it is kept in the parent key's queue (delivered on
     that key's next drain, i.e. late) -- never injected into the other
     conversation and never dropped."""
     other_source = SessionSource(
@@ -316,17 +316,18 @@ async def test_leftover_steer_stays_on_parent_key_when_followup_runs_elsewhere(m
             }
         return {"final_response": f"answer {idx}", "messages": [], "api_calls": 1}
 
-    runner, _adapter, calls, _result = await _drive(
+    runner, adapter, calls, _result = await _drive(
         monkeypatch, tmp_path, script, followup_source=other_source
     )
 
     messages = [c["message"] for c in calls]
     assert messages[:2] == ["first", "queued follow-up"]
     assert not any("late steer text" in m for m in messages), messages
-    parent_overflow = [
-        e.text for e in runner._session_state(SESSION_KEY).conversation.queued_events
-    ]
-    assert parent_overflow == ["late steer text"]
+    # t_1eb0a176: the leftover is inserted behind the queued follow-up before the drain's pop, so the
+    # pop promotes it into the parent key's head slot (main appended it to the overflow after the pop).
+    from gateway import queue_mgmt
+    parent_queue = [e.text for e in queue_mgmt.active_items(runner, SESSION_KEY, adapter)]
+    assert parent_queue == ["late steer text"]
     other_key = runner._session_key_for_source(other_source)
     other_state = runner._peek_session_state(other_key)
     other_overflow = [e.text for e in other_state.conversation.queued_events] if other_state else []

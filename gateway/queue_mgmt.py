@@ -49,6 +49,98 @@ def is_system_event(runner: Any, event: Any) -> bool:
     return bool(getattr(event, "internal", False)) or runner._is_goal_continuation_event(event)
 
 
+def is_person_item(runner: Any, event: Any) -> bool:
+    """A person's message, or an internal item that absorbed one (``_absorbed_person_input``: the busy
+    text debounce or a photo merge into an internal head). One predicate for the drain's selection,
+    the steer-place markers and the overflow-eviction guard (t_1eb0a176, R5)."""
+    return not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
+
+
+def select_person_first(runner: Any, key: str, adapter: Any) -> bool:
+    """Move the FIRST person item, by position, to the front of the active queue; every other item
+    keeps its position. This is a selection, not a sort: among a person's items position decides
+    (arrival, ``/queue move``, the held release, the leftover-steer insertion), and internal items
+    keep their own order. Owner's ruling (Discord 1578762217061490730, t_1eb0a176): a person's
+    messages run before internal wake-ups. The slot keeps its armed state. True when it moved one."""
+    items = active_items(runner, key, adapter)
+    first = next((n for n, e in enumerate(items) if is_person_item(runner, e)), 0)
+    if first <= 0:
+        return False
+    if not rewrite_active(runner, key, adapter, [items[first]] + items[:first] + items[first + 1:], arm=None):
+        return False
+    logger.info("queue_mgmt op=person_first session=%s from_pos=%d depth=%d", key, first + 1, len(items))
+    return True
+
+
+_AHEAD_OF_STEER = "_ahead_of_steer"
+
+
+def _run_generation(runner: Any, key: str) -> Any:
+    return getattr(getattr(runner._session_state(key), "persistent", None), "run_generation", None)
+
+
+def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any) -> None:
+    """On an accepted person steer, mark every person item queued or held at that moment: each arrived
+    before the steer, so an unread leftover of it runs behind the last of them (``leftover_steer_index``).
+    The mark rides the object, so ``/queue move``, the held release, the put-back and
+    ``merge_user_events`` keep it. Every accepted steer records the place again: the leftover is one
+    string, and behind the people queued before the LAST steer is main's order for a batch of unread
+    steers (Apollo's ruling on the read's P2-2)."""
+    if not key or event is None or getattr(event, "internal", False):
+        return
+    conversation = runner._session_state(key).conversation
+    generation = _run_generation(runner, key)
+    if getattr(conversation, "steer_place_recorded", False):
+        clear_steer_place(runner, key, adapter)
+    # Collect before recording: a failure here leaves no place recorded, and the leftover then goes
+    # behind the people already queued, ahead of the wake-ups (the no-recorded-place ruling).
+    ahead = [e for e in list(held_list(runner, key) or ()) + active_items(runner, key, adapter)
+             if is_person_item(runner, e)]
+    conversation.steer_place_recorded = True
+    conversation.steer_place_generation = generation
+    for e in ahead:
+        try:
+            setattr(e, _AHEAD_OF_STEER, True)
+        except Exception:
+            pass
+
+
+def leftover_steer_index(runner: Any, key: Optional[str], items: List[Any], *, generation: Any = None) -> int:
+    """Where an unread leftover steer goes in *items*. With a place recorded (by the ending turn's
+    generation, when given): right after the last item marked by ``record_steer_place``, else 0 (the
+    steer came before everything queued). With no place recorded (a steer that bypassed
+    ``record_steer_place``): behind the person items already queued, ahead of the internal ones."""
+    state = runner._peek_session_state(key) if key else None
+    conversation = getattr(state, "conversation", None)
+    recorded = bool(getattr(conversation, "steer_place_recorded", False)) and (
+        generation is None or getattr(conversation, "steer_place_generation", None) == generation)
+    if recorded:
+        marked = [n for n, e in enumerate(items) if getattr(e, _AHEAD_OF_STEER, False)]
+        return marked[-1] + 1 if marked else 0
+    people = [n for n, e in enumerate(items) if is_person_item(runner, e)]
+    return people[-1] + 1 if people else 0
+
+
+def clear_steer_place(runner: Any, key: Optional[str], adapter: Any, generation: Any = None) -> None:
+    """Every turn-end drain ends the recorded steer place. The stale-generation skip passes its
+    *generation* and ends only a place its own generation recorded (#698 Prism a8fedabe6cb6): the
+    current turn's place is left as it is."""
+    state = runner._peek_session_state(key) if key else None
+    if state is None:
+        return
+    if generation is not None and getattr(state.conversation, "steer_place_generation", None) != generation:
+        return
+    state.conversation.steer_place_recorded = False
+    state.conversation.steer_place_generation = None
+    for e in (list(state.conversation.held_queue or ()) + active_items(runner, key, adapter)
+              + [state.conversation.inflight_followup]):
+        if e is not None and getattr(e, _AHEAD_OF_STEER, False):
+            try:
+                setattr(e, _AHEAD_OF_STEER, False)
+            except Exception:
+                pass
+
+
 def preview(event: Any) -> str:
     text = " ".join(str(getattr(event, "text", "") or "").split())
     tag = ""
@@ -436,6 +528,9 @@ def merge_user_events(events: List[Any]) -> Any:
     head.text = MERGE_SEPARATOR.join(t for t in texts if t)
     if len(events) > 1:
         inbound_record.mark_merged(head)   # t_118d31b1 / Prism 7fb14e749eb2: no longer one message
+        head._leftover_steer = False       # a merged copy is prepared like any message (F1, #698)
+        if any(getattr(e, _AHEAD_OF_STEER, False) for e in events):
+            setattr(head, _AHEAD_OF_STEER, True)   # one merged item came before the steer: the copy did
     for e in events[1:]:
         if getattr(e, "media_urls", None):
             head.media_urls.extend(e.media_urls)
@@ -456,27 +551,36 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     (spec D16/I9: single door); this function never starts a task. None = no slot storage.
 
     Under ``display.queue_release_mode: merged`` every released user item becomes ONE event (one
-    turn, one answer); system events keep their own turns ahead of it. The armed head carries
+    turn, one answer); system events keep their own turns, BEHIND the user items (owner's ruling,
+    Discord 1578762217061490730, t_1eb0a176: a person's messages run before internal wake-ups; a
+    wake parked after /stop used to run first on every /queue run). The armed head carries
     ``_queue_released`` so the inbound FIFO rescue never reorders the rest ahead of it (D1)."""
     held = held_list(runner, key)
     active = active_items(runner, key, adapter)
     combined = list(held or []) + active
-    system = [e for e in combined if is_system_event(runner, e)]
-    users = [e for e in combined if not is_system_event(runner, e)]
+    # The pick's predicate (R5): an absorbed wake is released in its place among the people.
+    system = [e for e in combined if not is_person_item(runner, e)]
+    users = [e for e in combined if is_person_item(runner, e)]
     if not users and not system:
         return 0
     released = len(users) + len(system)
-    merged = release_mode(runner) == "merged" and len(users) > 1
-    originals = list(users)
-    if merged:
-        users = [merge_user_events(users)]
-    for e in users:
+    # Merged mode merges the set main merges: the plain person items. An absorbed wake keeps its own
+    # turn ahead of the plain people in every mode, as on main (independent read 2, P1-1: after a
+    # lift it sits in active, behind held people). A held leftover steer merges like any person item:
+    # the merged copy is prepared (merge_user_events).
+    absorbed = [e for e in users if is_system_event(runner, e)]
+    plain = [e for e in users if not is_system_event(runner, e)]
+    merged = release_mode(runner) == "merged" and len(plain) > 1
+    people = list(users)
+    users = absorbed + ([merge_user_events(plain)] if merged else plain)
+    marked = [e for e in users if not is_system_event(runner, e)]
+    for e in marked:
         try:
             e._queue_released = True
         except Exception:
             pass
-    if not rewrite_active(runner, key, adapter, system + users, arm=True):
-        for e in users:
+    if not rewrite_active(runner, key, adapter, users + system, arm=True):
+        for e in marked:
             try:
                 e._queue_released = False
             except Exception:
@@ -486,13 +590,12 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         del held[:]
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
-    log_items(runner, "release", key, [e for e in combined if is_system_event(runner, e)]
-              + [e for e in combined if not is_system_event(runner, e)])
+    log_items(runner, "release", key, people + system)
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
-        for e in originals[1:]:
+        for e in plain[1:]:
             inbox_log.log_disposition("merged-into-head", key, e, path="held_release_merged",
-                                      into=getattr(originals[0], "message_id", None))
+                                      into=getattr(plain[0], "message_id", None))
     return released
 
 

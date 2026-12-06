@@ -587,9 +587,16 @@ class RecallGuardMiddleware(InboundMiddleware):
         )
         # Set pending + signal directly (bypass handle_message to avoid busy-ack).
         # May overwrite a user message pending in the same ~200ms window — acceptable.
-        adapter._pending_messages[session_key] = MessageEvent(
+        notice = MessageEvent(
             text=recall_text, message_type=MessageType.TEXT, source=cls._build_source(adapter, group_code, from_account), internal=True,
             wake_kind="recall")
+        runner = getattr(adapter, "gateway_runner", None)
+        if runner is not None and getattr(adapter._pending_messages.get(session_key), "_leftover_steer", False) is True:
+            # A person's unread steer waits in the slot where main's slot holds the next item: queue
+            # the notice behind it instead of destroying it.
+            runner._queue_or_replace_pending_event(session_key, notice)
+        else:
+            adapter._pending_messages[session_key] = notice
         active_event = adapter._active_sessions.get(session_key)
         if active_event is not None:
             active_event.set()

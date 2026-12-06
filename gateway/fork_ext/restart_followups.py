@@ -243,6 +243,19 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     return out, None
 
 
+# init=False MessageEvent flags that ARE carried: set on the rebuilt event by ``restore_carried_flags``.
+CARRIED_FLAGS = ("_leftover_steer", "_absorbed_person_input")
+
+
+def restore_carried_flags(event: Any, fields: Any) -> None:
+    """Set each ``CARRIED_FLAGS`` flag the spooled ``fields`` hold as True on the rebuilt ``event``."""
+    if not isinstance(fields, dict):
+        return
+    for name in CARRIED_FLAGS:
+        if fields.get(name) is True:
+            setattr(event, name, True)
+
+
 def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
     """Inverse of ``event_fields``: MessageEvent constructor kwargs."""
     import dataclasses
@@ -255,6 +268,8 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
     known = {f.name for f in dataclasses.fields(MessageEvent) if f.init} - set(NOT_CARRIED_FIELDS)
     kwargs: Dict[str, Any] = {}
     for name, value in fields.items():
+        if name in CARRIED_FLAGS:
+            continue   # restored by restore_carried_flags after construction
         if name not in known:
             logger.warning("restart follow-up field %r is unknown to this build; dropped", name)
             continue

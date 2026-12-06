@@ -8577,6 +8577,8 @@ class GatewayRunner(
                     source=source,
                     **kwargs,
                 )
+                from gateway.fork_ext.restart_followups import restore_carried_flags
+                restore_carried_flags(event, carried)
                 event._hermes_restart_followup_path = record["_spool_path"]
                 # In-process only: lets an intake refusal release the hold noted below.
                 source._restart_followup_message_id = getattr(event, "message_id", None)

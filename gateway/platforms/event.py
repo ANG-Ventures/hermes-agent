@@ -116,6 +116,12 @@ class MessageEvent:
     # Armed by /queue run (queue_mgmt.restage_held): this event was staged by a release and is being
     # dispatched by the adapter drain, so the FIFO orphan rescue must not reorder behind it.
     _queue_released: bool = field(default=False, init=False, repr=False, compare=False)
+    # A person's leftover steer (requeued at turn end or held by /stop): it runs with its text as-is.
+    # Carried across a restart in the spool record (restart_followups.CARRIED_FLAGS, t_1eb0a176).
+    _leftover_steer: bool = field(default=False, init=False, repr=False, compare=False)
+    # An internal item that absorbed a person's message (platforms.base._note_absorbed_person_input):
+    # a person item for pick, hold and release (queue_mgmt.is_person_item). Carried like _leftover_steer.
+    _absorbed_person_input: bool = field(default=False, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
 
