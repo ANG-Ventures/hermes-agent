@@ -1333,14 +1333,13 @@ class GatewayBusySessionMixin:
         logger.info("Demoting busy_input_mode 'interrupt' to 'queue' for session %s because %s", session_key, why)
         return "queue"
 
-    def _record_steer_place(self, session_key: Optional[str], event: Any, buffer_was_empty: bool) -> None:
+    def _record_steer_place(self, session_key: Optional[str], event: Any) -> None:
         """Record an accepted person steer's place, should it be unread at turn end: behind the person
         items already waiting (queue_mgmt.record_steer_place). The steer is already accepted, so a failure
         here is logged and never turns it into an unsteered message (a second run)."""
         try:
             from gateway import queue_mgmt
-            queue_mgmt.record_steer_place(self, session_key, self._delivery_adapter_for(event.source), event,
-                                          buffer_was_empty=buffer_was_empty)
+            queue_mgmt.record_steer_place(self, session_key, self._delivery_adapter_for(event.source), event)
         except Exception:
             logger.warning("steer place not recorded for session %s", session_key, exc_info=True)
 
@@ -1350,7 +1349,6 @@ class GatewayBusySessionMixin:
         """Call ``running_agent.<verb>(text)`` (steer/redirect); False + warning on failure."""
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
-            buffer_was_empty = _steer_buffer_empty(running_agent)
             if verb == "steer":
                 accepted = self._steer_running_agent(running_agent, call_text, event=event,
                                                      internal=bool(getattr(event, "internal", False)))
@@ -1359,7 +1357,7 @@ class GatewayBusySessionMixin:
                 accepted = steer_with_provenance(running_agent, getattr(running_agent, verb), call_text,
                                                  internal=bool(getattr(event, "internal", False)), event=event)
             if accepted and event is not None:
-                self._record_steer_place(session_key, event, buffer_was_empty)
+                self._record_steer_place(session_key, event)
             return accepted
         except Exception as exc:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)
@@ -1881,11 +1879,10 @@ class GatewayBusySessionMixin:
         if not running_agent or not hasattr(running_agent, "steer"):
             return _queue_fallback(t("gateway.steer.queued_no_agent"))
         try:
-            buffer_was_empty = _steer_buffer_empty(running_agent)
             accepted = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event),
                                                  event=event)
             if accepted:   # its place if unread at turn end (t_1eb0a176)
-                self._record_steer_place(quick_key, event, buffer_was_empty)
+                self._record_steer_place(quick_key, event)
         except Exception as exc:
             logger.warning("Steer failed for session %s: %s", quick_key, exc)
             return t("gateway.steer.failed", error=exc)

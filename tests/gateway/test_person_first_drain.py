@@ -177,16 +177,16 @@ async def test_stop_held_prompt_then_steer_then_later_file_run_in_arrival_order(
 
 
 @pytest.mark.asyncio
-async def test_batch_steer_x1_queue_a_steer_x2_runs_x1_x2_then_a(rig):
-    """Prism 314e0137 (known gap, kept as the note describes): /steer X1, /queue A, /steer X2, all
-    unread. The agent's buffer is one string, placed where X1 was accepted: X1+X2, then A."""
+async def test_batch_steer_x1_queue_a_steer_x2_runs_a_then_x1_x2(rig):
+    """/steer X1, /queue A, /steer X2, all unread. The agent's buffer is one string; every steer records
+    the place again, so it runs behind A, as on main (Apollo's ruling on the read's P2-2)."""
     runner, adapter, agent, *_ = rig
     await runner._busy_steer_command(_text("/steer X1", "s1"), SK, _source())
     agent._pending_steer = agent.steered[-1]   # X1 still unread in the agent's buffer (the stub has none)
     await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
     await runner._busy_steer_command(_text("/steer X2", "s2"), SK, _source())
     batch = "\n".join(agent.steered)
-    assert await _drain(runner, adapter, {"final_response": "ok", "pending_steer": batch}) == [batch, "A"]
+    assert await _drain(runner, adapter, {"final_response": "ok", "pending_steer": batch}) == ["A", batch]
 
 
 @pytest.mark.asyncio

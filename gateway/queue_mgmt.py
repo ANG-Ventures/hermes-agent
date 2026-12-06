@@ -79,23 +79,18 @@ def _run_generation(runner: Any, key: str) -> Any:
     return getattr(getattr(runner._session_state(key), "persistent", None), "run_generation", None)
 
 
-def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any, *,
-                       buffer_was_empty: bool = False) -> None:
+def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any) -> None:
     """On an accepted person steer, mark every person item queued or held at that moment: each arrived
     before the steer, so an unread leftover of it runs behind the last of them (``leftover_steer_index``).
     The mark rides the object, so ``/queue move``, the held release, the put-back and
-    ``merge_user_events`` keep it. A place is recorded once per batch of unread steers: a later steer
-    keeps it while the agent's steer buffer still holds an earlier one (one leftover string). It is
-    recorded again when the buffer was empty before this steer (*buffer_was_empty*: every earlier steer
-    was read, so this one starts the leftover), or when the place was recorded under another run
-    generation (stale, counted as absent)."""
+    ``merge_user_events`` keep it. Every accepted steer records the place again: the leftover is one
+    string, and behind the people queued before the LAST steer is main's order for a batch of unread
+    steers (Apollo's ruling on the read's P2-2)."""
     if not key or event is None or getattr(event, "internal", False):
         return
     conversation = runner._session_state(key).conversation
     generation = _run_generation(runner, key)
     if getattr(conversation, "steer_place_recorded", False):
-        if not buffer_was_empty and getattr(conversation, "steer_place_generation", None) == generation:
-            return
         clear_steer_place(runner, key, adapter)
     conversation.steer_place_recorded = True
     conversation.steer_place_generation = generation
