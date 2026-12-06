@@ -1071,20 +1071,29 @@ class GatewayBusySessionMixin:
             return ""
         return self._prepend_media_prefix(block, text).strip()
 
-    async def _steer_busy_followup(self, event: MessageEvent, session_key: str, running_agent: Any) -> str:
+    async def _steer_busy_followup(
+        self, event: MessageEvent, session_key: str, running_agent: Any, *, queued: bool = False,
+    ) -> str:
         """Steer *event* into the live turn, in arrival order → ``"steered"``, ``"held"`` (an earlier
         message from a person is queued, so this one must queue behind it) or ``"unsteerable"``.
 
         On ``"held"``/``"unsteerable"`` the caller queues the event synchronously (no await between
-        the return and the queue call), so the next waiter sees it queued and holds behind it."""
+        the return and the queue call), so the next waiter sees it queued and holds behind it.
+
+        ``queued=True``: *event* is already in the session's queue (``_steer_queued_followups``). It
+        is held unless it is still queued with no person's message ahead of it, the turn is re-checked
+        after preparation, and on ``"steered"`` it has been taken off the queue (with no await between
+        the steer and the removal); on any other outcome it stays queued untouched."""
         lock = self._busy_steer_order_lock(session_key)
+        adapter = self._delivery_adapter_for(event.source)
         try:
             # Awaited = waited behind an earlier steer, or prepares an image's description (seconds,
             # up to the deadline): the turn may have ended meanwhile. A lone voice note keeps its
             # pre-#569 behaviour (STT then steer, no re-check).
-            awaited = lock.locked()
+            awaited = lock.locked() or queued
             async with lock:
-                if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source)):
+                if (self._queued_followup_ahead(session_key, adapter, event) if queued
+                        else self._has_queued_human_followup(session_key, adapter)):
                     # Checked first: a held voice note or image is prepared when its own turn runs.
                     self._log_busy_followup_held(session_key, "steer")
                     inbox_log.log_disposition("held", session_key, event, path="steer_behind_queued")
@@ -1100,12 +1109,28 @@ class GatewayBusySessionMixin:
                         "for the next turn", session_key,
                     )
                     return "unsteerable"
+                if queued and steer_text and self._queued_followup_ahead(session_key, adapter, event):
+                    return "held"   # removed (/stop, /queue clear) or overtaken while it was prepared
+                taken = self._take_queued_followup(session_key, adapter, event) if queued and steer_text else None
                 steered = bool(steer_text) and self._try_agent_verb(
                     running_agent, "steer", steer_text, session_key, event=event
                 )
+                if taken is not None:
+                    put_back, behind = taken
+                    if not steered:
+                        put_back()
+                    else:
+                        # The items still queued arrived after this one: an unread leftover of the
+                        # steer goes ahead of them, not behind (queue_mgmt.leftover_steer_index).
+                        from gateway import queue_mgmt
+                        for item in behind:
+                            with contextlib.suppress(Exception):
+                                setattr(item, queue_mgmt._AHEAD_OF_STEER, False)
                 if steered:
                     self._fold_into_running_turn(running_agent, session_key, event)
-                    inbox_log.log_disposition("steered", session_key, event, path="steer")
+                    inbox_log.log_disposition(
+                        "steered", session_key, event, path="steer_queued" if queued else "steer",
+                    )
                     return "steered"
                 if self._busy_steer_image_paths(event):
                     logger.info(
@@ -1115,6 +1140,61 @@ class GatewayBusySessionMixin:
                 return "unsteerable"
         finally:
             self._drop_idle_busy_steer_order_lock(session_key, lock)
+
+    # -- t_309612f7: steer the follow-ups a turn's preparation left queued, once its agent is live ---
+    # A steer-mode follow-up that arrives while the turn is still a pending sentinel (its voice note
+    # transcribing, the agent being built) has nothing to steer into, so it queues. It is marked, and
+    # when the agent goes live (_run_agent_track_agent) the marked follow-ups are steered in arrival
+    # order through _steer_busy_followup. Nothing leaves the queue before that steer succeeds.
+    _STEER_WHEN_LIVE_ATTR = "_gateway_steer_when_live"
+
+    def _mark_steer_when_live(self, event: MessageEvent) -> None:
+        """Mark a steer-mode follow-up that had to queue. Never a slash command or an internal wake:
+        those keep their own turn."""
+        if getattr(event, "internal", False) or event.get_command():
+            return
+        setattr(event, self._STEER_WHEN_LIVE_ATTR, True)
+
+    def _queued_followup_ahead(self, session_key: str, adapter: Any, event: MessageEvent) -> bool:
+        """True unless *event* is still queued with no person's message ahead of it (the same
+        predicate ``_has_queued_human_followup`` applies to a new follow-up)."""
+        from gateway import queue_mgmt
+        items = queue_mgmt.active_items(self, session_key, adapter)
+        idx = next((i for i, item in enumerate(items) if item is event), None)
+        return idx is None or any(not getattr(item, "internal", False) for item in items[:idx])
+
+    def _take_queued_followup(self, session_key: str, adapter: Any, event: MessageEvent):
+        """Take *event* off the queue → ``(put_back, items_behind)``; ``put_back()`` restores the
+        queue exactly (position and run-next slot). No awaits: the caller steers in between."""
+        from gateway import queue_mgmt
+        items = queue_mgmt.active_items(self, session_key, adapter)
+        idx = next(i for i, item in enumerate(items) if item is event)
+        armed = (getattr(adapter, "_pending_messages", None) or {}).get(session_key) is not None
+        queue_mgmt.rewrite_active(self, session_key, adapter, items[:idx] + items[idx + 1:], arm=armed)
+        return (
+            lambda: queue_mgmt.rewrite_active(self, session_key, adapter, items, arm=armed),
+            items[idx + 1:],
+        )
+
+    async def _steer_queued_followups(self, session_key: str, running_agent: Any, source: SessionSource) -> int:
+        """Steer the person's marked follow-ups waiting in the queue into *running_agent*'s turn, in
+        arrival order; returns how many were steered. Stops at the first person's item that is not
+        marked or that ``_steer_busy_followup`` does not steer: it and everything behind it keep
+        their place. Internal wakes are passed over (a person's messages run before them)."""
+        from gateway import queue_mgmt
+        steered = 0
+        while hasattr(running_agent, "steer") and self._busy_steer_turn_still_live(session_key, running_agent):
+            adapter = self._delivery_adapter_for(source)
+            if adapter is None:
+                break
+            head = next((item for item in queue_mgmt.active_items(self, session_key, adapter)
+                         if not getattr(item, "internal", False)), None)
+            if head is None or not getattr(head, self._STEER_WHEN_LIVE_ATTR, False) or head.get_command():
+                break
+            if await self._steer_busy_followup(head, session_key, running_agent, queued=True) != "steered":
+                break
+            steered += 1
+        return steered
 
     def _busy_steer_turn_still_live(self, session_key: str, running_agent: Any) -> bool:
         """True while *running_agent* still owns the session's current turn (the same test
@@ -1588,11 +1668,14 @@ class GatewayBusySessionMixin:
 
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
+        _steer_asked = effective_mode == "steer"
         _steer = await self._resolve_busy_steer_or_redirect(event, session_key, effective_mode, running_agent)
         effective_mode, redirected = _steer.effective_mode, _steer.redirected
         # Queue as the next turn — skipped after a successful steer/redirect (the text is already in
         # the run and must NOT replay). FIFO gives each text its own turn (raw merge would join them).
         if not _steer.steered and not redirected:
+            if effective_mode == "queue" and _steer_asked:
+                self._mark_steer_when_live(event)   # no live turn could take it yet (t_309612f7)
             self._queue_or_replace_pending_event(session_key, event)
         # Store the message so it's processed as the next turn after the current run finishes (or is
         # interrupted). Skip this for a successful steer — the text already landed inside the run and must

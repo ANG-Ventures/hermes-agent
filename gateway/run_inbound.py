@@ -762,6 +762,7 @@ class GatewayInboundMixin:
             logger.debug("PRIORITY steer for session %s", _quick_key)
             return
         logger.debug("PRIORITY steer-fallback-to-queue for session %s", _quick_key)
+        self._mark_steer_when_live(event)
         self._queue_or_replace_pending_event(_quick_key, event)
 
     async def _hm_busy_interrupt(
