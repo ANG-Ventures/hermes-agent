@@ -13,7 +13,6 @@ import re
 from typing import Any, List, Optional
 from urllib.parse import urlparse
 from tools.mcp_tool_common import _sanitize_error, _core
-from tools import mcp_turn_meta as _turn_meta
 from tools.mcp_tool_node_abi import NodeAbiMismatchError
 
 logger = logging.getLogger("tools.mcp_tool")
@@ -361,28 +360,11 @@ def _make_mcp_body_cap_transport(httpx_mod, inner_transport, limit: int = _MCP_H
         async def aclose(self):
             await self._inner.aclose()
 
-    def _request_body(request):
-        """The buffered body: ``content`` once read, else a redirect follow-up's in-memory ``ByteStream``
-        (httpx rebuilds it from the original stream, unread). A real streaming body is not inspected."""
-        body = getattr(request, "_content", None)
-        if body is None and isinstance(request.stream, getattr(httpx_mod, "ByteStream", ())):
-            body = b"".join(request.stream)
-        return body
-
     class _BodyCapTransport(httpx_mod.AsyncBaseTransport):
         def __init__(self, inner):
             self._inner = inner
 
         async def handle_async_request(self, request):
-            # Egress boundary for the run's turn token (fork t_4e84f868): forwarding is gated on a loopback
-            # configured url, but a redirect (307/308 keeps the POST body) or an SSE endpoint can point a
-            # request elsewhere. Every request leaves through here (proxy mounts are wrapped too), so a body
-            # carrying a sent token never goes to a non-loopback host; other traffic is untouched.
-            if (not _turn_meta.is_loopback_host(request.url.host)
-                    and _turn_meta.request_carries_sent_meta(_request_body(request))):
-                raise httpx_mod.ConnectError(
-                    f"MCP request carrying the turn token refused: {request.url.host} is not loopback",
-                    request=request)
             response = await self._inner.handle_async_request(request)
             declared = response.headers.get("content-length")
             with contextlib.suppress(ValueError):  # malformed header: the streamed cap still applies

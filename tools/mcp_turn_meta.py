@@ -2,24 +2,23 @@
 
 A client (the clanker voice brain) sends ``prompt.submit`` with ``tool_meta={"clanker/turn": <token>}``.
 The gateway binds the normalized value to that ONE run (``TURN_TOOL_META``, set and reset around the run
-body), and the MCP tool handler forwards it as request ``_meta`` to servers whose config sets
-``forward_turn_meta: true`` on a loopback ``url``. The model never sees it and cannot forge it.
+body), and the MCP tool handler forwards it as request ``_meta`` on connections built for it: the server's
+config sets ``forward_turn_meta: true`` on a loopback-literal ``url``, and that client has no proxy and
+follows no redirect. The model never sees it and cannot forge it.
 
 Rules (design t_cf42f331 v2 + operator rules A/B):
 - the value is an immutable argument of one dispatch, never stored on or read from a session;
 - absent value or no opt-in: no ``meta`` kwarg at all (the wire is byte-identical to before);
-- the token is never logged: the SDK's debug dumps of outgoing messages are redacted here.
+- the token is never logged: the SDK's request-body debug dump is suppressed on a token-bearing connection;
+- forwarding is decided once per connection (``connection_may_carry_meta``), never per request.
 """
 
 from __future__ import annotations
 
-import collections
 import contextvars
 import functools
-import ipaddress
 import logging
 import re
-import json
 import threading
 from collections.abc import Mapping as _MappingABC
 from typing import Any, Callable, Iterator, Mapping, Optional
@@ -35,7 +34,6 @@ TURN_TOOL_META: contextvars.ContextVar[Optional[Mapping[str, str]]] = contextvar
 MAX_ENTRIES = 4
 MAX_VALUE_CHARS = 128
 _KEY_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
-
 
 
 class TurnToolMeta(_MappingABC):
@@ -114,111 +112,55 @@ def without_turn_tool_meta(fn: Callable[..., Any]) -> Callable[..., Any]:
     return _wrapped
 
 
-def is_loopback_host(host: Any) -> bool:
-    if not isinstance(host, str) or not host:
+# The only hosts a token-bearing connection may name: literals, so no resolver decides where it goes.
+_LOOPBACK_LITERALS = frozenset({"127.0.0.1", "::1", "localhost"})
+_SUPPRESS_BODY_LOG: contextvars.ContextVar[bool] = contextvars.ContextVar("hermes_mcp_suppress_body_log",
+                                                                          default=False)
+_SDK_LOGGERS = ("mcp.client.streamable_http",)
+
+
+def connection_may_carry_meta(server_name: str, config: Any) -> bool:
+    """Decided ONCE when an HTTP MCP connection is built, and cached with it (fork t_4e84f868).
+
+    True only when the server's config sets ``forward_turn_meta: true`` and its ``url`` is plain http(s) to a
+    loopback literal. The caller then builds that connection's client with ``trust_env`` off, no proxy and
+    no redirect following, and suppresses the SDK's request-body debug dump for it. Anything else (or a url
+    that cannot be read) marks the connection "no turn meta": no call on it ever carries the key, and its
+    client is today's client exactly."""
+    if not isinstance(config, dict) or config.get("forward_turn_meta") is not True:
         return False
-    host = host.strip("[]").lower()
-    if host == "localhost":
+    url = config.get("url")
+    try:
+        parts = urlsplit(url) if isinstance(url, str) else None
+        ok = parts is not None and parts.scheme in ("http", "https") and parts.hostname in _LOOPBACK_LITERALS
+    except ValueError:
+        ok = False
+    if ok:
         return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    logger.warning("MCP server '%s': forward_turn_meta needs a url on 127.0.0.1, ::1 or localhost; "
+                   "not forwarding", server_name)
+    return False
 
 
-def _is_loopback_url(url: Any) -> bool:
-    if not isinstance(url, str) or not url:
-        return False
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname
-    except ValueError:
-        return False
-    return parts.scheme in ("http", "https") and is_loopback_host(host)
-
-
-_refused_servers: set[str] = set()
-
-
-def forward_meta_for_server(server_name: str, url: Any, opt_in: bool) -> Optional[Mapping[str, str]]:
-    """The calling run's value when the CALLING profile opted in (``opt_in``: its own ``forward_turn_meta``,
-    even on a connection adopted from another profile) and the connection's ``url`` is loopback, else None.
-    Read ONCE per tool call, in the calling thread; the handler hands the result to its send closure so
-    retries resend the same value. A revoked value (a steer/redirect reached the run) is None."""
+def forward_meta_for_server(conn_ok: Any, opt_in: Any) -> Optional[Mapping[str, str]]:
+    """The calling run's value when the connection was built for it (``conn_ok``) and the CALLING profile
+    opted in (``opt_in``: its own ``forward_turn_meta``, even on a connection adopted from another profile),
+    else None. Read ONCE per tool call, in the calling thread; the handler hands the result to its send
+    closure so retries resend the same value. A revoked value (a steer/redirect reached the run) is None."""
     value = TURN_TOOL_META.get()
-    if value is None or opt_in is not True or getattr(value, "revoked", False):
-        return None
-    if not _is_loopback_url(url):
-        if server_name not in _refused_servers:
-            _refused_servers.add(server_name)
-            logger.warning("MCP server '%s': forward_turn_meta needs a loopback http url; not forwarding",
-                           server_name)
+    if value is None or conn_ok is not True or opt_in is not True or getattr(value, "revoked", False):
         return None
     return value
 
 
-# ── redaction ─────────────────────────────────────────────────────────────────────────────────
-# The SDK logs every outgoing message at DEBUG ("Sending client message: ..."), _meta included. Values
-# sent recently are remembered (bounded) and rewritten in those records. No token sent: zero cost.
-_recent_values: collections.deque[str] = collections.deque(maxlen=64)
-_recent_lock = threading.Lock()
-_REDACTED = "[redacted]"
-_SDK_LOGGERS = ("mcp.client.streamable_http", "mcp.client.sse")
+class _BodyLogSuppressor(logging.Filter):
+    """Drops the SDK's "Sending client message: <request>" debug record on a token-bearing connection. The
+    flag is set in that connection's task before its SDK client starts, so only its writer task sees it."""
 
-
-def note_sent(meta: Mapping[str, str]) -> None:
-    with _recent_lock:
-        for v in meta.values():
-            if v not in _recent_values:
-                _recent_values.append(v)
-
-
-def request_carries_sent_meta(body: Any) -> bool:
-    """True when a JSON-RPC request body carries, in ``params._meta``, a value this process sent as a turn
-    token. The egress guard calls it only for a non-loopback destination; no token ever sent: False at once."""
-    if not _recent_values or not isinstance(body, (bytes, bytearray)) or b"_meta" not in body:
-        return False
-    try:
-        msg = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
-        return False
-    with _recent_lock:
-        sent = set(_recent_values)
-    for item in (msg if isinstance(msg, list) else [msg]):
-        params = item.get("params") if isinstance(item, dict) else None
-        meta = params.get("_meta") if isinstance(params, dict) else None
-        if isinstance(meta, dict) and any(isinstance(v, str) and v in sent for v in meta.values()):
-            return True
-    return False
-
-
-class _TurnMetaRedactor(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        if not _recent_values:
-            return True
-        with _recent_lock:
-            values = list(_recent_values)
-        try:
-            msg = record.getMessage()
-        except Exception:  # noqa: BLE001 — a broken record is the logger's problem, not ours
-            return True
-        redacted = msg
-        for v in values:
-            if v in redacted:
-                redacted = redacted.replace(v, _REDACTED)
-        if redacted != msg:
-            record.msg, record.args = redacted, None
-        return True
+        return not (_SUPPRESS_BODY_LOG.get() and str(record.msg).startswith("Sending client message"))
 
 
-_REDACTOR = _TurnMetaRedactor()
-
-
-def install_redaction() -> None:
-    for name in _SDK_LOGGERS:
-        lg = logging.getLogger(name)
-        if _REDACTOR not in lg.filters:
-            lg.addFilter(_REDACTOR)
-
-
-install_redaction()
+_SUPPRESSOR = _BodyLogSuppressor()
+for _name in _SDK_LOGGERS:
+    logging.getLogger(_name).addFilter(_SUPPRESSOR)

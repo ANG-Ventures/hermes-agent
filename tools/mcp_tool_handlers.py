@@ -429,7 +429,6 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # fork (t_4e84f868): the run's turn token rides as request ``_meta`` only when captured for an
     # opted-in server; otherwise no ``meta`` kwarg at all (the off-path request is byte-identical).
     if meta:
-        _turn_meta.note_sent(meta)
         _call_coro = _session.call_tool(tool_name, arguments=args, meta=dict(meta))
     else:
         _call_coro = _session.call_tool(tool_name, arguments=args)
@@ -625,11 +624,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         # pre-dispatch so the auth recoverer keeps its retry for every tool.
         read_only = _tool_is_read_only(server_name, tool_name)
         # Captured ONCE here in the calling (run) thread; every retry of ``_call`` resends this value. The
-        # opt-in is the CALLING profile's (like ``trust``); the loopback check is on the connection's url.
+        # opt-in is the CALLING profile's (like ``trust``); ``_turn_meta_ok`` was decided when the connection
+        # was built (loopback literal, no proxy, no redirects).
         from tools.mcp_tool_scope import _server_key
-        _cfg = getattr(server, "_config", None)
         turn_meta = _turn_meta.forward_meta_for_server(
-            server_name, _cfg.get("url") if isinstance(_cfg, dict) else None,
+            getattr(server, "_turn_meta_ok", False),
             _core._server_forward_turn_meta.get(_server_key(server_name), False))
 
         async def _call():

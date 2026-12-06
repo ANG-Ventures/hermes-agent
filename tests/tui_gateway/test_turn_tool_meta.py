@@ -20,8 +20,8 @@ import pytest
 from tools.mcp_turn_meta import TURN_TOOL_META
 from tui_gateway import server
 
-TOKEN = "tok-5d0c2e7a91b84f36a0e9c1d27b3f8e64"
-META = {"clanker/turn": TOKEN}
+TURN_ID = "turn-fixture-cccc-dddd"
+META = {"clanker/turn": TURN_ID}
 
 
 class _InlineThread:
@@ -77,7 +77,7 @@ def _recording_agent(runs: list, raise_exc: Exception | None = None):
 
 
 def _no_token_on(session):
-    return TOKEN not in repr({k: v for k, v in session.items() if k != "agent"})
+    return TURN_ID not in repr({k: v for k, v in session.items() if k != "agent"})
 
 
 # ── R1: the run binds its own argument, None included, and restores the prior value ──────────────────
@@ -170,7 +170,7 @@ class TestIdleSubmit:
         assert resp["result"]["status"] == "streaming", resp
         assert runs == [("kitchen lights on", META)]
         assert _no_token_on(session)
-        assert TOKEN not in caplog.text
+        assert TURN_ID not in caplog.text
         assert TURN_TOOL_META.get() is None
 
     def test_no_tool_meta_runs_with_none(self, idle):
@@ -180,12 +180,12 @@ class TestIdleSubmit:
 
     def test_malformed_tool_meta_is_accepted_and_dropped(self, idle, caplog):
         _session_, runs = idle
-        bad = {"clanker/turn": TOKEN, "Not A Key": TOKEN}
+        bad = {"clanker/turn": TURN_ID, "Not A Key": TURN_ID}
         with caplog.at_level(logging.DEBUG):
             resp = _submit_rpc("idle-sid", tool_meta=bad)
         assert resp["result"]["status"] == "streaming"
         assert runs == [("kitchen lights on", None)]
-        assert TOKEN not in caplog.text
+        assert TURN_ID not in caplog.text
 
 
 # ── rule A: busy admission unchanged; a token-bearing busy submit runs with None ─────────────────────
@@ -228,7 +228,7 @@ class TestBusyRuleA:
             _busy_submit("A", queued=True, tool_meta=META)
             _busy_submit("B", queued=True, tool_meta={"clanker/turn": "tok-b"})
         assert "tool_meta ambiguous: busy admission (queued)" in caplog.text
-        assert TOKEN not in caplog.text
+        assert TURN_ID not in caplog.text
         assert _no_token_on(session)
         _drain_all(session)
         assert runs == [("A\n\nB", None)]  # merged exactly as before; the merged run carries no token
@@ -253,7 +253,7 @@ class TestBusyRuleA:
         assert resp["result"]["status"] == status
         assert seen == [("make it blue", None)]
         assert f"tool_meta ambiguous: busy admission ({status})" in caplog.text
-        assert TOKEN not in caplog.text and _no_token_on(session)
+        assert TURN_ID not in caplog.text and _no_token_on(session)
 
     def test_dedup_of_live_text_unchanged(self, busy, monkeypatch, caplog):
         session, runs, _ = busy
@@ -303,17 +303,16 @@ class TestCorrectionAppliedToTheRunningTurn:
         agent.session_id, agent.ephemeral_system_prompt = "agent-sid", None
         session["agent"] = agent
         monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "steer")
-        url = "http://127.0.0.1:8931/mcp"
         seen = {}
 
         def run_conversation(user_message, **kwargs):
-            seen["before"] = forward_meta_for_server("sched", url, True)
+            seen["before"] = forward_meta_for_server(True, True)
             resp = server._methods["prompt.submit"](
                 "r2", {"session_id": "idle-sid", "text": "make it blue", "tool_meta": {"clanker/turn": "tok-b"}})
             seen["status"] = resp["result"]["status"]
-            seen["accepted"] = forward_meta_for_server("sched", url, True)
+            seen["accepted"] = forward_meta_for_server(True, True)
             seen["drained"] = agent._drain_pending_steer()  # the loop applies the correction
-            seen["after"] = forward_meta_for_server("sched", url, True)
+            seen["after"] = forward_meta_for_server(True, True)
             return {"final_response": "pong"}
 
         agent.run_conversation = run_conversation
@@ -342,20 +341,24 @@ class TestContract:
         resp = server.handle_request({"id": "x", "method": "prompt.submit",
                                       "params": {"session_id": "s", "text": "t", "tool_meta_v2": META}})
         assert resp["error"]["code"] == 4000
-        assert TOKEN not in str(resp)
+        assert TURN_ID not in str(resp)
 
-    def test_advertised_on_info_resume_fallback_and_create(self):
-        import inspect
-
-        from tui_gateway import methods_session
-
+    def test_advertised_on_info_resume_and_fallback(self):
         agent = types.SimpleNamespace(model="m", provider="p", session_id="k")
         assert server._session_info(agent, _session(agent=agent))["turn_tool_meta"] is True
         assert server._lazy_resume_info("/tmp")["turn_tool_meta"] is True
         unbuilt = _session()
         unbuilt["agent"] = None
         assert server._fallback_session_info(unbuilt)["turn_tool_meta"] is True
-        assert '"turn_tool_meta": True' in inspect.getsource(methods_session)
+
+    def test_advertised_by_a_session_create_rpc(self, monkeypatch):
+        monkeypatch.setattr(server, "_schedule_agent_build", lambda _sid: None)
+        monkeypatch.setattr(server, "_schedule_session_cap_enforcement", lambda: None)
+        created = server._methods["session.create"]("rid-create", {"cols": 80})
+        try:
+            assert created["result"]["info"]["turn_tool_meta"] is True
+        finally:
+            server._sessions.pop(created["result"]["session_id"], None)
 
 
 # ── compute host: the frame carries it, the resume seed does not, the child binds the frame value ─────
