@@ -4310,10 +4310,13 @@ class GatewayTurnMixin:
         carries the turn's channel prompt (R6, Prism 1348f424) and runs with its text as-is
         (``_leftover_steer``). True when inserted. With nothing queued, an internal leftover, or a
         leftover that names a gateway command, False: main's paths (eventless, the overflow tail, or
-        main's command discard) are unchanged."""
+        main's command discard) are unchanged. With an interrupt message on the result, False as well:
+        main's path runs that message when no queued item does, then the leftover from the tail."""
         from gateway import queue_mgmt
         text = result.get("pending_steer") if isinstance(result, dict) else None
         if not isinstance(text, str) or not text.strip() or result.get("_pending_steer_internal"):
+            return False
+        if result.get("interrupted") and result.get("interrupt_message"):
             return False
         items = queue_mgmt.active_items(self, session_key, adapter)
         if not items or self._leftover_steer_names_a_command(text):

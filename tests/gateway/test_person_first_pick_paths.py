@@ -595,3 +595,20 @@ async def test_p0_1_photo_at_the_cap_merges_into_a_leftover_head_and_reaches_the
         event=event, source=_source(), history=[], session_key=SK) == "PREPARED"
     assert seen == [[str(tmp_path / "p.png")]]
     assert await _run(runner, adapter, {"final_response": "ok"}) == ["B", "C"]
+
+
+@pytest.mark.asyncio
+async def test_p0_2_interrupt_message_runs_when_the_only_queued_wake_is_stale(rig, monkeypatch):
+    """busy_input_mode interrupt: the person's interrupt text M, an unread steer X, and a wake judged
+    stale at the drain. Main runs M, then X. Nothing is lost."""
+    runner, adapter, *_ = rig
+    monkeypatch.setattr(runner, "_effective_busy_input_mode", lambda _src: "interrupt")
+    w = _wake("w")
+    runner._queue_or_replace_pending_event(SK, w)
+
+    async def drop_stale(event):
+        return event is w
+    monkeypatch.setattr("gateway.kanban_wake_freshness.drop_stale", drop_stale)
+    order = await _run(runner, adapter, {"final_response": "ok", "interrupted": True,
+                                         "interrupt_message": "M", "pending_steer": "X"})
+    assert order == ["M", "X"]
