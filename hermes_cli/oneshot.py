@@ -573,6 +573,7 @@ def _run_agent(
 
     # The try spans agent construction (not just ``chat``) so the store is always closed, even when
     # ``AIAgent(...)`` raises — the one-shot exit path hard-exits via os._exit and skips finalizers.
+    global _LIVE_AGENT
     agent = None
     try:
         kanban_chat_id, kanban_chat_name = resolve_kanban_worker_chat_identity()
@@ -627,6 +628,7 @@ def _run_agent(
         agent.suppress_status_output = True
         agent.stream_delta_callback = None
         agent.tool_gen_callback = None
+        _LIVE_AGENT = agent
 
         aux_before = _auxiliary_usage(session_db, resume_sid) if ledger else {}
         result = agent.run_conversation(prompt, conversation_history=conversation_history or None)
@@ -635,7 +637,16 @@ def _run_agent(
                                     fallback_session_id=agent.session_id or resume_sid)
         return (result.get("final_response") or "", result)
     finally:
+        _LIVE_AGENT = None
         _close_agent(agent, session_db)
+
+
+# The agent whose turn is in flight, for the SIGTERM/SIGHUP handler in hermes_cli.main (t_29caf852).
+_LIVE_AGENT = None
+
+
+def live_agent():
+    return _LIVE_AGENT
 
 
 def _quietly(what: str, fn) -> None:

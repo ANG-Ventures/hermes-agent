@@ -55,6 +55,11 @@ def _register_subagent(record: Dict[str, Any]) -> None:
     with _active_subagents_lock:
         _active_subagents[sid] = record
 
+def live_subagent_agents() -> List[Any]:
+    """Snapshot of every registered live child agent in this process (shutdown records their turns)."""
+    with _active_subagents_lock:
+        return [rec.get("agent") for rec in _active_subagents.values() if rec.get("agent") is not None]
+
 def _unregister_subagent(subagent_id: str, *, agent: Any = None) -> None:
     """Drop the live record (exact agent identity when given) and keep a bounded attribution stub."""
     with _active_subagents_lock:

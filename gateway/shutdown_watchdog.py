@@ -650,6 +650,8 @@ def arm_shutdown_watchdog(
     dump_path: Optional[Path] = None,
     name: str = "gateway-shutdown-watchdog",
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    pre_exit: Optional[Callable[[], None]] = None,
+    pre_exit_timeout: float = 3.0,
 ) -> Optional[threading.Event]:
     """Arm a daemon-thread hard-exit backstop for a wedged shutdown path.
 
@@ -681,6 +683,12 @@ def arm_shutdown_watchdog(
 
     The deliberate ``delay_s <= 0`` disable still returns the event: nothing
     was armed, but nothing was asked for either, so it is not a failure.
+
+    ``pre_exit`` runs on a daemon thread right before the hard exit, bounded by
+    ``pre_exit_timeout``: the gateway records the turns it is abandoning there
+    (12-04 20:03:01: a wedged teardown fired this watchdog before
+    ``_finalize_shutdown_agents``, leaving a cron turn and two subagent turns
+    with ``turn_api_calls`` and no ``turns`` row, t_29caf852).
     """
     done = done_event if done_event is not None else threading.Event()
     if loop is None:
@@ -708,15 +716,38 @@ def arm_shutdown_watchdog(
         target = dump_path if dump_path is not None else get_shutdown_watchdog_dump_path()
         _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot, loop=loop)
 
+        pre_exit_wait = _coerce_float(pre_exit_timeout, 3.0)
         try:
-            logger.critical(
-                "Shutdown watchdog fired after %.0fs — forcing process exit "
-                "(asyncio drain path appears wedged; see %s)",
-                delay,
-                target,
-            )
+            if pre_exit is None:
+                logger.critical(
+                    "Shutdown watchdog fired after %.0fs — forcing process exit "
+                    "(asyncio drain path appears wedged; see %s)",
+                    delay,
+                    target,
+                )
+            else:
+                logger.critical(
+                    "Shutdown watchdog fired after %.0fs — recording abandoned turns (up to %.1fs), "
+                    "then forcing process exit (asyncio drain path appears wedged; see %s)",
+                    delay,
+                    pre_exit_wait,
+                    target,
+                )
         except Exception:
             pass
+
+        if pre_exit is not None:
+            with contextlib.suppress(Exception):
+                worker = threading.Thread(target=pre_exit, name=f"{name}-pre-exit", daemon=True)
+                worker.start()
+                worker.join(timeout=pre_exit_wait)
+            if done.is_set():
+                with contextlib.suppress(Exception):
+                    logger.warning(
+                        "Shutdown watchdog: shutdown finished during the abandoned-turn record; "
+                        "process exit NOT forced by the watchdog"
+                    )
+                return
 
         for stream in (sys.stdout, sys.stderr):
             with contextlib.suppress(Exception):

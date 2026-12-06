@@ -7509,6 +7509,15 @@ class GatewayRunner(
             agents.extend(fence_background_reviews_and_snapshot())
         except Exception:
             pass
+        # Every live delegate child, whoever its parent: a boomerang-wake child
+        # runs under a snapshot / idle parent that is in none of the maps above
+        # (12-04 20:03, two sa-0 orphans of kanban_boomerang_wake, t_29caf852).
+        try:
+            from tools.delegate_tool_registry import live_subagent_agents
+
+            agents.extend(live_subagent_agents())
+        except Exception:
+            pass
         try:
             adapter = getattr(self, "adapters", {}).get(Platform.API_SERVER)
             # /v1/runs agents AND the _run_agent() turns (session chat, chat

@@ -129,6 +129,92 @@ def _cleanup_oneshot_runtime() -> None:
             pass
 
 
+def _record_abandoned_oneshot_turns(signum: int) -> None:
+    """Write the provisional ``turns`` row for the in-flight ``hermes -z`` turn (and live children).
+
+    The parent is emitted first, on its own: the child lookups take ``_active_subagents_lock``, which the
+    interrupted main thread may hold, and the parent's row must not wait behind them (Prism 1bca894a8f3b).
+    Then stdout/stderr are flushed here, inside the handler's bounded join (Prism 9bea78ff57ed).
+    """
+    import contextlib
+
+    try:
+        import importlib
+
+        from agent.turn_finalizer import emit_abandoned_session_ends
+        from hermes_cli.oneshot import live_agent
+
+        reason = f"signal_{int(signum)}"
+        parent = live_agent()
+        if parent is not None:
+            emit_abandoned_session_ends([parent], reason)
+        children = []
+        for module, attr in (("tools.delegate_tool_registry", "live_subagent_agents"),
+                             ("agent.background_review", "fence_background_reviews_and_snapshot")):
+            try:
+                children.extend(getattr(importlib.import_module(module), attr)())
+            except Exception:
+                pass
+        emit_abandoned_session_ends([a for a in children if a is not None], reason)
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+
+
+def _install_oneshot_abandon_on_signal() -> None:
+    """SIGTERM/SIGHUP during ``hermes -z``: record the in-flight turn, then exit 128+signum.
+
+    The default disposition ended the process mid-turn with no ``on_session_end``, so Blackbox kept the
+    turn's ``turn_api_calls`` with no ``turns`` row (plutus 12-04 12:09, stopped by ``detached-run --stop``,
+    t_29caf852). Same shape as ``hermes_cli.cron._install_abandon_on_signal``: fired-once guard, the record
+    on a helper thread with a bounded join (the interrupted main thread may hold ``_provisional_lock``,
+    ``_active_subagents_lock`` or an agent's ``_active_children_lock``), modules imported before any signal,
+    and ``os._exit`` whatever happens.
+    """
+    import contextlib
+    import importlib
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+    fired = threading.Event()
+    try:
+        from hermes_cli.cron import _abandon_record_wait_secs
+
+        record_wait = _abandon_record_wait_secs()
+    except Exception:
+        record_wait = 35.0
+    for module in ("agent.turn_finalizer", "hermes_cli.oneshot", "tools.delegate_tool_registry",
+                   "agent.background_review"):
+        with contextlib.suppress(Exception):
+            importlib.import_module(module)
+
+    def _handler(signum, _frame):
+        # One-shot: a second signal (SIGHUP after SIGTERM) must not record twice or re-enter the record.
+        if fired.is_set():
+            return
+        fired.set()
+        recorder = threading.Thread(target=_record_abandoned_oneshot_turns, args=(signum,),
+                                    name="oneshot-abandon-record", daemon=True)
+        recorder.start()
+        recorder.join(timeout=record_wait)
+        # No flush here: an unbounded flush on a stalled pipe would block the exit; the recorder flushes.
+        os._exit(128 + int(signum))
+
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            # Inherited SIG_IGN (nohup) means the signal never ended the turn: leave it ignored.
+            if signal.getsignal(signum) is signal.SIG_IGN:
+                continue
+            signal.signal(signum, _handler)
+
+
 def _run_and_exit_oneshot(
     prompt: str,
     *,
@@ -140,6 +226,7 @@ def _run_and_exit_oneshot(
     resume: object = None,
     reasoning: object = None,
 ) -> None:
+    _install_oneshot_abandon_on_signal()
     try:
         from hermes_cli.oneshot import run_oneshot
 
