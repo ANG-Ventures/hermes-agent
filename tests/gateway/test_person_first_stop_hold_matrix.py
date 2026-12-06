@@ -216,13 +216,86 @@ async def test_rowRk_bypass_producer_steer_is_held_as_a_person_item(monkeypatch,
     assert _ran_tokens(rig).count("xsteer") == 1
 
 
-@pytest.mark.xfail(strict=False, reason="not proven: in this rig the stopped turn does not resume from the "
-                   "TTS-finalize gate to the stale skip; the stale-skip hold is driven by rowRf (reset branch) "
-                   "and test_person_first_pick_paths row03f (superseded turn stays as main)")
+def _tts_gate(rig):
+    """Hold the turn at the streaming-TTS finalize await: after the finalizer handed R back, before the
+    stale check (run_turn.py, ``_run_agent`` right after ``_run_agent_await_turn_worker``)."""
+    tts_in, tts_gate = asyncio.Event(), asyncio.Event()
+
+    async def tts(turn_ctx, adapter):
+        tts_in.set()
+        await tts_gate.wait()
+
+    rig.runner._run_agent_finalize_streaming_tts = tts
+    return tts_in, tts_gate
+
+
+async def _held_eventually(rig, token, tries=300):
+    for _ in range(tries):
+        if token in _held_tokens(rig):
+            return
+        await asyncio.sleep(0.01)
+
+
+@_cell
+async def test_row02a_stop_after_the_finalizer_holds_r_when_the_turn_reaches_the_stale_check(
+        monkeypatch, tmp_path, busy_mode, release_mode):
+    """Row 2 (the stale-skip HOLD branch, rows 8 and 24 share it): the finalizer handed X back (R) and the
+    turn waits at the TTS finalize await. A chat /stop bumps the generation, then the turn resumes inside
+    /stop's own awaits (the marker write), before the adapter cancels the turn's task after the /stop
+    reply, and reaches the stale check under the stopped generation."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    tts_in, tts_gate = _tts_gate(rig)
+
+    async def marker(session_key, **_kw):
+        tts_gate.set()   # the turn resumes here: after the bump, before the adapter's cancel
+        await _held_eventually(rig, "xsteer")
+        return None
+
+    rig.runner._mark_user_stopped_staged = marker
+    await _start(rig)
+    order = await _around_steer(rig, busy_mode)
+    rig.gates["ping"].set()
+    await asyncio.wait_for(tts_in.wait(), 5)
+    await _stop(rig)
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping"]
+    assert _held_tokens(rig) == order
+    await _release(rig, 1 + _expected_calls(busy_mode, release_mode, 3))
+    assert _ran_tokens(rig) == order
+
+
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_row24_eviction_after_the_finalizer_holds_the_stale_leftover(monkeypatch, tmp_path, release_mode):
+    """Row 24: a running-agent eviction invalidates the generation (no take, no task cancel) while R waits
+    at the TTS finalize await; the stale skip holds R."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    tts_in, tts_gate = _tts_gate(rig)
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await asyncio.wait_for(tts_in.wait(), 5)
+    rig.runner._invalidate_session_run_generation(KEY, reason="reaped_session_eviction")
+    tts_gate.set()
+    await rig.settle(expect=1)
+    await _held_eventually(rig, "xsteer")
+    assert rig.calls == ["ping"] and _held_tokens(rig) == ["xsteer"]
+    await _release(rig, 2)
+    assert _ran_tokens(rig) == ["xsteer"]
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "GAP, same on ea07f043 (not a regression): a chat /stop goes through the adapter's "
+    "_dispatch_active_session_command, which cancels the turn's task after the /stop reply "
+    "(cancel_session_processing). When the turn is still awaiting (here the TTS finalize await) at that "
+    "cancel, CancelledError unwinds _run_agent before the stale check, so the R the finalizer handed back "
+    "is neither held nor run. row02a shows the hold works when the turn reaches the stale check."))
 @_cell
 async def test_row02_stop_after_the_finalizer_published_holds_the_stale_leftover(monkeypatch, tmp_path,
                                                                                   busy_mode, release_mode):
-    """The finalizer handed X back (R); /stop lands during the TTS finalize await before the stale check."""
+    """The finalizer handed X back (R); /stop lands during the TTS finalize await before the stale check,
+    and the turn is still at that await when the adapter cancels its task."""
     rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
     tts_in, tts_gate = asyncio.Event(), asyncio.Event()
 
@@ -508,3 +581,182 @@ def test_rowI4_only_queue_mgmt_assigns_the_inflight_mark():
                 if isinstance(target, ast.Attribute) and target.attr == "inflight_followup":
                     writers.append(path.name)
     assert writers and set(writers) == {"queue_mgmt.py"}
+
+
+# ------------------------------------------------------------------ independent-read rows (evidence pass)
+
+def _bar(rig, token, counted=0):
+    """Exactly once: ran once, or held once, or counted once; never two of them."""
+    return _ran_tokens(rig).count(token) + _held_tokens(rig).count(token) + counted
+
+
+@pytest.mark.parametrize("gate_at", ("prompt_pins", "send_typing", "processing_hook"))
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_rowRh_stop_at_a_followup_start_await_holds_the_leftover(monkeypatch, tmp_path, release_mode,
+                                                                        gate_at):
+    """R-h: Q empty at turn end, so X becomes one event popped into the in-flight mark and the follow-up
+    starts; a chat /stop (with the adapter's task cancel) lands at one of the follow-up's start awaits
+    (_persist_prompt_pins, send_typing, the on_processing_start hook). X is held once, never run."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def blocker(*_a, **_k):
+        if rig.runner._session_state(KEY).conversation.inflight_followup is not None and not gate.is_set():
+            entered.set()
+            await gate.wait()
+
+    if gate_at == "prompt_pins":
+        rig.runner._persist_prompt_pins = blocker
+    elif gate_at == "send_typing":
+        rig.adapter.send_typing = blocker
+    else:
+        monkeypatch.setattr("gateway.run_turn_followup_ack._followup_processing_hooks_apply", lambda a, e: True)
+        rig.adapter._run_processing_hook = blocker
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await asyncio.wait_for(entered.wait(), 5)
+    await _stop(rig)
+    gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"] and _held_tokens(rig) == ["xsteer"]
+    await _release(rig, 2)
+    assert _ran_tokens(rig) == ["xsteer"] and not _held_tokens(rig)
+
+
+@pytest.mark.parametrize("adapter_cancel", (False, True))
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_rowRe_busy_new_during_first_reply_delivery_never_runs_the_leftover(monkeypatch, tmp_path,
+                                                                                 release_mode, adapter_cancel,
+                                                                                 caplog):
+    """R-e: X (Q empty) is the in-flight follow-up while the first reply is delivered; a busy /new lands.
+    X is never run in the new conversation and never held into it; it is counted in the reset reply (or,
+    after the reply was taken and the adapter cancelled the task, dropped with WARNING reset_drop_uncounted)."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    rig.adapter.block_text, rig.adapter.send_entered = "answer ping", asyncio.Event()
+    rig.adapter.send_gate = asyncio.Event()
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await _wait(rig.adapter.send_entered)
+    suffix = None
+    with caplog.at_level(logging.WARNING):
+        await _reset(rig)
+        if adapter_cancel:   # as _dispatch_active_session_command: the reply (with its suffix), then the cancel
+            suffix = qm.take_reset_drop_suffix(rig.runner, KEY)
+            await rig.adapter.cancel_session_processing(KEY, release_guard=False, discard_pending=False)
+        rig.adapter.send_gate.set()
+        await rig.settle(expect=1)
+        await asyncio.sleep(0.3)
+        if suffix is None:
+            suffix = qm.take_reset_drop_suffix(rig.runner, KEY)
+    assert "xsteer" not in _ran_tokens(rig) and "xsteer" not in _held_tokens(rig)
+    uncounted = any("reset_drop_uncounted" in r.getMessage() for r in caplog.records)
+    assert _reset_count(suffix) == 1 or (adapter_cancel and uncounted), (suffix, uncounted)
+
+
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_rowRd_a_reclaimed_item_keeps_arrival_order_behind_an_older_held_item(monkeypatch, tmp_path,
+                                                                                   release_mode):
+    """R-d: H already holds A (older), the turn ends with X unread and nothing queued, and a chat /stop lands
+    during the first reply's delivery. A and X each end held once, A before X, and run once in that order."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    rig.runner._session_state(KEY).conversation.held_queue.append(_msg("alpha"))
+    rig.adapter.block_text, rig.adapter.send_entered = "answer ping", asyncio.Event()
+    rig.adapter.send_gate = asyncio.Event()
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await _wait(rig.adapter.send_entered)
+    await _stop(rig)
+    rig.adapter.send_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert _bar(rig, "alpha") == 1 and _bar(rig, "xsteer") == 1
+    assert rig.calls == ["ping"] and _held_tokens(rig) == ["alpha", "xsteer"]
+    await _release(rig, 1 + (1 if release_mode == "merged" else 2))
+    assert _ran_tokens(rig) == ["alpha", "xsteer"]
+
+
+@_cell
+async def test_rowRj_stop_releases_queue_still_holds_while_stop_pauses_then_runs_once(monkeypatch, tmp_path,
+                                                                                    busy_mode, release_mode):
+    """R-j: display.stop_releases_queue=True. A chat /stop also pauses automatic work, and
+    queue_mgmt.stop_reply_suffix restages only when not paused (as on main), so the setting does not release
+    at /stop: the taken X is held at its place with A and C, nothing runs, and /queue run releases each
+    once in order. (First run of this row expected X to run right after /stop: 6/6 red at head with
+    ran == []; that expectation was wrong, not the code.)"""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    rig.runner._stop_releases_queue = True
+    await _start(rig)
+    order = await _around_steer(rig, busy_mode)
+    await _stop(rig)
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"] and _held_tokens(rig) == order
+    await _release(rig, 1 + _expected_calls(busy_mode, release_mode, 3))
+    assert _ran_tokens(rig) == order and not _held_tokens(rig)
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "GAP, same on ea07f043 (2 of 2 red there with the same (['ping'], []) result): the take finds the buffer "
+    "empty (the agent holds X), the adapter cancels the turn's task after the /stop reply, and the X the "
+    "agent puts back is drained by the finalizer into a result nobody reads: neither held nor run."))
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_rowRa_a_stop_between_the_agents_drain_and_its_put_back(monkeypatch, tmp_path, release_mode):
+    """R-a: the agent drained X for a tool batch (agent_runtime_helpers.apply_pending_steer_to_tool_results)
+    and puts it back (_requeue_pending_steer) after a chat /stop took an empty buffer; normal exit. Bar: X is
+    held once or run once."""
+    from agent.agent_runtime_helpers import _requeue_pending_steer
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    agent, turn_gate = _agent(rig), rig.gates["ping"]
+    rig.gates = {}   # the agent thread keeps running through the interrupt until it puts X back
+    text = agent._drain_pending_steer()
+    assert text and "xsteer" in text
+    await _stop(rig)
+    _requeue_pending_steer(agent, text)
+    turn_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.5)
+    assert _bar(rig, "xsteer") == 1, (rig.calls, _held_tokens(rig))
+
+
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_row06_a_sibling_stop_holds_the_leftover_under_the_stopped_turns_source(monkeypatch, tmp_path,
+                                                                                      release_mode):
+    """Row 6 (M14): a chat-scope /stop sent from another person's source; the held X carries the STOPPED
+    turn's source (its session key and sender), never the caller's."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource, build_session_key
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    caller = SessionSource(platform=Platform.TELEGRAM, chat_id="314", chat_type="dm", user_id="u2")
+    await rig.runner._interrupt_and_clear_session(KEY, caller, interrupt_reason="stop",
+                                                  invalidation_reason="stop_command_chat_scope")
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    held = [e for e in qm.held_list(rig.runner, KEY) or () if "xsteer" in (e.text or "")]
+    assert len(held) == 1
+    assert held[0].source.user_id == "u1" and build_session_key(held[0].source) == KEY
+
+
+def test_rowRl_the_api_server_stop_stays_as_main():
+    """R-l (control, structural): the API-server stop interrupts its agent directly; it does not route
+    through _interrupt_and_clear_session, so PR-B's take and hold never run there."""
+    root = Path(__file__).resolve().parents[2] / "gateway" / "platforms"
+    files = sorted(root.glob("api_server*.py"))
+    assert files
+    srcs = {p.name: p.read_text(encoding="utf-8") for p in files}
+    for name, src in srcs.items():
+        for symbol in ("_interrupt_and_clear_session", "take_unread_person_steer", "hold_leftover_steer"):
+            assert symbol not in src, (name, symbol)
+    assert any(".interrupt(" in src for src in srcs.values())
