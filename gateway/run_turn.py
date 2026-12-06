@@ -4302,16 +4302,28 @@ class GatewayTurnMixin:
         except Exception:
             return False
 
+    @staticmethod
+    def _leftover_steer_event(text: str, meta: Any, source: Any, channel_prompt: Optional[str]) -> MessageEvent:
+        """A person's unread steer as the queued event it becomes: its inbound record, the turn's channel
+        prompt (R6), and ``_leftover_steer`` (its text runs as-is)."""
+        meta = meta or {}
+        leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta),
+                                message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt)
+        leftover._leftover_steer = True
+        return leftover
+
     def _insert_leftover_steer(self, result: Any, adapter: Any, source: SessionSource, session_key: str,
                                channel_prompt: Optional[str], generation: Optional[int] = None) -> bool:
         """A person's unread steer at turn end, with anything queued: insert it ONCE as an event at the
         place recorded when the steer was accepted (``queue_mgmt.leftover_steer_index``). The selecting
         dequeue then takes it like any queued item, so it is in a store or in flight, never loose. It
         carries the turn's channel prompt (R6, Prism 1348f424) and runs with its text as-is
-        (``_leftover_steer``). True when inserted. With nothing queued, an internal leftover, or a
-        leftover that names a gateway command, False: main's paths (eventless, the overflow tail, or
-        main's command discard) are unchanged. With an interrupt message on the result, False as well:
-        main's path runs that message when no queued item does, then the leftover from the tail."""
+        (``_leftover_steer``). True when inserted, also with nothing queued (PR-B: it is popped at once,
+        so it is in a store or in flight, not a bare local across the follow-up's awaits). While the
+        gateway drains for a restart with nothing queued, an internal leftover, or a leftover that names
+        a gateway command, False: main's paths (the eventless spool, the overflow tail, or main's command
+        discard) are unchanged. With an interrupt message on the result, False as well: main's path runs
+        that message when no queued item does, then the leftover from the tail."""
         from gateway import queue_mgmt
         text = result.get("pending_steer") if isinstance(result, dict) else None
         if not isinstance(text, str) or not text.strip() or result.get("_pending_steer_internal"):
@@ -4319,12 +4331,9 @@ class GatewayTurnMixin:
         if result.get("interrupted") and result.get("interrupt_message"):
             return False
         items = queue_mgmt.active_items(self, session_key, adapter)
-        if not items or self._leftover_steer_names_a_command(text):
+        if (not items and getattr(self, "_draining", False)) or self._leftover_steer_names_a_command(text):
             return False
-        meta = result.get(_LEFTOVER_STEER_META) or {}
-        leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta),
-                                message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt)
-        leftover._leftover_steer = True
+        leftover = self._leftover_steer_event(text, result.get(_LEFTOVER_STEER_META), source, channel_prompt)
         place = queue_mgmt.leftover_steer_index(self, session_key, items, generation=generation)
         if not queue_mgmt.rewrite_active(self, session_key, adapter, items[:place] + [leftover] + items[place:],
                                          arm=None):
