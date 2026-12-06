@@ -4367,9 +4367,9 @@ class GatewayTurnMixin:
             pending_event = self._select_and_dequeue(session_key, adapter)
             queue_mgmt.mark_inflight(self, session_key, pending_event)   # popped: in no store now
             from gateway.kanban_wake_freshness import drop_stale
-            # A person item (an absorbed wake included) is never judged stale: its person's text runs.
-            while (pending_event is not None and not queue_mgmt.is_person_item(self, pending_event)
-                   and await drop_stale(pending_event)):
+            # A person item (an absorbed wake included) is kept even when judged stale: its text runs.
+            while (pending_event is not None and await drop_stale(pending_event)
+                   and not queue_mgmt.is_person_item(self, pending_event)):
                 if generation is not None and not self._is_session_run_current(session_key, generation):
                     pending_event = None   # superseded during the await: the stale wake is dropped, nothing popped
                     break

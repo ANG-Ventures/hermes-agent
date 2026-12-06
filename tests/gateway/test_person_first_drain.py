@@ -182,6 +182,7 @@ async def test_batch_steer_x1_queue_a_steer_x2_runs_x1_x2_then_a(rig):
     unread. The agent's buffer is one string, placed where X1 was accepted: X1+X2, then A."""
     runner, adapter, agent, *_ = rig
     await runner._busy_steer_command(_text("/steer X1", "s1"), SK, _source())
+    agent._pending_steer = agent.steered[-1]   # X1 still unread in the agent's buffer (the stub has none)
     await runner._busy_queue_command(_text("/queue A", "qA"), SK, _source())
     await runner._busy_steer_command(_text("/steer X2", "s2"), SK, _source())
     batch = "\n".join(agent.steered)
@@ -348,6 +349,7 @@ async def test_stop_during_reply_delivery_holds_the_prioritized_unread_steer(mon
     rig.adapter.send_gate = asyncio.Event()
     rig.adapter._start_session_processing(_msg("ping"), KEY)
     await _wait(rig.first_started)
+    qm.record_steer_place(rig.runner, KEY, rig.adapter, _msg("X steered"))   # X accepted before z
     await rig.adapter.handle_message(_msg("/queue z"))
     rig.gates["ping"].set()
     await _wait(rig.adapter.send_entered)
@@ -421,6 +423,10 @@ def test_stop_mid_turn_still_hard_cancels_an_unread_steer():
     assert out["interrupted"] is True
 
 
+def _held_texts(runner) -> list:
+    return [e.text for e in qm.held_list(runner, SK)]
+
+
 def _absorbed(text: str) -> MessageEvent:
     wake = _wake(text)
     wake._absorbed_person_input = True
@@ -459,16 +465,24 @@ def test_d_turn_end_release_counts_an_absorbed_wake_as_a_person_item(rig):
 
 
 @pytest.mark.asyncio
-async def test_e_held_steer_keeps_its_as_is_marker_across_the_restart_loader(stop_rig, monkeypatch):
-    """(E) The held steer's spool record carries the as-is marker; the real boot loader restores it, so
-    after a restart it still runs with its text unchanged (no @-expansion, prefix or refusal)."""
+async def test_e_held_steer_keeps_its_as_is_marker_across_the_restart_loader(rig, monkeypatch):
+    """(E) A leftover the drain inserted and a /stop then held: its spool record carries the as-is
+    marker and the real boot loader restores it, so after a restart it still runs with its text
+    unchanged (no @-expansion, prefix or refusal). Rewritten from 5250dbad without the /stop hold of an
+    unread steer (PR-A keeps main's /stop): the leftover reaches held by drain insertion, then
+    hold_user_items."""
     from gateway.fork_ext import restart_followups as rf
     from gateway.fork_ext.restart_followups import event_fields
-    runner, adapter, agent = stop_rig
-    assert (await _busy(runner, _recorded("ask @ace:matrix.example", "$ev2:matrix.example"), "steer",
-                        agent)).steered
-    await _stop_turn(runner, agent)
+    runner, adapter, *_ = rig
+    x = "ask @ace:matrix.example"
+    runner._queue_or_replace_pending_event(SK, _text("A", "a"))
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    event, _ = await runner._run_agent_drain_pending({"final_response": "ok", "pending_steer": x},
+                                                     adapter, _source(), SK)
+    assert event.text == "A" and qm.claim_inflight(runner, SK, event)
+    qm.hold_user_items(runner, SK, adapter)
     held = qm.held_list(runner, SK)[0]
+    assert held.text == x and held._leftover_steer is True
     fields, bad = event_fields(held)
     assert bad is None
     record = {"session_key": SK, "text": held.text, "source": held.source.to_dict(), "event": fields,
@@ -479,13 +493,47 @@ async def test_e_held_steer_keeps_its_as_is_marker_across_the_restart_loader(sto
     runner._note_held_platform_message = lambda *a, **k: None
     await runner._load_restart_followups()
     back = qm.held_list(runner, SK)[0]
-    assert back.text == held.text and back._leftover_steer is True
+    assert back.text == x and back._leftover_steer is True
 
     async def refusing_prepare(*, event, **_kw):
         return None if "@" in (event.text or "") else event.text
     monkeypatch.setattr(runner, "_prepare_inbound_message_text", refusing_prepare)
     assert await runner._prepare_profile_scoped_inbound_message_text(
-        event=back, source=_source(), history=[], session_key=SK) == held.text
+        event=back, source=_source(), history=[], session_key=SK) == x
+
+
+def _leftover_event(text: str) -> MessageEvent:
+    """A person's unread steer as the drain inserts it (its own event, as-is marker)."""
+    e = MessageEvent(text=text, message_type=MessageType.TEXT, source=_source())
+    e._leftover_steer = True
+    return e
+
+
+def test_f1_busy_photo_never_merges_into_a_waiting_leftover(rig, tmp_path):
+    """F1 (from 6aabd6ae, rewritten without fbb72205's helper): a leftover waits in the slot; a photo
+    arrives. It is not merged into the as-is leftover (its media would never be prepared): it queues
+    behind it as its own item."""
+    from tests.gateway.test_steer_order_behind_queue import _photo
+    runner, adapter, *_ = rig
+    x = _leftover_event("X steered")
+    adapter._pending_messages[SK] = x
+    photo = _photo(tmp_path / "p.png", "p1", "look at this")
+    runner._queue_or_replace_pending_event(SK, photo)
+    assert adapter._pending_messages[SK] is x and x.media_urls == [] and x.text == "X steered"
+    assert runner._overflow_queue(SK) == [photo]
+
+
+def test_f1_adapter_merge_into_a_leftover_steer_drops_the_as_is_mark(rig):
+    """F1: the adapter's own slot merge cannot queue separately; the merged item is then prepared."""
+    from gateway.platforms.base import merge_pending_message_event
+    slot = {SK: _leftover_event("X steered")}
+    merge_pending_message_event(slot, SK, _document("d1"))
+    assert slot[SK].media_urls == ["/tmp/report.pdf"] and slot[SK]._leftover_steer is False
+
+
+def test_f1_merged_copy_never_inherits_the_as_is_mark(rig):
+    merged = qm.merge_user_events([_leftover_event("X steered"), _document("d1")])
+    assert merged.media_urls == ["/tmp/report.pdf"] and merged._leftover_steer is False
 
 
 def test_no_sort_or_creation_counter_in_queue_code():
