@@ -430,6 +430,16 @@ def classify_text(text: Optional[str], *, http_status: Optional[int] = None,
     if cpa is not None:
         return cpa
     t = (text or "").lower()
+    # The relay's pinned-sub refusal names its own reason; a quota reason is
+    # that quota class, as the relay states it under v2 (claude-pool
+    # t_f03e39fc). A lane without v2 headers rendered "unclassified error"
+    # under a "provider overloaded" label (t_b163e2e6). Only a refusal at the
+    # START of the current message counts (pin_refusal_reason, t_d41de21a).
+    from agent.error_classifier import pin_refusal_reason
+
+    pin_why = pin_refusal_reason(text) if text else None
+    if pin_why in ("quota_seat", "quota_model"):
+        return pin_why
     for cls, needles in _TEXT_TABLE:
         if any(n in t for n in needles) or (cls == "quota_seat" and _model_cap(t)):
             return cls
@@ -495,6 +505,14 @@ def classify_trigger(*, text: Optional[str] = None,
     entry = bridge_code_entry(bridge_error_code(body, text))
     if entry:
         return entry.trigger_class, "relay_code"
+    if body and http_status in (None, 503):
+        # The pinned-sub quota refusal from the structured body, anchored at the
+        # start of the current message (pin_refusal_reason, t_d41de21a).
+        from agent.error_classifier import pin_refusal_reason
+
+        pin_why = pin_refusal_reason(body)
+        if pin_why in ("quota_seat", "quota_model"):
+            return pin_why, "text"
     cls = classify_text(text, http_status=http_status, exc_name=exc_name,
                         reason=reason)
     if (cls == "unclassified" and isinstance(floor, dict)
