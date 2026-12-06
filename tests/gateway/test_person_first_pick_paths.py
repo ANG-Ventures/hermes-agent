@@ -643,3 +643,14 @@ def test_p2_1_inflight_slot_treats_an_absorbed_wake_as_main_does(rig):
     qm.mark_inflight(runner, SK, absorbed)
     assert runner._session_state(SK).conversation.inflight_followup is None
     assert qm.claim_inflight(runner, SK, absorbed)
+
+def test_p2_4_merged_release_with_an_absorbed_wake_merges_the_people_main_merges(rig):
+    """P2-4: merged release merges the set main merges, the plain person items, when an absorbed wake
+    is among the held people; the absorbed wake keeps its own turn ahead of the merged one, as on main."""
+    runner, adapter, *_ = rig
+    runner._is_goal_continuation_event = lambda e: False
+    runner._queue_release_mode = "merged"
+    absorbed = _absorbed("[wake] w\n\nplease check")
+    runner._session_state(SK).conversation.held_queue[:] = [_text("P1", "p1"), absorbed, _text("P2", "p2")]
+    assert qm.restage_held(runner, SK, adapter) == 3
+    assert [e.text for e in qm.active_items(runner, SK, adapter)] == [absorbed.text, "P1\n\nP2"]

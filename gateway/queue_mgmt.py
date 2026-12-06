@@ -562,20 +562,22 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     if not users and not system:
         return 0
     released = len(users) + len(system)
-    # Merged mode merges only plain person items; with an absorbed wake among them each item keeps its turn.
-    # A held leftover steer merges like any person item: the merged copy is prepared (merge_user_events).
-    merged = (release_mode(runner) == "merged" and len(users) > 1
-              and not any(is_system_event(runner, e) for e in users))
-    originals = list(users)
+    # Merged mode merges the set main merges: the plain person items. An absorbed wake keeps its own
+    # turn ahead of the merged one, as on main. A held leftover steer merges like any person item: the
+    # merged copy is prepared (merge_user_events).
+    plain = [e for e in users if not is_system_event(runner, e)]
+    merged = release_mode(runner) == "merged" and len(plain) > 1
+    people = list(users)
     if merged:
-        users = [merge_user_events(users)]
-    for e in users:
+        users = [e for e in users if is_system_event(runner, e)] + [merge_user_events(plain)]
+    marked = [e for e in users if not is_system_event(runner, e)]
+    for e in marked:
         try:
             e._queue_released = True
         except Exception:
             pass
     if not rewrite_active(runner, key, adapter, users + system, arm=True):
-        for e in users:
+        for e in marked:
             try:
                 e._queue_released = False
             except Exception:
@@ -585,12 +587,12 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         del held[:]
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
-    log_items(runner, "release", key, originals + system)
+    log_items(runner, "release", key, people + system)
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
-        for e in originals[1:]:
+        for e in plain[1:]:
             inbox_log.log_disposition("merged-into-head", key, e, path="held_release_merged",
-                                      into=getattr(originals[0], "message_id", None))
+                                      into=getattr(plain[0], "message_id", None))
     return released
 
 
