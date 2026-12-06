@@ -1080,6 +1080,15 @@ def _site_triggers():
         ctx["measure_remote_fn"] = _remote()
         return "ace-ai", "admit", "held: carry_pending:ace-ai"
 
+    def foreign_scratch_kept(m, ctx):
+        # t_345a724f: a scratch card placed on a pool host whose persisted path is outside the pool board root and
+        # may hold earlier work is kept and parked (needs_input), its slot released, never mkdir'd. Kind `admit`
+        # like clone_pending: only admit's forced take places on ace-ai here.
+        m.setattr(kb, "foreign_scratch_root", lambda task, board=None: Path("/pool/root/default"))
+        m.setattr(kb, "foreign_scratch_held", lambda conn, task: "it holds files")
+        ctx["measure_remote_fn"] = _remote()
+        return "ace-ai", "admit", "blocked by the dispatcher"
+
     def worktree_pinned(m, ctx):
         # t_fbe8a067: the last row_route pass applies a worktree card's operator pin, plan or no plan. A pin that
         # leaves out the Studio turns the no-plan local route into the named wait, never a Studio spawn.
@@ -1276,6 +1285,7 @@ def _site_triggers():
         "continue: _gap is not None": layer0b,
         "continue: not _ready": clone_pending,
         "continue: _bg_wait is not None": carry_pending,
+        "continue: _held is not None": foreign_scratch_kept,
         "route: _pinned_route": worktree_pinned,
         "continue: claimed is None": claim,
         "fail: except _kph.PauseHeld (try: _kb.claim_task)": claim_pause,

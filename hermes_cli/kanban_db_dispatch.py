@@ -8914,8 +8914,10 @@ def _dispatch_once_locked(
                     _why = (f"workspace {claimed.workspace_path} is outside the pool board root {_foreign}, so no "
                             f"pool host can create it, and {_held}. Move the work off, then "
                             f"`hermes kanban workspace reset {claimed.id}` (or run it on the host that holds it).")
-                    if not _kb.block_task(conn, claimed.id, kind="needs_input", reason=_why,
-                                          expected_run_id=claimed.current_run_id):
+                    if _kb.block_task(conn, claimed.id, kind="needs_input", reason=_why,
+                                      expected_run_id=claimed.current_run_id):
+                        result.auto_blocked.append(claimed.id)
+                    else:
                         _kb._abort_lost_claim_spawn(conn, claimed, None)
                     continue
                 if _foreign is not None and _kb.reset_foreign_scratch_workspace(
