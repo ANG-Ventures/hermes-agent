@@ -1266,7 +1266,7 @@ def test_stop_arms_the_watchdog_at_the_hard_exit_deadline(monkeypatch, tmp_path)
     armed: list[float] = []
     snapshots: list[dict] = []
 
-    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None):
+    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None, pre_exit=None):
         armed.append(delay)
         if snapshot_fn is not None:
             snapshots.append(snapshot_fn())
@@ -1475,7 +1475,7 @@ def test_stop_arms_the_watchdog_with_the_measured_teardown_reserve(
     armed: list[float] = []
     snapshots: list[dict] = []
 
-    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None):
+    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None, pre_exit=None):
         armed.append(delay)
         if snapshot_fn is not None:
             snapshots.append(snapshot_fn())
@@ -1557,7 +1557,7 @@ def test_stop_rearms_the_watchdog_with_REMAINING_time_not_the_absolute_deadline(
 
     armed: list[float] = []
 
-    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None):
+    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None, pre_exit=None):
         armed.append(delay)
         return done_event if done_event is not None else threading.Event()
 
@@ -2067,7 +2067,7 @@ def test_rearm_is_skipped_off_the_launchd_path_where_nothing_bounds_it(
 
     armed: list[float] = []
 
-    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None):
+    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None, pre_exit=None):
         armed.append(delay)
         return done_event if done_event is not None else threading.Event()
 
@@ -2133,7 +2133,7 @@ def test_rearm_failure_leaves_the_original_watchdog_armed_and_stop_running(
     first_event: list[threading.Event] = []
     live_at_drain: list[bool] = []
 
-    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None):
+    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None, pre_exit=None):
         calls.append(delay)
         if len(calls) == 1:
             ev = done_event if done_event is not None else threading.Event()
@@ -2213,7 +2213,7 @@ def test_rearm_exception_is_also_contained(monkeypatch, tmp_path):
     calls: list[float] = []
     first_event: list[threading.Event] = []
 
-    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None):
+    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None, pre_exit=None):
         calls.append(delay)
         if len(calls) == 1:
             ev = done_event if done_event is not None else threading.Event()
@@ -2412,7 +2412,7 @@ def test_rearm_shortens_a_deadline_already_past_the_launchd_wall(
 
     calls: list[float] = []
 
-    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None):
+    def _capture(delay, *, done_event=None, snapshot_fn=None, exit_code=None, pre_exit=None):
         calls.append(delay)
         return done_event if done_event is not None else threading.Event()
 
