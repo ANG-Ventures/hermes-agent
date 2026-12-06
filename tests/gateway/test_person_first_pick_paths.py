@@ -465,7 +465,11 @@ async def test_row11_inbound_handler_keeps_an_absorbed_wake_judged_stale(rig, mo
 
     def stop_here(*_a, **_k):
         raise _Reached
-    monkeypatch.setattr("gateway.run_turn.time.time", stop_here)
+    # Prism f73d1d3a3e0f: replace only run_turn's own `time` name, not the shared stdlib clock; the
+    # handler's first read of it (_msg_start_time) sits right after the freshness check.
+    import types
+    from gateway import run_turn
+    monkeypatch.setattr(run_turn, "time", types.SimpleNamespace(time=stop_here))
     with pytest.raises(_Reached):
         await runner._handle_message_with_agent_admitted(absorbed, _source(), SK, 1)
     assert judged == []
