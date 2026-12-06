@@ -1,0 +1,498 @@
+"""PR-B: a person's unread mid-turn steer is held on /stop and on a busy /queue run, and counted when
+/new or /reset drops it (owner's ruling, Discord 1578843603524919358; card t_1eb0a176).
+
+Table-driven: each behaviour row runs under every busy mode and every release mode. Every cell drives
+the real GatewayRunner turn loop (``_run_agent``), the real ``_interrupt_and_clear_session``, the real
+busy steer resolver and the real queue_mgmt hold, release and reset functions. The agent is a stub
+whose steer buffer is the real ``InterruptControlMixin`` (steer, drain, drain-and-close, open), with
+the gateway's provenance wrapper installed by the real steer path. Its exits model the two agent
+exits that meet an unread steer: the finalizer's drain-and-close handoff (``result["pending_steer"]``)
+and the abort path's buffer wipe (``clear_interrupt(hard_cancel=True)``).
+
+Every cell checks the bar: each person item that enters runs exactly once, or sits in held exactly
+once, or is counted in the reset note; and a person's own items keep arrival order.
+
+Busy modes set how the person's OTHER traffic (items A and C around the steer X) arrives while the
+turn runs: ``steer`` through the real busy steer resolver (it steers into the same buffer, or queues
+behind a queued person item), ``queue`` through ``/queue``, ``interrupt`` through the slot write the
+interrupt-mode busy handler makes (the interrupt itself is not driven here). Release modes are
+``display.queue_release_mode`` per_item and merged.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import logging
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from agent.interrupt_control import InterruptControlMixin
+from gateway import queue_mgmt as qm
+from tests.gateway.test_queue_release_real_adapter import KEY, _msg, _Rig, _source, _wait
+
+BUSY_MODES = ("steer", "queue", "interrupt")
+RELEASE_MODES = ("per_item", "merged")
+TOKENS = ("alpha", "xsteer", "charlie", "yankee")
+
+
+def _abort_wipe(agent):
+    """The buffer wipe ``clear_interrupt(hard_cancel=True)`` does on the abort path, through the
+    gateway's wipe sink when the provenance wrapper installed one (agent/interrupt_control.py)."""
+    def wipe():
+        with agent._pending_steer_lock:
+            agent._pending_steer = None
+    sink = getattr(agent, "_steer_wipe_sink", None)
+    sink(wipe) if callable(sink) else wipe()
+
+
+def _steer_rig(monkeypatch, tmp_path, release_mode, *, completes=False, abort=False):
+    rig = _Rig(monkeypatch, tmp_path)
+    rig.gates = {"ping": threading.Event()}
+    if completes:
+        rig.gate_completes.add("ping")
+    rig.runner._queue_release_mode = release_mode
+    del rig.runner._interrupt_and_clear_session   # the real one, not the rig's stand-in
+    base = sys.modules["run_agent"].AIAgent
+
+    class SteerAgent(base, InterruptControlMixin):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._pending_steer = None
+            self._pending_steer_lock = threading.Lock()
+            self._steer_closed = False
+            self.session_id = "sess-i14"
+
+        def interrupt(self, *args, **kwargs):
+            self._interrupt_requested = True
+            for gate in rig.gates.values():
+                gate.set()
+
+        def run_conversation(self, message, *args, **kwargs):
+            self._open_steer()
+            out = base.run_conversation(self, message, *args, **kwargs)
+            if abort and out.get("interrupted"):
+                _abort_wipe(self)
+                return out
+            leftover = self._drain_pending_steer_and_close()   # the finalizer's handoff
+            return {**out, "pending_steer": leftover} if leftover else out
+
+    monkeypatch.setattr(sys.modules["run_agent"], "AIAgent", SteerAgent)
+    return rig
+
+
+def _agent(rig):
+    return rig.runner._session_state(KEY).turn.agent
+
+
+async def _steer(rig, text):
+    """A plain message in steer mode, through the real resolver; queued when not steered."""
+    event = _msg(text)
+    outcome = await rig.runner._resolve_busy_steer_or_redirect(event, KEY, "steer", _agent(rig))
+    if not outcome.steered and not outcome.redirected:
+        rig.runner._queue_or_replace_pending_event(KEY, event)
+    return outcome.steered
+
+
+async def _other(rig, text, mode):
+    if mode == "steer":
+        await _steer(rig, text)
+    elif mode == "queue":
+        await rig.adapter.handle_message(_msg(f"/queue {text}"))
+    else:
+        rig.runner._queue_or_replace_pending_event(KEY, _msg(text))
+
+
+def _held_tokens(rig):
+    out = []
+    for event in qm.held_list(rig.runner, KEY) or ():
+        text = event.text or ""
+        out.extend(sorted((t for t in TOKENS if t in text), key=text.index))
+    return out
+
+
+def _ran_tokens(rig):
+    out = []
+    for call in rig.calls:
+        out.extend(sorted((t for t in TOKENS if t in call), key=call.index))
+    return out
+
+
+def _reset_count(suffix):
+    digits = "".join(ch if ch.isdigit() else " " for ch in suffix).split()
+    return int(digits[0]) if digits else 0
+
+
+async def _start(rig):
+    rig.adapter._start_session_processing(_msg("ping"), KEY)
+    await _wait(rig.first_started)
+    for _ in range(200):
+        if _agent(rig) is not None and hasattr(_agent(rig), "_pending_steer"):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the turn's agent never became visible")
+
+
+async def _around_steer(rig, mode, steer_text="xsteer"):
+    """The steer X (steered: nothing is queued yet), then A and C. In steer mode A and C steer into the
+    same buffer; otherwise they queue behind it. Returns the tokens in arrival order."""
+    assert await _steer(rig, steer_text)
+    await _other(rig, "alpha", mode)
+    await _other(rig, "charlie", mode)
+    return ["xsteer", "alpha", "charlie"]
+
+
+async def _stop(rig):
+    await rig.adapter.handle_message(_msg("/stop"))
+
+
+async def _release(rig, expect):
+    await rig.settle(expect=len(rig.calls))
+    await asyncio.sleep(0.1)
+    await rig.adapter.handle_message(_msg("/queue run"))
+    await rig.settle(expect=expect)
+    await asyncio.sleep(0.2)
+
+
+def _cell(fn):
+    fn = pytest.mark.parametrize("release_mode", RELEASE_MODES)(fn)
+    fn = pytest.mark.parametrize("busy_mode", BUSY_MODES)(fn)
+    return pytest.mark.asyncio(fn)
+
+
+def _expected_calls(busy_mode, release_mode, n_items):
+    """Turns the released items take: one per item, or one merged turn; one when all steered."""
+    if busy_mode == "steer" or release_mode == "merged":
+        return 1
+    return n_items
+
+
+# ------------------------------------------------------------------ rows PR-B changes (held)
+
+@_cell
+async def test_row01_stop_normal_exit_holds_the_unread_steer_at_its_place(monkeypatch, tmp_path, busy_mode,
+                                                                            release_mode):
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    await _start(rig)
+    order = await _around_steer(rig, busy_mode)
+    await _stop(rig)
+    await rig.settle(expect=1)
+    assert _held_tokens(rig) == order
+    await _release(rig, 1 + _expected_calls(busy_mode, release_mode, 3))
+    assert _ran_tokens(rig) == order and rig.calls[0] == "ping"
+
+
+@_cell
+async def test_row01a_stop_abort_exit_holds_the_unread_steer(monkeypatch, tmp_path, busy_mode, release_mode):
+    """The abort path wipes the buffer: the take precedes the interrupt, so the wipe finds it empty."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, abort=True)
+    await _start(rig)
+    order = await _around_steer(rig, busy_mode)
+    await _stop(rig)
+    await rig.settle(expect=1)
+    assert _held_tokens(rig) == order
+    await _release(rig, 1 + _expected_calls(busy_mode, release_mode, 3))
+    assert _ran_tokens(rig) == order
+
+
+@_cell
+async def test_rowRk_bypass_producer_steer_is_held_as_a_person_item(monkeypatch, tmp_path, busy_mode,
+                                                                     release_mode):
+    """R-k: a producer that bypasses steer_with_provenance (recorded human by the wrapper)."""
+    from gateway.run_busy import _provenance_lock
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    await _start(rig)
+    _provenance_lock(_agent(rig))
+    assert _agent(rig).steer("xsteer")
+    await _other(rig, "alpha", busy_mode)
+    await _stop(rig)
+    await rig.settle(expect=1)
+    assert "xsteer" in _held_tokens(rig)
+    await _release(rig, 1 + _expected_calls(busy_mode, release_mode, 2))
+    assert _ran_tokens(rig).count("xsteer") == 1
+
+
+@_cell
+async def test_row02_stop_after_the_finalizer_published_holds_the_stale_leftover(monkeypatch, tmp_path,
+                                                                                  busy_mode, release_mode):
+    """The finalizer handed X back (R); /stop lands during the TTS finalize await before the stale check."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    tts_in, tts_gate = asyncio.Event(), asyncio.Event()
+
+    async def tts(turn_ctx, adapter):
+        tts_in.set()
+        await tts_gate.wait()
+
+    rig.runner._run_agent_finalize_streaming_tts = tts
+    await _start(rig)
+    order = await _around_steer(rig, busy_mode)
+    rig.gates["ping"].set()
+    await asyncio.wait_for(tts_in.wait(), 5)
+    await _stop(rig)
+    tts_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping"]
+    assert _held_tokens(rig) == order
+    await _release(rig, 1 + _expected_calls(busy_mode, release_mode, 3))
+    assert _ran_tokens(rig) == order
+
+
+@_cell
+async def test_row03_stop_during_reply_delivery_with_nothing_queued_holds_the_leftover(monkeypatch, tmp_path,
+                                                                                       busy_mode, release_mode):
+    """Q empty at turn end: the leftover is one event, popped into the in-flight mark; /stop reclaims it."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    rig.adapter.block_text, rig.adapter.send_entered = "answer ping", asyncio.Event()
+    rig.adapter.send_gate = asyncio.Event()
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await _wait(rig.adapter.send_entered)
+    await _stop(rig)
+    rig.adapter.send_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held_tokens(rig) == ["xsteer"]
+    await _release(rig, 2)
+    assert _ran_tokens(rig) == ["xsteer"]
+
+
+@_cell
+async def test_row10_busy_queue_run_holds_then_releases_the_unread_steer_in_order(monkeypatch, tmp_path,
+                                                                                  busy_mode, release_mode):
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    await _start(rig)
+    order = await _around_steer(rig, busy_mode)
+    await rig.adapter.handle_message(_msg("/queue run"))
+    await rig.settle(expect=1 + _expected_calls(busy_mode, release_mode, 3))
+    await asyncio.sleep(0.3)
+    assert _ran_tokens(rig) == order and not _held_tokens(rig)
+
+
+@_cell
+async def test_rowRb_steer_during_stop_awaits_is_queued_and_held_behind_the_taken_steer(monkeypatch, tmp_path,
+                                                                                        busy_mode, release_mode):
+    """R-b: a plain message arriving while /stop awaits its marker write. Steering into the stopped
+    agent is closed by the take, so it queues and the arrival hold keeps it behind X."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    marker_in, marker_gate = asyncio.Event(), asyncio.Event()
+
+    async def marker(session_key, **_kw):
+        marker_in.set()
+        await marker_gate.wait()
+        return None
+
+    rig.runner._mark_user_stopped_staged = marker
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    await _other(rig, "alpha", busy_mode)
+    stop = asyncio.ensure_future(_stop(rig))
+    await asyncio.wait_for(marker_in.wait(), 5)
+    await _steer(rig, "yankee")
+    marker_gate.set()
+    await stop
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert _held_tokens(rig) == ["xsteer", "alpha", "yankee"]
+    await _release(rig, 1 + (1 if release_mode == "merged" else (2 if busy_mode == "steer" else 3)))
+    assert _ran_tokens(rig) == ["xsteer", "alpha", "yankee"]
+
+
+# ------------------------------------------------------------------ rows PR-B changes (dropped and counted)
+
+async def _reset(rig):
+    """Busy /new: the real interrupt, then the reset handler's two queue_mgmt calls around its clear."""
+    await rig.runner._interrupt_and_clear_session(KEY, _source(), interrupt_reason="reset",
+                                                  invalidation_reason="new_command")
+    qm.before_scope_clear(rig.runner, KEY, "session_reset")
+    for store in (rig.runner._session_state(KEY).conversation.queued_events,
+                  rig.runner._session_state(KEY).conversation.held_queue):
+        del store[:]   # the clear itself
+
+
+@_cell
+async def test_row12_busy_new_drops_the_unread_steer_and_counts_it(monkeypatch, tmp_path, busy_mode,
+                                                                   release_mode):
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    await _start(rig)
+    await _around_steer(rig, busy_mode)
+    await _reset(rig)
+    suffix = qm.take_reset_drop_suffix(rig.runner, KEY)
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping"]
+    assert _reset_count(suffix) == (1 if busy_mode == "steer" else 3)
+
+
+@_cell
+async def test_rowRf_new_counts_a_late_leftover_while_the_reset_reply_is_pending(monkeypatch, tmp_path,
+                                                                                 busy_mode, release_mode):
+    """R-f / row 14a: the finished turn's R reaches the stale skip after the scope clear, before the
+    reset reply takes its suffix (amendment 3)."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    tts_in, tts_gate = asyncio.Event(), asyncio.Event()
+
+    async def tts(turn_ctx, adapter):
+        tts_in.set()
+        await tts_gate.wait()
+
+    rig.runner._run_agent_finalize_streaming_tts = tts
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await asyncio.wait_for(tts_in.wait(), 5)
+    await _reset(rig)
+    tts_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    suffix = qm.take_reset_drop_suffix(rig.runner, KEY)
+    assert rig.calls == ["ping"] and not _held_tokens(rig)
+    assert _reset_count(suffix) == 1
+
+
+# ------------------------------------------------------------------ rows that stay as main
+
+@_cell
+async def test_row14_late_leftover_after_the_reset_reply_is_not_run(monkeypatch, tmp_path, busy_mode,
+                                                                    release_mode, caplog):
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    tts_in, tts_gate = asyncio.Event(), asyncio.Event()
+
+    async def tts(turn_ctx, adapter):
+        tts_in.set()
+        await tts_gate.wait()
+
+    rig.runner._run_agent_finalize_streaming_tts = tts
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await asyncio.wait_for(tts_in.wait(), 5)
+    await _reset(rig)
+    qm.take_reset_drop_suffix(rig.runner, KEY)
+    tts_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping"] and not _held_tokens(rig)
+
+
+@_cell
+async def test_row19_turn_end_with_nothing_queued_runs_the_leftover_once(monkeypatch, tmp_path, busy_mode,
+                                                                        release_mode):
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.2)
+    assert rig.calls[0] == "ping" and _ran_tokens(rig) == ["xsteer"]
+
+
+@_cell
+async def test_row20_turn_end_with_items_queued_runs_the_leftover_at_its_place(monkeypatch, tmp_path,
+                                                                              busy_mode, release_mode):
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    await _start(rig)
+    order = await _around_steer(rig, busy_mode)
+    rig.gates["ping"].set()
+    await rig.settle(expect=1 + (1 if busy_mode == "steer" else 3))
+    await asyncio.sleep(0.2)
+    assert _ran_tokens(rig) == order
+
+
+@_cell
+async def test_row27_a_leftover_naming_a_command_is_discarded_on_stop(monkeypatch, tmp_path, busy_mode,
+                                                                      release_mode):
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    await _start(rig)
+    assert await _steer(rig, "/new xsteer")
+    await _stop(rig)
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping"] and not _held_tokens(rig)
+
+
+@_cell
+async def test_row28_an_internal_leftover_is_not_held_on_stop(monkeypatch, tmp_path, busy_mode, release_mode):
+    from gateway.run_busy import steer_with_provenance
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    await _start(rig)
+    agent = _agent(rig)
+    assert steer_with_provenance(agent, agent.steer, "[wake] xsteer done", internal=True, event=None)
+    await _stop(rig)
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping"] and not _held_tokens(rig)
+
+
+@_cell
+async def test_rowRc_a_raise_between_the_take_and_the_put_keeps_the_steer(monkeypatch, tmp_path, busy_mode,
+                                                                          release_mode):
+    """R-c (amendment 2): the generation invalidation raises after the take. X runs once or is held once."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode)
+    calls = {"n": 0}
+    real = rig.runner._restore_pending_one_turn_model_override
+
+    def boom(key):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("injected")
+        return real(key)
+
+    rig.runner._restore_pending_one_turn_model_override = boom
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    try:
+        await rig.runner._busy_stop_command(_msg("/stop"), KEY, _source())
+    except RuntimeError:
+        pass
+    rig.gates["ping"].set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    if "xsteer" in _held_tokens(rig):
+        await _release(rig, len(rig.calls) + 1)
+    assert _ran_tokens(rig) == ["xsteer"] and not _held_tokens(rig)
+
+
+# ------------------------------------------------------------------ outside the matrix
+
+def test_row5b_a_stale_clear_never_clears_a_successors_in_flight_item(monkeypatch, tmp_path):
+    rig = _steer_rig(monkeypatch, tmp_path, "per_item")
+    runner = rig.runner
+    old = runner._begin_session_run_generation(KEY)
+    runner._invalidate_session_run_generation(KEY, reason="stop_command")
+    runner._begin_session_run_generation(KEY)
+    successor_item = _msg("alpha")
+    assert qm.mark_inflight(runner, KEY, successor_item) is not False
+    qm.mark_inflight(runner, KEY, None, generation=old)
+    assert runner._session_state(KEY).conversation.inflight_followup is successor_item
+
+
+def test_rowT1_a_mark_over_a_foreign_person_item_holds_the_old_one_at_the_front(monkeypatch, tmp_path, caplog):
+    rig = _steer_rig(monkeypatch, tmp_path, "per_item")
+    runner = rig.runner
+    gen = runner._begin_session_run_generation(KEY)
+    runner._session_state(KEY).conversation.held_queue.append(_msg("charlie"))
+    first, second = _msg("alpha"), _msg("xsteer")
+    qm.mark_inflight(runner, KEY, first, generation=gen)
+    with caplog.at_level(logging.ERROR, logger="gateway.queue_mgmt"):
+        qm.mark_inflight(runner, KEY, second, generation=gen)
+    assert any("invariant_violation" in r.getMessage() for r in caplog.records)
+    assert [e.text for e in runner._session_state(KEY).conversation.held_queue] == ["alpha", "charlie"]
+    assert runner._session_state(KEY).conversation.inflight_followup is second
+
+
+def test_rowI4_only_queue_mgmt_assigns_the_inflight_mark():
+    root = Path(__file__).resolve().parents[2] / "gateway"
+    writers = []
+    for path in root.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            targets = node.targets if isinstance(node, ast.Assign) else (
+                [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else [])
+            for target in targets:
+                if isinstance(target, ast.Attribute) and target.attr == "inflight_followup":
+                    writers.append(path.name)
+    assert writers and set(writers) == {"queue_mgmt.py"}
