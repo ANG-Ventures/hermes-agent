@@ -4377,7 +4377,8 @@ class GatewayTurnMixin:
         queue_mgmt.clear_steer_place(self, session_key, adapter)   # the recorded place lives one drain
         if result and adapter and session_key:
             pending_event = self._select_and_dequeue(session_key, adapter)
-            queue_mgmt.mark_inflight(self, session_key, pending_event)   # popped: in no store now
+            queue_mgmt.mark_inflight(self, session_key, pending_event,   # popped: in no store now
+                                     generation=generation)
             from gateway.kanban_wake_freshness import drop_stale
             # A person item (an absorbed wake included) is kept even when judged stale: its text runs.
             while (pending_event is not None and await drop_stale(pending_event)
@@ -4386,7 +4387,7 @@ class GatewayTurnMixin:
                     pending_event = None   # superseded during the await: the stale wake is dropped, nothing popped
                     break
                 pending_event = self._select_and_dequeue(session_key, adapter)
-                queue_mgmt.mark_inflight(self, session_key, pending_event)
+                queue_mgmt.mark_inflight(self, session_key, pending_event, generation=generation)
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
                 if _is_control_interrupt_message(interrupt_message):
@@ -4409,8 +4410,12 @@ class GatewayTurnMixin:
                         metadata={"thread_id": source.thread_id} if source.thread_id else None,
                         persist_session_id=session_id, persist_owner_key=session_key,
                     )
-                    if owned:
-                        queue_mgmt.mark_inflight(self, session_key, pending_event)
+                    if owned and not queue_mgmt.mark_inflight(self, session_key, pending_event, generation=generation):
+                        # A /stop or reset during STT: the note goes back as the head of held (or is
+                        # counted by a reset), and this stale drain returns nothing (PR-B, 5c).
+                        queue_mgmt.hold_leftover_steer(self, session_key, pending_event, generation=generation,
+                                                       front=True)
+                        return None, None
                     pending = pending or _build_media_placeholder(pending_event)
                 else:
                     pending = _pending_text or _build_media_placeholder(pending_event)
