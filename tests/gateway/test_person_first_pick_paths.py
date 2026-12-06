@@ -727,3 +727,32 @@ async def test_p2_1_control_failed_photo_replaces_a_wake_head_as_on_main(rig, mo
     assert first == "P1" and head.text == "w"
     order = await _run(runner, adapter, {"final_response": "ok"})
     assert order == ["photo caption"]
+
+
+# ------------------------------------------------------------------ read 3 P3-1 (Prism a6bc3fea1be4)
+
+@pytest.mark.asyncio
+async def test_p3_1_boot_replayed_absorbed_photo_wake_merging_into_a_wake_keeps_its_place(rig):
+    """Read 3 P3-1: a spooled absorbed wake (internal PHOTO with media that took a person's text T) is
+    rebuilt at boot with its flag and replayed through intake while the session is busy, with a wake w2
+    in the slot. It merges into w2 (run_busy photo-burst merge). The merged wake carries T, so it keeps
+    its place ahead of a person P who arrives later, as main runs it (FIFO); losing the flag would run
+    P first."""
+    from gateway.fork_ext.restart_followups import event_fields, event_kwargs, restore_carried_flags
+    runner, adapter, agent, stt, vision, (shot, _) = rig
+    spooled = _absorbed("[wake] w3\n\nT")
+    spooled.message_type = MessageType.PHOTO
+    spooled.media_urls, spooled.media_types = [str(shot)], ["image/png"]
+    fields, bad = event_fields(spooled)
+    assert bad is None
+    replayed = MessageEvent(text=spooled.text, source=spooled.source, **event_kwargs(fields))
+    restore_carried_flags(replayed, fields)
+    assert replayed.internal and replayed.media_urls and replayed._absorbed_person_input is True
+
+    runner._queue_or_replace_pending_event(SK, _wake("w2"))
+    runner._queue_or_replace_pending_event(SK, replayed)
+    head = adapter._pending_messages[SK]
+    assert head.text.startswith("w2") and "T" in head.text      # merged into the wake head
+    runner._queue_or_replace_pending_event(SK, _text("P", "p"))
+    order = await _run(runner, adapter, {"final_response": "ok"})
+    assert order == [head.text, "P"]
