@@ -5956,6 +5956,100 @@ def check_mint_moratorium(created_by: Optional[str], creator_task_id: Optional[s
         "\"<why this card must exist now>\"." % (flag, by), by, flag)
 
 
+# Factory first (t_c341e866, Ace 2026-12-03, Discord 1577588095984083007): a new code task whose whole write scope is
+# a factory repo is a Linear FAC issue (skill factory-spec), not a card. Config ``kanban.factory_first``
+# ({enabled, repos}); escape ``factory-fallback: <reason>`` in the body. Exempt: worker follow-ups
+# (``creator_task_id`` set: the minting run's own card) and ``main-red:`` / ``main-tip red:`` titles.
+# ``Repo:`` / ``Repos:`` / ``Repository:`` / ``Repositories:``. A quoted (``>``) line is not the card's own Repo line.
+_FACTORY_REPO_LINE_RE = re.compile(r"^[ \t*_`-]*repo(?:s|sitory|sitories)?[*_`]*[ \t]*:(.*)$",
+                                   re.IGNORECASE | re.MULTILINE)
+# GitHub URL prefixes (https, ssh://, scp-style git@) reduced to ``owner/name...`` (Prism 5e91bc1f002f).
+_FACTORY_GH_URL_RE = re.compile(r"(?:https?://(?:www\.)?|ssh://(?:git@)?|git@)github\.com[:/]", re.IGNORECASE)
+_FACTORY_OWNER_NAME_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/.*)?$")
+# Words on a Repo line that name nothing; anything else the parser cannot resolve makes the card admitted.
+_FACTORY_FILLER_WORDS = frozenset({"and", "&", "+", "at", "in", "on", "pr", "only", "main", "branch", "checkout",
+                                   "-", "--"})
+_FACTORY_FALLBACK_RE = re.compile(r"^[ \t>*_`-]*factory-fallback:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+FACTORY_FALLBACK_MIN_CHARS = 10
+FACTORY_EXEMPT_TITLE_PREFIXES = ("main-red:", "main-tip red:")
+
+
+class FactoryFirstError(ValueError):
+    """``create_task`` refused: the body's ``Repo:`` lines name only factory repos and carry no fallback line."""
+
+
+def body_repos(body: Optional[str]) -> set[str]:
+    """Lower-cased ``owner/name`` repos named on the body's (unquoted) ``Repo:`` lines.
+
+    When in doubt, admit (t_bc3a9caf): a word on a Repo line that does not resolve to a repo on that line (a bare
+    second name, a path whose last segment is not a named repo, a non-GitHub URL) is returned verbatim, so the set
+    is never a subset of the factory repos and the card is admitted."""
+    repos: set[str] = set()
+    for m in _FACTORY_REPO_LINE_RE.finditer(body or ""):
+        text = _FACTORY_GH_URL_RE.sub("", m.group(1))
+        words = [w.strip("*_`\"'<>").rstrip(".:").strip("*_`\"'<>") for w in re.split(r"[\s,;()\[\]{}|]+", text)]
+        line_repos: dict[str, str] = {}
+        rest: list[str] = []
+        for w in words:
+            om = _FACTORY_OWNER_NAME_RE.match(w) if not w.startswith((".", "~", "/")) else None
+            if om:
+                name = om.group(2).lower()
+                name = name[:-4] if name.endswith(".git") else name
+                line_repos["%s/%s" % (om.group(1).lower(), name)] = name
+            elif w:
+                rest.append(w)
+        names = set(line_repos.values())
+        repos.update(line_repos)
+        for w in rest:
+            lw = w.lower()
+            if lw in _FACTORY_FILLER_WORDS or re.fullmatch(r"#\d+", lw):
+                continue
+            if "://" not in lw and lw.rstrip("/").rsplit("/", 1)[-1] in names:
+                continue  # the checkout path / bare name of a repo already named on this line
+            repos.add(lw)
+    return repos
+
+
+def _factory_first_cfg() -> tuple[bool, set[str]]:
+    try:
+        ff_cfg, _source = _kanban_review_setting("factory_first", None)
+    except Exception:
+        return False, set()  # unreadable config never blocks a mint
+    if isinstance(ff_cfg, bool):
+        ff_cfg = {"enabled": ff_cfg}
+    # ``ff_cfg`` (not ``value``): the config-key scanner treats ``value.get`` as a top-level kanban.* read.
+    if not isinstance(ff_cfg, dict) or not ff_cfg.get("enabled", True):
+        return False, set()
+    # A board-home override that only flips ``enabled`` back on keeps the default repo list (Prism 9e3827c2bb3b).
+    if "repos" in ff_cfg:
+        repos = ff_cfg["repos"]
+    else:
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+        repos = DEFAULT_CONFIG["kanban"]["factory_first"]["repos"]
+    return True, {str(r).strip().lower() for r in repos or [] if str(r).strip()}
+
+
+def check_factory_first(title: Optional[str], body: Optional[str], creator_task_id: Optional[str] = None) -> None:
+    """Raise :class:`FactoryFirstError` when the card's only repos are factory repos and no fallback is stated."""
+    if creator_task_id:
+        return
+    if (title or "").strip().lower().startswith(FACTORY_EXEMPT_TITLE_PREFIXES):
+        return
+    enabled, factory = _factory_first_cfg()
+    if not enabled or not factory:
+        return
+    repos = body_repos(body)
+    if not repos or not repos <= factory:
+        return
+    if any(len(m.group(1).strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
+        return
+    raise FactoryFirstError(
+        "factory first: %s is a factory repo; file this as a Linear issue in team FAC (skill factory-spec), not a "
+        "kanban card. If the factory cannot take it, add a body line 'factory-fallback: <why>' (%d+ chars)."
+        % (", ".join(sorted(repos)), FACTORY_FALLBACK_MIN_CHARS))
+
+
 def mint_cap_ledger_path(conn: sqlite3.Connection) -> Optional[Path]:
     """``<board db>.mint-cap.jsonl`` beside the connection's own db file; None for an in-memory/unnamed db.
 
@@ -6702,6 +6796,12 @@ def create_task(
                              idempotency_key=idempotency_key)
             raise
         moratorium_forced = {"created_by": exc.created_by, "reason": force_reason}
+    try:
+        check_factory_first(title, body, creator_task_id)
+    except FactoryFirstError:
+        _ledger_mint_cap(conn, "factory_first_refused", created_by=(created_by or "").strip(),
+                         title=(title or "")[:120], idempotency_key=idempotency_key)
+        raise
 
     now = int(time.time())
 
@@ -17758,6 +17858,93 @@ def _reallocate_retired_scratch_workspace(conn, task: Task, retired: Path, reaso
     return True
 
 
+def foreign_scratch_root(task: Task, board: Optional[str] = None) -> Optional[Path]:
+    """The pool board root ``<kanban.workspaces_root>/<board>`` when ``task`` is a scratch card whose persisted path is
+    NOT under it, else None (t_345a724f).
+
+    Every pool host creates a placed card's workspace at the same absolute path under that root, so a scratch path
+    outside it (an August card's Studio home path, ``/Users/<u>/.hermes/kanban/boards/<b>/workspaces/<id>``) is one
+    no pool host can create: every placement failed its ``mkdir`` and paged, uncharged, forever (t_8a7ca846). None
+    with no configured root (a non-fleet install: nothing to compare against)."""
+    from hermes_cli.kanban_workspace_policy import WorkspaceUnavailable, configured_root
+
+    if (task.workspace_kind or "scratch") != "scratch" or not task.workspace_path:
+        return None
+    try:
+        root, _required = configured_root()
+        if root is None:
+            return None
+        board_root = workspaces_root(board=board, stale_pin_ok=True)
+    except WorkspaceUnavailable:
+        return None  # config or the root itself is broken; do not guess
+    if _lexical_root_anchor(Path(task.workspace_path).expanduser(), board_root) is not None:
+        return None
+    return board_root
+
+
+def foreign_scratch_held(conn, task: Task) -> Optional[str]:
+    """Why a foreign scratch path (:func:`foreign_scratch_root`) must be KEPT, or None when it may be cleared.
+
+    The operator's rule (t_345a724f, 2026-12-05 20:06): a reset never drops a path that holds earlier work. Clear it
+    only when the dir is absent or empty on the host that owns it (this host: the dispatcher's and the CLI's, the
+    Studio, when the path's parent exists here), or when no host here owns it AND no earlier run reached a handback.
+    Only a CONFIRMED-missing path is absent: ``lexists()`` is False on EACCES/EIO too (Prism e45eefccbf07)."""
+    import stat as _stat
+
+    path = Path(task.workspace_path).expanduser()
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            owned_here = _stat.S_ISDIR(os.stat(path.parent).st_mode)
+        except FileNotFoundError:
+            owned_here = False
+        except OSError as exc:
+            return f"its parent {path.parent} cannot be read ({exc.strerror})"
+        if owned_here:
+            return None
+        handback = conn.execute(
+            "SELECT id FROM task_runs WHERE task_id=? AND id IS NOT ? AND TRIM(COALESCE(summary, '')) <> '' "
+            "ORDER BY id DESC LIMIT 1", (task.id, task.current_run_id)).fetchone()
+        if handback is None:
+            return None
+        return (f"it is absent here and run {handback[0]} handed back work, which may sit on the host that ran it")
+    except OSError as exc:
+        return f"it cannot be read ({exc.strerror})"
+    if not _stat.S_ISDIR(st.st_mode):
+        return "it is not a directory"
+    try:
+        if any(os.scandir(path)):
+            return "it holds files"
+    except OSError as exc:
+        return f"it cannot be read ({exc.strerror})"
+    return None
+
+
+def reset_foreign_scratch_workspace(conn, task: Task, board_root: Path, *, host: str) -> bool:
+    """Drop a claimed scratch card's persisted path that ``host`` cannot create, so the dispatcher derives
+    ``<board_root>/<id>`` for it (t_345a724f). Fenced to the claimed run; scratch content is disposable."""
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET workspace_path = NULL WHERE id = ? AND workspace_path = ? "
+            "AND status = 'running' AND current_run_id IS ? "
+            "AND COALESCE(workspace_kind, 'scratch') = 'scratch'",
+            (task.id, task.workspace_path, task.current_run_id),
+        )
+        if not cur.rowcount:
+            return False
+        baseline = _reset_survivor_baseline(conn, task.id)
+        _append_event(conn, task.id, "workspace_reset", {
+            "actor": "dispatcher",
+            "reason": "foreign_host_path",
+            "host": host,
+            "board_root": str(board_root),
+            "previous_path": task.workspace_path,
+            "survivor_baseline": baseline,
+        }, run_id=task.current_run_id)
+    return True
+
+
 def _reset_survivor_baseline(conn, task_id: str) -> str:
     """Clear the record-once survivor baseline of a discarded scratch tree.
 
@@ -18081,22 +18268,37 @@ def reset_stranded_workspace(
         hint = " (reclaim it first)" if task.status == "running" else ""
         return False, f"task {task_id} is {task.status!r}; cannot reset its workspace{hint}"
     path = Path(task.workspace_path).expanduser()
-    if os.path.lexists(path):
-        return False, f"task {task_id} workspace {path} still exists; nothing is stranded"
-    try:
-        _validate_workspace_admission(task, board=board, conn=conn, dry_run=True)
-    except WorkspaceUnavailable as exc:
-        refusal = str(exc)
-        if not refusal.startswith("stranded_by_mount_loss:"):
-            return False, (
-                f"task {task_id} is refused as {refusal}; fix the workspace root "
-                "first (a remount may bring the path back)"
-            )
+    # t_345a724f: a path outside the pool board root is one no pool host can create; reset it unless it holds files
+    # here (the dispatcher leaves an empty dir behind on the Studio).
+    foreign = foreign_scratch_root(task, board)
+    if foreign is not None:
+        held = foreign_scratch_held(conn, task)
+        if held is not None:
+            return False, f"task {task_id} workspace {path}: {held}; move the work off before a reset"
+        # A path under a guarded root keeps that root's mount check: a vanished mount is not an empty dir.
+        try:
+            _validate_workspace_admission(task, board=board, conn=conn, dry_run=True)
+        except WorkspaceUnavailable as exc:
+            if not str(exc).startswith("stranded_by_mount_loss:"):
+                return False, (f"task {task_id} is refused as {exc}; fix the workspace root "
+                               "first (a remount may bring the path back)")
     else:
-        return False, (
-            f"task {task_id} is not stranded: its path is outside every guarded "
-            "root, so the dispatcher recreates it itself"
-        )
+        if os.path.lexists(path):
+            return False, f"task {task_id} workspace {path} still exists; nothing is stranded"
+        try:
+            _validate_workspace_admission(task, board=board, conn=conn, dry_run=True)
+        except WorkspaceUnavailable as exc:
+            refusal = str(exc)
+            if not refusal.startswith("stranded_by_mount_loss:"):
+                return False, (
+                    f"task {task_id} is refused as {refusal}; fix the workspace root "
+                    "first (a remount may bring the path back)"
+                )
+        else:
+            return False, (
+                f"task {task_id} is not stranded: its path is outside every guarded "
+                "root, so the dispatcher recreates it itself"
+            )
     if dry_run:
         return True, None
     with write_txn(conn):
@@ -18110,14 +18312,15 @@ def reset_stranded_workspace(
         baseline = _reset_survivor_baseline(conn, task_id)
         _append_event(conn, task_id, "workspace_reset", {
             "actor": actor,
-            "reason": reason or "stranded_by_mount_loss",
+            "reason": reason or ("foreign_host_path" if foreign is not None else "stranded_by_mount_loss"),
             "previous_path": task.workspace_path,
             "survivor_baseline": baseline,
         })
+    why = (f"is outside the pool board root {foreign}" if foreign is not None
+           else "was lost with its volume (stranded_by_mount_loss)")
     add_comment(
         conn, task_id, actor,
-        f"Workspace reset: {task.workspace_path} was lost with its volume "
-        "(stranded_by_mount_loss). The dispatcher recreates an EMPTY scratch "
+        f"Workspace reset: {task.workspace_path} {why}. The dispatcher recreates an EMPTY scratch "
         "workspace on the next tick; resume from your remote branch/PR.",
     )
     return True, None

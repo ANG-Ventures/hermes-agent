@@ -71,9 +71,11 @@ def test_live_065848_pinned_quota_refusal_label_and_detail_agree(_home, monkeypa
     label, detail = _label_detail(text)
     assert "provider overloaded" not in text, text
     assert "unclassified" not in text, text
-    assert label == "seat quota", text
+    # Main's pinned-seat head (t_d41de21a) outranks the quota head; the rider says why.
+    assert label == "pinned seat unavailable", text
+    assert detail.startswith("pinned seat out of quota"), text
     a, b = _cls(label, detail)
-    assert a == b == "quota", (a, b, text)
+    assert a is None or a == b, (a, b, text)
 
 
 def test_pinned_refusal_classes_match_the_relay():

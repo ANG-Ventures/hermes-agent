@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -172,6 +173,80 @@ def test_agent_read_denylist_credential_stores_are_refused(board):
     assert {i["status"] for i in items.values()} == {"refused"}, items
     assert items[str(oauth)]["reason"] == "credential store (agent read denylist)"
     assert list(_attachments(board, tid)) == [eb.MANIFEST_NAME]
+
+
+# t_189c0063: t_59be7254's body named two Claude Code home files as a bug subject and both were attached.
+_HOME_STORES = (
+    ".claude/settings.json", ".claude/.credentials.json", ".claude.json", ".claude.json.backup",
+    ".codex/auth.json", ".codex/config.toml", ".netrc", ".npmrc", ".git-credentials",
+    ".hermes/.env", ".hermes/state/secrets/funpay-cookies.json", ".hermes/.op-service-token",
+    ".hermes/profiles/x/.env", ".hermes/profiles/x/home/.claude/settings.json",
+    ".config/gh/hosts.yml", ".config/op/config", ".ssh/config", ".aws/config",
+)
+
+
+@pytest.mark.parametrize("spelling", ["tilde", "absolute"])
+def test_home_credential_and_agent_state_paths_named_in_a_body_are_refused(board, spelling):
+    """Each store is refused BY PATH with a manifest line (its plain content passes the secret scanner);
+    an ordinary home file, including one elsewhere under ~/.config, still bundles."""
+    _set_policy(board, "on")
+    home = board["home"]
+    ordinary = (".config/other/settings.json", "notes/plan.md")
+    for rel in (*_HOME_STORES, *ordinary):
+        p = home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"theme": "dark", "numStartups": 3}\n', encoding="utf-8")
+    name = (lambda rel: f"~/{rel}") if spelling == "tilde" else (lambda rel: str(home / rel))
+    tid, task = _card(board, "subject of the bug: " + " and ".join(name(r) for r in (*_HOME_STORES, *ordinary)))
+    _attach(board, task)
+    items = {i["path"]: i for i in _manifest(board, tid)["items"]}
+    refused = {r: items[name(r)].get("reason") for r in _HOME_STORES if items[name(r)]["status"] != "refused"}
+    assert refused == {}, f"bundled, not refused: {refused}"
+    for rel in _HOME_STORES:
+        assert items[name(rel)]["reason"] not in ("not found on the dispatch host", "secret scanner match"), rel
+    assert [items[name(r)]["status"] for r in ordinary] == ["bundled", "bundled"]
+    bundled = sorted(a for a in _attachments(board, tid) if a != eb.MANIFEST_NAME)
+    assert bundled == sorted(items[name(r)]["attachment"] for r in ordinary)
+
+
+@pytest.mark.parametrize("store,target", [(".claude", "agent-data"), (".config/gh", "gh-real")])
+def test_store_symlinked_elsewhere_in_home_is_refused_by_its_real_location(tmp_path, store, target):
+    """Prism 3e95d4408089: ``~/.claude`` -> ``~/agent-data``; naming ``~/agent-data/settings.json`` still refuses."""
+    home = tmp_path / "home"
+    (home / target).mkdir(parents=True)
+    (home / target / "settings.json").write_text('{"theme":"dark"}')
+    (home / store).parent.mkdir(parents=True, exist_ok=True)
+    (home / store).symlink_to(home / target)
+    (home / "notes.txt").write_text("plain")
+    manifest, blobs = eb.build_bundle(f"See ~/{target}/settings.json and ~/notes.txt", session_id=None, home=home)
+    items = {i["path"]: i for i in manifest["items"]}
+    assert items[f"~/{target}/settings.json"]["status"] == "refused", items
+    assert f"~/{store}" in items[f"~/{target}/settings.json"]["reason"]
+    assert items["~/notes.txt"]["status"] == "bundled"
+    assert [n for n, _ in blobs] == [items["~/notes.txt"]["attachment"]]
+
+
+def test_store_target_named_in_another_case_is_refused_by_file_identity(tmp_path, monkeypatch):
+    """Prism 4b069cb0eb00: on case-insensitive APFS ``~/agent-data`` IS ``~/Agent-Data`` (the target of
+    ``~/.claude``), but ``realpath`` keeps the spelling it was given. Modelled on Linux: ``agent-data`` is an
+    alias of ``Agent-Data`` that ``realpath`` does not fold, exactly as macOS does not fold case."""
+    home = tmp_path / "home"
+    (home / "Agent-Data").mkdir(parents=True)
+    (home / "Agent-Data" / "settings.json").write_text('{"theme":"dark"}')
+    (home / ".claude").symlink_to(home / "Agent-Data")
+    (home / "agent-data").symlink_to(home / "Agent-Data")
+    (home / "agent-data-other").mkdir()
+    (home / "agent-data-other" / "settings.json").write_text('{"theme":"dark"}')
+    alias, real_rp = str(home / "agent-data"), os.path.realpath
+    monkeypatch.setattr(eb.os.path, "realpath",
+                        lambda p, **kw: str(p) if str(p) == alias or str(p).startswith(alias + "/") else real_rp(p, **kw))
+    manifest, blobs = eb.build_bundle("See ~/agent-data/settings.json and ~/agent-data-other/settings.json",
+                                      session_id=None, home=home)
+    items = {i["path"]: i for i in manifest["items"]}
+    assert items["~/agent-data/settings.json"]["status"] == "refused", items
+    assert "~/.claude" in items["~/agent-data/settings.json"]["reason"]
+    assert items["~/agent-data-other/settings.json"]["status"] == "bundled"  # a distinct directory still bundles
+    assert [n for n, _ in blobs] == [items["~/agent-data-other/settings.json"]["attachment"]]
 
 
 def test_over_the_cap_is_listed_by_name_and_hash_only(board, monkeypatch):

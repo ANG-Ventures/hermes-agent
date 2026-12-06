@@ -2618,6 +2618,13 @@ DEFAULT_CONFIG = {
         # A present-but-unknown/empty value fails to "none" (never "all")
         # and logs review_policy_invalid.
         "review_policy": "all",
+        # Factory first (t_c341e866, Ace 2026-12-03): a new card whose body's
+        # ``Repo:`` line(s) name only repos listed here is refused with a
+        # pointer to Linear team FAC (skill factory-spec), unless the body
+        # carries ``factory-fallback: <reason>`` (10+ chars). Worker follow-up
+        # cards and ``main-red:`` / ``main-tip red:`` titles are exempt.
+        # enabled: false (or repos: []) turns it off.
+        "factory_first": {"enabled": True, "repos": ["ANG-Ventures/fleet-ops-scripts"]},
         # Scoped board-signing grants for same-model delegate children
         # (hermes_cli/kanban_sign_grants.py): "on" lets an operator session
         # pass delegate_task(sign_grant=...) and the child sign comments under

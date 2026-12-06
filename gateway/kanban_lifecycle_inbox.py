@@ -107,7 +107,10 @@ def record(task_id: str, session_id: Optional[str], kind: str, event_id: Any, li
         iid = item.get("id")
         if not iid:
             return None
-        if not fault and (item.get("state") != "acked" or item.get("owner") != task_id):
+        if not fault:
+            # every notice, even on an item already acked to this card (t_faf81629): the ack stamps the inbox's
+            # send counter (acked_sends). Acked once at the first notice, a second notice left sends > acked_sends,
+            # so the inbox tick re-opened the item as a new episode when the card closed, hours after the event.
             inbox.ack(iid, task_id, note=f"owning session {str(session_id or '').strip() or 'none'}")
         logger.info("kanban lifecycle-inbox: %s event %s for %s -> agent inbox item %s (owning session %s, %s); "
                     "not posted to the subscriber chat", kind, event_id, task_id, iid, session_id or "none",

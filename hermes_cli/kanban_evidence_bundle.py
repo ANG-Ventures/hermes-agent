@@ -15,7 +15,8 @@ worker on a pool host) copies those bytes into the card's attachment store, whic
   the cap, name + sha256 only / ``refused``: with the reason). Nothing is skipped silently.
 
 Never bundled (``refused``): ``.env`` files, key material by name or by a PEM private-key header, credential
-directories, the trust-root names the Prism key custody scanner lists (hermes-home
+directories, home credential and agent-state stores (``_HOME_CREDENTIAL_PATHS``: Claude / Codex homes, gh and
+1Password CLI config, ...), the trust-root names the Prism key custody scanner lists (hermes-home
 ``scripts/lib/prism_custody.py`` ``TRUST_ROOT_PATTERNS`` / ``TRUST_ROOT_PATH_PATTERNS``), and any text the secret
 scanner (:func:`agent.redact.redact_sensitive_text`, forced) would change.
 
@@ -71,6 +72,17 @@ _CUSTODY_NAMES = ("*priv*.pem*", "*private-key*", "*priv*.key*", "*app-key*", "t
 _CUSTODY_PATHS = ("*github-app/*.pem*", "*github-app/*.key*")
 # Directories whose contents are credentials (any path component, lowercased).
 _SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".kube", ".docker", "secrets", "credentials", "keychains", ".password-store"}
+# Home credential and agent-state stores (t_189c0063: t_59be7254's body named ~/.claude/settings.json and
+# ~/.claude.json and both were attached). Upstream NousResearch/hermes-agent#162184's delivery denylist (Claude /
+# Codex homes and state files, netrc, npmrc, git credentials) plus the fleet's own (hermes .env and state secrets,
+# gh / 1Password CLI config, the 1Password service token file, ssh, aws). Matched relative to the home (prefix) ...
+_HOME_CREDENTIAL_PATHS = (
+    ".claude", ".claude.json", ".codex", ".netrc", ".npmrc", ".git-credentials", ".hermes/.env",
+    ".hermes/state/secrets", ".hermes/.op-service-token", ".config/gh", ".config/op", ".ssh", ".aws",
+)
+# ... and wherever they sit (a profile's sandbox home, a backup copy): agent-state dirs and store names.
+_AGENT_STATE_DIRS = {".claude", ".codex"}
+_AGENT_STATE_NAMES = (".claude.json*", ".credentials.json", "*op-service*token*", "*service-account-token*")
 _PEM_PRIVATE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 
 
@@ -175,6 +187,48 @@ def _name_refusal(path: Path) -> Optional[str]:
     hit = _SECRET_DIRS.intersection(part.lower() for part in path.parts[:-1])
     if hit:
         return f"inside a credential directory ({sorted(hit)[0]})"
+    for pat in _AGENT_STATE_NAMES:
+        if fnmatch.fnmatch(name, pat):
+            return f"home credential or agent-state store by name ({pat})"
+    hit = _AGENT_STATE_DIRS.intersection(part.lower() for part in path.parts[:-1])
+    if hit:
+        return f"inside an agent-state directory ({sorted(hit)[0]})"
+    return None
+
+
+def _home_refusal(path: Path, homes: tuple[Path, ...]) -> Optional[str]:
+    """``path`` is, or sits under, a :data:`_HOME_CREDENTIAL_PATHS` entry of one of ``homes``."""
+    for home in homes:
+        try:
+            rel = path.relative_to(home).as_posix().lower()
+        except ValueError:
+            continue
+        for sub in _HOME_CREDENTIAL_PATHS:
+            if rel == sub or rel.startswith(sub + "/"):
+                return f"home credential or agent-state store (~/{sub})"
+    # The store's own real location: ``~/.claude`` -> ``~/agent-data`` refuses ``~/agent-data/x`` (Prism 3e95d4408089).
+    real = Path(os.path.realpath(path))
+    store_ids: dict[tuple[int, int], str] = {}
+    for home in homes:
+        for sub in _HOME_CREDENTIAL_PATHS:
+            store = Path(os.path.realpath(home / sub))
+            if real == store or store in real.parents:
+                return f"home credential or agent-state store (~/{sub})"
+            try:
+                st = os.stat(store)
+            except OSError:
+                continue
+            store_ids.setdefault((st.st_dev, st.st_ino), sub)
+    # The same store under another spelling realpath does not fold (case on APFS): match by file identity
+    # (Prism 4b069cb0eb00). Distinct directories on a case-sensitive volume have distinct inodes and still bundle.
+    for p in (real, *real.parents):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        sub = store_ids.get((st.st_dev, st.st_ino))
+        if sub is not None:
+            return f"home credential or agent-state store (~/{sub})"
     return None
 
 
@@ -261,7 +315,8 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
             item.update({k: v for k, v in first.items() if k not in ("origin", "path")}, duplicate_of=first["path"])
             continue
         seen[real] = item
-        refusal = (_name_refusal(expanded) or (_name_refusal(real) if real != expanded else None)
+        refusal = (_home_refusal(expanded, (home, home_real)) or _home_refusal(real, (home, home_real))
+                   or _name_refusal(expanded) or (_name_refusal(real) if real != expanded else None)
                    or _read_guard_refusal(expanded) or (_read_guard_refusal(real) if real != expanded else None))
         if refusal:
             item.update(status="refused", reason=refusal)

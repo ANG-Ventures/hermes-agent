@@ -73,9 +73,6 @@ _RELAY_CLASSES = frozenset(
 ERR_HEAD_MAX = 160
 _PENDING_MAX_AGE_S = 900.0
 
-# Head of the relay's pinned-sub refusal body (claude-pool ``_PIN_REFUSED_PREFIX``).
-PIN_REFUSED = "pinned sub unavailable: "
-
 # Ordered text table (§4.1). First match wins; each row is (class, needles).
 # Order matters where one message could match two rows: the relay's own
 # unreachable / capacity wording is checked before generic "rate limit".
@@ -433,13 +430,16 @@ def classify_text(text: Optional[str], *, http_status: Optional[int] = None,
     if cpa is not None:
         return cpa
     t = (text or "").lower()
-    for cls in ("quota_seat", "quota_model"):
-        # The relay's pinned-sub refusal names its own reason; a quota reason is
-        # that quota class, as the relay states it under v2 (claude-pool
-        # t_f03e39fc). A lane without v2 headers rendered "unclassified error"
-        # under a "provider overloaded" label (t_b163e2e6).
-        if PIN_REFUSED + cls + ";" in t:
-            return cls
+    # The relay's pinned-sub refusal names its own reason; a quota reason is
+    # that quota class, as the relay states it under v2 (claude-pool
+    # t_f03e39fc). A lane without v2 headers rendered "unclassified error"
+    # under a "provider overloaded" label (t_b163e2e6). Only a refusal at the
+    # START of the current message counts (pin_refusal_reason, t_d41de21a).
+    from agent.error_classifier import pin_refusal_reason
+
+    pin_why = pin_refusal_reason(text) if text else None
+    if pin_why in ("quota_seat", "quota_model"):
+        return pin_why
     for cls, needles in _TEXT_TABLE:
         if any(n in t for n in needles) or (cls == "quota_seat" and _model_cap(t)):
             return cls
@@ -505,6 +505,14 @@ def classify_trigger(*, text: Optional[str] = None,
     entry = bridge_code_entry(bridge_error_code(body, text))
     if entry:
         return entry.trigger_class, "relay_code"
+    if body and http_status in (None, 503):
+        # The pinned-sub quota refusal from the structured body, anchored at the
+        # start of the current message (pin_refusal_reason, t_d41de21a).
+        from agent.error_classifier import pin_refusal_reason
+
+        pin_why = pin_refusal_reason(body)
+        if pin_why in ("quota_seat", "quota_model"):
+            return pin_why, "text"
     cls = classify_text(text, http_status=http_status, exc_name=exc_name,
                         reason=reason)
     if (cls == "unclassified" and isinstance(floor, dict)
@@ -1706,6 +1714,16 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
         door = front_hop_cause(headers, body)
         if door is not None and "door_cause" not in row:
             row["door_cause"] = door
+        # t_d41de21a: the relay refused the pinned seat and said why (notice only, not a
+        # ledger column): the banner names that reason, not "provider overloaded".
+        from agent.error_classifier import pin_refusal_reason
+
+        pin_why = pin_refusal_reason(body)
+        if pin_why is None and not body and status == 503:
+            # Only with no structured body: the raw text, unwrapped to its current message.
+            pin_why = pin_refusal_reason(text)
+        if pin_why is not None and status in (None, 503) and "pin_refusal" not in row:
+            row["pin_refusal"] = pin_why
         elig = pool_eligible(headers)
         if elig is not None and "pool_eligible" not in row:
             row["pool_eligible"] = elig

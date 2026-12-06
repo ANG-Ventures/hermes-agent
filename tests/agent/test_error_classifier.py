@@ -62,6 +62,7 @@ class TestFailoverReason:
             "upstream_rate_limit", "pool_exhausted", "pool_stalled", "relay_draining",
             "relay_door_down",  # t_ee435256: lane door 503 (hop front), no relay behind the door
             "session_busy",  # t_5d79bfea: bridge 409 tui_busy (this session's turn still running)
+            "pin_refused",  # t_d41de21a: relay 503 "pinned sub unavailable: <why>"
             "overloaded", "server_error", "timeout", "stream_parse",
             "ssl_cert_verification",
             "decode_error",
