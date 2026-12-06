@@ -96,6 +96,9 @@ class PersistentState:
     # ``_begin_session_run_generation`` and is a live turn (t_d659b247: the turn-lease stale test
     # must read this, not currency, or a turn still flushing its reply is treated as a zombie).
     invalidated_run_generation: int = 0
+    # Highest generation a USER reset (/new, /reset, /resume) invalidated, recorded at its scope clear:
+    # a stopped turn's unread steer at or below it is dropped and counted, not held (PR-B, t_1eb0a176).
+    user_reset_generation: int = 0
     # Consecutive hygiene compression failures (the in-agent ladder is unreachable: hygiene builds
     # a FRESH AIAgent per run).  Reset on success; process-local, mirrored to the DB by run.py.
     # Monotonic run-generation counter (#28686). NEVER reset: clearing it would break stale-run detection.

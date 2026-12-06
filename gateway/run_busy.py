@@ -214,6 +214,32 @@ def leftover_steer_display_metadata(agent: Any, leftover: Optional[str]) -> dict
     return _drained_display_metadata(agent.__dict__, lock, leftover)
 
 
+def take_unread_person_steer(agent: Any) -> tuple:
+    """Take the agent's unread steer for /stop, a busy ``/queue run`` and /new (PR-B, t_1eb0a176). It
+    closes steering and drains under the steer lock (``_drain_pending_steer_and_close``): the stopped
+    agent then refuses further steers, so the surface queues the next message, and the next turn's
+    ``_open_steer`` reopens it. Returns ``(text, display_metadata, internal)``; text None when nothing
+    was buffered. A failure after the drain keeps the text as a person's, with no metadata."""
+    take = getattr(agent, "_drain_pending_steer_and_close", None)
+    if not callable(take):
+        take = getattr(agent, "_drain_pending_steer", None)
+    if not callable(take):
+        return None, {}, False
+    try:
+        text = take()
+    except Exception:
+        logger.warning("unread steer take failed; the agent keeps its buffer", exc_info=True)
+        return None, {}, False
+    if not isinstance(text, str) or not text.strip():
+        return None, {}, False
+    try:
+        meta = leftover_steer_display_metadata(agent, text)
+        return text, meta, leftover_steer_is_internal(agent, text)
+    except Exception:
+        logger.warning("unread steer provenance read failed; kept as a person's steer", exc_info=True)
+        return text, {}, False
+
+
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None) -> None:
     cleaned = (text or "").strip()
     if not cleaned:
