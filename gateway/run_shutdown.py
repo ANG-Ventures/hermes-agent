@@ -2691,6 +2691,7 @@ class GatewayShutdownMixin:
         try:
             _armed_ev = _run_seam("arm_shutdown_watchdog", arm_shutdown_watchdog)(
                 _remaining, done_event=_fresh, snapshot_fn=snapshot_fn, exit_code=1,
+                pre_exit=getattr(self, "_record_abandoned_turns_before_watchdog_exit", None),
             )
         except Exception:
             logger.warning(
@@ -2737,8 +2738,11 @@ class GatewayShutdownMixin:
             # of re-deriving a variant (#838 defect class).
             _watchdog_delay = _armed_watchdog_delay(self)
             self._armed_shutdown_deadline_s = _watchdog_delay
+            # pre_exit: the hard exit skips _finalize_shutdown_agents, so record the abandoned turns first
+            # (t_29caf852: 3 orphan turns on 12-04 20:03 when teardown wedged in cleanup_all_environments).
             _run_seam("arm_shutdown_watchdog", arm_shutdown_watchdog)(
                 _watchdog_delay, done_event=_watchdog_done, snapshot_fn=_snapshot_fn, exit_code=1,
+                pre_exit=getattr(self, "_record_abandoned_turns_before_watchdog_exit", None),
             )
         ctx.rearm_watchdog = lambda delay_s: GatewayRunner._rearm_shutdown_watchdog(self, ctx, delay_s, _snapshot_fn)
         try:

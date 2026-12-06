@@ -650,6 +650,8 @@ def arm_shutdown_watchdog(
     dump_path: Optional[Path] = None,
     name: str = "gateway-shutdown-watchdog",
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    pre_exit: Optional[Callable[[], None]] = None,
+    pre_exit_timeout: float = 3.0,
 ) -> Optional[threading.Event]:
     """Arm a daemon-thread hard-exit backstop for a wedged shutdown path.
 
@@ -681,6 +683,12 @@ def arm_shutdown_watchdog(
 
     The deliberate ``delay_s <= 0`` disable still returns the event: nothing
     was armed, but nothing was asked for either, so it is not a failure.
+
+    ``pre_exit`` runs on a daemon thread right before the hard exit, bounded by
+    ``pre_exit_timeout``: the gateway records the turns it is abandoning there
+    (12-04 20:03:01: a wedged teardown fired this watchdog before
+    ``_finalize_shutdown_agents``, leaving a cron turn and two subagent turns
+    with ``turn_api_calls`` and no ``turns`` row, t_29caf852).
     """
     done = done_event if done_event is not None else threading.Event()
     if loop is None:
@@ -717,6 +725,14 @@ def arm_shutdown_watchdog(
             )
         except Exception:
             pass
+
+        if pre_exit is not None:
+            with contextlib.suppress(Exception):
+                worker = threading.Thread(target=pre_exit, name=f"{name}-pre-exit", daemon=True)
+                worker.start()
+                worker.join(timeout=_coerce_float(pre_exit_timeout, 3.0))
+            if done.is_set():
+                return
 
         for stream in (sys.stdout, sys.stderr):
             with contextlib.suppress(Exception):

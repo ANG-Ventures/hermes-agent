@@ -129,6 +129,32 @@ def _cleanup_oneshot_runtime() -> None:
             pass
 
 
+def _oneshot_signal_exit(signum, _frame) -> None:
+    """SIGTERM/SIGHUP during ``hermes -z``: record the in-flight turn, then exit 128+signum.
+
+    The default disposition ended the process mid-turn with no ``on_session_end``, so Blackbox kept the
+    turn's ``turn_api_calls`` with no ``turns`` row (plutus 12-04 12:09, stopped by ``detached-run --stop``,
+    t_29caf852). Same provisional row the gateway writes for a turn it abandons at shutdown.
+    """
+    try:
+        from agent.turn_finalizer import emit_abandoned_session_ends
+        from hermes_cli.oneshot import live_agent
+
+        agents = [live_agent()]
+        for module, attr in (("tools.delegate_tool_registry", "live_subagent_agents"),
+                             ("agent.background_review", "fence_background_reviews_and_snapshot")):
+            try:
+                import importlib
+
+                agents.extend(getattr(importlib.import_module(module), attr)())
+            except Exception:
+                pass
+        emit_abandoned_session_ends([a for a in agents if a is not None], f"signal_{int(signum)}")
+    except Exception:
+        pass
+    _exit_after_oneshot(128 + int(signum))
+
+
 def _run_and_exit_oneshot(
     prompt: str,
     *,
@@ -140,6 +166,14 @@ def _run_and_exit_oneshot(
     resume: object = None,
     reasoning: object = None,
 ) -> None:
+    import signal as _signal
+
+    for _sig in (_signal.SIGTERM, getattr(_signal, "SIGHUP", None)):
+        if _sig is not None:
+            try:
+                _signal.signal(_sig, _oneshot_signal_exit)
+            except (ValueError, OSError):
+                pass
     try:
         from hermes_cli.oneshot import run_oneshot
 
