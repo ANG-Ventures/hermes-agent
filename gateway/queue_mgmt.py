@@ -565,13 +565,14 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         return 0
     released = len(users) + len(system)
     # Merged mode merges the set main merges: the plain person items. An absorbed wake keeps its own
-    # turn ahead of the merged one, as on main. A held leftover steer merges like any person item: the
-    # merged copy is prepared (merge_user_events).
+    # turn ahead of the plain people in every mode, as on main (independent read 2, P1-1: after a
+    # lift it sits in active, behind held people). A held leftover steer merges like any person item:
+    # the merged copy is prepared (merge_user_events).
+    absorbed = [e for e in users if is_system_event(runner, e)]
     plain = [e for e in users if not is_system_event(runner, e)]
     merged = release_mode(runner) == "merged" and len(plain) > 1
     people = list(users)
-    if merged:
-        users = [e for e in users if is_system_event(runner, e)] + [merge_user_events(plain)]
+    users = absorbed + ([merge_user_events(plain)] if merged else plain)
     marked = [e for e in users if not is_system_event(runner, e)]
     for e in marked:
         try:

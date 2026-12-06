@@ -484,6 +484,36 @@ async def test_d_lifting_stop_resumes_an_absorbed_wake_as_on_main():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode,people,want", [
+    ("merged", ["P2"], ["P2"]),
+    ("per_item", ["P2"], ["P2"]),
+    ("merged", ["P2", "P3"], ["P2\n\nP3"]),
+    ("per_item", ["P2", "P3"], ["P2", "P3"]),
+])
+async def test_d_lift_then_turn_end_release_runs_the_absorbed_wake_before_the_held_people(mode, people, want):
+    """Independent read 2, P1-1: /stop holds [absorbed wake, people, plain wake]; a human message lifts
+    it (the absorbed wake goes back to active); that turn ends and releases held. As on main, the
+    absorbed wake (the person's earlier text) comes out ahead of the held people in every release
+    mode and for any number of them; the plain wake goes behind them (the owner's ruling)."""
+    from tests.gateway.test_interrupt_keeps_parked_internal_wake import _event, _gateway
+    from tests.gateway.test_stop_resume_nonstop_race import _paused
+    adapter, runner, source, key = _gateway()
+    runner._queue_release_mode = mode
+    runner._is_goal_continuation_event = lambda e: False
+    absorbed = _event(source, "[wake] w\n\nT1", internal=True)
+    absorbed._absorbed_person_input = True
+    plain_wake = _event(source, "plain wake", internal=True)
+    held_people = [_event(source, p, internal=False) for p in people]
+    assert qm.rewrite_active(runner, key, adapter, [absorbed, *held_people, plain_wake])
+    state = _paused(runner, key)                     # /stop: paused first, then everything is held
+    qm.hold_user_items(runner, key, adapter)
+    assert await qm.gate_stopped_event(runner, key, _event(source, "H", internal=False), adapter) is False
+    state.conversation.automatic_turns_paused = False
+    assert qm.release_on_turn_end(runner, key, adapter) == len(people) + 2
+    assert [e.text for e in qm.active_items(runner, key, adapter)] == [absorbed.text, *want, "plain wake"]
+
+
+@pytest.mark.asyncio
 async def test_e_held_steer_keeps_its_as_is_marker_across_the_restart_loader(rig, monkeypatch):
     """(E) A leftover the drain inserted and a /stop then held: its spool record carries the as-is
     marker and the real boot loader restores it, so after a restart it still runs with its text
