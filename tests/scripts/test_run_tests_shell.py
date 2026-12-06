@@ -29,3 +29,25 @@ def test_shell_runner_executes_tests_and_propagates_failure(tmp_path):
     assert marker.read_text(encoding="utf-8") == "executed", result.stdout + result.stderr
     assert result.returncode != 0, result.stdout + result.stderr
     assert "runner failure propagation canary" in result.stdout + result.stderr
+
+
+@pytest.mark.platforms("posix")
+def test_shell_runner_keeps_the_uv_link_mode_setup_pm_chose(tmp_path):
+    # setup-pm sets UV_LINK_MODE=hardlink on ZFS runners; the hermetic env -i
+    # dropped it, so tests that build uv environments cloned and hit EAGAIN
+    # (main run 47665260228, test_pm_builder_ignores_ambient_uv_configuration).
+    case = tmp_path / "test_runner_link_mode.py"
+    case.write_text(
+        "import os\n"
+        "def test_link_mode():\n"
+        "    assert os.environ.get('UV_LINK_MODE') == 'hardlink', os.environ.get('UV_LINK_MODE')\n",
+        encoding="utf-8",
+    )
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=180,
+        env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0",
+             "UV_LINK_MODE": "hardlink"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

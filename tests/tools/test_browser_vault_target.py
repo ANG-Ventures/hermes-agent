@@ -4,6 +4,9 @@ Only synthetic address data is used. The CDP supervisor and JavaScript execute
 against real disposable Chromium pages; the CLI boundary uses that driver's page.
 """
 import json
+import threading
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,10 +15,43 @@ from tools import browser_tool as bt, browser_vault_tool as vault
 from tools.browser_supervisor import CDPSupervisor, SUPERVISOR_REGISTRY
 
 
+def devtools_endpoint(profile, browser, timeout=15.0):
+    """(port, ws_path) from Chromium's DevToolsActivePort, once it exists.
+
+    Chromium writes the file from its DevTools handler thread after the HTTP
+    port binds, unordered with the pipe Playwright's launch waits for, so pages
+    can already load while it is absent (main run 47665260228). Wait for it;
+    on timeout say whether the browser is still up. Chromium's own stderr
+    ("DevTools listening on ..." or "Cannot start http server for devtools")
+    reaches the captured stderr through DEBUG=pw:browser in the fixture.
+    """
+    path = Path(profile) / "DevToolsActivePort"
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            lines = path.read_text().splitlines()
+        except FileNotFoundError:
+            lines = []
+        if len(lines) >= 2 and lines[0].isdigit() and lines[1].startswith("/devtools/browser/"):
+            return lines[0], lines[1]
+        if time.monotonic() >= deadline:
+            listing = sorted(p.name for p in Path(profile).iterdir()) if Path(profile).is_dir() else None
+            raise AssertionError(
+                f"Chromium wrote no {path} within {timeout}s: "
+                f"browser connected={browser.is_connected()} version={browser.version!r} "
+                f"contents={lines!r} profile dir={listing!r}; Chromium stderr is under "
+                f"'Captured stderr setup'")
+        time.sleep(0.02)
+
+
 @pytest.fixture(params=["fixture-task", "fixture-task::local"])
 def pages(monkeypatch, request):
     sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+    # The Playwright driver forwards Chromium's stderr to its own (pytest-captured)
+    # stderr under this namespace; it reads DEBUG once, when it starts.
+    monkeypatch.setenv("DEBUG", "pw:browser")
     with sync_playwright() as pw:
+        monkeypatch.delenv("DEBUG")
         browser = pw.chromium.launch(args=["--remote-debugging-port=0", "--enable-automation"])
         context = browser.new_context()
         context.route("https://*.example.test/**", lambda route: route.fulfill(
@@ -28,9 +64,8 @@ def pages(monkeypatch, request):
         endpoint = browser.new_browser_cdp_session().send("Browser.getBrowserCommandLine")
         # Playwright's pipe launch does not expose its chosen port. Obtain the
         # endpoint through DevToolsActivePort in its isolated user-data directory.
-        from pathlib import Path
         profile = next(a.split("=", 1)[1] for a in endpoint["arguments"] if a.startswith("--user-data-dir="))
-        port, ws_path = (Path(profile) / "DevToolsActivePort").read_text().splitlines()[:2]
+        port, ws_path = devtools_endpoint(profile, browser)
         sup = CDPSupervisor("fixture-task", f"ws://127.0.0.1:{port}{ws_path}")
         sup.start()
         monkeypatch.setattr(bt, "_is_camofox_mode", lambda: False)
@@ -62,6 +97,24 @@ def pages(monkeypatch, request):
 
 def fill():
     return json.loads(vault.browser_vault_fill("fixture-address", task_id="fixture-task"))
+
+
+def test_devtools_endpoint_waits_for_a_port_file_written_after_launch(tmp_path):
+    # Main run 47665260228: the fixture read DevToolsActivePort before Chromium wrote it.
+    browser = SimpleNamespace(is_connected=lambda: True, version="fixture")
+    writer = threading.Timer(0.3, (tmp_path / "DevToolsActivePort").write_text,
+                             args=("4242\n/devtools/browser/fixture-guid",))
+    writer.start()
+    try:
+        assert devtools_endpoint(tmp_path, browser, timeout=10) == ("4242", "/devtools/browser/fixture-guid")
+    finally:
+        writer.join()
+
+
+def test_devtools_endpoint_reports_the_browser_state_when_the_file_never_comes(tmp_path):
+    browser = SimpleNamespace(is_connected=lambda: False, version="fixture")
+    with pytest.raises(AssertionError, match=r"connected=False .*Captured stderr setup"):
+        devtools_endpoint(tmp_path, browser, timeout=0.1)
 
 
 def test_unsupported_backend_cannot_reuse_builtin_session(pages, monkeypatch):

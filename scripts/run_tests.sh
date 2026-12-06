@@ -158,11 +158,15 @@ _pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
 # downloads, channel reads) need the host's pointer to verify TLS.
 # Keep this an explicit allowlist (no HERMES_TEST_* glob) so the "no
 # credential can leak" property stays auditable at a glance.
+# UV_LINK_MODE only says how uv links cache files into an environment (PM forwards
+# it, pm/index_config.py). setup-pm sets it to hardlink on ZFS runners, where uv's
+# default clone of a just-written file fails EAGAIN (os error 11); dropping it here
+# put every test that builds a uv environment back on clone (main run 47665260228).
 TEST_ENV=()
 for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_WORKERS_FORCE \
   HERMES_TEST_PATHS \
   HERMES_TEST_FILE_TIMEOUT HERMES_TEST_FILE_RETRIES HERMES_TEST_SLICE CI_TEST_IDLE_TIMEOUT \
-  SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
+  SSL_CERT_FILE SSL_CERT_DIR UV_LINK_MODE HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
   HERMES_E2E_WINDOWS_INSTALL HERMES_E2E_MACHINE_ROOT HERMES_E2E_PROFILES_ROOT HERMES_E2E_ARTIFACTS \
   PLACEMENT_CANONICAL PLACEMENT_CANONICAL_REF PLACEMENT_CANONICAL_SKIP; do
   if [ -n "${!_test_var:-}" ]; then
