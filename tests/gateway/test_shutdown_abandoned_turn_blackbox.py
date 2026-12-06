@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -494,6 +495,35 @@ def test_shutdown_watchdog_hard_exit_records_in_flight_turns(ledger, monkeypatch
     assert _orphan_ids(ledger) == []
     assert _row(ledger, cron_tid, "interrupted")[0] == 1
     assert _row(ledger, sub_tid, "interrupted")[0] == 1
+
+
+def test_shutdown_that_finishes_during_pre_exit_is_logged_as_not_forced(monkeypatch, caplog):
+    """The stop path finished while the watchdog's pre_exit recorded: no hard exit, and
+    the log says so instead of leaving a lone "forcing process exit" line."""
+    import logging
+
+    from gateway import shutdown_watchdog as wd
+
+    exited = threading.Event()
+    monkeypatch.setattr(wd, "_hard_exit", lambda code: exited.set())
+    monkeypatch.setattr(wd, "_mark_exited_quietly", lambda *a, **k: None)
+    monkeypatch.setattr(wd, "_write_watchdog_dump", lambda *a, **k: None)
+    done = threading.Event()
+    recorded = threading.Event()
+
+    def pre_exit():
+        done.set()  # shutdown completes while the record runs
+        recorded.set()
+
+    caplog.set_level(logging.WARNING, logger=wd.logger.name)
+    assert wd.arm_shutdown_watchdog(0.05, done_event=done, pre_exit=pre_exit, pre_exit_timeout=3.0) is done
+    assert recorded.wait(10.0)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and "NOT forced" not in caplog.text:
+        time.sleep(0.05)
+    assert not exited.is_set()
+    assert "process exit NOT forced" in caplog.text
+    assert "recording abandoned turns (up to 3.0s), then forcing process exit" in caplog.text
 
 
 def test_every_shutdown_watchdog_arm_site_passes_the_pre_exit_recorder():

@@ -716,13 +716,23 @@ def arm_shutdown_watchdog(
         target = dump_path if dump_path is not None else get_shutdown_watchdog_dump_path()
         _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot, loop=loop)
 
+        pre_exit_wait = _coerce_float(pre_exit_timeout, 3.0)
         try:
-            logger.critical(
-                "Shutdown watchdog fired after %.0fs — forcing process exit "
-                "(asyncio drain path appears wedged; see %s)",
-                delay,
-                target,
-            )
+            if pre_exit is None:
+                logger.critical(
+                    "Shutdown watchdog fired after %.0fs — forcing process exit "
+                    "(asyncio drain path appears wedged; see %s)",
+                    delay,
+                    target,
+                )
+            else:
+                logger.critical(
+                    "Shutdown watchdog fired after %.0fs — recording abandoned turns (up to %.1fs), "
+                    "then forcing process exit (asyncio drain path appears wedged; see %s)",
+                    delay,
+                    pre_exit_wait,
+                    target,
+                )
         except Exception:
             pass
 
@@ -730,8 +740,13 @@ def arm_shutdown_watchdog(
             with contextlib.suppress(Exception):
                 worker = threading.Thread(target=pre_exit, name=f"{name}-pre-exit", daemon=True)
                 worker.start()
-                worker.join(timeout=_coerce_float(pre_exit_timeout, 3.0))
+                worker.join(timeout=pre_exit_wait)
             if done.is_set():
+                with contextlib.suppress(Exception):
+                    logger.warning(
+                        "Shutdown watchdog: shutdown finished during the abandoned-turn record; "
+                        "process exit NOT forced by the watchdog"
+                    )
                 return
 
         for stream in (sys.stdout, sys.stderr):

@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 TID = "20261204_120902_e5cb39:0762d427-67d5-4df7-8eaa-e59de5ca6ed0:62877a5f"
 
-_CHILD = textwrap.dedent(
+_CHILD_HEAD = textwrap.dedent(
     """
     import os, signal, sys, threading, time
     from types import SimpleNamespace
@@ -33,6 +34,10 @@ _CHILD = textwrap.dedent(
     import hermes_cli.main as cli_main
     import hermes_cli.oneshot as oneshot
 
+    import hermes_cli.cron as cli_cron
+    import tools.delegate_tool_registry as registry
+
+    cli_cron._abandon_record_wait_secs = lambda: 2.0  # read by the one-shot handler at install time
     blackbox._config = lambda: {"enabled": True, "alerts_enabled": False,
                                 "record_subagents": True, "retention_days": 3650}
     store._connect().close()
@@ -53,14 +58,32 @@ _CHILD = textwrap.dedent(
         sub_key=None, attribution="wire", http_status=200, relay_synthetic=False, route_id=None,
     )
 
-    def run_oneshot(*a, **k):
-        # A turn in flight: the agent is published, then the stop arrives.
+    def publish_live_agent():
         oneshot._LIVE_AGENT = SimpleNamespace(
             session_id=tid.split(":")[0], _current_turn_id=tid, _current_task_id=tid.split(":")[1],
             model="claude-fable-5-2", platform="cli", provider="claude-alr", context_compressor=None,
             _blackbox_turn_calls=(tid, []), _session_messages=None, _chat_id=None,
             _active_children=[], _active_children_lock=threading.Lock(),
         )
+
+    scenario = sys.argv[2]
+    if scenario == "repeat":
+        # A second signal lands while the record holds blackbox._provisional_lock.
+        real_usage = store.ledger_turn_usage
+
+        def ledger_turn_usage(turn_id):
+            os.kill(os.getpid(), signal.SIGHUP)
+            time.sleep(0.5)
+            return real_usage(turn_id)
+
+        store.ledger_turn_usage = ledger_turn_usage
+
+    def run_oneshot(*a, **k):
+        # A turn in flight: the agent is published, then the stop arrives.
+        publish_live_agent()
+        if scenario == "lock":
+            # Main thread interrupted inside delegate registration (holds _active_subagents_lock).
+            registry._active_subagents_lock.acquire()
         os.kill(os.getpid(), signal.SIGTERM)
         time.sleep(30)
         return 0
@@ -71,16 +94,48 @@ _CHILD = textwrap.dedent(
 )
 
 
-@pytest.mark.skipif(not hasattr(signal, "SIGTERM") or os.name != "posix", reason="POSIX signals")
-def test_sigterm_mid_turn_writes_an_interrupted_turns_row(tmp_path):
+def _run_child(tmp_path, scenario):
     env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": str(REPO)}
     env.pop("PYTEST_CURRENT_TEST", None)
-    proc = subprocess.run([sys.executable, "-c", _CHILD, TID], cwd=REPO, env=env,
-                          capture_output=True, text=True, timeout=60)
-    assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, proc.stderr[-2000:])
+    started = time.monotonic()
+    try:
+        proc = subprocess.run([sys.executable, "-c", _CHILD_HEAD, TID, scenario], cwd=REPO, env=env,
+                              capture_output=True, text=True, timeout=25)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"hermes -z hung after the signal ({scenario})")
+    return proc, time.monotonic() - started
 
+
+def _turns_row(tmp_path):
     db = tmp_path / "blackbox" / "turns.db"
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM turn_api_calls WHERE turn_id = ?", (TID,)).fetchone()[0] == 1
-        row = conn.execute("SELECT interrupted FROM turns WHERE turn_id = ?", (TID,)).fetchone()
-    assert row == (1,)
+        return conn.execute("SELECT interrupted FROM turns WHERE turn_id = ?", (TID,)).fetchone()
+
+
+posix_only = pytest.mark.skipif(not hasattr(signal, "SIGHUP") or os.name != "posix", reason="POSIX signals")
+
+
+@posix_only
+def test_sigterm_mid_turn_writes_an_interrupted_turns_row(tmp_path):
+    proc, _ = _run_child(tmp_path, "plain")
+    assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, proc.stderr[-2000:])
+    assert _turns_row(tmp_path) == (1,)
+
+
+@posix_only
+def test_second_signal_during_the_record_neither_hangs_nor_records_twice(tmp_path):
+    # Before the fired-once guard + helper thread, the nested handler waited on the
+    # _provisional_lock its own outer frame held, and the process hung until SIGKILL.
+    proc, _ = _run_child(tmp_path, "repeat")
+    assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, proc.stderr[-2000:])
+    assert _turns_row(tmp_path) == (1,)
+
+
+@posix_only
+def test_signal_while_main_thread_holds_a_record_lock_exits_within_the_bound(tmp_path):
+    # The record waits on _active_subagents_lock the interrupted main thread holds: the
+    # handler must still exit after the bounded join (2 s in the child), not deadlock.
+    proc, elapsed = _run_child(tmp_path, "lock")
+    assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, proc.stderr[-2000:])
+    assert elapsed < 20, elapsed
