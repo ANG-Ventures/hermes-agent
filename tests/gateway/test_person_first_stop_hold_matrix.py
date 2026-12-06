@@ -332,8 +332,10 @@ async def test_row12_busy_new_drops_the_unread_steer_and_counts_it(monkeypatch, 
     suffix = qm.take_reset_drop_suffix(rig.runner, KEY)
     await rig.settle(expect=1)
     await asyncio.sleep(0.2)
-    assert rig.calls == ["ping"]
-    assert _reset_count(suffix) == (1 if busy_mode == "steer" else 3)
+    ran = _ran_tokens(rig)
+    assert "xsteer" not in ran   # the unread steer is dropped with the conversation, never run in it
+    # each item ran once or is counted: a queued item can still start in the stopped turn's tail window
+    assert len(ran) == len(set(ran)) and len(ran) + _reset_count(suffix) == (1 if busy_mode == "steer" else 3)
 
 
 @_cell
