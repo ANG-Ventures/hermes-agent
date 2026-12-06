@@ -766,6 +766,46 @@ async def test_fix4_a_control_failed_photo_at_the_cap_replaces_a_wake_head_as_on
     assert await _run(runner, adapter, {"final_response": "ok"}) == ["photo caption"]
 
 
+# ------------------------------------------------------------------ after fix 3: residual (b), yuanbao recall
+
+@pytest.mark.asyncio
+async def test_fix4_b_yuanbao_recall_notice_queues_behind_a_leftover_steer(rig):
+    """Residual (b): during P1's turn X is in the slot, where main's slot holds W. The yuanbao recall
+    notice used to overwrite the slot outright and destroy X. It now queues behind X; X runs once."""
+    from gateway.platforms.yuanbao import RecallGuardMiddleware
+    runner, adapter, agent, *_ = rig
+    adapter.gateway_runner = runner
+    adapter.build_source, adapter.name = (lambda **_kw: _source()), "yuanbao"
+    adapter._active_sessions, adapter._processing_msg_texts = {}, {}
+    runner._queue_or_replace_pending_event(SK, _text("P1", "p1"))
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
+    x = agent.steered[-1]
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    event, _ = await runner._run_agent_drain_pending({"final_response": "ok", "pending_steer": x},
+                                                     adapter, _source(), SK)
+    assert event.text == "P1" and qm.claim_inflight(runner, SK, event)
+    assert getattr(adapter._pending_messages[SK], "_leftover_steer", False)
+    RecallGuardMiddleware._interrupt_for_recall(adapter, SK, "p1", "", "u1")
+    order = await _run(runner, adapter, {"final_response": "ok"})
+    recall = [o for o in order if "MESSAGE RECALLED" in o]
+    assert order[0] == x and order.count(x) == 1 and len(recall) == 1, order
+
+
+@pytest.mark.asyncio
+async def test_fix4_b_control_yuanbao_recall_notice_replaces_a_wake_head_as_on_main(rig):
+    """Control: with the wake W in the slot the recall notice overwrites it, as on main."""
+    from gateway.platforms.yuanbao import RecallGuardMiddleware
+    runner, adapter, *_ = rig
+    adapter.gateway_runner = runner
+    adapter.build_source, adapter.name = (lambda **_kw: _source()), "yuanbao"
+    adapter._active_sessions, adapter._processing_msg_texts = {}, {}
+    runner._queue_or_replace_pending_event(SK, _wake("w"))
+    RecallGuardMiddleware._interrupt_for_recall(adapter, SK, "p1", "", "u1")
+    head = adapter._pending_messages[SK]
+    assert head.internal and "MESSAGE RECALLED" in head.text and runner._queue_depth(SK, adapter=adapter) == 1
+
+
 # ------------------------------------------------------------------ read 3 P3-1 (Prism a6bc3fea1be4)
 
 @pytest.mark.asyncio
