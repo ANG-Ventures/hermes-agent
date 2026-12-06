@@ -266,11 +266,15 @@ def test_build_api_kwargs_codex(monkeypatch):
         ]
     )
 
+    from agent.transports.codex import _CODEX_INSTRUCTIONS_STUB
+
     assert kwargs["model"] == "gpt-5-codex"
-    assert kwargs["instructions"] == "You are Hermes."
+    # chatgpt.com codex backend: the system prompt rides input[0] as a developer message (t_cc446f44)
+    assert kwargs["instructions"] == _CODEX_INSTRUCTIONS_STUB
     assert kwargs["store"] is False
     assert isinstance(kwargs["input"], list)
-    assert kwargs["input"][0]["role"] == "user"
+    assert kwargs["input"][0] == {"role": "developer", "content": [{"type": "input_text", "text": "You are Hermes."}]}
+    assert kwargs["input"][1]["role"] == "user"
     assert kwargs["tools"][0]["type"] == "function"
     assert kwargs["tools"][0]["name"] == "terminal"
     assert kwargs["tools"][0]["strict"] is False

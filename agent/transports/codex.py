@@ -276,6 +276,28 @@ def _alias_wire_tools(
 _UNPROJECTABLE_DISABLE_WARNED: set[str] = set()
 # request_overrides is static config: warn about a dropped prompt_cache_options once, not every turn.
 _PROMPT_CACHE_OPTIONS_DROP_WARNED = False
+# ``instructions`` on the ChatGPT Codex backend once the system prompt rides input[0] (t_cc446f44).
+_CODEX_INSTRUCTIONS_STUB = "Follow the developer message."
+
+
+def responses_system_prompt(kwargs: Any) -> Any:
+    """System prompt as sent in a Responses request: ``instructions``, or the leading developer
+    item's text when ``instructions`` is the Codex stub (``build_kwargs``, t_cc446f44)."""
+    instructions = kwargs.get("instructions") if isinstance(kwargs, dict) else None
+    if instructions != _CODEX_INSTRUCTIONS_STUB:
+        return instructions
+    items = kwargs.get("input")
+    first = items[0] if isinstance(items, list) and items else None
+    if not (isinstance(first, dict) and first.get("role") == "developer"):
+        return instructions
+    content = first.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    return instructions
 
 
 def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
@@ -723,6 +745,27 @@ class ResponsesApiTransport(ProviderTransport):
             ),
             "store": False,
         }
+        _override_extra_body = request_overrides.get("extra_body")
+        _prompt_overridden = any(
+            field in request_overrides
+            or (isinstance(_override_extra_body, dict) and field in _override_extra_body)
+            for field in ("input", "instructions")
+        )
+        if (
+            is_codex_backend
+            and not _prompt_overridden  # a caller that sets either field owns the wire shape
+            and not (kwargs["input"] and kwargs["input"][0].get("type") == "compaction")
+        ):
+            # gpt-6.2 on the ChatGPT Codex backend does not cache ``instructions`` as part of the prefix:
+            # every tool-loop call re-read the whole system prompt uncached (openai-codex <5m pairs read
+            # 76% of the prefix vs cliproxy's 99.7% on the same model, t_cc446f44). Send the system prompt
+            # as the leading developer message, as cliproxy does, and keep a constant neutral stub. A
+            # native-compaction checkpoint (opt-in, off fleet-wide) keeps its old shape.
+            kwargs["input"] = [
+                {"role": "developer", "content": [{"type": "input_text", "text": instructions}]},
+                *kwargs["input"],
+            ]
+            kwargs["instructions"] = _CODEX_INSTRUCTIONS_STUB
         # ``tools`` MUST be omitted when empty: the openai SDK iterates it without a None guard.
         if response_tools:
             kwargs["tools"] = response_tools

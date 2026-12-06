@@ -45,8 +45,10 @@ def _parent_turn_identity() -> Dict[str, str]:
 def _system_prompt(messages: Any, kwargs: Dict[str, Any]) -> str:
     if isinstance(kwargs.get("system"), str):  # Anthropic
         return kwargs["system"]
-    if isinstance(kwargs.get("instructions"), str):  # Responses
-        return kwargs["instructions"]
+    if isinstance(kwargs.get("instructions"), str):  # Responses (Codex: the developer item, not the stub)
+        from agent.transports.codex import responses_system_prompt
+
+        return responses_system_prompt(kwargs)
     if isinstance(messages, list) and messages and isinstance(messages[0], dict):
         first = messages[0]
         if first.get("role") == "system" and isinstance(first.get("content"), str):
