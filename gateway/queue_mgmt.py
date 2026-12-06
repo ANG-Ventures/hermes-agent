@@ -83,7 +83,7 @@ def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any
     if not key or event is None or getattr(event, "internal", False):
         return
     conversation = runner._session_state(key).conversation
-    if conversation.steer_place_recorded:
+    if getattr(conversation, "steer_place_recorded", False):   # stand-in states predate the field
         return
     conversation.steer_place_recorded = True
     for e in list(held_list(runner, key) or ()) + active_items(runner, key, adapter):

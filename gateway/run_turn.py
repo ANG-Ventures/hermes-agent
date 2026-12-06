@@ -4603,7 +4603,8 @@ class GatewayTurnMixin:
         logger.debug("Processing pending message: '%s...'", pending[:40])
         from gateway import queue_mgmt
         # The eventless leftover marked in flight (G5): claimed right before it runs, as an event is.
-        _leftover = turn_ctx.leftover_steer
+        # Tolerant read: callers and tests also pass a plain namespace that predates this field.
+        _leftover = getattr(turn_ctx, "leftover_steer", None)
         if pending_event is not None or _leftover is None or pending != _leftover.text:
             _leftover = None
 
