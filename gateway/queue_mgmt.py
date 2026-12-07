@@ -748,7 +748,7 @@ def take_reset_drop_suffix(runner: Any, key: str) -> str:
 
 def end_reset_note(runner: Any, key: str) -> None:
     """A /new or /reset ended (PR-B F4): clear its reset-pending flag and drop count, so a failed reset cannot
-    carry them into the next reset's note. A count still set means the reply never went: logged at WARNING.
+    carry them into the note of the next reset. A count still set means the reply did not go out: logged at WARNING.
     A no-op after the reply took its suffix. Never raises."""
     try:
         runner.__dict__.get("_queue_reset_pending", set()).discard(key)
