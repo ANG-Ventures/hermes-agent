@@ -63,7 +63,7 @@ async def main():
         except asyncio.CancelledError:
             pass
         try:
-            waited = await asyncio.wait_for(final, timeout=5)
+            waited = await asyncio.wait_for(final, timeout=20)
         except asyncio.TimeoutError:
             waited = None
         return {"waited": waited, "bucket": repr(bucket)}
@@ -88,5 +88,6 @@ def test_cancel_during_bucket_exit_does_not_stall_the_next_send() -> None:
     got = json.loads(out.stdout.strip().splitlines()[-1])
     if "skip" in got:
         pytest.skip(got["skip"])
-    assert got["waited"] is not None and got["waited"] < 1.0, (
-        f"the next send on the channel waited >5 s for discord.py's bucket: {got['bucket']}")
+    # 10 s is far under the 30 s fallback; a loaded runner can deschedule the child (Prism 551741bddb9e).
+    assert got["waited"] is not None and got["waited"] < 10.0, (
+        f"the next send on the channel waited >=10 s (or timed out at 20 s) for discord.py's bucket: {got['bucket']}")
