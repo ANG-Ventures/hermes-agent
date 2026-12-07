@@ -1838,6 +1838,7 @@ class GoalManager:
         self._state.paused_reason = None
         self._state.resumed_at = time.time()
         self._state.clear_wait()   # resuming starts fresh
+        self._state.announced_park = None
         if reset_budget:
             self._state.turns_used = 0
         return self._save()
@@ -2099,17 +2100,29 @@ class GoalManager:
         return _decision("active", False, None, "waiting", reason,
                          self._announce_park(state, f"⏳ Goal parked — waiting on {tgt}: {reason}"))
 
+    @staticmethod
+    def _park_key(state: GoalState) -> str:
+        """The park's identity: the reason with digits folded (a re-park that only moved a duration or
+        a count is the same park; a different reason is a new park), plus the exact pid/session it
+        waits on, so a new process to wait on is a new park."""
+        what = state.waiting_reason or "timer"
+        target = state.waiting_on_session or (str(state.waiting_on_pid) if state.waiting_on_pid else "")
+        return " ".join(re.sub(r"\d+", "N", what).lower().split()) + (f" @{target}" if target else "")
+
     def _announce_park(self, state: GoalState, message: str) -> str:
-        """``message`` the first time this park is seen, else "": one chat line per park. The key is
-        the park reason with digits folded, so a re-park that only moved a duration or a count is
-        the same park; a different reason is a new park."""
-        what = state.waiting_reason or ("session" if state.waiting_on_session else "pid" if state.waiting_on_pid else "timer")
-        key = " ".join(re.sub(r"\d+", "N", what).lower().split())
+        """``message`` the first time this park is seen, else "": one chat line per park."""
+        key = self._park_key(state)
         if key == state.announced_park:
             return ""
         state.announced_park = key
         self._save()
         return message
+
+    def note_park_announced(self) -> None:
+        """The caller already told the chat about the current park (the ``/goal wait`` reply)."""
+        if self._state is not None:
+            self._state.announced_park = self._park_key(self._state)
+            self._save()
 
     def _apply_wait_directive(self, wait_directive: Dict[str, Any], reason: str, *, active_delegations: int = 0) -> Optional[Dict[str, Any]]:
         """Judge said WAIT: set the barrier and park. The counted turn stands (the judge ran) but no

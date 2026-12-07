@@ -129,3 +129,46 @@ def test_park_after_the_goal_continued_is_a_new_park(hermes_home):
         cont = mgr.evaluate_after_turn("folded the readers")
     assert cont["message"].startswith("↻ Continuing toward goal")
     assert _judge_park(mgr, 900, "readers deleg_x")["message"].startswith("⏳ Goal parked")
+
+
+@pytest.fixture
+def live_pids():
+    import subprocess
+
+    procs = [subprocess.Popen(["sleep", "60"]) for _ in range(2)]
+    yield [p.pid for p in procs]
+    for p in procs:
+        p.kill()
+        p.wait()
+
+
+def test_manual_goal_wait_reply_is_the_one_line(hermes_home, live_pids):
+    """`/goal wait <pid>` replies "⏳ Goal parked on pid ..."; the turn after it posts nothing."""
+    from hermes_cli.goal_command import _wait as goal_wait_command
+
+    mgr = _new_goal("park-manual-wait")
+    reply = goal_wait_command(mgr, f"{live_pids[0]} CI")
+    assert reply.output.startswith("⏳ Goal parked on pid")
+    assert _parked_turn(mgr)["message"] == ""
+
+
+def test_new_pid_same_reason_is_a_new_park(hermes_home, live_pids):
+    """A judge park on a different process is a new park even when the reason folds the same."""
+    from hermes_cli import goals
+
+    mgr = _new_goal("park-new-pid")
+    a, b = live_pids
+    with patch.object(goals, "judge_goal", return_value=("wait", f"CI watcher pid {a}", False, {"pid": a}, False)):
+        assert mgr.evaluate_after_turn("started CI")["message"].startswith("⏳ Goal parked")
+    mgr.stop_waiting()
+    with patch.object(goals, "judge_goal", return_value=("wait", f"CI watcher pid {b}", False, {"pid": b}, False)):
+        assert mgr.evaluate_after_turn("restarted CI")["message"].startswith("⏳ Goal parked")
+    assert _parked_turn(mgr)["message"] == ""
+
+
+def test_park_after_resume_is_a_new_park(hermes_home):
+    mgr = _new_goal("park-after-resume")
+    assert _judge_park(mgr, 900, "readers deleg_x")["message"]
+    mgr.pause("operator pause")
+    mgr.resume()
+    assert _judge_park(mgr, 900, "readers deleg_x")["message"].startswith("⏳ Goal parked")
