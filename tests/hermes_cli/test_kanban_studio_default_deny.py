@@ -699,3 +699,110 @@ def test_every_path_onto_the_studio_for_a_gap_ends_at_the_gated_override(operato
             with pytest.raises(ksa.OverrideRefused, match="--elsewhere is required"):
                 ksa.override(conn, tid, cap, "the toolchain is only on the studio", actor="apollo")
     assert spawned == [], spawned
+
+
+# -- 8. an ended hold clears its held:<card> page (t_3c3b1975) ---------------------------------------------------
+
+class _ClearPager:
+    """open_keys/held_keys/clear_many/page as EpisodePager has them: a delivered page is open, a held one is not."""
+
+    def __init__(self, open_=(), held=()):
+        self.open, self.held, self.sent = set(open_), set(held), []
+
+    def page(self, key, text):
+        self.open.add(key)
+        return "paged"
+
+    def open_keys(self):
+        return sorted(self.open)
+
+    def held_keys(self):
+        return sorted(self.held)
+
+    def clear_many(self, keys, render_resolved=None):
+        gone = sorted(set(keys) & (self.open | self.held))
+        if gone and render_resolved is not None:
+            self.sent.append(render_resolved(gone))
+        self.open -= set(gone)
+        self.held -= set(gone)
+        return gone
+
+
+_HOLD = "studio_default_deny:studio-state (declared: x; no pool host has it)"
+
+
+def _held_for_an_hour(conn, tid, pager):
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "allocation_wait", {"code": "studio_default_deny:studio-state",
+                                                        "reason": _HOLD})
+    ksa.notify_holds(conn, {tid: _HOLD}, pager_factory=lambda: pager)
+    t0 = conn.execute("SELECT created_at FROM task_events WHERE task_id=? AND kind='mechanical_wake'",
+                      (tid,)).fetchone()[0]
+    ksa.notify_holds(conn, {tid: _HOLD}, now=t0 + 3600, pager_factory=lambda: pager)
+    assert pager.open_keys() == [f"held:{tid}"]
+
+
+@pytest.mark.parametrize("end", ["claimed", "completed", "archived", "cleared"])
+def test_ended_hold_clears_its_page(kanban_home, end):
+    pager = _ClearPager()
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        _held_for_an_hour(conn, tid, pager)
+        with kb.write_txn(conn):
+            if end == "cleared":
+                kb._append_event(conn, tid, "allocation_wait", {"cleared": True})
+            else:
+                kb._append_event(conn, tid, end, {})
+                if end in ("completed", "archived"):
+                    conn.execute("UPDATE tasks SET status=? WHERE id=?",
+                                 ("done" if end == "completed" else "archived", tid))
+        assert ksa.clear_ended_holds(conn, {}, pager_factory=lambda: pager) == [tid]
+    assert pager.open_keys() == []
+    assert len(pager.sent) == 1 and tid in pager.sent[0] and pager.sent[0].startswith("✅")
+
+
+def test_still_held_card_keeps_its_page(kanban_home):
+    pager = _ClearPager()
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        _held_for_an_hour(conn, tid, pager)
+        assert ksa.clear_ended_holds(conn, {tid: _HOLD}, pager_factory=lambda: pager) == []
+        # not in this tick's waits (partial scope), but the board still says held
+        assert ksa.clear_ended_holds(conn, {}, pager_factory=lambda: pager) == []
+    assert pager.open_keys() == [f"held:{tid}"] and pager.sent == []
+
+
+def test_held_only_page_clears_silently_and_foreign_keys_stay(kanban_home):
+    """A page a planned window held never reached the channel: no resolve line. A key whose card is not on this
+    board, or of another shape, is left alone."""
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+        pager = _ClearPager(open_=("held:t_notonthisboard", "other:x"), held=(f"held:{tid}",))
+        assert ksa.clear_ended_holds(conn, {}, pager_factory=lambda: pager) == [tid]
+    assert pager.sent == [] and pager.held_keys() == []
+    assert pager.open_keys() == ["held:t_notonthisboard", "other:x"]
+
+
+def test_many_ended_holds_clear_in_one_line(kanban_home):
+    with kb.connect_closing() as conn:
+        tids = [_card(conn) for _ in range(3)]
+        with kb.write_txn(conn):
+            for t in tids:
+                conn.execute("UPDATE tasks SET status='archived' WHERE id=?", (t,))
+        pager = _ClearPager(open_=[f"held:{t}" for t in tids])
+        assert sorted(ksa.clear_ended_holds(conn, {}, pager_factory=lambda: pager)) == sorted(tids)
+    assert len(pager.sent) == 1 and all(t in pager.sent[0] for t in tids) and "3 card(s)" in pager.sent[0]
+
+
+def test_tick_runs_the_clear(kanban_home, monkeypatch):
+    pager = _ClearPager()
+    monkeypatch.setattr(ksa, "_root_pager", lambda: pager)
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+        pager.open.add(f"held:{tid}")
+        _tick(conn, spillover=_plan(free=0), spawn_limit=2)
+    assert pager.open_keys() == [] and len(pager.sent) == 1

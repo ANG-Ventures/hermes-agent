@@ -9670,6 +9670,11 @@ def _dispatch_once_locked(
                 notify_holds(conn, result.placement_waits)
             except Exception as exc:  # never break a dispatcher tick
                 _kb._log.warning("kanban studio default-deny notify failed: %s", exc)
+        try:  # t_3c3b1975: close the held:<card> page of every hold that has ended
+            from hermes_cli.kanban_studio_allowlist import clear_ended_holds
+            clear_ended_holds(conn, result.placement_waits)
+        except Exception as exc:  # never break a dispatcher tick
+            _kb._log.warning("kanban studio default-deny clear failed: %s", exc)
         if result.respawn_guard_details:
             try:
                 from hermes_cli import kanban_held_pr_wake as _khpw

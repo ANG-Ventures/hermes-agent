@@ -411,6 +411,71 @@ def notify_holds(conn, waits: Mapping[str, str], *, now: Optional[int] = None, p
     return woke
 
 
+HELD_KEY_PREFIX = "held:"
+
+
+def _still_held(conn, task_id: str) -> Optional[bool]:
+    """True while the card's newest wait-episode row is an uncleared hold (default-deny or stranded clone); False once
+    the card is done/archived or a later row ended the hold (claimed/spawned, a cleared wait, another wait reason);
+    None when the card is not on this board (another board's key: never touched from here)."""
+    from hermes_cli import kanban_placement_reasons as _pr
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return None
+    if row[0] in ("done", "archived"):
+        return False
+    want = (*_pr.kind_names("placement_wait"), *sorted(_pr.PLACEMENT_WAIT_EPISODE_END_KINDS))
+    last = conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN (%s) "
+                        "ORDER BY id DESC LIMIT 1" % ",".join("?" * len(want)), (task_id, *want)).fetchone()
+    if last is None or _pr.normalize_kind(last[0]) != "allocation_wait":
+        return False
+    try:
+        p = json.loads(last[1] or "{}") or {}
+    except (TypeError, ValueError):
+        p = {}
+    return isinstance(p, dict) and not p.get("cleared") and _held_reason(p.get("reason") or p.get("code"))
+
+
+def clear_ended_holds(conn, waits: Optional[Mapping[str, str]] = None, *, pager_factory=None) -> list:
+    """Every dispatcher tick (t_3c3b1975): close the ``held:<card>`` pager episode of each card on this board whose
+    hold has ended. :func:`notify_holds` pages a hold once and latches; nothing else ever cleared that key, so 27
+    episodes of done/archived cards stayed open. A page that was delivered gets ONE resolve line for all cards
+    cleared this tick; a page a planned window only held (never reached the channel) is dropped silently. A card in
+    this tick's ``waits`` with a hold reason, or still held on the board, keeps its episode. Returns cleared ids."""
+    factory = _root_pager if pager_factory is None else pager_factory
+    pager = factory()
+    if pager is None:
+        return []
+    delivered = set(pager.open_keys())
+    held_only = set(pager.held_keys()) - delivered
+    held_now = {t for t, r in (waits or {}).items() if _held_reason(r)}
+    ended: dict = {}
+    for key in sorted(delivered | held_only):
+        if not key.startswith(HELD_KEY_PREFIX):
+            continue
+        tid = key[len(HELD_KEY_PREFIX):]
+        if tid in held_now:
+            continue
+        try:
+            if _still_held(conn, tid) is False:
+                ended[key] = tid
+        except Exception as exc:  # one bad card never stops the sweep
+            from hermes_cli import kanban_db as _kb
+            _kb._log.warning("kanban studio default-deny clear check on %s failed: %s", tid, exc)
+    loud = sorted(k for k in ended if k in delivered)
+    quiet = sorted(k for k in ended if k not in delivered)
+    gone = []
+    if loud:
+        def render(keys):
+            ids = ", ".join(ended[k] for k in keys)
+            return (f"✅ Studio default-deny: hold ended for {len(keys)} card(s) paged earlier "
+                    f"(placed, overridden, allowlisted, done or archived): {ids}")
+        gone += pager.clear_many(loud, render)
+    if quiet:
+        gone += pager.clear_many(quiet, None)
+    return [ended[k] for k in gone if k in ended]
+
+
 # -- the operator verb -------------------------------------------------------------------------------------------
 
 class OverrideRefused(ValueError):
