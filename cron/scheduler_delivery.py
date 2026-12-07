@@ -2206,7 +2206,7 @@ def _deliver_result(
             _note_delivered(t.platform_name, t.chat_id)
         # One sent-lines row per #alerts/#logs post (t_ad9ae158): the alerts census reads it, not the chat.
         channel_sends_record.record(
-            job, platform=t.platform_name, chat_id=t.chat_id, thread_id=t.thread_id,
+            job, name=_cron_display_name(job), platform=t.platform_name, chat_id=t.chat_id, thread_id=t.thread_id,
             text=t.posted_text or cleaned_delivery_content, delivered=delivered, message_id=t.message_id,
             success=success, home=_sched.get_hermes_home())
 

@@ -57,9 +57,10 @@ def standalone_posted_text(text: str) -> str:
     return "\n".join(BasePlatformAdapter.truncate_message(text, DISCORD_SPLIT))
 
 
-def record(job: dict, *, platform: str, chat_id, thread_id, text: str, delivered: bool,
+def record(job: dict, *, name: str, platform: str, chat_id, thread_id, text: str, delivered: bool,
            message_id, success: bool, home: Path) -> None:
-    """Append one row for an #alerts/#logs channel delivery. Never raises."""
+    """Append one row for an #alerts/#logs channel delivery. Never raises. ``name`` is the job's
+    redacted display name (``_cron_display_name``), so the producer carries no raw job name."""
     try:
         if str(platform).lower() != "discord" or thread_id or str(chat_id) not in CHANNELS:
             return
@@ -69,8 +70,7 @@ def record(job: dict, *, platform: str, chat_id, thread_id, text: str, delivered
         spec = importlib.util.spec_from_file_location("_fleet_channel_sends", root / _LIB_REL)
         lib = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(lib)
-        name = str(job.get("name") or job.get("id") or "unknown")
-        lib.record(root, str(chat_id), "cron:" + name, "info" if success else "error", text,
+        lib.record(root, str(chat_id), "cron:" + str(name or "unknown"), "info" if success else "error", text,
                    bool(delivered), str(message_id) if message_id else None)
     except Exception as e:  # noqa: BLE001 -- the record never costs a delivery
         logger.warning("Job '%s': channel-sends record failed (delivery unaffected): %r", job.get("id"), e)

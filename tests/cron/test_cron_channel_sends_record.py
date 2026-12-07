@@ -88,6 +88,15 @@ def test_logs_delivery_writes_one_row(fleet):
     assert "🖥 host browser: 36 recorded uses" in r["text"]
 
 
+def test_producer_carries_the_redacted_job_name(fleet):
+    token = "ghp_" + "A" * 36
+    _deliver(_job(name="probe " + token), "line")
+    rows = _rows(fleet)
+    assert len(rows) == 1
+    assert rows[0]["producer"].startswith("cron:probe ")
+    assert token not in rows[0]["producer"]
+
+
 def test_alerts_failure_row_is_error(fleet):
     _deliver(_job(deliver=f"discord:{ALERTS}"), "boom", success=False)
     assert [(r["channel"], r["sev"]) for r in _rows(fleet)] == [("alerts", "error")]
