@@ -1327,13 +1327,21 @@ class _NeedsInputPager(_GuardStuckNotifier):
         return delivered
 
 
-def _notify_send(script: Path, message: str, extra: list, *, profile: str = "default") -> bool:
+# The needs-input pager's sender name in notify.py's send ledger: the family name
+# hermes-home scripts/lib/alert_families.py already uses. Without it notify.py
+# books the gateway ancestor's module, `hermes_cli.main` (t_c0b84f8e).
+_NEEDS_INPUT_PRODUCER = "kanban-needs-ruling"
+
+
+def _notify_send(script: Path, message: str, extra: list, *, profile: str = "default",
+                 producer: Optional[str] = None) -> bool:
     try:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord",
              "--profile", profile, *extra],
             check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=30,
+            env=dict(os.environ, NOTIFY_PRODUCER=producer) if producer else None,
         )
     except Exception:
         logger.exception("kanban dispatcher: needs-input page failed")
@@ -1406,7 +1414,8 @@ def _send_needs_input_page(board: str, item: dict, still_waiting: bool = False) 
             channel, profile = target
     alerts_ch, logs_ch = _needs_input_channels()
     if channel and str(channel) != alerts_ch:
-        if _notify_send(script, message, ["--target", str(channel)], profile=profile):
+        if _notify_send(script, message, ["--target", str(channel)], profile=profile,
+                        producer=_NEEDS_INPUT_PRODUCER):
             return True
         message += f"\nHome delivery failed: discord:{channel} (profile {profile}); using fleet fallback."
         channel = None
@@ -1423,14 +1432,14 @@ def _send_needs_input_page(board: str, item: dict, still_waiting: bool = False) 
     # caller without the flag keeps the first-page-only rule.
     first_due = item.get("alerts_first_due", not still_waiting)
     if (channel and below_floor) or not first_due:
-        return _notify_send(script, message, ["--target", logs_ch])
+        return _notify_send(script, message, ["--target", logs_ch], producer=_NEEDS_INPUT_PRODUCER)
     if item.get("alerts_card_quiet"):
-        ok = _notify_send(script, message, ["--target", logs_ch])
+        ok = _notify_send(script, message, ["--target", logs_ch], producer=_NEEDS_INPUT_PRODUCER)
         if ok:
             item["alerts_withheld"] = True
         return ok
     extra = ["--target", alerts_ch] if channel else ["--sev", "error"]
-    ok = _notify_send(script, message, extra)
+    ok = _notify_send(script, message, extra, producer=_NEEDS_INPUT_PRODUCER)
     if ok:
         item["alerts_first_delivered"] = True
     return ok
