@@ -5533,7 +5533,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             # no turn once recorded + inboxed (gateway/dead_home_wake.py); a failure runs the turn.
             from gateway import dead_home_wake as _dhw
 
-            dead_id = _dhw.dead_home_of(event.source, self._is_dead_channel) if _dhw.enabled() else None
+            # A wake that absorbed a person's message carries their input: never divert it.
+            dead_id = (_dhw.dead_home_of(event.source, self._is_dead_channel)
+                       if _dhw.enabled() and not getattr(event, "_absorbed_person_input", False) else None)
             if dead_id:
                 self.canonicalize_session_source(event.source)
                 if await asyncio.to_thread(_dhw.divert, event, dead_id, self._event_session_key(event)):

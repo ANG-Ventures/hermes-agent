@@ -83,7 +83,12 @@ def append_record(row: dict) -> None:
     with _lock:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
-            os.write(fd, data)
+            view = memoryview(data)
+            while view:  # os.write may persist fewer bytes than asked (Prism f996b3e6977a)
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError(f"short write: {len(data) - len(view)}/{len(data)} bytes")
+                view = view[n:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -113,10 +118,25 @@ def divert(event: Any, dead_id: str, session_key: str, *, now: Optional[float] =
     return True
 
 
-def open_cards_for_channel(dead_id: str, *, kanban_db: Optional[Path] = None,
-                           state_db: Optional[Path] = None) -> List[Tuple[str, str, str]]:
-    """``(id, status, title)`` of open cards whose home session lives in ``dead_id`` or that hold a
-    notify sub on it. Read-only; an unreadable store contributes nothing."""
+def board_stores() -> List[Tuple[str, Path]]:
+    """``(slug, db_path)`` of every active board the owner-wake producer scans (delegations excluded)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_delegations_board as _kdb
+
+    out: List[Tuple[str, Path]] = []
+    for meta in kb.list_boards(include_archived=False):
+        slug = str(meta.get("slug") or kb.DEFAULT_BOARD)
+        if _kdb.is_delegations_board(slug):
+            continue
+        path = Path(meta["db_path"]).expanduser() if meta.get("db_path") else kb.kanban_db_path(slug)
+        out.append((slug, path))
+    return out
+
+
+def open_cards_for_channel(dead_id: str, *, kanban_dbs: Optional[List[Tuple[str, Path]]] = None,
+                           state_db: Optional[Path] = None) -> List[Tuple[str, str, str, str]]:
+    """``(board, id, status, title)`` of open cards, on every active board, whose home session lives
+    in ``dead_id`` or that hold a notify sub on it. Read-only; an unreadable store contributes nothing."""
     from hermes_constants import get_hermes_home
 
     home = Path(get_hermes_home())
@@ -135,34 +155,40 @@ def open_cards_for_channel(dead_id: str, *, kanban_db: Optional[Path] = None,
             sc.close()
     except sqlite3.Error as exc:
         logger.debug("dead-home wake: state.db unreadable (%s)", exc)
-    try:
-        if kanban_db is None:
-            from hermes_cli.kanban_db import kanban_db_path
+    if kanban_dbs is None:
+        kanban_dbs = board_stores()
+    excl = ",".join("?" * len(_OPEN_EXCLUDED))
+    sid_q = f"t.session_id in ({','.join('?' * len(sids))})" if sids else "0"
+    sql = (f"select distinct t.id, t.status, coalesce(t.title,'') from tasks t "
+           f"where t.status not in ({excl}) and ({sid_q} or t.id in ("
+           f"select task_id from kanban_notify_subs where platform='discord' and (chat_id=? or thread_id=?))) "
+           f"order by t.id")
+    out: List[Tuple[str, str, str, str]] = []
+    seen: set = set()
+    for slug, db in kanban_dbs:
+        try:
+            resolved = Path(db).resolve()
+            if resolved in seen or not resolved.exists():
+                continue
+            seen.add(resolved)
+            kc = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=5)
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("dead-home wake: board %s unreadable (%s)", slug, exc)
+            continue
+        try:
+            rows = kc.execute(sql, (*_OPEN_EXCLUDED, *sids, dead_id, dead_id)).fetchall()
+        except sqlite3.Error as exc:
+            logger.debug("dead-home wake: board %s query failed (%s)", slug, exc)
+            rows = []
+        finally:
+            kc.close()
+        out.extend((slug, str(a), str(b), str(c)) for a, b, c in rows)
+    return out
 
-            kanban_db = kanban_db_path()
-        kc = sqlite3.connect(Path(kanban_db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-    except (sqlite3.Error, OSError) as exc:
-        logger.debug("dead-home wake: kanban.db unreadable (%s)", exc)
-        return []
-    try:
-        excl = ",".join("?" * len(_OPEN_EXCLUDED))
-        sid_q = f"t.session_id in ({','.join('?' * len(sids))})" if sids else "0"
-        rows = kc.execute(
-            f"select distinct t.id, t.status, coalesce(t.title,'') from tasks t "
-            f"where t.status not in ({excl}) and ({sid_q} or t.id in ("
-            f"select task_id from kanban_notify_subs where platform='discord' and (chat_id=? or thread_id=?))) "
-            f"order by t.id",
-            (*_OPEN_EXCLUDED, *sids, dead_id, dead_id)).fetchall()
-    except sqlite3.Error as exc:
-        logger.debug("dead-home wake: kanban query failed (%s)", exc)
-        rows = []
-    finally:
-        kc.close()
-    return [(str(a), str(b), str(c)) for a, b, c in rows]
 
-
-def channel_item_text(dead_id: str, session_key: str, cards: List[Tuple[str, str, str]], fault: str) -> str:
-    shown = "\n".join(f"- `{tid}` {status}: {title[:100]}" for tid, status, title in cards[:_CARD_LIST_CAP])
+def channel_item_text(dead_id: str, session_key: str, cards: List[Tuple[str, str, str, str]], fault: str) -> str:
+    shown = "\n".join(f"- `{tid}` ({board}) {status}: {title[:100]}"
+                      for board, tid, status, title in cards[:_CARD_LIST_CAP])
     if len(cards) > _CARD_LIST_CAP:
         shown += f"\n- +{len(cards) - _CARD_LIST_CAP} more"
     body = shown or "- (no open card found; the wakes come from a watcher, goal or control caller)"

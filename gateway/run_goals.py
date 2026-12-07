@@ -1005,7 +1005,10 @@ class GatewayGoalsMixin:
                         if getattr(event, "_gateway_accepted", False) else None
                     )
                     if processing is None:
-                        if not getattr(event, "_goal_execution_started", False):
+                        # A dead-home diversion spends the check-in (t_9aadce69): refunded, it stays
+                        # due and re-fires on every scan.
+                        if not (getattr(event, "_goal_execution_started", False)
+                                or getattr(event, "_dead_home_diverted", False)):
                             await asyncio.shield(self._run_in_executor_with_context(_refund))
                     else:
                         def _settled(_task):

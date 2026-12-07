@@ -22,6 +22,7 @@ from gateway.session import SessionSource
 
 from tests.gateway.test_discord_dead_channel_cache import _ensure_discord_mock
 from tests.gateway.test_goal_idle_wake_gateway import _Adapter, _drain, rig  # noqa: F401  (fixture)
+from hermes_cli import goals
 
 _ensure_discord_mock()
 
@@ -168,8 +169,8 @@ def test_inventory_finds_cards_by_session_id_session_key_and_notify_sub(monkeypa
                ("t_k", "ready", "by key", key)],
         subs=[("t_c", "discord", DEAD, ""), ("t_b", "discord", DEAD, "")],
         sessions=[("s1", "discord", DEAD, None, key)])
-    cards = dhw.open_cards_for_channel(DEAD, kanban_db=kdb, state_db=sdb)
-    assert [c[0] for c in cards] == ["t_a", "t_c", "t_k"]
+    cards = dhw.open_cards_for_channel(DEAD, kanban_dbs=[("default", kdb)], state_db=sdb)
+    assert [c[1] for c in cards] == ["t_a", "t_c", "t_k"]
     text = dhw.channel_item_text(DEAD, key, cards, fault="dead-channel-x")
     assert "t_a" in text and "t_k" in text and "t_d" not in text and "-# fault=dead-channel-x" in text
 
@@ -195,6 +196,32 @@ def test_inbox_fault_key_is_one_per_channel_per_day(monkeypatch, tmp_path):
         assert dhw.file_channel_item(DEAD, "k", now=now) == "i1"
     faults = [line for t in recorded for line in t.splitlines() if line.startswith("-# fault=")]
     assert faults[0] == faults[1] != faults[2] and DEAD in faults[0]
+
+
+def test_inventory_covers_every_active_board_and_names_it(monkeypatch, tmp_path):
+    """Prism 1b7f0fa8e41d (r2): the owner-wake producer batches cards across boards; the inbox
+    inventory must read every active board store, and say which board each card is on."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    kdb_a, sdb = _stores(tmp_path / "a", tasks=[("t_def", "ready", "on default", "s1")], subs=[],
+                         sessions=[("s1", "discord", DEAD, None, "k")])
+    kdb_b, _ = _stores(tmp_path / "b", tasks=[("t_named", "todo", "on named", "sZ")],
+                       subs=[("t_named", "discord", DEAD, "")], sessions=[])
+    cards = dhw.open_cards_for_channel(DEAD, kanban_dbs=[("default", kdb_a), ("fleet-shop", kdb_b)],
+                                       state_db=sdb)
+    assert [(c[0], c[1]) for c in cards] == [("default", "t_def"), ("fleet-shop", "t_named")]
+    text = dhw.channel_item_text(DEAD, "k", cards, fault="f")
+    assert "fleet-shop" in text and "t_named" in text and "2 open card(s)" in text
+
+
+def test_board_stores_lists_active_boards_and_skips_delegations(monkeypatch):
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb, "list_boards", lambda include_archived=True: [
+        {"slug": "default", "db_path": "/x/default.db"}, {"slug": "fleet-shop", "db_path": "/x/fs.db"},
+        {"slug": "delegations", "db_path": "/x/d.db"}])
+    assert [s for s, _ in dhw.board_stores()] == ["default", "fleet-shop"]
 
 
 # 3. Accept only after the durable write; fail open --------------------------------------------------
@@ -259,3 +286,62 @@ async def test_diverted_loop_tick_is_released(rig):
     after = await asyncio.to_thread(loops.load_loop, sid)
     assert after.awaiting_response is False and after.ticks_fired == 1
     assert after.next_due_at > time.time()
+
+
+def test_short_write_is_completed_before_the_wake_is_accepted(monkeypatch, tmp_path):
+    """Prism f996b3e6977a: os.write may persist fewer bytes than asked without raising."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    real_write = dhw.os.write
+    calls = []
+
+    def _short(fd, data):
+        calls.append(len(data))
+        return real_write(fd, bytes(data[:-1]) if len(calls) == 1 else bytes(data))
+
+    monkeypatch.setattr(dhw.os, "write", _short)
+    dhw.append_record({"n": 1})
+    dhw.append_record({"n": 2})
+    assert [r["n"] for r in _records(tmp_path)] == [1, 2]
+
+
+def test_zero_byte_write_raises_so_the_turn_runs(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(dhw.os, "write", lambda fd, data: 0)
+    with pytest.raises(OSError):
+        dhw.append_record({"n": 1})
+
+
+@pytest.mark.asyncio
+async def test_wake_that_absorbed_a_person_message_still_runs(monkeypatch, tmp_path):
+    """Prism d1819b68e38d (r2): a queued wake that absorbed a person's text keeps internal=True;
+    diverting it would drop the person's input (and restart replay deletes the spool)."""
+    adapter, sent, turns, filed = _adapter(monkeypatch, tmp_path)
+    ev = _wake()
+    ev._absorbed_person_input = True
+    await adapter.handle_message(ev)
+    assert len(turns) == 1 and filed == [] and _records(tmp_path) == []
+
+
+@pytest.mark.asyncio
+async def test_diverted_goal_idle_wake_is_not_refunded(rig):
+    """Prism d33be5daf3a9: a refunded diverted check-in stays due and re-fires every 15 s scan
+    (one record line + inbox fold each); the diverted wake spends the check-in."""
+    runner, adapter, received, key = rig
+
+    async def _diverting_handle(event):  # what the Discord adapter does for a dead home
+        event._dead_home_diverted = True
+        event._gateway_accepted = True
+
+    adapter.handle_message = _diverting_handle
+
+    def _quiet_due():
+        mgr = goals.GoalManager("goal-sess")
+        mgr.set("g")
+        mgr.state.created_at = mgr.state.last_turn_at = time.time() - 31 * 60
+        mgr._save()
+
+    await asyncio.to_thread(_quiet_due)
+    entry = runner.session_store.list_sessions()[0]
+    await runner._goal_idle_wake_one(entry, 30, 3)
+    state = await asyncio.to_thread(goals.load_goal, "goal-sess")
+    assert state.idle_wakes == 1 and state.last_idle_wake_at > 0
