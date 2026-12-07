@@ -1304,9 +1304,10 @@ def test_scheduled_wake_claimed_by_another_home_does_not_wake(env):
     assert _tick(env) == []
 
 
-def test_scheduled_wake_back_into_review_is_left_to_the_park_return(env):
-    """A review card parked with `kanban schedule` resumes in review: the lifecycle_entry_repair
-    review_requested owns that wake (the park-return child), so schedule_elapsed adds no owner turn."""
+def test_scheduled_wake_back_into_review_wakes_the_owner_once(env):
+    """Prism 4110afae5b9c: a review card parked with `kanban schedule` resumes in review. With no subscription
+    and no red PR nothing else wakes the owner, so schedule_elapsed gives exactly one owner turn per wake; any
+    other turn for the same wake coalesces in one turn per card per COALESCE_SECONDS."""
     sid = env["owner"].session_id
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, boomerang_wake=False, title="parked review", assignee="default", session_id=sid)
@@ -1316,8 +1317,10 @@ def test_scheduled_wake_back_into_review_is_left_to_the_park_return(env):
         assert kb.schedule_task(conn, tid, reason="wait for the readback", wake_at=wake)
         assert kb.wake_due_scheduled(conn, now=wake + 1) == [tid]
         assert conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "review"
-    texts = [getattr(e, "text", "") for e in _tick(env)]
-    assert not any("scheduled wake elapsed" in t for t in texts), texts
+    text = _one_turn(env, _tick(env))
+    assert tid in text and text.count("scheduled wake elapsed; card is assigned to human:apollo") == 1
+    env["adapter"].handled.clear()
+    assert _tick(env) == [], "the second tick must not re-wake"
 
 
 def test_scheduled_wake_on_spawnable_card_does_not_wake(env):

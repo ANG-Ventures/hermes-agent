@@ -3458,14 +3458,18 @@ def _repair_review_events(tid) -> int:
 
 
 def test_scheduled_park_that_runs_out_still_dispatches_the_park_return_child(env):
-    """The timer expires and nobody closed the card: the home session is woken exactly as before."""
+    """The timer expires and nobody closed the card: the park-return child is dispatched as before, and the
+    schedule_elapsed owner wake (Prism 4110afae5b9c, t_a3fdba7e) gives the owner one turn for the wake."""
     tid = _scheduled_from_review(env)
     with kb.connect_closing() as conn:
         assert kb.wake_due_scheduled(conn, now=int(time.time()) + 3600) == [tid]
         assert kb.get_task(conn, tid).status == "review"
     assert _repair_review_events(tid) == 1
-    assert _tick(env) == []
+    turns = _tick(env)
     assert [(e["row"], e["task_id"]) for e in env["dispatched"]] == [("review_park_return", tid)]
+    assert len(turns) == 1 and "scheduled wake elapsed" in turns[0].text, [t.text for t in turns]
+    env["adapter"].handled.clear()
+    assert _tick(env) == [], "one owner turn per wake"
 
 
 def test_operator_completes_a_scheduled_card_in_one_step_with_no_park_return_wake(env):

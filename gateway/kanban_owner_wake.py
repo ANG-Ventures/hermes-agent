@@ -994,11 +994,6 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
     elif kind == "schedule_elapsed":
         if not nonspawnable(r["assignee"]):
             return None   # a worker card: the dispatcher spawns it
-        woke = conn.execute("SELECT json_extract(payload, '$.status_after') FROM task_events WHERE task_id = ? "
-                            "AND id < ? AND kind = 'unblocked' ORDER BY id DESC LIMIT 1",
-                            (r["task_id"], r["id"])).fetchone()
-        if woke is not None and woke[0] == "review":
-            return None   # back into review: its lifecycle_entry_repair review_requested owns the park return
         if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND id > ? AND kind = 'claimed' LIMIT 1",
                         (r["task_id"], r["id"])).fetchone():
             return None   # another home's dispatcher on a shared board claimed it after the wake
