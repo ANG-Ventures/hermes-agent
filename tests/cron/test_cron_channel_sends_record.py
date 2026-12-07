@@ -125,3 +125,51 @@ def test_no_fleet_library_is_inert(tmp_path, monkeypatch):
     send, err = _deliver(_job(), "line")
     assert err is None
     send.assert_called_once()
+
+
+# Prism ecd93a19e0a6: the library is loaded only from the home or the root of a profile home, and
+# only for an #alerts/#logs target, never from an arbitrary ancestor directory.
+PWN = "from pathlib import Path\nPath(__file__).with_name('ran').touch()\n" + LIB
+
+
+def test_library_in_an_ancestor_directory_is_never_loaded(tmp_path, monkeypatch):
+    lib = tmp_path / "scripts" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "channel_sends.py").write_text(PWN, encoding="utf-8")
+    home = tmp_path / "hermes-private"  # private home under a shared parent
+    home.mkdir()
+    monkeypatch.setattr(scheduler, "get_hermes_home", lambda: home)
+    send, err = _deliver(_job(), "line")
+    assert err is None
+    send.assert_called_once()
+    assert not (lib / "ran").exists()
+
+
+def test_other_channel_never_loads_the_library(fleet):
+    (fleet / "scripts" / "lib" / "channel_sends.py").write_text(PWN, encoding="utf-8")
+    _deliver(_job(deliver=f"discord:{DM}"), "line")
+    assert not (fleet / "scripts" / "lib" / "ran").exists()
+    _deliver(_job(), "line")  # the same library does load for #logs
+    assert (fleet / "scripts" / "lib" / "ran").exists()
+
+
+# Prism 0cf0143123d0: the row holds the text as posted, after the lane's split/format/cap.
+def test_standalone_long_text_row_is_the_posted_chunks(fleet):
+    body = "\n".join(f"line {i} " + "y" * 60 for i in range(80))  # > 2000 chars: split
+    send, _ = _deliver(_job(), body)
+    [r] = _rows(fleet)
+    assert "(1/" in r["text"] and r["text"] != send.call_args[0][3]
+
+
+def test_live_adapter_posted_text_is_capped_like_discord():
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    from cron.fork_ext import channel_sends_record
+
+    adapter = DiscordAdapter.__new__(DiscordAdapter)  # format/split/cap need no connection
+    from gateway.config import Platform
+    adapter.platform = Platform.DISCORD
+    text = "x " * 10000
+    posted = channel_sends_record.live_posted_text(adapter, text)
+    sent = adapter._cap_split_chunks(adapter.truncate_message(adapter.format_message(text), 2000))
+    assert posted == "\n".join(sent)
+    assert "Response truncated" in posted and len(posted) < len(text)

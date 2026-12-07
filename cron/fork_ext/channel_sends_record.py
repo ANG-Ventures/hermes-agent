@@ -7,9 +7,11 @@ sent-lines record instead (contract: ``<fleet root>/scripts/lib/channel_sends.py
 notify.py does so since hermes-skills#763). Cron deliveries never pass through notify.py, so the
 scheduler's delivery choke point appends the same row, with producer ``cron:<job name>``.
 
-The record is on-disk bookkeeping only: what is posted does not change. A thread target is not a
-channel line (the census reads the channel, not its threads) and is not recorded. No fleet root
-holding the library, or any error: nothing is written and the delivery is unaffected.
+The record is on-disk bookkeeping only: what is posted does not change. Only an #alerts / #logs
+channel target is recorded, and that is decided before any library is loaded; a thread target is
+not a channel line. The library is loaded only from the Hermes home itself or, for a profile home
+(``<root>/profiles/<name>``), from that root: never from an arbitrary ancestor directory. No library
+there, or any error: nothing is written and the delivery is unaffected.
 """
 
 from __future__ import annotations
@@ -17,33 +19,54 @@ from __future__ import annotations
 import importlib.util
 import logging
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 _LIB_REL = Path("scripts") / "lib" / "channel_sends.py"
+# The two fleet channels the census reads (hermes-home scripts/lib/channel_sends.py CHANNELS).
+CHANNELS = {"1480528231286181948", "1480525090331561984"}  # #alerts, #logs
+DISCORD_SPLIT = 2000  # the Discord plugin's max_message_length (standalone chunking)
 
 
 def _fleet_root(home: Path) -> Optional[Path]:
-    for cand in (home, *home.parents):
+    """The home itself, or the root a profile home lives under. Nothing further up is trusted."""
+    cands = [home]
+    if home.parent.name == "profiles":
+        cands.append(home.parent.parent)
+    for cand in cands:
         if (cand / _LIB_REL).is_file():
             return cand
     return None
 
 
-def record(job: dict, *, platform: str, chat_id, thread_id, text: str, delivered: bool,
-           message_id, success: bool, get_home: Callable[[], Path]) -> None:
-    """Append one row for a Discord channel delivery; the library ignores any channel but #alerts/#logs.
-    Never raises."""
+def live_posted_text(adapter, text: str) -> str:
+    """The text the live Discord adapter posts for ``text``: its ``send()`` formats, splits at its
+    message limit and caps the chunk count (eliding the middle). Chunks joined by newlines."""
     try:
-        if str(platform).lower() != "discord" or thread_id:
+        chunks = adapter.truncate_message(adapter.format_message(text), adapter.MAX_MESSAGE_LENGTH)
+        cap = getattr(adapter, "_cap_split_chunks", None)
+        return "\n".join(cap(chunks) if cap else chunks)
+    except Exception:  # noqa: BLE001 -- a stub/foreign adapter: fall back to the text handed to it
+        return text
+
+
+def standalone_posted_text(text: str) -> str:
+    """The text the standalone Discord sender posts: split at 2000, unformatted, uncapped."""
+    from gateway.platforms.base import BasePlatformAdapter
+    return "\n".join(BasePlatformAdapter.truncate_message(text, DISCORD_SPLIT))
+
+
+def record(job: dict, *, platform: str, chat_id, thread_id, text: str, delivered: bool,
+           message_id, success: bool, home: Path) -> None:
+    """Append one row for an #alerts/#logs channel delivery. Never raises."""
+    try:
+        if str(platform).lower() != "discord" or thread_id or str(chat_id) not in CHANNELS:
             return
-        root = _fleet_root(Path(get_home()))
+        root = _fleet_root(Path(home))
         if root is None:
             return
         spec = importlib.util.spec_from_file_location("_fleet_channel_sends", root / _LIB_REL)
-        if spec is None or spec.loader is None:
-            return
         lib = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(lib)
         name = str(job.get("name") or job.get("id") or "unknown")
