@@ -20,7 +20,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
-from cron.fork_ext import alerts_audience_gate, logs_audience_gate, logs_digest_gate
+from cron.fork_ext import alerts_audience_gate, channel_sends_record, logs_audience_gate, logs_digest_gate
 
 
 # Log-record parity with the origin module.
@@ -1350,6 +1350,7 @@ class _TargetDelivery:
     opened_thread_id: Optional[str]
     live_adapter_ready: bool = False
     live_error: Optional[str] = None  # the live lane's own rejection string, e.g. "send_path_degraded"
+    message_id: Optional[str] = None  # the delivered message's id when the lane reports one (sent-lines record)
 
     @property
     def is_relay(self) -> bool:
@@ -1702,6 +1703,7 @@ def _deliver_via_live_adapter(
                 route_thread_id if route_thread_id is not None else "-",
                 delivered_message_id if delivered_message_id is not None else "-")
             delivered = True
+            t.message_id = delivered_message_id
             _seed_live_delivery_sessions(t, delivered_message_id)
     except Exception as e:
         err_msg = f"live adapter delivery to {t.where} failed: {e}"
@@ -1837,6 +1839,7 @@ def _deliver_standalone(
         logger.error("Job '%s': %s", job["id"], msg)
         delivery_errors.append(msg)
     logger.info("Job '%s': delivered to %s:%s", job["id"], t.platform_name, t.chat_id)
+    t.message_id = result.get("message_id") if isinstance(result, dict) else None
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.
     _maybe_mirror_cron_delivery(
         job, t.platform_name, t.chat_id, t.mirror_text, thread_id=t.thread_id,
@@ -2197,6 +2200,11 @@ def _deliver_result(
                 t, cleaned_delivery_content, media_files, target_errors, delivery_errors)
         if delivered:
             _note_delivered(t.platform_name, t.chat_id)
+        # One sent-lines row per #alerts/#logs post (t_ad9ae158): the alerts census reads it, not the chat.
+        channel_sends_record.record(
+            job, platform=t.platform_name, chat_id=t.chat_id, thread_id=t.thread_id,
+            text=cleaned_delivery_content, delivered=delivered, message_id=t.message_id,
+            success=success, get_home=lambda: _sched.get_hermes_home())
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
