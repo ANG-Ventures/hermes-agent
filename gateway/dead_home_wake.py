@@ -6,22 +6,22 @@ took ~80 full model turns a day (7 d: 571 turns, ~$488), every reply undeliverab
 
 The Discord adapter's ``handle_message`` is the one boundary every internal producer passes
 (kanban notifier / owner-wake / boomerang, control-socket wakes, goal/loop, watchers). There, an
-internal event whose chat or thread is in the 10003 negative cache is diverted:
+internal event whose thread or chat is in the 10003 negative cache is diverted:
 
 * no turn runs;
-* ONE line goes to the fleet #alerts channel naming the dead-homed session, the channel and the card
-  (or the wake kind, for a wake with no card), at most once per card per ``WINDOW_S``; repeats in
-  the window are logged and counted in the ledger (``held``), never dropped silently;
-* ONE agent-inbox item per dead channel per window lists the open cards still pointing at it
-  (home session or notify sub) so the operator can re-home or close them;
-* if the #alerts line cannot be posted the wake is left un-accepted, so its sender retries.
+* one JSON line is appended (fsync'd) to ``gateway/dead_home_wakes.jsonl``: session, channel, and
+  every card the wake carries (all cards of a batched owner wake);
+* ONE agent-inbox item per dead channel per day (fault key carries the date; repeats fold) lists
+  the open cards still pointing at it (home session id, gateway session key, notify sub).
+
+The wake is accepted only after both succeed; if either fails the turn runs as before (fail open).
+Nothing is posted to Discord and no subscription is touched.
 
 Kill switch: ``GATEWAY_DEAD_HOME_WAKE=run`` in the gateway env restores the turn.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -34,8 +34,7 @@ from typing import Any, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 KILL_SWITCH_ENV = "GATEWAY_DEAD_HOME_WAKE"
-LEDGER_FILENAME = "dead_home_wakes.json"
-WINDOW_S = 24 * 3600
+RECORD_FILENAME = "dead_home_wakes.jsonl"
 INBOX_PRODUCER = "gateway-dead-home-wake"
 _OPEN_EXCLUDED = ("done", "archived", "cancelled")
 _CARD_LIST_CAP = 40
@@ -49,124 +48,69 @@ def enabled() -> bool:
 
 def dead_home_of(source: Any, is_dead) -> Optional[str]:
     """The source's thread or chat id when the 10003 cache holds it, else None."""
-    for cid in (getattr(source, "session_id", None), getattr(source, "chat_id", None)):
+    for cid in (getattr(source, "thread_id", None), getattr(source, "chat_id", None)):
         cid = str(cid or "").strip()
         if cid and is_dead(cid):
             return cid
     return None
 
 
-def _ledger_path() -> Path:
+def wake_cards(event: Any) -> List[str]:
+    """Every card id a wake carries: the scalar ``card_id`` plus each ``kanban_wake_cards`` entry
+    (a batched owner/notifier wake sets only the list)."""
+    from gateway.kanban_wake_freshness import META_KEY
+
+    meta = getattr(event, "metadata", None) or {}
+    out: List[str] = []
+    for tid in [meta.get("card_id")] + [e.get("task_id") for e in (meta.get(META_KEY) or ()) if isinstance(e, dict)]:
+        tid = str(tid or "").strip()
+        if tid and tid not in out:
+            out.append(tid)
+    return out
+
+
+def record_path() -> Path:
     from hermes_constants import get_hermes_home
 
-    return Path(get_hermes_home()) / "gateway" / LEDGER_FILENAME
+    return Path(get_hermes_home()) / "gateway" / RECORD_FILENAME
 
 
-def _load() -> dict:
-    try:
-        data = json.loads(_ledger_path().read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data.setdefault("wakes", {})
-            data.setdefault("channels", {})
-            return data
-    except (OSError, ValueError):
-        pass
-    return {"wakes": {}, "channels": {}}
-
-
-def _save(data: dict) -> None:
-    path = _ledger_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
-        tmp.replace(path)
-    except OSError as exc:  # best effort: the in-memory decision still stands for this wake
-        logger.warning("dead-home wake: ledger %s not written (%s)", path, exc)
-
-
-def _prune(table: dict, now: float) -> None:
-    for k in [k for k, v in table.items() if now - float((v or {}).get("at") or 0) >= 7 * WINDOW_S]:
-        table.pop(k, None)
-
-
-def _claim(table_name: str, key: str, now: float, **extra) -> bool:
-    """True when ``key`` has no stamp inside the window (and stamps it); else counts a hold."""
+def append_record(row: dict) -> None:
+    """Append one JSON line and fsync it. Raises on any failure (the caller then runs the turn)."""
+    path = record_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(row, sort_keys=True) + "\n").encode("utf-8")
     with _lock:
-        data = _load()
-        table = data[table_name]
-        _prune(table, now)
-        row = table.get(key)
-        if row and now - float(row.get("at") or 0) < WINDOW_S:
-            row["held"] = int(row.get("held") or 0) + 1
-            row["last_held_at"] = now
-            _save(data)
-            return False
-        table[key] = {"at": now, "held": 0, **extra}
-        _save(data)
-        return True
-
-
-def _unclaim(table_name: str, key: str) -> None:
-    with _lock:
-        data = _load()
-        data[table_name].pop(key, None)
-        _save(data)
-
-
-def wake_key(event: Any, dead_id: str) -> Tuple[str, Optional[str]]:
-    meta = getattr(event, "metadata", None) or {}
-    card = str(meta.get("card_id") or "").strip() or None
-    if card:
-        return card, card
-    kind = getattr(event, "wake_kind", None) or "internal"
-    name = meta.get("wake_name") or ""
-    return f"{dead_id}|{kind}|{name}", None
-
-
-def notice_line(session_key: str, dead_id: str, event: Any, card: Optional[str]) -> str:
-    meta = getattr(event, "metadata", None) or {}
-    what = " ".join(str(v) for v in (getattr(event, "wake_kind", None) or "internal",
-                                      meta.get("wake_sub"), meta.get("wake_name")) if v)
-    subject = f"card `{card}`" if card else "no card"
-    return (f"⚠️ wake not run: session `{session_key}` is homed to deleted Discord channel {dead_id} "
-            f"({subject}, {what}); its reply could reach no one. Re-home or close the card; "
-            f"further wakes for it are held for 24 h (counted in gateway/{LEDGER_FILENAME}).")
-
-
-async def divert(adapter: Any, event: Any, dead_id: str, session_key: str) -> None:
-    """Run no turn for ``event``; post the #alerts line (once per card per window) and file the
-    channel's inbox item. Sets ``event._gateway_accepted`` True unless the #alerts post failed."""
-    now = time.time()
-    key, card = wake_key(event, dead_id)
-    if not await asyncio.to_thread(_claim, "wakes", key, now, channel=dead_id, session_key=session_key):
-        logger.info("dead-home wake held: %s (channel %s deleted, key %s already reported in 24 h)",
-                    session_key, dead_id, key)
-        event._gateway_accepted = True
-        return
-    from gateway.kanban_watchers import _needs_input_channels
-
-    alerts = _needs_input_channels()[0]
-    line = notice_line(session_key, dead_id, event, card)
-    try:
-        result = await adapter.send(alerts, line)
-        ok = bool(getattr(result, "success", False))
-        err = getattr(result, "error", None)
-    except Exception as exc:  # noqa: BLE001 - the wake must stay retryable
-        ok, err = False, repr(exc)
-    if not ok:
-        await asyncio.to_thread(_unclaim, "wakes", key)
-        logger.warning("dead-home wake: #alerts line for %s (%s) not posted (%s); wake left for retry",
-                       session_key, key, err)
-        return
-    event._gateway_accepted = True
-    logger.warning("dead-home wake diverted: %s (channel %s deleted, key %s): no turn, #alerts line posted",
-                   session_key, dead_id, key)
-    if await asyncio.to_thread(_claim, "channels", dead_id, now, session_key=session_key):
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
-            await asyncio.to_thread(file_channel_item, dead_id, session_key, card)
-        except Exception as exc:  # noqa: BLE001 - inbox is best effort
-            logger.warning("dead-home wake: inbox item for channel %s not filed: %r", dead_id, exc)
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def divert(event: Any, dead_id: str, session_key: str, *, now: Optional[float] = None) -> bool:
+    """Record the wake and file/fold the channel's inbox item; True = accepted, run no turn.
+    False (record or inbox failed) = the caller runs the turn as before. Blocking: call off-loop."""
+    now = time.time() if now is None else now
+    cards = wake_cards(event)
+    meta = getattr(event, "metadata", None) or {}
+    try:
+        append_record({"at": round(now, 3), "session_key": session_key, "channel": dead_id, "cards": cards,
+                       "wake_kind": getattr(event, "wake_kind", None) or "internal",
+                       "wake_name": meta.get("wake_name") or None})
+        item = file_channel_item(dead_id, session_key, now=now)
+    except Exception as exc:  # noqa: BLE001 - fail open to the turn
+        logger.warning("dead-home wake: %s (channel %s deleted) not recorded (%r); running the turn",
+                       session_key, dead_id, exc)
+        return False
+    if item is None:
+        logger.warning("dead-home wake: %s (channel %s deleted) inbox item not filed; running the turn",
+                       session_key, dead_id)
+        return False
+    logger.warning("dead-home wake diverted: %s (channel %s deleted, cards %s): no turn, inbox %s",
+                   session_key, dead_id, ",".join(cards) or "-", item)
+    return True
 
 
 def open_cards_for_channel(dead_id: str, *, kanban_db: Optional[Path] = None,
@@ -180,8 +124,13 @@ def open_cards_for_channel(dead_id: str, *, kanban_db: Optional[Path] = None,
     try:
         sc = sqlite3.connect((state_db or home / "state.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
         try:
-            sids = [r[0] for r in sc.execute(
-                "select id from sessions where source='discord' and (chat_id=? or thread_id=?)", (dead_id, dead_id))]
+            # tasks.session_id is a raw session id or (gateway-created cards) the session KEY.
+            for sid, skey in sc.execute(
+                    "select id, session_key from sessions where source='discord' and (chat_id=? or thread_id=?)",
+                    (dead_id, dead_id)):
+                for v in (sid, skey):
+                    if v and v not in sids:
+                        sids.append(str(v))
         finally:
             sc.close()
     except sqlite3.Error as exc:
@@ -212,20 +161,19 @@ def open_cards_for_channel(dead_id: str, *, kanban_db: Optional[Path] = None,
     return [(str(a), str(b), str(c)) for a, b, c in rows]
 
 
-def channel_item_text(dead_id: str, session_key: str, cards: List[Tuple[str, str, str]],
-                      fault: Optional[str] = None) -> str:
+def channel_item_text(dead_id: str, session_key: str, cards: List[Tuple[str, str, str]], fault: str) -> str:
     shown = "\n".join(f"- `{tid}` {status}: {title[:100]}" for tid, status, title in cards[:_CARD_LIST_CAP])
     if len(cards) > _CARD_LIST_CAP:
         shown += f"\n- +{len(cards) - _CARD_LIST_CAP} more"
     body = shown or "- (no open card found; the wakes come from a watcher, goal or control caller)"
     return (f"gateway: Discord channel {dead_id} is deleted, but wakes still target session {session_key}\n"
-            f"Its wakes now run no turn and post one #alerts line per card a day. {len(cards)} open card(s) "
+            f"Its wakes now run no turn (recorded in gateway/{RECORD_FILENAME}). {len(cards)} open card(s) "
             f"still point at it; re-home (`hermes kanban rehome <id> --session <sid>`) or close each:\n{body}\n"
-            f"-# fault={fault or 'dead-channel-' + dead_id}\n-# family=gateway:dead-home-wake")
+            f"-# fault={fault}\n-# family=gateway:dead-home-wake")
 
 
-def file_channel_item(dead_id: str, session_key: str, card: Optional[str] = None) -> Optional[str]:
-    """One agent-inbox item for ``dead_id`` (the fault key makes repeats the same item)."""
+def file_channel_item(dead_id: str, session_key: str, *, now: Optional[float] = None) -> Optional[str]:
+    """One agent-inbox item for ``dead_id`` per UTC day (the dated fault key folds repeats)."""
     from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
     from hermes_constants import get_hermes_home
 
@@ -235,7 +183,8 @@ def file_channel_item(dead_id: str, session_key: str, card: Optional[str] = None
         logger.warning("dead-home wake: no agent inbox library; channel %s item not filed", dead_id)
         return None
     cards = open_cards_for_channel(dead_id)
-    text = channel_item_text(dead_id, session_key, cards, fault=lib.stamp_key(f"dead-channel-{dead_id}"))
+    text = channel_item_text(dead_id, session_key, cards, fault=lib.stamp_key(
+        f"dead-channel-{dead_id}-{time.strftime('%Y%m%d', time.gmtime(time.time() if now is None else now))}"))
     item = lib.Inbox(lib.inbox_dir(root)).record(INBOX_PRODUCER, "warn", text)
     logger.warning("dead-home wake: agent inbox item %s for channel %s (%d open cards)",
                    item.get("id"), dead_id, len(cards))
