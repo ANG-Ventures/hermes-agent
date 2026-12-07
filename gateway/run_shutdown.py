@@ -900,6 +900,7 @@ class GatewayShutdownMixin:
         return snapshot, timed_out
 
     def _interrupt_running_agents(self, reason: str) -> None:
+        from gateway import kanban_boomerang_wake
         from gateway.run import _AGENT_PENDING_SENTINEL, _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN, request_hard_interrupt
         for session_key, agent in list(self._running_agents.items()):
             if agent is _AGENT_PENDING_SENTINEL:
@@ -912,6 +913,7 @@ class GatewayShutdownMixin:
         for count, what in (
             (self._interrupt_api_server_runs(reason), "api_server run(s)"),
             (self._interrupt_deferred_agent_workers(reason), "deferred agent worker(s)"),
+            (kanban_boomerang_wake.interrupt_wake_children(self, reason), "boomerang-wake child(ren)"),
         ):
             if count:
                 logger.debug("Interrupted %d %s during shutdown", count, what)

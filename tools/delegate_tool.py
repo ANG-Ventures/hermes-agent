@@ -44,8 +44,8 @@ from tools.delegate_tool_progress import (  # noqa: F401
 from tools.delegate_tool_registry import (  # noqa: F401
     _CONTROL_ACTIONS, _active_subagents, _active_subagents_lock, _capture_gateway_steer_authority,
     _handle_control_action, _is_descendant_of, _owns_subagent_record, _register_subagent, _unregister_subagent,
-    get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents, set_spawn_paused,
-    steer_subagent,
+    child_interrupt_message, get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents,
+    set_spawn_paused, steer_subagent,
 )
 from tools.delegate_tool_tasks import (  # noqa: F401
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
@@ -1758,6 +1758,8 @@ def _start_late_completion(
             entry["error"] = error
         elif status == "failed":
             entry["error"] = result.get("error", "Subagent did not produce a response.")
+        if status == "interrupted" and (_stop_msg := child_interrupt_message(child, result)):
+            entry["interrupt_message"] = _stop_msg
         if not hung and (error or status == "failed"):
             # A genuine failure of this child, raised or returned: reap
             # whatever it spawned.
@@ -3164,6 +3166,10 @@ def _run_single_child(
             # Same reap as the raise path below: a child that fails by
             # RETURNING must not leave its live subtree running.
             _reap_subtree(child, "error")
+        # Who stopped the child (as _build_result_entry): an explicit stop
+        # (interrupt_subagent) is told from other interrupts by this text.
+        if status == "interrupted" and (_stop_msg := child_interrupt_message(child, result)):
+            entry["interrupt_message"] = _stop_msg
 
         # T1-24: schema-validation outcome — emitted ONLY when a schema was
         # requested, so legacy (schema-less) payloads keep their exact shape.

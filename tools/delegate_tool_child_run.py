@@ -18,6 +18,7 @@ from tools import file_state
 from tools.delegate_tool_progress import _quiet, _safe_progress
 from tools.delegate_tool_registry import (
     _capture_gateway_steer_authority, _close_subagent_steering, _register_subagent, _unregister_subagent,
+    child_interrupt_message,
 )
 from tools.delegate_tool_results import (
     _extract_output_tail, _looks_like_error_output, _stringify_tool_content, _summarize_tool_arguments,
@@ -61,13 +62,24 @@ def _with_children_lock(parent_agent: Any, op: str, child: Any) -> None:
     else:
         getattr(parent_agent._active_children, op)(child)
 
+#: t_cc0f520a: set by an in-process caller whose child runs OUTSIDE the parent's turn (a boomerang-wake
+#: child): the child is not put on ``parent_agent._active_children``, so the parent's interrupt() fan-out
+#: (/stop, /queue, a model switch, a lease loss, a watchdog) and its release_clients()/close() never reach
+#: it. Only an explicit stop of the child itself (``interrupt_subagent``: delegate_task action=stop) ends it.
+#: The value is that parent: the child's own subagents (its run inherits the context) still attach to it.
+DETACHED_FROM_PARENT_TURN: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "delegate_detached_from_parent_turn", default=None)
+
 def _attach_child(parent_agent: Any, child: Any) -> None:
     """Register the child for parent interrupt propagation.
 
     ``interrupt()`` fans out to a SNAPSHOT of ``_active_children``; a child attached after the stop
     landed (a fan-out still building its siblings, a turn that has not reached its iteration check yet)
     would otherwise start with no signal and run to completion as an orphan. Mirror a pending stop here
-    so the whole spawn tree dies with its parent."""
+    so the whole spawn tree dies with its parent. Under :data:`DETACHED_FROM_PARENT_TURN` neither
+    happens: the child is not the parent turn's to stop."""
+    if DETACHED_FROM_PARENT_TURN.get() is parent_agent:
+        return
     if hasattr(parent_agent, "_active_children"):
         _with_children_lock(parent_agent, "append", child)
     # Done/running counts for the gateway's in-flight heartbeat line (t_90e5c823).
@@ -634,8 +646,8 @@ def _build_result_entry(
             entry["failure_reason"] = _failure_reason
     elif interrupt_note:
         entry["error"] = interrupt_note
-    if status == "interrupted" and result.get("interrupt_message"):
-        entry["interrupt_message"] = result["interrupt_message"]
+    if status == "interrupted" and (_stop_msg := child_interrupt_message(child, result)):
+        entry["interrupt_message"] = _stop_msg
 
     # Schema-validation outcome — emitted ONLY when a schema was requested, so
     # legacy (schema-less) payloads keep their exact shape.

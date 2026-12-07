@@ -94,6 +94,7 @@ TERMINAL_FIELDS = frozenset({
     "key", "task_id", "board", "event_id", "kind", "row", "state", "outcome", "reason", "action", "status",
     "card_status", "claimed_at", "finished_at", "delegation_id", "resurfaced", "resurface_delivered",
     "blocked_budget_exhausted", "restart_redispatch", "redispatched_as", "tried_action",
+    "interrupt_reason",   # t_cc0f520a: why the first child was interrupted before its one re-run
 })
 #: Kill switch for the backoff, dead-letter and claim pruning (present = pre-t_827d5940 behaviour).
 BACKOFF_STOP_FILE = "boomerang-handback-backoff.disabled"
@@ -2907,9 +2908,12 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
     if status == "stopped" or (status == "completed" and str(final or "").strip()):
         return status, final
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
+    from tools.delegate_tool_registry import EXPLICIT_STOP_PREFIX
 
     if status == "interrupted" and final == _INTERRUPT_REASON_GATEWAY_RESTART:
         return status, final   # the restart's: the claim stays open for the next boot, no second child
+    if status == "interrupted" and str(final or "").startswith(EXPLICIT_STOP_PREFIX):
+        return status, final   # t_cc0f520a: an explicit stop of this child ends it; no fallback child
     why = _first_line(final, 160) if str(final or "").strip() else "empty final message"
     if status != "failed":
         why = f"{status}: {why}"
@@ -2934,8 +2938,16 @@ def _ran_on(parent: Any) -> str:
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
     from gateway.kanban_wake_child_route import delegate_kwargs
     from tools.delegate_tool import delegate_task
+    from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
 
-    raw = delegate_task(goal=goal, inherit_context=True, parent_agent=parent, **delegate_kwargs(route, mode))
+    # t_cc0f520a: the child runs detached from the home session's turn. Anything that interrupts the home
+    # agent (/stop, /queue, a lease loss, a watchdog) fanned out over its ``_active_children`` to every wake
+    # child of that session: the 12-06 21:42:55 /stop killed four, 0.2-3 s later.
+    token = DETACHED_FROM_PARENT_TURN.set(parent)
+    try:
+        raw = delegate_task(goal=goal, inherit_context=True, parent_agent=parent, **delegate_kwargs(route, mode))
+    finally:
+        DETACHED_FROM_PARENT_TURN.reset(token)
     data = json.loads(raw) if isinstance(raw, str) else {}
     if data.get("error"):
         return "failed", str(data["error"])
@@ -2981,7 +2993,7 @@ def find_live_child(delegation_id: str) -> Optional[dict]:
     with _reg._active_subagents_lock:  # noqa: SLF001
         for rec in _reg._active_subagents.values():  # noqa: SLF001
             if delegation_id in str(rec.get("goal") or ""):
-                return {"subagent_id": rec.get("subagent_id"),
+                return {"subagent_id": rec.get("subagent_id"), "agent": rec.get("agent"),
                         "session_id": str(getattr(rec.get("agent"), "session_id", "") or "")}
     return None
 
@@ -3014,18 +3026,89 @@ parent_resolver = resolve_parent
 cancel_child = _cancel_child_default
 
 
-async def _note_child_session(entry: dict, state: BoomerangWakeState) -> None:
-    """Record the child's session id on the claim (RC-B keys the freshness exclusion on it)."""
+async def _note_child_session(entry: dict, state: BoomerangWakeState, runner: Any = None) -> None:
+    """Record the child's session id on the claim (RC-B keys the freshness exclusion on it). While it runs,
+    hand it a gateway shutdown it registered too late for :func:`interrupt_wake_children` (t_cc0f520a)."""
+    noted = False
     while True:
-        try:
-            rec = find_live_child(entry["delegation_id"])
-        except Exception:
-            rec = None
-        if rec and rec.get("session_id"):
-            await asyncio.to_thread(state.update_claim, entry["key"], child_session=rec["session_id"],
-                                    subagent_id=rec.get("subagent_id"))
-            return
+        reason = _shutdown_reason(runner)
+        if not noted or reason:
+            try:
+                rec = find_live_child(entry["delegation_id"])
+            except Exception:
+                rec = None
+            if rec and reason:
+                _interrupt_for_shutdown(rec.get("agent"), reason)
+                return
+            if rec and rec.get("session_id"):
+                await asyncio.to_thread(state.update_claim, entry["key"], child_session=rec["session_id"],
+                                        subagent_id=rec.get("subagent_id"))
+                noted = True
         await asyncio.sleep(0.5)
+
+
+async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState, parent: Any, mode: str) -> tuple:
+    """One child run on a worker thread, its session id noted on the claim while it runs. None starts once
+    the gateway's shutdown has swept the wake children (Prism 7f53f6051b6a)."""
+    if _shutdown_reason(runner):
+        return "interrupted", _shutdown_reason(runner)
+    watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
+    try:
+        return await asyncio.to_thread(run_child, parent, build_goal(entry), mode)
+    finally:
+        watcher.cancel()
+
+
+def _rerun_interrupted(runner: Any, route: Optional[dict], status: str, final: Any) -> bool:
+    """t_cc0f520a: True when an interrupted child earns its one automatic re-run. Not for the gateway's
+    own stop (the claim stays open for the next boot), not for an explicit stop of the child itself
+    (``interrupt_subagent``: delegate_task action=stop, the budget cancel), and not when an overridden
+    route already ran a second child on the parent (t_54bbaca0)."""
+    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
+    from tools.delegate_tool_registry import EXPLICIT_STOP_PREFIX
+
+    text = str(final or "")
+    return (status == "interrupted" and text != _INTERRUPT_REASON_GATEWAY_RESTART
+            and not text.startswith(EXPLICIT_STOP_PREFIX) and not _gateway_stopping(runner)
+            and not (route and route.get("fell_back")))
+
+
+#: t_cc0f520a: the runner attribute holding its shutdown's interrupt reason once :func:`interrupt_wake_children`
+#: ran. A wake child that registers after the sweep gets it from its watcher; one not yet started never starts.
+_SHUTDOWN_REASON_ATTR = "_wake_children_shutdown_reason"
+
+
+def _shutdown_reason(runner: Any) -> Optional[str]:
+    reason = getattr(runner, _SHUTDOWN_REASON_ATTR, None)
+    return reason if isinstance(reason, str) and reason else None
+
+
+def _interrupt_for_shutdown(agent: Any, reason: str) -> bool:
+    from agent.interrupt_compat import request_hard_interrupt
+    from gateway.run import _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN
+
+    try:
+        return bool(agent is not None and request_hard_interrupt(
+            agent, reason, tool_reason=_INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN))
+    except Exception as exc:
+        logger.debug("kanban boomerang-wake: shutdown interrupt of a wake child failed: %s", exc)
+        return False
+
+
+def interrupt_wake_children(runner: Any, reason: str) -> int:
+    """Hard-interrupt every live boomerang-wake child with ``reason``; the count interrupted. A wake child is
+    detached from its home session's turn (t_cc0f520a), so the shutdown's interrupt of running agents no
+    longer reaches it through a parent: the gateway calls this on its way down instead."""
+    from tools import delegate_tool_registry as _reg
+
+    try:
+        setattr(runner, _SHUTDOWN_REASON_ATTR, reason)   # before the snapshot: a later registrant's watcher reads it
+    except Exception as exc:
+        logger.debug("kanban boomerang-wake: shutdown reason not recorded on the runner: %s", exc)
+    with _reg._active_subagents_lock:  # noqa: SLF001
+        agents = [rec.get("agent") for rec in _reg._active_subagents.values()  # noqa: SLF001
+                  if str(rec.get("goal") or "").startswith(GOAL)]
+    return sum(_interrupt_for_shutdown(agent, reason) for agent in agents)
 
 
 async def run_entry(runner: Any, entry: dict, state: BoomerangWakeState) -> None:
@@ -3160,11 +3243,16 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                 route["fall_back"] = _FallBackGate(runner, state, key, extra.get("wake_model_fallback"),
                                                    route.get("parent_mode") or mode)
             CURRENT_ROUTE.set(route)   # asyncio.to_thread copies it into the child's thread
-            watcher = asyncio.ensure_future(_note_child_session(entry, state))
-            try:
-                status, final = await asyncio.to_thread(run_child, parent, build_goal(entry), mode)
-            finally:
-                watcher.cancel()
+            status, final = await _run_child_watched(runner, entry, state, parent, mode)
+            if _rerun_interrupted(runner, route, status, final):
+                # t_cc0f520a: an interrupted child is re-run once, its cause kept on the claim; the
+                # second outcome is the one reported (a second interrupt then fails as before).
+                live = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
+                                               interrupt_reason=_first_line(final, 200))
+                if live and live.get("state") not in (STATE_CANCELLED, STATE_TERMINAL):
+                    logger.warning("kanban boomerang-wake: %s child interrupted (%s); re-running it once delegation=%s",
+                                   entry.get("task_id"), _first_line(final, 200), entry.get("delegation_id"))
+                    status, final = await _run_child_watched(runner, entry, state, parent, mode)
     except Exception as exc:
         status, final = "failed", f"dispatch failed: {exc}"
     live = await asyncio.to_thread(state.get_claim, key) or entry

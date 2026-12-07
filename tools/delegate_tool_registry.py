@@ -101,6 +101,23 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
             return None
         return pending if isinstance(pending, str) and pending.strip() else None
 
+#: The interrupt message of an explicit stop of ONE subagent (delegate_task action=stop, a TUI kill, the
+#: boomerang budget cancel). A caller tells it from a parent/watchdog interrupt by this prefix (t_cc0f520a).
+EXPLICIT_STOP_PREFIX = "Interrupted via TUI ("
+#: Set on the child by ``interrupt_subagent``. Unlike ``_interrupt_message`` no turn exit clears it: the
+#: provider-backoff abort (``agent.turn_recovery.abort_turn_on_interrupt``) returns without the message.
+_EXPLICIT_STOP_ATTR = "_explicit_stop_message"
+
+
+def child_interrupt_message(child: Any, result: dict) -> Optional[str]:
+    """The interrupt message for an interrupted child's result entry: the turn's own, else the explicit
+    stop recorded on the child (Prism 8bf0931c2df7, t_cc0f520a)."""
+    message = result.get("interrupt_message")
+    if not message:
+        message = vars(child).get(_EXPLICIT_STOP_ATTR) if hasattr(child, "__dict__") else None
+    return message if isinstance(message, str) and message else None
+
+
 def interrupt_subagent(subagent_id: str) -> bool:
     """Request that one running subagent stop at its next iteration boundary
     (cooperative: the flag propagates to in-flight tools and recurses into
@@ -110,8 +127,10 @@ def interrupt_subagent(subagent_id: str) -> bool:
     agent = record.get("agent") if record else None
     if agent is None:
         return False
+    message = f"{EXPLICIT_STOP_PREFIX}{subagent_id})"
     try:
-        return bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
+        setattr(agent, _EXPLICIT_STOP_ATTR, message)   # before the stop: the child may return at once
+        return bool(request_hard_interrupt(agent, message))
     except Exception as exc:
         logger.debug("interrupt_subagent(%s) failed: %s", subagent_id, exc)
         return False
