@@ -226,8 +226,6 @@ CALL_ID_HEADER = "x-hermes-call-id"
 SESSION_HEADER = "x-hermes-session"
 _CALL_ID_PROVIDER_RE = re.compile(r"^claude-bpx-\d+$|^claude-bpr$|^(?:custom:)?spark-glm53$")
 _SESSION_PROVIDER_RE = re.compile(r"^(?:custom:)?spark-glm53$")
-# gemini-bridge aux calls carry their own x-hermes-session claim; never strip it there.
-_SESSION_KEEP_PROVIDERS = frozenset({"gemini-bridge", "gemini-ultra", "antigravity"})
 _SESSION_BAD = re.compile(r"[^A-Za-z0-9_.:-]")
 CALL_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}:[0-9a-f]{16}$")
 
@@ -237,6 +235,18 @@ def _session_value(agent):
     if not isinstance(sid, str):
         return None
     return _SESSION_BAD.sub("_", sid.strip()[:64]) or None
+
+
+def _lane_of(agent) -> str:
+    """The lane a request goes to: ``agent.provider``, except that a named ``providers:``
+    entry resolves to provider ``custom`` and keeps its name in ``requested_provider``."""
+    provider = getattr(agent, "provider", "")
+    provider = provider.strip().lower() if isinstance(provider, str) else ""
+    if provider == "custom":
+        requested = getattr(agent, "requested_provider", "")
+        if isinstance(requested, str) and requested.strip():
+            return requested.strip().lower()
+    return provider
 
 
 def _call_id_profile() -> str:
@@ -258,22 +268,20 @@ def stamp_call_id(agent, api_kwargs):
     never carries a stale id to another lane)."""
     if not isinstance(api_kwargs, dict):
         return None
-    provider = getattr(agent, "provider", "")
-    provider = provider.strip().lower() if isinstance(provider, str) else ""
+    provider = _lane_of(agent)
     try:
         eh = dict(api_kwargs.get("extra_headers") or {})
     except (TypeError, ValueError):
         return None  # unusual extra_headers shape: leave the request exactly as built
     changed = False
+    # Session only ON the GLM lane; other lanes' x-hermes-session (claude pool
+    # affinity, gemini-bridge claims) is theirs and is left as built.
     if _SESSION_PROVIDER_RE.fullmatch(provider):
         session = _session_value(agent)
         if session:
             eh[SESSION_HEADER] = session
         else:
             eh.pop(SESSION_HEADER, None)
-        changed = True
-    elif SESSION_HEADER in eh and provider not in _SESSION_KEEP_PROVIDERS:
-        eh.pop(SESSION_HEADER)  # a reused kwargs dict never carries the session to another lane
         changed = True
     if not _CALL_ID_PROVIDER_RE.fullmatch(provider):
         if CALL_ID_HEADER in eh:

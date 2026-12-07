@@ -107,6 +107,52 @@ def test_glm_gate_lane_sends_call_id_and_session(recorded, monkeypatch, provider
     assert sent[0][rh.SESSION_HEADER] == "20261206_191900_ab12cd"
 
 
+def test_glm_lane_from_the_real_resolver_sends_both_headers(recorded, monkeypatch):
+    """``model.provider: custom:spark-glm53`` resolves to provider=custom; the named
+    route lives in requested_provider, and the headers must follow it."""
+    from hermes_cli import runtime_provider as rp
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    config = {
+        "model": {"provider": "custom:spark-glm53", "default": "glm-5.3-nvfp4"},
+        "providers": {"spark-glm53": {"api": "http://10.0.0.47:8443/v1", "api_key": "k", "default_model": "glm-5.3-nvfp4"}},
+    }
+    monkeypatch.setattr(rp, "load_config", lambda: config)
+    runtime = rp.resolve_runtime_provider(requested="custom:spark-glm53")
+    assert runtime["provider"] == "custom"  # the shape the gateway hands the agent
+
+    sent = _direct(monkeypatch)
+    agent = _agent(runtime["provider"])
+    agent.requested_provider = runtime["requested_provider"]
+    agent.session_id = "s-glm"
+    cch.interruptible_api_call(agent, {"model": "glm-5.3-nvfp4"})
+
+    assert rh.CALL_ID_RE.fullmatch(sent[0][rh.CALL_ID_HEADER])
+    assert recorded[0]["call_id"] == sent[0][rh.CALL_ID_HEADER]
+    assert sent[0][rh.SESSION_HEADER] == "s-glm"
+
+
+def test_requested_provider_only_counts_on_the_bare_custom_runtime(recorded, monkeypatch):
+    """A stale requested_provider never turns another lane into the GLM lane."""
+    sent = _direct(monkeypatch)
+    agent = _agent("openrouter")
+    agent.requested_provider = "custom:spark-glm53"
+    agent.session_id = "s1"
+    cch.interruptible_api_call(agent, {"model": "m"})
+    assert rh.SESSION_HEADER not in sent[0] and rh.CALL_ID_HEADER not in sent[0]
+
+
+def test_pool_affinity_session_header_survives_the_stamp():
+    """claude-apr pins a conversation to one sub by x-hermes-session; stamping must keep it."""
+    agent = _agent("claude-apr")
+    agent.session_id = "s-pool"
+    kwargs = {"model": "m", "extra_headers": rh._pool_affinity_headers(agent)}
+    assert kwargs["extra_headers"][rh.SESSION_HEADER] == "s-pool"
+    rh.stamp_call_id(agent, kwargs)
+    assert kwargs["extra_headers"][rh.SESSION_HEADER] == "s-pool"
+
+
 def test_glm_session_value_is_clipped_to_a_header_safe_charset(recorded, monkeypatch):
     sent = _direct(monkeypatch)
     agent = _agent("spark-glm53")
@@ -128,11 +174,11 @@ def test_glm_lane_without_session_sends_no_session_header(recorded, monkeypatch)
     "provider", ["anthropic", "openrouter", "claude-apr", "claude-bpx-21", "custom", "custom:other-serve", "spark-glm53x"]
 )
 def test_session_header_never_reaches_other_lanes(recorded, monkeypatch, provider):
-    """A kwargs dict reused after a failover off spark-glm53 never carries the session elsewhere."""
+    """Only the GLM lane gets the session stamped; every other lane is sent as built."""
     sent = _direct(monkeypatch)
     agent = _agent(provider)
     agent.session_id = "s1"
-    kwargs = {"model": "m", "extra_headers": {rh.SESSION_HEADER: "s1"}}
+    kwargs = {"model": "m"}
     cch.interruptible_api_call(agent, kwargs)
     assert rh.SESSION_HEADER not in sent[0]
 
