@@ -37,7 +37,10 @@ _CHILD_HEAD = textwrap.dedent(
     import hermes_cli.cron as cli_cron
     import tools.delegate_tool_registry as registry
 
-    cli_cron._abandon_record_wait_secs = lambda: 2.0  # read by the one-shot handler at install time
+    # Read by the one-shot handler at install time. Short (5 s) only where the scenario waits the whole
+    # budget (lock, stalled); a 2 s bound on a record that should finish lost the row on a loaded
+    # runner (assert None == (1,), t_e1695b5d).
+    cli_cron._abandon_record_wait_secs = lambda: float(sys.argv[3])
     blackbox._config = lambda: {"enabled": True, "alerts_enabled": False,
                                 "record_subagents": True, "retention_days": 3650}
     store._connect().close()
@@ -113,13 +116,17 @@ _CHILD_HEAD = textwrap.dedent(
 )
 
 
+# lock and stalled wait out the whole join, so their bound stays short; the rest must finish the record.
+_RECORD_WAIT = {"lock": 5.0, "stalled": 5.0}
+
+
 def _run_child(tmp_path, scenario):
     env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": str(REPO)}
     env.pop("PYTEST_CURRENT_TEST", None)
     started = time.monotonic()
     try:
-        proc = subprocess.run([sys.executable, "-c", _CHILD_HEAD, TID, scenario], cwd=REPO, env=env,
-                              capture_output=True, text=True, timeout=25)
+        argv = [sys.executable, "-c", _CHILD_HEAD, TID, scenario, str(_RECORD_WAIT.get(scenario, 15.0))]
+        proc = subprocess.run(argv, cwd=REPO, env=env, capture_output=True, text=True, timeout=25)
     except subprocess.TimeoutExpired:
         pytest.fail(f"hermes -z hung after the signal ({scenario})")
     return proc, time.monotonic() - started
