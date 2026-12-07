@@ -1292,6 +1292,18 @@ def test_scheduled_wake_on_human_card_wakes_owner_once(env):
     assert _tick(env) == [], "the second tick must not re-wake"
 
 
+def test_scheduled_wake_claimed_by_another_home_does_not_wake(env):
+    """Prism 7523c52873b5: this home's kanban.dispatch_profiles refuses `default`, but another home's
+    dispatcher on the shared board claimed the card after the wake; the owner must not be told it cannot
+    spawn."""
+    import hermes_cli.kanban_db_dispatch as kdd
+
+    env["monkeypatch"].setattr(kdd, "_dispatch_profile_allowlist", lambda _norm: frozenset({"sage"}))
+    tid = _scheduled_wake_elapses(env, "default")
+    _event(tid, "claimed", {"lock": "other-home:1"})
+    assert _tick(env) == []
+
+
 def test_scheduled_wake_on_spawnable_card_does_not_wake(env):
     tid = _scheduled_wake_elapses(env, "default")   # profile_exists("default") is always True
     with kb.connect_closing() as conn:

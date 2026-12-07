@@ -994,6 +994,9 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
     elif kind == "schedule_elapsed":
         if not nonspawnable(r["assignee"]):
             return None   # a worker card: the dispatcher spawns it
+        if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND id > ? AND kind = 'claimed' LIMIT 1",
+                        (r["task_id"], r["id"])).fetchone():
+            return None   # another home's dispatcher on a shared board claimed it after the wake
         item.update(trigger=TRIGGER_WOKE_NONSPAWNABLE, assignee=str(r["assignee"]))
     elif kind == "review_requested":
         # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
