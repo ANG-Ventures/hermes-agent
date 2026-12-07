@@ -1758,6 +1758,8 @@ def _start_late_completion(
             entry["error"] = error
         elif status == "failed":
             entry["error"] = result.get("error", "Subagent did not produce a response.")
+        if status == "interrupted" and result.get("interrupt_message"):
+            entry["interrupt_message"] = result["interrupt_message"]
         if not hung and (error or status == "failed"):
             # A genuine failure of this child, raised or returned: reap
             # whatever it spawned.
@@ -3164,6 +3166,10 @@ def _run_single_child(
             # Same reap as the raise path below: a child that fails by
             # RETURNING must not leave its live subtree running.
             _reap_subtree(child, "error")
+        # Who stopped the child (as _build_result_entry): an explicit stop
+        # (interrupt_subagent) is told from other interrupts by this text.
+        if status == "interrupted" and result.get("interrupt_message"):
+            entry["interrupt_message"] = result["interrupt_message"]
 
         # T1-24: schema-validation outcome — emitted ONLY when a schema was
         # requested, so legacy (schema-less) payloads keep their exact shape.

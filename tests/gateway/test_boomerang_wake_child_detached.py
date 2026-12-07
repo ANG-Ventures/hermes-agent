@@ -257,3 +257,179 @@ def test_wake_child_after_the_shutdown_sweep_is_interrupted_or_never_starts(monk
         with reg._active_subagents_lock:
             reg._active_subagents.pop("sa-late", None)
     assert late._interrupt_message == _INTERRUPT_REASON_GATEWAY_RESTART and late._hard_interrupt_requested.is_set()
+
+
+class _StubChild:
+    """A child for the REAL sync supervisor (``delegate_tool._run_single_child``): runs until it is
+    hard-interrupted, then returns what ``run_conversation`` returns for an interrupt (the
+    tests/tools/test_delegate_failed_return_reaps.py ``_Agent`` shape)."""
+
+    def __init__(self, sid):
+        self._subagent_id = sid
+        self._parent_subagent_id = None
+        self._delegate_parent_ref = None
+        self._delegate_depth = 1
+        self._delegate_role = "leaf"
+        self.model = "test/model"
+        self.session_id = f"sess-{sid}"
+        self._interrupt_requested = False
+        self._interrupt_message = None
+        self._active_children = []
+        self.interrupt_seen = threading.Event()
+        self.tool_progress_callback = None
+
+    def get_activity_summary(self):
+        return {"api_call_count": 1, "max_iterations": 10, "current_tool": None, "last_activity_ts": time.time()}
+
+    def hard_interrupt(self, message=None, **_kw):
+        self._interrupt_requested = True
+        self._interrupt_message = message
+        self.interrupt_seen.set()
+
+    def steer(self, text):
+        return True
+
+    def close(self):
+        pass
+
+    def run_conversation(self, user_message, task_id=None, stream_callback=None):
+        self.interrupt_seen.wait(10)
+        return {"interrupted": True, "interrupt_message": self._interrupt_message,
+                "final_response": "Operation interrupted.", "messages": [], "api_calls": 1}
+
+
+class LiveSupervisorDelegate:
+    """``delegate_task`` with the REAL supervisor: the child runs through ``_run_single_child`` (the
+    path a sync delegate_task child takes in production), not a hand-built result dict."""
+
+    def __init__(self):
+        self.calls = 0
+        self.child = None
+        self.started = threading.Event()
+
+    def __call__(self, *, goal, parent_agent, **_kw):
+        self.calls += 1
+        self.child = _StubChild(f"sa-live-{self.calls}")
+        _attach_child(parent_agent, self.child)
+        self.started.set()
+        entry = delegate_tool._run_single_child(0, goal, self.child, parent_agent)
+        return json.dumps({"results": [entry]})
+
+
+def _await_registered(sid, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with reg._active_subagents_lock:
+            if sid in reg._active_subagents:
+                return True
+        time.sleep(0.02)
+    return False
+
+
+def test_explicit_stop_through_live_supervisor_is_not_rerun(tmp_path, monkeypatch):
+    """Send-back t_cc0f520a (Prism e7e1b222e9f6): the real supervisor must carry the stop's message,
+    or every owner stop reads 'no interrupt reason recorded' and is re-run (or falls back)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "qa"))
+    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    parent, child = _bare_agent(), _StubChild("sa-live-x")
+    box = {}
+    th = threading.Thread(target=lambda: box.setdefault("entry", delegate_tool._run_single_child(0, ah.GOAL, child, parent)))
+    th.start()
+    assert _await_registered("sa-live-x")
+    assert reg.interrupt_subagent("sa-live-x")
+    th.join(10)
+    assert not th.is_alive()
+    entry = box["entry"]
+    assert entry["status"] == "interrupted"
+    monkeypatch.setattr(delegate_tool, "delegate_task", lambda **_kw: json.dumps({"results": [entry]}))
+    status, final = ah._run_child_once(parent, ah.GOAL, "fork", None)
+    assert status == "interrupted"
+    assert final.startswith(reg.EXPLICIT_STOP_PREFIX), f"live supervisor dropped the stop's message: {final!r}"
+    assert ah._rerun_interrupted(SimpleNamespace(), None, status, final) is False
+
+
+def test_owner_stop_on_the_live_supervisor_runs_one_child_and_keeps_the_wake(env, tmp_path):
+    """End to end on the real supervisor: the owner's stop gives exactly one child run, outcome
+    failed, and the plain card wake is delivered."""
+    env["monkeypatch"].setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "qa"))
+    env["monkeypatch"].setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    fake = LiveSupervisorDelegate()
+    th = _start(env, entry, fake, _bare_agent())
+    assert _await_registered(fake.child._subagent_id)
+    assert reg.interrupt_subagent(fake.child._subagent_id)
+    th.join(10)
+    assert not th.is_alive()
+    assert fake.calls == 1, "the owner's stop re-ran the wake child"
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["outcome"] == "failed"
+    assert claim["reason"] == f"child interrupted: {reg.EXPLICIT_STOP_PREFIX}{fake.child._subagent_id})"
+    assert [t.text for t in env["adapter"].handled] == [entry["wake_text"]]
+
+
+def test_summary_mode_child_is_kept_off_the_live_parent(env):
+    """Prism 1daae7371a2e: in summary mode the child's parent is ``snapshot_parent(live)``, a view that
+    shares the live agent's ``_active_children`` list. The detach holds the view delegate_task attaches
+    to, so the child stays off that shared list and a /stop of the live home does not reach it."""
+    from agent.route_snapshot import snapshot_parent
+
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    live = _bare_agent()
+    live.base_url, live.api_key = "http://localhost:1", "k"
+    view = snapshot_parent(live)
+    assert view is not live and view._active_children is live._active_children
+    fake = FakeDelegate(lambda goal: _verdict(entry, "complete", summary="verified in summary mode"))
+    env["monkeypatch"].setattr(delegate_tool, "delegate_task", fake)
+
+    async def resolved(*_a, **_k):
+        return view, "summary"
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", resolved)
+    th = threading.Thread(target=lambda: asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState())))
+    th.start()
+    assert fake.started.wait(10)
+    request_hard_interrupt(live, _INTERRUPT_REASON_STOP)
+    time.sleep(0.2)
+    assert fake.child not in live._active_children
+    assert fake.child._interrupt_requested is False, "the live home's stop reached the summary-mode child"
+    fake.release.set()
+    th.join(10)
+    assert not th.is_alive() and fake.calls == 1
+    [turn] = env["adapter"].handled
+    assert "verified in summary mode" in turn.text
+
+
+def test_gateway_shutdown_reaches_a_wake_child_of_an_idle_home():
+    """The shutdown hook in ``_interrupt_running_agents``: the home is idle (not in _running_agents),
+    yet its detached wake child still gets the shutdown's reason."""
+    from gateway.run_shutdown import GatewayShutdownMixin
+
+    runner = SimpleNamespace(_running_agents={}, _interrupt_api_server_runs=lambda reason: 0,
+                             _interrupt_deferred_agent_workers=lambda reason: 0)
+    wake = _bare_agent()
+    with reg._active_subagents_lock:
+        reg._active_subagents["sa-idle"] = {"subagent_id": "sa-idle", "goal": ah.GOAL + " card t_x", "agent": wake}
+    try:
+        GatewayShutdownMixin._interrupt_running_agents(runner, _INTERRUPT_REASON_GATEWAY_RESTART)
+    finally:
+        with reg._active_subagents_lock:
+            reg._active_subagents.pop("sa-idle", None)
+    assert wake._interrupt_message == _INTERRUPT_REASON_GATEWAY_RESTART and wake._hard_interrupt_requested.is_set()
+
+
+def test_explicit_stop_after_timed_out_running_keeps_its_message_on_the_late_entry(tmp_path, monkeypatch):
+    """The late-completion entry (a child past its timeout, still running) carries the stop's message
+    too, so a joined late result is told apart the same way."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "qa"))
+    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    parent, child = _bare_agent(), _StubChild("sa-late-x")
+    entry = delegate_tool._run_single_child(0, ah.GOAL, child, parent)
+    assert entry["status"] == delegate_tool.TIMED_OUT_RUNNING
+    assert reg.interrupt_subagent("sa-late-x")
+    late = delegate_tool._join_late_result(entry)
+    assert late["status"] == "interrupted"
+    assert late.get("interrupt_message", "").startswith(reg.EXPLICIT_STOP_PREFIX)
