@@ -1392,6 +1392,20 @@ def test_touch_card_tap_opens_instead_of_dragging():
     assert "PASS" in result.stdout
 
 
+def test_task_link_helpers_open_and_clear_the_drawer_query():
+    """kanban.ace/t/<card> lands on /kanban?task=<card>: the page must find the card's
+    board (current first, then the others) and keep the open drawer in the address bar.
+    Runs the real helpers extracted from the bundle under node (t_4e711484)."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    bundle = Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "dist" / "index.js"
+    probe = Path(__file__).parent / "fixtures" / "kanban_task_link_probe.js"
+    result = subprocess.run([node, str(probe), str(bundle)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert "PASS" in result.stdout
+
+
 # Run clock: current run start, not first-ever start
 # ---------------------------------------------------------------------------
 
