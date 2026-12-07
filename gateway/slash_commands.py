@@ -1761,7 +1761,15 @@ class GatewaySlashCommandsMixin(
                 session_key, cleanup_exc)
 
     async def _handle_reset_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
-        """Handle /new or /reset command."""
+        """Handle /new or /reset command. However it ends, its drop note ends with it (PR-B F4)."""
+        try:
+            return await self._reset_session_command(event)
+        finally:
+            from gateway import queue_mgmt
+            queue_mgmt.end_reset_note(self, self._session_key_for_source(event.source))
+
+    async def _reset_session_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
+        """The /new or /reset body (``_handle_reset_command`` ends its drop note)."""
         source = event.source
         session_key = self._session_key_for_source(source)
         self._invalidate_session_run_generation(session_key, reason="session_reset")

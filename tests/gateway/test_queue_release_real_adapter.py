@@ -175,7 +175,7 @@ class _Rig:
             if await qm.gate_stopped_event(runner, KEY, event, adapter):   # the real stopped-session gate
                 return None
             text = event.text or ""
-            generation = runner._begin_session_run_generation(KEY)
+            generation = runner._begin_turn_run_generation(KEY)   # as _handle_message does
             self.turn_running += 1
             try:
                 await runner._run_agent(message=text, context_prompt="", history=[], source=_source(),

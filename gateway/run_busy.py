@@ -214,6 +214,32 @@ def leftover_steer_display_metadata(agent: Any, leftover: Optional[str]) -> dict
     return _drained_display_metadata(agent.__dict__, lock, leftover)
 
 
+def take_unread_person_steer(agent: Any) -> tuple:
+    """Take the agent's unread steer for /stop, a busy ``/queue run`` and /new (PR-B, t_1eb0a176). It
+    closes steering and drains under the steer lock (``_drain_pending_steer_and_close``): the stopped
+    agent then refuses further steers, so the surface queues the next message, and the next turn's
+    ``_open_steer`` reopens it. Returns ``(text, display_metadata, internal)``; text None when nothing
+    was buffered. A failure after the drain keeps the text as a person's, with no metadata."""
+    take = getattr(agent, "_drain_pending_steer_and_close", None)
+    if not callable(take):
+        take = getattr(agent, "_drain_pending_steer", None)
+    if not callable(take):
+        return None, {}, False
+    try:
+        text = take()
+    except Exception:
+        logger.warning("unread steer take failed; the agent keeps its buffer", exc_info=True)
+        return None, {}, False
+    if not isinstance(text, str) or not text.strip():
+        return None, {}, False
+    try:
+        meta = leftover_steer_display_metadata(agent, text)
+        return text, meta, leftover_steer_is_internal(agent, text)
+    except Exception:
+        logger.warning("unread steer provenance read failed; kept as a person's steer", exc_info=True)
+        return text, {}, False
+
+
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None) -> None:
     cleaned = (text or "").strip()
     if not cleaned:
@@ -2003,10 +2029,14 @@ class GatewayBusySessionMixin:
         from gateway.run import _INTERRUPT_REASON_RESET
         # Interrupt the agent first, then clear the adapter's pending queue so the stale "/reset" text
         # doesn't get re-processed as a user message after the interrupt completes. See #2170.
-        await self._interrupt_and_clear_session(
-            quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="new_command",
-        )
-        return await self._handle_reset_command(event)
+        from gateway import queue_mgmt
+        try:
+            await self._interrupt_and_clear_session(
+                quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="new_command",
+            )
+            return await self._handle_reset_command(event)
+        finally:   # a raise must not leave the take's count for the next reset (PR-B F4)
+            queue_mgmt.end_reset_note(self, quick_key)
 
     async def _busy_queue_command(self, event: MessageEvent, quick_key: str, source):
         # Each /queue is its own full agent turn, run FIFO after the current run; never merged.

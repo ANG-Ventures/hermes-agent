@@ -241,6 +241,39 @@ def hold_user_items(runner: Any, key: str, adapter: Any) -> int:
         return 0
 
 
+def hold_leftover_steer(runner: Any, key: str, event: Any, *, generation: Any = None, front: bool = False) -> bool:
+    """The one custody step for a person's unread steer taken out of a stopped turn (PR-B, t_1eb0a176):
+    into held at the place recorded when the steer was accepted (``front``: the head, for an item that
+    was next). When a user reset (/new, /reset) invalidated *generation*, it is dropped instead: counted
+    in the reset reply while that reply is pending, else logged at WARNING. True when held. Fails
+    toward keeping it: on an error it goes to the end of held."""
+    try:
+        state = runner._session_state(key)
+        reset_gen = int(getattr(state.persistent, "user_reset_generation", 0) or 0)
+        if generation is not None and reset_gen and reset_gen >= int(generation):
+            log_items(runner, "reset_drop", key, [event])
+            if key in runner.__dict__.get("_queue_reset_pending", ()):
+                note_reset_drop(runner, key, 1)
+            else:
+                logger.warning("queue_mgmt op=reset_drop_uncounted session=%s (the reset reply has gone)", key)
+            return False
+        held = state.conversation.held_queue
+        place = 0 if front else leftover_steer_index(runner, key, list(held), generation=generation)
+        held.insert(place, event)
+    except Exception:
+        logger.warning("queue_mgmt leftover hold failed for %s; held at the end", key, exc_info=True)
+        try:
+            held = runner._session_state(key).conversation.held_queue
+            if not any(e is event for e in held):
+                held.append(event)
+        except Exception:
+            logger.error("queue_mgmt leftover hold failed for %s; the steer is lost", key, exc_info=True)
+            return False
+    logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=leftover", key, len(held))
+    log_items(runner, "hold", key, [event])
+    return True
+
+
 async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) -> bool:
     """Park automatic arrivals after /stop; only a human turn resumes automatic work."""
     state = runner._session_state(key).conversation
@@ -307,14 +340,30 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
 # Meanwhile the event is in no store, so it is marked here; any generation invalidation (/stop, /new,
 # /queue run busy, lease reject), a scope clear or a cancelled task puts it back at the FRONT of held.
 
-def mark_inflight(runner: Any, key: str, event: Any) -> None:
+def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) -> bool:
     """The ONE record of a popped, unclaimed user follow-up (Apollo ruling on PR 573): a user event
-    sets it, None or a system event clears it. Nothing is written on the event. Never raises."""
+    sets it, None or a system event clears it. Nothing is written on the event. With *generation* (the
+    writer's run generation) a stale writer writes nothing, so it cannot clear a successor's record
+    (PR-B). A person item already marked when another is written is held first (at the front, or at
+    its leftover place) and logged at ERROR. True on a write. Never raises."""
     try:
+        if generation is not None and not runner._is_session_run_current(key, generation):
+            return False
         state = runner._session_state(key).conversation
-        state.inflight_followup = event if event is not None and not is_system_event(runner, event) else None
+        new = event if event is not None and not is_system_event(runner, event) else None
+        old = getattr(state, "inflight_followup", None)
+        if new is not None and old is not None and old is not new and is_person_item(runner, old):
+            logger.error("queue_mgmt op=invariant_violation session=%s: the in-flight mark held another "
+                         "person item; holding it", key)
+            held = state.held_queue
+            held.insert(leftover_steer_index(runner, key, list(held))
+                        if getattr(old, "_leftover_steer", False) else 0, old)
+            log_items(runner, "hold", key, [old])
+        state.inflight_followup = new
+        return True
     except Exception:
         logger.debug("queue_mgmt inflight mark failed for %s", key, exc_info=True)
+        return False
 
 
 def claim_inflight(runner: Any, key: str, event: Any) -> bool:
@@ -689,11 +738,41 @@ def note_reset_drop(runner: Any, key: str, count: int) -> None:
 def take_reset_drop_suffix(runner: Any, key: str) -> str:
     """Consume the recorded drop count as a reply line. Never raises."""
     try:
+        runner.__dict__.get("_queue_reset_pending", set()).discard(key)   # a later late leftover: logged only
+        runner.__dict__.get("_queue_reset_owner", {}).pop(key, None)
         count = runner.__dict__.get("_queue_reset_drops", {}).pop(key, 0)
         return ("\n" + t("gateway.queue.dropped_on_reset", count=count)) if count else ""
     except Exception:
         logger.warning("queue_mgmt reset-drop suffix failed for %s", key, exc_info=True)
         return ""
+
+
+def _current_task() -> Any:
+    """The asyncio task running this reset (its note owner), or None off the loop."""
+    import asyncio
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def end_reset_note(runner: Any, key: str) -> None:
+    """A /new or /reset ended (PR-B F4): clear its reset-pending flag and drop count, so a failed reset cannot
+    carry them into the note of the next reset. A count still set means the reply did not go out: logged at WARNING.
+    A no-op after the reply took its suffix, and when another reset on this key has cleared its scope since
+    (its task owns the note now: independent read 2, P3-1). Never raises."""
+    try:
+        owner = runner.__dict__.get("_queue_reset_owner", {}).get(key)
+        if owner is not None and owner is not _current_task():
+            return
+        runner.__dict__.get("_queue_reset_owner", {}).pop(key, None)
+        runner.__dict__.get("_queue_reset_pending", set()).discard(key)
+        count = runner.__dict__.get("_queue_reset_drops", {}).pop(key, 0)
+        if count:
+            logger.warning("queue_mgmt op=reset_drop_uncounted session=%s count=%d (the reset failed before "
+                           "its reply)", key, count)
+    except Exception:
+        logger.debug("queue_mgmt end_reset_note failed for %s", key, exc_info=True)
 
 
 def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]]:
@@ -714,6 +793,12 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]
         if reason in USER_RESET_REASONS:
             note_reset_drop(runner, key, len(held) + len(users_overflow))
             log_items(runner, "reset_drop", key, held + users_overflow)
+            try:   # a stopped turn's late leftover is then dropped and counted, not held (PR-B)
+                state.persistent.user_reset_generation = int(state.persistent.invalidated_run_generation)
+                runner.__dict__.setdefault("_queue_reset_pending", set()).add(key)
+                runner.__dict__.setdefault("_queue_reset_owner", {})[key] = _current_task()
+            except Exception:
+                logger.warning("queue_mgmt reset generation not recorded for %s", key, exc_info=True)
             return None
         # Automatic resets have no reply target, so they must not drop anything (D5/D21): carry the
         # held items AND any active user items into the held store. An unknown reason is treated

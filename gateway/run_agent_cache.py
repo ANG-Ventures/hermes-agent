@@ -566,6 +566,15 @@ class GatewayAgentCacheMixin:
         persistent.run_generation = int(persistent.run_generation) + 1
         return persistent.run_generation
 
+    def _begin_turn_run_generation(self, session_key: str) -> int:
+        """A turn starts: claim its run generation and record it as the last turn started. A stopped turn's
+        late leftover is held only while it is still the last turn started (PR-B F2, t_1eb0a176);
+        invalidation claims a generation without this record."""
+        generation = self._begin_session_run_generation(session_key)
+        if session_key:
+            self._session_state(session_key).persistent.last_turn_generation = generation
+        return generation
+
     def _invalidate_session_run_generation(self, session_key: str, *, reason: str = "") -> int:
         """Invalidate any in-flight run token for ``session_key``.
 
@@ -695,30 +704,95 @@ class GatewayAgentCacheMixin:
             getattr(store, "_entries", {}).get(session_key), "session_id", None)
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
-        _generation_at_interrupt = self._interrupt_running_turn(
-            session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
-        )
-        _stop_clock.mark("bump")
-        _reason = str(invalidation_reason or "")
-        if release_running_state and state is not None and state.turn.agent is not None:
-            # Synchronous, right after the bump: the slot stays held through the awaits below, and
-            # a command sent in that window waits for the release instead of being rejected.
-            state.turn.stopping = True
-        if _reason.startswith("stop_command"):
-            self._session_state(session_key).conversation.automatic_turns_paused = True
-        if _reason.startswith("stop_command") or _reason == "queue_run":
-            # /stop never drops a queued user prompt (spec 2026-10-12 D14). Move every user item out of
-            # the slot (a run-next trigger the post-command drain consumes) and the overflow into the
-            # held store, which no drain reads. Done BEFORE any await so no drain can run between the
-            # generation bump above and the hold. /stop holds internal wakes too; queue_run
-            # preserves its explicit release semantics. /new and /reset stay separate.
-            try:  # fail open: a queue_mgmt failure must never break /stop
-                from gateway import queue_mgmt
-                _hold_adapter = self._delivery_adapter_for(source)
-                if _hold_adapter is not None:
-                    queue_mgmt.hold_user_items(self, session_key, _hold_adapter)
-            except Exception:
-                logger.warning("queue hold skipped on /stop for %s", session_key, exc_info=True)
+        # PR-B (t_1eb0a176): take the agent's unread steer BEFORE the interrupt (the abort path wipes
+        # the buffer) and close steering; it is put down in the finally below, with no await between.
+        _take_reason = str(invalidation_reason or "")
+        _turn_ctx = getattr(getattr(state, "turn", None), "ctx", None) if state is not None else None
+        _taken, _from_result = None, False
+        _gen_seen = int(state.persistent.run_generation) if state is not None else 0
+        from gateway.run import _AGENT_PENDING_SENTINEL as _PENDING
+        if (running_agent is not None and running_agent is not _PENDING
+                and getattr(_turn_ctx, "source", None) is not None
+                and (_take_reason.startswith("stop_command") or _take_reason in ("queue_run", "new_command"))):
+            from gateway.run_busy import take_unread_person_steer
+            _taken = take_unread_person_steer(running_agent) + (state.persistent.run_generation,)
+            _result = (getattr(_turn_ctx, "result_holder", None) or [None])[0]
+            _handed_back = _result.get("pending_steer") if isinstance(_result, dict) else None
+            if (_taken[0] is None and isinstance(_handed_back, str) and _handed_back.strip()
+                    and not getattr(_turn_ctx, "leftover_claimed", True)):
+                # F1: the steer the finalizer already handed back to the turn (R), which the turn has not yet
+                # reached its stale check with: claimed here exactly once (the turn's check sets the same flag).
+                _turn_ctx.leftover_claimed = True
+                _result.pop("pending_steer", None)
+                _from_result = True
+                try:
+                    from gateway.run_busy import leftover_steer_display_metadata, leftover_steer_is_internal
+                    _taken = (_handed_back, leftover_steer_display_metadata(running_agent, _handed_back),
+                              leftover_steer_is_internal(running_agent, _handed_back), _turn_ctx.run_generation)
+                except Exception:
+                    logger.warning("handed-back steer provenance read failed; kept as a person's", exc_info=True)
+                    _taken = (_handed_back, {}, False, _turn_ctx.run_generation)
+        try:
+            _generation_at_interrupt = self._interrupt_running_turn(
+                session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
+            )
+            _stop_clock.mark("bump")
+            _persistent = self._session_state(session_key).persistent   # every caller is a person's command
+            _persistent.person_invalidated_generation = int(_persistent.invalidated_run_generation)
+            _reason = str(invalidation_reason or "")
+            if release_running_state and state is not None and state.turn.agent is not None:
+                # Synchronous, right after the bump: the slot stays held through the awaits below, and
+                # a command sent in that window waits for the release instead of being rejected.
+                state.turn.stopping = True
+            if _reason.startswith("stop_command"):
+                self._session_state(session_key).conversation.automatic_turns_paused = True
+            if _reason.startswith("stop_command") or _reason == "queue_run":
+                # /stop never drops a queued user prompt (spec 2026-10-12 D14). Move every user item out of
+                # the slot (a run-next trigger the post-command drain consumes) and the overflow into the
+                # held store, which no drain reads. Done BEFORE any await so no drain can run between the
+                # generation bump above and the hold. /stop holds internal wakes too; queue_run
+                # preserves its explicit release semantics. /new and /reset stay separate.
+                try:  # fail open: a queue_mgmt failure must never break /stop
+                    from gateway import queue_mgmt
+                    _hold_adapter = self._delivery_adapter_for(source)
+                    if _hold_adapter is not None:
+                        queue_mgmt.hold_user_items(self, session_key, _hold_adapter)
+                except Exception:
+                    logger.warning("queue hold skipped on /stop for %s", session_key, exc_info=True)
+        finally:
+            if _taken is not None and _taken[0] and int(state.persistent.run_generation) == _gen_seen:
+                # The interrupt raised before the generation bump, so the turn runs on: the steer goes back
+                # where it was taken from, once, and the running agent reads it as on ea07 (Prism 24968eb0dc20).
+                try:
+                    if _from_result:
+                        _result["pending_steer"] = _taken[0]
+                        _turn_ctx.leftover_claimed = False
+                    else:
+                        from agent.agent_runtime_helpers import requeue_pending_steer
+                        requeue_pending_steer(running_agent, _taken[0])
+                        running_agent._open_steer()
+                except Exception:
+                    logger.error("unread steer of %s not given back on %s", session_key, _take_reason,
+                                 exc_info=True)
+                _taken = None
+            if _taken is not None and _taken[0]:
+                _text, _meta, _internal, _gen_before = _taken
+                try:
+                    from gateway import queue_mgmt
+                    if _internal or self._held_steer_is_a_command(_text):
+                        logger.info("Discarding the unread steer of %s on %s (internal or a command)",
+                                    session_key, _take_reason)
+                    else:
+                        _event = self._leftover_steer_event(_text, _meta, _turn_ctx.source,
+                                                            getattr(_turn_ctx, "channel_prompt", None))
+                        if _take_reason == "new_command":   # /new and /reset drop it and count it
+                            queue_mgmt.note_reset_drop(self, session_key, 1)
+                            queue_mgmt.log_items(self, "reset_drop", session_key, [_event])
+                        else:
+                            queue_mgmt.hold_leftover_steer(self, session_key, _event, generation=_gen_before)
+                except Exception:
+                    logger.error("unread steer of %s not put down on %s", session_key, _take_reason,
+                                 exc_info=True)
         _stop_clock.mark("hold")
         from gateway.run import _AGENT_PENDING_SENTINEL
         # The turn's hard interrupt reaches only its in-turn children. Background delegations were
