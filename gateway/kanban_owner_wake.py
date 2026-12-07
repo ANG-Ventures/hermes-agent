@@ -19,10 +19,14 @@ default/aegis), these events enqueue one handoff turn into it:
 (d) ``completed`` of a card that was the LAST ``blocks`` parent of one or more
     open children;
 (e) ``review_requested`` whose fleet PR is red (a failed check-run) or dirty;
-(f) ``skipped_nonspawnable`` right after a ``schedule_elapsed`` (t_affb1951): the
-    scheduled wake fired on a card whose assignee the dispatcher never spawns
-    (apollo / human:*). The dispatcher writes that event once per wake, so this is
-    one turn per wake, not per tick.
+(f) ``schedule_elapsed`` on a card whose assignee the dispatcher never spawns
+    (apollo / human:*, the dispatcher's own ``_profile_exists_fn`` predicate;
+    t_a3fdba7e). The human-ready DB trigger demotes a woken human:* card to todo
+    in the same statement, so the dispatcher never sees it ready and never writes
+    ``skipped_nonspawnable``: the wake event itself is the trigger, written once
+    per wake. A ``skipped_nonspawnable`` right after a ``schedule_elapsed``
+    (t_affb1951) still wakes when the predicate here calls the assignee
+    spawnable (another home's dispatcher wrote it), else that wake already fired.
 
 Not on: heartbeats, a review handback whose PR is green or pending (the merge
 pass owns it), a ``completed`` with no gated children (the digest covers it),
@@ -77,7 +81,7 @@ STATE_FILENAME = "kanban_owner_wake.json"
 SCAN_KINDS = (
     "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
-    "mechanical_wake", "scheduled",
+    "mechanical_wake", "scheduled", "schedule_elapsed",
 )
 STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
@@ -163,6 +167,18 @@ def worker_park(conn: Any, run_id: Any, actor_profile: Any) -> bool:
         return False
     row = conn.execute("SELECT profile, claim_lock FROM task_runs WHERE id = ?", (int(run_id),)).fetchone()
     return row is not None and bool(row["claim_lock"]) and row["profile"] == actor_profile
+
+
+def nonspawnable(assignee: Any) -> bool:
+    """True when the dispatcher would bucket ``assignee`` as ``skipped_nonspawnable``: its own predicate,
+    never a copied list. Unassigned, or the predicate unimportable (the dispatcher then trusts the
+    assignee): False."""
+    if not str(assignee or "").strip():
+        return False
+    from hermes_cli.kanban_db_dispatch import _profile_exists_fn
+
+    exists = _profile_exists_fn()  # noqa: SLF001 -- the dispatcher's own spawn gate
+    return exists is not None and not exists(str(assignee))
 
 
 def is_stuck(kind: str, payload: Optional[dict]) -> bool:
@@ -874,7 +890,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                 f"SELECT e.id, e.task_id, e.kind, e.payload, e.run_id, e.created_at, "
                 f"{actor} AS actor_sid, {actor_profile} AS actor_profile, "
                 f"t.session_id AS home_sid, t.title, t.body, t.boomerang_wake, "
-                f"t.result FROM task_events e JOIN tasks t ON t.id = e.task_id "
+                f"t.result, t.assignee FROM task_events e JOIN tasks t ON t.id = e.task_id "
                 f"WHERE e.id > ? AND e.kind IN ({marks}) ORDER BY e.id LIMIT ?",
                 (cursor, *SCAN_KINDS, SCAN_LIMIT),
             ).fetchall()
@@ -972,7 +988,13 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
             (r["task_id"], r["id"])).fetchone()
         if prev is None or prev["kind"] != "schedule_elapsed":
             return None   # a plain ready card on a human assignee, not a scheduled wake
+        if nonspawnable(r["assignee"]):
+            return None   # that schedule_elapsed already woke the owner (one turn per wake)
         item.update(trigger=TRIGGER_WOKE_NONSPAWNABLE, assignee=str((payload or {}).get("assignee") or ""))
+    elif kind == "schedule_elapsed":
+        if not nonspawnable(r["assignee"]):
+            return None   # a worker card: the dispatcher spawns it
+        item.update(trigger=TRIGGER_WOKE_NONSPAWNABLE, assignee=str(r["assignee"]))
     elif kind == "review_requested":
         # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
         # operator writes a fresh review_requested that wakes as usual.
