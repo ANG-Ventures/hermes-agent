@@ -73,7 +73,7 @@ def _wait(mgr, arg):
     except ValueError:
         return GoalCommandResult("/goal wait: <pid> must be an integer process id.", error=True)
     reason = tokens[1].strip() if len(tokens) > 1 else ""
-    mgr.wait_on(pid, reason=reason)
+    mgr.wait_on(pid, reason=reason, announced=True)  # this reply is the park's one chat line
     suffix = f" ({reason})" if reason else ""
     return GoalCommandResult(f"⏳ Goal parked on pid {pid}{suffix}. Loop pauses until it exits.")
 

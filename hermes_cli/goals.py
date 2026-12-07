@@ -515,6 +515,10 @@ class GoalState:
     # Bumped by every save an evaluate_after_turn makes: a row another evaluation advanced is not the row
     # this one judged, so same_active_goal is false and the older evaluation never retries onto it.
     evaluation_writes: int = 0
+    # The park reason (``_park_key``) whose "⏳ Goal parked" chat line was sent: one line per park,
+    # none for later turns, check-ins or a re-park on the same reason (owner ruling 2026-12-07).
+    # Stored on the row, so a restart does not re-announce. Cleared when the goal continues.
+    announced_park: Optional[str] = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -536,6 +540,7 @@ class GoalState:
             waiting_on_pid=(int(data["waiting_on_pid"]) if data.get("waiting_on_pid") else None),
             waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
             waiting_reason=data.get("waiting_reason"),
+            announced_park=data.get("announced_park"),
             incomplete_retry_wait=bool(data.get("incomplete_retry_wait", False)),
             idle_wake_attempt=data.get("idle_wake_attempt"),
             checkin_minutes=int(data["checkin_minutes"]) if data.get("checkin_minutes") is not None else -1,
@@ -1833,6 +1838,7 @@ class GoalManager:
         self._state.paused_reason = None
         self._state.resumed_at = time.time()
         self._state.clear_wait()   # resuming starts fresh
+        self._state.announced_park = None
         if reset_budget:
             self._state.turns_used = 0
         return self._save()
@@ -1992,25 +1998,28 @@ class GoalManager:
 
     # --- /goal wait barrier -------------------------------------------
 
-    def _park(self, reason: str, **barrier) -> GoalState:
+    def _park(self, reason: str, *, announced: bool = False, **barrier) -> GoalState:
         state = self._require_active()
         state.clear_wait()
         for k, v in barrier.items():
             setattr(state, k, v)
         state.waiting_reason = (reason or "").strip() or None
         state.waiting_since = time.time()
+        if announced:  # the caller tells the chat itself: record it in the same write as the barrier
+            state.announced_park = self._park_key(state)
         return self._save()
 
-    def wait_on(self, pid: int, reason: str = "") -> GoalState:
+    def wait_on(self, pid: int, reason: str = "", *, announced: bool = False) -> GoalState:
         """Park the goal loop until a background PID exits (no turn burned, no judge call). For a
-        process with a watch/notify trigger prefer ``wait_on_session``. Requires an active goal."""
+        process with a watch/notify trigger prefer ``wait_on_session``. Requires an active goal.
+        ``announced``: the caller's own reply is this park's one chat line."""
         self._require_active()
         pid = int(pid)
         if pid <= 0:
             raise ValueError("pid must be a positive integer")
         if not _pid_alive(pid):
             raise ValueError("pid is not alive on this host")
-        state = self._park(reason, waiting_on_pid=pid)
+        state = self._park(reason, announced=announced, waiting_on_pid=pid)
         _require_completion_turn(pid=pid)
         return state
 
@@ -2091,7 +2100,26 @@ class GoalManager:
         else:
             tgt = f"{max(0, int(state.waiting_until - time.time()))}s remaining"
         reason = state.waiting_reason or tgt
-        return _decision("active", False, None, "waiting", reason, f"⏳ Goal parked — waiting on {tgt}: {reason}")
+        return _decision("active", False, None, "waiting", reason,
+                         self._announce_park(state, f"⏳ Goal parked — waiting on {tgt}: {reason}"))
+
+    @staticmethod
+    def _park_key(state: GoalState) -> str:
+        """The park's identity: the reason with digits folded (a re-park that only moved a duration or
+        a count is the same park; a different reason is a new park), plus the exact pid/session it
+        waits on, so a new process to wait on is a new park."""
+        what = state.waiting_reason or "timer"
+        target = state.waiting_on_session or (str(state.waiting_on_pid) if state.waiting_on_pid else "")
+        return " ".join(re.sub(r"\d+", "N", what).lower().split()) + (f" @{target}" if target else "")
+
+    def _announce_park(self, state: GoalState, message: str) -> str:
+        """``message`` the first time this park is seen, else "": one chat line per park."""
+        key = self._park_key(state)
+        if key == state.announced_park:
+            return ""
+        state.announced_park = key
+        self._save()
+        return message
 
     def _apply_wait_directive(self, wait_directive: Dict[str, Any], reason: str, *, active_delegations: int = 0) -> Optional[Dict[str, Any]]:
         """Judge said WAIT: set the barrier and park. The counted turn stands (the judge ran) but no
@@ -2113,7 +2141,8 @@ class GoalManager:
         else:
             self.wait_for_seconds(int(wait_directive["seconds"]), reason=reason, on_delegations=active_delegations)
             tgt = f"{wait_directive['seconds']}s"
-        return _decision("active", False, None, "wait", reason, f"⏳ Goal parked (judge) — waiting on {tgt}: {reason}")
+        return _decision("active", False, None, "wait", reason,
+                         self._announce_park(self._state, f"⏳ Goal parked (judge) — waiting on {tgt}: {reason}"))
 
     def _budget_pause(self, state: GoalState, verdict: str, reason: str, note: str = "") -> Dict[str, Any]:
         return self._pause_decision(
@@ -2352,6 +2381,7 @@ class GoalManager:
                     f"(no tool calls). Last judge reason: {reason} Resume with /goal resume.",
                 )
 
+        state.announced_park = None  # the goal moved on: its next park is a new one
         self._save()
         decision = _decision(
             "active", True, self.next_continuation_prompt(), "continue", reason,
