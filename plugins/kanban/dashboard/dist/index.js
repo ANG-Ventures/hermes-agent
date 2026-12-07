@@ -316,6 +316,62 @@
     return `${url}${sep}board=${encodeURIComponent(board)}`;
   }
 
+  // Card links: ``/kanban?task=<id>[&board=<slug>]`` opens that card's
+  // drawer (kanban.ace/t/<card> redirects here). The open drawer is kept
+  // in the address bar so the URL is always shareable.
+  function readTaskLink(search) {
+    const qs = new URLSearchParams(search || "");
+    const task = (qs.get("task") || "").trim();
+    if (!task) return null;
+    return { task: task, board: (qs.get("board") || "").trim() || null };
+  }
+
+  // Returns the URL (path+query+hash) for ``href`` with the drawer state
+  // written in, or null when it is already there. Closing (taskId null)
+  // drops ``task`` and ``board``; a URL without ``task`` is left alone.
+  function taskLinkUrl(href, taskId, slug) {
+    const url = new URL(href);
+    const before = url.search;
+    if (taskId) {
+      url.searchParams.set("task", taskId);
+      if (slug) url.searchParams.set("board", slug);
+      else url.searchParams.delete("board");
+    } else if (url.searchParams.has("task")) {
+      url.searchParams.delete("task");
+      url.searchParams.delete("board");
+    }
+    if (url.search === before) return null;
+    return url.pathname + url.search + url.hash;
+  }
+
+  function writeTaskLink(taskId, slug) {
+    try {
+      const next = taskLinkUrl(window.location.href, taskId, slug);
+      if (next) window.history.replaceState(window.history.state, "", next);
+    } catch (_e) { /* ignore */ }
+  }
+
+  // Resolves the board holding card ``id``: ``firstSlug`` first, then every
+  // other board in /boards order. Resolves the slug, or null when no board
+  // has it. ``fetchJSON`` rejects on a non-2xx (the 404 for a missing card).
+  function findTaskBoard(id, firstSlug, fetchJSON, api) {
+    function probe(slug) {
+      return fetchJSON(withBoard(`${api}/tasks/${encodeURIComponent(id)}`, slug))
+        .then(function () { return slug; }, function () { return null; });
+    }
+    return probe(firstSlug).then(function (hit) {
+      if (hit) return hit;
+      return fetchJSON(withBoard(`${api}/boards`, firstSlug)).then(function (data) {
+        const slugs = ((data && data.boards) || [])
+          .map(function (b) { return b && b.slug; })
+          .filter(function (s) { return s && s !== firstSlug; });
+        return slugs.reduce(function (p, s) {
+          return p.then(function (found) { return found || probe(s); });
+        }, Promise.resolve(null));
+      }, function () { return null; });
+    });
+  }
+
   // The SDK's Select component fires ``onValueChange(value)`` directly
   // (it's a shadcn-style popup, not a native <select>). Older plugin
   // code calls ``onChange({target: {value}})`` which silently never
@@ -629,7 +685,16 @@
     const { t } = useI18n();
     const kanbanDialogs = useKanbanDialogs(t);
     // S7 D5: there is no server-side current board; the tab always names one.
-    const [board, setBoard] = useState(() => readSelectedBoard() || "default");
+    const [board, setBoard] = useState(() => {
+      const link = readTaskLink(window.location.search);
+      if (link && link.board) { writeSelectedBoard(link.board); return link.board; }
+      return readSelectedBoard() || "default";
+    });
+    // ?task=<id> on load: open that card once its board is found; until then
+    // the address bar is left as it came in.
+    const taskLinkRef = useRef(readTaskLink(window.location.search));
+    const [taskLinkPending, setTaskLinkPending] = useState(() => !!taskLinkRef.current);
+    const [taskLinkMissing, setTaskLinkMissing] = useState(null);
     const [boardList, setBoardList] = useState([]);      // [{slug, name, counts, ...}]
     const [showNewBoard, setShowNewBoard] = useState(false);
     const [showBoardSettings, setShowBoardSettings] = useState(false);
@@ -1237,6 +1302,29 @@
       });
     }, [board, loadBoardList, switchBoard]);
 
+    // --- card links (?task=<id>[&board=<slug>]) ---------------------------
+    useEffect(function () {
+      const link = taskLinkRef.current;
+      if (!link) return;
+      taskLinkRef.current = null;
+      findTaskBoard(link.task, board, SDK.fetchJSON, API).then(function (slug) {
+        if (slug) {
+          if (slug !== board) switchBoard(slug);
+          setSelectedTaskId(link.task);
+        } else {
+          setTaskLinkMissing(link.task);
+        }
+        setTaskLinkPending(false);
+      });
+    }, []);  // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Keep the open drawer in the address bar; closing it drops the query.
+    useEffect(function () {
+      if (taskLinkPending) return;
+      if (selectedTaskId) setTaskLinkMissing(null);
+      writeTaskLink(selectedTaskId, board);
+    }, [selectedTaskId, board, taskLinkPending]);
+
    const deleteTask = useCallback(function (taskId) {
      return kanbanDialogs.request({
        kind: "confirm",
@@ -1357,6 +1445,8 @@
          onDelete: deleteSelected,
        }) : null,
         error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
+        taskLinkMissing ? h("div", { className: "text-xs text-muted-foreground px-2", "data-kanban-task-link-missing": "" },
+          tx(t, "taskLinkMissing", "Card {id} was not found on any board.", { id: taskLinkMissing })) : null,
         h(KanbanDialogs, {
           dialogProps: kanbanDialogs.dialogProps,
           dialogState: kanbanDialogs.dialogState,
