@@ -74,7 +74,7 @@ READ_BASELINE = {
     "gateway/run_turn.py _handle_message_with_agent_admitted -> read:.read_text": 1,
     "gateway/run_shutdown.py _stop_persist_exit_state -> read:.read_text": 1,
     "gateway/run_startup.py _start_recover_previous_run -> read:.read_text": 1,
-    "gateway/slash_commands.py _handle_reset_command -> read:.read_text": 1,
+    "gateway/slash_commands.py _reset_session_command -> read:.read_text": 1,
     # direct
     "gateway/run_notifications.py _watch_update_progress -> read:.read_text": 3,
     "gateway/run_notifications.py _send_update_notification -> read:.read_text": 2,

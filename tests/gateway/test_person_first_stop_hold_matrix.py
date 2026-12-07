@@ -838,3 +838,24 @@ async def test_rowF1c_a_cancel_between_the_hand_back_and_the_claim_never_holds_t
     await asyncio.sleep(0.3)
     assert rig.calls == ["ping"]
     assert _held_tokens(rig).count("xsteer") <= 1
+
+
+@pytest.mark.asyncio
+async def test_rowF4_a_failed_new_leaves_no_count_for_the_next_reset(monkeypatch, tmp_path):
+    """F4: a busy /new whose reset handler raises after the take counted X and the scope clear set the
+    reset-pending flag. Both are cleared, so the next /new's note is exact (0 here), not one too many."""
+    rig = _steer_rig(monkeypatch, tmp_path, "per_item")
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+
+    def boom():
+        raise RuntimeError("injected reset failure")
+
+    monkeypatch.setattr("gateway.slash_commands._reset_process_scoped_tool_state", boom)
+    with pytest.raises(Exception):
+        await rig.runner._busy_new_command(_msg("/new"), KEY, _source())
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert KEY not in rig.runner.__dict__.get("_queue_reset_pending", set())
+    qm.before_scope_clear(rig.runner, KEY, "session_reset")
+    assert _reset_count(qm.take_reset_drop_suffix(rig.runner, KEY)) == 0

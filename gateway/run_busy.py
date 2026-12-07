@@ -1816,10 +1816,14 @@ class GatewayBusySessionMixin:
         from gateway.run import _INTERRUPT_REASON_RESET
         # Interrupt the agent first, then clear the adapter's pending queue so the stale "/reset" text
         # doesn't get re-processed as a user message after the interrupt completes. See #2170.
-        await self._interrupt_and_clear_session(
-            quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="new_command",
-        )
-        return await self._handle_reset_command(event)
+        from gateway import queue_mgmt
+        try:
+            await self._interrupt_and_clear_session(
+                quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="new_command",
+            )
+            return await self._handle_reset_command(event)
+        finally:   # a raise must not leave the take's count for the next reset (PR-B F4)
+            queue_mgmt.end_reset_note(self, quick_key)
 
     async def _busy_queue_command(self, event: MessageEvent, quick_key: str, source):
         # Each /queue is its own full agent turn, run FIFO after the current run; never merged.

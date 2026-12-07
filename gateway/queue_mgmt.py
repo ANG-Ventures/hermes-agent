@@ -746,6 +746,20 @@ def take_reset_drop_suffix(runner: Any, key: str) -> str:
         return ""
 
 
+def end_reset_note(runner: Any, key: str) -> None:
+    """A /new or /reset ended (PR-B F4): clear its reset-pending flag and drop count, so a failed reset cannot
+    carry them into the next reset's note. A count still set means the reply never went: logged at WARNING.
+    A no-op after the reply took its suffix. Never raises."""
+    try:
+        runner.__dict__.get("_queue_reset_pending", set()).discard(key)
+        count = runner.__dict__.get("_queue_reset_drops", {}).pop(key, 0)
+        if count:
+            logger.warning("queue_mgmt op=reset_drop_uncounted session=%s count=%d (the reset failed before "
+                           "its reply)", key, count)
+    except Exception:
+        logger.debug("queue_mgmt end_reset_note failed for %s", key, exc_info=True)
+
+
 def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]]:
     """Called by ``_clear_conversation_scope`` before it resets ConversationState. Returns the held
     items to restore afterwards (automatic resets), records the drop count (user resets)."""
