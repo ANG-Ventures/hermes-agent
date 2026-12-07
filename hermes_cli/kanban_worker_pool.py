@@ -414,20 +414,26 @@ def _read_json(path: Path):
 
 def _overlay_roles_state(roles_doc, fleet_dir: Path):
     """``roles_doc`` with ``<fleet_dir>/fleet-roles.state.json`` laid over its rows
-    (hermes-home t_57608d2a). Absent state file: ``roles_doc`` unchanged. A
-    present but malformed one raises ValueError, so read_pool refuses the pool
-    (places nothing) instead of reading every drained host as active."""
-    state = _read_json(fleet_dir / ROLES_STATE_FILE)
-    if state is None or not isinstance(roles_doc, dict) or not isinstance(roles_doc.get("hosts"), dict):
+    (hermes-home t_57608d2a). Absent state file: ``roles_doc`` unchanged. Present:
+    a row with an entry takes its ``state``/``last_change``; a row with none was
+    never drained since the migration (a newly merged host) and reads ``active``,
+    as the tracked file documents. A present file that is not a schema-1 document
+    of host objects (``null`` included) raises ValueError, so read_pool refuses the
+    pool (places nothing) instead of reading a drained host as active."""
+    path = fleet_dir / ROLES_STATE_FILE
+    if not path.exists():
         return roles_doc
-    rows = state.get("hosts") if isinstance(state, dict) else None
+    state = json.loads(path.read_text(encoding="utf-8-sig"))
+    rows = state.get("hosts") if isinstance(state, dict) and state.get("schema") == 1 else None
     if not isinstance(rows, dict) or not all(isinstance(r, dict) for r in rows.values()):
         raise ValueError(f"{ROLES_STATE_FILE}: want {{\"schema\": 1, \"hosts\": {{host: {{state, last_change}}}}}}")
+    if not isinstance(roles_doc, dict) or not isinstance(roles_doc.get("hosts"), dict):
+        return roles_doc
     hosts = {}
     for hid, row in roles_doc["hosts"].items():
-        st = rows.get(hid)
-        if isinstance(row, dict) and st:
-            row = {**row, **{k: v for k, v in st.items() if k in _ROLES_RUNTIME_KEYS}}
+        if isinstance(row, dict):
+            st = {k: v for k, v in (rows.get(hid) or {}).items() if k in _ROLES_RUNTIME_KEYS}
+            row = {**row, **st} if st else ({**row, "state": "active"} if "state" not in row else row)
         hosts[hid] = row
     return {**roles_doc, "hosts": hosts}
 

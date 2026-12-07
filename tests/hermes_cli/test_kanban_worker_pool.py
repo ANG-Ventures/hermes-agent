@@ -2680,3 +2680,23 @@ def test_a_malformed_state_file_refuses_the_pool_never_lifts_a_drain(tmp_path, b
     (tmp_path / kwp.ROLES_STATE_FILE).write_text(bad, encoding="utf-8")
     cfg = kwp.read_pool(tmp_path)
     assert cfg.refused == "unreadable" and cfg.pool_hosts == ()
+
+
+def test_a_row_the_state_file_does_not_name_reads_active_a_named_drain_still_binds(tmp_path):
+    """Prism f78611f20f65: a newly merged roles-only row (no entry yet) is active; an entry still wins."""
+    _write_pool(tmp_path, roles=_roles_only())
+    (tmp_path / kwp.ROLES_STATE_FILE).write_text(json.dumps({"schema": 1, "hosts": {
+        "ace-ai": {"state": "draining"}}}), encoding="utf-8")
+    cfg = kwp.read_pool(tmp_path)
+    assert {h.name: h.state for h in cfg.pool_hosts} == {"ace-ai": "draining", "ace-media": "active"}
+
+
+@pytest.mark.parametrize("bad", ["null", json.dumps({"schema": 2, "hosts": {"ace-ai": {"state": "active"}}})])
+def test_a_null_or_unknown_schema_state_file_refuses_the_pool(tmp_path, bad):
+    """Prism 4a4efcdad90b: present-but-null is not absent; an unknown schema never overrides a drain."""
+    roles = _roles_only()
+    roles["hosts"]["ace-ai"]["state"] = "draining"
+    _write_pool(tmp_path, roles=roles)
+    (tmp_path / kwp.ROLES_STATE_FILE).write_text(bad, encoding="utf-8")
+    cfg = kwp.read_pool(tmp_path)
+    assert cfg.refused == "unreadable" and cfg.pool_hosts == ()
