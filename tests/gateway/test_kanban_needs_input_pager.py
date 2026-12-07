@@ -197,6 +197,30 @@ def test_settings_default_on_and_fail_open():
     assert kw._resolve_needs_input_pager_settings(boom) == (True, False)
 
 
+def test_needs_input_page_sends_under_its_own_producer(monkeypatch, tmp_path):
+    """t_c0b84f8e: every needs-input send names producer kanban-needs-ruling to notify.py (NOTIFY_PRODUCER),
+    on the home, #alerts and #logs paths; without it the ledger booked the gateway's `hermes_cli.main`.
+    Other _notify_send callers stay unnamed."""
+    log = tmp_path / "sends.log"
+    script = tmp_path / "notify.py"
+    script.write_text(
+        "import os, sys\n"
+        f"open({str(log)!r}, 'a').write(os.environ.get('NOTIFY_PRODUCER', '-') + ' '"
+        " + sys.argv[sys.argv.index('--target') + 1 if '--target' in sys.argv else -1] + '\\n')\n")
+    monkeypatch.delenv("NOTIFY_PRODUCER", raising=False)
+    monkeypatch.delenv("DISCORD_ALERTS_CHANNEL", raising=False)
+    monkeypatch.delenv("DISCORD_LOGS_CHANNEL", raising=False)
+    monkeypatch.setattr(kw, "_alert_notify_script", lambda: script)
+    item = {"task_id": "t_1", "title": "p4", "priority": 150, "reason": "which bracket?"}
+    assert kw._send_needs_input_page("default", dict(item, channel=CHAN))                    # home chat
+    assert kw._send_needs_input_page("default", dict(item, channel=None))                    # no home: #alerts
+    assert kw._send_needs_input_page("default", dict(item, channel=None), still_waiting=True)  # re-page: #logs
+    assert kw._notify_send(script, "other caller", ["--target", "123"])
+    logs = kw._needs_input_channels()[1]
+    assert log.read_text().splitlines() == [
+        f"kanban-needs-ruling {CHAN}", "kanban-needs-ruling error", f"kanban-needs-ruling {logs}", "- 123"]
+
+
 def test_send_routes_origin_target_without_alerts_mirror(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(kw, "_alert_notify_script", lambda: tmp_path / "notify.py")
