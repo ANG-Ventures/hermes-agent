@@ -571,3 +571,85 @@ async def test_goal_continuation_ahead_is_passed_over_like_a_wake(rig):
     await runner._run_agent_track_agent(_ctx([agent]))
     agent.inject()
     assert _bodies(agent) == ["person text"] and _queued(runner, adapter) == [goal]
+
+
+# --- t_36be8631: stale-turn refusal, and the read's three surviving mutants (S5, S7) -------------
+@pytest.mark.asyncio
+async def test_stale_turn_refusal_drops_references_and_leaves_the_items_queued(rig):
+    """The pre-flight stale refusal returns before run_conversation, whose close drops references;
+    it drops them itself, so nothing holds a reference to an item of a turn that never ran."""
+    from gateway.run_turn_runner import TurnRunner
+    runner, adapter, *_ = rig
+    a, b = _text("one", "m2"), _text("two", "m3")
+    await _arrive(runner, a)
+    await _arrive(runner, b)
+    agent = _Agent()
+    ctx = _ctx([agent])
+    await runner._run_agent_track_agent(ctx)
+    assert len(agent.__dict__.get("_steer_refs") or []) == 2
+    agent.run_conversation = lambda *_a, **_kw: pytest.fail("a stale turn must not run")
+    ctx._run_still_current = lambda: False             # generation invalidated during pre-flight
+    worker = TurnRunner(runner, ctx)
+    worker._native_image_run_message = lambda: "voice transcript"
+    result = worker._run_conversation_with_approval(agent, [], None, None, None)
+    assert result["stale_run_generation"] is True
+    assert not agent.__dict__.get("_steer_refs") and not agent.has_steer_ref(getattr(a, runner._STEER_REF_ATTR))
+    assert agent.steer_ref(lambda: True) is False      # closed: no later reference into the dead turn
+    assert agent.inject() is None and agent.steers == []
+    assert _queued(runner, adapter) == [a, b]
+
+
+@pytest.mark.asyncio
+async def test_turn_ending_during_preparation_hands_out_no_reference(rig):
+    """Mutant M6 (no live re-check after preparation): the turn ends while the head transcribes and
+    the agent still accepts references; none may be handed to it."""
+    runner, adapter, _mode, stt_delay, _calls = rig
+    v2 = _voice("v2")
+    await _arrive(runner, v2)
+    stt_delay["s"] = 0.3
+    agent = _Agent()
+    track = asyncio.create_task(runner._run_agent_track_agent(_ctx([agent])))
+    await asyncio.sleep(0.1)                           # v2 transcribing
+    runner._session_state(SK).turn.agent = None        # the turn ended meanwhile
+    await asyncio.wait_for(track, 3)
+    assert not agent.__dict__.get("_steer_refs") and not agent.has_steer_ref(getattr(v2, runner._STEER_REF_ATTR, None))
+    assert _queued(runner, adapter) == [v2]
+
+
+@pytest.mark.asyncio
+async def test_commit_refused_once_the_turn_is_no_longer_live(rig):
+    """Mutant M14 (no live check at commit): the item is still queued, unchanged, nobody ahead, but
+    the referencing agent no longer owns the turn (a next turn's agent does); its commit refuses."""
+    runner, adapter, *_ = rig
+    a = _text("for the old turn", "m2")
+    await _arrive(runner, a)
+    agent = _Agent()
+    await runner._run_agent_track_agent(_ctx([agent]))
+    assert len(agent.__dict__.get("_steer_refs") or []) == 1
+    runner._session_state(SK).turn.agent = _Agent()    # another turn owns the session now
+    committed = await asyncio.to_thread(agent._commit_steer_refs)
+    assert committed == 0 and agent.steers == [] and agent._drain_pending_steer() is None
+    assert _queued(runner, adapter) == [a]
+
+
+@pytest.mark.asyncio
+async def test_abandoned_commit_never_runs_after_the_loop_resumes(rig, monkeypatch):
+    """Mutant M20 (abandoned commit still runs): the gateway loop is blocked past the commit bound,
+    the agent thread gives up; once the loop resumes the item is still queued and the buffer empty."""
+    import threading
+    runner, adapter, *_ = rig
+    a = _text("keep me", "m2")
+    await _arrive(runner, a)
+    agent = _Agent()
+    await runner._run_agent_track_agent(_ctx([agent]))
+    monkeypatch.setattr(type(runner), "_STEER_REF_COMMIT_TIMEOUT_S", 0.05)
+    out: dict = {}
+    th = threading.Thread(target=lambda: out.setdefault("n", agent._commit_steer_refs()))
+    th.start()
+    time.sleep(0.3)                                    # blocks the loop past the bound
+    th.join(2)
+    assert out.get("n") == 0
+    await asyncio.sleep(0.05)                          # loop resumes: the abandoned callback is due now
+    await asyncio.sleep(0)
+    assert agent.steers == [] and agent._drain_pending_steer() is None
+    assert _queued(runner, adapter) == [a]
