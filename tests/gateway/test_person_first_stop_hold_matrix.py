@@ -285,17 +285,12 @@ async def test_row24_eviction_after_the_finalizer_holds_the_stale_leftover(monke
     assert _ran_tokens(rig) == ["xsteer"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "GAP, same on ea07f043 (not a regression): a chat /stop goes through the adapter's "
-    "_dispatch_active_session_command, which cancels the turn's task after the /stop reply "
-    "(cancel_session_processing). When the turn is still awaiting (here the TTS finalize await) at that "
-    "cancel, CancelledError unwinds _run_agent before the stale check, so the R the finalizer handed back "
-    "is neither held nor run. row02a shows the hold works when the turn reaches the stale check."))
 @_cell
 async def test_row02_stop_after_the_finalizer_published_holds_the_stale_leftover(monkeypatch, tmp_path,
                                                                                   busy_mode, release_mode):
     """The finalizer handed X back (R); /stop lands during the TTS finalize await before the stale check,
-    and the turn is still at that await when the adapter cancels its task."""
+    and the turn is still at that await when the adapter cancels its task after the /stop reply. /stop's
+    take claims R from the turn's result (F1), so the cancel cannot lose it."""
     rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
     tts_in, tts_gate = asyncio.Event(), asyncio.Event()
 
@@ -704,8 +699,10 @@ async def test_rowRj_stop_releases_queue_still_holds_while_stop_pauses_then_runs
 
 @pytest.mark.xfail(strict=True, reason=(
     "GAP, same on ea07f043 (2 of 2 red there with the same (['ping'], []) result): the take finds the buffer "
-    "empty (the agent holds X), the adapter cancels the turn's task after the /stop reply, and the X the "
-    "agent puts back is drained by the finalizer into a result nobody reads: neither held nor run."))
+    "empty and the turn's result has no R yet (the agent holds X in a local), so neither of the two claim "
+    "points sees X; the adapter cancels the turn's task after the /stop reply, and the X the agent puts back "
+    "is drained by the finalizer into a result nobody reads. Closing it needs a reader after the cancel "
+    "(e.g. a done-callback on the worker future): machinery beyond PR-B's one claim marker."))
 @pytest.mark.parametrize("release_mode", RELEASE_MODES)
 @pytest.mark.asyncio
 async def test_rowRa_a_stop_between_the_agents_drain_and_its_put_back(monkeypatch, tmp_path, release_mode):
@@ -796,3 +793,48 @@ async def test_rowF2_an_old_turns_leftover_is_not_held_after_a_newer_turn_starte
     await asyncio.sleep(0.3)
     assert "xsteer" not in _ran_tokens(rig)
     assert _held_tokens(rig) == ["charlie"]
+
+
+@_cell
+async def test_row03b_turn_already_queued_the_leftover_then_stop_holds_it_once(monkeypatch, tmp_path,
+                                                                                busy_mode, release_mode):
+    """F1's guard: the turn passed its stale check and queued R (popped into the in-flight mark, A and C
+    behind it) before a chat /stop during the first reply's delivery; /stop must not claim R from the turn's
+    result a second time. Each item held once, in order, then run once."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    rig.adapter.block_text, rig.adapter.send_entered = "answer ping", asyncio.Event()
+    rig.adapter.send_gate = asyncio.Event()
+    await _start(rig)
+    order = await _around_steer(rig, busy_mode)
+    rig.gates["ping"].set()
+    await _wait(rig.adapter.send_entered)
+    await _stop(rig)
+    rig.adapter.send_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held_tokens(rig) == order
+    await _release(rig, 1 + _expected_calls(busy_mode, release_mode, 3))
+    assert _ran_tokens(rig) == order and not _held_tokens(rig)
+
+
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_rowF1c_a_cancel_between_the_hand_back_and_the_claim_never_holds_twice(monkeypatch, tmp_path,
+                                                                                     release_mode):
+    """F1: the finalizer handed X back (R) and the turn's task is cancelled before any claim (an adapter
+    cancel with no /stop take); a /stop then arrives and the TTS await is released. X is never run and never
+    held twice (held once if a claim still reaches the result, else lost as on ea07)."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    tts_in, tts_gate = _tts_gate(rig)
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await asyncio.wait_for(tts_in.wait(), 5)
+    await rig.adapter.cancel_session_processing(KEY, release_guard=False, discard_pending=False)
+    await _stop(rig)
+    tts_gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.3)
+    assert rig.calls == ["ping"]
+    assert _held_tokens(rig).count("xsteer") <= 1

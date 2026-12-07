@@ -5203,6 +5203,7 @@ class GatewayTurnMixin:
             result = turn_ctx.result_holder[0]
             adapter = self._delivery_adapter_for(source)
             await self._run_agent_finalize_streaming_tts(turn_ctx, adapter)
+            turn_ctx.leftover_claimed = True   # PR-B F1: the turn owns its R from here; /stop's take no longer claims it
             if (turn_ctx.run_generation is not None and session_key
                     and not self._is_session_run_current(session_key, turn_ctx.run_generation)):
                 # A turn invalidated by /stop, /new or eviction must not consume queued items: popping

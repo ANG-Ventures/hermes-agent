@@ -715,6 +715,21 @@ class GatewayAgentCacheMixin:
                 and (_take_reason.startswith("stop_command") or _take_reason in ("queue_run", "new_command"))):
             from gateway.run_busy import take_unread_person_steer
             _taken = take_unread_person_steer(running_agent) + (state.persistent.run_generation,)
+            _result = (getattr(_turn_ctx, "result_holder", None) or [None])[0]
+            _handed_back = _result.get("pending_steer") if isinstance(_result, dict) else None
+            if (_taken[0] is None and isinstance(_handed_back, str) and _handed_back.strip()
+                    and not getattr(_turn_ctx, "leftover_claimed", True)):
+                # F1: the steer the finalizer already handed back to the turn (R), which the turn has not yet
+                # reached its stale check with: claimed here exactly once (the turn's check sets the same flag).
+                _turn_ctx.leftover_claimed = True
+                _result.pop("pending_steer", None)
+                try:
+                    from gateway.run_busy import leftover_steer_display_metadata, leftover_steer_is_internal
+                    _taken = (_handed_back, leftover_steer_display_metadata(running_agent, _handed_back),
+                              leftover_steer_is_internal(running_agent, _handed_back), _turn_ctx.run_generation)
+                except Exception:
+                    logger.warning("handed-back steer provenance read failed; kept as a person's", exc_info=True)
+                    _taken = (_handed_back, {}, False, _turn_ctx.run_generation)
         try:
             _generation_at_interrupt = self._interrupt_running_turn(
                 session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
