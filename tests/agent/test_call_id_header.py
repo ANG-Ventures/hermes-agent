@@ -92,6 +92,57 @@ def test_vendors_and_non_bridge_lanes_never_get_the_header(recorded, monkeypatch
     assert recorded[0]["call_id"] is None
 
 
+@pytest.mark.parametrize("provider", ["spark-glm53", "custom:spark-glm53", "Custom:Spark-GLM53"])
+def test_glm_gate_lane_sends_call_id_and_session(recorded, monkeypatch, provider):
+    """GLM serve spec C3: the admission gate gets the call id (join) and the session (admission)."""
+    sent = _direct(monkeypatch)
+    agent = _agent(provider)
+    agent.session_id = "20261206_191900_ab12cd"
+
+    cch.interruptible_api_call(agent, {"model": "glm-5.3-nvfp4"})
+
+    cid = sent[0][rh.CALL_ID_HEADER]
+    assert rh.CALL_ID_RE.fullmatch(cid) and cid.startswith("apollo:")
+    assert recorded[0]["call_id"] == cid
+    assert sent[0][rh.SESSION_HEADER] == "20261206_191900_ab12cd"
+
+
+def test_glm_session_value_is_clipped_to_a_header_safe_charset(recorded, monkeypatch):
+    sent = _direct(monkeypatch)
+    agent = _agent("spark-glm53")
+    agent.session_id = "a b\r\nx-evil: 1" + "z" * 100
+    cch.interruptible_api_call(agent, {"model": "m"})
+    value = sent[0][rh.SESSION_HEADER]
+    assert len(value) == 64 and "\n" not in value and " " not in value
+
+
+def test_glm_lane_without_session_sends_no_session_header(recorded, monkeypatch):
+    sent = _direct(monkeypatch)
+    kwargs = {"model": "m", "extra_headers": {rh.SESSION_HEADER: "stale"}}
+    cch.interruptible_api_call(_agent("spark-glm53"), kwargs)  # SimpleNamespace: no session_id
+    assert rh.SESSION_HEADER not in sent[0]
+    assert rh.CALL_ID_HEADER in sent[0]
+
+
+@pytest.mark.parametrize(
+    "provider", ["anthropic", "openrouter", "claude-apr", "claude-bpx-21", "custom", "custom:other-serve", "spark-glm53x"]
+)
+def test_session_header_never_reaches_other_lanes(recorded, monkeypatch, provider):
+    """A kwargs dict reused after a failover off spark-glm53 never carries the session elsewhere."""
+    sent = _direct(monkeypatch)
+    agent = _agent(provider)
+    agent.session_id = "s1"
+    kwargs = {"model": "m", "extra_headers": {rh.SESSION_HEADER: "s1"}}
+    cch.interruptible_api_call(agent, kwargs)
+    assert rh.SESSION_HEADER not in sent[0]
+
+
+def test_gemini_bridge_session_claim_is_left_alone():
+    kwargs = {"model": "m", "extra_headers": {rh.SESSION_HEADER: "s1"}}
+    rh.stamp_call_id(_agent("gemini-bridge"), kwargs)
+    assert kwargs["extra_headers"][rh.SESSION_HEADER] == "s1"
+
+
 def test_non_string_provider_is_out_of_scope_and_never_raises():
     """Tests (and odd embeddings) hand in MagicMock agents; stamping must stay fail-open."""
     from unittest.mock import MagicMock

@@ -216,9 +216,27 @@ def merge_pool_capability_headers(agent, api_kwargs):
 # row, so the attributor joins a ledger row to the bridge journal by id
 # instead of by timestamp. Bridge-scoped: the bridge hands the prompt to a
 # spawned CLI, so request headers never egress; direct vendors never get it.
+#
+# The self-hosted GLM serve's admission gate (``spark-glm53``, a named
+# ``providers:`` entry, so the runtime provider may read ``custom:spark-glm53``)
+# gets the call id too, plus ``x-hermes-session``: the gate takes its admission
+# session from that header and joins its usage row to ``turn_api_calls`` by the
+# call id (GLM serve spec C3). Both end at our own gate on the LAN.
 CALL_ID_HEADER = "x-hermes-call-id"
-_CALL_ID_PROVIDER_RE = re.compile(r"^claude-bpx-\d+$|^claude-bpr$")
+SESSION_HEADER = "x-hermes-session"
+_CALL_ID_PROVIDER_RE = re.compile(r"^claude-bpx-\d+$|^claude-bpr$|^(?:custom:)?spark-glm53$")
+_SESSION_PROVIDER_RE = re.compile(r"^(?:custom:)?spark-glm53$")
+# gemini-bridge aux calls carry their own x-hermes-session claim; never strip it there.
+_SESSION_KEEP_PROVIDERS = frozenset({"gemini-bridge", "gemini-ultra", "antigravity"})
+_SESSION_BAD = re.compile(r"[^A-Za-z0-9_.:-]")
 CALL_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}:[0-9a-f]{16}$")
+
+
+def _session_value(agent):
+    sid = getattr(agent, "session_id", None)
+    if not isinstance(sid, str):
+        return None
+    return _SESSION_BAD.sub("_", sid.strip()[:64]) or None
 
 
 def _call_id_profile() -> str:
@@ -246,9 +264,22 @@ def stamp_call_id(agent, api_kwargs):
         eh = dict(api_kwargs.get("extra_headers") or {})
     except (TypeError, ValueError):
         return None  # unusual extra_headers shape: leave the request exactly as built
+    changed = False
+    if _SESSION_PROVIDER_RE.fullmatch(provider):
+        session = _session_value(agent)
+        if session:
+            eh[SESSION_HEADER] = session
+        else:
+            eh.pop(SESSION_HEADER, None)
+        changed = True
+    elif SESSION_HEADER in eh and provider not in _SESSION_KEEP_PROVIDERS:
+        eh.pop(SESSION_HEADER)  # a reused kwargs dict never carries the session to another lane
+        changed = True
     if not _CALL_ID_PROVIDER_RE.fullmatch(provider):
         if CALL_ID_HEADER in eh:
             eh.pop(CALL_ID_HEADER)
+            changed = True
+        if changed:
             api_kwargs["extra_headers"] = eh
         return None
     call_id = f"{_call_id_profile()}:{secrets.token_hex(8)}"
