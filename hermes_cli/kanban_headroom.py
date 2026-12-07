@@ -146,6 +146,10 @@ def sample_fields(load5: Optional[float], remote_now: Optional[float], text: str
     # the latency-SLO guard (ACE-AI voice hub): True refuses in admit_class; only a real bool is carried
     if isinstance(doc.get("slo_breach"), bool):
         out["slo_breach"] = doc["slo_breach"]
+    # t_163921b8 serving gate (Prism 0e8402372c2d): the linux sampler's ``serving``. Dropped here, every
+    # closed_while_serving host read "closed:serving unmeasured" on every probe, idle or not. Real bool only.
+    if isinstance(doc.get("serving"), bool):
+        out["serving"] = doc["serving"]
     if _num(doc.get("ncpu")) is not None and doc["ncpu"] > 0:
         out["ncpu"] = _num(doc["ncpu"])
     if isinstance(doc.get("os"), str) and doc["os"]:
@@ -185,6 +189,7 @@ def sample_from_detail(d: Mapping) -> Optional[placement.Sample]:
         slo_breach=d.get("slo_breach") if isinstance(d.get("slo_breach"), bool) else None,
         power_source=d.get("power_source") if d.get("power_source") in ("ac", "battery", "ups") else None,
         sleep_disabled=d.get("sleep_disabled") if isinstance(d.get("sleep_disabled"), bool) else None,
+        serving=d.get("serving") if isinstance(d.get("serving"), bool) else None,
         fleet_cpus=_num(d.get("fleet_cpus")), fleet_ram_gb=_num(d.get("fleet_ram_gb")),
         mem_total_gb=_num(d.get("mem_total_gb")),
         operator_reach=d.get("operator_reach") if isinstance(d.get("operator_reach"), bool) else None,

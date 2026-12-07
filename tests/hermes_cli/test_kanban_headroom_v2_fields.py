@@ -107,3 +107,25 @@ def test_probe_carries_the_operator_reach_block():
     assert placement.reach_refusal("kanban", home) is None
     unmeasured = kh.sample_from_detail(_detail(operator_reach={"ok": "yes"}))
     assert unmeasured.operator_reach is None and placement.reach_refusal("kanban", unmeasured) is None
+
+
+def test_probe_carries_serving_to_a_closed_while_serving_host():
+    """Prism 0e8402372c2d (+5 keys, hermes-agent#687): sample_fields()/sample_from_detail() dropped the sampler's
+    ``serving`` bool, so every ``serving_policy: closed_while_serving`` host (the Sparks) read ``closed:serving
+    unmeasured`` on the fresh-probe and in-process scorer paths, idle or not."""
+    spec = placement.HostSpec(name="spark", cores=48, threads=48, mem_total_gb=121, mem_reserve_gb=0, cores_reserve=0,
+                              ceilings={"kanban": 4}, aliases=(), serving_policy="closed_while_serving")
+    fp = placement.Footprint(ram_gb=3, threads=2)
+    idle = kh.sample_from_detail(_detail(serving=False))
+    assert idle.serving is False and placement.serving_refusal(spec, idle) is None
+    h = placement.headroom(spec, idle, fp, consumer="kanban", closed_when={})
+    assert h.eligible, h.reason
+    loaded = kh.sample_from_detail(_detail(serving=True))
+    assert loaded.serving is True
+    h = placement.headroom(spec, loaded, fp, consumer="kanban", closed_when={})
+    assert not h.eligible and h.reason.startswith("closed:serving a model is loaded"), h.reason
+    for bad in (None, "false", 0, 1):                     # absent / not a real bool = unmeasured, closed
+        s = kh.sample_from_detail(_detail(**({} if bad is None else {"serving": bad})))
+        assert s.serving is None
+        h = placement.headroom(spec, s, fp, consumer="kanban", closed_when={})
+        assert not h.eligible and h.reason.startswith("closed:serving unmeasured"), h.reason
