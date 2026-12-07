@@ -298,6 +298,70 @@ class _StubChild:
                 "final_response": "Operation interrupted.", "messages": [], "api_calls": 1}
 
 
+class _BackoffChild(_StubChild):
+    """A child stopped while it waits out a provider retry (Prism 8bf0931c2df7): ``run_conversation``
+    leaves through the REAL ``interruptible_backoff_sleep`` -> ``abort_turn_on_interrupt``, which clears
+    the interrupt (message included, as ``AIAgent.clear_interrupt`` does) and returns
+    ``interrupted=True`` with no ``interrupt_message``."""
+
+    log_prefix = ""
+
+    def __init__(self, sid):
+        super().__init__(sid)
+        self.in_backoff = threading.Event()
+
+    def _vprint(self, *_a, **_k):
+        pass
+
+    def _drop_trailing_empty_response_scaffolding(self, messages):
+        pass
+
+    def _persist_session(self, messages, history):
+        pass
+
+    def _touch_activity(self, *_a):
+        pass
+
+    def clear_interrupt(self, preserve_redirect=False, hard_cancel=False):
+        if preserve_redirect:
+            return False
+        self._interrupt_requested = False
+        self._interrupt_message = None
+        return True
+
+    def run_conversation(self, user_message, task_id=None, stream_callback=None):
+        from agent.turn_recovery import interruptible_backoff_sleep
+
+        self.in_backoff.set()   # a retryable 503 was hit; the turn now waits out its backoff
+        return interruptible_backoff_sleep(
+            self, 30.0, None, messages=[], conversation_history=None, api_call_count=1,
+            abort_message="Interrupted during retry backoff", interrupt_text="Operation interrupted.",
+            activity_label="retry backoff",
+        )
+
+
+def test_explicit_stop_during_provider_backoff_keeps_its_message(tmp_path, monkeypatch):
+    """Prism 8bf0931c2df7: a stop that lands while the child waits out a provider retry leaves through
+    ``abort_turn_on_interrupt``, which clears the message before it returns. The supervisor still has to
+    hand the wake the explicit stop, or it reads 'no interrupt reason recorded' and starts another child."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "qa"))
+    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    parent, child = _bare_agent(), _BackoffChild("sa-backoff-x")
+    box = {}
+    th = threading.Thread(target=lambda: box.setdefault("entry", delegate_tool._run_single_child(0, ah.GOAL, child, parent)))
+    th.start()
+    assert _await_registered("sa-backoff-x") and child.in_backoff.wait(10)
+    assert reg.interrupt_subagent("sa-backoff-x")
+    th.join(10)
+    assert not th.is_alive()
+    entry = box["entry"]
+    assert entry["status"] == "interrupted" and child._interrupt_message is None
+    monkeypatch.setattr(delegate_tool, "delegate_task", lambda **_kw: json.dumps({"results": [entry]}))
+    status, final = ah._run_child_once(parent, ah.GOAL, "fork", None)
+    assert final == f"{reg.EXPLICIT_STOP_PREFIX}sa-backoff-x)", f"backoff exit dropped the stop: {final!r}"
+    assert ah._rerun_interrupted(SimpleNamespace(), None, status, final) is False
+
+
 class LiveSupervisorDelegate:
     """``delegate_task`` with the REAL supervisor: the child runs through ``_run_single_child`` (the
     path a sync delegate_task child takes in production), not a hand-built result dict."""
