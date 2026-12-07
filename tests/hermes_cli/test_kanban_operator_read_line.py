@@ -23,8 +23,9 @@ NOT_NEEDED = "Fix the thing.\noperator-read: not-needed -- docs typo, nothing to
 NEITHER = "Fix the thing.\n"
 BOTH = REQUIRED + "operator-read: not-needed -- no\n"
 
-# hermes-home scripts/lib/operator_read.py FLAG, copied verbatim: the line the landing rule reads.
-LANDING_FLAG = re.compile(r"(?im)^\W*operator-read:\s*required\b")
+# hermes-home scripts/lib/operator_read.py FLAG, copied verbatim (hermes-home#16170 head 72a7ee9f, t_90d8166f):
+# the marker the landing rule reads, anywhere in the body unless a backtick or quote sits directly before it.
+LANDING_FLAG = re.compile(r"(?i)(?<![`'\"\u2018\u2019\u201c\u201d])operator-read:\s*required\b")
 
 
 @pytest.fixture
@@ -70,7 +71,9 @@ def _ids():
 
 
 @pytest.mark.parametrize("body", [REQUIRED, NOT_NEEDED, "x\n- **operator-read: required**\n",
-                                  "x\n- **operator-read: not-needed -- docs only**\n"])
+                                  "x\n- **operator-read: not-needed -- docs only**\n",
+                                  "x\nsee operator-read: required mid-sentence\n",  # the landing rule reads it (t_90d8166f)
+                                  "x\nHand back. operator-read: not-needed -- docs only\n"])
 def test_operator_worker_create_with_one_line_is_accepted(operator, body):
     assert _create(body, "daedalus") == 0
     assert len(_ids()) == 1
@@ -87,7 +90,8 @@ def test_operator_worker_create_with_one_line_is_accepted(operator, body):
     "x\noperator-read: not-needed ---\n",
     "x\noperator-read: not-needed -- .\n",
     "x\noperator-read: not-needed -- <reason>\n",  # the refusal message's placeholder, pasted as is
-    "x\nsee operator-read: required mid-sentence\n",  # not a line: the landing rule would not read it either
+    "x\nsee `operator-read: required` quoted\n",  # quoted: the landing rule does not read it either
+    "x\nthe form is `operator-read: not-needed -- docs only`\n",  # a quoted example is not the declaration
 ])
 def test_operator_worker_create_without_exactly_one_line_is_refused(operator, body, capsys):
     assert _create(body, "daedalus") == 2
@@ -138,3 +142,40 @@ def test_not_needed_never_matches_the_landing_flag():
     assert LANDING_FLAG.search(REQUIRED)
     assert not LANDING_FLAG.search(NOT_NEEDED)
     assert kor.REQUIRED_RE.pattern == LANDING_FLAG.pattern
+
+
+# t_f231642e: the case table of hermes-home scripts/tests/test_derived_approve.py (t_90d8166f, hermes-home#16170:
+# MIDLINE_CARDS, the comma/dash/colon lines, and the not-needed/quoted lines). True = the derived approver holds the
+# PR. The create-time check must read every row the same way, or the two disagree about one card body.
+LANDING_CASES = [
+    ("Hand back with the PR ready, not draft. operator-read: required (workflow file).", True),  # t_9ffc3c05
+    ("Nothing else: no change to Linear, to the factory poller, or to existing cards. Hand back with the PR "
+     "ready, not draft; the operator reads it before it lands (operator-read: required).", True),  # t_c341e866
+    ("Not in this card: no hermes-home edit, no poller change, no deploy. Hand back with the PR ready. "
+     "operator-read: required (workflow file and the agent's environment).", True),  # t_c32aa366
+    ("Hand back with the PR ready, not draft, operator-read: required", True),
+    ("Hand back with the PR ready - operator-read: required", True),
+    ("Note: operator-read: required", True),
+    ("Hand back with the PR ready, not draft. operator-read: not-needed -- operator's own one-file note", False),
+    ("operator-read: not-needed -- tracking card, no code", False),
+    ("also create one worker card with the finding's text and `operator-read: required` (one card per pull).", False),
+    ('a card body line "operator-read: required", automatic (name the rule).', False),
+    ("the card says \u201coperator-read: required\u201d in curly quotes", False),
+    ("prose that says `operator-read: required` mid-line", False),
+]
+
+
+@pytest.mark.parametrize("line,held", LANDING_CASES)
+def test_required_reads_the_body_as_the_landing_flag_does(line, held):
+    body = "Repo: x\n" + line + "\n"
+    assert bool(LANDING_FLAG.search(body)) is held
+    assert bool(kor.REQUIRED_RE.search(body)) is held
+
+
+@pytest.mark.parametrize("line,held", LANDING_CASES)
+def test_operator_create_accepts_a_held_card_and_never_a_held_card_as_not_needed(operator, line, held):
+    """Every held row is accepted as `required`; a not-needed row is accepted only where the approver holds nothing."""
+    body = "Repo: x\n" + line + "\n"
+    assert kor.refusal(body, "daedalus", "user") is None or not held
+    if held:
+        assert kor.refusal(body + "operator-read: not-needed -- docs only\n", "daedalus", "user")  # carries both
