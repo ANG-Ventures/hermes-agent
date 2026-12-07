@@ -103,9 +103,10 @@ def divert(event: Any, dead_id: str, session_key: str, *, now: Optional[float] =
     """Record the wake and file/fold the channel's inbox item; True = accepted, run no turn.
     False (record or inbox failed) = the caller runs the turn as before. Blocking: call off-loop."""
     now = time.time() if now is None else now
-    cards = wake_cards(event)
-    meta = getattr(event, "metadata", None) or {}
+    cards: List[str] = []
     try:
+        cards = wake_cards(event)
+        meta = getattr(event, "metadata", None) or {}
         append_record({"at": round(now, 3), "session_key": session_key, "channel": dead_id, "cards": cards,
                        "wake_kind": getattr(event, "wake_kind", None) or "internal",
                        "wake_name": meta.get("wake_name") or None})
@@ -142,12 +143,14 @@ def open_cards_for_channel(dead_id: str, *, kanban_dbs: Optional[List[Tuple[str,
                            state_db: Optional[Path] = None) -> List[Tuple[str, str, str, str]]:
     """``(board, id, status, title)`` of open cards, on every active board, whose home session lives
     in ``dead_id`` or that hold a notify sub on it. Read-only; an unreadable store contributes nothing."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
     from hermes_constants import get_hermes_home
 
     home = Path(get_hermes_home())
     sids: List[str] = []
     try:
-        sc = sqlite3.connect((state_db or home / "state.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        sdb = (state_db or home / "state.db").resolve()
+        sc = connect_tracked(sdb.as_uri() + "?mode=ro", tracking_path=sdb, uri=True, timeout=5)
         try:
             # tasks.session_id is a raw session id or (gateway-created cards) the session KEY.
             for sid, skey in sc.execute(
@@ -176,7 +179,7 @@ def open_cards_for_channel(dead_id: str, *, kanban_dbs: Optional[List[Tuple[str,
             if resolved in seen or not resolved.exists():
                 continue
             seen.add(resolved)
-            kc = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=5)
+            kc = connect_tracked(resolved.as_uri() + "?mode=ro", tracking_path=resolved, uri=True, timeout=5)
         except (sqlite3.Error, OSError) as exc:
             logger.debug("dead-home wake: board %s unreadable (%s)", slug, exc)
             continue

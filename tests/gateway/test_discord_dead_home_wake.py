@@ -367,3 +367,27 @@ async def test_diverted_goal_idle_wake_is_not_refunded(rig):
     await runner._goal_idle_wake_one(entry, 30, 3)
     state = await asyncio.to_thread(goals.load_goal, "goal-sess")
     assert state.idle_wakes == 1 and state.last_idle_wake_at > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cards", [5, "t_x", [None, 3]])
+async def test_malformed_wake_cards_run_the_turn(monkeypatch, tmp_path, cards):
+    """Reader R2: a non-list ``kanban_wake_cards`` raised TypeError out of handle_message. Nothing in
+    the dead-home path may raise into wake handling; a malformed wake fails open to the turn."""
+    from gateway.kanban_wake_freshness import META_KEY
+
+    adapter, sent, turns, filed = _adapter(monkeypatch, tmp_path)
+    ev = _wake(meta={META_KEY: cards})
+    await adapter.handle_message(ev)
+    diverted = getattr(ev, "_dead_home_diverted", False)
+    assert diverted or len(turns) == 1  # never raises; either recorded cleanly or the turn runs
+    if not diverted:
+        assert _records(tmp_path) == []
+
+
+@pytest.mark.asyncio
+async def test_dead_home_check_error_runs_the_turn(monkeypatch, tmp_path):
+    adapter, sent, turns, filed = _adapter(monkeypatch, tmp_path)
+    monkeypatch.setattr(dhw, "dead_home_of", MagicMock(side_effect=RuntimeError("boom")))
+    await adapter.handle_message(_wake())
+    assert len(turns) == 1 and filed == []
