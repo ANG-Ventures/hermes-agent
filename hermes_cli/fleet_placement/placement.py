@@ -1813,12 +1813,9 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
         except (OSError, ValueError, PlacementError):
             samples = {}
     sample = sample_for(table, samples, hid)
-    if sample is None:
-        return False, "closed:no sample"
-    if sample.status != "fresh":
-        return False, f"closed:{sample.status}" + (f" ({sample.note})" if sample.note else "")
-    if not _num(sample.at) or now - float(sample.at) > stale_after_s:
-        return False, "closed:stale (sample time missing or older than %gs)" % stale_after_s
+    refused = _sample_refusal(sample, now, stale_after_s)
+    if refused:
+        return False, refused
     spec = table.hosts[hid]
     refused = power_refusal(spec, sample) or serving_refusal(spec, sample) or reach_refusal(consumer, sample)
     if refused:
@@ -1840,6 +1837,45 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
                               ctx.leases,
                               demand=demand, priority=priority, limits=_limits(spec), host=hid, now=now)
     return v.ok, (v.reason or f"ok (binding {v.binding})")
+
+
+def _sample_refusal(sample: Optional[Sample], now: float, stale_after_s: float) -> Optional[str]:
+    """may_start()'s missing / not-fresh / stale refusal for one host sample; None = the sample may be read."""
+    if sample is None:
+        return "closed:no sample"
+    if sample.status != "fresh":
+        return f"closed:{sample.status}" + (f" ({sample.note})" if sample.note else "")
+    if not _num(sample.at) or now - float(sample.at) > stale_after_s:
+        return "closed:stale (sample time missing or older than %gs)" % stale_after_s
+    return None
+
+
+def serving_gate(host: str, *, stale_after_s: float, now: Optional[float] = None,
+                 table: Optional[HostTable] = None, samples: Optional[Mapping[str, Optional[Sample]]] = None,
+                 root=None) -> Optional[str]:
+    """The serving rule for a caller that admits WITHOUT may_start()/headroom(): the local Kanban load gate calls
+    admission.admit()/admit_class() on its own psutil sample, which carries no ``serving`` (Prism 35c7e9960b5e,
+    t_b8d5a12b). -> None (no serving policy on ``host``, or the sample says no model is loaded) or the refusal
+    may_start() gives the same host: closed:no sample | closed:<status> | closed:stale | closed:serving ...
+    A host with no ``serving_policy`` (or not in the table) is not read at all, so every other host is unchanged.
+    Admission only, like serving_refusal(): it never stops work already running."""
+    if _stale_after(stale_after_s) is None:
+        raise PlacementError("serving_gate: stale_after_s is required (the caller's sample freshness policy)")
+    stale_after_s = float(stale_after_s)
+    now = _now(now)
+    base = Path(root) if root is not None else fleet_root(root=root)
+    table = table if table is not None else load_hosts(base / TABLE_REL, root=root)
+    hid = table.resolve(host)
+    if hid is None or table.hosts[hid].serving_policy is None:
+        return None
+    if samples is None:
+        try:
+            doc = json.loads((base / PRESSURE_REL).read_text(encoding="utf-8"))
+            samples = samples_from_pressure(doc, now=now, stale_after_s=stale_after_s) if isinstance(doc, dict) else {}
+        except (OSError, ValueError, PlacementError):
+            samples = {}
+    sample = sample_for(table, samples, hid)
+    return _sample_refusal(sample, now, stale_after_s) or serving_refusal(table.hosts[hid], sample)
 
 
 # ── bands: a NAME for the admission vector, never a second scorer (allocation §2.2, t_260e8379) ──────

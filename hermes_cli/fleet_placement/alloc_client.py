@@ -157,7 +157,19 @@ def _transport_error(exc: BaseException, req) -> str:
     return message
 
 
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect (Prism 48a40598f8e4, t_b8d5a12b): urllib copies ordinary headers (Authorization,
+    X-Admit-Capability, the venue/reservation tokens) onto the redirected request whatever its origin, so a 3xx
+    from allocd would hand them to another address. Returning None leaves the 3xx as an HTTPError, which the
+    callers turn into RedirectRefused before any second request is sent."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+#: the named refusal for a 3xx from allocd: a config fault (the URL does not name allocd), never a transport fault
+REDIRECT_REFUSED_REASON = "redirect_refused"
 
 
 @dataclasses.dataclass
@@ -251,6 +263,17 @@ class RootRefused(Refused):
 
 
 ROOT_REFUSED_REASON = "root_refused"
+
+
+class RedirectRefused(Refused):
+    """allocd answered 3xx (t_b8d5a12b): the redirect is not followed and no credential leaves for its target. A
+    Refused, so no retry or local fallback runs on it: only fixing ALLOCD_URL / the forwarder can."""
+
+
+def _redirect_refused(exc: "urllib.error.HTTPError", path: str) -> Optional[RedirectRefused]:
+    if 300 <= exc.code < 400:
+        return RedirectRefused(f"{REDIRECT_REFUSED_REASON}: HTTP {exc.code} from allocd on {path} (not followed)")
+    return None
 
 
 def _root_refused(exc: "urllib.error.HTTPError") -> Optional[RootRefused]:
@@ -544,7 +567,9 @@ def publish_demand(workload: str, host: str, waiting: list, verdict: Mapping, *,
         with _OPENER.open(request, timeout=timeout_s) as response:
             result = json.loads(response.read(65537))
     except urllib.error.HTTPError as exc:
-        if exc.code == 403:
+        if 300 <= exc.code < 400:
+            error = _redirect_refused(exc, "/demand/publish")
+        elif exc.code == 403:
             error = AuthorizeRefused("auth", "demand publication refused HTTP 403")
         elif 400 <= exc.code < 500:
             error = Refused(f"demand publication refused HTTP {exc.code}")
@@ -806,7 +831,9 @@ def _call(path: str, body: dict, *, timeout: float, token=_UNSET, headers=None, 
         return answer
     except urllib.error.HTTPError as exc:
         _clear_slow_memo(root=root)                 # an HTTP status is an answer too: allocd's handler ran
-        if exc.code in (409, 410):
+        if 300 <= exc.code < 400:
+            error = _redirect_refused(exc, path)
+        elif exc.code in (409, 410):
             try:
                 return exc.code, json.loads(exc.read() or b"{}")
             except ValueError:
