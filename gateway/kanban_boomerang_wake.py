@@ -94,6 +94,7 @@ TERMINAL_FIELDS = frozenset({
     "key", "task_id", "board", "event_id", "kind", "row", "state", "outcome", "reason", "action", "status",
     "card_status", "claimed_at", "finished_at", "delegation_id", "resurfaced", "resurface_delivered",
     "blocked_budget_exhausted", "restart_redispatch", "redispatched_as", "tried_action",
+    "interrupt_reason",   # t_cc0f520a: why the first child was interrupted before its one re-run
 })
 #: Kill switch for the backoff, dead-letter and claim pruning (present = pre-t_827d5940 behaviour).
 BACKOFF_STOP_FILE = "boomerang-handback-backoff.disabled"
@@ -2934,8 +2935,16 @@ def _ran_on(parent: Any) -> str:
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
     from gateway.kanban_wake_child_route import delegate_kwargs
     from tools.delegate_tool import delegate_task
+    from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
 
-    raw = delegate_task(goal=goal, inherit_context=True, parent_agent=parent, **delegate_kwargs(route, mode))
+    # t_cc0f520a: the child runs detached from the home session's turn. Anything that interrupts the home
+    # agent (/stop, /queue, a lease loss, a watchdog) fanned out over its ``_active_children`` to every wake
+    # child of that session: the 12-06 21:42:55 /stop killed four, 0.2-3 s later.
+    token = DETACHED_FROM_PARENT_TURN.set(True)
+    try:
+        raw = delegate_task(goal=goal, inherit_context=True, parent_agent=parent, **delegate_kwargs(route, mode))
+    finally:
+        DETACHED_FROM_PARENT_TURN.reset(token)
     data = json.loads(raw) if isinstance(raw, str) else {}
     if data.get("error"):
         return "failed", str(data["error"])
@@ -3026,6 +3035,48 @@ async def _note_child_session(entry: dict, state: BoomerangWakeState) -> None:
                                     subagent_id=rec.get("subagent_id"))
             return
         await asyncio.sleep(0.5)
+
+
+async def _run_child_watched(entry: dict, state: BoomerangWakeState, parent: Any, mode: str) -> tuple:
+    """One child run on a worker thread, its session id noted on the claim while it runs."""
+    watcher = asyncio.ensure_future(_note_child_session(entry, state))
+    try:
+        return await asyncio.to_thread(run_child, parent, build_goal(entry), mode)
+    finally:
+        watcher.cancel()
+
+
+def _rerun_interrupted(runner: Any, route: Optional[dict], status: str, final: Any) -> bool:
+    """t_cc0f520a: True when an interrupted child earns its one automatic re-run. Not for the gateway's
+    own stop (the claim stays open for the next boot), not for an explicit stop of the child itself
+    (``interrupt_subagent``: delegate_task action=stop, the budget cancel), and not when an overridden
+    route already ran a second child on the parent (t_54bbaca0)."""
+    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
+    from tools.delegate_tool_registry import EXPLICIT_STOP_PREFIX
+
+    text = str(final or "")
+    return (status == "interrupted" and text != _INTERRUPT_REASON_GATEWAY_RESTART
+            and not text.startswith(EXPLICIT_STOP_PREFIX) and not _gateway_stopping(runner)
+            and not (route and route.get("fell_back")))
+
+
+def interrupt_wake_children(reason: str, tool_reason: Optional[str] = None) -> int:
+    """Hard-interrupt every live boomerang-wake child with ``reason``; the count interrupted. A wake child is
+    detached from its home session's turn (t_cc0f520a), so the shutdown's interrupt of running agents no
+    longer reaches it through a parent: the gateway calls this on its way down instead."""
+    from agent.interrupt_compat import request_hard_interrupt
+    from tools import delegate_tool_registry as _reg
+
+    with _reg._active_subagents_lock:  # noqa: SLF001
+        agents = [rec.get("agent") for rec in _reg._active_subagents.values()  # noqa: SLF001
+                  if str(rec.get("goal") or "").startswith(GOAL)]
+    count = 0
+    for agent in agents:
+        try:
+            count += bool(agent is not None and request_hard_interrupt(agent, reason, tool_reason=tool_reason))
+        except Exception as exc:
+            logger.debug("kanban boomerang-wake: shutdown interrupt of a wake child failed: %s", exc)
+    return count
 
 
 async def run_entry(runner: Any, entry: dict, state: BoomerangWakeState) -> None:
@@ -3160,11 +3211,16 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                 route["fall_back"] = _FallBackGate(runner, state, key, extra.get("wake_model_fallback"),
                                                    route.get("parent_mode") or mode)
             CURRENT_ROUTE.set(route)   # asyncio.to_thread copies it into the child's thread
-            watcher = asyncio.ensure_future(_note_child_session(entry, state))
-            try:
-                status, final = await asyncio.to_thread(run_child, parent, build_goal(entry), mode)
-            finally:
-                watcher.cancel()
+            status, final = await _run_child_watched(entry, state, parent, mode)
+            if _rerun_interrupted(runner, route, status, final):
+                # t_cc0f520a: an interrupted child is re-run once, its cause kept on the claim; the
+                # second outcome is the one reported (a second interrupt then fails as before).
+                live = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
+                                               interrupt_reason=_first_line(final, 200))
+                if live and live.get("state") not in (STATE_CANCELLED, STATE_TERMINAL):
+                    logger.warning("kanban boomerang-wake: %s child interrupted (%s); re-running it once delegation=%s",
+                                   entry.get("task_id"), _first_line(final, 200), entry.get("delegation_id"))
+                    status, final = await _run_child_watched(entry, state, parent, mode)
     except Exception as exc:
         status, final = "failed", f"dispatch failed: {exc}"
     live = await asyncio.to_thread(state.get_claim, key) or entry

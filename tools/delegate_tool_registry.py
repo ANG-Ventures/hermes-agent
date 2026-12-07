@@ -101,6 +101,10 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
             return None
         return pending if isinstance(pending, str) and pending.strip() else None
 
+#: The interrupt message of an explicit stop of ONE subagent (delegate_task action=stop, a TUI kill, the
+#: boomerang budget cancel). A caller tells it from a parent/watchdog interrupt by this prefix (t_cc0f520a).
+EXPLICIT_STOP_PREFIX = "Interrupted via TUI ("
+
 def interrupt_subagent(subagent_id: str) -> bool:
     """Request that one running subagent stop at its next iteration boundary
     (cooperative: the flag propagates to in-flight tools and recurses into
@@ -111,7 +115,7 @@ def interrupt_subagent(subagent_id: str) -> bool:
     if agent is None:
         return False
     try:
-        return bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
+        return bool(request_hard_interrupt(agent, f"{EXPLICIT_STOP_PREFIX}{subagent_id})"))
     except Exception as exc:
         logger.debug("interrupt_subagent(%s) failed: %s", subagent_id, exc)
         return False

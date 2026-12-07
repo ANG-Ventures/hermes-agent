@@ -912,9 +912,22 @@ class GatewayShutdownMixin:
         for count, what in (
             (self._interrupt_api_server_runs(reason), "api_server run(s)"),
             (self._interrupt_deferred_agent_workers(reason), "deferred agent worker(s)"),
+            (self._interrupt_wake_children(reason), "boomerang-wake child(ren)"),
         ):
             if count:
                 logger.debug("Interrupted %d %s during shutdown", count, what)
+
+    @staticmethod
+    def _interrupt_wake_children(reason: str) -> int:
+        """t_cc0f520a: a boomerang-wake child is detached from its home session's turn, so the loop over
+        ``_running_agents`` cannot reach it; it still gets the shutdown's reason (its claim stays open)."""
+        from gateway.run import _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN
+        try:
+            from gateway.kanban_boomerang_wake import interrupt_wake_children
+            return interrupt_wake_children(reason, tool_reason=_INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN)
+        except Exception as exc:
+            logger.debug("Failed interrupting boomerang-wake children during shutdown: %s", exc)
+            return 0
 
     def _shutdown_interrupt_reason(self) -> str:
         from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART, _INTERRUPT_REASON_GATEWAY_SHUTDOWN

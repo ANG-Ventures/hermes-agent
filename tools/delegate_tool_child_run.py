@@ -61,13 +61,23 @@ def _with_children_lock(parent_agent: Any, op: str, child: Any) -> None:
     else:
         getattr(parent_agent._active_children, op)(child)
 
+#: t_cc0f520a: set by an in-process caller whose child runs OUTSIDE the parent's turn (a boomerang-wake
+#: child): the child is not put on ``parent_agent._active_children``, so the parent's interrupt() fan-out
+#: (/stop, /queue, a model switch, a lease loss, a watchdog) and its release_clients()/close() never reach
+#: it. Only an explicit stop of the child itself (``interrupt_subagent``: delegate_task action=stop) ends it.
+DETACHED_FROM_PARENT_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "delegate_detached_from_parent_turn", default=False)
+
 def _attach_child(parent_agent: Any, child: Any) -> None:
     """Register the child for parent interrupt propagation.
 
     ``interrupt()`` fans out to a SNAPSHOT of ``_active_children``; a child attached after the stop
     landed (a fan-out still building its siblings, a turn that has not reached its iteration check yet)
     would otherwise start with no signal and run to completion as an orphan. Mirror a pending stop here
-    so the whole spawn tree dies with its parent."""
+    so the whole spawn tree dies with its parent. Under :data:`DETACHED_FROM_PARENT_TURN` neither
+    happens: the child is not the parent turn's to stop."""
+    if DETACHED_FROM_PARENT_TURN.get():
+        return
     if hasattr(parent_agent, "_active_children"):
         _with_children_lock(parent_agent, "append", child)
     # Done/running counts for the gateway's in-flight heartbeat line (t_90e5c823).
