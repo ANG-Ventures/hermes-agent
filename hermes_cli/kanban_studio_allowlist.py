@@ -431,7 +431,7 @@ def _still_held(conn, task_id: str) -> bool:
     return True
 
 
-def clear_ended_holds(conn, waits: Optional[Mapping[str, str]] = None, *, pager_factory=None) -> list:
+def clear_ended_holds(conn, waits: Mapping[str, str], *, pager_factory=None) -> list:
     """Every dispatcher tick (t_3c3b1975): close the ``held:<card>`` pager episode of each card on this board whose
     hold has ended. :func:`notify_holds` pages a hold once and latches; nothing else ever cleared that key, so 27
     episodes of done/archived cards stayed open. A page that was delivered gets ONE resolve line for all cards
@@ -443,20 +443,14 @@ def clear_ended_holds(conn, waits: Optional[Mapping[str, str]] = None, *, pager_
         return []
     delivered = set(pager.open_keys())
     held_only = set(pager.held_keys()) - delivered
-    held_now = {t for t, r in (waits or {}).items() if _held_reason(r)}
+    held_now = {t for t, r in waits.items() if _held_reason(r)}
     ended: dict = {}
     for key in sorted(delivered | held_only):
         if not key.startswith(HELD_KEY_PREFIX):
             continue
         tid = key[len(HELD_KEY_PREFIX):]
-        if tid in held_now:
-            continue
-        try:
-            if not _still_held(conn, tid):
-                ended[key] = tid
-        except Exception as exc:  # one bad card never stops the sweep
-            from hermes_cli import kanban_db as _kb
-            _kb._log.warning("kanban studio default-deny clear check on %s failed: %s", tid, exc)
+        if tid not in held_now and not _still_held(conn, tid):
+            ended[key] = tid
     loud = sorted(k for k in ended if k in delivered)
     quiet = sorted(k for k in ended if k not in delivered)
     gone = []
@@ -468,7 +462,7 @@ def clear_ended_holds(conn, waits: Optional[Mapping[str, str]] = None, *, pager_
         gone += pager.clear_many(loud, render)
     if quiet:
         gone += pager.clear_many(quiet, None)
-    return [ended[k] for k in gone if k in ended]
+    return [ended[k] for k in gone]
 
 
 # -- the operator verb -------------------------------------------------------------------------------------------

@@ -834,3 +834,23 @@ def test_capped_tick_still_clears(kanban_home, monkeypatch):
         res = kbd.dispatch_once(conn, max_spawn=0, spawn_fn=lambda *a, **k: 4242, reconcile_orphans=False)
         assert res.spawn_capped, res
     assert pager.open_keys() == [] and len(pager.sent) == 1
+
+
+def test_reassign_while_still_held_keeps_one_page_until_the_hold_ends(kanban_home):
+    """Prism e6304b19154e (by design): held:<card> means "this card is held". A reassign ends the paging episode,
+    but a card that stays held never stopped being held, so its open page stays true: no false "hold ended" line,
+    and the new episode's page lands on the same open key (no second page). The real end then clears it once."""
+    pager = _ClearPager()
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        _held_for_an_hour(conn, tid, pager)
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "assigned", {"assignee": "beta"})
+        assert ksa.notify_holds(conn, {tid: _HOLD}, pager_factory=lambda: pager) == [tid]  # new episode re-wakes
+        assert ksa.clear_ended_holds(conn, {tid: _HOLD}, pager_factory=lambda: pager) == []
+        assert ksa.clear_ended_holds(conn, {}, pager_factory=lambda: pager) == []
+        assert pager.open_keys() == [f"held:{tid}"] and pager.sent == []
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "claimed", {})
+        assert ksa.clear_ended_holds(conn, {}, pager_factory=lambda: pager) == [tid]
+    assert pager.open_keys() == [] and len(pager.sent) == 1
