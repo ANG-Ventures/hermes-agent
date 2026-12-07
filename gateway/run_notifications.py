@@ -25,7 +25,8 @@ from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry, SessionSource
-from gateway.run_busy import WATCH_NOTIFICATION_META, _WATCH_NOTIFICATION_TYPES
+from gateway.run_busy import (
+    WATCH_NOTIFICATION_META, _WATCH_NOTIFICATION_TYPES, _refusal_log_reset, _refusal_log_suffix)
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
 
 def _is_delegated_completion_target(row: dict) -> bool:
@@ -1481,10 +1482,15 @@ class GatewayNotificationsMixin:
                 metadata=metadata,
                 wake_kind="delegation" if evt.get("type") == "async_delegation" else "process",
             )
-            logger.info(
-                "Watch pattern notification — injecting for %s chat=%s thread=%s",
-                platform_name, source.chat_id, source.thread_id,
-            )
+            # Log-only (t_b3a7666c): while this route's injections keep being refused, the line logs
+            # once per window with a count instead of on every producer re-poll.
+            log_key = session_key or f"{platform_name}:{source.chat_id}:{source.thread_id}"
+            in_refusal_episode = ("inject", log_key) in self.__dict__.get("_refusal_log_state", {})
+            if not in_refusal_episode:
+                logger.info(
+                    "Watch pattern notification — injecting for %s chat=%s thread=%s",
+                    platform_name, source.chat_id, source.thread_id,
+                )
             # Relay egress priming: post-restart routing caches are cold (they warm only on inbound), so
             # replies would egress without tenant discriminators and be declined by the connector.
             _prime = getattr(adapter, "prime_routing_cache", None)
@@ -1495,8 +1501,20 @@ class GatewayNotificationsMixin:
             # Queued or steered, not consumed: the durable receipt records admission (t_97a879af).
             evt["_gateway_admission"] = {"session_key": session_key, "session_id": parent_session_id,
                                          "admitted_at": admitted_at}
+            if in_refusal_episode:
+                logger.info(
+                    "Watch pattern notification — injecting for %s chat=%s thread=%s",
+                    platform_name, source.chat_id, source.thread_id,
+                )
+                _refusal_log_reset(self, "inject", log_key)
             return True
         except WakeNotAccepted:
+            suffix = _refusal_log_suffix(self, "inject", log_key)
+            if in_refusal_episode and suffix is not None:
+                logger.info(
+                    "Watch pattern notification — injecting for %s chat=%s thread=%s (refused)%s",
+                    platform_name, source.chat_id, source.thread_id, suffix,
+                )
             # Durable callers refund the claim; ordinary watch callers just requeue.
             if raise_not_accepted:
                 raise

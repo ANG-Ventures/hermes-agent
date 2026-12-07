@@ -64,6 +64,37 @@ def _is_watch_notification_event(event: Any) -> bool:
 def _watch_content(event: Any) -> tuple:
     return (getattr(event, "text", None), tuple(getattr(event, "media_urls", None) or ()))
 
+
+# Log-only: a producer re-offering one refused event every poll logged a line pair per lap
+# (t_b3a7666c: 305 pairs in 24 min). Per (line, session key): the first refusal logs, then at most
+# one line per window carrying the count it stood for. Delivery decisions never read this.
+_REFUSAL_LOG_WINDOW_S = 60.0
+
+
+def _refusal_log_suffix(runner: Any, kind: str, session_key: str) -> Optional[str]:
+    """None = suppress this refusal's log line; otherwise the suffix to append ("" on the first)."""
+    state = runner.__dict__.setdefault("_refusal_log_state", {})
+    now = time.monotonic()
+    entry = state.get((kind, session_key))
+    if entry is None:
+        if len(state) >= 1024:
+            state.clear()
+        state[(kind, session_key)] = [now, 0]
+        return ""
+    if now - entry[0] < _REFUSAL_LOG_WINDOW_S:
+        entry[1] += 1
+        return None
+    suppressed, elapsed = entry[1], now - entry[0]
+    entry[0], entry[1] = now, 0
+    return f" ({suppressed} more refusals in {elapsed:.0f} s)" if suppressed else ""
+
+
+def _refusal_log_reset(runner: Any, kind: str, session_key: str) -> None:
+    """The refusal episode is over: the next refusal logs at once."""
+    state = runner.__dict__.get("_refusal_log_state")
+    if state:
+        state.pop((kind, session_key), None)
+
 # Agent attributes for steer provenance. ``_STEER_ENTRIES_ATTR`` holds one ``(text, internal)`` entry per
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
@@ -869,10 +900,12 @@ class GatewayBusySessionMixin:
                 logger.info("Deferring watch notification for busy session %s — queue depth %d.", session_key, depth)
                 return
         elif depth >= self._BUSY_QUEUE_MAX_PENDING and not self._evict_oldest_watch_notification(session_key, adapter):
-            logger.warning(
-                "Dropping busy-mode follow-up for session %s — pending queue at cap (%d).",
-                session_key, self._BUSY_QUEUE_MAX_PENDING,
-            )
+            suffix = _refusal_log_suffix(self, "busy_cap", session_key)
+            if suffix is not None:
+                logger.warning(
+                    "Dropping busy-mode follow-up for session %s — pending queue at cap (%d).%s",
+                    session_key, self._BUSY_QUEUE_MAX_PENDING, suffix,
+                )
             inbox_log.log_disposition("refused", session_key, event, depth=depth, path="cap")
             # A refused wake raises WakeNotAccepted at its sender; file it ONCE per episode so a
             # session that cannot take wakes shows as that, not as a failing cron (t_4a891379).
@@ -882,6 +915,7 @@ class GatewayBusySessionMixin:
                 record_wake_refusal(session_key, depth, self._BUSY_QUEUE_MAX_PENDING, event)
             return
         refused.discard(session_key)   # below the cap: the refusal episode (if any) is over
+        _refusal_log_reset(self, "busy_cap", session_key)
 
         if _is_watch_notification_event(event):
             event._watch_pristine = _watch_content(event)   # what the notice held when queued
