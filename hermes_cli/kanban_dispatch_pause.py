@@ -139,7 +139,7 @@ def _note_stale(state: dict, now: float) -> None:
     key = f"{at:.3f}"
     latch = _latch_path()
     try:
-        if latch.read_text(encoding="utf-8").strip() == key:
+        if latch.read_text(encoding="utf-8-sig").strip() == key:
             return
     except OSError:
         pass
