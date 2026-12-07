@@ -382,6 +382,153 @@ class TestPrune:
         assert _row("ob-1") is None
 
 
+_DEAD = "Unknown Channel 1566981483095261244 (deleted; cached 404 10003)"
+
+
+def _insert(oid, state, *, created_at, updated_at=None, last_error=None, owner_pid=None, owner_started_at=None):
+    with dl._connect() as conn:
+        conn.execute(
+            """INSERT INTO delivery_obligations
+               (obligation_id, session_key, platform, chat_id, thread_id, content, state, attempts,
+                created_at, updated_at, owner_pid, owner_started_at, last_error, adapter_profile)
+               VALUES (?, 'agent:main:discord:group:C9:U1', 'discord', 'C9', NULL, 'reply', ?, 2,
+                       ?, ?, ?, ?, ?, 'default')""",
+            (oid, state, created_at, updated_at or created_at, owner_pid, owner_started_at, last_error))
+
+
+def _states():
+    with dl._connect() as conn:
+        return dict(conn.execute(
+            "SELECT state, COUNT(*) FROM delivery_obligations GROUP BY state").fetchall())
+
+
+def _prune(now):
+    with dl._DB_LOCK, dl._transaction() as conn:
+        dl._prune_unlocked(conn, now)
+
+
+class TestUndeliveredBound:
+    """t_c536210e: 328 abandoned + 80 failed rows (replies to deleted Discord channels) left room for
+    only 92 delivered rows under the shared 500-row cap. Non-delivered rows get their own bound."""
+
+    def test_undelivered_rows_cannot_crowd_out_the_delivered_window(self):
+        now = time.time()
+        for i in range(328):
+            _insert(f"ab-{i}", "abandoned", created_at=now - 3600 - i, last_error=_DEAD)
+        for i in range(80):
+            _insert(f"fa-{i}", "failed", created_at=now - 600 - i, last_error=_DEAD)
+        for i in range(150):
+            _insert(f"de-{i}", "delivered", created_at=now - 60 - i)
+
+        _prune(now)
+
+        states = _states()
+        assert states.get("delivered") == 150  # nothing delivered evicted to make room
+        assert states.get("abandoned", 0) + states.get("failed", 0) <= dl._MAX_UNDELIVERED_ROWS
+        assert states.get("failed") == 80  # abandoned go first; failed rows may still be retried
+
+    def test_undelivered_bound_evicts_oldest_abandoned_then_oldest_failed_never_in_flight(self):
+        now = time.time()
+        for i in range(dl._MAX_UNDELIVERED_ROWS + 5):
+            _insert(f"fa-{i:03d}", "failed", created_at=now - 600 + i, last_error=_DEAD)
+        _insert("ab-new", "abandoned", created_at=now - 1)
+        _insert("pe-1", "pending", created_at=now - 900)
+        _insert("at-1", "attempting", created_at=now - 900)
+
+        _prune(now)
+
+        assert _row("ab-new") is None
+        for oid in ("fa-000", "fa-001", "fa-002", "fa-003", "fa-004"):
+            assert _row(oid) is None
+        assert _row("fa-005")["state"] == "failed"
+        assert _row("pe-1")["state"] == "pending"
+        assert _row("at-1")["state"] == "attempting"
+        assert _states().get("failed") == dl._MAX_UNDELIVERED_ROWS
+
+    def test_live_owner_failed_row_past_stale_cutoff_ages_out(self):
+        # A whole-chat-death row owned by the running gateway is skipped by every runtime sweep
+        # (retry_not_before is None), so before this it sat in 'failed' until the next restart.
+        now = time.time()
+        pid, started = dl._owner_stamp()
+        _insert("old", "failed", created_at=now - dl.STALE_AFTER_SECONDS - 60, last_error=_DEAD,
+                owner_pid=pid, owner_started_at=started)
+        _insert("young", "failed", created_at=now - 60, last_error=_DEAD, owner_pid=pid,
+                owner_started_at=started)
+
+        _prune(now)
+
+        assert _row("old")["state"] == "abandoned"
+        assert _row("old")["last_error"] == _DEAD
+        assert _row("young")["state"] == "failed"
+
+
+class _FakeInbox:
+    items = []
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def record(self, producer, sev, text):
+        _FakeInbox.items.append((producer, sev, text))
+        return {"id": f"item-{len(_FakeInbox.items)}"}
+
+
+class _FakeLib:
+    Inbox = _FakeInbox
+
+    @staticmethod
+    def inbox_dir(root):
+        return root / "inbox"
+
+    @staticmethod
+    def stamp_key(key):
+        return key
+
+
+class TestFailedDayReport:
+    """A rising failed count is visible: one agent-inbox item per day once it passes the threshold."""
+
+    @pytest.fixture(autouse=True)
+    def _fake_inbox(self, monkeypatch, tmp_path):
+        from cron.fork_ext import alerts_audience_gate as gate
+
+        _FakeInbox.items = []
+        monkeypatch.setattr(gate, "_fleet_root", lambda home: tmp_path)
+        monkeypatch.setattr(gate, "_load_lib", lambda root: _FakeLib)
+        monkeypatch.setattr(dl, "_REPORTED_DAYS", set())
+
+    def _fail(self, n, start=0):
+        for i in range(start, start + n):
+            _record(oid=f"ob-{i}", platform="discord", chat_id="C9")
+            dl.mark_failed(f"ob-{i}", _DEAD)
+
+    def test_below_threshold_files_nothing(self):
+        self._fail(dl.FAILED_DAY_ALERT_THRESHOLD - 1)
+        assert _FakeInbox.items == []
+
+    def test_crossing_threshold_files_exactly_one_item_naming_the_chat(self):
+        self._fail(dl.FAILED_DAY_ALERT_THRESHOLD + 10)
+
+        assert len(_FakeInbox.items) == 1
+        producer, sev, text = _FakeInbox.items[0]
+        assert producer == dl.FAILED_DAY_PRODUCER
+        assert sev == "warn"
+        assert f"{dl.FAILED_DAY_ALERT_THRESHOLD} " in text.splitlines()[0]
+        assert "discord C9" in text
+        assert "Unknown Channel" in text
+        assert "-# fault=" in text and "-# family=gateway:delivery-ledger-failed" in text
+
+    def test_report_failure_never_breaks_mark_failed(self, monkeypatch):
+        from cron.fork_ext import alerts_audience_gate as gate
+
+        def _boom(root):
+            raise RuntimeError("inbox down")
+
+        monkeypatch.setattr(gate, "_load_lib", _boom)
+        self._fail(dl.FAILED_DAY_ALERT_THRESHOLD + 1)
+        assert _row(f"ob-{dl.FAILED_DAY_ALERT_THRESHOLD}")["state"] == "failed"
+
+
 
 
 class TestGatewayRedeliverySweep:

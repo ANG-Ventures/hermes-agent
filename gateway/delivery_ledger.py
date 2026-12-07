@@ -34,6 +34,13 @@ MAX_ATTEMPTS = 3
 STALE_AFTER_SECONDS = 24 * 60 * 60
 _RETENTION_SECONDS = 7 * 24 * 60 * 60
 _MAX_ROWS = 500
+# Failed + abandoned rows get their own bound inside _MAX_ROWS (t_c536210e): replies to deleted chats
+# once filled 408 of the 500 rows and left 27 minutes of delivered history.
+_MAX_UNDELIVERED_ROWS = 100
+# One agent-inbox item per local day once this many replies created that day ended failed/abandoned.
+FAILED_DAY_ALERT_THRESHOLD = 20
+FAILED_DAY_PRODUCER = "gateway-delivery-ledger"
+_REPORTED_DAYS: set = set()
 
 # Visible prefixes for redeliveries that might duplicate an already-received message (crash mid-send /
 # post-rejection retry) — honest at-least-once. Runtime recovery uses a distinct marker: no restart
@@ -317,6 +324,47 @@ def mark_delivered(obligation_id: str) -> None:
 
 def mark_failed(obligation_id: str, error: str = "") -> None:
     _update_state(obligation_id, "failed", error=error)
+    try:
+        report_failed_day()
+    except Exception as exc:  # visibility only: never let it touch the send path
+        logger.warning("delivery ledger: failed-day report skipped: %r", exc)
+
+
+def report_failed_day(now: Optional[float] = None) -> Optional[str]:
+    """File ONE agent-inbox item for the local day once FAILED_DAY_ALERT_THRESHOLD replies created that
+    day are failed/abandoned, naming the chats and errors. Latched per day in-process; the fault key
+    makes a repeat after a restart the same item. -> item id, or None."""
+    now = now if now is not None else time.time()
+    local = time.localtime(now)
+    day = time.strftime("%Y-%m-%d", local)
+    if day in _REPORTED_DAYS:
+        return None
+    day_start = time.mktime((local.tm_year, local.tm_mon, local.tm_mday, 0, 0, 0, 0, 0, -1))
+    with _DB_LOCK, _transaction() as conn:
+        rows = conn.execute(
+            """SELECT platform, chat_id, COUNT(*), MAX(last_error) FROM delivery_obligations
+               WHERE state IN ('failed', 'abandoned') AND created_at >= ?
+               GROUP BY platform, chat_id ORDER BY COUNT(*) DESC""", (day_start,)).fetchall()
+    total = sum(r[2] for r in rows)
+    if total < FAILED_DAY_ALERT_THRESHOLD:
+        return None
+    _REPORTED_DAYS.add(day)
+    from pathlib import Path
+    from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
+    root = _fleet_root(Path(get_process_hermes_home()))
+    lib = _load_lib(root) if root is not None else None
+    if lib is None:
+        logger.warning("delivery ledger: %d failed replies on %s, no agent inbox library", total, day)
+        return None
+    chats = "\n".join(f"- {p} {c}: {n} ({str(e or '')[:120]})" for p, c, n, e in rows[:5])
+    text = (f"gateway: {total} replies created on {day} were not delivered (failed/abandoned in the "
+            f"delivery ledger, threshold {FAILED_DAY_ALERT_THRESHOLD})\n{chats}\n"
+            "A dead chat here means something keeps waking a session whose channel is gone.\n"
+            f"-# fault={lib.stamp_key('delivery-ledger-failed-' + day)}\n"
+            "-# family=gateway:delivery-ledger-failed")
+    item = lib.Inbox(lib.inbox_dir(root)).record(FAILED_DAY_PRODUCER, "warn", text)
+    logger.warning("delivery ledger: %d failed replies on %s: agent inbox item %s", total, day, item.get("id"))
+    return item.get("id")
 
 
 def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
@@ -536,6 +584,22 @@ def pending_retries(now: Optional[float] = None) -> List[Dict[str, Any]]:
 
 def _prune_unlocked(conn, now: float) -> None:
     """Retention DELETEs on the caller's open connection — must run inside the caller's transaction."""
+    # A failed row past the stale cutoff is what the sweeps would abandon; a live owner's whole-chat
+    # death row is skipped by every runtime sweep, so age it out here instead of waiting for a restart.
+    conn.execute(
+        """UPDATE delivery_obligations SET state='abandoned', updated_at=?
+           WHERE state='failed' AND created_at < ?""", (now, now - STALE_AFTER_SECONDS))
+    # Own bound for rows that will not (or may never) be delivered: oldest abandoned first, then oldest
+    # failed. pending/attempting rows are in flight and never evicted here.
+    undelivered = conn.execute(
+        "SELECT COUNT(*) FROM delivery_obligations WHERE state IN ('failed', 'abandoned')").fetchone()[0]
+    if undelivered > _MAX_UNDELIVERED_ROWS:
+        conn.execute(
+            """DELETE FROM delivery_obligations WHERE obligation_id IN (
+                 SELECT obligation_id FROM delivery_obligations
+                 WHERE state IN ('failed', 'abandoned')
+                 ORDER BY CASE state WHEN 'abandoned' THEN 0 ELSE 1 END, created_at ASC
+                 LIMIT ?)""", (undelivered - _MAX_UNDELIVERED_ROWS,))
     conn.execute(
         """DELETE FROM delivery_obligations
            WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - _RETENTION_SECONDS,))
