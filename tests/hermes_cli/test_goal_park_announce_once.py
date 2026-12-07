@@ -152,6 +152,26 @@ def test_manual_goal_wait_reply_is_the_one_line(hermes_home, live_pids):
     assert _parked_turn(mgr)["message"] == ""
 
 
+def test_manual_goal_wait_keeps_a_concurrent_edit(hermes_home, live_pids):
+    """The `/goal wait` announcement is saved in the barrier's own write: a `/subgoal add` from another
+    manager that lands after the barrier is saved is not erased by a second save of a stale snapshot."""
+    from hermes_cli import goals
+    from hermes_cli.goal_command import _wait as goal_wait_command
+
+    mgr = _new_goal("park-manual-wait-edit")
+    real = goals._require_completion_turn
+
+    def _edit_between(**kw):
+        goals.GoalManager(session_id="park-manual-wait-edit").add_subgoal("verify artifacts")
+        return real(**kw)
+
+    with patch.object(goals, "_require_completion_turn", side_effect=_edit_between):
+        goal_wait_command(mgr, f"{live_pids[0]} CI")
+    reloaded = goals.GoalManager(session_id="park-manual-wait-edit")
+    assert "verify artifacts" in reloaded._state.subgoals
+    assert _parked_turn(reloaded)["message"] == ""
+
+
 def test_new_pid_same_reason_is_a_new_park(hermes_home, live_pids):
     """A judge park on a different process is a new park even when the reason folds the same."""
     from hermes_cli import goals

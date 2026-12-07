@@ -1998,25 +1998,28 @@ class GoalManager:
 
     # --- /goal wait barrier -------------------------------------------
 
-    def _park(self, reason: str, **barrier) -> GoalState:
+    def _park(self, reason: str, *, announced: bool = False, **barrier) -> GoalState:
         state = self._require_active()
         state.clear_wait()
         for k, v in barrier.items():
             setattr(state, k, v)
         state.waiting_reason = (reason or "").strip() or None
         state.waiting_since = time.time()
+        if announced:  # the caller tells the chat itself: record it in the same write as the barrier
+            state.announced_park = self._park_key(state)
         return self._save()
 
-    def wait_on(self, pid: int, reason: str = "") -> GoalState:
+    def wait_on(self, pid: int, reason: str = "", *, announced: bool = False) -> GoalState:
         """Park the goal loop until a background PID exits (no turn burned, no judge call). For a
-        process with a watch/notify trigger prefer ``wait_on_session``. Requires an active goal."""
+        process with a watch/notify trigger prefer ``wait_on_session``. Requires an active goal.
+        ``announced``: the caller's own reply is this park's one chat line."""
         self._require_active()
         pid = int(pid)
         if pid <= 0:
             raise ValueError("pid must be a positive integer")
         if not _pid_alive(pid):
             raise ValueError("pid is not alive on this host")
-        state = self._park(reason, waiting_on_pid=pid)
+        state = self._park(reason, announced=announced, waiting_on_pid=pid)
         _require_completion_turn(pid=pid)
         return state
 
@@ -2117,12 +2120,6 @@ class GoalManager:
         state.announced_park = key
         self._save()
         return message
-
-    def note_park_announced(self) -> None:
-        """The caller already told the chat about the current park (the ``/goal wait`` reply)."""
-        if self._state is not None:
-            self._state.announced_park = self._park_key(self._state)
-            self._save()
 
     def _apply_wait_directive(self, wait_directive: Dict[str, Any], reason: str, *, active_delegations: int = 0) -> Optional[Dict[str, Any]]:
         """Judge said WAIT: set the barrier and park. The counted turn stands (the judge ran) but no
