@@ -117,6 +117,38 @@ async def test_refused_watch_event_is_not_retried_every_tick(monkeypatch, tmp_pa
     assert q.qsize() == 1  # still held for when the queue drains, not lost
 
 
+@pytest.mark.asyncio
+async def test_refused_completion_logs_once_per_minute_with_a_count(monkeypatch, tmp_path, caplog):
+    """t_b3a7666c (2026-12-07): one completion refused at the cap was re-offered at the producer's 2 s
+    poll, 305 "injecting" + "Dropping busy-mode follow-up" pairs in 24 min. Only the log is limited:
+    every lap still attempts admission and is refused exactly as before, and it delivers once the
+    queue has room."""
+    import logging
+    clock = _Clock()
+    monkeypatch.setattr(rn.time, "monotonic", clock)
+    runner, adapter, injected = _runner(monkeypatch, tmp_path)
+    for n in range(runner._BUSY_QUEUE_MAX_PENDING):
+        runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
+    evt = {"type": "completion", "session_id": "proc_a", "session_key": KEY, "exit_code": 0, "output": "done"}
+    caplog.set_level(logging.INFO, logger="gateway.run")
+    results = []
+    for _ in range(31):  # 60 simulated seconds of 2 s producer polls (t=0..60) with the queue at the cap
+        results.append(await runner._deliver_completion_notification("[done]", evt))
+        clock.now += 2
+    drops = [r.getMessage() for r in caplog.records if "Dropping busy-mode follow-up" in r.getMessage()]
+    injects = [r.getMessage() for r in caplog.records if "Watch pattern notification — injecting" in r.getMessage()]
+    assert len(drops) <= 2 and len(injects) <= 2, (len(drops), len(injects))
+    assert drops[-1].endswith("(29 more refusals in 60 s)") and injects[-1].endswith("(29 more refusals in 60 s)")
+    # Delivery decisions are the base ones: every lap tried and was refused, nothing dropped.
+    assert len(injected) == 31 and set(results) == {False}
+    adapter._pending_messages.pop(KEY, None)  # the queue drains
+    (runner._overflow_queue(KEY) or []).clear()
+    caplog.clear()
+    assert await runner._deliver_completion_notification("[done]", evt) is True
+    assert [e.text for e in _queued(runner, adapter)].count(injected[-1].text) == 1
+    assert sum("Watch pattern notification — injecting" in r.getMessage() for r in caplog.records) == 1
+
+
 def test_watch_notifications_never_take_the_reserved_slots(monkeypatch, tmp_path):
     runner, adapter, _ = _runner(monkeypatch, tmp_path)
     for n in range(40):
