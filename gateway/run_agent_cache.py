@@ -708,7 +708,8 @@ class GatewayAgentCacheMixin:
         # the buffer) and close steering; it is put down in the finally below, with no await between.
         _take_reason = str(invalidation_reason or "")
         _turn_ctx = getattr(getattr(state, "turn", None), "ctx", None) if state is not None else None
-        _taken = None
+        _taken, _from_result = None, False
+        _gen_seen = int(state.persistent.run_generation) if state is not None else 0
         from gateway.run import _AGENT_PENDING_SENTINEL as _PENDING
         if (running_agent is not None and running_agent is not _PENDING
                 and getattr(_turn_ctx, "source", None) is not None
@@ -723,6 +724,7 @@ class GatewayAgentCacheMixin:
                 # reached its stale check with: claimed here exactly once (the turn's check sets the same flag).
                 _turn_ctx.leftover_claimed = True
                 _result.pop("pending_steer", None)
+                _from_result = True
                 try:
                     from gateway.run_busy import leftover_steer_display_metadata, leftover_steer_is_internal
                     _taken = (_handed_back, leftover_steer_display_metadata(running_agent, _handed_back),
@@ -756,6 +758,21 @@ class GatewayAgentCacheMixin:
                 except Exception:
                     logger.warning("queue hold skipped on /stop for %s", session_key, exc_info=True)
         finally:
+            if _taken is not None and _taken[0] and int(state.persistent.run_generation) == _gen_seen:
+                # The interrupt raised before the generation bump, so the turn runs on: the steer goes back
+                # where it was taken from, once, and the running agent reads it as on ea07 (Prism 24968eb0dc20).
+                try:
+                    if _from_result:
+                        _result["pending_steer"] = _taken[0]
+                        _turn_ctx.leftover_claimed = False
+                    else:
+                        from agent.agent_runtime_helpers import requeue_pending_steer
+                        requeue_pending_steer(running_agent, _taken[0])
+                        running_agent._open_steer()
+                except Exception:
+                    logger.error("unread steer of %s not given back on %s", session_key, _take_reason,
+                                 exc_info=True)
+                _taken = None
             if _taken is not None and _taken[0]:
                 _text, _meta, _internal, _gen_before = _taken
                 try:
