@@ -220,13 +220,15 @@ def take_unread_person_steer(agent: Any) -> tuple:
     agent then refuses further steers, so the surface queues the next message, and the next turn's
     ``_open_steer`` reopens it. Returns ``(text, display_metadata, internal)``; text None when nothing
     was buffered. A failure after the drain keeps the text as a person's, with no metadata."""
-    take = getattr(agent, "_drain_pending_steer_and_close", None)
-    if not callable(take):
-        take = getattr(agent, "_drain_pending_steer", None)
-    if not callable(take):
+    # Named drain_steer, not take: the loop-write lint resolves a bare call by name, and its one
+    # def named take is RouteNoticeOutbox.take (a disk write). This call only drains the buffer.
+    drain_steer = getattr(agent, "_drain_pending_steer_and_close", None)
+    if not callable(drain_steer):
+        drain_steer = getattr(agent, "_drain_pending_steer", None)
+    if not callable(drain_steer):
         return None, {}, False
     try:
-        text = take()
+        text = drain_steer()
     except Exception:
         logger.warning("unread steer take failed; the agent keeps its buffer", exc_info=True)
         return None, {}, False
