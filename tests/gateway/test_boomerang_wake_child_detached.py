@@ -13,6 +13,7 @@ import asyncio
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -187,29 +188,72 @@ def test_attach_child_skips_the_parent_list_only_when_detached():
     request_hard_interrupt(parent, _INTERRUPT_REASON_STOP)   # a stop already pending on the parent
     attached, detached = _bare_agent(), _bare_agent()
     _attach_child(parent, attached)
-    token = DETACHED_FROM_PARENT_TURN.set(True)
+    grandchild = _bare_agent()
+    token = DETACHED_FROM_PARENT_TURN.set(parent)
     try:
         _attach_child(parent, detached)
+        # Prism de0b159cc1a1: the flag is still set on the wake child's own run; its subagents stay its own.
+        _attach_child(detached, grandchild)
     finally:
         DETACHED_FROM_PARENT_TURN.reset(token)
     assert parent._active_children == [attached]
     assert attached._interrupt_requested is True and detached._interrupt_requested is False
+    assert detached._active_children == [grandchild]
 
 
-def test_shutdown_still_interrupts_wake_children_with_its_reason():
+def test_shutdown_still_interrupts_wake_children_with_its_reason(monkeypatch):
     """Detached from the parent, a wake child gets the shutdown's reason from the gateway directly, so
     its claim stays open for the next boot (t_abf5cae7); an ordinary subagent is left to its own owner."""
-    from gateway.run import GatewayRunner
-
     wake, other = _bare_agent(), _bare_agent()
     with reg._active_subagents_lock:
         reg._active_subagents["sa-w"] = {"subagent_id": "sa-w", "goal": ah.GOAL + " card t_x", "agent": wake}
         reg._active_subagents["sa-o"] = {"subagent_id": "sa-o", "goal": "summarise the log", "agent": other}
     try:
-        assert GatewayRunner._interrupt_wake_children(_INTERRUPT_REASON_GATEWAY_RESTART) == 1
+        assert ah.interrupt_wake_children(SimpleNamespace(), _INTERRUPT_REASON_GATEWAY_RESTART) == 1
     finally:
         with reg._active_subagents_lock:
             reg._active_subagents.pop("sa-w", None)
             reg._active_subagents.pop("sa-o", None)
     assert wake._interrupt_message == _INTERRUPT_REASON_GATEWAY_RESTART and wake._hard_interrupt_requested.is_set()
     assert other._interrupt_requested is False
+
+
+def test_explicit_stop_of_an_overridden_child_starts_no_fallback_child(monkeypatch):
+    """Prism 29f5475ef2ee: an explicitly stopped child on a wake-model override is not re-run on the
+    parent's route either (t_54bbaca0's fallback); only the one child ran."""
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE
+
+    calls = []
+    monkeypatch.setattr(ah, "_run_child_once", lambda parent, goal, mode, route: calls.append(route)
+                        or ("interrupted", f"{reg.EXPLICIT_STOP_PREFIX}sa-0-1)"))
+    route = {"label": "x/y", "model": "y", "provider": "x", "fall_back": lambda line: True}
+    token = CURRENT_ROUTE.set(route)
+    try:
+        status, final = ah._run_child_delegate(object(), "goal", "fork")
+    finally:
+        CURRENT_ROUTE.reset(token)
+    assert (status, final) == ("interrupted", "Interrupted via TUI (sa-0-1)")
+    assert len(calls) == 1 and "fell_back" not in route
+
+
+def test_wake_child_after_the_shutdown_sweep_is_interrupted_or_never_starts(monkeypatch):
+    """Prism 7f53f6051b6a: a wake child that registers after the shutdown's sweep gets the shutdown's
+    reason from its watcher, and a child (or the one re-run) not started yet does not start."""
+    runner = SimpleNamespace()
+    assert ah.interrupt_wake_children(runner, _INTERRUPT_REASON_GATEWAY_RESTART) == 0   # nothing live at the sweep
+    calls = []
+    monkeypatch.setattr(ah, "run_child", lambda *a: calls.append(a) or ("completed", "x"))
+    entry = {"key": "k", "delegation_id": "del-late-1"}
+    assert asyncio.run(ah._run_child_watched(runner, entry, None, object(), "fork")) == (
+        "interrupted", _INTERRUPT_REASON_GATEWAY_RESTART)
+    assert calls == []
+
+    late = _bare_agent()
+    with reg._active_subagents_lock:
+        reg._active_subagents["sa-late"] = {"subagent_id": "sa-late", "goal": f"{ah.GOAL} del-late-1", "agent": late}
+    try:
+        asyncio.run(asyncio.wait_for(ah._note_child_session(entry, None, runner), 5))
+    finally:
+        with reg._active_subagents_lock:
+            reg._active_subagents.pop("sa-late", None)
+    assert late._interrupt_message == _INTERRUPT_REASON_GATEWAY_RESTART and late._hard_interrupt_requested.is_set()
