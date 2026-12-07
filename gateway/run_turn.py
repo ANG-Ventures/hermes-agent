@@ -4416,6 +4416,9 @@ class GatewayTurnMixin:
                         # counted by a reset), and this stale drain returns nothing (PR-B, 5c).
                         queue_mgmt.hold_leftover_steer(self, session_key, pending_event, generation=generation,
                                                        front=True)
+                        if not self._session_state(session_key).conversation.automatic_turns_paused:
+                            # released already (busy /queue run): back at its place (Prism f2039586c314)
+                            queue_mgmt.restage_held(self, session_key, adapter, trigger="stt_late")
                         return None, None
                     pending = pending or _build_media_placeholder(pending_event)
                 else:
