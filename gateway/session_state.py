@@ -102,6 +102,9 @@ class PersistentState:
     # Generation of the last turn actually STARTED here (written at turn start, never by invalidation): a
     # stopped turn's late leftover is held only while it is still the last turn started (PR-B F2).
     last_turn_generation: int = 0
+    # Highest generation invalidated by a /stop, busy /queue run or busy /new (_interrupt_and_clear_session): only
+    # such a turn holds its late leftover; one invalidated by eviction alone drops it as ea07 (Prism 514a6f584439).
+    person_invalidated_generation: int = 0
     # Consecutive hygiene compression failures (the in-agent ladder is unreachable: hygiene builds
     # a FRESH AIAgent per run).  Reset on success; process-local, mirrored to the DB by run.py.
     # Monotonic run-generation counter (#28686). NEVER reset: clearing it would break stale-run detection.

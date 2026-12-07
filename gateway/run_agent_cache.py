@@ -737,6 +737,8 @@ class GatewayAgentCacheMixin:
                 session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
             )
             _stop_clock.mark("bump")
+            _persistent = self._session_state(session_key).persistent   # every caller is a person's command
+            _persistent.person_invalidated_generation = int(_persistent.invalidated_run_generation)
             _reason = str(invalidation_reason or "")
             if release_running_state and state is not None and state.turn.agent is not None:
                 # Synchronous, right after the bump: the slot stays held through the awaits below, and
