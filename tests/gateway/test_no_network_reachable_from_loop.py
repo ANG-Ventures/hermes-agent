@@ -135,6 +135,7 @@ FIXED_COROUTINES = (
     "gateway/slash_commands.py _on_model_selected ",
     "gateway/slash_commands.py _handle_model_command ",
     "gateway/slash_commands.py _handle_reset_command ",
+    "gateway/slash_commands.py _reset_session_command ",
 )
 
 
