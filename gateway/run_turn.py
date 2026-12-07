@@ -4291,10 +4291,9 @@ class GatewayTurnMixin:
     def _leftover_steer_names_a_command(text: str) -> bool:
         """True when a leftover steer's first word resolves to a gateway command. Such a leftover takes
         main's path (``_queue_leftover_steer``), which discards and logs it; ``/Users/x`` and other
-        text do not resolve. The word is read as the gateway reads a message (``MessageEvent.get_command``: leading
-        space and ``@bot`` dropped), so a held steer such as ``/new@bot`` is discarded at the hold, not dispatched as
-        /new when released (Prism 85390ae0ca16)."""
-        cmd_word = MessageEvent(text=text or "").get_command() or ""
+        text do not resolve."""
+        parts = (text or "").strip().split(None, 1)
+        cmd_word = parts[0][1:].lower() if parts and parts[0].startswith("/") else ""
         if not cmd_word:
             return False
         try:
@@ -4302,6 +4301,14 @@ class GatewayTurnMixin:
             return bool(resolve_command(cmd_word))
         except Exception:
             return False
+
+    @staticmethod
+    def _held_steer_is_a_command(text: str) -> bool:
+        """True when the gateway reads a held steer as a command (``MessageEvent.get_command`` on the text as
+        stored). Such a steer is discarded at the hold, as ea07 drops the leftover of a stopped turn. A steer a
+        person sends carries the origin header in front, so this is False for it: it is held and later runs
+        once as text."""
+        return bool(MessageEvent(text=text or "").get_command())
 
     @staticmethod
     def _leftover_steer_event(text: str, meta: Any, source: Any, channel_prompt: Optional[str]) -> MessageEvent:
@@ -5227,7 +5234,7 @@ class GatewayTurnMixin:
                     _steer_agent = turn_ctx.agent_holder[0] if turn_ctx.agent_holder else None
                     _steer_meta = leftover_steer_display_metadata(_steer_agent, _stale_steer)
                     if (leftover_steer_is_internal(_steer_agent, _stale_steer)
-                            or self._leftover_steer_names_a_command(_stale_steer)):
+                            or self._held_steer_is_a_command(_stale_steer)):
                         logger.info("Discarding the leftover /steer of stale turn %s (internal or a command)",
                                     session_key)
                     else:

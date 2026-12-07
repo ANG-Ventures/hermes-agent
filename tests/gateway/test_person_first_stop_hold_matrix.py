@@ -956,26 +956,30 @@ async def test_rowA1_a_steer_after_the_take_never_reaches_the_stopped_agent(monk
 
 # ------------------------------------------------------------------ fixes after the automated review and read 2
 
-# Unread steers whose first word the gateway reads as a command (MessageEvent.get_command strips "@bot" and
-# leading space). At intake the gateway reads such text as a command, and ea07 drops a stopped turn's leftover:
-# held, each is discarded and logged, never dispatched on release.
-_COMMAND_LOOKING_STEERS = ("/new@bot xsteer", "/stop@bot xsteer", "/reset@bot xsteer", "/queue@bot run xsteer",
-                           " /new@bot xsteer", "/queue run@bot xsteer", "/new xsteer")
+# Unread steers that start with a slash word. A person steer reaches the agent behind the origin header
+# (run_busy._steer_text_with_origin, applied by the busy steer path and by /steer), so the gateway does not read
+# it as a command: held on /stop like any other steer, it later runs once as text and no command runs (main
+# drops it). A steer stored without the header (a producer that calls agent.steer directly) is read as a
+# command by MessageEvent.get_command, so the hold discards it as main drops it, and nothing dispatches it on release.
+_SLASH_STEERS = ("/babysit xsteer", "/tmp xsteer", "/foo xsteer", "/new xsteer", "/new@bot xsteer",
+                 "/queue run@bot xsteer")
+_ORIGIN_HEADER = "Gateway message origin"
 
 
 def _route_like_handle_message(rig, dispatched):
     """The rig handler routes by text prefix; run_inbound._handle_message routes by ``event.get_command()``
     (run_inbound.py, ``command = event.get_command()``). For every released item carrying the steer token this
-    wrapper records that decision and acts on it: a command is dispatched (it does not reach the agent);
-    anything else runs as a turn, through the rest of the rig handler path."""
+    wrapper makes that same decision on the event text as it is at dispatch: a command is recorded and
+    dispatched (it does not reach the agent); anything else runs as a turn, through the rest of the rig handler
+    path."""
     inner, runner = rig.adapter._message_handler, rig.runner
 
     async def handler(event):
         if "xsteer" not in (event.text or ""):
             return await inner(event)
         command = event.get_command()
-        dispatched.append(command)
         if command:
+            dispatched.append(command)
             return None
         event, _src, _internal = runner._hm_rescue_orphaned_fifo(event, _source(), False, KEY)
         if await qm.gate_stopped_event(runner, KEY, event, rig.adapter):
@@ -992,27 +996,61 @@ def _route_like_handle_message(rig, dispatched):
     rig.adapter.set_message_handler(handler)
 
 
-@pytest.mark.parametrize("release_mode", RELEASE_MODES)
-@pytest.mark.parametrize("steer_text", _COMMAND_LOOKING_STEERS)
-@pytest.mark.asyncio
-async def test_rowCmd_a_held_steer_is_not_dispatched_as_a_gateway_command(monkeypatch, tmp_path, steer_text,
-                                                                         release_mode):
-    """Prism 85390ae0ca16: an unread steer whose text is a command with the bot name attached (and plain or
-    space-led variants), with a prompt queued behind it; /stop, then /queue run. No released item is a gateway
-    command (so no reset), and the queued prompt runs once."""
+async def _slash_steer_then_stop(monkeypatch, tmp_path, release_mode, steer_text, *, person):
+    """Busy turn; the unread steer (a person steer through the real steer path and header function, or a
+    steer stored without the header); /queue alpha behind it; /stop. Returns the rig and the dispatch log."""
     from gateway.run_busy import _provenance_lock
     rig = _steer_rig(monkeypatch, tmp_path, release_mode)
     dispatched = []
     _route_like_handle_message(rig, dispatched)
     await _start(rig)
-    outcome = await rig.runner._resolve_busy_steer_or_redirect(_msg(steer_text), KEY, "steer", _agent(rig))
-    if not outcome.steered:   # the resolver refused the text: a producer that bypasses it
-        _provenance_lock(_agent(rig))
-        assert _agent(rig).steer(steer_text)
+    agent = _agent(rig)
+    if person:
+        event = _msg(steer_text)
+        outcome = await rig.runner._resolve_busy_steer_or_redirect(event, KEY, "steer", agent)
+        if not outcome.steered:   # the busy path read it as a command: /steer, which also adds the header
+            assert rig.runner._steer_running_agent(agent, rig.runner._steer_text_with_origin(steer_text, event),
+                                                   event=event)
+        assert (agent._pending_steer or "").startswith(_ORIGIN_HEADER), agent._pending_steer
+    else:
+        _provenance_lock(agent)
+        assert agent.steer(steer_text)
+        assert (agent._pending_steer or "").startswith("/"), agent._pending_steer
     await rig.adapter.handle_message(_msg("/queue alpha"))
     await _stop(rig)
     await rig.settle(expect=1)
     await asyncio.sleep(0.2)
+    return rig, dispatched
+
+
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.parametrize("steer_text", _SLASH_STEERS)
+@pytest.mark.asyncio
+async def test_rowCmd_a_held_person_steer_with_a_slash_word_runs_once_as_text(monkeypatch, tmp_path, steer_text,
+                                                                            release_mode):
+    """Prism 85390ae0ca16: a person steer that starts with a slash word, a prompt queued behind it; /stop, then
+    /queue run. The steer is held on /stop; on release no command runs and the session is not reset; the
+    steer runs exactly once as text (origin header in front); alpha runs exactly once; nothing is lost."""
+    rig, dispatched = await _slash_steer_then_stop(monkeypatch, tmp_path, release_mode, steer_text, person=True)
+    assert _held_tokens(rig) == ["xsteer", "alpha"], _held_tokens(rig)
+    await _release(rig, 3 if release_mode == "per_item" else 2)
+    assert dispatched == [], dispatched
+    assert not qm.take_reset_drop_suffix(rig.runner, KEY)
+    steer_turns = [call for call in rig.calls if "xsteer" in call]
+    assert len(steer_turns) == 1 and _ORIGIN_HEADER in steer_turns[0], rig.calls
+    assert _ran_tokens(rig) == ["xsteer", "alpha"], rig.calls
+    assert not _held_tokens(rig)
+
+
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.parametrize("steer_text", _SLASH_STEERS)
+@pytest.mark.asyncio
+async def test_rowCmd_a_headerless_steer_with_a_slash_word_is_discarded_at_the_hold(monkeypatch, tmp_path,
+                                                                                  steer_text, release_mode):
+    """The same steer stored without the origin header: the gateway reads it as a command, so the hold
+    discards it (as main drops the leftover of a stopped turn) and nothing dispatches it; alpha runs once."""
+    rig, dispatched = await _slash_steer_then_stop(monkeypatch, tmp_path, release_mode, steer_text, person=False)
+    assert _held_tokens(rig) == ["alpha"], _held_tokens(rig)
     await _release(rig, 2)
     assert dispatched == [], dispatched
     assert _ran_tokens(rig) == ["alpha"], rig.calls

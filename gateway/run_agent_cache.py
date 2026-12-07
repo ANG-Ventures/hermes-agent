@@ -779,7 +779,7 @@ class GatewayAgentCacheMixin:
                 _text, _meta, _internal, _gen_before = _taken
                 try:
                     from gateway import queue_mgmt
-                    if _internal or self._leftover_steer_names_a_command(_text):
+                    if _internal or self._held_steer_is_a_command(_text):
                         logger.info("Discarding the unread steer of %s on %s (internal or a command)",
                                     session_key, _take_reason)
                     else:
