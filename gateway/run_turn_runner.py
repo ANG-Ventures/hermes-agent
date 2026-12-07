@@ -2295,6 +2295,11 @@ class TurnRunner:
                     "pre-flight (stopped); no lease acquired, no API calls",
                     ctx.session_key or "?", ctx.run_generation,
                 )
+                # run_conversation's own close never runs here: drop the steer references taken at
+                # go-live now (their items are still queued) and refuse steers into this dead turn.
+                _close_steer = getattr(agent, "_close_steer", None)
+                if callable(_close_steer):
+                    _close_steer()
                 return {"final_response": "", "messages": [], "api_calls": 0, "interrupted": True,
                         "completed": False, "stale_run_generation": True}
             with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
