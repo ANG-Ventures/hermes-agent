@@ -304,6 +304,28 @@ def test_short_write_is_completed_before_the_wake_is_accepted(monkeypatch, tmp_p
     assert [r["n"] for r in _records(tmp_path)] == [1, 2]
 
 
+def test_interrupted_append_leaves_no_torn_prefix(monkeypatch, tmp_path):
+    """Prism f996b3e6977a (r3): a write that persists a prefix and then raises must not leave the
+    prefix behind, or the next accepted record is glued onto it."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    dhw.append_record({"n": 1})
+    real_write = dhw.os.write
+    calls = []
+
+    def _torn(fd, data):
+        calls.append(1)
+        if len(calls) == 1:
+            return real_write(fd, bytes(data[:5]))
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dhw.os, "write", _torn)
+    with pytest.raises(OSError):
+        dhw.append_record({"n": 2})
+    monkeypatch.setattr(dhw.os, "write", real_write)
+    dhw.append_record({"n": 3})
+    assert [r["n"] for r in _records(tmp_path)] == [1, 3]
+
+
 def test_zero_byte_write_raises_so_the_turn_runs(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(dhw.os, "write", lambda fd, data: 0)

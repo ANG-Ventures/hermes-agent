@@ -83,13 +83,18 @@ def append_record(row: dict) -> None:
     with _lock:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
-            view = memoryview(data)
-            while view:  # os.write may persist fewer bytes than asked (Prism f996b3e6977a)
-                n = os.write(fd, view)
-                if n <= 0:
-                    raise OSError(f"short write: {len(data) - len(view)}/{len(data)} bytes")
-                view = view[n:]
-            os.fsync(fd)
+            start = os.fstat(fd).st_size
+            try:
+                view = memoryview(data)
+                while view:  # os.write may persist fewer bytes than asked (Prism f996b3e6977a)
+                    n = os.write(fd, view)
+                    if n <= 0:
+                        raise OSError(f"short write: {len(data) - len(view)}/{len(data)} bytes")
+                    view = view[n:]
+                os.fsync(fd)
+            except BaseException:
+                os.ftruncate(fd, start)  # drop a torn prefix so the next record starts on a clean line
+                raise
         finally:
             os.close(fd)
 
