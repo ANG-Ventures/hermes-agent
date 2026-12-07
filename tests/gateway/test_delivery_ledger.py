@@ -469,6 +469,40 @@ class TestUndeliveredBound:
         assert _row("dc-000")["state"] == "failed"
         assert _states().get("failed") == dl._MAX_UNDELIVERED_ROWS + 2  # the owed rows are not counted
 
+    def test_undelivered_bound_keeps_a_reversible_permission_denial(self):
+        # Prism P1 272908ef3fde on #717: a blocked bot or a permission denial can be undone, and the boot
+        # sweep resends a fresh row with attempts left. Only spent retries or a deleted target may go.
+        now = time.time()
+        _insert("tg-blocked", "failed", created_at=now - 900, attempts=0,
+                last_error="Forbidden: bot was blocked by the user")
+        for i in range(dl._MAX_UNDELIVERED_ROWS):
+            _insert(f"dc-{i:03d}", "failed", created_at=now - 600 + i, last_error=_DEAD)
+        _insert("dc-new", "failed", created_at=now - 1, last_error=_DEAD)
+
+        _prune(now)
+
+        assert _row("tg-blocked")["state"] == "failed"
+        assert _row("dc-000") is None
+
+    def test_shared_cap_evicts_a_dead_failure_before_an_unsent_reply(self):
+        # Prism P1 18c50955f000 on #717: at the 500-row cap with no delivered/abandoned rows left, the
+        # known-dead failure goes before the oldest pending reply.
+        now = time.time()
+        _insert("pe-oldest", "pending", created_at=now - 5000)
+        for i in range(dl._MAX_ROWS - 102):
+            _insert(f"pe-{i:03d}", "pending", created_at=now - 100 + i / 1000)
+        for i in range(100):
+            _insert(f"h5-{i:03d}", "failed", created_at=now - 900 + i, last_error="HTTP 500", attempts=1)
+        _insert("dc-1", "failed", created_at=now - 800, last_error=_DEAD)
+        _insert("pe-new", "pending", created_at=now)
+
+        _prune(now)
+
+        assert _row("pe-oldest")["state"] == "pending"
+        assert _row("dc-1") is None
+        with dl._connect() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM delivery_obligations").fetchone()[0] == dl._MAX_ROWS
+
     def test_live_owner_failed_row_past_stale_cutoff_ages_out(self):
         # A whole-chat-death row owned by the running gateway is skipped by every runtime sweep
         # (retry_not_before is None), so before this it sat in 'failed' until the next restart.

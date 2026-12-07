@@ -585,12 +585,11 @@ def pending_retries(now: Optional[float] = None) -> List[Dict[str, Any]]:
 
 def _never_resendable(last_error: Any, attempts: Any) -> bool:
     """A failed row no resend will deliver: its retry budget is spent (``attempts >= MAX_ATTEMPTS``), or its
-    chat is dead (a whole-chat death, or the Discord adapter's dead-channel cache refusal
-    ``... (deleted; cached 404 10003)``, returned for every resend to that channel). Only these failed rows
-    count against (and are evicted by) the undelivered bound; a row with a retry left is still owed."""
-    text = str(last_error or "")
-    return (int(attempts or 0) >= MAX_ATTEMPTS or bool(classify_dead_error(text))
-            or _DISCORD_DEAD_CACHE_MARK in text)
+    target is deleted (the Discord adapter's dead-channel cache refusal ``... (deleted; cached 404 10003)``,
+    returned for every resend to that channel). Only these failed rows count against (and are evicted by)
+    the undelivered bound. A reversible denial (bot blocked, missing permission) is NOT terminal: the boot
+    sweep resends a fresh row once access is restored, so it stays owed like any row with a retry left."""
+    return int(attempts or 0) >= MAX_ATTEMPTS or _DISCORD_DEAD_CACHE_MARK in str(last_error or "")
 
 
 def _prune_unlocked(conn, now: float) -> None:
@@ -600,6 +599,9 @@ def _prune_unlocked(conn, now: float) -> None:
     conn.execute(
         """UPDATE delivery_obligations SET state='abandoned', updated_at=?
            WHERE state='failed' AND created_at < ?""", (now, now - STALE_AFTER_SECONDS))
+    conn.execute(
+        """DELETE FROM delivery_obligations
+           WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - _RETENTION_SECONDS,))
     # Own bound for rows that will never be resent: abandoned rows (oldest first), then failed rows whose
     # chat is dead or whose retries are spent (oldest first). Any other failed row is still owed (reconnect,
     # flood, backoff, boot sweep) and is neither counted nor evicted; pending/attempting rows are in flight.
@@ -612,20 +614,20 @@ def _prune_unlocked(conn, now: float) -> None:
     if excess > 0:
         conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?",
                          [(oid,) for oid in terminal[:excess]])
-    conn.execute(
-        """DELETE FROM delivery_obligations
-           WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - _RETENTION_SECONDS,))
     total = conn.execute("SELECT COUNT(*) FROM delivery_obligations").fetchone()[0]
     if total > _MAX_ROWS:
-        conn.execute(
-            """DELETE FROM delivery_obligations WHERE obligation_id IN (
-                 SELECT obligation_id FROM delivery_obligations
-                 ORDER BY CASE state
-                            WHEN 'delivered' THEN 0
-                            WHEN 'abandoned' THEN 1
-                            ELSE 2
-                          END, updated_at ASC
-                 LIMIT ?)""", (total - _MAX_ROWS,))
+        # Shared cap: delivered first, then rows no resend will deliver, then the owed/in-flight rest.
+        def _rank(state, err, attempts):
+            if state == "delivered":
+                return 0
+            if state == "abandoned":
+                return 1
+            return 2 if state == "failed" and _never_resendable(err, attempts) else 3
+        rows = sorted(conn.execute(
+            "SELECT obligation_id, state, last_error, attempts, updated_at FROM delivery_obligations").fetchall(),
+            key=lambda r: (_rank(r[1], r[2], r[3]), r[4]))
+        conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?",
+                         [(r[0],) for r in rows[:total - _MAX_ROWS]])
 
 
 def ledger_enabled(config: Optional[Dict[str, Any]] = None) -> bool:
