@@ -760,3 +760,39 @@ def test_rowRl_the_api_server_stop_stays_as_main():
         for symbol in ("_interrupt_and_clear_session", "take_unread_person_steer", "hold_leftover_steer"):
             assert symbol not in src, (name, symbol)
     assert any(".interrupt(" in src for src in srcs.values())
+
+
+# ------------------------------------------------------------------ fixes after the independent read
+
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_rowF2_an_old_turns_leftover_is_not_held_after_a_newer_turn_started(monkeypatch, tmp_path,
+                                                                                  release_mode):
+    """F2: T1's R waits at the TTS await when T1 is invalidated without a task cancel (an eviction that frees
+    the slot); a newer turn T2 starts, takes the steer charlie and is stopped; then T1 reaches its stale
+    check. ea07 drops T1's R. Holding it would run the older xsteer after the newer charlie."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    tts_in, tts_gate = _tts_gate(rig)
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    rig.gates["ping"].set()
+    await asyncio.wait_for(tts_in.wait(), 5)
+    rig.runner._invalidate_session_run_generation(KEY, reason="reaped_session_eviction")
+    rig.runner._release_running_agent_state(KEY)
+    rig.gates["alpha"] = threading.Event()
+    rig.adapter._start_session_processing(_msg("alpha"), KEY)
+    for _ in range(300):   # T2 runs: its agent is the slot's, past the pending sentinel
+        a = _agent(rig)
+        if "alpha" in rig.calls and a is not None and a is not _AGENT_PENDING_SENTINEL:
+            break
+        await asyncio.sleep(0.01)
+    assert "alpha" in rig.calls, rig.calls
+    assert await _steer(rig, "charlie")
+    await rig.runner._interrupt_and_clear_session(KEY, _source(), interrupt_reason="stop",
+                                                  invalidation_reason="stop_command")
+    tts_gate.set()
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.3)
+    assert "xsteer" not in _ran_tokens(rig)
+    assert _held_tokens(rig) == ["charlie"]

@@ -1692,7 +1692,7 @@ class GatewayInboundMixin:
         if not hasattr(self, "_running_agent_tasks"):
             self._running_agent_tasks = {}  # self-heal for object.__new__ partials
         self._running_agent_tasks[_quick_key] = asyncio.current_task()
-        _run_generation = self._begin_session_run_generation(_quick_key)
+        _run_generation = self._begin_turn_run_generation(_quick_key)
         _active_session_lease = None
 
         try:

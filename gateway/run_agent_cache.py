@@ -566,6 +566,15 @@ class GatewayAgentCacheMixin:
         persistent.run_generation = int(persistent.run_generation) + 1
         return persistent.run_generation
 
+    def _begin_turn_run_generation(self, session_key: str) -> int:
+        """A turn starts: claim its run generation and record it as the last turn started. A stopped turn's
+        late leftover is held only while it is still the last turn started (PR-B F2, t_1eb0a176);
+        invalidation claims a generation without this record."""
+        generation = self._begin_session_run_generation(session_key)
+        if session_key:
+            self._session_state(session_key).persistent.last_turn_generation = generation
+        return generation
+
     def _invalidate_session_run_generation(self, session_key: str, *, reason: str = "") -> int:
         """Invalidate any in-flight run token for ``session_key``.
 

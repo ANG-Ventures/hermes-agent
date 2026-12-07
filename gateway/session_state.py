@@ -99,6 +99,9 @@ class PersistentState:
     # Highest generation a USER reset (/new, /reset, /resume) invalidated, recorded at its scope clear:
     # a stopped turn's unread steer at or below it is dropped and counted, not held (PR-B, t_1eb0a176).
     user_reset_generation: int = 0
+    # Generation of the last turn actually STARTED here (written at turn start, never by invalidation): a
+    # stopped turn's late leftover is held only while it is still the last turn started (PR-B F2).
+    last_turn_generation: int = 0
     # Consecutive hygiene compression failures (the in-agent ladder is unreachable: hygiene builds
     # a FRESH AIAgent per run).  Reset on success; process-local, mirrored to the DB by run.py.
     # Monotonic run-generation counter (#28686). NEVER reset: clearing it would break stale-run detection.
