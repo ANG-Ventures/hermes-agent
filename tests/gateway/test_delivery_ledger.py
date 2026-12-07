@@ -385,15 +385,16 @@ class TestPrune:
 _DEAD = "Unknown Channel 1566981483095261244 (deleted; cached 404 10003)"
 
 
-def _insert(oid, state, *, created_at, updated_at=None, last_error=None, owner_pid=None, owner_started_at=None):
+def _insert(oid, state, *, created_at, updated_at=None, last_error=None, owner_pid=None, owner_started_at=None,
+            attempts=2):
     with dl._connect() as conn:
         conn.execute(
             """INSERT INTO delivery_obligations
                (obligation_id, session_key, platform, chat_id, thread_id, content, state, attempts,
                 created_at, updated_at, owner_pid, owner_started_at, last_error, adapter_profile)
-               VALUES (?, 'agent:main:discord:group:C9:U1', 'discord', 'C9', NULL, 'reply', ?, 2,
+               VALUES (?, 'agent:main:discord:group:C9:U1', 'discord', 'C9', NULL, 'reply', ?, ?,
                        ?, ?, ?, ?, ?, 'default')""",
-            (oid, state, created_at, updated_at or created_at, owner_pid, owner_started_at, last_error))
+            (oid, state, attempts, created_at, updated_at or created_at, owner_pid, owner_started_at, last_error))
 
 
 def _states():
@@ -444,6 +445,29 @@ class TestUndeliveredBound:
         assert _row("pe-1")["state"] == "pending"
         assert _row("at-1")["state"] == "attempting"
         assert _states().get("failed") == dl._MAX_UNDELIVERED_ROWS
+
+    def test_undelivered_bound_never_evicts_a_retryable_failed_row(self):
+        # Prism P1 on #717: the bound applies only to rows that will never be resent (abandoned and
+        # whole-chat-death failures). A reply waiting for its adapter to reconnect is still owed.
+        now = time.time()
+        pid, started = dl._owner_stamp()
+        _insert("tg-owed", "failed", created_at=now - 900, last_error="send_path_degraded",
+                owner_pid=pid, owner_started_at=started)
+        # Last budgeted attempt left for the boot sweep: still owed. Past the cap: exhausted, may go.
+        _insert("boot-owed", "failed", created_at=now - 899, last_error="HTTP 500", attempts=dl.MAX_ATTEMPTS - 1)
+        _insert("spent", "failed", created_at=now - 898, last_error="HTTP 500", attempts=dl.MAX_ATTEMPTS)
+        _insert("pe-1", "pending", created_at=now - 950)
+        for i in range(dl._MAX_UNDELIVERED_ROWS):
+            _insert(f"dc-{i:03d}", "failed", created_at=now - 600 + i, last_error=_DEAD)
+
+        _prune(now)
+
+        assert _row("tg-owed")["state"] == "failed"
+        assert _row("boot-owed")["state"] == "failed"
+        assert _row("pe-1")["state"] == "pending"
+        assert _row("spent") is None  # oldest evictable row goes first
+        assert _row("dc-000")["state"] == "failed"
+        assert _states().get("failed") == dl._MAX_UNDELIVERED_ROWS + 2  # the owed rows are not counted
 
     def test_live_owner_failed_row_past_stale_cutoff_ages_out(self):
         # A whole-chat-death row owned by the running gateway is skipped by every runtime sweep

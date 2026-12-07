@@ -41,6 +41,7 @@ _MAX_UNDELIVERED_ROWS = 100
 FAILED_DAY_ALERT_THRESHOLD = 20
 FAILED_DAY_PRODUCER = "gateway-delivery-ledger"
 _REPORTED_DAYS: set = set()
+_DISCORD_DEAD_CACHE_MARK = "(deleted; cached 404 10003)"
 
 # Visible prefixes for redeliveries that might duplicate an already-received message (crash mid-send /
 # post-rejection retry) — honest at-least-once. Runtime recovery uses a distinct marker: no restart
@@ -582,6 +583,16 @@ def pending_retries(now: Optional[float] = None) -> List[Dict[str, Any]]:
             for (platform, profile), due in sorted(earliest.items())]
 
 
+def _never_resendable(last_error: Any, attempts: Any) -> bool:
+    """A failed row no resend will deliver: its retry budget is spent (``attempts >= MAX_ATTEMPTS``), or its
+    chat is dead (a whole-chat death, or the Discord adapter's dead-channel cache refusal
+    ``... (deleted; cached 404 10003)``, returned for every resend to that channel). Only these failed rows
+    count against (and are evicted by) the undelivered bound; a row with a retry left is still owed."""
+    text = str(last_error or "")
+    return (int(attempts or 0) >= MAX_ATTEMPTS or bool(classify_dead_error(text))
+            or _DISCORD_DEAD_CACHE_MARK in text)
+
+
 def _prune_unlocked(conn, now: float) -> None:
     """Retention DELETEs on the caller's open connection — must run inside the caller's transaction."""
     # A failed row past the stale cutoff is what the sweeps would abandon; a live owner's whole-chat
@@ -589,17 +600,18 @@ def _prune_unlocked(conn, now: float) -> None:
     conn.execute(
         """UPDATE delivery_obligations SET state='abandoned', updated_at=?
            WHERE state='failed' AND created_at < ?""", (now, now - STALE_AFTER_SECONDS))
-    # Own bound for rows that will not (or may never) be delivered: oldest abandoned first, then oldest
-    # failed. pending/attempting rows are in flight and never evicted here.
-    undelivered = conn.execute(
-        "SELECT COUNT(*) FROM delivery_obligations WHERE state IN ('failed', 'abandoned')").fetchone()[0]
-    if undelivered > _MAX_UNDELIVERED_ROWS:
-        conn.execute(
-            """DELETE FROM delivery_obligations WHERE obligation_id IN (
-                 SELECT obligation_id FROM delivery_obligations
-                 WHERE state IN ('failed', 'abandoned')
-                 ORDER BY CASE state WHEN 'abandoned' THEN 0 ELSE 1 END, created_at ASC
-                 LIMIT ?)""", (undelivered - _MAX_UNDELIVERED_ROWS,))
+    # Own bound for rows that will never be resent: abandoned rows (oldest first), then failed rows whose
+    # chat is dead or whose retries are spent (oldest first). Any other failed row is still owed (reconnect,
+    # flood, backoff, boot sweep) and is neither counted nor evicted; pending/attempting rows are in flight.
+    terminal = [oid for oid, state, err, attempts in conn.execute(
+        """SELECT obligation_id, state, last_error, attempts FROM delivery_obligations
+           WHERE state IN ('failed', 'abandoned')
+           ORDER BY CASE state WHEN 'abandoned' THEN 0 ELSE 1 END, created_at ASC""").fetchall()
+        if state == "abandoned" or _never_resendable(err, attempts)]
+    excess = len(terminal) - _MAX_UNDELIVERED_ROWS
+    if excess > 0:
+        conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?",
+                         [(oid,) for oid in terminal[:excess]])
     conn.execute(
         """DELETE FROM delivery_obligations
            WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - _RETENTION_SECONDS,))
