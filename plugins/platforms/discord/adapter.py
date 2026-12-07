@@ -5529,6 +5529,15 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # the source's fields (logged), never to a refusal.
         # Native messages/slashes already resolved their actual channel object.
         if event.internal:
+            # t_9aadce69: a session homed to a deleted channel can only reply into it; its wakes
+            # run no turn and are re-homed as one #alerts line (gateway/dead_home_wake.py).
+            from gateway import dead_home_wake as _dhw
+
+            dead_id = _dhw.dead_home_of(event.source, self._is_dead_channel) if _dhw.enabled() else None
+            if dead_id:
+                self.canonicalize_session_source(event.source)
+                await _dhw.divert(self, event, dead_id, self._event_session_key(event))
+                return
             info = await self.get_chat_info(event.source.thread_id or event.source.chat_id)
             if info.get("error"):
                 logger.warning(
