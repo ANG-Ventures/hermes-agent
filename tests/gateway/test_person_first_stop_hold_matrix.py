@@ -895,3 +895,23 @@ async def test_row5c_stop_during_voice_transcription_holds_the_note_at_the_front
     assert rig.calls == ["ping"] and _held_tokens(rig) == ["yankee"]
     await _release(rig, 2)
     assert _ran_tokens(rig) == ["yankee"] and not _held_tokens(rig)
+
+
+@pytest.mark.asyncio
+async def test_rowA1_a_steer_after_the_take_never_reaches_the_stopped_agent(monkeypatch, tmp_path):
+    """Amendment 1 (the take closes steering; mutation A1): a chat-scope /stop from another key leaves this
+    key's slot without the stopping flag, so a plain message sent after it meets the stopped agent's own
+    steer gate. It must be refused there (and queued), never buffered in the stopped agent, whose abort
+    exit wipes the buffer."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    rig = _steer_rig(monkeypatch, tmp_path, "per_item", abort=True)
+    await _start(rig)
+    assert await _steer(rig, "xsteer")
+    agent = _agent(rig)
+    caller = SessionSource(platform=Platform.TELEGRAM, chat_id="314", chat_type="dm", user_id="u2")
+    await rig.runner._interrupt_and_clear_session(KEY, caller, interrupt_reason="stop",
+                                                  invalidation_reason="stop_command_chat_scope")
+    outcome = await rig.runner._resolve_busy_steer_or_redirect(_msg("yankee"), KEY, "steer", agent)
+    assert not outcome.steered
+    assert "yankee" not in (getattr(agent, "_pending_steer", None) or "")
