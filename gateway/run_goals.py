@@ -730,6 +730,11 @@ class GatewayGoalsMixin:
             if refused:  # nothing ran: roll the tick back (stays due)
                 await self._run_in_executor_with_context(mgr.abandon_tick)
                 return
+            if getattr(event, "_dead_home_diverted", False) is True:
+                # t_9aadce69: diverted, no turn will complete this tick: settle it here (else it stays
+                # awaiting_response and every later scan skips the loop).
+                await self._run_in_executor_with_context(mgr.complete_tick, "")
+                return
             # Slash-command loops dispatch through the command path and never hit the post-turn
             # completion hook — complete the tick immediately (caps + scheduling).
             if wakeup.lstrip().startswith("/"):
@@ -1000,7 +1005,10 @@ class GatewayGoalsMixin:
                         if getattr(event, "_gateway_accepted", False) else None
                     )
                     if processing is None:
-                        if not getattr(event, "_goal_execution_started", False):
+                        # A dead-home diversion spends the check-in (t_9aadce69): refunded, it stays
+                        # due and re-fires on every scan.
+                        if not (getattr(event, "_goal_execution_started", False)
+                                or getattr(event, "_dead_home_diverted", False)):
                             await asyncio.shield(self._run_in_executor_with_context(_refund))
                     else:
                         def _settled(_task):

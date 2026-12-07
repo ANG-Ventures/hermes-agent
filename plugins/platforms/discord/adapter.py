@@ -5529,6 +5529,22 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # the source's fields (logged), never to a refusal.
         # Native messages/slashes already resolved their actual channel object.
         if event.internal:
+            # t_9aadce69: a session homed to a deleted channel can only reply into it. Its wakes run
+            # no turn once recorded + inboxed (gateway/dead_home_wake.py); a failure runs the turn.
+            try:
+                from gateway import dead_home_wake as _dhw
+
+                # A wake that absorbed a person's message carries their input: never divert it.
+                dead_id = (_dhw.dead_home_of(event.source, self._is_dead_channel)
+                           if _dhw.enabled() and not getattr(event, "_absorbed_person_input", False) else None)
+                if dead_id:
+                    self.canonicalize_session_source(event.source)
+                    if await asyncio.to_thread(_dhw.divert, event, dead_id, self._event_session_key(event)):
+                        event._dead_home_diverted = True
+                        event._gateway_accepted = True
+                        return
+            except Exception as exc:  # noqa: BLE001 - the dead-home path never blocks a wake
+                logger.warning("[%s] dead-home wake check failed (%r); running the turn", self.name, exc)
             info = await self.get_chat_info(event.source.thread_id or event.source.chat_id)
             if info.get("error"):
                 logger.warning(
