@@ -414,26 +414,21 @@ def notify_holds(conn, waits: Mapping[str, str], *, now: Optional[int] = None, p
 HELD_KEY_PREFIX = "held:"
 
 
-def _still_held(conn, task_id: str) -> Optional[bool]:
-    """True while the card's newest wait-episode row is an uncleared hold (default-deny or stranded clone); False once
-    the card is done/archived or a later row ended the hold (claimed/spawned, a cleared wait, another wait reason);
-    None when the card is not on this board (another board's key: never touched from here)."""
-    from hermes_cli import kanban_placement_reasons as _pr
+def _still_held(conn, task_id: str) -> bool:
+    """False once the card is done/archived, or an episode-ending row (claimed/spawned, a cleared wait) is newer
+    than its last hold wake/page: the SAME boundaries :func:`notify_holds` pages by (Prism a9cc137ce0ac), so an
+    uncleared non-hold wait (``total:max_spawn``, ``local_full``) never ends a hold here while it keeps the page
+    latch there (Prism 05d1ba451538). True otherwise, and for a card not on this board (never touched from here)."""
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
-        return None
+        return True
     if row[0] in ("done", "archived"):
         return False
-    want = (*_pr.kind_names("placement_wait"), *sorted(_pr.PLACEMENT_WAIT_EPISODE_END_KINDS))
-    last = conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN (%s) "
-                        "ORDER BY id DESC LIMIT 1" % ",".join("?" * len(want)), (task_id, *want)).fetchone()
-    if last is None or _pr.normalize_kind(last[0]) != "allocation_wait":
-        return False
-    try:
-        p = json.loads(last[1] or "{}") or {}
-    except (TypeError, ValueError):
-        p = {}
-    return isinstance(p, dict) and not p.get("cleared") and _held_reason(p.get("reason") or p.get("code"))
+    for kind, _created, p in _episode_events(conn, task_id, (WAKE_EVENT, PAGED_EVENT)):
+        if kind == WAKE_EVENT and p.get("source") != HOLD_WAKE_SOURCE:
+            continue
+        return kind in (WAKE_EVENT, PAGED_EVENT)
+    return True
 
 
 def clear_ended_holds(conn, waits: Optional[Mapping[str, str]] = None, *, pager_factory=None) -> list:
@@ -457,7 +452,7 @@ def clear_ended_holds(conn, waits: Optional[Mapping[str, str]] = None, *, pager_
         if tid in held_now:
             continue
         try:
-            if _still_held(conn, tid) is False:
+            if not _still_held(conn, tid):
                 ended[key] = tid
         except Exception as exc:  # one bad card never stops the sweep
             from hermes_cli import kanban_db as _kb

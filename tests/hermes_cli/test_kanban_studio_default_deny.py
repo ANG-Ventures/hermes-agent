@@ -806,3 +806,31 @@ def test_tick_runs_the_clear(kanban_home, monkeypatch):
         pager.open.add(f"held:{tid}")
         _tick(conn, spillover=_plan(free=0), spawn_limit=2)
     assert pager.open_keys() == [] and len(pager.sent) == 1
+
+
+@pytest.mark.parametrize("reason", ["local_full", "total:max_spawn"])
+def test_non_hold_wait_does_not_end_the_hold(kanban_home, reason):
+    """Prism a9cc137ce0ac / 05d1ba451538: an uncleared non-hold wait (a full host, a spent spawn budget) is no
+    episode end for paging, so it is none for clearing either: the page and its latch stay together."""
+    pager = _ClearPager()
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        _held_for_an_hour(conn, tid, pager)
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "allocation_wait", {"code": reason, "reason": reason})
+        assert ksa.clear_ended_holds(conn, {tid: reason}, pager_factory=lambda: pager) == []
+    assert pager.open_keys() == [f"held:{tid}"] and pager.sent == []
+
+
+def test_capped_tick_still_clears(kanban_home, monkeypatch):
+    """Prism 9ca42e16313e: a tick that returns at the running-worker cap still clears an archived card's page."""
+    pager = _ClearPager()
+    monkeypatch.setattr(ksa, "_root_pager", lambda: pager)
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='archived' WHERE id=?", (tid,))
+        pager.open.add(f"held:{tid}")
+        res = kbd.dispatch_once(conn, max_spawn=0, spawn_fn=lambda *a, **k: 4242, reconcile_orphans=False)
+        assert res.spawn_capped, res
+    assert pager.open_keys() == [] and len(pager.sent) == 1
