@@ -8,8 +8,8 @@ it; the text became the NEXT turn, 90 s later.
 
 Fix (operator design cut on #709): nothing leaves the queue at turn start. When the turn's agent
 goes live (``_run_agent_track_agent``), the person's steer-mode follow-ups that had to queue are
-steered in arrival order through the existing ``_steer_busy_followup``; each leaves the queue only
-when that steer succeeds.
+prepared in arrival order and handed to the agent BY REFERENCE (t_e74ebaf9); each leaves the queue
+only when the agent injects steers into the model input and commits it.
 """
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from agent.agent_runtime_helpers import commit_steer_refs_at_injection
+from agent.interrupt_control import InterruptControlMixin
 from gateway import queue_mgmt
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent, MessageType
@@ -34,17 +36,30 @@ class _Adapter:
         self._pending_messages: dict = {}
 
 
-class _Agent:
-    """A live agent that accepts steers (or refuses them, ``accept=False``)."""
+class _Agent(InterruptControlMixin):
+    """A live agent on the real steer buffer (``accept=False``: steering closed). ``inject()`` is the
+    agent loop's injection site with a current-turn tool result: it commits the references."""
 
     def __init__(self, accept: bool = True):
+        self._pending_steer = None
+        self._steer_closed = not accept
+        self._execution_thread_id = None
+        self._interrupt_requested = False
+        self._pending_redirect = None
         self.steers: list[str] = []
-        self.accept = accept
 
     def steer(self, text: str) -> bool:
-        if self.accept:
+        accepted = InterruptControlMixin.steer(self, text)
+        if accepted:
             self.steers.append(text)
-        return self.accept
+        return accepted
+
+    def interrupt(self, message=None, **_kw):
+        return True
+
+    def inject(self):
+        commit_steer_refs_at_injection(self, True)
+        return self._drain_pending_steer()
 
 
 def _source(user: str = "ace") -> SessionSource:
@@ -108,6 +123,8 @@ async def test_text_queued_during_voice_stt_is_steered_when_the_turn_goes_live(r
 
     agent = _Agent()
     await _go_live(runner, agent)
+    assert agent.steers == [] and [e.text for e in _queued(runner, adapter)] == ["and check the logs"]
+    agent.inject()   # the model is given it now: only now does it leave the queue
 
     assert [_body(s) for s in agent.steers] == ["and check the logs"]
     assert _queued(runner, adapter) == []
@@ -123,6 +140,7 @@ async def test_several_followups_are_steered_in_arrival_order_including_a_voice_
     await _arrive(runner, _text("three", "m4"))
     agent = _Agent()
     await _go_live(runner, agent)
+    agent.inject()
     assert [_body(s) for s in agent.steers] == ["one", "and the second voice note", "three"]
     assert _queued(runner, adapter) == []
 
@@ -136,6 +154,7 @@ async def test_stop_before_agent_launch_keeps_the_followup_queued(rig):
     assert runner._session_state(SK).persistent.run_generation != generation
     agent = _Agent()
     await _go_live(runner, agent, run_generation=generation)   # the stopped turn's late promotion
+    agent.inject()
     assert agent.steers == []
     assert "do not lose me" in queue_mgmt.format_list(runner, SK, adapter)
 
@@ -148,6 +167,7 @@ async def test_queue_edit_before_the_steer_is_what_the_model_gets(rig):
     queue_mgmt.apply_management(runner, op, SK, adapter)
     agent = _Agent()
     await _go_live(runner, agent)
+    agent.inject()
     assert [_body(s) for s in agent.steers] == ["edited text"]
 
 
@@ -160,6 +180,7 @@ async def test_audio_plus_video_followup_stays_queued_with_its_video(rig):
     await _arrive(runner, _text("after the video", "m3"))
     agent = _Agent()
     await _go_live(runner, agent)
+    agent.inject()
     assert agent.steers == []                                   # a steer cannot carry the video
     items = _queued(runner, adapter)
     assert items[0] is mixed and "/tmp/b.mp4" in items[0].media_urls
@@ -175,6 +196,7 @@ async def test_slash_command_keeps_its_own_turn_and_nothing_is_steered_past_it(r
     await _arrive(runner, _text("after the command", "m4"))
     agent = _Agent()
     await _go_live(runner, agent)
+    agent.inject()
     assert [_body(s) for s in agent.steers] == ["one"]
     assert [e.text for e in _queued(runner, adapter)] == ["/status", "after the command"]
 
@@ -188,6 +210,7 @@ async def test_queue_mode_and_slash_queue_items_are_not_steered(rig):
     runner._enqueue_fifo(SK, explicit, adapter)
     agent = _Agent()
     await _go_live(runner, agent)
+    agent.inject()
     assert agent.steers == []
     assert [e.text for e in _queued(runner, adapter)] == ["its own turn", "queued with /queue"]
 
@@ -202,6 +225,7 @@ async def test_internal_wake_keeps_its_place_and_the_person_behind_it_is_steered
     await _arrive(runner, _text("behind the wake", "m2"))
     agent = _Agent()
     await _go_live(runner, agent)
+    agent.inject()
     assert [_body(s) for s in agent.steers] == ["behind the wake"]
     assert _queued(runner, adapter) == [wake] and adapter._pending_messages[SK] is wake
 
@@ -215,6 +239,7 @@ async def test_refused_steer_leaves_the_queue_exactly_as_it_was(rig):
     slot_before = adapter._pending_messages.get(SK)
     agent = _Agent(accept=False)
     await _go_live(runner, agent)
+    agent.inject()
     assert _queued(runner, adapter) == [first, second]
     assert adapter._pending_messages.get(SK) is slot_before
 

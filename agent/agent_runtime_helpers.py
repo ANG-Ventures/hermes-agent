@@ -4135,9 +4135,6 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     """
     if num_tool_msgs <= 0 or not messages:
         return
-    steer_text = agent._drain_pending_steer()
-    if not steer_text:
-        return
     # A tool result must exist in BOTH this batch's tail window AND the current turn. The window
     # alone is a count, not a turn bound: wider than the tool rows this batch appended, it reaches
     # back past the current user message into the previous turn's tool result, and the steer
@@ -4150,6 +4147,10 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     )
     if target_idx is not None and target_idx < len(messages) - num_tool_msgs:
         target_idx = None
+    commit_steer_refs_at_injection(agent, target_idx is not None)
+    steer_text = agent._drain_pending_steer()
+    if not steer_text:
+        return
     if target_idx is None:
         # No tool result in this batch (e.g. all skipped by interrupt);
         # requeue so the fallback path delivers it as a normal next-turn
@@ -4161,6 +4162,18 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     _ra().logger.info(
         "Delivered /steer to agent after tool batch (%d chars) as new user message", len(steer_text),
     )
+
+
+def commit_steer_refs_at_injection(agent, has_target: bool) -> None:
+    """At an injection site, before its drain: commit the agent's steer references (t_e74ebaf9)
+    when the steer will be injected now (a current-turn tool result exists). Each committed
+    reference took its item off the surface's queue and steered its text into the buffer this
+    site drains next. Without a target nothing is committed: the items stay queued."""
+    if not has_target:
+        return
+    commit = getattr(agent, "_commit_steer_refs", None)
+    if callable(commit):
+        commit()
 
 
 def note_steer_delivered(agent, text) -> None:
@@ -4282,6 +4295,7 @@ __all__ = [
     "switch_model", "invoke_tool", "repair_tool_call", "sanitize_api_messages",
     "looks_like_codex_intermediate_ack", "copy_reasoning_content_for_api", "cleanup_dead_connections",
     "extract_api_error_context", "apply_pending_steer_to_tool_results", "note_steer_delivered",
+    "commit_steer_refs_at_injection",
     "_iter_pool_sockets",
     "force_close_tcp_sockets",
 ]
