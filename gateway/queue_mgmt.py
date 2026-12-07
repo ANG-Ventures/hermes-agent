@@ -739,6 +739,7 @@ def take_reset_drop_suffix(runner: Any, key: str) -> str:
     """Consume the recorded drop count as a reply line. Never raises."""
     try:
         runner.__dict__.get("_queue_reset_pending", set()).discard(key)   # a later late leftover: logged only
+        runner.__dict__.get("_queue_reset_owner", {}).pop(key, None)
         count = runner.__dict__.get("_queue_reset_drops", {}).pop(key, 0)
         return ("\n" + t("gateway.queue.dropped_on_reset", count=count)) if count else ""
     except Exception:
@@ -746,11 +747,25 @@ def take_reset_drop_suffix(runner: Any, key: str) -> str:
         return ""
 
 
+def _current_task() -> Any:
+    """The asyncio task running this reset (its note owner), or None off the loop."""
+    import asyncio
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
 def end_reset_note(runner: Any, key: str) -> None:
     """A /new or /reset ended (PR-B F4): clear its reset-pending flag and drop count, so a failed reset cannot
     carry them into the note of the next reset. A count still set means the reply did not go out: logged at WARNING.
-    A no-op after the reply took its suffix. Never raises."""
+    A no-op after the reply took its suffix, and when another reset on this key has cleared its scope since
+    (its task owns the note now: independent read 2, P3-1). Never raises."""
     try:
+        owner = runner.__dict__.get("_queue_reset_owner", {}).get(key)
+        if owner is not None and owner is not _current_task():
+            return
+        runner.__dict__.get("_queue_reset_owner", {}).pop(key, None)
         runner.__dict__.get("_queue_reset_pending", set()).discard(key)
         count = runner.__dict__.get("_queue_reset_drops", {}).pop(key, 0)
         if count:
@@ -781,6 +796,7 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]
             try:   # a stopped turn's late leftover is then dropped and counted, not held (PR-B)
                 state.persistent.user_reset_generation = int(state.persistent.invalidated_run_generation)
                 runner.__dict__.setdefault("_queue_reset_pending", set()).add(key)
+                runner.__dict__.setdefault("_queue_reset_owner", {})[key] = _current_task()
             except Exception:
                 logger.warning("queue_mgmt reset generation not recorded for %s", key, exc_info=True)
             return None
