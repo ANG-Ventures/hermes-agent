@@ -347,17 +347,27 @@
   function writeTaskLink(taskId, slug) {
     try {
       const next = taskLinkUrl(window.location.href, taskId, slug);
-      if (next) window.history.replaceState(window.history.state, "", next);
+      if (!next) return;
+      window.history.replaceState(window.history.state, "", next);
+      // The host's BrowserRouter only learns of a URL change through
+      // popstate; without it, a later router navigation (the profile
+      // switcher copies the router's query) restores the old ``task``.
+      window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
     } catch (_e) { /* ignore */ }
   }
 
   // Resolves the board holding card ``id``: ``firstSlug`` first, then every
-  // other board in /boards order. Resolves the slug, or null when no board
-  // has it. ``fetchJSON`` rejects on a non-2xx (the 404 for a missing card).
+  // other board in /boards order. Resolves the slug, or null only when every
+  // board answered 404. Any other failure (network, 401, 5xx, /boards down)
+  // with no hit rejects, so the caller can tell "not there" from "not known".
   function findTaskBoard(id, firstSlug, fetchJSON, api) {
+    let failed = null;
     function probe(slug) {
       return fetchJSON(withBoard(`${api}/tasks/${encodeURIComponent(id)}`, slug))
-        .then(function () { return slug; }, function () { return null; });
+        .then(function () { return slug; }, function (err) {
+          if (!err || err.status !== 404) failed = failed || err || new Error("lookup failed");
+          return null;
+        });
     }
     return probe(firstSlug).then(function (hit) {
       if (hit) return hit;
@@ -368,8 +378,21 @@
         return slugs.reduce(function (p, s) {
           return p.then(function (found) { return found || probe(s); });
         }, Promise.resolve(null));
-      }, function () { return null; });
+      }, function (err) { failed = failed || err || new Error("lookup failed"); return null; });
+    }).then(function (found) {
+      if (found) return found;
+      if (failed) throw failed;
+      return null;
     });
+  }
+
+  // What a finished card-link lookup does. ``found`` is the resolved slug,
+  // null (no board has it) or undefined (the lookup failed). The user acting
+  // while it ran (switched board, opened a card) wins: the result is dropped.
+  function taskLinkOutcome(found, startBoard, boardNow, selectedNow) {
+    if (boardNow !== startBoard || selectedNow) return "drop";
+    if (found) return "open";
+    return found === null ? "missing" : "failed";
   }
 
   // The SDK's Select component fires ``onValueChange(value)`` directly
@@ -693,8 +716,12 @@
     // ?task=<id> on load: open that card once its board is found; until then
     // the address bar is left as it came in.
     const taskLinkRef = useRef(readTaskLink(window.location.search));
-    const [taskLinkPending, setTaskLinkPending] = useState(() => !!taskLinkRef.current);
-    const [taskLinkMissing, setTaskLinkMissing] = useState(null);
+    // While held, a closed drawer does not clear ``task`` from the URL: the
+    // lookup is in flight, or it failed and a reload should retry it.
+    const [taskLinkHold, setTaskLinkHold] = useState(() => !!taskLinkRef.current);
+    const [taskLinkNote, setTaskLinkNote] = useState(null);  // {id, failed}
+    const boardNowRef = useRef(null);
+    const selectedNowRef = useRef(null);
     const [boardList, setBoardList] = useState([]);      // [{slug, name, counts, ...}]
     const [showNewBoard, setShowNewBoard] = useState(false);
     const [showBoardSettings, setShowBoardSettings] = useState(false);
@@ -1303,27 +1330,33 @@
     }, [board, loadBoardList, switchBoard]);
 
     // --- card links (?task=<id>[&board=<slug>]) ---------------------------
+    boardNowRef.current = board;
+    selectedNowRef.current = selectedTaskId;
     useEffect(function () {
       const link = taskLinkRef.current;
       if (!link) return;
       taskLinkRef.current = null;
-      findTaskBoard(link.task, board, SDK.fetchJSON, API).then(function (slug) {
-        if (slug) {
-          if (slug !== board) switchBoard(slug);
+      const startBoard = board;
+      function finish(found) {
+        const outcome = taskLinkOutcome(found, startBoard, boardNowRef.current, selectedNowRef.current);
+        if (outcome === "open") {
+          if (found !== startBoard) switchBoard(found);
           setSelectedTaskId(link.task);
-        } else {
-          setTaskLinkMissing(link.task);
+        } else if (outcome !== "drop") {
+          setTaskLinkNote({ id: link.task, failed: outcome === "failed" });
         }
-        setTaskLinkPending(false);
-      });
+        if (outcome !== "failed") setTaskLinkHold(false);  // failed: hold kept, reload retries
+      }
+      findTaskBoard(link.task, startBoard, SDK.fetchJSON, API)
+        .then(finish, function () { finish(undefined); });
     }, []);  // eslint-disable-line react-hooks/exhaustive-deps
 
     // Keep the open drawer in the address bar; closing it drops the query.
     useEffect(function () {
-      if (taskLinkPending) return;
-      if (selectedTaskId) setTaskLinkMissing(null);
+      if (selectedTaskId) { setTaskLinkNote(null); setTaskLinkHold(false); }
+      else if (taskLinkHold) return;
       writeTaskLink(selectedTaskId, board);
-    }, [selectedTaskId, board, taskLinkPending]);
+    }, [selectedTaskId, board, taskLinkHold]);
 
    const deleteTask = useCallback(function (taskId) {
      return kanbanDialogs.request({
@@ -1445,8 +1478,10 @@
          onDelete: deleteSelected,
        }) : null,
         error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
-        taskLinkMissing ? h("div", { className: "text-xs text-muted-foreground px-2", "data-kanban-task-link-missing": "" },
-          tx(t, "taskLinkMissing", "Card {id} was not found on any board.", { id: taskLinkMissing })) : null,
+        taskLinkNote ? h("div", { className: "text-xs text-muted-foreground px-2", "data-kanban-task-link-missing": "" },
+          taskLinkNote.failed
+            ? tx(t, "taskLinkFailed", "Could not look up card {id} right now; reload to try again.", { id: taskLinkNote.id })
+            : tx(t, "taskLinkMissing", "Card {id} was not found on any board.", { id: taskLinkNote.id })) : null,
         h(KanbanDialogs, {
           dialogProps: kanbanDialogs.dialogProps,
           dialogState: kanbanDialogs.dialogState,
