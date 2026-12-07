@@ -4291,9 +4291,10 @@ class GatewayTurnMixin:
     def _leftover_steer_names_a_command(text: str) -> bool:
         """True when a leftover steer's first word resolves to a gateway command. Such a leftover takes
         main's path (``_queue_leftover_steer``), which discards and logs it; ``/Users/x`` and other
-        text do not resolve."""
-        parts = (text or "").strip().split(None, 1)
-        cmd_word = parts[0][1:].lower() if parts and parts[0].startswith("/") else ""
+        text do not resolve. The word is read as the gateway reads a message (``MessageEvent.get_command``: leading
+        space and ``@bot`` dropped), so a held steer such as ``/new@bot`` is discarded at the hold, not dispatched as
+        /new when released (Prism 85390ae0ca16)."""
+        cmd_word = MessageEvent(text=text or "").get_command() or ""
         if not cmd_word:
             return False
         try:
