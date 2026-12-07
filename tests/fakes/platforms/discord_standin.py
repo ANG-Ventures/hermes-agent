@@ -87,6 +87,17 @@ def _json(obj: Any, status: int = 200, headers: Optional[Dict[str, str]] = None)
                         headers={"Content-Type": "application/json", **(headers or {})})
 
 
+def _bucket_headers() -> Dict[str, str]:
+    """The rate-limit headers Discord puts on every REST answer: a bucket with requests to spare.
+
+    Without them discord.py keeps each route bucket at limit=1, so every request's exit refreshes the
+    bucket; a request task cancelled during that refresh (the turn's cleanup cancelling the progress
+    bubble's POST) skips the reset and leaves the next send on the channel waiting discord.py's 30 s
+    fallback (test_contract[approval_click], main CI runs 46432289349, 46980667214, 47761156607)."""
+    return {"X-RateLimit-Limit": "5", "X-RateLimit-Remaining": "4", "X-RateLimit-Reset": f"{time.time() + 1:.3f}",
+            "X-RateLimit-Reset-After": "1.000"}
+
+
 def _iso(ts: Optional[float] = None) -> str:
     return _dt.datetime.fromtimestamp(ts or time.time(), _dt.timezone.utc).isoformat()
 
@@ -244,7 +255,7 @@ class DiscordStandin(StandinServer):
         if fault is not None:
             self.record(name, params, fault.body, faulted=True)
             headers = {"Retry-After": str(fault.body.get("retry_after", 1)), "X-RateLimit-Scope": "user"} \
-                if fault.status == 429 and isinstance(fault.body, dict) else None
+                if fault.status == 429 and isinstance(fault.body, dict) else _bucket_headers()
             return _json(fault.body, status=fault.status, headers=headers)
         try:
             status, result = getattr(self, f"_r_{name}")(params)
@@ -254,8 +265,8 @@ class DiscordStandin(StandinServer):
             return _json(body, status=500)
         self.record(name, params, result, faulted=status >= 400)
         if status == 204:
-            return web.Response(status=204)
-        return _json(result, status=status)
+            return web.Response(status=204, headers=_bucket_headers())
+        return _json(result, status=status, headers=_bucket_headers())
 
     # REST handlers: each returns (status, json) -------------------------------------------------
     def _r_get_me(self, _p: Dict[str, Any]) -> Tuple[int, Any]:
