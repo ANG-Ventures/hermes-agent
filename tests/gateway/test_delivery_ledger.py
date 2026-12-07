@@ -16,6 +16,7 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pathlib import Path
 
 from gateway import delivery_ledger as dl
 
@@ -386,15 +387,15 @@ _DEAD = "Unknown Channel 1566981483095261244 (deleted; cached 404 10003)"
 
 
 def _insert(oid, state, *, created_at, updated_at=None, last_error=None, owner_pid=None, owner_started_at=None,
-            attempts=2):
+            attempts=2, platform="discord"):
     with dl._connect() as conn:
         conn.execute(
             """INSERT INTO delivery_obligations
                (obligation_id, session_key, platform, chat_id, thread_id, content, state, attempts,
                 created_at, updated_at, owner_pid, owner_started_at, last_error, adapter_profile)
-               VALUES (?, 'agent:main:discord:group:C9:U1', 'discord', 'C9', NULL, 'reply', ?, ?,
+               VALUES (?, 'agent:main:discord:group:C9:U1', ?, 'C9', NULL, 'reply', ?, ?,
                        ?, ?, ?, ?, ?, 'default')""",
-            (oid, state, attempts, created_at, updated_at or created_at, owner_pid, owner_started_at, last_error))
+            (oid, platform, state, attempts, created_at, updated_at or created_at, owner_pid, owner_started_at, last_error))
 
 
 def _states():
@@ -484,6 +485,24 @@ class TestUndeliveredBound:
         assert _row("tg-blocked")["state"] == "failed"
         assert _row("dc-000") is None
 
+    def test_undelivered_bound_keeps_a_non_discord_row_quoting_the_cache_text(self):
+        # Prism P1 272908ef3fde (re-written at bc1fcc39) on #717: only the Discord adapter's own dead-cache
+        # refusal marks a deleted target; another adapter's error text that merely contains it is still owed.
+        now = time.time()
+        _insert("ntfy-owed", "failed", created_at=now - 900, attempts=0, platform="ntfy",
+                last_error="HTTP 503: upstream unavailable (deleted; cached 404 10003)")
+        _insert("dc-quoted", "failed", created_at=now - 899, attempts=0,
+                last_error="HTTP 503: upstream said (deleted; cached 404 10003)")
+        for i in range(dl._MAX_UNDELIVERED_ROWS):
+            _insert(f"dc-{i:03d}", "failed", created_at=now - 600 + i, last_error=_DEAD)
+        _insert("dc-new", "failed", created_at=now - 1, last_error=_DEAD)
+
+        _prune(now)
+
+        assert _row("ntfy-owed")["state"] == "failed"
+        assert _row("dc-quoted")["state"] == "failed"
+        assert _row("dc-000") is None
+
     def test_shared_cap_evicts_a_dead_failure_before_an_unsent_reply(self):
         # Prism P1 18c50955f000 on #717: at the 500-row cap with no delivered/abandoned rows left, the
         # known-dead failure goes before the oldest pending reply.
@@ -551,7 +570,7 @@ class TestFailedDayReport:
         from cron.fork_ext import alerts_audience_gate as gate
 
         _FakeInbox.items = []
-        monkeypatch.setattr(gate, "_fleet_root", lambda home: tmp_path)
+        monkeypatch.setattr(dl, "_inbox_root", lambda home: tmp_path)
         monkeypatch.setattr(gate, "_load_lib", lambda root: _FakeLib)
         monkeypatch.setattr(dl, "_REPORTED_DAYS", set())
 
@@ -587,6 +606,25 @@ class TestFailedDayReport:
         assert _row(f"ob-{dl.FAILED_DAY_ALERT_THRESHOLD}")["state"] == "failed"
 
 
+
+
+def test_inbox_root_never_walks_past_the_hermes_home(tmp_path):
+    # Prism P1 7d62ff0625b9 on #717: an ancestor directory that happens to hold scripts/lib/agent_inbox.py
+    # must not be loaded. Only the home itself, or the root above a profiles/<name> home, may serve it.
+    lib = Path("scripts/lib/agent_inbox.py")
+    outside = tmp_path / "outside"
+    (outside / lib).parent.mkdir(parents=True)
+    (outside / lib).write_text("raise SystemExit('loaded from an untrusted ancestor')\n")
+    home = outside / "users" / "ace" / ".hermes"
+    home.mkdir(parents=True)
+    assert dl._inbox_root(home) is None
+    (home / lib).parent.mkdir(parents=True)
+    (home / lib).write_text("")
+    assert dl._inbox_root(home) == home
+    profile = home / "profiles" / "daedalus"
+    profile.mkdir(parents=True)
+    assert dl._inbox_root(profile) == home
+    assert dl._inbox_root(home / "other" / "nested") is None
 
 
 class TestGatewayRedeliverySweep:
