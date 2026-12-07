@@ -34,6 +34,16 @@ MAX_ATTEMPTS = 3
 STALE_AFTER_SECONDS = 24 * 60 * 60
 _RETENTION_SECONDS = 7 * 24 * 60 * 60
 _MAX_ROWS = 500
+# Failed + abandoned rows get their own bound inside _MAX_ROWS (t_c536210e): replies to deleted chats
+# once filled 408 of the 500 rows and left 27 minutes of delivered history.
+_MAX_UNDELIVERED_ROWS = 100
+# One agent-inbox item per local day once this many replies created that day ended failed/abandoned.
+FAILED_DAY_ALERT_THRESHOLD = 20
+FAILED_DAY_PRODUCER = "gateway-delivery-ledger"
+_REPORTED_DAYS: set = set()
+# The Discord adapter's dead-channel cache refusal, exactly as it writes it (plugins/platforms/discord/adapter.py).
+_DISCORD_DEAD_CACHE_RE = re.compile(r"Unknown Channel \d+ \(deleted; cached 404 10003\)")
+_INBOX_LIB_REL = os.path.join("scripts", "lib", "agent_inbox.py")
 
 # Visible prefixes for redeliveries that might duplicate an already-received message (crash mid-send /
 # post-rejection retry) — honest at-least-once. Runtime recovery uses a distinct marker: no restart
@@ -317,6 +327,56 @@ def mark_delivered(obligation_id: str) -> None:
 
 def mark_failed(obligation_id: str, error: str = "") -> None:
     _update_state(obligation_id, "failed", error=error)
+    try:
+        report_failed_day()
+    except Exception as exc:  # visibility only: never let it touch the send path
+        logger.warning("delivery ledger: failed-day report skipped: %r", exc)
+
+
+def report_failed_day(now: Optional[float] = None) -> Optional[str]:
+    """File ONE agent-inbox item for the local day once FAILED_DAY_ALERT_THRESHOLD replies created that
+    day are failed/abandoned, naming the chats and errors. Latched per day in-process; the fault key
+    makes a repeat after a restart the same item. -> item id, or None."""
+    now = now if now is not None else time.time()
+    local = time.localtime(now)
+    day = time.strftime("%Y-%m-%d", local)
+    if day in _REPORTED_DAYS:
+        return None
+    day_start = time.mktime((local.tm_year, local.tm_mon, local.tm_mday, 0, 0, 0, 0, 0, -1))
+    with _DB_LOCK, _transaction() as conn:
+        rows = conn.execute(
+            """SELECT platform, chat_id, COUNT(*), MAX(last_error) FROM delivery_obligations
+               WHERE state IN ('failed', 'abandoned') AND created_at >= ?
+               GROUP BY platform, chat_id ORDER BY COUNT(*) DESC""", (day_start,)).fetchall()
+    total = sum(r[2] for r in rows)
+    if total < FAILED_DAY_ALERT_THRESHOLD:
+        return None
+    _REPORTED_DAYS.add(day)
+    from pathlib import Path
+    from cron.fork_ext.alerts_audience_gate import _load_lib
+    root = _inbox_root(Path(get_process_hermes_home()))
+    lib = _load_lib(root) if root is not None else None
+    if lib is None:
+        logger.warning("delivery ledger: %d failed replies on %s, no agent inbox library", total, day)
+        return None
+    chats = "\n".join(f"- {p} {c}: {n} ({str(e or '')[:120]})" for p, c, n, e in rows[:5])
+    text = (f"gateway: {total} replies created on {day} were not delivered (failed/abandoned in the "
+            f"delivery ledger, threshold {FAILED_DAY_ALERT_THRESHOLD})\n{chats}\n"
+            "A dead chat here means something keeps waking a session whose channel is gone.\n"
+            f"-# fault={lib.stamp_key('delivery-ledger-failed-' + day)}\n"
+            "-# family=gateway:delivery-ledger-failed")
+    item = lib.Inbox(lib.inbox_dir(root)).record(FAILED_DAY_PRODUCER, "warn", text)
+    logger.warning("delivery ledger: %d failed replies on %s: agent inbox item %s", total, day, item.get("id"))
+    return item.get("id")
+
+
+def _inbox_root(home):
+    """The fleet root holding scripts/lib/agent_inbox.py: the Hermes home itself, or the root above a
+    ``profiles/<name>`` home. Never any other ancestor, so a stray file higher up is never executed."""
+    cands = [home]
+    if home.parent.name == "profiles":
+        cands.append(home.parent.parent)
+    return next((c for c in cands if (c / _INBOX_LIB_REL).is_file()), None)
 
 
 def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
@@ -534,22 +594,52 @@ def pending_retries(now: Optional[float] = None) -> List[Dict[str, Any]]:
             for (platform, profile), due in sorted(earliest.items())]
 
 
+def _never_resendable(platform: Any, last_error: Any, attempts: Any) -> bool:
+    """A failed row no resend will deliver: its retry budget is spent (``attempts >= MAX_ATTEMPTS``), or its
+    target is deleted (the Discord adapter's dead-channel cache refusal ``... (deleted; cached 404 10003)``,
+    returned for every resend to that channel). Only these failed rows count against (and are evicted by)
+    the undelivered bound. A reversible denial (bot blocked, missing permission) is NOT terminal: the boot
+    sweep resends a fresh row once access is restored, so it stays owed like any row with a retry left."""
+    return int(attempts or 0) >= MAX_ATTEMPTS or (
+        str(platform or "").lower() == "discord" and bool(_DISCORD_DEAD_CACHE_RE.fullmatch(str(last_error or ""))))
+
+
 def _prune_unlocked(conn, now: float) -> None:
     """Retention DELETEs on the caller's open connection — must run inside the caller's transaction."""
+    # A failed row past the stale cutoff is what the sweeps would abandon; a live owner's whole-chat
+    # death row is skipped by every runtime sweep, so age it out here instead of waiting for a restart.
+    conn.execute(
+        """UPDATE delivery_obligations SET state='abandoned', updated_at=?
+           WHERE state='failed' AND created_at < ?""", (now, now - STALE_AFTER_SECONDS))
     conn.execute(
         """DELETE FROM delivery_obligations
            WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - _RETENTION_SECONDS,))
+    # Own bound for rows that will never be resent: abandoned rows (oldest first), then failed rows whose
+    # chat is dead or whose retries are spent (oldest first). Any other failed row is still owed (reconnect,
+    # flood, backoff, boot sweep) and is neither counted nor evicted; pending/attempting rows are in flight.
+    terminal = [oid for oid, state, platform, err, attempts in conn.execute(
+        """SELECT obligation_id, state, platform, last_error, attempts FROM delivery_obligations
+           WHERE state IN ('failed', 'abandoned')
+           ORDER BY CASE state WHEN 'abandoned' THEN 0 ELSE 1 END, created_at ASC""").fetchall()
+        if state == "abandoned" or _never_resendable(platform, err, attempts)]
+    excess = len(terminal) - _MAX_UNDELIVERED_ROWS
+    if excess > 0:
+        conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?",
+                         [(oid,) for oid in terminal[:excess]])
     total = conn.execute("SELECT COUNT(*) FROM delivery_obligations").fetchone()[0]
     if total > _MAX_ROWS:
-        conn.execute(
-            """DELETE FROM delivery_obligations WHERE obligation_id IN (
-                 SELECT obligation_id FROM delivery_obligations
-                 ORDER BY CASE state
-                            WHEN 'delivered' THEN 0
-                            WHEN 'abandoned' THEN 1
-                            ELSE 2
-                          END, updated_at ASC
-                 LIMIT ?)""", (total - _MAX_ROWS,))
+        # Shared cap: delivered first, then rows no resend will deliver, then the owed/in-flight rest.
+        def _rank(state, platform, err, attempts):
+            if state == "delivered":
+                return 0
+            if state == "abandoned":
+                return 1
+            return 2 if state == "failed" and _never_resendable(platform, err, attempts) else 3
+        rows = sorted(conn.execute(
+            "SELECT obligation_id, state, platform, last_error, attempts, updated_at FROM delivery_obligations"
+        ).fetchall(), key=lambda r: (_rank(r[1], r[2], r[3], r[4]), r[5]))
+        conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?",
+                         [(r[0],) for r in rows[:total - _MAX_ROWS]])
 
 
 def ledger_enabled(config: Optional[Dict[str, Any]] = None) -> bool:
