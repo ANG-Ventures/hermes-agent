@@ -360,6 +360,10 @@ def kanban_command(args: argparse.Namespace) -> int:
     if action == "locate":
         return _cmd_locate(args)
 
+    # Marker file only: a containment pause/resume must work while the board DB is broken.
+    if action in ("dispatch-pause", "dispatch-resume"):
+        return _HANDLERS[action](args)
+
     from hermes_cli import kanban_board_select as kbsel
 
     # S7 D2: the verb names its board, or the DB pin or its card id does; otherwise it is refused
@@ -602,7 +606,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({

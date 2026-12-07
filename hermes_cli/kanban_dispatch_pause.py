@@ -48,9 +48,12 @@ def _latch_path() -> Path:
 def is_paused() -> bool:
     """True when the marker exists; fail SAFE (True) on a stat error."""
     try:
-        return marker_path().exists()
+        os.stat(marker_path())   # not Path.exists(): from 3.14 it swallows the error and reads as absent
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
+    return True
 
 
 def get_state() -> Optional[dict]:

@@ -131,3 +131,42 @@ def test_cli_pause_requires_a_reason(home):
     r = _cli(home, "dispatch-pause")
     assert r.returncode != 0
     assert not (home / "state" / "kanban-dispatch-pause.json").exists()
+
+
+def test_stat_error_holds(home, monkeypatch):
+    def _denied(*_a, **_k):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(kdp.os, "stat", _denied)
+    assert kdp.is_paused() is True, "an unreadable marker must hold, not read as absent (3.14 Path.exists)"
+    assert kdp.check(logging.getLogger("t")) is True
+
+
+def test_cli_pause_and_resume_work_with_a_broken_board_db(home):
+    assert _cli(home, "--board", "default", "init").returncode == 0
+    dbs = [p for p in home.rglob("kanban.db")]
+    assert dbs, "init made no kanban.db"
+    for db in dbs:
+        db.write_bytes(b"not a sqlite database" * 64)
+    r = _cli(home, "dispatch-pause", "--reason", "containment", "--by", "containment")
+    assert r.returncode == 0, r.stderr
+    assert (home / "state" / "kanban-dispatch-pause.json").exists()
+    r = _cli(home, "dispatch-resume")
+    assert r.returncode == 0, r.stderr
+    assert not (home / "state" / "kanban-dispatch-pause.json").exists()
+
+
+@pytest.mark.parametrize("verb", ["dispatch-pause", "dispatch-resume"])
+def test_delegated_child_cannot_pause_or_resume(home, monkeypatch, verb):
+    import argparse
+
+    from agent import delegation_context
+    from hermes_cli import kanban as kcli
+
+    assert _cli(home, "--board", "default", "init").returncode == 0   # a real board, so only the fence can refuse
+    monkeypatch.setattr(delegation_context, "kanban_path_is_fenced", lambda _p: True)
+    if verb == "dispatch-resume":
+        kdp.engage("x", "apollo")
+    rc = kcli.kanban_command(argparse.Namespace(kanban_action=verb, reason="x", by=None))
+    assert rc != 0
+    assert (home / "state" / "kanban-dispatch-pause.json").exists() is (verb == "dispatch-resume")
