@@ -1304,6 +1304,22 @@ def test_scheduled_wake_claimed_by_another_home_does_not_wake(env):
     assert _tick(env) == []
 
 
+def test_scheduled_wake_back_into_review_is_left_to_the_park_return(env):
+    """A review card parked with `kanban schedule` resumes in review: the lifecycle_entry_repair
+    review_requested owns that wake (the park-return child), so schedule_elapsed adds no owner turn."""
+    sid = env["owner"].session_id
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, boomerang_wake=False, title="parked review", assignee="default", session_id=sid)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'review', assignee = 'human:apollo' WHERE id = ?", (tid,))
+        wake = int(time.time()) - 60
+        assert kb.schedule_task(conn, tid, reason="wait for the readback", wake_at=wake)
+        assert kb.wake_due_scheduled(conn, now=wake + 1) == [tid]
+        assert conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "review"
+    texts = [getattr(e, "text", "") for e in _tick(env)]
+    assert not any("scheduled wake elapsed" in t for t in texts), texts
+
+
 def test_scheduled_wake_on_spawnable_card_does_not_wake(env):
     tid = _scheduled_wake_elapses(env, "default")   # profile_exists("default") is always True
     with kb.connect_closing() as conn:
