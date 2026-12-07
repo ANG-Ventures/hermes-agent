@@ -371,6 +371,11 @@ class LoadGate:
             self.band, self.spill_reason = "spilling", "kind_paused"
             return 0, paused
         ctx = utilization_context()
+        serving = serving_refusal(ctx)
+        if serving:
+            self.state, self.allowance, self.last_reason = "saturated", 0, serving
+            self.band, self.spill_reason = "spilling", "serving"
+            return 0, serving
         sample = {"host": ctx["host"], "os": _os_name(), "at": now, "ncpu": self.ncpu, "cpu_busy": self.cpu_busy,
                   "mem_available_gb": ctx["mem_available_gb"], "mem_total_gb": ctx["mem_total_gb"],
                   "procs": self.procs, "maxproc": self.proc_limit, **sample_psi()}
@@ -913,6 +918,27 @@ def _publish_ready_demand(queued, root):
     return "; ".join(errors) or None
 
 
+def serving_refusal(ctx: dict) -> Optional[str]:
+    """placement.serving_gate() for this host (t_0d795367, Prism 35c7e9960b5e): the psutil sample this gate admits on
+    carries no ``serving``, so a ``closed_while_serving`` host is read from the fleet pressure doc, with kanban's
+    sample freshness policy, as may_start() reads it. -> the refusal (closed:serving / no sample / <status> / stale)
+    or None. No placement table in ``ctx`` = no host row = nothing to ask; a host with no serving policy gets None
+    from serving_gate. Any error is logged and reads as None: it never breaks a dispatcher tick."""
+    table = ctx.get("table")
+    if table is None:
+        return None
+    try:
+        from hermes_cli import allocation_policy
+        from hermes_cli.fleet_placement import placement as _pl
+        from hermes_cli.kanban_db import kanban_home
+
+        stale_after_s = allocation_policy.load(kanban_home() / "fleet").stale_after_s
+        return _pl.serving_gate(ctx["host"], stale_after_s=stale_after_s, now=time.time(), table=table)
+    except Exception as exc:
+        _log.warning("kanban load gate: serving gate unreadable (%s: %s); admitting as before", type(exc).__name__, exc)
+        return None
+
+
 def utilization_context() -> dict:
     """This host's inputs for the utilization path: its row of the placement
     table (via the ``local`` alias), the kanban ceiling + reason, memory from
@@ -922,6 +948,7 @@ def utilization_context() -> dict:
     from hermes_cli.fleet_placement import work_estimate as _we
 
     host, spec, ceiling, reason, prior = "local", None, None, "", _ad.Estimate(cpus=1.0, ram_gb=3.0)
+    table = None
     try:
         table = _pl.load_hosts()
         hid = table.resolve(UTIL_HOST_ALIAS)
@@ -953,7 +980,7 @@ def utilization_context() -> dict:
                         r2c=spec is not None and spec.scorer == "v2",
                         unmeasurable=tuple(a for a in (spec.unmeasurable_axes if spec else ()) if a.startswith("psi_")))
     return {"host": host, "ceiling": ceiling, "ceiling_reason": reason or "no reason recorded", "need": need,
-            "limits": limits, "mem_available_gb": avail, "mem_total_gb": total}
+            "limits": limits, "mem_available_gb": avail, "mem_total_gb": total, "table": table}
 
 
 def gate_from_config(config: Optional[dict] = None) -> LoadGate:
