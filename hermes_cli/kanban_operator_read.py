@@ -12,17 +12,23 @@ them.
 
 when the caller holds the operator token, names no minter (``--created-by`` left at ``user``), is not a worker or
 cron process, and the assignee is a worker (not ``human`` / ``human:*``). Machine minters pass ``--created-by``
-and are unchanged. ``not-needed`` never matches the landing rule's FLAG (``^\\W*operator-read:\\s*required\\b``).
+and are unchanged. ``not-needed`` never matches the landing rule's FLAG (see REQUIRED_RE).
 """
 from __future__ import annotations
 
 import re
 from typing import Optional
 
-# Same line shape as hermes-home operator_read.FLAG (leading markup allowed, line-anchored).
-REQUIRED_RE = re.compile(r"(?im)^\W*operator-read:\s*required\b")
+# hermes-home scripts/lib/operator_read.py FLAG, copied verbatim from ANG-Ventures/hermes-home#16170 head
+# 72a7ee9fbdd033a1806b65137011bb4ed46462e1 (t_90d8166f): the marker counts ANYWHERE in the body unless a backtick or
+# a quote (' " and the curly forms) sits directly before it. The approver, the lander and the handback hold read it.
+REQUIRED_RE = re.compile(r"(?i)(?<![`'\"\u2018\u2019\u201c\u201d])operator-read:\s*required\b")
+# Same placement rule as REQUIRED_RE (t_f231642e). Safe because REQUIRED_RE equals FLAG: whenever the approver sees
+# `required`, this check sees it too and refuses "carries both", so a not-needed match can never let a body through
+# that the approver holds. The quote guard keeps a quoted example from passing as the declaration.
 # The reason needs a letter or digit on the same line: closing markup (``--**``) or ``_`` is not a reason.
-NOT_NEEDED_RE = re.compile(r"(?im)^\W*operator-read:\s*not-needed[ \t]*(?:--|\u2014)(?P<reason>[^\n]*)$")
+NOT_NEEDED_RE = re.compile(
+    r"(?im)(?<![`'\"\u2018\u2019\u201c\u201d])operator-read:\s*not-needed[ \t]*(?:--|\u2014)(?P<reason>[^\n]*)$")
 _REASON_CHAR_RE = re.compile(r"[^\W_]")
 # The refusal message's own placeholder, pasted as is, is not a reason either.
 PLACEHOLDER = "<reason>"
