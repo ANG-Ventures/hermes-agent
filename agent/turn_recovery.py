@@ -45,6 +45,8 @@ from hermes_constants import display_hermes_home
 from utils import base_url_host_matches
 
 logger = logging.getLogger("agent.conversation_loop")
+# Steer lifecycle lines share this logger so they reach gateway.log, which keeps days.
+_inbox_logger = logging.getLogger("gateway.inbox_log")
 
 
 
@@ -1373,6 +1375,24 @@ def log_api_error_attempt(
     return error_type, error_msg, _provider, _base, _model
 
 
+def _log_steer_wiped_on_abort(agent: Any, abort_message: str) -> None:
+    """One WARNING when the hard cancel below is about to drop an unread steer, so the loss can be
+    counted. Counts and length only, no text. Any error is swallowed; control flow is unchanged."""
+    try:
+        text = getattr(agent, "_pending_steer", None)
+        if not isinstance(text, str) or not text:
+            return
+        entries = getattr(agent, "_gateway_steer_entries", None)
+        count = len(entries) if isinstance(entries, list) and entries else text.count("\n") + 1
+        _inbox_logger.warning(
+            "steer_wiped_on_abort session=%s reason=%s steers=%d chars=%d where=%s",
+            getattr(agent, "session_id", None), getattr(agent, "_tool_interrupt_reason", None),
+            count, len(text), abort_message,
+        )
+    except Exception:
+        pass
+
+
 def abort_turn_on_interrupt(
     agent: Any, messages: List[Dict[str, Any]], conversation_history: Any, api_call_count: int, *,
     abort_message: str, interrupt_text: str,
@@ -1388,6 +1408,7 @@ def abort_turn_on_interrupt(
     agent._persist_session(messages, conversation_history)
     # The turn was stopped, not rebuilt: a pending steer was aimed at this turn's next
     # tool iteration, which will no longer happen — drop it (hard-cancel semantics).
+    _log_steer_wiped_on_abort(agent, abort_message)
     agent.clear_interrupt(hard_cancel=True)
     return {
         "final_response": interrupt_text, "messages": messages, "api_calls": api_call_count,
