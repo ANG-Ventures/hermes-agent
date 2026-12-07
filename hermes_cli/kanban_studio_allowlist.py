@@ -411,6 +411,60 @@ def notify_holds(conn, waits: Mapping[str, str], *, now: Optional[int] = None, p
     return woke
 
 
+HELD_KEY_PREFIX = "held:"
+
+
+def _still_held(conn, task_id: str) -> bool:
+    """False once the card is done/archived, or an episode-ending row (claimed/spawned, a cleared wait) is newer
+    than its last hold wake/page: the SAME boundaries :func:`notify_holds` pages by (Prism a9cc137ce0ac), so an
+    uncleared non-hold wait (``total:max_spawn``, ``local_full``) never ends a hold here while it keeps the page
+    latch there (Prism 05d1ba451538). True otherwise, and for a card not on this board (never touched from here)."""
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return True
+    if row[0] in ("done", "archived"):
+        return False
+    for kind, _created, p in _episode_events(conn, task_id, (WAKE_EVENT, PAGED_EVENT)):
+        if kind == WAKE_EVENT and p.get("source") != HOLD_WAKE_SOURCE:
+            continue
+        return kind in (WAKE_EVENT, PAGED_EVENT)
+    return True
+
+
+def clear_ended_holds(conn, waits: Mapping[str, str], *, pager_factory=None) -> list:
+    """Every dispatcher tick (t_3c3b1975): close the ``held:<card>`` pager episode of each card on this board whose
+    hold has ended. :func:`notify_holds` pages a hold once and latches; nothing else ever cleared that key, so 27
+    episodes of done/archived cards stayed open. A page that was delivered gets ONE resolve line for all cards
+    cleared this tick; a page a planned window only held (never reached the channel) is dropped silently. A card in
+    this tick's ``waits`` with a hold reason, or still held on the board, keeps its episode. Returns cleared ids."""
+    factory = _root_pager if pager_factory is None else pager_factory
+    pager = factory()
+    if pager is None:
+        return []
+    delivered = set(pager.open_keys())
+    held_only = set(pager.held_keys()) - delivered
+    held_now = {t for t, r in waits.items() if _held_reason(r)}
+    ended: dict = {}
+    for key in sorted(delivered | held_only):
+        if not key.startswith(HELD_KEY_PREFIX):
+            continue
+        tid = key[len(HELD_KEY_PREFIX):]
+        if tid not in held_now and not _still_held(conn, tid):
+            ended[key] = tid
+    loud = sorted(k for k in ended if k in delivered)
+    quiet = sorted(k for k in ended if k not in delivered)
+    gone = []
+    if loud:
+        def render(keys):
+            ids = ", ".join(ended[k] for k in keys)
+            return (f"✅ Studio default-deny: hold ended for {len(keys)} card(s) paged earlier "
+                    f"(placed, overridden, allowlisted, done or archived): {ids}")
+        gone += pager.clear_many(loud, render)
+    if quiet:
+        gone += pager.clear_many(quiet, None)
+    return [ended[k] for k in gone]
+
+
 # -- the operator verb -------------------------------------------------------------------------------------------
 
 class OverrideRefused(ValueError):

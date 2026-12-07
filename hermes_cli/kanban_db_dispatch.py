@@ -4626,6 +4626,13 @@ def _dispatch_once_steps(
     if held and not dry_run:
         with _kts.step("release_resources"):
             _release_finished_resources(conn, board)
+        # t_3c3b1975: close the held:<card> page of every hold that has ended. Here, not at the tick's tail, so a
+        # budget-paused, capped or memory-critical tick still clears (Prism 9ca42e16313e); it needs no spawn room.
+        try:
+            from hermes_cli.kanban_studio_allowlist import clear_ended_holds
+            clear_ended_holds(conn, result.placement_waits)
+        except Exception as exc:  # never break a dispatcher tick
+            _kb._log.warning("kanban studio default-deny clear failed: %s", exc)
     # The dispatch lock has been released here. Fire the tick observer
     # strictly OUTSIDE the single-writer critical section (#56066 sweeper
     # finding / #64231 disposition): a slow subscriber must never extend
