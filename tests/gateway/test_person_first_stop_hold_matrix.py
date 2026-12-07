@@ -14,8 +14,9 @@ once, or is counted in the reset note; and a person's own items keep arrival ord
 
 Busy modes set how the person's OTHER traffic (items A and C around the steer X) arrives while the
 turn runs: ``steer`` through the real busy steer resolver (it steers into the same buffer, or queues
-behind a queued person item), ``queue`` through ``/queue``, ``interrupt`` through the slot write the
-interrupt-mode busy handler makes (the interrupt itself is not driven here). Release modes are
+behind a queued person item), ``queue`` through ``/queue``. An ``interrupt`` mode is not a third column:
+the rig could only make its slot write, which is the ``queue`` shape, and the real interrupt-mode handler
+is not driven, so the column was collapsed (independent read F3). Release modes are
 ``display.queue_release_mode`` per_item and merged.
 """
 from __future__ import annotations
@@ -33,7 +34,7 @@ from agent.interrupt_control import InterruptControlMixin
 from gateway import queue_mgmt as qm
 from tests.gateway.test_queue_release_real_adapter import KEY, _msg, _Rig, _source, _wait
 
-BUSY_MODES = ("steer", "queue", "interrupt")
+BUSY_MODES = ("steer", "queue")
 RELEASE_MODES = ("per_item", "merged")
 TOKENS = ("alpha", "xsteer", "charlie", "yankee")
 
@@ -101,10 +102,8 @@ async def _steer(rig, text):
 async def _other(rig, text, mode):
     if mode == "steer":
         await _steer(rig, text)
-    elif mode == "queue":
-        await rig.adapter.handle_message(_msg(f"/queue {text}"))
     else:
-        rig.runner._queue_or_replace_pending_event(KEY, _msg(text))
+        await rig.adapter.handle_message(_msg(f"/queue {text}"))
 
 
 def _held_tokens(rig):
@@ -859,3 +858,40 @@ async def test_rowF4_a_failed_new_leaves_no_count_for_the_next_reset(monkeypatch
     assert KEY not in rig.runner.__dict__.get("_queue_reset_pending", set())
     qm.before_scope_clear(rig.runner, KEY, "session_reset")
     assert _reset_count(qm.take_reset_drop_suffix(rig.runner, KEY)) == 0
+
+
+@pytest.mark.parametrize("release_mode", RELEASE_MODES)
+@pytest.mark.asyncio
+async def test_row5c_stop_during_voice_transcription_holds_the_note_at_the_front_once(monkeypatch, tmp_path,
+                                                                                      release_mode):
+    """F3 / C3 (run_turn.py, the drain's voice branch): a queued voice note is popped at turn end and its STT
+    await is in progress when a chat /stop bumps the generation (the turn resumes inside /stop's marker
+    await, before the adapter's cancel). The post-STT mark is refused, the note goes back to the head of
+    held, and the stale drain returns nothing. Held once, then run once."""
+    rig = _steer_rig(monkeypatch, tmp_path, release_mode, completes=True)
+    stt_in, stt_gate = asyncio.Event(), asyncio.Event()
+    rig.runner._pending_event_audio_paths = lambda e: ["/nonexistent/v.ogg"] if (e.text or "") == "yankee" else []
+
+    async def stt(event, *_a, **_k):
+        if not stt_gate.is_set():
+            stt_in.set()
+            await stt_gate.wait()
+        return "yankee", []
+
+    async def marker(session_key, **_kw):
+        stt_gate.set()
+        await _held_eventually(rig, "yankee")
+        return None
+
+    rig.runner._transcribe_and_echo_pending_voice = stt
+    rig.runner._mark_user_stopped_staged = marker
+    await _start(rig)
+    rig.runner._queue_or_replace_pending_event(KEY, _msg("yankee"))
+    rig.gates["ping"].set()
+    await asyncio.wait_for(stt_in.wait(), 5)
+    await _stop(rig)
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert rig.calls == ["ping"] and _held_tokens(rig) == ["yankee"]
+    await _release(rig, 2)
+    assert _ran_tokens(rig) == ["yankee"] and not _held_tokens(rig)
