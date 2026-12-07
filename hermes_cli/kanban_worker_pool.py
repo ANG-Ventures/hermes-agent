@@ -75,6 +75,11 @@ _SSH_USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 # worker wrapper (Apollo ruling 2026-11-20 03:55, t_911ce504).
 _SSH_IDENTITY_RE = re.compile(r"/[A-Za-z0-9._/~+@-]+")
 ROLES_FILE = "fleet-roles.json"
+# hermes-home t_57608d2a: the run-time host state (``state``, ``last_change``) of
+# fleet-roles.json lives in this UNTRACKED sibling once the operator migration
+# creates it; read_pool lays it over the tracked rows (absent = the old read).
+ROLES_STATE_FILE = "fleet-roles.state.json"
+_ROLES_RUNTIME_KEYS = ("state", "last_change")
 SIDECAR_FILE = "kanban-pool.json"
 # Roles that are membership only (t_940fc400): ``{}``, or the legacy count object
 # until hermes-home drops the count (t_1acfaa85). Every other role keeps its count.
@@ -407,6 +412,26 @@ def _read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+def _overlay_roles_state(roles_doc, fleet_dir: Path):
+    """``roles_doc`` with ``<fleet_dir>/fleet-roles.state.json`` laid over its rows
+    (hermes-home t_57608d2a). Absent state file: ``roles_doc`` unchanged. A
+    present but malformed one raises ValueError, so read_pool refuses the pool
+    (places nothing) instead of reading every drained host as active."""
+    state = _read_json(fleet_dir / ROLES_STATE_FILE)
+    if state is None or not isinstance(roles_doc, dict) or not isinstance(roles_doc.get("hosts"), dict):
+        return roles_doc
+    rows = state.get("hosts") if isinstance(state, dict) else None
+    if not isinstance(rows, dict) or not all(isinstance(r, dict) for r in rows.values()):
+        raise ValueError(f"{ROLES_STATE_FILE}: want {{\"schema\": 1, \"hosts\": {{host: {{state, last_change}}}}}}")
+    hosts = {}
+    for hid, row in roles_doc["hosts"].items():
+        st = rows.get(hid)
+        if isinstance(row, dict) and st:
+            row = {**row, **{k: v for k, v in st.items() if k in _ROLES_RUNTIME_KEYS}}
+        hosts[hid] = row
+    return {**roles_doc, "hosts": hosts}
+
+
 def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[str, ...]:
     """Pool profiles under the deny-list (t_7b1eca07): every named profile with a
     ``config.yaml`` under ``profiles_dir``, minus ``studio_only``, sorted. A
@@ -425,7 +450,7 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
     pool plus a warning."""
     fleet_dir = Path(fleet_dir)
     try:
-        roles_doc = _read_json(fleet_dir / ROLES_FILE)
+        roles_doc = _overlay_roles_state(_read_json(fleet_dir / ROLES_FILE), fleet_dir)
         sidecar = _read_json(fleet_dir / SIDECAR_FILE)
     except (OSError, ValueError) as exc:
         return PoolConfig(warnings=(f"kanban pool: unreadable pool file: {exc}",),

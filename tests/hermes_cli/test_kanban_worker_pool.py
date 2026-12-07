@@ -2648,3 +2648,35 @@ def test_admitting_overflow_places_a_bare_card_past_the_local_allowance(kanban_h
         placed = [json.loads(r[0]) for r in conn.execute(
             "SELECT payload FROM task_events WHERE task_id=? AND kind=?", (second, kwp.PLACED_EVENT))]
         assert placed and placed[0]["reason"] == "overflow" and placed[0]["band"] == "admitting"
+
+
+# -- hermes-home t_57608d2a: run-time state in fleet-roles.state.json --------
+
+def _roles_only():
+    return {"schema": 1, "hosts": {"ace-ai": {"roles": {"kanban-worker": {}}},
+                                   "ace-media": {"roles": {"kanban-worker": {}}}}}
+
+
+def test_read_pool_lays_the_state_file_over_the_tracked_rows(tmp_path):
+    """The tracked fleet-roles.json carries roles only; a drain lives in the sibling and still binds."""
+    _write_pool(tmp_path, roles=_roles_only())
+    (tmp_path / kwp.ROLES_STATE_FILE).write_text(json.dumps({"schema": 1, "hosts": {
+        "ace-ai": {"state": "draining", "last_change": {"by": "fleet-pause", "card": "t_e5c81dbd"}},
+        "ace-media": {"state": "active"}}}), encoding="utf-8")
+    cfg = kwp.read_pool(tmp_path)
+    assert cfg.refused is None, cfg.warnings
+    assert {h.name: h.state for h in cfg.pool_hosts} == {"ace-ai": "draining", "ace-media": "active"}
+
+
+def test_read_pool_without_the_state_file_reads_the_tracked_file_as_before(tmp_path):
+    _write_pool(tmp_path)
+    cfg = kwp.read_pool(tmp_path)
+    assert {h.name: h.state for h in cfg.pool_hosts} == {"ace-ai": "active", "ace-media": "active"}
+
+
+@pytest.mark.parametrize("bad", ["{not json", json.dumps({"schema": 1, "hosts": {"ace-ai": "draining"}})])
+def test_a_malformed_state_file_refuses_the_pool_never_lifts_a_drain(tmp_path, bad):
+    _write_pool(tmp_path, roles=_roles_only())
+    (tmp_path / kwp.ROLES_STATE_FILE).write_text(bad, encoding="utf-8")
+    cfg = kwp.read_pool(tmp_path)
+    assert cfg.refused == "unreadable" and cfg.pool_hosts == ()
