@@ -1116,6 +1116,213 @@ class GatewayBusySessionMixin:
         finally:
             self._drop_idle_busy_steer_order_lock(session_key, lock)
 
+    # -- Queued follow-ups steered into a live turn BY REFERENCE (t_309612f7, t_e74ebaf9) -----------
+    # A steer-mode follow-up that arrives while the turn is still a pending sentinel (its voice note
+    # transcribing, the agent being built) has nothing to steer into, so it queues, marked. When the
+    # agent goes live (_run_agent_track_agent) the marked follow-ups are prepared in arrival order and
+    # handed to the agent as REFERENCES (``agent.steer_ref``). One rule: a queued item stays in the
+    # queue, unchanged, until the model has actually been given its text. When the agent injects
+    # steers into the model input it calls each reference's commit, which (on the loop) takes that
+    # exact item off the queue and steers its prepared text, only if the item is still queued with
+    # nobody's message ahead of it and its text and media are what was prepared; otherwise it is
+    # skipped and runs in its own turn. A reference not committed when the turn ends, for any reason
+    # (normal end, /stop, error, refusal, restart), leaves its item where it was: no requeue code.
+    # Documented limits: a steer reaches the model only after a tool result of the current turn, so
+    # with no tool call in the turn the follow-up runs as the next turn; a VOICE-typed event that also
+    # carries a video is steered as a voice note (the shared steer path's STT-input rule).
+    _STEER_WHEN_LIVE_ATTR = "_gateway_steer_when_live"
+    _STEER_REF_ATTR = "_gateway_steer_ref"
+    _STEER_REF_COMMIT_TIMEOUT_S = 5.0
+
+    def _mark_steer_when_live(self, event: MessageEvent) -> None:
+        """Mark a steer-mode follow-up that had to queue. Never a slash command or an internal wake:
+        those keep their own turn."""
+        if getattr(event, "internal", False) or event.get_command():
+            return
+        setattr(event, self._STEER_WHEN_LIVE_ATTR, True)
+
+    @classmethod
+    def _steer_ref_pending(cls, item: Any, running_agent: Any) -> bool:
+        """True when *running_agent* holds an uncommitted reference to queued *item*."""
+        ref = getattr(item, cls._STEER_REF_ATTR, None)
+        has_ref = getattr(running_agent, "has_steer_ref", None)
+        return ref is not None and callable(has_ref) and bool(has_ref(ref))
+
+    def _queued_followup_ahead(
+        self, session_key: str, adapter: Any, event: MessageEvent, running_agent: Any = None,
+    ) -> bool:
+        """True unless *event* is still queued with no person's item (``queue_mgmt.is_person_item``,
+        a wake that absorbed a person's text included) ahead of it. Items *running_agent* already
+        holds a pending reference to are not ahead: they commit first, in order."""
+        from gateway import queue_mgmt
+        items = queue_mgmt.active_items(self, session_key, adapter)
+        idx = next((i for i, item in enumerate(items) if item is event), None)
+        return idx is None or any(
+            queue_mgmt.is_person_item(self, item)
+            and not (running_agent is not None and self._steer_ref_pending(item, running_agent))
+            for item in items[:idx]
+        )
+
+    @staticmethod
+    def _queued_item_snapshot(event: MessageEvent, *, media_paths: bool = True) -> tuple:
+        media = tuple(getattr(event, "media_urls", None) or ())
+        return (
+            getattr(event, "text", None),
+            media if media_paths else len(media),
+            tuple(getattr(event, "media_types", None) or ()),
+        )
+
+    def _take_queued_followup(self, session_key: str, adapter: Any, event: MessageEvent):
+        """Take *event* off the queue → ``(put_back, items_behind)``; ``put_back()`` restores the
+        queue exactly (position and run-next slot). No awaits: the caller steers in between."""
+        from gateway import queue_mgmt
+        items = queue_mgmt.active_items(self, session_key, adapter)
+        idx = next(i for i, item in enumerate(items) if item is event)
+        armed = (getattr(adapter, "_pending_messages", None) or {}).get(session_key) is not None
+        queue_mgmt.rewrite_active(self, session_key, adapter, items[:idx] + items[idx + 1:], arm=armed)
+        return (
+            lambda: queue_mgmt.rewrite_active(self, session_key, adapter, items, arm=armed),
+            items[idx + 1:],
+        )
+
+    def _commit_queued_followup(
+        self, session_key: str, running_agent: Any, event: MessageEvent, snapshot: tuple, steer_text: str,
+    ) -> bool:
+        """The agent is injecting steers now: take *event* off the queue and steer *steer_text*, only
+        if it is still queued with nobody ahead and unchanged since it was prepared. Runs on the
+        loop, synchronously (no await between the removal and the steer)."""
+        from gateway import queue_mgmt
+        adapter = self._delivery_adapter_for(event.source)
+        if (adapter is None or not self._busy_steer_turn_still_live(session_key, running_agent)
+                or self._queued_item_snapshot(event) != snapshot
+                or self._queued_followup_ahead(session_key, adapter, event)):
+            logger.info(
+                "queued follow-up not steered session=%s msg_id=%s: changed, removed or overtaken "
+                "since it was prepared; it keeps its place in the queue",
+                session_key, getattr(event, "message_id", None),
+            )
+            return False
+        put_back, behind = self._take_queued_followup(session_key, adapter, event)
+        if not self._try_agent_verb(running_agent, "steer", steer_text, session_key, event=event):
+            put_back()
+            return False
+        # The items still queued arrived after this one: an unread leftover of the steer goes ahead
+        # of them, not behind (queue_mgmt.leftover_steer_index).
+        for item in behind:
+            with contextlib.suppress(Exception):
+                setattr(item, queue_mgmt._AHEAD_OF_STEER, False)
+        self._fold_into_running_turn(running_agent, session_key, event)
+        inbox_log.log_disposition("steered", session_key, event, path="steer_queued")
+        return True
+
+    @staticmethod
+    def _call_on_loop(loop: asyncio.AbstractEventLoop, fn: Any, timeout: float) -> bool:
+        """``fn()`` on *loop* from any thread → its bool result; False when the loop is gone or does
+        not run it within *timeout* (it then never runs: an abandoned commit removes nothing)."""
+        try:
+            if asyncio.get_running_loop() is loop:
+                return bool(fn())
+        except RuntimeError:
+            pass
+        done, lock, state = threading.Event(), threading.Lock(), {"abandoned": False, "result": False}
+
+        def _run() -> None:
+            with lock:
+                if state["abandoned"]:
+                    return
+                try:
+                    state["result"] = bool(fn())
+                except Exception:
+                    logger.warning("queued follow-up commit failed", exc_info=True)
+                finally:
+                    done.set()
+
+        try:
+            loop.call_soon_threadsafe(_run)
+        except RuntimeError:
+            return False
+        if not done.wait(timeout):
+            with lock:
+                if not done.is_set():
+                    state["abandoned"] = True
+                    return False
+        return state["result"]
+
+    async def _ref_queued_followup(self, event: MessageEvent, session_key: str, running_agent: Any) -> str:
+        """Prepare queued *event* and hand *running_agent* a reference to it → ``"referenced"``,
+        ``"held"`` or ``"unsteerable"``. The item never leaves the queue here."""
+        lock = self._busy_steer_order_lock(session_key)
+        adapter = self._delivery_adapter_for(event.source)
+        try:
+            async with lock:
+                if adapter is None or self._queued_followup_ahead(session_key, adapter, event, running_agent):
+                    return "held"
+                # Snapshot before preparing: a /queue edit or merge during STT or vision must not be
+                # answered with the old text. Paths are left out here: preparation may re-home them.
+                before = self._queued_item_snapshot(event, media_paths=False)
+                steer_text = await self._prepare_busy_steer_payload(event, session_key)
+                if not steer_text:
+                    with contextlib.suppress(Exception):
+                        setattr(event, self._STEER_WHEN_LIVE_ATTR, False)   # it waits for its own turn
+                    return "unsteerable"
+                if (self._queued_item_snapshot(event, media_paths=False) != before
+                        or not self._busy_steer_turn_still_live(session_key, running_agent)
+                        or self._queued_followup_ahead(session_key, adapter, event, running_agent)):
+                    return "held"   # edited, removed, overtaken or the turn ended while it was prepared
+                snapshot = self._queued_item_snapshot(event)
+                loop = asyncio.get_running_loop()
+
+                def _commit() -> bool:
+                    return self._call_on_loop(loop, lambda: self._commit_queued_followup(
+                        session_key, running_agent, event, snapshot, steer_text,
+                    ), self._STEER_REF_COMMIT_TIMEOUT_S)
+
+                if not running_agent.steer_ref(_commit):
+                    return "held"
+                setattr(event, self._STEER_REF_ATTR, _commit)
+                return "referenced"
+        finally:
+            self._drop_idle_busy_steer_order_lock(session_key, lock)
+
+    async def _ref_followup_behind_refs(self, session_key: str, running_agent: Any, source: SessionSource) -> None:
+        """A follow-up that queued behind items *running_agent* holds references to joins them (its
+        turn is live, so it is referenced too, in order). Nothing to do when no reference is pending."""
+        from gateway import queue_mgmt
+        adapter = self._delivery_adapter_for(source)
+        if adapter is not None and any(self._steer_ref_pending(item, running_agent)
+                                       for item in queue_mgmt.active_items(self, session_key, adapter)):
+            try:
+                await self._steer_queued_followups(session_key, running_agent, source)
+            except asyncio.CancelledError:
+                raise
+            except Exception:   # the follow-up is already queued: it runs as its own turn
+                logger.warning("queued follow-up reference failed for %s", session_key, exc_info=True)
+
+    async def _steer_queued_followups(self, session_key: str, running_agent: Any, source: SessionSource) -> int:
+        """Hand *running_agent* references to the person's marked follow-ups waiting in the queue, in
+        arrival order; returns how many. Stops at the first person's item (``is_person_item``) that is
+        not marked, is a command, or is not referenced: it and everything behind it keep their place.
+        Items the agent already references are passed over, and so are internal wakes."""
+        from gateway import queue_mgmt
+        from gateway.run import _AGENT_PENDING_SENTINEL
+        referenced = 0
+        if running_agent is None or running_agent is _AGENT_PENDING_SENTINEL:
+            return 0
+        while callable(getattr(running_agent, "steer_ref", None)) and self._busy_steer_turn_still_live(
+                session_key, running_agent):
+            adapter = self._delivery_adapter_for(source)
+            if adapter is None:
+                break
+            head = next((item for item in queue_mgmt.active_items(self, session_key, adapter)
+                         if queue_mgmt.is_person_item(self, item)
+                         and not self._steer_ref_pending(item, running_agent)), None)
+            if head is None or not getattr(head, self._STEER_WHEN_LIVE_ATTR, False) or head.get_command():
+                break
+            if await self._ref_queued_followup(head, session_key, running_agent) != "referenced":
+                break
+            referenced += 1
+        return referenced
+
     def _busy_steer_turn_still_live(self, session_key: str, running_agent: Any) -> bool:
         """True while *running_agent* still owns the session's current turn (the same test
         ``_fold_into_running_turn`` applies after a steer)."""
@@ -1588,12 +1795,18 @@ class GatewayBusySessionMixin:
 
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
+        _steer_asked = effective_mode == "steer"
         _steer = await self._resolve_busy_steer_or_redirect(event, session_key, effective_mode, running_agent)
         effective_mode, redirected = _steer.effective_mode, _steer.redirected
         # Queue as the next turn — skipped after a successful steer/redirect (the text is already in
         # the run and must NOT replay). FIFO gives each text its own turn (raw merge would join them).
         if not _steer.steered and not redirected:
+            _steer_later = effective_mode == "queue" and _steer_asked
+            if _steer_later:
+                self._mark_steer_when_live(event)   # no live turn could take it yet (t_309612f7)
             self._queue_or_replace_pending_event(session_key, event)
+            if _steer_later:
+                await self._ref_followup_behind_refs(session_key, running_agent, event.source)
         # Store the message so it's processed as the next turn after the current run finishes (or is
         # interrupted). Skip this for a successful steer — the text already landed inside the run and must
         # NOT also be replayed as a next-turn user message. Route through _queue_or_replace_pending_event

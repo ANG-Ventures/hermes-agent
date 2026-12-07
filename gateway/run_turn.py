@@ -3916,6 +3916,15 @@ class GatewayTurnMixin:
         self._persist_active_agents()
         if self._draining:
             self._update_runtime_status("draining")
+        # t_309612f7: the person's follow-ups queued while this turn was prepared (no live agent to
+        # steer into yet, e.g. its voice note transcribing) are handed to it now, in order, by
+        # reference: each stays queued until the agent gives its text to the model (t_e74ebaf9).
+        try:
+            await self._steer_queued_followups(session_key, agent_holder[0], turn_ctx.source)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("queued follow-up steer failed for %s", session_key, exc_info=True)
 
     async def _run_agent_fire_pending_interrupt(
         self, adapter: Any, agent: Any, source: SessionSource, session_key: str,

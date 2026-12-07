@@ -6,7 +6,7 @@ Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO
 import contextlib
 import logging
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
 from agent.route_note_ingest import relabel_route_note_text
@@ -274,6 +274,44 @@ class InterruptControlMixin:
                 _wipe()
         return True
 
+    # -- Steer references (t_e74ebaf9): text that still waits in the surface's queue ---------------
+    # The gateway steers a queued follow-up BY REFERENCE: the item stays in its queue, unchanged,
+    # and the agent holds only ``commit``. At the moment the agent injects steers into the model
+    # input it calls every commit in order; a commit that succeeds has removed its item from the
+    # queue and steered the text into ``_pending_steer`` (drained right after). A reference not
+    # committed when the turn ends, for any reason, is dropped: its item is still in the queue.
+
+    def steer_ref(self, commit: Any) -> bool:
+        """Buffer *commit* (a no-arg callable returning bool); refused like ``steer()`` once the
+        turn's last drain has closed steering."""
+        with _ic_lock(self, "_pending_steer_lock"):
+            if getattr(self, "_steer_closed", False):
+                return False
+            refs = self.__dict__.get("_steer_refs")
+            if refs is None:
+                refs = self.__dict__["_steer_refs"] = []
+            refs.append(commit)
+        return True
+
+    def has_steer_ref(self, commit: Any) -> bool:
+        """True while *commit* is buffered and not yet committed or dropped."""
+        with _ic_lock(self, "_pending_steer_lock"):
+            return any(ref is commit for ref in self.__dict__.get("_steer_refs") or ())
+
+    def _commit_steer_refs(self) -> int:
+        """Commit every buffered reference, in order; returns how many committed. Called only at an
+        injection site, right before ``_drain_pending_steer``. Never under the steer lock: a commit
+        steers into this agent."""
+        with _ic_lock(self, "_pending_steer_lock"):
+            refs = self.__dict__.pop("_steer_refs", None) or []
+        committed = 0
+        for commit in refs:
+            try:
+                committed += bool(commit())
+            except Exception:
+                logger.warning("steer reference commit failed; the item stays queued", exc_info=True)
+        return committed
+
     def steer(self, text: str) -> bool:
         """Queue user text for delivery as its own user row after the current tool batch finishes (no
         interrupt); multiple calls concatenate with newlines. Returns False for empty text, and once the
@@ -380,13 +418,16 @@ class InterruptControlMixin:
         ledger install there still see the leftover (Prism d1e7cd8d823d)."""
         with _ic_lock(self, "_pending_steer_lock"):
             self._steer_closed = True
+            self.__dict__.pop("_steer_refs", None)   # unread references: their items are still queued
         return self._drain_pending_steer()
 
     def _close_steer(self) -> None:
         """Refuse further ``steer()`` calls until :meth:`_open_steer` (t_2b16f0e6), without draining:
-        for turn exits that skip ``finalize_turn``; text already buffered keeps main's behaviour."""
+        for turn exits that skip ``finalize_turn``; text already buffered keeps main's behaviour.
+        Unread steer references are dropped: their items are still in the surface's queue."""
         with _ic_lock(self, "_pending_steer_lock"):
             self._steer_closed = True
+            self.__dict__.pop("_steer_refs", None)
 
     def _open_steer(self) -> None:
         """Accept steers again: a new turn is starting on this agent."""
