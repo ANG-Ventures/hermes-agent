@@ -97,8 +97,7 @@ def test_lineage_escapee_born_outside_the_window_is_not_reaped():
 
 
 _CAPTURE = r'''
-import json, os, subprocess, sys, time
-_t0 = time.monotonic()
+import json, os, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 root = Path(sys.argv[2]); home = root / ".hermes"; home.mkdir(exist_ok=True)
@@ -106,9 +105,7 @@ for k in [k for k in os.environ if k.startswith("HERMES_KANBAN")]:
     del os.environ[k]
 os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_SANDBOX="1", HOME=str(root))
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as kbd
-_t1 = time.monotonic()
 kb.init_db(); kb.create_board("projects")
-_t2 = time.monotonic()
 kbd._resolve_hermes_argv = lambda: ["hermes"]
 got = {}
 class P: pid = 4242
@@ -120,7 +117,6 @@ t = kb.Task(id="t_negdiff", title="x", body=None, assignee="worker", status="run
             created_by="t", created_at=1, started_at=None, completed_at=None, workspace_kind="dir",
             workspace_path=str(ws), claim_lock="l", claim_expires=None, tenant=None, current_run_id=11)
 kbd._default_spawn(t, str(ws), board="projects")
-got["phase"] = {"import": round(_t1-_t0,2), "init_db": round(_t2-_t1,2), "spawn": round(time.monotonic()-_t2,2)}
 print(json.dumps(got))
 '''
 
@@ -134,10 +130,6 @@ def _capture(tree: Path, root: Path) -> dict:
 def test_normal_board_spawn_differs_from_base_by_exactly_the_tag(tmp_path):
     """Spec §9 P1 negative: argv identical, env = base env + HERMES_KANBAN_LINEAGE only.
     Base = this tree's merge-base with main, checked out as a detached worktree."""
-    _P = {}; _T = time.monotonic(); _start = _T
-    def _ph(name):
-        nonlocal _T
-        now = time.monotonic(); _P[name] = round(now - _T, 2); _T = now
     repo = Path(__file__).resolve().parents[2]
     git = ["git", "-C", str(repo)]
     # The closest merge-base among the main refs present (a checkout may carry an
@@ -150,20 +142,24 @@ def test_normal_board_spawn_differs_from_base_by_exactly_the_tag(tmp_path):
             ts = subprocess.run([*git, "show", "-s", "--format=%ct", sha], capture_output=True,
                                 text=True).stdout.strip()
             bases.append((int(ts or 0), sha))
-    if not bases:  # PROBE: a PR checkout is shallow; read the main-push path (base == HEAD)
-        _hs = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        bases.append((0, _hs)); _P["probe_forced_base_head"] = True
     if not bases:
         pytest.skip("no merge-base with main (shallow clone)")
     base_sha = max(bases)[1]
-    _ph("merge_base")
+    # Once the tag is on main the base stamps it too and the comparison has nothing to
+    # isolate. Read that from the base's source before exporting and importing a second
+    # tree: on the hosted macOS runner the export alone took 18 s of a 24 s run and the
+    # whole path overran the 60 s cap on main (t_a8b223b1). A miss falls through to the
+    # runtime check below, which stays the authority.
+    stamped = subprocess.run([*git, "grep", "-qF", "_kb.KANBAN_LINEAGE_ENV] = ", base_sha, "--",
+                              "hermes_cli/kanban_db_dispatch.py"], capture_output=True)
+    if stamped.returncode == 0:
+        pytest.skip("base already carries the tag (this PR has landed)")
     # Export the base tree with `git archive` instead of `git worktree add`: a worktree
     # writes into the checkout's shared registry, and a concurrent or leftover entry
     # from another test on the same runner fails the add (main CI run 44858018251).
     base_tree = tmp_path / "base"
     base_tree.mkdir()
     archive = subprocess.run([*git, "archive", "--format=tar", base_sha], capture_output=True)
-    _ph(f"archive_{len(archive.stdout)//1000000}MB")
     assert archive.returncode == 0, (
         f"git archive {base_sha} rc={archive.returncode}: "
         f"{archive.stderr.decode('utf-8', 'replace').strip()}")
@@ -171,16 +167,10 @@ def test_normal_board_spawn_differs_from_base_by_exactly_the_tag(tmp_path):
                            capture_output=True)
     assert untar.returncode == 0, (
         f"tar -x rc={untar.returncode}: {untar.stderr.decode('utf-8', 'replace').strip()}")
-    _ph("untar")
     (tmp_path / "rb").mkdir()
     (tmp_path / "rh").mkdir()
     base = _capture(base_tree, tmp_path / "rb")
-    _ph("capture_base"); _P["base_inner"] = base.get("phase")
     head = _capture(repo, tmp_path / "rh")
-    _ph("capture_head"); _P["head_inner"] = head.get("phase")
-    _P["total"] = round(time.monotonic() - _start, 2)
-    _P["base_is_head"] = base_sha == subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    pytest.fail(f"PHASE-PROBE {_P}")
     if kb.KANBAN_LINEAGE_ENV in base["env"]:
         pytest.skip("base already carries the tag (this PR has landed)")
 
