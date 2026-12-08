@@ -242,3 +242,16 @@ def test_long_query_on_a_large_store_finishes_inside_the_deadline(tmp_path):
     assert "error" not in payload and not payload.get("timeout"), payload
     assert payload["results"][0]["session_id"] == "needle"
     assert elapsed < 5.0
+
+
+def test_any_emoji_query_stays_on_the_index(engine):
+    """An emoji sends today's search to the full-table LIKE scan (5 s timeouts on 2 of 50 Studio turns);
+    the any mode drops the unindexable character and answers from the index."""
+    seen: list[str] = []
+    engine._store._conn.set_trace_callback(seen.append)
+    try:
+        got = _contents(engine, _grep(engine, query="launch 🚀 tomorrow", match="any"))
+    finally:
+        engine._store._conn.set_trace_callback(None)
+    assert got == ["emoji launch 🚀 tomorrow"]
+    assert not [s for s in seen if " LIKE " in s], seen

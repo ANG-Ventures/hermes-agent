@@ -44,8 +44,6 @@ from .search_query import (
     compute_directness_score,
     compute_like_fallback_fetch_limit,
     compute_search_fetch_limit,
-    contains_cjk,
-    contains_emoji,
     contains_risky_fts_ascii,
     count_term_matches,
     escape_like,
@@ -1616,14 +1614,15 @@ class MessageStore:
         only up to ``ANY_TERM_DF_CAP``; at most ``ANY_TERM_PROBE_MAX`` tokens probed, longest first) are OR-ed and
         ranked by bm25; tokens at the cap are dropped. When every token is at the cap, the rows holding all of
         them are returned newest first, without bm25. ``snippet()`` runs only for the returned rows.
-        Text the index cannot spell (CJK, emoji) and a flagged index take :meth:`_search_like`, as in search.
+        Characters the index cannot spell (emoji) are dropped rather than sent to the unbounded LIKE scan; only a
+        flagged index takes :meth:`_search_like`, the fail-closed rule :meth:`search` follows (C6).
         """
         from . import search_query as _sq
 
         tokens = _sq.any_term_tokens(query)
         if not tokens:
             return []
-        if contains_cjk(query) or contains_emoji(query) or self._message_fts_flagged():
+        if self._message_fts_flagged():
             return self._search_like(
                 query, session_id=session_id, limit=limit, sort="relevance", source=source,
                 conversation_id=conversation_id, role=role, time_from=time_from, time_to=time_to,
@@ -1648,7 +1647,7 @@ class MessageStore:
             if not common:
                 return []
             match_expr = " AND ".join(_sq.fts5_quote_token(t) for t in common)
-            order_by = "m.store_id DESC"
+            order_by = "fts.rowid DESC"  # FTS5 walks the doclist newest-first and stops at LIMIT
             rank_sql = "NULL"
         where = ["messages_fts MATCH ?", "m.superseded_by IS NULL"]
         args: list[Any] = [match_expr]
