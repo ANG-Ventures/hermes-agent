@@ -2726,7 +2726,7 @@ def test_mechanical_wake_on_a_non_review_card_is_one_child_and_no_turn(env):
     assert [(e["row"], e["mode"], e["task_id"]) for e in env["dispatched"]] == [("mechanical_wake", "fork", tid)]
     assert turns == [], [t.text for t in turns]
     goal = ah.build_goal(env["dispatched"][0])
-    assert "allowed actions: acknowledge, complete, surface" in goal and "never stops its escalation clock" in goal
+    assert "allowed actions: acknowledge, surface" in goal and "never stops its escalation clock" in goal
 
 
 def test_mechanical_wake_off_boomerang_is_the_owner_turn(env):
@@ -3420,7 +3420,7 @@ def test_park_return_review_on_a_boomerang_card_dispatches_a_child_and_no_turn(e
     assert [(e["row"], e["mode"], e["task_id"]) for e in env["dispatched"]] == [("review_park_return", "fork", tid)]
     assert turns == [], [t.text for t in turns]
     goal = ah.build_goal(env["dispatched"][0])
-    assert "allowed actions: comment_why_waits, complete, surface" in goal and "never approve" in goal.lower()
+    assert "allowed actions: comment_why_waits, surface" in goal and "never approve" in goal.lower()
 
 
 def test_park_return_review_on_a_plain_wake_card_wakes_the_session(env):

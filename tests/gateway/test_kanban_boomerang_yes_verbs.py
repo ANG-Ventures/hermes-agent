@@ -1,14 +1,16 @@
-"""t_671c1ea1: the boomerang wake's executor-guarded "yes" verbs.
+"""t_671c1ea1: the boomerang wake's executor-guarded "yes" verb.
 
-``complete`` on mechanical_wake / review_park_return / blocked_assess and ``approve`` on own_repo_review_human. The
-executor (never the child) re-checks GitHub (the ``pr_read_fn`` / ``is_live_fn`` / ``stamp_fn`` seams of
-gateway/kanban_boomerang_yes.py) and the board; any failed check is a ``surface`` naming it, with zero writes. A moved
-card is still refused as before. Real temp board + real claims through ``dispatch`` (the dispatch suite's fixture).
+``approve`` on own_repo_review_human: the executor (never the child) re-reads the PR (the ``pr_read_fn`` /
+``stamp_fn`` seams of gateway/kanban_boomerang_yes.py); any failed check, writer refusal or exception is a
+``surface`` naming it. ``complete`` on mechanical_wake / review_park_return / blocked_assess was CUT (Apollo
+send-back 2026-12-07): those rows keep their table and refuse it. Real temp board + real claims through ``dispatch``
+(the dispatch suite's fixture).
 """
 from __future__ import annotations
 
 import json
-import time
+import os
+from pathlib import Path
 
 import pytest
 
@@ -17,53 +19,32 @@ from gateway import kanban_boomerang_yes as yes
 from hermes_cli import kanban_db as kb
 
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401  (env is a fixture)
-    REPO, _block, _card, _claimed_entry, _green, _human_handback, _park_return, _resolved_retry, _run, _sub,
-    _tick, _verdict, env,
+    REPO, WORKER_SID, _block, _card, _claimed_entry, _green, _handback, _human_handback, _park_return, _red,
+    _resolved_retry, _run, _sub, _tick, _verdict, env,
 )
 
 HEAD = "c" * 40
-MERGE = "e" * 40
 
 
 @pytest.fixture
 def gh(env):
-    """PR state per (repo, n) for the yes-verb guard, the live-tree answer, and the recorded stamps."""
+    """PR state per (repo, n) for the approve guard, and the recorded stamps."""
     prs: dict = {}
-    live: dict = {"answer": True}
     stamps: list = []
     stamp_answer: dict = {"posted": True, "detail": "RELEASE=merged"}
     mp = env["monkeypatch"]
-
-    def fake_read(repo, n):
-        pr = prs.get((repo.lower(), int(n)))
-        if isinstance(pr, dict) and pr.get("head_ref") is None:   # default: the branch names every card on the board
-            with kb.connect_closing() as conn:
-                ids = [r[0] for r in conn.execute("SELECT id FROM tasks")]
-            pr = {**pr, "head_ref": "daedalus/" + "".join(f"{t}/x/" for t in ids)}
-        return pr
-
-    mp.setattr(yes, "pr_read_fn", fake_read)
-    mp.setattr(yes, "is_live_fn", lambda repo, sha: live["answer"])
+    mp.setattr(yes, "pr_read_fn", lambda repo, n: prs.get((repo.lower(), int(n))))
 
     def fake_stamp(card, head, pr, items, batch_id):
         stamps.append((card, head, pr, items, batch_id))
         return stamp_answer["posted"], stamp_answer["detail"]
 
     mp.setattr(yes, "stamp_fn", fake_stamp)
-    gate: dict = {"why": None}
-    mp.setattr(yes, "close_gate_fn", lambda conn, tid: gate["why"], raising=False)
-    return {"prs": prs, "live": live, "stamps": stamps, "stamp": stamp_answer, "gate": gate}
+    return {"prs": prs, "stamps": stamps, "stamp": stamp_answer}
 
 
-def _pr(gh, n, state="merged", head=HEAD, draft=False, repo=REPO, head_ref=None):
-    gh["prs"][(repo.lower(), n)] = {"state": state, "draft": draft, "head": head, "head_ref": head_ref,
-                                    "merge_sha": MERGE if state == "merged" else ""}
-
-
-def _set(tid, **cols):
-    with kb.connect_closing() as conn, kb.write_txn(conn):
-        for k, v in cols.items():
-            conn.execute(f"UPDATE tasks SET {k} = ? WHERE id = ?", (v, tid))
+def _pr(gh, n, state="open", head=HEAD, draft=False, repo=REPO):
+    gh["prs"][(repo.lower(), n)] = {"state": state, "draft": draft, "head": head}
 
 
 def _receipts(tid) -> list:
@@ -76,108 +57,36 @@ def _status(tid) -> str:
         return kb.get_task(conn, tid).status
 
 
-def _mechanical(env, *, status="blocked", result=f"PR {REPO}#71 merged", body=None) -> dict:
-    tid = _card(env, body=body) if body is not None else _card(env)
-    _set(tid, status=status, result=result)
-    with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-                     (tid, "mechanical_wake", json.dumps({"by": "card-mechanical-wake", "source": "detached-run",
-                                                          "episode": "detached:r1", "text": "job x rc=0"}),
-                      int(time.time())))
-    _tick(env)
-    keys = [e["key"] for e in env["dispatched"] if e["row"] == "mechanical_wake" and e["task_id"] == tid]
-    assert len(keys) == 1, env["dispatched"]
-    return ah.BoomerangWakeState().get_claim(keys[0])
+def _assert_surfaced(res, entry, needle, status):
+    assert res["action"] == "surface" and res.get("surface") and not res.get("stale"), res
+    assert needle in res["degraded"] and needle in res["detail"], res
+    assert _status(entry["task_id"]) == status
+    assert not [r for r in _receipts(entry["task_id"]) if r.get("action") != "surface"]
 
 
-# --- complete: guard passes -----------------------------------------------------------------------------------
+# --- complete stays off the three rows ------------------------------------------------------------------------
 
-def test_mechanical_wake_complete_closes_a_blocked_card_with_merged_pr(env, gh):
-    _pr(gh, 71)
-    entry = _mechanical(env)
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="blocker PR merged and live"))
-    assert res["ok"] and res["action"] == "complete", res
-    tid = entry["task_id"]
-    assert _status(tid) == "done"
-    rec = _receipts(tid)
-    assert len(rec) == 1 and rec[0]["action"] == "complete" and rec[0]["operator_kind"] == "machine"
-    with kb.connect_closing() as conn:
-        bodies = [c.body for c in kb.list_comments(conn, tid)]
-    assert any("guarded complete" in b and entry["delegation_id"] in b for b in bodies), bodies
+@pytest.mark.parametrize("row", ["mechanical_wake", "review_park_return", "blocked_assess"])
+def test_complete_is_not_in_the_table_for_the_cut_rows(row):
+    """Send-back ruling: complete must route through the closer's own decision; cut from this change."""
+    assert "complete" not in ah.ALLOWED[row]
+    assert not hasattr(yes, "complete_refusal") and not hasattr(yes, "COMPLETE_ROWS")
 
 
-def test_guarded_complete_keeps_the_cards_stored_result(env, gh):
-    """Prism fcb1c6c24780: complete_task stores ``result`` from its argument; the guarded close must not erase it."""
-    _pr(gh, 71)
-    result = f"PR {REPO}#71 merged; artifact at /tmp/report"
-    entry = _mechanical(env, result=result)
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
-    assert res["ok"], res
-    with kb.connect_closing() as conn:
-        task = kb.get_task(conn, entry["task_id"])
-    assert (task.status, task.result) == ("done", result)
-
-
-def test_default_close_gate_reads_the_closers_latest(monkeypatch):
-    """The real seam: close_on.latest through the merge pass's gate-setter; only `merged` (or no gate) passes, an
-    unloadable reader refuses."""
-    from types import SimpleNamespace
-
-    from hermes_cli import kanban_close_on_guard as g
-
-    state = {"st": None}
-    lib = SimpleNamespace(latest=lambda con, tid, trusted, is_machine: state["st"],
-                          parse_release=lambda raw: {"kind": "merged"} if raw == "merged" else {"kind": "gate"})
-    mods = {"close_on": lib, "our_authors": SimpleNamespace(is_ours=lambda a: True, is_machine=lambda b: False),
-            "operator_identity": SimpleNamespace(is_operator=lambda a: True)}
-    monkeypatch.setattr(g, "_load", lambda name: mods.get(name))
-    assert yes._default_close_gate(None, "t_x") is None
-    state["st"] = {"raw": "merged"}
-    assert yes._default_close_gate(None, "t_x") is None
-    state["st"] = {"raw": "manual: Ace reads the dashboard"}
-    assert "manual: Ace reads the dashboard" in yes._default_close_gate(None, "t_x")
-    mods.pop("close_on")
-    assert "unavailable" in yes._default_close_gate(None, "t_x")
-
-
-def test_live_proof_owed_closes_with_proof_line_and_live_merge(env, gh):
-    _pr(gh, 71)
-    entry = _mechanical(env, body="Ship it.\nlive-evidence: yes: the gateway logs X after restart")
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", proof="gateway.log 19:02 shows X at pid 4242"))
-    assert res["ok"], res
-    assert _status(entry["task_id"]) == "done"
-
-
-def test_park_return_complete_closes_a_review_card_with_merged_pr(env, gh):
-    _pr(gh, 3401)
+def test_complete_on_a_blocked_assess_claim_is_refused_with_no_write(env, gh):
     tid = _card(env)
     _sub(tid)
-    _park_return(tid, result=f"PR {REPO}#3401 merged")
-    env["health"][(REPO, 3401)] = {"state": "merged", "merged": True, "failing": [], "head": HEAD}
-    _tick(env)
-    entry = ah.BoomerangWakeState().get_claim(env["dispatched"][-1]["key"])
-    assert entry["row"] == "review_park_return"
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="merged, nothing owed"))
-    assert res["ok"], res
-    assert _status(tid) == "done" and len(_receipts(tid)) == 1
-
-
-def test_blocked_assess_complete_closes_the_blocked_card(env, gh):
-    _pr(gh, 72)
-    tid = _card(env)
-    _sub(tid)
-    _set(tid, result=f"PR {REPO}#72 merged")
     _block(tid)
     _tick(env)
-    entry = ah.BoomerangWakeState().get_claim(env["dispatched"][-1]["key"])
-    assert entry["row"] == "blocked_assess"
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="deliverable merged"))
-    assert res["ok"], res
-    assert _status(tid) == "done"
+    entry = env["dispatched"][-1]
+    assert entry["row"] == "blocked_assess", entry
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="blocker PR merged"))
+    assert not res["ok"] and res.get("refused"), res
+    assert _status(tid) == "blocked" and not _receipts(tid)
 
 
 def test_blocked_assess_retry_unblocks_today(env, gh):
-    """Item 2: a proven retry on a blocked card already unblocks it (kb.unblock_task); not surface."""
+    """Card item 2: a proven retry on a blocked card already unblocks it (kb.unblock_task); not surface."""
     tid = _card(env)
     _sub(tid)
     _block(tid)
@@ -188,110 +97,11 @@ def test_blocked_assess_retry_unblocks_today(env, gh):
     assert _status(tid) not in ("blocked", "done"), _status(tid)
 
 
-# --- complete: each guard failure surfaces with zero writes -----------------------------------------------------
-
-def _assert_surfaced(res, entry, needle, status):
-    assert not res["ok"] and res.get("surface") and res["action"] == "surface", res
-    assert needle in res["reason"], res
-    assert needle in res["summary"], res
-    assert _status(entry["task_id"]) == status and _receipts(entry["task_id"]) == []
-
-
-@pytest.mark.parametrize("arm,needle", [
-    ("pr_open", "is open, not merged"),
-    ("pr_unreadable", "unreadable"),
-    ("no_pr", "names no PR of its own"),
-    ("body_pr_open", "is open, not merged"),
-    ("proof_missing", "carries no proof line"),
-    ("proof_missing_bullet", "carries no proof line"),   # Prism 47d6bb89bd2b: `- LIVE:` is a LIVE line
-    ("foreign_pr_open", "is open, not merged"),         # Prism 1a234ec78985: a non-fleet PR the body names
-    ("close_gate", "close-on gate holds it"),           # Prism d6a1ffe3e929: a manual close-on gate on the card
-    ("not_live", "not in the live tree"),
-    ("live_unknown", "unknown live tree"),
-    ("switch", "guarded complete disabled"),
-])
-def test_complete_guard_failure_surfaces(env, gh, arm, needle):
-    _pr(gh, 71)
-    body = None
-    result = f"PR {REPO}#71 merged"
-    if arm == "pr_open":
-        _pr(gh, 71, state="open")
-    elif arm == "pr_unreadable":   # #71 proves ownership; the body's #90 cannot be read
-        body = f"Depends on {REPO}#90 landing."
-    elif arm == "no_pr":
-        result = "done, nothing to ship"
-    elif arm == "body_pr_open":
-        body = f"Depends on {REPO}#90 landing."
-        _pr(gh, 90, state="open")
-    elif arm == "proof_missing_bullet":
-        body = "Done when:\n- LIVE: verify the new endpoint in production after deploy"
-    elif arm == "foreign_pr_open":
-        body = "Needs https://github.com/someone-else/lib/pull/5 merged first."
-        _pr(gh, 5, state="open", repo="someone-else/lib")
-    elif arm == "close_gate":
-        gh["gate"]["why"] = "the card's close-on gate holds it: manual: Ace reads the dashboard"
-    elif arm in ("proof_missing", "not_live", "live_unknown"):
-        body = "LIVE: the gateway restart picks it up"
-        gh["live"]["answer"] = {"not_live": False, "live_unknown": None}.get(arm, True)
-    elif arm == "switch":
-        from hermes_constants import get_hermes_home
-
-        stop = get_hermes_home() / "state" / yes.COMPLETE_STOP_FILE
-        stop.parent.mkdir(parents=True, exist_ok=True)
-        stop.write_text("", encoding="utf-8")
-    entry = _mechanical(env, result=result, body=body)
-    kw = {} if arm.startswith("proof_missing") else {"proof": "observed X"}
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", **kw))
-    _assert_surfaced(res, entry, needle, "blocked")
-
-
-def test_complete_refuses_a_running_card(env, gh):
-    _pr(gh, 71)
-    entry = _mechanical(env, status="running")
-    res = ah.execute_verdict(entry, _verdict(entry, "complete"))
-    _assert_surfaced(res, entry, "card is running", "running")
-
-
-def test_complete_refuses_an_open_blocking_parent(env, gh):
-    _pr(gh, 71)
-    with kb.connect_closing() as conn:
-        parent = kb.create_task(conn, title="parent", assignee="worker")
-    entry = _mechanical(env)
-    with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?,?,?)",
-                     (parent, entry["task_id"], "blocks"))
-    res = ah.execute_verdict(entry, _verdict(entry, "complete"))
-    _assert_surfaced(res, entry, f"blocking parent not done: {parent}", "blocked")
-
-
-def test_complete_on_a_moved_card_is_refused_as_before(env, gh):
-    """The superseded/moved-card guard runs first and is unchanged."""
-    _pr(gh, 71)
-    entry = _mechanical(env)
-    with kb.connect_closing() as conn:
-        kb.add_comment(conn, entry["task_id"], "apollo", "owner acted")
-    res = ah.execute_verdict(entry, _verdict(entry, "complete"))
-    assert not res["ok"] and res["reason"] == "state moved" and not res.get("surface"), res
-    assert _status(entry["task_id"]) == "blocked" and _receipts(entry["task_id"]) == []
-
-
-def test_complete_stays_refused_on_rows_outside_the_table(env, gh):
-    _pr(gh, 71)
-    tid = _card(env)
-    _sub(tid)
-    _human_handback(tid, 3201)
-    _green(env, 3201)
-    _tick(env)
-    entry = ah.BoomerangWakeState().get_claim(env["dispatched"][-1]["key"])
-    res = ah.execute_verdict(entry, _verdict(entry, "complete"))
-    assert not res["ok"] and res.get("refused"), res
-
-
 # --- approve ----------------------------------------------------------------------------------------------------
 
 def _human_entry(env, gh, pr=3201, head=HEAD):
     _green(env, pr, head)
-    _pr(gh, pr, state="open", head=head)
+    _pr(gh, pr, head=head)
     tid = _card(env)
     _sub(tid)
     _human_handback(tid, pr)
@@ -325,11 +135,11 @@ def test_approve_failure_surfaces_naming_why(env, gh, arm, needle):
     entry = _human_entry(env, gh)
     head = HEAD
     if arm == "head_moved":
-        _pr(gh, 3201, state="open", head="d" * 40)
+        _pr(gh, 3201, head="d" * 40)
     elif arm in ("closed", "merged"):
         _pr(gh, 3201, state=arm)
     elif arm == "draft":
-        _pr(gh, 3201, state="open", draft=True)
+        _pr(gh, 3201, draft=True)
     elif arm == "short_head":
         head = HEAD[:12]
     elif arm == "unreadable":
@@ -353,7 +163,7 @@ def test_approve_targets_a_pr_declared_only_in_handback_metadata(env, gh):
     from tests.gateway.test_kanban_boomerang_wake_dispatch import WORKER_SID
 
     _green(env, 3202)
-    _pr(gh, 3202, state="open")
+    _pr(gh, 3202)
     tid = _card(env)
     _sub(tid)
     with kb.connect_closing() as conn, \
@@ -384,8 +194,9 @@ def test_approve_refused_because_the_pr_merged_still_reaches_the_owner(env, gh):
 
 
 def test_approve_is_refused_on_other_rows(env, gh):
-    _pr(gh, 71)
-    entry = _mechanical(env)
+    tid = _card(env)
+    _handback(tid, 3120)
+    entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested")
     res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
     assert not res["ok"] and res.get("refused") and gh["stamps"] == [], res
 
@@ -415,100 +226,145 @@ def test_default_stamp_parses_the_writer(monkeypatch, tmp_path):
     assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == (False, "REFUSED -- open P1 a1b2")
     seen.update(rc=3, out="BOARD=default\nRELEASE=held-by-label\n")
     assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == (True, "RELEASE=held-by-label")
+    assert argv[argv.index("--batch-id") + 1] == "deleg_1"   # the writer's read gate skips exactly this claim
+    late = "REFUSED-LATE -- SENDBACK re-read of t_x failed after the post (OSError: x); the APPROVE is on the card"
+    seen.update(rc=2, out=f"{late}\nBOARD=default\nRELEASE=REFUSED-LATE\n")
+    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == ("late", late)
 
 
-# --- Prism round 2 (abcae908) -----------------------------------------------------------------------------------
+# --- send-back round (Apollo 2026-12-07, outside read P1-P6) ---------------------------------------------------
 
-def test_a_merged_dependency_mention_is_not_the_cards_own_pr(env, gh):
-    """Prism 3354b3de6e8c: prose is not provenance; #71's branch names another card, so the card has no PR."""
-    _pr(gh, 71, head_ref="worker/t_11111111-dependency")
-    entry = _mechanical(env, result=f"Dependency {REPO}#71 merged")
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="dependency merged"))
-    assert res.get("surface") and "no PR of its own" in res["degraded"], res
-    assert _status(entry["task_id"]) == "blocked" and not _receipts(entry["task_id"])
+def test_approve_guard_exception_surfaces_and_never_escapes(env, gh):
+    """P5: an exception inside the approve guard is a surface naming it, no stamp, no receipt."""
+    entry = _human_entry(env, gh)
 
+    def boom(repo, n):
+        raise OSError("gh exploded")
 
-def test_a_pr_declared_in_run_metadata_is_own_whatever_its_branch(env, gh):
-    _pr(gh, 71, head_ref="feature/no-card-id")
-    entry = _mechanical(env, result="done")
-    with kb.connect_closing() as conn, kb.write_txn(conn):
-        cur = conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, metadata) "
-                           "VALUES (?,?,?,?,?,?)", (entry["task_id"], "daedalus", "done", 1, 2,
-                                                    json.dumps({"pr_url": f"https://github.com/{REPO}/pull/71"})))
-        assert cur.rowcount == 1
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
-    assert res["ok"] and res["action"] == "complete", res
-    assert _status(entry["task_id"]) == "done"
+    env["monkeypatch"].setattr(yes, "pr_read_fn", boom)
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    _assert_surfaced(res, entry, "approve guard failed: OSError: gh exploded", "review")
+    assert gh["stamps"] == []
 
 
-def test_an_open_pr_in_the_childs_summary_surfaces_before_any_write(env, gh):
-    """Prism 47b2e2074759: complete_task would route the card to review on an open PR in the summary."""
-    _pr(gh, 71)
-    _pr(gh, 90, state="open")
-    entry = _mechanical(env, status="ready")
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary=f"verified; follow-up is {REPO}#90"))
-    assert res.get("surface") and f"{REPO.lower()}#90 is open" in res["degraded"].lower(), res
-    assert _status(entry["task_id"]) == "ready" and not _receipts(entry["task_id"])
+def test_approve_writer_exception_surfaces_not_the_attempted_action(env, gh):
+    """P5: an exception on the write path returns surface, never ``action: approve``."""
+    entry = _human_entry(env, gh)
+
+    def boom(*a, **k):
+        raise RuntimeError("writer wiring broke")
+
+    env["monkeypatch"].setattr(yes, "stamp", boom)
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    _assert_surfaced(res, entry, "write failed: RuntimeError: writer wiring broke", "review")
 
 
-def test_a_complete_that_the_kernel_routes_to_review_is_no_receipt(env, gh):
-    """Prism 47b2e2074759: complete_task returned True but the card is in review -> surface, no complete receipt."""
-    _pr(gh, 71)
-    entry = _mechanical(env, status="ready")
-
-    def routed(conn, tid, **kw):
-        with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET status='review' WHERE id=?", (tid,))
-        return True
-
-    env["monkeypatch"].setattr(kb, "complete_task", routed)
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
-    assert res.get("surface") and "not done" in res["degraded"], res
-    assert not [r for r in _receipts(entry["task_id"]) if r.get("action") == "complete"]
+def test_a_stamp_refused_late_surfaces_as_posted_then_refused(env, gh):
+    """P5: writer rc 2 REFUSED-LATE after the post: the stamp IS on the card; the surface line says so."""
+    entry = _human_entry(env, gh)
+    gh["stamp"].update(posted="late", detail="REFUSED-LATE -- SENDBACK s1 committed after this stamp read the card")
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    _assert_surfaced(res, entry, "stamp posted then refused late; operator check", "review")
+    assert "REFUSED-LATE -- SENDBACK s1" in res["degraded"] and len(gh["stamps"]) == 1
 
 
-# --- Prism round 3 (bd36bf57) -----------------------------------------------------------------------------------
+def test_an_unreadable_stop_file_disables_approve(env, gh, monkeypatch):
+    """P5: a stop-file read error means DISABLED (fail closed), not enabled."""
+    entry = _human_entry(env, gh)
+    real_stat = os.stat
 
-def test_an_open_pr_recorded_only_in_survivor_metadata_surfaces(env, gh):
-    """Prism a4931117b696: survivor.refs / survivor.claims PRs are named (must be merged), never own."""
-    _pr(gh, 71)
-    _pr(gh, 90, state="open")
-    entry = _mechanical(env, result="done")
-    with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, metadata) "
-                     "VALUES (?,?,?,?,?,?)", (entry["task_id"], "daedalus", "done", 1, 2, json.dumps(
-                         {"pr_url": f"https://github.com/{REPO}/pull/71",
-                          "survivor": {"refs": [{"pr": f"{REPO}#90"}]}})))
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
-    assert res.get("surface") and f"{REPO.lower()}#90 is open" in res["degraded"].lower(), res
-    assert _status(entry["task_id"]) == "blocked" and not _receipts(entry["task_id"])
+    def stat(path, *a, **k):
+        if str(path).endswith(yes.APPROVE_STOP_FILE):
+            raise PermissionError("denied")
+        return real_stat(path, *a, **k)
 
-
-def test_a_survivor_ref_alone_is_not_the_cards_own_pr(env, gh):
-    _pr(gh, 71, head_ref="feature/no-card-id")
-    entry = _mechanical(env, result="done")
-    with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, metadata) "
-                     "VALUES (?,?,?,?,?,?)", (entry["task_id"], "daedalus", "done", 1, 2, json.dumps(
-                         {"survivor": {"claims": [{"pr": f"{REPO}#71"}]}})))
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
-    assert res.get("surface") and "no PR of its own" in res["degraded"], res
+    monkeypatch.setattr(yes.os, "stat", stat)
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    _assert_surfaced(res, entry, "approve disabled", "review")
+    assert gh["stamps"] == []
 
 
-def test_the_kernel_route_is_refused_before_any_write(env, gh):
-    """Prism 47b2e2074759 (r3): the exact text complete_task gets is checked with the kernel's reader first; a route
-    to review is a surface with the card untouched and complete_task never called."""
-    _pr(gh, 71)
-    entry = _mechanical(env, status="ready")
-    seen: list = []
-    env["monkeypatch"].setattr(yes, "kernel_open_fn",
-                               lambda result, summary, md, tid: seen.append(summary) or [f"{REPO}#90"])
-    called: list = []
-    env["monkeypatch"].setattr(kb, "complete_task", lambda *a, **k: called.append(1) or True)
-    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
-    assert res.get("surface") and "route the handoff to review" in res["degraded"], res
-    assert seen and seen[0].startswith(ah.MARKER) and not called
-    assert _status(entry["task_id"]) == "ready" and not _receipts(entry["task_id"])
+def test_stop_file_absent_is_enabled_present_is_disabled(env):
+    from hermes_constants import get_hermes_home
+
+    assert yes._stop(yes.APPROVE_STOP_FILE) is False
+    stop = get_hermes_home() / "state" / yes.APPROVE_STOP_FILE
+    stop.parent.mkdir(parents=True, exist_ok=True)
+    stop.write_text("", encoding="utf-8")
+    assert yes._stop(yes.APPROVE_STOP_FILE) is True
+
+
+def test_red_redispatch_on_a_metadata_only_pr_with_an_unchanged_head_still_executes(env, gh):
+    """P6 ruling: metadata ``pr_url`` now pins the PR head for the moved-check; an unchanged head still executes."""
+    _red(env, 3203, head="a" * 40)
+    tid = _card(env)
+    _sub(tid)
+    with kb.connect_closing() as conn, \
+            kb.mutation_actor(session_ids=[WORKER_SID], profile="worker", surface="worker"):
+        kb.request_review(conn, tid, force=True, summary="Implementation and checks are ready",
+                          metadata={"pr_url": f"https://github.com/{REPO}/pull/3203"})
+    entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested")
+    assert (entry.get("pr"), entry.get("head")) == (f"{REPO}#3203", "a" * 40), entry
+    res = ah.execute_verdict(entry, _verdict(entry, "redispatch", summary="lint red is ours"))
+    assert res["ok"] and res["action"] == "redispatch", res
+    assert _status(tid) == "ready"
+
+
+def _home_operator_approve(monkeypatch):
+    """hermes-home's writer module, for the cross-repo read-gate test: BOOMERANG_HOME_CHECKOUT, else the default
+    root. None (skip) when neither has a writer whose read_gate knows the executor's own claim. Its lib dirs stay on
+    sys.path for the test (read_gate imports its siblings lazily)."""
+    import importlib.util
+    import inspect
+
+    from hermes_constants import get_default_hermes_root
+
+    for root in (os.environ.get("BOOMERANG_HOME_CHECKOUT"), str(get_default_hermes_root())):
+        lib = Path(root or "/nonexistent") / "scripts" / "lib"
+        if not (lib / "operator_approve.py").is_file():
+            continue
+        with monkeypatch.context() as m:
+            m.syspath_prepend(str(lib.parent))
+            m.syspath_prepend(str(lib))
+            try:
+                spec = importlib.util.spec_from_file_location("_home_operator_approve", lib / "operator_approve.py")
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+            except Exception:   # noqa: BLE001
+                continue
+        if "own" in inspect.signature(mod.read_gate).parameters:
+            monkeypatch.syspath_prepend(str(lib.parent))
+            monkeypatch.syspath_prepend(str(lib))
+            return mod
+    return None
+
+
+def test_cross_repo_the_writers_read_gate_skips_only_the_executors_own_claim(env, gh, tmp_path):
+    """P6 blocker: the gateway saves its claim ``executing`` before it runs the writer; the writer's REAL read gate,
+    over the REAL claim file this gateway wrote, must skip exactly that delegation (the --batch-id the executor
+    passes) and still count every other open claim on the card."""
+    oa = _home_operator_approve(env["monkeypatch"])
+    if oa is None:
+        pytest.skip("no hermes-home checkout with read_gate(own=) (set BOOMERANG_HOME_CHECKOUT)")
+    entry = _human_entry(env, gh)
+    seen: dict = {}
+
+    def gate_at_write_time(card, head, pr, items, batch_id):
+        claims = ah.BoomerangWakeState().claims()
+        assert claims[entry["key"]]["state"] == ah.STATE_EXECUTING   # the executor's own claim, right now
+        env["monkeypatch"].setattr(oa, "WAKE_STATE", str(ah.BoomerangWakeState().path))
+        board_db = str(tmp_path / "no-board.db")
+        seen["own"] = oa.read_gate(board_db, card, head=head, own=batch_id)
+        seen["none"] = oa.read_gate(board_db, card, head=head)
+        seen["other"] = oa.read_gate(board_db, card, head=head, own="deleg_someone_else")
+        return True, "RELEASE=merged"
+
+    env["monkeypatch"].setattr(yes, "stamp_fn", gate_at_write_time)
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    assert res["ok"] and res["action"] == "approve", res
+    assert seen["own"][0] is None, seen
+    assert seen["none"][0] and "still running" in seen["none"][0] and entry["delegation_id"] in seen["none"][0]
+    assert seen["other"][0] and "still running" in seen["other"][0], seen
 
 
 def test_default_pr_read_is_pinned_to_github_com(monkeypatch):
@@ -519,10 +375,10 @@ def test_default_pr_read_is_pinned_to_github_com(monkeypatch):
 
     class P:
         returncode, stdout = 0, json.dumps({"state": "closed", "merged_at": "x", "draft": False,
-                                            "head": {"sha": HEAD, "ref": "b"}, "merge_commit_sha": MERGE})
+                                            "head": {"sha": HEAD, "ref": "b"}, "merge_commit_sha": "e" * 40})
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(sp, "run", lambda a, **k: argv.append(a) or P())
     pr = yes._default_pr_read(REPO, 71)
     assert argv[0][:4] == ["gh", "api", "--hostname", "github.com"], argv
-    assert pr["state"] == "merged" and pr["merge_sha"] == MERGE
+    assert pr["state"] == "merged" and pr["head"] == HEAD

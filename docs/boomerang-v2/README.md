@@ -327,7 +327,7 @@ Instead, the child ends its final message with ONE verdict block:
 {"action": "complete" | "request_changes" | "redispatch" | "retry" | "handled" | "acknowledge"
            | "comment_why_waits" | "approve" | "surface",
  "evidence": ["<command + result>", ...], "findings": ["..."], "summary": "<line>",
- "head": "<40-hex, approve only>", "proof": "<one line, complete when the card owes a live proof>"}
+ "head": "<40-hex, approve only>"}
 <<<END-VERDICT>>>
 ```
 
@@ -346,37 +346,31 @@ board write for it:
   | `own_repo_review_red` (a dirty, conflicted PR only since t_88864f95) | request_changes, redispatch, surface |
   | `own_repo_review_all_keys_answered` | handled, surface |
   | `own_repo_review_human` | request_changes, **approve** (guarded), surface |
-  | `review_park_return` | comment_why_waits, **complete** (guarded), surface |
+  | `review_park_return` | comment_why_waits, surface |
   | `changes_requested` | redispatch, surface |
-  | `blocked_assess` | retry (proven `block_resolution`; unblocks the card), **complete** (guarded), surface |
+  | `blocked_assess` | retry (proven `block_resolution`; unblocks the card), surface |
   | `crash_first_occurrence` | retry, surface |
   | `review_deadman` | comment_why_waits, surface |
-  | `mechanical_wake` | acknowledge, **complete** (guarded), surface |
+  | `mechanical_wake` | acknowledge, surface |
 
   The executor never merges, enqueues, edits config or touches another card.
-- **The guarded "yes" verbs (t_671c1ea1, Ace 2026-12-07).** Children surfaced 87% of wakes (2,038 rows
-  12-06/07) because these rows had no verb for the common positive outcome. Both verbs are re-checked by the
-  EXECUTOR (`gateway/kanban_boomerang_yes.py`) from GitHub (REST) and the board; any failed check turns the
-  verdict into `surface` with the check named, and nothing is written.
-  - `complete` on `mechanical_wake` / `review_park_return` / `blocked_assess`: the card is not running and every
-    blocking parent is done; the card names at least one PR of its own (handbacks, runs, result) and every PR it
-    names (those plus the body's, fleet or not) is MERGED; the card's effective `close-on:` gate (hermes-home
-    `close_on.latest`) is absent or `merged` (a manual or predicate gate is the closer's; an unreadable reader
-    refuses); when the card owes a live proof or a code-loading restart (`LIVE:` incl. as a list item,
-    `live-evidence: yes`, `live proof`, `restart` in the body or a non-machine comment, or run metadata
-    `live_evidence: yes`), every merge sha is an ancestor of the live tree (hermes-agent: the running gateway's
-    booted sha; hermes-home: the home checkout's HEAD; any other repo: unknown, refused) and the verdict carries
-    a `proof` line. Then one `complete_task` (from review/blocked/ready/todo; the card's stored `result` is kept),
-    the receipt and one comment. A refused `approve` takes the same surface path as a child's own surface (a PR that
-    merged mid-read still reaches the owner while the card is open on a human).
-    Kill switch: `state/boomerang-wake-guarded-complete.disabled`.
+- **The guarded "yes" verb (t_671c1ea1, Ace 2026-12-07).** Children surfaced 87% of wakes (2,038 rows
+  12-06/07); 41% were a passing first read of a human-review handback with no verb for it.
   - `approve` on `own_repo_review_human` (replaces D-19's "never approves" for this row only): the verdict
-    carries the 40-hex `head`; the PR the claim names is open, not draft, and its live head equals it. Then ONE
-    operator APPROVE stamp through hermes-home `scripts/lib/operator_approve.py --by boomerang/operator
-    --release` (record `kind: boomerang`), so land-on-approve merges it. The writer's own refusals (open Prism
-    P0/P1, a standing send-back, the read gate) are the only extra gates; a refusal surfaces with its line. The
-    card stays in review (the closer closes it on merge). Kill switch: `state/boomerang-wake-approve.disabled`;
-    the identity lives in hermes-home `config/operator-approvers.json` + `config/operator-of-record.json`.
+    carries the 40-hex `head`; the EXECUTOR (`gateway/kanban_boomerang_yes.py`) re-reads the PR over REST: open,
+    not draft, live head equal to it. Then ONE operator APPROVE stamp through hermes-home
+    `scripts/lib/operator_approve.py --by boomerang/operator --release --batch-id <delegation>` (record
+    `kind: boomerang`), so land-on-approve merges it. The writer's own refusals are the only extra gates: open
+    Prism P0/P1, a standing send-back, the read gate (which skips exactly this delegation's `executing` claim,
+    matched by `--batch-id`, and still counts every other fork on the card), and a live head that is not `--head`.
+    On a sensitive PR a boomerang stamp is never the independent read: the lander still holds for an outside
+    reader. Any failed check, writer refusal or exception (guard or write) surfaces naming it, through the same
+    surface path as a child's own surface; a stamp the writer posted and then refused late (`REFUSED-LATE`)
+    surfaces as "stamp posted then refused late; operator check". The card stays in review (the closer closes it
+    on merge). Kill switch: `state/boomerang-wake-approve.disabled` (an unreadable switch counts as present); the
+    identity lives in hermes-home `config/operator-approvers.json` + `config/operator-of-record.json`.
+  - `complete` on `mechanical_wake` / `review_park_return` / `blocked_assess` was CUT from t_671c1ea1 (Apollo
+    send-back 2026-12-07: it must call the closer's own decision, not a second copy of it); it has its own card.
 - **`land_inherited` is retired (t_88864f95, Ace 2026-11-14).** A red check has not held a merge since
   2026-11-09, so no child proves a red is main's. A verdict carrying it is refused as an unknown action.
 - **Card, PR and assignee come from the board, never from the child.** If the card moved since

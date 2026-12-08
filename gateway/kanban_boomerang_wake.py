@@ -694,18 +694,17 @@ ALLOWED = {
     # (gateway/kanban_boomerang_yes.py), so land-on-approve merges it. Any miss or writer refusal surfaces.
     "own_repo_review_human": frozenset({"request_changes", "approve", "surface"}),
     # t_ff6f4be4: a card back in review from a park: the deadman child's attended read (why it waits, or
-    # surface). t_671c1ea1: complete is executor-guarded on this row and the two below (every PR the card names
-    # merged, blocking parents done, live tree + proof line when the card owes one); any miss surfaces.
-    "review_park_return": frozenset({"comment_why_waits", "complete", "surface"}),
+    # surface); it never approves, completes or lands.
+    "review_park_return": frozenset({"comment_why_waits", "surface"}),
     "changes_requested": frozenset({"redispatch", "surface"}),
-    "blocked_assess": frozenset({"retry", "complete", "surface"}),
+    "blocked_assess": frozenset({"retry", "surface"}),
     "crash_first_occurrence": frozenset({"retry", "surface"}),
     # t_1e0ffee4: a review-deadman tier-1 page. comment_why_waits = the executor posts ONE bounded
     # why-waits comment (WHY_WAITS_FIELDS); the card stays in review.
     "review_deadman": frozenset({"comment_why_waits", "surface"}),
     # t_6a70430e: a producer's mechanical wake. acknowledge = the executor writes the receipt and ONE comment on
     # an OPEN card of any status (not review-only); it changes no card state and claims no obligation.
-    "mechanical_wake": frozenset({"acknowledge", "complete", "surface"}),
+    "mechanical_wake": frozenset({"acknowledge", "surface"}),
 }
 
 #: comment_why_waits: the verdict's ``why_waits`` object; each field a non-empty line, clipped.
@@ -1240,8 +1239,6 @@ MECHANICAL_WAKE_STEPS = (
     "handled on the card, or already re-queued. Your summary becomes the one card comment. If anything needs a "
     "decision (fix and re-queue, claim an obligation, answer a question), return `surface`. You cannot claim or "
     "resolve an obligation; acknowledging never stops its escalation clock.",
-    "4. If the card's own work is finished (its PRs merged, live where it owes a live proof, nothing left on it), "
-    "return `complete`; the executor re-checks that itself and surfaces on any miss.",
 )
 
 
@@ -1286,8 +1283,7 @@ PARK_RETURN_NOTE = (
     "This card came back into review on its own (a park or schedule ran out; the board wrote the "
     "review_requested, no worker handed it back). Its PR may be merged, closed or absent: read what the "
     "card waits on now (a readback, a `close-on:` gate, a deploy, an operator verdict), not a handback.\n"
-    "If what it waits on is done (every PR it names merged, live where it owes a live proof, nothing left), return "
-    "`complete` (the executor re-checks and surfaces on any miss). You never approve, enqueue or land.\n"
+    "HARD RULE: you never approve, complete, enqueue or land; the operator owns the verdict.\n"
 )
 
 
@@ -1307,9 +1303,7 @@ def _blocked_brief(entry: dict) -> str:
         "No inferred approval for spending, outbound communication, destruction, credentials, "
         "restarts or privilege changes. If any such approval is needed, access is missing, "
         "or the block remains unresolved, return surface with the concrete blocker, attempted "
-        "checks and what the OWNER must assess next. The owner decides whether to ask Ace. "
-        "If the card's own work is already finished (its PRs merged, live where it owes a live proof), return "
-        "complete instead; the executor re-checks it and surfaces on any miss.\n"
+        "checks and what the OWNER must assess next. The owner decides whether to ask Ace.\n"
     )
 
 
@@ -1322,11 +1316,8 @@ ROW_BRIEFS = {"blocked_assess": _blocked_brief,
               "mechanical_wake": _mechanical_wake_brief}
 
 
-#: t_671c1ea1: the extra verdict fields of the executor-guarded yes verbs, per row.
-_COMPLETE_HINT = ('complete: when the card owes a live proof or restart, add "proof": "<the observation, one line>"; '
-                  "the executor checks every PR the card names is merged (and live when owed) and its parents done.\n")
-YES_HINTS = {"own_repo_review_human": 'approve: add "head": "<full 40-hex PR head you read>".\n',
-             "mechanical_wake": _COMPLETE_HINT, "review_park_return": _COMPLETE_HINT, "blocked_assess": _COMPLETE_HINT}
+#: t_671c1ea1: the extra verdict field of the executor-guarded yes verb, per row.
+YES_HINTS = {"own_repo_review_human": 'approve: add "head": "<full 40-hex PR head you read>".\n'}
 
 
 def build_goal(entry: dict) -> str:
@@ -1587,7 +1578,8 @@ def _closed_news(entry: dict) -> bool:
 
 
 class _YesRefused(RuntimeError):
-    """t_671c1ea1: the approve stamp's writer refused (nothing posted); the verdict becomes ``surface``."""
+    """t_671c1ea1: the approve stamp's writer refused, or posted and then refused late; the verdict becomes
+    ``surface`` naming which."""
 
 
 def _surface_result(live: dict, summary: str, finding: dict, *, reason: str = "child surfaced it") -> dict:
@@ -1641,33 +1633,18 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
 
     with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
         if action == "complete":
-            # t_671c1ea1: a guarded row (re-verified in execute_verdict) also closes a blocked/ready/todo card
-            if status == "review" or (status in ("blocked", "ready", "todo") and entry.get("row") in _yes.COMPLETE_ROWS):
-                # Prism fcb1c6c24780: complete_task stores ``result`` from its argument; a guarded close keeps the
-                # card's own result (its PR evidence and handoff), the child's line goes in the summary.
-                keep = getattr(task, "result", None) if entry.get("row") in _yes.COMPLETE_ROWS else None
-                sent, md = f"{MARKER} {summary}", {"via": VIA, "delegation_id": entry["delegation_id"]}
-                if status != "review" and entry.get("row") in _yes.COMPLETE_ROWS:
-                    # Prism 47b2e2074759: refuse BEFORE the write when the kernel would route this exact handoff
-                    # to review (it reads the clipped text it is given, with its own reader).
-                    routed = _yes.kernel_open_fn(keep, sent, md, tid)
-                    if routed:
-                        raise _YesRefused("the board would route the handoff to review on open PR "
-                                          + ", ".join(routed[:3]))
-                if not kb.complete_task(conn, tid, summary=sent, result=keep, metadata=md):
+            if status == "review":
+                if not kb.complete_task(conn, tid, summary=f"{MARKER} {summary}",
+                                        metadata={"via": VIA, "delegation_id": entry["delegation_id"]}):
                     raise RuntimeError("complete refused")
-                # Prism 47b2e2074759: complete_task may route the card to review instead; that is no close.
-                after = getattr(kb.get_task(conn, tid), "status", None)
-                if after != "done" and entry.get("row") in _yes.COMPLETE_ROWS:
-                    raise _YesRefused(f"complete_task left the card {after}, not done (it routed the handoff)")
             elif status != "done":   # a done card: the verification receipt IS the write
                 raise RuntimeError(f"complete on a {status} card")
         elif action == "approve":   # t_671c1ea1: the ONE write is the operator APPROVE stamp; the card stays in review
             if status != "review":
                 raise RuntimeError(f"approve on a {status} card")
-            why = _yes.stamp(entry, verdict, verdict["_pr"], verdict["_head"])
-            if why:
-                raise _YesRefused(why)
+            why, late = _yes.stamp(entry, verdict, verdict["_pr"], verdict["_head"])
+            if why or late:   # late: the stamp IS on the card, the writer refused after the post (operator check)
+                raise _YesRefused(why or late)
         elif action in ("handled", "comment_why_waits"):   # receipt (+ the why-waits comment); card stays in review
             if status != "review":
                 raise RuntimeError(f"{action} on a {status} card")
@@ -1733,8 +1710,7 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
                                    tid, payload["comment_failed"])
             kb._append_event(conn, tid, RECEIPT_KIND, payload)  # noqa: SLF001 -- the one event writer
         if action != "comment_why_waits":
-            extra = f"; {_yes.comment_line(action, verdict)}" if action == "approve" or (
-                action == "complete" and entry.get("row") in _yes.COMPLETE_ROWS) else ""
+            extra = f"; {_yes.comment_line(verdict)}" if action == "approve" else ""
             kb.add_comment(conn, tid, AUTHOR,
                            f"{MARKER} {action}: {summary} (delegation {entry['delegation_id']}{extra})")
 
@@ -2020,12 +1996,11 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
                         "summary": summary, "surface": True, **finding}
             if getattr(task, "status", None) != "blocked":
                 return {"ok": False, "action": action, "reason": "state moved", "summary": summary}
-        if action == "complete" and live.get("row") in _yes.COMPLETE_ROWS:
-            why = _yes.complete_refusal(live, verdict, kb, conn)
-            if why:
-                return _yes_surface(live, action, why, summary, finding)
         if action == "approve":
-            why, verdict["_pr"], verdict["_head"] = _yes.approve_refusal(live, verdict)
+            try:   # t_671c1ea1 (send-back P5): an exception in the guard is a surface, never an escape
+                why, verdict["_pr"], verdict["_head"] = _yes.approve_refusal(live, verdict)
+            except Exception as exc:   # noqa: BLE001
+                why = f"approve guard failed: {type(exc).__name__}: {exc}"
             if why:
                 return _yes_surface(live, action, why, summary, finding)
         if action in ("redispatch", "retry"):
@@ -2045,6 +2020,8 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
             return _yes_surface(live, action, str(exc), summary, finding)
         except Exception as exc:
             state.update_claim(key, state=STATE_RUNNING)
+            if action == "approve":   # t_671c1ea1 (send-back P5): a failed yes path is a surface, never the attempt
+                return _yes_surface(live, action, f"write failed: {type(exc).__name__}: {exc}", summary, finding)
             return {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary}
     finally:
         conn.close()
