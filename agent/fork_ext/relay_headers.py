@@ -88,6 +88,62 @@ def _pool_lane_src(agent, aux_task=None) -> str:
 # t_ee99d1cd: so are its a/d f/s harness-matrix faces (hermes-home#2173).
 _POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf"})
 
+# t_f2d7a918 (Ace 2026-12-07: alr and alx send the same): a pinned face of those relays
+# (claude-alx-N, claude-alxf-N, any future face) dials the SAME relay origin as its pooled
+# face, with ``x-hermes-pin-sub`` (hermes-home _pin_factory l_relay_face). Membership is
+# therefore the request's relay origin, read from the registry entries of the pooled names
+# above; a direct seat proxy (claude-apx-N, its own box) never shares one.
+_AFFINITY_ORIGIN_TTL_S = 60.0
+_affinity_origins_cache: "tuple[float, frozenset[str]] | None" = None
+
+
+def _provider_base_url(name):
+    from hermes_cli.auth import PROVIDER_REGISTRY
+
+    cfg = PROVIDER_REGISTRY.get(name)
+    return getattr(cfg, "inference_base_url", None) if cfg is not None else None
+
+
+def reset_affinity_relay_origins() -> None:
+    global _affinity_origins_cache
+    _affinity_origins_cache = None
+
+
+def _affinity_relay_origins() -> frozenset:
+    """Origins (scheme://host:port) of the relays the pooled affinity lanes dial."""
+    global _affinity_origins_cache
+    import time
+
+    now = time.monotonic()
+    cached = _affinity_origins_cache
+    if cached is not None and now - cached[0] < _AFFINITY_ORIGIN_TTL_S:
+        return cached[1]
+    origins = set()
+    for name in sorted(_POOL_AFFINITY_PROVIDERS):
+        try:
+            url = _provider_base_url(name)
+        except Exception:
+            url = None
+        origin = _relay_origin(url) if isinstance(url, str) and url.strip() else ""
+        if origin:
+            origins.add(origin)
+    out = frozenset(origins)
+    _affinity_origins_cache = (now, out)
+    return out
+
+
+def _on_affinity_relay(agent) -> bool:
+    """True when the request goes to a relay a pooled affinity lane uses (pooled or pinned)."""
+    provider = getattr(agent, "provider", "")
+    provider = provider.strip().lower() if isinstance(provider, str) else ""
+    if provider in _POOL_AFFINITY_PROVIDERS:
+        return True
+    url = getattr(agent, "_anthropic_base_url", None) or getattr(agent, "base_url", None)
+    if not isinstance(url, str) or not url.strip():
+        return False
+    origin = _relay_origin(url)
+    return bool(origin) and origin in _affinity_relay_origins()
+
 
 # Pool relays that speak the error-class-v2 contract (fallback spec 2026-09-25
 # D2 / Phase 1b). Both lanes: the affinity helper above is apr-only, but the
@@ -395,7 +451,7 @@ def stamp_correlation_headers(agent, api_kwargs):
         eh.pop(ROUTE_ID_HEADER, None)
     if _LANE_SRC_PROVIDER_RE.fullmatch(provider):
         eh[LANE_SRC_HEADER] = _pool_lane_src(agent)
-    elif provider not in _POOL_AFFINITY_PROVIDERS:
+    elif not _on_affinity_relay(agent):
         eh.pop(LANE_SRC_HEADER, None)
     if eh or "extra_headers" in api_kwargs:
         api_kwargs["extra_headers"] = eh
@@ -540,7 +596,8 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
 
     ``agent.last_served_by`` / ``agent.last_served_at`` feed a fork child's
     first-request pin. Non-pool lanes and absent/invalid seats leave both
-    fields untouched (the last known seat stays the parent's truth).
+    fields untouched (the last known seat stays the parent's truth). Pooled names only:
+    the seat feeds a fork's one-shot pin, which a pinned relay face never sends (t_f2d7a918).
     """
     if provider not in _POOL_AFFINITY_PROVIDERS or not isinstance(headers, dict):
         return
@@ -613,6 +670,8 @@ def consume_first_request_headers(agent) -> dict:
     if not pending:
         return {}
     agent._first_request_extra_headers = None
+    # Pooled names only, never the relay-origin rule (t_f2d7a918): a pinned relay face
+    # carries its own standing x-hermes-pin-sub, which a fork's one-shot pin must not override.
     if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS:
         return {}
     agent._fork_pin_sent = bool(pending.get(POOL_PIN_SUB_HEADER))
@@ -631,7 +690,9 @@ def _pool_affinity_headers(agent, aux_task=None) -> dict:
         NOT the HERMES_SESSION_ID ContextVar which could go stale across the httpx
         worker-thread boundary → cross-conversation key bleed).
       * POOL-SCOPED — only stamped for ``claude-apr`` (the api-proxy pool, api_mode
-        ``anthropic_messages``; the legacy ``claude-app`` alias was retired 2026-07-08), so they are never sent to a direct Anthropic endpoint
+        ``anthropic_messages``; the legacy ``claude-app`` alias was retired 2026-07-08) and its
+        a-family faces, plus any pinned face dialing one of their relays (t_f2d7a918,
+        :func:`_on_affinity_relay`), so they are never sent to a direct Anthropic endpoint
         or any third party. The relay strips them before dispatching upstream (routing
         metadata on a loopback hop, no egress, no telemetry — satisfies the
         no-outbound-attribution rubric).
@@ -646,8 +707,7 @@ def _pool_affinity_headers(agent, aux_task=None) -> dict:
     ``aux_task`` (when this is called from the auxiliary-client path) drives the lane
     criticality split; a main turn passes ``aux_task=None``.
     """
-    provider = (getattr(agent, "provider", "") or "").strip().lower()
-    if provider not in _POOL_AFFINITY_PROVIDERS:
+    if not _on_affinity_relay(agent):
         return {}
     sid = getattr(agent, "session_id", None)
     out = {}
