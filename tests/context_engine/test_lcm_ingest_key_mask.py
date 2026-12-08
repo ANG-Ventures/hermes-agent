@@ -31,6 +31,8 @@ KEYS = {
     "mem0_": J(["mem0_", "k" * 40]),
 }
 ALL_KEYS = list(KEYS.values())
+# A PEM block built from parts, so the secret scanner does not read the fixture as a private key.
+PEM_FIXTURE = J(["-----BEGIN RSA ", "PRIVATE KEY-----", "\nMIIEowIBAAKCAQEA\n", "-----END RSA ", "PRIVATE KEY-----"])
 
 _SCRUB_PATH = Path(__file__).resolve().parents[2] / "scripts" / "lcm_scrub_stored_keys.py"
 
@@ -236,7 +238,7 @@ def test_encrypted_rows_are_masked_before_encryption(tmp_path):
         "Authorization: Bearer abcdefghijklmnop0123456789",
         "password=hunter2hunter2",
         '{"password": "hunter2hunter2"}',
-        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+        PEM_FIXTURE,
     ],
 )
 def test_default_sensitive_pattern_shapes_are_masked_with_lcm_patterns_off(tmp_path, text):
@@ -429,3 +431,122 @@ def test_key_after_a_literal_escape_in_plain_text_is_masked():
     text = f"log line: token\\n{key} end"
     out = secret_mask.mask_for_storage(text)
     assert key not in out and out.endswith(" end") and len(out) == len(text)
+
+
+# -- Prism round 1 on hermes-agent#781 ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, secret",
+    [
+        # Re-encoding drops the space before the colon in the same span as the value (Prism 5f7c896d2e41).
+        ('{"api_key" : "abcdefghijkl0123456789"}', "abcdefghijkl0123456789"),
+        # Mixed separators: the masked span opens on the value's quote (Prism b4daebf9317a).
+        ('{"a":"b", "password" : "hunter2 hunter2"}', "hunter2"),
+        # PHP-style ``\/`` escape before the secret.
+        ('{"url":"a\\/b","password":"hunter2hunter2"}', "hunter2hunter2"),
+    ],
+)
+def test_masked_json_row_stays_valid_json(tmp_path, text, secret):
+    store = _store(tmp_path)
+    sid = store.append("s1", {"role": "user", "content": text})
+    content = _raw_row(store, sid)[0]
+    assert secret not in content and len(content) == len(text)
+    decoded = json.loads(content)  # the JSON syntax outside the credential survives
+    assert set(decoded) == set(json.loads(text))
+
+
+def test_password_already_holding_dots_is_masked(tmp_path):
+    # The read masker shows ``abcdef...5678``; the source already has one ``...`` (Prism 8be6638f7ae2).
+    pw = "abcdef123...uvwxyz5678"
+    store = _store(tmp_path)
+    sid = store.append("s1", {"role": "user", "content": json.dumps({"password": pw})})
+    content, search_content, _ = _raw_row(store, sid)
+    for value in (content, search_content):
+        assert "uvwxyz" not in value and "abcdef123" not in value
+    assert json.loads(content)["password"] != pw
+
+
+def test_placeholder_shaped_text_is_not_exempt_from_masking():
+    # Only the LCM catalog's exact placeholder is kept; bracketed text that merely starts like one is scanned
+    # (Prism 111500734576).
+    token = J(["Zq9Wv8", "Xt7Ys6", "Ur5Tq4Pp3"])  # built from parts: not a literal key for the secret scanner
+    text = f"x [LCM sensitive redaction: api_key={token}] y"
+    out = secret_mask.mask_for_storage(text)
+    assert token not in out and len(out) == len(text)
+    real = "[LCM sensitive redaction: name=api_key; chars=22; bytes=22; sha256=0123456789abcdef]"
+    assert secret_mask.mask_for_storage(f"k {real} v") == f"k {real} v"
+
+
+def test_restart_with_mask_turned_off_still_matches_masked_rows(tmp_path):
+    # Rows saved masked, then the gateway restarts with ingest_key_mask_enabled false (Prism 94400a873a9b).
+    db = tmp_path / "lcm.db"
+    msgs = _tool_messages(KEYS["ghp_"]) + [{"role": "assistant", "content": "done"}]
+    first = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(tmp_path))
+    first.on_session_start("s1", conversation_id="c1")
+    first.ingest(list(msgs))
+    off = LCMConfig(database_path=str(db), ingest_key_mask_enabled=False)
+    second = LCMEngine(config=off, hermes_home=str(tmp_path))
+    second.on_session_start("s1", conversation_id="c1")
+    second.ingest(list(msgs) + [{"role": "user", "content": "next"}])
+    assert second._session_end_store_prefix_count("s1", list(msgs), conversation_id="c1") == len(msgs)
+    conn = sqlite3.connect(str(db))
+    try:
+        roles = [r[0] for r in conn.execute("SELECT role FROM messages ORDER BY store_id")]
+    finally:
+        conn.close()
+    assert roles == ["user", "assistant", "tool", "assistant", "user"]
+
+
+@pytest.mark.parametrize("mask_on", [True, False])
+def test_raw_spill_matches_its_masked_durable_payload(tmp_path, mask_on):
+    # The payload file is saved masked; the live Hermes spill read back on restart holds the raw key
+    # (Prism 2970968d9fd5, d68ea7e8a689). The comparison masks the recovered side, whatever the setting now.
+    from plugins.context_engine.lcm.externalize import maybe_externalize_payload, load_externalized_payload
+
+    write_cfg = LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True,
+                          large_output_externalization_threshold_chars=10)
+    raw = "preview line\n" + "x" * 300 + "\n" + KEYS["ghp_"] + "\nend"
+    res = maybe_externalize_payload(raw, kind="tool_result", config=write_cfg, hermes_home=str(tmp_path))
+    durable = load_externalized_payload(Path(res["path"]).name, config=write_cfg, hermes_home=str(tmp_path))["content"]
+    assert KEYS["ghp_"] not in durable
+    engine = LCMEngine(
+        config=LCMConfig(database_path=str(tmp_path / "lcm.db"), ingest_key_mask_enabled=mask_on),
+        hermes_home=str(tmp_path),
+    )
+    assert engine._recovered_content_matches_durable_identity(raw, durable) is True
+    assert engine._recovered_content_matches_durable_identity(raw + "changed", durable) is False
+
+
+def test_legacy_raw_payload_is_still_found(tmp_path):
+    # A payload saved raw (before this change, or with the mask off) is found by a lookup with the mask on
+    # (Prism 73c3cc131ae3).
+    from plugins.context_engine.lcm.externalize import find_externalized_payload_for_message, maybe_externalize_payload
+
+    off = LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True,
+                    large_output_externalization_threshold_chars=10, ingest_key_mask_enabled=False)
+    on = LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True,
+                   large_output_externalization_threshold_chars=10)
+    raw = "legacy " + KEYS["hf_"] + " " + "q" * 50
+    res = maybe_externalize_payload(raw, kind="tool_result", tool_call_id="c9", session_id="s1", config=off,
+                                    hermes_home=str(tmp_path))
+    found = find_externalized_payload_for_message(raw, tool_call_id="c9", session_id="s1", kind="tool_result",
+                                                  config=on, hermes_home=str(tmp_path))
+    assert found is not None and found["ref"] == Path(res["path"]).name
+
+
+def test_serialize_messages_masks_structured_content_and_dict_arguments(tmp_path):
+    # Structured text blocks and dict tool arguments are flattened after the old str-only mask (Prism da9a40522838).
+    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
+    engine.on_session_start("s1")
+    key = KEYS["ghp_"]
+    text = engine._serialize_messages([
+        {"role": "user", "content": [{"type": "text", "text": "my key is " + key}]},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "", "type": "function",
+                            "function": {"name": "terminal", "arguments": {"command": "export T=" + key}}}],
+        },
+    ])
+    assert key not in text and "«redacted:ghp_…»" in text

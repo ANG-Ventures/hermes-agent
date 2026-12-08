@@ -953,13 +953,18 @@ def find_externalized_payload_for_message(
 ) -> Dict[str, Any] | None:
     if not content:
         return None
-    content = _masked_for_storage(content, config)
     storage_dir = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
     if not storage_dir.exists() or not storage_dir.is_dir():
         return None
 
-    digest_prefix = _content_digest_prefix(content)
-    candidates = sorted(storage_dir.glob(f"*_{digest_prefix}_*.json"))
+    # A payload is saved masked (t_1481197e); one saved before that, or with the mask off, holds the raw text.
+    # Look up both forms whatever the setting is now (Prism 73c3cc131ae3).
+    forms = [mask_for_storage_safe(content)]
+    if forms[0] != content:
+        forms.append(content)
+    candidates = sorted({
+        path for form in forms for path in storage_dir.glob(f"*_{_content_digest_prefix(form)}_*.json")
+    })
     fallback_match = None
     for path in candidates:
         try:
@@ -973,7 +978,7 @@ def find_externalized_payload_for_message(
         payload_role = payload.get("role") or ""
         if role and payload_role and payload_role != role:
             continue
-        if payload.get("content") != content:
+        if payload.get("content") not in forms:
             continue
         summary = _externalized_summary(path, payload)
         payload_session_id = (payload.get("session_id") or "")

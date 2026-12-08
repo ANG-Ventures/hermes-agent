@@ -4173,8 +4173,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             parse_json_strings=False,
         )
         content = normalize_content_value(content)
-        if getattr(self._config, "ingest_key_mask_enabled", True) and content:
-            content = mask_for_storage_safe(content)  # the store saved it masked (t_1481197e)
+        if content:
+            # Both sides masked whatever the write setting: a row saved masked still matches its message after the
+            # setting is turned off, and a raw row matches too (masking is idempotent; Prism 94400a873a9b).
+            content = mask_for_storage_safe(content)
         return content
 
     def _session_end_prefix_compare_tool_calls(
@@ -4194,8 +4196,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         if tool_calls is None or tool_calls == [] or tool_calls == {}:
             tool_calls = None
-        elif getattr(self._config, "ingest_key_mask_enabled", True):
-            tool_calls = mask_tool_calls_for_storage(tool_calls)
+        else:
+            tool_calls = mask_tool_calls_for_storage(tool_calls)  # both sides, whatever the write setting
         return json.dumps(
             tool_calls,
             ensure_ascii=False,
@@ -5659,6 +5661,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         if recovered_identity_content == durable_content:
             return True
+        # The payload was saved with keys masked (t_1481197e): a raw live spill matches it once masked the same way,
+        # whatever the write setting is now (Prism 2970968d9fd5, d68ea7e8a689).
+        if isinstance(recovered_identity_content, str) and recovered_identity_content:
+            if mask_for_storage_safe(recovered_identity_content) == durable_content:
+                return True
         redaction_names = sorted(set(re.findall(r"\[LCM sensitive redaction: name=([^;\]]+)", durable_content)))
         if not redaction_names or bool(getattr(self._config, "sensitive_patterns_enabled", False)):
             return False
@@ -5672,7 +5679,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 parse_json_strings=False,
             )
         )
-        return compat_identity_content == durable_content
+        if compat_identity_content == durable_content:
+            return True
+        if not isinstance(compat_identity_content, str):
+            return False
+        return mask_for_storage_safe(compat_identity_content) == durable_content
 
     @staticmethod
     def _persisted_output_marker_replay_proof(content: str) -> tuple[str | None, bool]:
@@ -6845,6 +6856,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         parts = []
         matched_tool_ids = _matched_tool_call_ids(messages)
         mask_keys = getattr(self._config, "ingest_key_mask_enabled", True)
+
+        def mask_text_for_summary(text: str) -> str:
+            # Summaries are built from masked text (t_1481197e). Masked once the content is flattened to a string
+            # (structured blocks and dict arguments included; Prism da9a40522838) and before any truncation cut.
+            return mask_for_storage_safe(text) if mask_keys and text else text
+
         for msg in messages:
             role = msg.get("role", "unknown")
             content = redact_sensitive_value(
@@ -6852,8 +6869,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._config,
                 parse_json_strings=False,
             )
-            if mask_keys and isinstance(content, str):
-                content = mask_for_storage_safe(content)  # summaries are built from masked text (t_1481197e)
             if role == "tool":
                 tool_id = str(msg.get("tool_call_id") or "").strip()
                 externalized = maybe_externalize_tool_output(
@@ -6866,13 +6881,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 if externalized:
                     content = externalized["placeholder"]
                 else:
-                    content = sanitize_pre_compaction_content(content)
+                    content = mask_text_for_summary(sanitize_pre_compaction_content(content))
                     if len(content) > 3000:
                         content = content[:2000] + "\n...[truncated]...\n" + content[-800:]
                 parts.append(f"[TOOL RESULT {tool_id}]: {content}")
                 continue
 
-            content = sanitize_pre_compaction_content(content)
+            content = mask_text_for_summary(sanitize_pre_compaction_content(content))
 
             if role == "assistant":
                 tool_calls = msg.get("tool_calls", [])
@@ -6898,9 +6913,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                                 self._config,
                                 parse_json_strings=True,
                             )
-                            if mask_keys and isinstance(args, str):
-                                args = mask_for_storage_safe(args)
-                            args = sanitize_pre_compaction_tool_arguments(args)
+                            args = mask_text_for_summary(sanitize_pre_compaction_tool_arguments(args))
                             if len(args) > 500:
                                 args = args[:400] + "..."
                             tc_parts.append(f"  {name}({args})")

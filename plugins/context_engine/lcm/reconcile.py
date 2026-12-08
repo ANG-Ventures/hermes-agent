@@ -287,11 +287,11 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"]
-        if getattr(self._config, "ingest_key_mask_enabled", True):
-            # The store masks keys before saving (t_1481197e): mask the replayed message the same way, so it still
-            # matches its own row. Idempotent on a stored row.
-            content = mask_for_storage_safe(content) if isinstance(content, str) else content
-            tool_calls = mask_tool_calls_for_storage(tool_calls)
+        # The store masks keys before saving (t_1481197e): mask the replayed message the same way, so it still
+        # matches its own row. Idempotent on a stored row, and done whatever the write setting is now, so a row saved
+        # masked still matches after the setting is turned off (Prism 94400a873a9b).
+        content = mask_for_storage_safe(content) if isinstance(content, str) else content
+        tool_calls = mask_tool_calls_for_storage(tool_calls)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         return (
             role,

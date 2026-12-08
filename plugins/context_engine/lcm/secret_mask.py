@@ -286,14 +286,54 @@ def _after_escape(text: str, at: int) -> bool:
     return run % 2 == 1
 
 
+_UNICODE_ESCAPE_ANY_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _format_norm(text: str) -> str:
+    """``text`` without the differences re-encoding a JSON leaf makes: whitespace, ``\\/``, ``\\uXXXX``."""
+    text = _UNICODE_ESCAPE_ANY_RE.sub(lambda m: chr(int(m.group(1), 16)), text.replace("\\/", "/"))
+    return "".join(text.split())
+
+
 def _is_mask_span(src: str, repl: str) -> bool:
-    return any(repl.count(m) > src.count(m) for m in _MASK_MARKS)
+    """A span the redactor masked: its replacement carries a mask mark and differs from the source beyond the
+    formatting re-encoding changes. Not a mark count: a password that already holds ``...`` keeps one ``...`` in
+    its display mask (Prism 8be6638f7ae2)."""
+    return any(m in repl for m in _MASK_MARKS) and _format_norm(src) != _format_norm(repl)
+
+
+# Structure the write never overwrites inside a masked span: JSON punctuation and quotes. A span can hold a
+# re-encoding change next to the secret (``"k" : "v"`` read back as ``"k": "v"``); overwriting the whole span would
+# erase the colon or the value's opening quote and store broken JSON (Prism 5f7c896d2e41, b4daebf9317a).
+# A backslash escape stays with the run it sits in, so ``\\"`` is never split.
+_SECRET_RUN_RE = re.compile(r"(?:\\.|[^\"',:{}\[\]\\])+", re.S)
+
+
+def _mask_runs(text: str) -> str:
+    """Each run between structural chars masked as a same-length label; the structure and a run's edge whitespace
+    stay at their offsets."""
+
+    def repl(m: re.Match[str]) -> str:
+        run = m.group(0)
+        body = run.strip()
+        if not body:
+            return run
+        lead = len(run) - len(run.lstrip())
+        return run[:lead] + fixed_width_mask(body) + run[lead + len(body):]
+
+    return _SECRET_RUN_RE.sub(repl, text)
 
 
 # A label mask_for_storage (or the scrub script) already wrote: kept as is, so masking a stored row again is a no-op
 # (reconcile compares a stored row with the same message replayed raw, both masked).
 # The opt-in LCM catalog's placeholder (lcm.sensitive_patterns_enabled) counts as a label too: kept, never re-masked.
-_LABEL = r"(?:«redacted(?::[^«»\s]{1,40}…|-secret|-vault-secret)»|\[LCM sensitive redaction: [^\[\]\n]{1,200}\])"
+# Only its exact shape (ingest_protection._sensitive_placeholder); any other text in brackets is scanned like the
+# rest of the row (Prism 111500734576).
+_LABEL = (
+    r"(?:«redacted(?::[^«»\s]{1,40}…|-secret|-vault-secret)»"
+    r"|\[LCM sensitive redaction: name=[A-Za-z0-9_.:/?-]{1,120}; chars=\d{1,12}; bytes=\d{1,12}"
+    r"(?:; sha256=[0-9a-f]{16})?\])"
+)
 _STORED_LABEL_RE = re.compile(_LABEL + r"\**")
 _STORED_KEEP_RE = re.compile(r"(?:" + _LABEL + r"|\*)*")
 
@@ -325,7 +365,7 @@ def mask_for_storage(text: str, mask: Callable[[str], str] | None = None) -> str
         if _STORED_KEEP_RE.fullmatch(orig, cut):
             out.append(orig)  # nothing but labels (or padding) past the kept text: already masked
         else:
-            out.append(orig[:cut] + fixed_width_mask(orig[cut:]))
+            out.append(orig[:cut] + _mask_runs(orig[cut:]))
     stored = "".join(out)
     # Safety net: the alignment can resync on a repeated run of tokens and leave a masked key outside every span
     # (a Studio tool_calls row of escaped test fixtures, t_1481197e). The redactor's own prefix patterns catch any
