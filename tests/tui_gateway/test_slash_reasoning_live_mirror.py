@@ -64,3 +64,13 @@ def test_unknown_value_is_reported_once_by_the_worker_not_again_here(live):
     session, _ = live
     assert server._mirror_slash_side_effects("sid-eff", session, "/reasoning foo") == ""
     assert session["agent"].reasoning_config == {"enabled": True, "effort": "medium"}
+
+
+# Red if: the mirror routes display words through _set_reasoning again (Prism e24bffbb7760 on #761).
+@pytest.mark.parametrize("command", ["/reasoning full --session", "/reasoning show", "/reasoning hide"])
+def test_display_words_are_left_to_the_worker(live, monkeypatch, command):
+    session, writes = live
+    calls = []
+    monkeypatch.setattr(server, "_set_reasoning", lambda *a, **k: calls.append(a) or {})
+    assert server._mirror_slash_side_effects("sid-eff", session, command) == ""
+    assert calls == [] and writes == []

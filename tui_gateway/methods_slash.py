@@ -336,17 +336,20 @@ def _mirror_reasoning(sid: str, session: dict, agent, arg: str) -> str:
     # Same scope-flag rule as the CLI's ``_split_scope_flags`` (the slash worker runs that one): lowercase,
     # ``--global`` persists, ``--session`` is an explicit no-op. Missing it made ``/reasoning high --session``
     # look unknown here while the worker reported it applied.
-    words = (arg or "").strip().lower().split()
+    from hermes_constants import REASONING_EFFORT_SYNONYMS, VALID_REASONING_EFFORTS
+
+    words = (arg or "").lower().split()
     is_global = "--global" in words
     value = " ".join(w for w in words if w not in ("--global", "--session"))
-    if not value:
+    # Effort levels only. Display words (show/hide/full/clamp/...) are fully handled by the slash worker; routing
+    # them through _set_reasoning also rewrote display.sections.thinking (Prism e24bffbb7760 on #761). An unknown
+    # value is reported by the worker, once.
+    if REASONING_EFFORT_SYNONYMS.get(value, value) not in (*VALID_REASONING_EFFORTS, "none"):
         return ""
     params = {"session_id": sid, "scope": "global" if is_global else ""}
     reply = _set_reasoning(None, params, "reasoning", value, session) or {}
     error = reply.get("error") if isinstance(reply, dict) else None
-    if not error or error.get("code") == 4002:  # 4002 = unknown value: the worker already said so, once
-        return ""
-    return f"reasoning not applied to the live session: {error.get('message', error)}"
+    return f"reasoning not applied to the live session: {error.get('message', error)}" if error else ""
 
 
 _SLASH_MIRRORS = {
