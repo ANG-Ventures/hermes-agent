@@ -14,11 +14,13 @@ Flood controls, all deterministic:
   1. prefilter: the pass only runs on turns that contain an identifier-shaped token (no id in the
      turn => no event can pass rule 2, so the LLM call would be wasted);
   2. id guard: an event survives only if at least one of its `ids` occurs in the turn as a whole
-     token with the same spelling (case aside); the turn's own spelling is stored. Other ids are
+     token with the same spelling (case aside); the turn's own spelling is stored (an exact-case
+     occurrence first). Other ids are
      dropped (no invented, shortened or re-qualified identifiers);
   3. cap: at most `max_events_per_turn` events per turn;
   4. `outcome` is held to the prompt's enum (anything else becomes `other`) and every written
-     model-controlled field (content, ids, outcome, occurred) goes through the secret scrubber.
+     model-controlled field (content, ids, outcome, occurred) goes through the secret scrubber
+     plus an http(s) user:password@ URL check.
 
 Files: `<dest>/<date>/<turn_id>.experience.md`, a name the world lane (`<turn_id>.md`) never uses;
 a lane whose roots overlap the world lane's roots is refused at build time. The default staging
@@ -56,12 +58,16 @@ ID_RE = re.compile(
     r"|\b(?:PR|pr|pull|issue)[ /#:-]{0,2}\d{1,12}\b"                 # PR 123, PR #7, pull/12
     r"|\b(?:run|build|job)[ /#:-]{0,2}\d{2,12}\b"                    # run 4471, build 12
     r"|\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b"          # git SHAs (hex, mixed)
+    r"|(?i:\b(?:commit|sha)[ :#]{1,2}[0-9a-f]{7,40}\b)"              # commit 1234567, SHA ABCDEF0
     r"|\bv?\d+\.\d+\.\d+(?:[-+.][\w.]+)?\b"                          # versions 1.2.3
 )
 # Characters that continue an identifier token. A match of an id must not be glued to one of these
 # on either side ("#132" is not in "#1320", "repo#5" is not in "owner/repo#5"). A trailing "." is
 # allowed when it ends a sentence (not followed by a word character); ":" and "," never glue.
 _TOKEN_CH = re.compile(r"[\w#/@.\-]")
+# An http(s) URL carrying a password in its userinfo (user:pass@host). capture_scrub only checks
+# userinfo for database schemes, so the experience lane (which keeps URLs verbatim) checks this too.
+_URL_PASSWORD_RE = re.compile(r"https?://[^\s/@:]+:[^\s/@]+@", re.IGNORECASE)
 
 
 def has_identifier(text: str) -> bool:
@@ -77,20 +83,18 @@ def source_spelling(ident: str, source: str) -> Optional[str]:
     source = source or ""
     if not ident:
         return None
-    for m in re.finditer(re.escape(ident), source, flags=re.IGNORECASE):
-        a, b = m.start(), m.end()
-        if a > 0 and _TOKEN_CH.match(source[a - 1]):
-            continue
-        if b < len(source) and _TOKEN_CH.match(source[b]):
-            nxt = source[b + 1] if b + 1 < len(source) else ""
-            if not (source[b] == "." and not re.match(r"\w", nxt)):
+    # An exact-case whole-token match wins over an earlier case-variant (BuildA vs builda).
+    for flags in (0, re.IGNORECASE):
+        for m in re.finditer(re.escape(ident), source, flags=flags):
+            a, b = m.start(), m.end()
+            if a > 0 and _TOKEN_CH.match(source[a - 1]):
                 continue
-        return m.group(0)
+            if b < len(source) and _TOKEN_CH.match(source[b]):
+                nxt = source[b + 1] if b + 1 < len(source) else ""
+                if not (source[b] == "." and not re.match(r"\w", nxt)):
+                    continue
+            return m.group(0)
     return None
-
-
-def id_in_source(ident: str, source: str) -> bool:
-    return source_spelling(ident, source) is not None
 
 
 def staging_dir_for_home(home: Any) -> str:
@@ -141,7 +145,8 @@ def ground_events(cands: Iterable[Dict[str, Any]], source: str, *,
         conf = c.get("confidence")
         conf = float(conf) if isinstance(conf, (int, float)) and not isinstance(conf, bool) else None
         written = [content, outcome, *ids] + ([occurred] if occurred else [])
-        if is_secret and any(is_secret(v) for v in written):
+        if any(_URL_PASSWORD_RE.search(v) for v in written) or (
+                is_secret and any(is_secret(v) for v in written)):
             out["dropped_secret"] += 1
             continue
         if len(kept) >= max_events:
@@ -191,8 +196,7 @@ class ExperienceLane:
 
     def __init__(self, *, prompt: str, staging_dir: Optional[str] = None,
                  brain_dir: str = DEFAULT_BRAIN_DIR, staging_mode: bool = True,
-                 max_events_per_turn: int = DEFAULT_MAX_EVENTS, prefilter: bool = True,
-                 home: Optional[str] = None):
+                 max_events_per_turn: int = DEFAULT_MAX_EVENTS, home: Optional[str] = None):
         self.prompt = prompt
         if staging_dir is None:  # default: under the owning profile's HERMES_HOME
             if home is None:
@@ -203,10 +207,6 @@ class ExperienceLane:
         self.brain_dir = os.path.expanduser(brain_dir)
         self.staging_mode = bool(staging_mode)
         self.max_events = max(1, int(max_events_per_turn))
-        self.prefilter = bool(prefilter)
-        self.stats = {"turns_seen": 0, "turns_prefiltered": 0, "turns_extracted": 0,
-                      "events_staged": 0, "events_dropped_no_id": 0, "events_dropped_secret": 0,
-                      "events_dropped_cap": 0, "extract_errors": 0}
 
     @property
     def dest_dir(self) -> str:

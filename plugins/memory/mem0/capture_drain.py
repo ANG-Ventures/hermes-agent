@@ -132,7 +132,7 @@ class CaptureDrainWorker:
         conclude_exists_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
         turn_rows_allowed: Any = True,           # bool, or a zero-arg callable read per lease
         target: Optional[str] = None,            # mem0 host this worker writes to (None = any)
-        # profile -> (experience lane | None, status); None = capture_router.experience_lane_for_profile
+        # home -> (experience lane | None, unresolved); None = capture_router.experience_lane_for_home
         experience_lane_fn: Optional[Callable[[Optional[str]], Any]] = None,
     ):
         self._q = queue
@@ -180,7 +180,7 @@ class CaptureDrainWorker:
         self._stop = threading.Event()
         # observability counters (read by the digest). scrub_dead = a secret MAY be live in the store.
         self.stats = {"drained": 0, "dead": 0, "retried": 0, "reaped": 0, "scrubbed": 0, "scrub_dead": 0,
-                      # rows whose queuing profile's config could not be read: experience lane skipped
+                      # rows whose queuing home's config could not be read: experience lane skipped
                       "experience_unresolved": 0}
 
     def _leasable_kinds(self) -> Optional[tuple]:
@@ -520,16 +520,13 @@ class CaptureDrainWorker:
             return
         try:
             session = payload.get("session_id") or "default"
-            lane = self._experience_lane(payload.get("profile"))
+            lane = self._experience_lane(payload.get("home"))
             res = self._router.route_turn(
                 payload.get("user", ""), payload.get("assistant", ""),
                 turn_id=key[:16], session=session, ts=payload.get("ts"),
                 profile=payload.get("profile"),
-                # The lane is the QUEUING profile's, from its own config, never a lane the router
-                # was built with. No lane anywhere => call unchanged.
-                **({"occurred_at": occurred_at, "experience_lane": lane}
-                   if lane is not None or getattr(self._router, "_experience", None) is not None
-                   else {}))
+                # The lane is the QUEUING home's, from its own config. No lane => call unchanged.
+                **({"occurred_at": occurred_at, "experience_lane": lane} if lane is not None else {}))
             if res.get("error"):
                 logger.warning("capture-router: turn %s routed with extract error: %s",
                                key[:16], res["error"])
@@ -538,21 +535,21 @@ class CaptureDrainWorker:
                            key[:16], e)
 
 
-    def _experience_lane(self, profile):
-        """This row's experience lane from its queuing profile's own config, or None (off, or
-        unresolved: fail closed and counted). Never raises."""
+    def _experience_lane(self, home):
+        """This row's experience lane from its queuing home's own config (the home stamped on the
+        row at enqueue), or None (off, or unresolved: fail closed and counted). Never raises."""
         fn = self._experience_lane_fn
         try:
             if fn is None:
                 try:
-                    from .capture_router import experience_lane_for_profile as fn
+                    from .capture_router import experience_lane_for_home as fn
                 except ImportError:
-                    from capture_router import experience_lane_for_profile as fn  # type: ignore
-            lane, status = fn(profile)
+                    from capture_router import experience_lane_for_home as fn  # type: ignore
+            lane, unresolved = fn(home)
         except Exception as e:
-            logger.debug("capture-router: experience lane lookup failed: %s", e)
-            lane, status = None, "unresolved"
-        if status == "unresolved":
+            logger.debug("capture-router: experience lane lookup failed: %s", type(e).__name__)
+            lane, unresolved = None, True
+        if unresolved:
             self.stats["experience_unresolved"] += 1
             return None
         return lane

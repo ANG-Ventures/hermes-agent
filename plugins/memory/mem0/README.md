@@ -83,11 +83,13 @@ Every candidate goes through the same salience path; there is no correction-spec
 the PR/commit/card/run ids involved, the outcome, the turn's date), which the salience gate drops by design.
 Events never go to mem0: they are written as markdown with `type: experience`, the ids verbatim and the turn's
 `occurred_at`, as `<date>/<turn_id>.experience.md` under `$HERMES_HOME/state/capture-experience-staged/` of the
-profile that queued the turn (`staging_mode: true`) or under `brain_dir` (default `~/gbrain/brain/experience`,
-which gbrain-nightly-sync must list as an import root). The drain reads each row's lane from the queuing
-profile's own mem0.json; a row whose profile config cannot be read skips the lane (`experience_unresolved`).
+home that queued the turn (`staging_mode: true`) or under `brain_dir` (default `~/gbrain/brain/experience`,
+which gbrain-nightly-sync must list as an import root). Each queued turn carries the HERMES_HOME it was queued
+from; the drain reads that home's own mem0.json, and a row whose home config cannot be read (or that names no
+home) skips the lane (`experience_unresolved`). The pass only runs on turns with an identifier-shaped token.
 A lane whose dirs overlap the world lane's is refused. An event is kept only if one of its ids occurs in the
-turn as a whole token; `outcome` outside the prompt's list becomes `other`. See `capture_experience.py`.
+turn as a whole token; `outcome` outside the prompt's list becomes `other`; an event carrying a secret or an
+http(s) `user:password@` URL is dropped. See `capture_experience.py`.
 
 ## OSS (Self-Hosted) Mode
 

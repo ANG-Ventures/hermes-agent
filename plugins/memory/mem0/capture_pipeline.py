@@ -198,17 +198,19 @@ class CapturePipeline:
         try:
             try:
                 from .capture_queue import idem_key
-                from .capture_router import active_profile_name
+                from .capture_router import active_home, active_profile_name
             except ImportError:
                 from capture_queue import idem_key
-                from capture_router import active_profile_name
+                from capture_router import active_home, active_profile_name
             key = idem_key(session_id, turn_ordinal, user_content, assistant_content,
                            host=self._target)
-            # Stamp the originating profile HERE, on the turn thread: the drain thread does not
-            # inherit the per-request home ContextVar, so it cannot resolve it later.
+            # Stamp the originating profile and home HERE, on the turn thread: the drain thread does
+            # not inherit the per-request home ContextVar, so it cannot resolve them later. The
+            # home (not the label) is what the experience lane reads its config from.
             enq = self._queue.enqueue(key, {"user": user_content, "assistant": assistant_content,
                                             "session_id": session_id,
-                                            "profile": active_profile_name()},
+                                            "profile": active_profile_name(),
+                                            "home": active_home()},
                                        target=self._target)
             # Start/restart the worker after every active enqueue. The worker
             # retires itself when the durable queue becomes empty; start() is
