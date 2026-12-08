@@ -1,34 +1,34 @@
 {
   "_doc": "Byte copies of hermes-home files (card t_29403e19). Never edit the copies; re-vendor and update this pin. tests/hermes_cli/test_fleet_placement_vendored.py checks each sha256 and fails once vendored_at is older than max_age_days. Fork-side differences live in __init__.py (the state root), never in a copy.",
   "source_repo": "ANG-Ventures/hermes-home",
-  "source_ref": "3e753cc6cdd6d31377efaeb498156438281dea8e",
+  "source_ref": "0bcd4ea02b9015858661f893c81600587d561c9c",
   "source_note": "Automated byte-equal five-file re-vendor from the named home main commit.",
   "vendored_at": "2026-12-08",
   "max_age_days": 21,
   "files": {
     "admission.py": {
       "source_path": "scripts/lib/admission.py",
-      "source_ref": "3e753cc6cdd6d31377efaeb498156438281dea8e",
-      "sha256": "4248d9093a4e56acb1a2865702896f413c012bef2b5f33651cbcb379b3c74661"
+      "source_ref": "0bcd4ea02b9015858661f893c81600587d561c9c",
+      "sha256": "62facd4f1f279c711a1f99698b41bb15c213c92fb23da85b03dff323c5f9b7e6"
     },
     "admission_demand.py": {
       "source_path": "scripts/lib/admission_demand.py",
-      "source_ref": "3e753cc6cdd6d31377efaeb498156438281dea8e",
+      "source_ref": "0bcd4ea02b9015858661f893c81600587d561c9c",
       "sha256": "241fafea7604fdf00619fc5747f618df72f66a83dc78a1a95cc684cc1d5471ea"
     },
     "alloc_client.py": {
       "source_path": "scripts/lib/alloc_client.py",
-      "source_ref": "3e753cc6cdd6d31377efaeb498156438281dea8e",
+      "source_ref": "0bcd4ea02b9015858661f893c81600587d561c9c",
       "sha256": "640a72f7ae2c98a88409dd62828af94b46009d194730a0e83cfe236cda214ffb"
     },
     "placement.py": {
       "source_path": "scripts/lib/placement.py",
-      "source_ref": "3e753cc6cdd6d31377efaeb498156438281dea8e",
+      "source_ref": "0bcd4ea02b9015858661f893c81600587d561c9c",
       "sha256": "63310a1d2e6cbd140a18d269b8a13c4cce4e7b04e992996268cb55532c381032"
     },
     "work_estimate.py": {
       "source_path": "scripts/lib/work_estimate.py",
-      "source_ref": "3e753cc6cdd6d31377efaeb498156438281dea8e",
+      "source_ref": "0bcd4ea02b9015858661f893c81600587d561c9c",
       "sha256": "a5db6c41912b37339b03a4b94b7c87ca7e78a5b30fa59780b02ef8fe9e1f9978"
     }
   }
