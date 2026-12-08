@@ -150,3 +150,43 @@ def test_lane_headers_stamped_in_affinity_for_pool_only():
     assert _pool_affinity_headers(_agent("claude-apr")).get("x-hermes-lane") == "interactive"
     assert "x-hermes-lane" not in _pool_affinity_headers(_agent("anthropic"))
     assert "x-hermes-lane" not in _pool_affinity_headers(_agent("openai-codex"))
+
+
+# --------------------------------------------------------------------------- #
+# Every platform key the gateway can hand AIAgent is classified (Prism P1
+# 31f697d6d5a3, t_b86e96e1): a live adapter missing from _INTERACTIVE_PLATFORMS sends
+# `background` on every turn, which on claude-btpr reaches the bridge's admission.
+# --------------------------------------------------------------------------- #
+
+
+def _gateway_platform_keys():
+    """Every key the gateway can pass as AIAgent(platform=...): the Platform enum plus the
+    bundled platform plugins (gateway/run_turn_runner.py maps Platform.LOCAL to "cli")."""
+    from gateway.config import Platform
+
+    bundled, _aliases = Platform._scan_bundled_plugin_platforms()
+    keys = {p.value for p in Platform} | set(bundled)
+    assert {"discord", "api_server", "homeassistant", "email"} <= keys   # the walk found the registry
+    return keys | {"cli"}
+
+
+def test_every_gateway_platform_key_is_classified():
+    from agent.fork_ext import relay_headers as rh
+
+    assert not (rh._INTERACTIVE_PLATFORMS & rh._NONINTERACTIVE_PLATFORMS)
+    unclassified = sorted(_gateway_platform_keys() - rh._INTERACTIVE_PLATFORMS - rh._NONINTERACTIVE_PLATFORMS)
+    assert not unclassified, (
+        f"platform keys in neither set: {unclassified}. Add each to _INTERACTIVE_PLATFORMS (a person "
+        "waits on the turn) or _NONINTERACTIVE_PLATFORMS in agent/fork_ext/relay_headers.py")
+
+
+def test_live_adapters_read_interactive():
+    for platform in ("api_server", "homeassistant", "mattermost", "bluebubbles", "feishu",
+                     "whatsapp_cloud", "weixin", "relay", "google_chat"):
+        assert _pool_lane(_agent(platform=platform)) == "interactive", platform
+        assert _pool_lane(_agent(platform=platform, delegate_depth=1)) == "background", platform
+
+
+def test_non_live_sources_stay_background():
+    for platform in ("cli", "local", "cron", "kanban", "subagent", "email", "a2a", "msgraph_webhook"):
+        assert _pool_lane(_agent(platform=platform)) == "background", platform

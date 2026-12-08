@@ -44,6 +44,22 @@ _INTERACTIVE_PLATFORMS = frozenset({
     "discord", "telegram", "slack", "whatsapp", "imessage", "signal", "sms",
     "messenger", "instagram", "matrix", "teams", "line", "wechat", "webhook",
     "tui", "desktop", "web", "api",
+    # t_b86e96e1 (Prism P1 31f697d6d5a3): gateway adapters a person chats through that were
+    # missing, so their live turns read `background`. Keys as gateway.config.Platform and
+    # the bundled plugins/platforms/ name them.
+    "api_server", "homeassistant", "mattermost", "whatsapp_cloud", "bluebubbles", "feishu",
+    "dingtalk", "wecom", "wecom_callback", "weixin", "qqbot", "yuanbao", "relay",
+    "google_chat", "irc", "simplex", "buzz", "photon", "raft", "ntfy",
+})
+
+# Sources no person waits on, kept explicit so every gateway platform key is in one of the
+# two sets (tests/agent/test_pool_affinity_header.py walks the registry). The lane
+# verdict does not read this set: anything outside _INTERACTIVE_PLATFORMS is background.
+# "cli" (and gateway Platform.LOCAL, which the turn runner passes as "cli") serves both an
+# interactive CLI and headless runs under one key; it stays background as on main.
+_NONINTERACTIVE_PLATFORMS = frozenset({
+    "cli", "local", "cron", "kanban", "subagent", "background_review", "curator", "gateway",
+    "tool", "email", "msgraph_webhook", "a2a",
 })
 
 
@@ -169,12 +185,11 @@ _LANE_EXCLUDED_PROVIDERS = frozenset({"claude-bpr"})
 
 
 def _on_lane_relay(agent) -> bool:
-    """True when the request goes to the dlr relay or the bpr tui face (pooled or pinned)."""
-    provider = _provider_of(agent)
-    if provider in _LANE_EXCLUDED_PROVIDERS:
+    """True when the request goes to the dlr relay or the bpr tui face (pooled or pinned).
+    Origin only, also for the pooled names (Prism P2 bd70d4665718): claude-btpr pointed at
+    another base URL gets nothing. The a-family keeps its name fast path as on main."""
+    if _provider_of(agent) in _LANE_EXCLUDED_PROVIDERS:
         return False
-    if provider in _POOL_LANE_PROVIDERS:
-        return True
     origin = _active_origin(agent)
     return bool(origin) and origin in _relay_origins_of(_POOL_LANE_PROVIDERS)
 

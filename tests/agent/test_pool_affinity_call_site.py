@@ -457,3 +457,17 @@ def test_dtlr_built_request_on_the_openai_wire_carries_lane(dl_relays, monkeypat
     assert eh.get(_LANE) == "interactive", eh
     assert eh.get(_LANE_SRC) == "platform=discord;delegate_depth=0;aux_task=-", eh
     assert _SESSION not in eh, eh
+
+
+@pytest.mark.parametrize("provider,url", [
+    ("claude-btpr", "http://100.110.132.0:18811/v1"),     # same name, another host's port
+    ("claude-btpr", "https://openrouter.ai/api/v1"),      # same name, vendor URL
+    ("claude-dtlr", "http://127.0.0.1:9999/v1"),
+    ("claude-bpr-tui", "http://10.0.0.7:3556/v1"),
+])
+def test_pooled_lane_name_off_its_relay_gets_no_lane(dl_relays, provider, url):
+    # Prism P2 bd70d4665718: a NEW lane name needs the relay origin as well as the name.
+    agent = _openai_agent(provider, url)
+    assert rh._pool_affinity_headers(agent) == {}
+    eh = _openai_wire(agent)
+    assert _LANE not in eh and _LANE_SRC not in eh and _SESSION not in eh, f"{provider} @ {url}: {eh}"
