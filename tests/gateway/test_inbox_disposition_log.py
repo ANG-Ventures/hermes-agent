@@ -163,7 +163,8 @@ async def test_behaviour_is_identical_with_the_lines_switched_off(rig, monkeypat
     runner._session_state(SK).turn.agent = agent
     without_lines = await _scenario((runner, adapter, agent, None, None, rig[5]))
     assert with_lines == without_lines
-    assert with_lines[0] and with_lines[1] == "8002" and len(with_lines[2]) == runner._BUSY_QUEUE_MAX_PENDING - 1
+    # The kanban wake does not take a person's slot (t_fae510f4): the overflow holds 31 people + the wake.
+    assert with_lines[0] and with_lines[1] == "8002" and len(with_lines[2]) == runner._BUSY_QUEUE_MAX_PENDING
 
 
 

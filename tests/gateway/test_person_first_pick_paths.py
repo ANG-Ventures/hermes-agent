@@ -745,7 +745,7 @@ async def test_fix4_a_failed_photo_at_the_cap_merges_into_a_leftover_steer(rig, 
     runner._queue_or_replace_pending_event(SK, _wake("w"))
     await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
     x = agent.steered[-1]
-    runner._BUSY_QUEUE_MAX_PENDING = 2          # X in the slot + W in the overflow: at the cap
+    runner._BUSY_QUEUE_MAX_PENDING = 1          # X in the slot is at the person cap (W is a wake: t_fae510f4)
     first, head = await _photo_during_first_turn(
         runner, adapter, mode, {"final_response": "ok", "pending_steer": x})
     assert first == "P1" and head.text.startswith(x)       # the photo met X in the slot

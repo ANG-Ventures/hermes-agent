@@ -131,6 +131,9 @@ async def test_refused_completion_logs_once_per_minute_with_a_count(monkeypatch,
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
     evt = {"type": "completion", "session_id": "proc_a", "session_key": KEY, "exit_code": 0, "output": "done"}
     caplog.set_level(logging.INFO, logger="gateway.run")
+    # t_fae510f4: a full wake budget folds a completion into the wake digest; this test needs a wake the
+    # digest cannot hold, so the fold is forced off.
+    monkeypatch.setattr(runner, "_fold_into_wake_digest", lambda *_a: False)
     results = []
     for _ in range(31):  # 60 simulated seconds of 2 s producer polls (t=0..60) with the queue at the cap
         results.append(await runner._deliver_completion_notification("[done]", evt))
@@ -176,7 +179,11 @@ def test_full_queue_of_watch_notifications_still_admits_a_wake_or_user_message(m
     runner._queue_or_replace_pending_event(KEY, event)
     assert event._gateway_accepted is True
     queued = _queued(runner, adapter)
-    assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING and queued[-1] is event
+    assert queued[-1] is event
+    if not internal:   # t_fae510f4: a person's message has its own budget; no watch notice is evicted
+        assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING + 1
+        return
+    assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING
     # The oldest OVERFLOW watch was evicted; the head slot is never evicted.
     assert [e.text for e in queued[:2]] == ["watch 0", "watch 2"]
 
@@ -195,9 +202,10 @@ def test_human_input_merged_into_a_head_watch_notice_is_never_evicted(monkeypatc
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
     late = _event("another user message", internal=False)
     runner._queue_or_replace_pending_event(KEY, late)
-    assert getattr(late, "_gateway_accepted", False) is False   # refused, not admitted by evicting the head
+    # t_fae510f4: admitted on the person's own budget, never by evicting the head.
+    assert late._gateway_accepted is True
     assert adapter._pending_messages[KEY] is head and "please also check the logs" in head.text
-    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_PENDING + 1
 
 
 @pytest.mark.parametrize("internal", [True, False], ids=["kanban-wake", "user-message"])
@@ -212,6 +220,9 @@ def test_an_unmerged_head_watch_notice_is_evicted_when_it_is_the_only_one(monkey
     runner._queue_or_replace_pending_event(KEY, late)
     assert late._gateway_accepted is True
     queued = _queued(runner, adapter)
+    if not internal:   # t_fae510f4: a person's message has its own budget; the watch notice stays
+        assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING + 1 and queued[-1] is late
+        return
     assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING
     assert [e.text for e in queued[:1]] == ["[kanban wake] t_0"] and queued[-1] is late
     assert not any(e.metadata.get(WATCH_NOTIFICATION_META) for e in queued)
@@ -228,13 +239,19 @@ def test_fold_keeps_the_newest_match_when_an_older_retry_sits_behind_it():
 
 
 def test_user_message_at_cap_with_no_watch_notification_is_still_dropped(monkeypatch, tmp_path):
+    """t_fae510f4: wakes no longer fill the person's slots, so a full wake budget admits the message;
+    the person's OWN cap still refuses."""
     runner, adapter, _ = _runner(monkeypatch, tmp_path)
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM):
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
+    for n in range(runner._BUSY_QUEUE_MAX_PENDING):
+        event = _event(f"hello {n}", internal=False)
+        runner._queue_or_replace_pending_event(KEY, event)
+        assert event._gateway_accepted is True
     event = _event("hello", internal=False)
     runner._queue_or_replace_pending_event(KEY, event)
     assert getattr(event, "_gateway_accepted", False) is False
-    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_SYSTEM + runner._BUSY_QUEUE_MAX_PENDING
 
 
 @pytest.mark.asyncio
