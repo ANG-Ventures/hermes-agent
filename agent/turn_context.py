@@ -613,6 +613,7 @@ def _bind_turn_identity(
     agent._persist_user_message_idx = None
     agent._persist_user_message_override = persist_user_message
     agent._persist_user_message_timestamp = persist_user_timestamp
+    agent._turn_user_at = None
     agent._persist_user_message_platform_id = persist_user_platform_id
     agent._blackbox_compaction = {"idle_compaction_fired": False}
     # Clear the route-change announce dedupe at the top of every turn.
@@ -1312,6 +1313,8 @@ def build_turn_context(
     append_message(messages, user_msg)
     current_turn_user_idx = len(messages) - 1
     agent._persist_user_message_idx = current_turn_user_idx
+    # A value, not an index: compaction may move or merge rows before the end-of-turn memory sync reads it.
+    agent._turn_user_at = user_msg.get("timestamp")
 
     agent._user_turn_count += 1
     # Copilot x-initiator: the first API call of this user turn is user-initiated;

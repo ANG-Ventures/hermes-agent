@@ -66,31 +66,19 @@ class TestSyncExternalMemoryForTurn:
         assert kwargs["turn_author"] == {"id": "bot:alpha", "name": "Alpha", "is_bot": True}
         assert kwargs["session_id"] == "test_session_001"
 
-    # --- The turn's own user message (mem0 capture_provenance) ----------
+    # --- Arrival time of the turn's own user message (mem0 capture_provenance) ----------
 
-    def test_persist_anchor_reaches_sync_all_as_turn_user_message(self):
+    def test_turn_user_at_reaches_sync_all(self):
         agent = _bare_agent()
-        turn_user = {"role": "user", "content": "What changed?", "message_uid": "u" * 32, "timestamp": 1.0}
-        # The LAST user message in the list is a later steer, not this turn's opener.
-        messages = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "a"},
-                    turn_user, {"role": "assistant", "content": "b"}, {"role": "user", "content": "steer"}]
-        agent._persist_user_message_idx = 2
+        agent._turn_user_at = 1796637600.0
         agent._sync_external_memory_for_turn(
             original_user_message="What changed?", final_response="Nothing.", interrupted=False,
-            messages=messages,
         )
-        assert agent._memory_manager.sync_all.call_args.kwargs["turn_user_message"] is turn_user
+        assert agent._memory_manager.sync_all.call_args.kwargs["turn_user_at"] == 1796637600.0
 
-    def test_no_valid_anchor_sends_no_turn_user_message(self):
-        for idx, messages in ((None, [{"role": "user", "content": "x"}]),      # bare agent: no anchor
-                              (5, [{"role": "user", "content": "x"}]),          # out of range
-                              (0, [{"role": "assistant", "content": "x"}]),     # not a user row
-                              (0, None)):                                       # no transcript
-            agent = _bare_agent()
-            if idx is not None:
-                agent._persist_user_message_idx = idx
-            agent._sync_external_memory_for_turn(
-                original_user_message="What changed?", final_response="Nothing.", interrupted=False,
-                messages=messages,
-            )
-            assert "turn_user_message" not in agent._memory_manager.sync_all.call_args.kwargs
+    def test_no_turn_user_at_sends_no_kwarg(self):
+        agent = _bare_agent()
+        agent._sync_external_memory_for_turn(
+            original_user_message="What changed?", final_response="Nothing.", interrupted=False,
+        )
+        assert "turn_user_at" not in agent._memory_manager.sync_all.call_args.kwargs

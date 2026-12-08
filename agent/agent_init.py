@@ -722,6 +722,8 @@ _STREAM_STATE: Dict[str, Any] = {
     "_persist_user_message_idx": None,
     "_persist_user_message_override": None,
     "_persist_user_message_timestamp": None,
+    # Arrival time of this turn's user message (its own timestamp), read by memory sync (mem0 capture_provenance).
+    "_turn_user_at": None,
     # Image-to-text fallbacks cached per payload/URL so one tool loop doesn't re-run vision.
     "_anthropic_image_fallback_cache": dict,
 }

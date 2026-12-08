@@ -32,12 +32,10 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-# Provenance metadata on auto-captured facts (capture_provenance switch). The sibling source-turn
-# reader keys on these exact names: source_session_id + source_message_id (the session store's
-# messages.session_id / messages.message_uid of the user message that opened the turn; the uid is
-# kept across compaction copies and restore), source_turn_at (ISO-8601 UTC, that message's own
-# timestamp) and source_turn_at_defaulted (True when it had none and sync time was used).
-PROVENANCE_KEYS = ("source_session_id", "source_message_id", "source_turn_at", "source_turn_at_defaulted")
+# Provenance metadata on auto-captured facts (capture_provenance switch): source_session_id (the
+# agent session of the turn), source_turn_at (ISO-8601 UTC, when the turn's own user message arrived)
+# and source_turn_at_defaulted (True when that time was unknown and sync time was used).
+PROVENANCE_KEYS = ("source_session_id", "source_turn_at", "source_turn_at_defaulted")
 
 try:
     from .window import drain_paused as _drain_paused
@@ -399,8 +397,8 @@ class CaptureDrainWorker:
         kwargs = dict(self._write_filters)
         md = dict(kwargs.get("metadata") or {})
         md["capture_idem"] = key
-        # capture_provenance (default off): the turn's session, user message id and arrival
-        # time, stamped at enqueue. A row enqueued with the switch off has no "provenance" key, so
+        # capture_provenance (default off): the turn's session and arrival time,
+        # stamped at enqueue. A row enqueued with the switch off has no "provenance" key, so
         # its metadata is byte-identical to before. Only the known keys pass, never stray payload.
         prov = payload.get("provenance")
         if isinstance(prov, dict):

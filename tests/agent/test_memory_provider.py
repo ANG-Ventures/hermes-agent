@@ -305,23 +305,22 @@ class TestMemoryManager:
         assert messages_only.synced_turns == [("user", "assistant", "s1", None), ("user", "assistant", "", None)]
         assert author_aware.synced_turns == [("user", "assistant", author), ("user", "assistant", None)]
 
-    def test_sync_all_forwards_turn_user_message_only_to_providers_that_accept_it(self):
-        class TurnMessageMemoryProvider(FakeMemoryProvider):
-            def sync_turn(self, user_content, assistant_content, *, session_id="", turn_user_message=None):
-                self.synced_turns.append((user_content, assistant_content, turn_user_message))
+    def test_sync_all_forwards_turn_user_at_only_to_providers_that_accept_it(self):
+        class ArrivalAwareMemoryProvider(FakeMemoryProvider):
+            def sync_turn(self, user_content, assistant_content, *, session_id="", turn_user_at=None):
+                self.synced_turns.append((user_content, assistant_content, turn_user_at))
 
-        turn_user = {"role": "user", "content": "user", "message_uid": "u" * 32}
         legacy = FakeMemoryProvider("legacy")
-        aware = TurnMessageMemoryProvider("aware")
+        aware = ArrivalAwareMemoryProvider("aware")
         for p in (legacy, aware):
             mgr = MemoryManager()
             mgr.add_provider(p)
-            mgr.sync_all("user", "assistant", session_id="s1", turn_user_message=turn_user)
+            mgr.sync_all("user", "assistant", session_id="s1", turn_user_at=1796637600.0)
             mgr.sync_all("user", "assistant", session_id="s1")
             mgr.flush_pending(timeout=5)
 
         assert legacy.synced_turns == [("user", "assistant")] * 2
-        assert aware.synced_turns == [("user", "assistant", turn_user), ("user", "assistant", None)]
+        assert aware.synced_turns == [("user", "assistant", 1796637600.0), ("user", "assistant", None)]
 
 
     # -- Tool routing -------------------------------------------------------

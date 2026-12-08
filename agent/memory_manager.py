@@ -621,20 +621,19 @@ class MemoryManager:
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[List[Dict[str, Any]]] = None,
                  turn_author: Optional[Dict[str, Any]] = None,
-                 turn_user_message: Optional[Dict[str, Any]] = None) -> None:
+                 turn_user_at: Optional[float] = None) -> None:
         """Sync a completed turn to all providers on the background worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
         open after the user saw the response. The single worker also serializes writes (turn N before N+1).
-        ``turn_author`` and ``turn_user_message`` (the persisted user message that opened this turn) reach
-        only providers whose ``sync_turn`` accepts them.
+        ``turn_author`` and ``turn_user_at`` (when this turn's user message arrived) reach only providers whose
+        ``sync_turn`` accepts them.
         """
         providers = list(self._providers)
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content:
             return
-        optional_kwargs = {"messages": messages, "turn_author": turn_author,
-                           "turn_user_message": turn_user_message}
+        optional_kwargs = {"messages": messages, "turn_author": turn_author, "turn_user_at": turn_user_at}
 
         def _sync(provider: MemoryProvider) -> None:
             kwargs: Dict[str, Any] = {"session_id": session_id}
