@@ -971,6 +971,10 @@ class LCMConfig:
     embedding_content_policy: str = "conversational"
     ollama_base_url: str = "http://localhost:11434"
     embedding_query_timeout_s: float = 3.0
+    # t_35f51cdc (default 0 = off, the tool schema and results are unchanged): > 0 exposes lcm_grep's
+    # match="any" in its schema and gives each cross-session match="any" message hit a `window` of this many
+    # characters (the hit and its session neighbours). lcm.grep_agent_window_chars / LCM_GREP_AGENT_WINDOW_CHARS.
+    grep_agent_window_chars: int = 0
     # Dedicated deadline for lcm_recall. It fans out three sequential arms (FTS +
     # summary KNN + chunk KNN) plus fusion, hydration, and an optional rerank, so
     # it needs more headroom than lcm_grep's single-arm query deadline above
@@ -1239,6 +1243,11 @@ class LCMConfig:
         if raw_ignore_messages is not None:
             c.ignore_message_patterns = _parse_pattern_list(raw_ignore_messages)
             c.ignore_message_patterns_source = "env"
+
+        c.grep_agent_window_chars = _int(
+            "LCM_GREP_AGENT_WINDOW_CHARS",
+            _hermes_lcm_int("grep_agent_window_chars", c.grep_agent_window_chars),
+        )
 
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings

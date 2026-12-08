@@ -65,8 +65,11 @@ def _render(hits: list, *, max_hits: int, max_chars: int) -> str:
             when = datetime.fromtimestamp(float(hit.get("timestamp") or 0), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         except (TypeError, ValueError, OverflowError, OSError):
             when = "unknown time"
-        snippet = " ".join(str(hit.get("snippet") or "").split())
-        line = f"- [{when}] {hit.get('role') or '?'}: {snippet} (lcm_expand(store_id={hit.get('store_id')}))"
+        if hit.get("window"):  # lcm_grep's wider hit text (window_chars > 0): the session around the hit
+            line = f"- [{when}] (lcm_expand(store_id={hit.get('store_id')}))\n{hit['window']}"
+        else:
+            snippet = " ".join(str(hit.get("snippet") or "").split())
+            line = f"- [{when}] {hit.get('role') or '?'}: {snippet} (lcm_expand(store_id={hit.get('store_id')}))"
         if used + 1 + len(line) > max_chars:
             break
         lines.append(line)
@@ -86,11 +89,13 @@ def _search_block(agent: Any, query: str, cfg: Dict[str, Any], deadline: float) 
     max_hits = max(1, int(cfg.get("max_hits", _DEFAULT_MAX_HITS)))
     max_chars = max(200, int(cfg.get("max_chars", _DEFAULT_MAX_CHARS)))
     session_id = str(getattr(agent, "session_id", "") or "")
+    window_chars = max(0, int(cfg.get("window_chars", 0) or 0))
     try:
         # The store drops this session's rows before LIMIT, so they cannot take the budget.
-        payload = search(
-            words, limit=max_hits, timeout_s=max(0.0, deadline - time.monotonic()), exclude_session_id=session_id,
-        )
+        kwargs: Dict[str, Any] = {"exclude_session_id": session_id}
+        if window_chars:
+            kwargs["window_chars"] = window_chars
+        payload = search(words, limit=max_hits, timeout_s=max(0.0, deadline - time.monotonic()), **kwargs)
     except Exception as exc:
         logger.debug("session history recall search failed: %s", exc)
         return "error", ""

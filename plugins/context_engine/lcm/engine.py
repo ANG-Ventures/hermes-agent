@@ -95,6 +95,7 @@ from .schemas import (
     LCM_EXPAND_QUERY,
     LCM_GREP,
     LCM_INSPECT,
+    lcm_grep_schema_with_match_any,
     LCM_LOAD_SESSION,
     LCM_COMPUTE,
     LCM_COMPILE_EVIDENCE,
@@ -4864,10 +4865,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # every API call). The re-vendor's job was the compaction gate, not tool
         # surface. handle_tool_call may still dispatch more (advertising fewer
         # than are dispatched is the safe direction); plugin.yaml matches these.
+        grep = LCM_GREP
+        if int(getattr(self._config, "grep_agent_window_chars", 0) or 0) > 0:  # t_35f51cdc, default off
+            grep = lcm_grep_schema_with_match_any(LCM_GREP)
         return [
             {"type": "function", "function": schema}
             for schema in (
-                LCM_GREP,
+                grep,
                 LCM_LOAD_SESSION,
                 LCM_DESCRIBE,
                 LCM_EXPAND,
@@ -4912,19 +4916,25 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "lcm_doctor": lcm_tools.lcm_doctor,
         }
         handler = handlers.get(name)
+        window_chars = int(getattr(self._config, "grep_agent_window_chars", 0) or 0)
+        if name == "lcm_grep" and window_chars > 0 and isinstance(args, dict):  # t_35f51cdc, default off
+            args = {**args, "hit_window_chars": window_chars}
         if handler:
             return handler(args, engine=self)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
     def search_history(
-        self, query: str, *, limit: int, timeout_s: float, exclude_session_id: str = "",
+        self, query: str, *, limit: int, timeout_s: float, exclude_session_id: str = "", window_chars: int = 0,
     ) -> Dict[str, Any]:
         """``lcm_grep`` full_text, ``match="any"``, over every session of this engine's store except
         ``exclude_session_id`` (dropped before LIMIT), on read-only connections under a hard deadline: the tool's
-        own search. Used by the turn-start session-history recall leg (``agent/session_history_recall.py``)."""
+        own search. Used by the turn-start session-history recall leg (``agent/session_history_recall.py``).
+        ``window_chars`` > 0 adds each hit's ``window`` (lcm_grep ``hit_window_chars``)."""
         args: Dict[str, Any] = {"query": query, "session_scope": "all", "match": "any", "limit": int(limit)}
         if exclude_session_id:
             args["exclude_session_id"] = exclude_session_id
+        if window_chars:
+            args["hit_window_chars"] = int(window_chars)
         return lcm_tools._lcm_grep_full_text_with_deadline(
             args,
             engine=self,

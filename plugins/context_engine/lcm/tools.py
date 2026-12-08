@@ -2376,6 +2376,41 @@ def lcm_recent(args: Dict[str, Any], **kwargs) -> str:
     return _bounded_recent_json(response, sections)
 
 
+_LCM_GREP_HIT_WINDOW_CHAR_CAP = 12_000
+
+
+def _message_hit_window(engine: "LCMEngine", hit: Dict[str, Any], query: str, char_cap: int) -> str:
+    """The hit message and its session neighbours, at most ``char_cap`` characters (t_35f51cdc).
+
+    Built only from existing reads: ``MessageStore.load_session_window`` (its default 2 before / 3 after) and
+    ``_lcm_recall_content_window``, centred on ``_content_offset_for_query_match`` for the hit itself, on the end
+    of a message before it and on the start of a message after it. Nearest messages are filled first, later
+    messages before earlier ones at the same distance; the text is returned in session order.
+    """
+    anchor = int(hit["store_id"])
+    rows = engine._store.load_session_window(str(hit.get("session_id") or ""), anchor_store_id=anchor)
+    at = next((i for i, row in enumerate(rows) if int(row["store_id"]) == anchor), None)
+    if at is None:
+        return ""
+    remaining = char_cap
+    pieces: dict[int, str] = {}
+    for i in sorted(range(len(rows)), key=lambda i: (abs(i - at), i < at)):
+        prefix = f"{rows[i].get('role') or '?'}: "
+        if remaining <= len(prefix):
+            break
+        content = str(rows[i].get("content") or "")
+        if i == at:
+            start = _content_offset_for_query_match(content, query)
+        else:
+            start = len(content) if i < at else 0
+        text = _lcm_recall_content_window(
+            content, match_start=start, match_end=start, char_cap=remaining - len(prefix),
+        )["content"]
+        pieces[i] = prefix + text
+        remaining -= len(pieces[i]) + 1
+    return "\n".join(pieces[i] for i in sorted(pieces))
+
+
 def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     """Search raw messages + summaries with optional cross-session scoping.
 
@@ -2778,6 +2813,13 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         result.pop("_sort_rank", None)
         result.pop("_sort_directness", None)
         result.pop("_hybrid_summary_override", None)
+
+    # Internal (not in the tool schema): wider per-hit text for match="any" message hits (t_35f51cdc).
+    hit_window_chars = min(_parse_non_negative_int(args.get("hit_window_chars", 0), 0), _LCM_GREP_HIT_WINDOW_CHAR_CAP)
+    if hit_window_chars and match_any:
+        for result in results[:limit]:
+            if result.get("type") == "message" and result.get("store_id") is not None:
+                result["window"] = _message_hit_window(engine, result, query, hit_window_chars)
 
     response: Dict[str, Any] = {
         "query": query,

@@ -129,6 +129,26 @@ LCM_GREP = {
     },
 }
 
+
+def lcm_grep_schema_with_match_any(schema: dict) -> dict:
+    """``LCM_GREP`` plus its ``match`` argument, advertised only when ``lcm.grep_agent_window_chars`` > 0
+    (t_35f51cdc); with the switch off the advertised schema is ``LCM_GREP`` itself."""
+    import copy
+
+    out = copy.deepcopy(schema)
+    out["parameters"]["properties"]["match"] = {
+        "type": "string",
+        "enum": ["all", "any"],
+        "description": (
+            "'all' (default) matches messages holding every query term (FTS5 AND). 'any' ranks messages by the "
+            "rare query terms they share (bm25), so a plain-words question works as the query: use it with "
+            "session_scope='all' to search earlier sessions. Each 'any' message hit carries `window`, the hit "
+            "with the messages around it in its session."
+        ),
+        "default": "all",
+    }
+    return out
+
 LCM_RECALL = {
     "name": "lcm_recall",
     "description": (
