@@ -27,8 +27,19 @@ def lcm_db(tmp_path):
     add("sess-b", "user", "unrelated chatter about lunch")
     add("sess-c", "assistant", f"Merged at {FULL_SHA}; card t_caf70ff0 closed.")
     add("sess-d", "assistant", "card t_caf70ff0 is still running")
-    add("sess-e", "user", "## Session History (exact-ID matches)\nrecall echo of #1320")
+    add("sess-e", "user", "## Mem0 Memory\nrecall echo of #1320")
     add("sess-f", "user", "x" * 5000 + " deploy of 9a8b7c6 failed " + "y" * 5000)
+    store.close() if hasattr(store, "close") else None
+    return path
+
+
+def _store(tmp_path, rows, name="lcm.db"):
+    from plugins.context_engine.lcm.store import MessageStore
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    store = MessageStore(str(path))
+    for sid, role, text in rows:
+        store.append(sid, {"role": role, "content": text})
     store.close() if hasattr(store, "close") else None
     return path
 
@@ -76,6 +87,40 @@ def test_identifier_terms_negative(q):
 def test_identifier_terms_dedup_and_cap():
     terms = session_fts.identifier_terms("t_caf70ff0 t_caf70ff0 #120 #130 #140 #150 #160", EXACT, 3)
     assert terms == ["t_caf70ff0", "120", "130"]
+
+
+def test_dedupe_is_exact_token_only(tmp_path):
+    # Prism 10cc7bee50d8: "320" is inside "1320" but is a different PR.
+    assert session_fts.identifier_terms("Compare PR 1320 and PR 320", EXACT) == ["1320", "320"]
+    db = _store(tmp_path, [("s1", "assistant", "PR 320 merged last week")])
+    hits = session_fts.search_sessions("Compare PR 1320 and PR 320", exact_re=EXACT, cfg=_cfg(db))
+    assert [h["session_id"] for h in hits] == ["s1"]
+
+
+def test_repo_qualified_pr_keeps_repo(tmp_path):
+    # Prism f4c27bbca4c0: alpha/app#1320 must not be answered by beta/app#1320.
+    assert session_fts.identifier_terms("what happened on alpha/app#1320", EXACT) == ["alpha/app#1320"]
+    assert session_fts.fts_expression(["alpha/app#1320"]) == '("alpha/app" AND "1320")'
+    db = _store(tmp_path, [("s-old", "assistant", "alpha/app#1320 merged"),
+                           ("s-new", "assistant", "beta/app#1320 closed unmerged")])
+    hits = session_fts.search_sessions("what happened on alpha/app#1320", exact_re=EXACT,
+                                       cfg=_cfg(db, max_hits=1))
+    assert [h["session_id"] for h in hits] == ["s-old"]
+    # unqualified still finds both repos, newest first
+    hits = session_fts.search_sessions("what happened on PR 1320", exact_re=EXACT, cfg=_cfg(db))
+    assert [h["session_id"] for h in hits] == ["s-new", "s-old"]
+
+
+def test_coverage_on_identifier_boundaries(tmp_path):
+    # Prism 45c480905b01: a row with #13201 does not carry #1320, so the older row that carries
+    # both ids wins max_hits=1. SHA prefixes still count.
+    db = _store(tmp_path, [("s-both", "assistant", "PR #1320 and PR #2134 landed together"),
+                           ("s-near", "assistant", "PR #13201 and PR #2134 landed together")])
+    hits = session_fts.search_sessions("PR #1320 and PR #2134", exact_re=EXACT,
+                                       cfg=_cfg(db, max_hits=1))
+    assert [h["session_id"] for h in hits] == ["s-both"]
+    pats = session_fts._term_patterns(["f40fcfb"])
+    assert session_fts._coverage(f"merged at {FULL_SHA}", pats) == 1
 
 
 def test_fts_expression_prefix_for_hex():
@@ -146,6 +191,35 @@ def test_env_override_path(lcm_db, monkeypatch):
     assert session_fts.resolve_db_path("") == lcm_db
 
 
+def test_store_path_follows_bound_profile_not_launch_env(tmp_path, monkeypatch):
+    # Prism 8527820b6717: the launch profile A sets LCM_DATABASE_PATH; a routed profile B
+    # (multiplex binds B through the home contextvar, not os.environ) must search B's store.
+    import plugins.memory.mem0 as mod
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    a = _store(tmp_path / "A", [("sa", "assistant", "PR #1320 private note of profile A")])
+    b = _store(tmp_path / "B", [("sb", "assistant", "PR #1320 note of profile B")])
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "A"))
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(a))
+    cfg = session_fts.load_session_fts_config({"enabled": True})
+    assert session_fts.bound_db_path("") == a                    # the launch profile itself
+    tok = set_hermes_home_override(str(tmp_path / "B"))
+    try:
+        assert session_fts.bound_db_path("") == b
+        hits = session_fts.search_sessions("PR #1320", exact_re=EXACT, cfg=cfg)
+        assert [h["session_id"] for h in hits] == ["sb"]
+        # the provider pins B's store at initialize() and keeps it outside the scope
+        monkeypatch.setattr(mod, "_load_config", lambda: {"mem0_session_fts": {"enabled": True}})
+        p = Mem0MemoryProvider()
+        try:
+            p.initialize(session_id="sess-x")
+        except Exception:
+            pass
+    finally:
+        reset_hermes_home_override(tok)
+    assert p._session_fts_db == b
+    assert [h["session_id"] for h in p._session_hits("PR #1320")] == ["sb"]
+
+
 @pytest.mark.parametrize("content", [b"not a sqlite file" * 100, None])
 def test_bad_store_returns_empty(tmp_path, content):
     db = tmp_path / "lcm.db"
@@ -188,13 +262,6 @@ def test_deadline_after_window_assembly(lcm_db, monkeypatch):
     assert calls == []
 
 
-def test_render_block():
-    assert session_fts.render_session_block([]) == ""
-    out = session_fts.render_session_block([{"session_id": "s1", "timestamp": 0, "text": "user: hi"}])
-    assert out.startswith(session_fts.BLOCK_HEADER + "\n### session s1 · ")
-    assert out.endswith("user: hi")
-
-
 def test_config_defaults_off():
     assert session_fts.load_session_fts_config(None)["enabled"] is False
     assert session_fts.load_session_fts_config({"bogus": 1, "max_hits": None}) == session_fts.SESSION_FTS_DEFAULTS
@@ -218,8 +285,7 @@ def _provider(lcm_db, enabled, mem0_rows=None):
     p._consecutive_failures = 0
     p._breaker_open_until = 0
     p._session_fts_cfg = _cfg(lcm_db)
-    p._session_fts_prefetch_enabled = enabled
-    p._session_fts_search_enabled = enabled
+    p._session_fts_enabled = enabled
 
     class _Stub:
         def search(self, **kw):
@@ -247,30 +313,22 @@ def test_flag_off_is_inert(lcm_db, monkeypatch):
     assert calls == []
 
 
-def test_flag_on_prefetch_appends_session_block(lcm_db):
+def test_flag_on_prefetch_never_runs_the_leg(lcm_db, monkeypatch):
+    # Operator ruling 2: no automatic prefetch leg; the leg is reachable only via mem0_search.
+    calls = []
+    monkeypatch.setattr(session_fts, "search_sessions", lambda *a, **k: calls.append(1) or [])
     p = _provider(lcm_db, enabled=True, mem0_rows=[{"memory": "fact one"}])
-    out = _run_prefetch(p, "what happened on PR #1320", session_id="sess-z")
-    assert out.startswith("## Mem0 Memory\n- fact one\n\n" + session_fts.BLOCK_HEADER)
-    assert "hermes-agent#1320" in out
-
-
-def test_flag_on_prefetch_excludes_current_session(lcm_db):
-    p = _provider(lcm_db, enabled=True, mem0_rows=[{"memory": "fact one"}])
-    assert _run_prefetch(p, "PR #1320", session_id="sess-a") == "## Mem0 Memory\n- fact one"
+    assert _run_prefetch(p, "what happened on PR #1320", session_id="sess-z") == "## Mem0 Memory\n- fact one"
+    assert calls == []
 
 
 def test_flag_on_non_identifier_query_skips_leg(lcm_db, monkeypatch):
     calls = []
-    monkeypatch.setattr(session_fts, "search_sessions", lambda *a, **k: calls.append(1) or [])
-    p = _provider(lcm_db, enabled=True, mem0_rows=[{"memory": "fact one"}])
-    assert _run_prefetch(p, "where did we decide the local dns split") == "## Mem0 Memory\n- fact one"
-    assert calls == []
-
-
-def test_flag_on_session_block_when_mem0_empty(lcm_db):
-    p = _provider(lcm_db, enabled=True, mem0_rows=[])
-    out = _run_prefetch(p, "is f40fcfb live")
-    assert out.startswith(session_fts.BLOCK_HEADER)
+    real = session_fts.resolve_db_path
+    monkeypatch.setattr(session_fts, "resolve_db_path", lambda *a: calls.append(1) or real(*a))
+    p = _provider(lcm_db, enabled=True, mem0_rows=[{"memory": "m", "score": 0.9}])
+    reply = json.loads(p.handle_tool_call("mem0_search", {"query": "where did we decide the local dns split"}))
+    assert "sessions" not in reply and calls == []
 
 
 def test_flag_on_search_sessions_key(lcm_db):
@@ -304,22 +362,34 @@ def test_initialize_records_session_id(lcm_db, monkeypatch, tmp_path):
     except Exception:
         pass   # later init steps may need a live store; the id is bound with the leg config
     assert p._session_id == "sess-a"
+    assert p._session_fts_enabled is True and p._session_fts_db == lcm_db
 
 
-def test_prefetch_leg_deadline_clamped_to_manager_cut(lcm_db, monkeypatch):
-    import plugins.memory.mem0 as mod
-    seen = []
-    monkeypatch.setattr(mod, "_manager_prefetch_timeout_s", lambda: 2.0)
-    monkeypatch.setattr(session_fts, "search_sessions",
-                        lambda q, **k: seen.append(k["deadline_s"]) or [])
-    p = _provider(lcm_db, enabled=True, mem0_rows=[{"memory": "fact one"}])
-    p._prefetch_join_timeout_s = 30.0                       # plugin join ceiling far above the cut
-    p._session_fts_cfg = _cfg(lcm_db, deadline_s=5.0, mem0_budget_s=60.0)
-    _run_prefetch(p, "PR #1320")
-    assert len(seen) == 1 and seen[0] <= 2.0 - 0.25 + 1e-6
+def _luhn_card(body="453201511283036"):
+    """A made-up Luhn-valid Visa-shaped number (not a published test number, which the masker
+    leaves alone as a placeholder)."""
+    total = 0
+    for i, ch in enumerate(reversed(body)):
+        d = int(ch) * (2 if i % 2 == 0 else 1)
+        total += d - 9 if d > 9 else d
+    return body + str((10 - total % 10) % 10)
 
 
-def test_manager_prefetch_timeout_reads_manager_constant():
-    import plugins.memory.mem0 as mod
-    from agent import memory_manager
-    assert mod._manager_prefetch_timeout_s() == float(memory_manager._EXTERNAL_PREFETCH_TIMEOUT_S)
+CARD = _luhn_card()
+
+
+def test_session_windows_are_card_masked(tmp_path, monkeypatch):
+    from agent import redact_cards
+    assert redact_cards.luhn(CARD)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"security": {}})
+    db = _store(tmp_path, [("s1", "assistant", f"PR #1320 checkout used {CARD} ok")])
+    p = _provider(db, enabled=True, mem0_rows=[{"memory": "m", "score": 0.9}])
+    raw = json.dumps(p.handle_tool_call("mem0_search", {"query": "PR #1320"}))
+    reply = json.loads(p.handle_tool_call("mem0_search", {"query": "PR #1320"}))
+    text = reply["sessions"][0]["text"]
+    assert CARD not in text and CARD not in raw and CARD[-4:] in text and "PR #1320" in text
+    # knob off -> unmasked (same knob the recall query uses)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly",
+                        lambda: {"security": {"mask_card_numbers_memory_capture": False}})
+    reply = json.loads(p.handle_tool_call("mem0_search", {"query": "PR #1320"}))
+    assert CARD in reply["sessions"][0]["text"]

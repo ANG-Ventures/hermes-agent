@@ -47,15 +47,6 @@ from .rerank_guard import (
 
 logger = logging.getLogger(__name__)
 
-
-def _manager_prefetch_timeout_s() -> float:
-    """The memory manager's external prefetch cut (agent/memory_manager.py); 8.0 if unreadable."""
-    try:
-        from agent.memory_manager import _EXTERNAL_PREFETCH_TIMEOUT_S
-        return float(_EXTERNAL_PREFETCH_TIMEOUT_S)
-    except Exception:
-        return 8.0
-
 # G1/G2 winner: R@1 +0.2192, R@5 +0.0890, exact McNemar p=2.09e-05;
 # added p95 429.574ms under the sha-frozen 8647.167ms blocking budget.
 _RERANK_DEFAULT_DEADLINE_MS = 8647.166891023517
@@ -605,7 +596,6 @@ class Mem0MemoryProvider(MemoryProvider):
         self._capture = "auto"
         self._prefetch_result = ""
         self._prefetch_docs = ""
-        self._prefetch_sessions = ""
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread = None
         self._prefetch_executor: Optional[ThreadPoolExecutor] = None
@@ -624,12 +614,12 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_enabled = False
         self._gbrain_prefetch_enabled = False
         self._gbrain_search_enabled = False
-        # Session-history full-text leg state (default off; t_1d8d5081).
+        # Session-history full-text leg state (default off; t_1d8d5081). mem0_search only.
         self._session_fts_cfg = session_fts.load_session_fts_config(None)
-        self._session_fts_prefetch_enabled = False
-        self._session_fts_search_enabled = False
+        self._session_fts_enabled = False
+        self._session_fts_db = None   # pinned at initialize() under the bound profile
         # Current session, so mem0_search's session leg never returns the asker's own turns
-        # (prefetch gets it per call; tool calls carry no session id).
+        # (tool calls carry no session id).
         self._session_id = ""
         # Circuit breaker state
         self._consecutive_failures = 0
@@ -1340,18 +1330,17 @@ class Mem0MemoryProvider(MemoryProvider):
             self._gbrain_cfg.get("search_enabled", True)
         )
         # Session-history full-text leg (`mem0_session_fts` block, default OFF): an
-        # identifier-shaped query also searches the local LCM session store. Off ->
-        # every gate False and prefetch / mem0_search replies are byte-identical.
+        # identifier-shaped mem0_search query also searches the local LCM session store.
+        # Off -> mem0_search replies are byte-identical. No prefetch leg (operator ruling 2).
         self._session_fts_cfg = session_fts.load_session_fts_config(
             self._config.get("mem0_session_fts")
         )
-        _sf_on = self._truthy(self._session_fts_cfg.get("enabled", False))
-        self._session_fts_prefetch_enabled = _sf_on and self._truthy(
-            self._session_fts_cfg.get("prefetch_enabled", True)
-        )
-        self._session_fts_search_enabled = _sf_on and self._truthy(
-            self._session_fts_cfg.get("search_enabled", True)
-        )
+        self._session_fts_enabled = self._truthy(self._session_fts_cfg.get("enabled", False))
+        # The store path is resolved HERE, under the caller-bound profile scope (like
+        # _admin_key_path above), from that profile's home -- never from the launch profile's
+        # process env. One store per profile, single-owner fleet: see session_fts.bound_db_path.
+        self._session_fts_db = session_fts.bound_db_path(
+            str(self._session_fts_cfg.get("db_path") or ""))
         self._session_id = session_id or ""
         # W3-TEMPORAL (tau_m created_at window) — plugin-side, config-gated, reversible
         # (INV-4). Off by default so deploy is inert until the flag flips. When on,
@@ -1793,25 +1782,26 @@ class Mem0MemoryProvider(MemoryProvider):
         with self._prefetch_lock:
             result = self._prefetch_result
             docs_block = self._prefetch_docs
-            sessions_block = self._prefetch_sessions
             self._prefetch_result = ""
             self._prefetch_docs = ""
-            self._prefetch_sessions = ""
         # mem0 block is rendered EXACTLY as before (byte-identical when docs off, INV-6/AC1);
         # the document block is strictly additive and only joined when present (INV-3a/m2).
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
-        return gbrain_recall.join_blocks(
-            gbrain_recall.join_blocks(mem0_block, docs_block), sessions_block)
+        return gbrain_recall.join_blocks(mem0_block, docs_block)
 
-    def _session_hits(self, query: str, *, session_id: str = "",
-                      deadline_s: Optional[float] = None) -> list:
+    def _session_hits(self, query: str, *, session_id: str = "") -> list:
         """Session-history full-text leg (t_1d8d5081). [] for a non-identifier query, a host
-        with no session store, or any failure; never raises."""
+        with no session store, or any failure; never raises. Each window's text is card-masked
+        exactly as the recall query is (agent/turn_context.py), on a mask error dropped."""
         t0 = time.monotonic()
         try:
             hits = session_fts.search_sessions(
                 query, exact_re=self._EXACT_TOKEN_RE, cfg=self._session_fts_cfg,
-                exclude_session_id=session_id or "", deadline_s=deadline_s)
+                exclude_session_id=session_id or "", db_path=self._session_fts_db)
+            from agent.redact_cards import card_knob, mask_card_numbers
+            if hits and card_knob("mask_card_numbers_memory_capture"):
+                for h in hits:
+                    h["text"] = mask_card_numbers(h.get("text", ""))
         except Exception as e:  # belt-and-suspenders; search_sessions already swallows
             logger.debug("session_fts leg failed: %s", e)
             hits = []
@@ -1966,32 +1956,6 @@ class Mem0MemoryProvider(MemoryProvider):
                                     self._prefetch_docs = gb_block
             except Exception as e:
                 logger.debug("gbrain prefetch leg failed: %s", e)
-
-            # Session-history full-text leg (flag-gated, t_1d8d5081). Same budget rule as the
-            # gbrain leg: skipped when mem0 overran its budget, deadline capped by what is left
-            # of the join ceiling. Runs only for identifier-shaped queries (gate inside).
-            try:
-                if self._session_fts_prefetch_enabled:
-                    sf_cfg = self._session_fts_cfg
-                    sf_elapsed = time.monotonic() - t_start
-                    # Ceiling = the tighter of this plugin's join timeout and the memory
-                    # manager's external prefetch cut, so raising mem0_budget_s can never push
-                    # the mem0 block past the point where the manager drops it.
-                    sf_ceiling = min(float(self._prefetch_join_timeout_s),
-                                     _manager_prefetch_timeout_s())
-                    sf_remaining = sf_ceiling - sf_elapsed - 0.25
-                    sf_deadline = min(float(sf_cfg.get("deadline_s", 1.0)), sf_remaining)
-                    sf_block = ""
-                    if (sf_elapsed <= float(sf_cfg.get("mem0_budget_s", 6.0))
-                            and sf_deadline >= 0.1
-                            and session_fts.identifier_terms(run_query, self._EXACT_TOKEN_RE)):
-                        sf_block = session_fts.render_session_block(self._session_hits(
-                            run_query, session_id=session_id, deadline_s=sf_deadline))
-                    with self._prefetch_lock:
-                        if epoch == self._prefetch_epoch:
-                            self._prefetch_sessions = sf_block
-            except Exception as e:
-                logger.debug("session_fts prefetch leg failed: %s", e)
 
         def _run_latest(first_query: str, epoch: int):
             run_query = first_query
@@ -2345,7 +2309,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 sessions = [
                     {"session_id": h["session_id"], "timestamp": h["timestamp"], "text": h["text"]}
                     for h in self._session_hits(query, session_id=self._session_id)
-                ] if self._session_fts_search_enabled else []
+                ] if self._session_fts_enabled else []
                 if not results:
                     out = {"result": "No relevant memories found."}
                     if docs:

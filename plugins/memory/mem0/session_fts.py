@@ -6,15 +6,20 @@ keeps every message with an FTS5 index. When a recall query carries an identifie
 token, this leg looks that token up in the session store and returns the surrounding
 message windows, so recall can answer "what happened on PR 1320" without a second tool.
 
+It is reachable ONLY through the ``mem0_search`` tool result (additive ``sessions`` key), which
+the agent's tool-result masking covers; there is no automatic prefetch leg (operator ruling 2
+on PR #738: prefetch injects into the model-bound user message outside that masking).
+
 Design (DESIGN.md on card t_1d8d5081):
 - gate: the plugin's own exact-token detector (``Mem0MemoryProvider._EXACT_TOKEN_RE``)
-  plus PR/issue numbers, card ids and 7-char short SHAs, which it does not match;
+  plus PR/issue numbers, ``owner/repo#N``, card ids and 7-char short SHAs, which it does
+  not match;
 - query: quoted FTS5 phrases OR-joined (vault-memory ``fts_query``); hex ids as prefix
-  queries so a short SHA finds the full one;
+  queries so a short SHA finds the full one; ``owner/repo#N`` needs both repo and number;
 - candidates newest-first (Honcho ``grep_messages`` orders by created_at desc; FTS5
   ``ORDER BY rowid DESC`` streams, ``ORDER BY rank`` scores every match: 1 ms vs
   100-230 ms on the Studio's 3.6M-message store), re-ranked by how many distinct
-  identifiers a message carries;
+  identifiers a message carries, matched on identifier boundaries (SHAs as prefixes);
 - user/assistant rows only, and rows that are themselves recall blocks are skipped
   (Letta ``conversation_search`` drops tool rows and its own search calls);
 - each hit widened by neighbouring messages, overlapping windows in one session merged
@@ -40,11 +45,8 @@ logger = logging.getLogger(__name__)
 # merging this changes nothing live.
 SESSION_FTS_DEFAULTS: Dict[str, Any] = {
     "enabled": False,
-    "prefetch_enabled": True,     # sub-lanes, meaningful only when `enabled`
-    "search_enabled": True,
-    "db_path": "",                # "" -> $LCM_DATABASE_PATH, else <HERMES_HOME>/lcm.db
+    "db_path": "",                # "" -> the bound profile's <home>/lcm.db (see bound_db_path)
     "deadline_s": 1.0,            # whole leg, wall clock
-    "mem0_budget_s": 6.0,         # prefetch: skip the leg when the mem0 leg overran this
     "max_hits": 4,                # merged windows returned
     "candidate_pool": 60,         # newest FTS matches considered before re-ranking
     "context_messages": 1,        # neighbouring user/assistant messages each side
@@ -53,15 +55,15 @@ SESSION_FTS_DEFAULTS: Dict[str, Any] = {
     "max_terms": 6,
 }
 
-BLOCK_HEADER = "## Session History (exact-ID matches)"
 # Rows that are themselves recall output must not be found again (recursion guard).
-_RECALL_MARKERS = (BLOCK_HEADER, "## Mem0 Memory", "## Local Docs (gbrain)")
+_RECALL_MARKERS = ("## Mem0 Memory", "## Local Docs (gbrain)")
 
 # Identifier shapes the plugin's exact-token detector does not cover. A number counts only
 # after PR/pull/issue or `#` and only with 3+ digits: "run 10 times", "build 2026 failed"
 # and "#12" are ordinary numbers, not history lookups (operator ruling on PR #738).
 _EXTRA_ID_RE = re.compile(
-    r"(?:\b(?:pr|prs|pull|issue|issues)\s*#?\s*|(?<!&)#)(\d{3,7})\b"                 # PR 1320, #1320, o/r#1320
+    r"(?<![\w.-])([a-z0-9][\w.-]*/[\w.-]+#\d{3,7})\b"                                # owner/repo#1320, kept whole
+    r"|(?:\b(?:pr|prs|pull|issue|issues)\s*#?\s*|(?<!&)#)(\d{3,7})\b"               # PR 1320, #1320, repo#1320
     r"|\b(t_[0-9a-f]{8})\b"                                                          # kanban card id
     r"|\b((?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7})\b",                          # 7-char short SHA
     re.I,
@@ -74,6 +76,7 @@ _NOT_AN_ID_RE = re.compile(
     r"^(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[:.]\d{2}(?:[:.]\d{2})?|[a-z]+(?:-[a-z]+)+)$", re.I)
 _HEX_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 _PORT_RE = re.compile(r"^port\s+(\d{2,5})$", re.I)
+_QUALIFIED_RE = re.compile(r"^([\w.-]+/[\w.-]+)#(\d+)$")
 
 
 def load_session_fts_config(raw: Optional[dict]) -> Dict[str, Any]:
@@ -105,10 +108,8 @@ def identifier_terms(query: str, exact_re: Pattern[str], max_terms: int = 6) -> 
     for _, tok in sorted(found, key=lambda x: x[0]):
         tok = tok.strip().strip(".-_").replace('"', "")
         key = tok.lower()
+        # exact-token dedupe only: "PR 1320 and PR 320" keeps both
         if len(tok) < 2 or key in seen or _NOT_AN_ID_RE.match(tok):
-            continue
-        # a token contained in one already kept (t_1d8d5081 vs 1d8d5081) adds nothing
-        if any(key in s for s in seen):
             continue
         seen.add(key)
         out.append(tok)
@@ -118,28 +119,50 @@ def identifier_terms(query: str, exact_re: Pattern[str], max_terms: int = 6) -> 
 
 
 def fts_expression(terms: List[str]) -> str:
-    """FTS5 MATCH text: quoted phrases OR-joined; hex ids as prefix queries."""
+    """FTS5 MATCH text: quoted phrases OR-joined; hex ids as prefix queries; owner/repo#N
+    as repo phrase AND number, so the repo is not dropped."""
     parts = []
     for t in terms:
         t = t.replace('"', "")
         if not t:
             continue
-        parts.append(f'"{t}"*' if _HEX_RE.match(t) else f'"{t}"')
+        q = _QUALIFIED_RE.match(t)
+        if q:
+            parts.append(f'("{q.group(1)}" AND "{q.group(2)}")')
+        else:
+            parts.append(f'"{t}"*' if _HEX_RE.match(t) else f'"{t}"')
     return " OR ".join(parts)
 
 
-def resolve_db_path(configured: str = "") -> Optional[Path]:
-    """The LCM database this process would use, or None when there is none."""
-    raw = (configured or os.environ.get("LCM_DATABASE_PATH") or "").strip()
+def bound_db_path(configured: str = "") -> Optional[Path]:
+    """The LCM database of the profile bound to THIS call (no existence check).
+
+    Resolution: the profile's own `db_path` (from its mem0.json) -> the bound profile's
+    <home>/lcm.db. `$LCM_DATABASE_PATH` is the process (launch) profile's override, so it is
+    honoured only when no profile scope is bound: the multiplex runtime binds a routed profile
+    through a contextvar (set_hermes_home_override), not os.environ, and reading the env there
+    would search the launch profile's archive from another profile (Prism 8527820b6717).
+    Visibility: each profile's session store is its own file and the fleet is single-owner,
+    so every row of the bound profile's store is the caller's own history; there is no
+    per-user filter by design (Prism 3d65fd18a315)."""
+    raw = (configured or "").strip()
     if raw:
-        p = Path(os.path.expanduser(raw))
-    else:
-        try:
-            from hermes_constants import get_hermes_home
-            p = Path(get_hermes_home()) / "lcm.db"
-        except Exception:
-            return None
-    return p if p.is_file() else None
+        return Path(os.path.expanduser(raw))
+    try:
+        from hermes_constants import get_hermes_home, get_hermes_home_override
+        if get_hermes_home_override() is None:
+            env = (os.environ.get("LCM_DATABASE_PATH") or "").strip()
+            if env:
+                return Path(os.path.expanduser(env))
+        return Path(get_hermes_home()) / "lcm.db"
+    except Exception:
+        return None
+
+
+def resolve_db_path(configured: str = "") -> Optional[Path]:
+    """bound_db_path() when that file exists, else None."""
+    p = bound_db_path(configured)
+    return p if p is not None and p.is_file() else None
 
 
 def best_window(text: str, terms: List[str], size: int) -> str:
@@ -159,9 +182,28 @@ def best_window(text: str, terms: List[str], size: int) -> str:
     return ("…" if best else "") + text[best:best + size] + ("…" if best + size < len(text) else "")
 
 
-def _coverage(text: str, lows: List[str]) -> int:
-    low = (text or "").lower()
-    return sum(1 for t in lows if t in low)
+def _bounded(s: str, *, prefix: bool = False, repo: bool = False) -> Pattern[str]:
+    edge = r"[\w-]" if repo else r"[0-9a-z]"
+    return re.compile(rf"(?<!{edge})" + re.escape(s) + ("" if prefix else rf"(?!{edge})"), re.I)
+
+
+def _term_patterns(terms: List[str]) -> List[List[Pattern[str]]]:
+    """Per term, the patterns that must all match for a message to carry it: identifier
+    boundaries (#13201 does not carry 1320), hex ids as prefixes (a short SHA matches the full
+    one), owner/repo#N needs both the repo and the number."""
+    out = []
+    for t in terms:
+        q = _QUALIFIED_RE.match(t)
+        if q:
+            out.append([_bounded(q.group(1), repo=True), _bounded(q.group(2))])
+        else:
+            out.append([_bounded(t, prefix=bool(_HEX_RE.match(t)))])
+    return out
+
+
+def _coverage(text: str, pats: List[List[Pattern[str]]]) -> int:
+    text = text or ""
+    return sum(1 for ps in pats if all(p.search(text) for p in ps))
 
 
 def search_sessions(
@@ -171,14 +213,16 @@ def search_sessions(
     cfg: Dict[str, Any],
     exclude_session_id: str = "",
     deadline_s: Optional[float] = None,
+    db_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Run the leg. Returns [{session_id, timestamp, store_ids, terms, text}] newest-relevant
     first, or [] for a non-identifier query, a missing store, or any failure."""
     terms = identifier_terms(query, exact_re, int(cfg.get("max_terms", 6)))
     if not terms:
         return []
-    db = resolve_db_path(str(cfg.get("db_path") or ""))
-    if db is None:
+    # db_path: what the provider pinned under its bound profile at initialize()
+    db = Path(db_path) if db_path else resolve_db_path(str(cfg.get("db_path") or ""))
+    if db is None or not db.is_file():
         return []
     budget = float(deadline_s if deadline_s is not None else cfg.get("deadline_s", 1.0))
     deadline = time.monotonic() + max(0.05, budget)
@@ -197,14 +241,14 @@ def search_sessions(
         ).fetchall()
         if time.monotonic() > deadline:   # the progress handler only ticks every 1000 VM ops
             return []
-        lows = [t.lower() for t in terms]
+        pats = _term_patterns(terms)
         cands = []
         for sid_row, sess, _role, text, ts in rows:
             if not text or (exclude_session_id and sess == exclude_session_id):
                 continue
             if any(mk in text for mk in _RECALL_MARKERS):
                 continue
-            cov = _coverage(text, lows)
+            cov = _coverage(text, pats)
             if cov == 0:      # tokenizer matched a fragment the text does not spell as asked
                 continue
             cands.append((cov, sid_row, sess, ts))
@@ -267,18 +311,3 @@ def search_sessions(
                 conn.close()
             except Exception:
                 pass
-
-
-def render_session_block(hits: List[Dict[str, Any]]) -> str:
-    """Pure renderer: empty -> "" (no header)."""
-    if not hits:
-        return ""
-    lines = [BLOCK_HEADER]
-    for h in hits:
-        try:
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(h.get("timestamp") or 0)))
-        except (TypeError, ValueError, OverflowError):
-            when = "?"
-        lines.append(f"### session {h.get('session_id', '')} · {when}")
-        lines.append(h.get("text", ""))
-    return "\n".join(lines)

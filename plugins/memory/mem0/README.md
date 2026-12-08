@@ -81,14 +81,20 @@ Every candidate goes through the same salience path; there is no correction-spec
 
 ## Session-history leg (`mem0_session_fts`, default off)
 
-The capture gate drops PR numbers, SHAs and card ids on purpose. With `mem0_session_fts.enabled: true`, a recall
-query that carries an identifier (the rerank gate's exact-token shapes plus `PR 1320` / `#1320`, `t_<8 hex>`, 7-char
-short SHAs; dates and clock times do not count) is also looked up in the local LCM session store (`lcm.db`, read
-only) and the matching message windows are appended: prefetch adds a `## Session History (exact-ID matches)` block
-after the mem0 block, `mem0_search` adds a `sessions` key. The current session is skipped. Hosts with no `lcm.db`
-skip the leg silently. Keys: `prefetch_enabled`, `search_enabled`, `db_path` (default `$LCM_DATABASE_PATH`, else
-`<HERMES_HOME>/lcm.db`), `deadline_s` 1.0, `max_hits` 4, `context_messages` 1, `window_chars` 1500, `char_budget`
-6000. Each run logs `mem0.session_fts hits= chars= ms=`. Design: card t_1d8d5081.
+The capture gate drops PR numbers, SHAs and card ids on purpose. With `mem0_session_fts.enabled: true`, a
+`mem0_search` query that carries an identifier (the rerank gate's exact-token shapes plus `PR 1320` / `#1320` with 3+
+digits, `owner/repo#1320` kept whole, `t_<8 hex>`, 7-char short SHAs; dates, clock times, `run 10`, `build 2026` do
+not count) is also looked up in the local LCM session store (`lcm.db`, read only) and the matching message windows come
+back under an additive `sessions` key. There is no automatic prefetch leg: the result reaches the model only as a tool
+result, and each window is card-masked with the same `security.mask_card_numbers_memory_capture` knob the recall query
+uses. The current session is skipped. Hosts with no `lcm.db` skip the leg silently.
+
+Store: the profile's own `db_path`, else `<bound profile home>/lcm.db`, resolved at `initialize()` under the bound
+profile; `$LCM_DATABASE_PATH` is honoured only for the launch profile (no multiplex scope bound). Visibility: each
+profile's session store is its own file and the fleet is single-owner, so there is no per-user filter by design.
+
+Keys: `db_path`, `deadline_s` 1.0, `max_hits` 4, `context_messages` 1, `window_chars` 1500, `char_budget` 6000. Each
+run logs `mem0.session_fts hits= chars= ms=`. Design: card t_1d8d5081.
 
 ## OSS (Self-Hosted) Mode
 
