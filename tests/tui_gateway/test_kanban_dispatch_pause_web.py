@@ -35,6 +35,7 @@ def session(monkeypatch):
     _Worker.ran = []
     monkeypatch.setattr(server, "_SlashWorker", _Worker)
     monkeypatch.delenv("HERMES_DESKTOP", raising=False)
+    monkeypatch.delenv("HERMES_TUI_DASHBOARD", raising=False)
     sid = "kanban-web-sid"
     server._sessions[sid] = {"session_key": "kanban-web-key", "running": False, "history": [],
                              "history_lock": threading.Lock(), "agent": None, "cwd": ""}
@@ -76,3 +77,23 @@ def test_desktop_and_local_tui_still_reach_the_worker(session, monkeypatch):
     resp = _exec(session, "/kanban dispatch-resume", _ws())
     assert resp["result"]["output"] == "worker ran it"
     assert len(_Worker.ran) == 2
+
+
+@pytest.mark.parametrize("command", ["/kanb dispatch-resume", "/kan dispatch-pause --reason x --by y"])
+def test_browser_prefix_spelling_is_refused(session, command):
+    """The worker expands a unique prefix to /kanban: the gate must see the same verb (Prism ba905153691f)."""
+    resp = _exec(session, command, _ws())
+    assert "refused" in resp["result"]["output"]
+    assert _Worker.ran == [], "a prefix spelling reached the slash worker"
+
+
+def test_dashboard_pty_chat_over_stdio_is_refused(session, monkeypatch):
+    """A named-profile dashboard chat runs its own gateway over stdio with HERMES_TUI_DASHBOARD=1 (Prism
+    898e3acc5ac5): it is the browser surface, so it is refused like the WebSocket path."""
+    monkeypatch.setenv("HERMES_TUI_DASHBOARD", "1")
+    resp = _exec(session, "/kanban dispatch-resume", None)
+    assert "refused" in resp["result"]["output"]
+    assert _Worker.ran == []
+    monkeypatch.setenv("HERMES_DESKTOP", "1")   # the desktop app's dashboard is the machine's user
+    resp = _exec(session, "/kanban dispatch-resume", None)
+    assert resp["result"]["output"] == "worker ran it"

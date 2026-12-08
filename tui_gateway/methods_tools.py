@@ -1137,16 +1137,19 @@ def _(rid, params: dict) -> dict:
 def _web_kanban_refusal(arg: str) -> str | None:
     """The refusal for ``/kanban dispatch-pause|dispatch-resume`` from a browser, else None (operator ruling,
     t_81d42ebf). A browser web chat is reachable from the house network with no login, so it follows the chat
-    rule with no admin list: refused. The local TUI (stdio) and the desktop app (``HERMES_DESKTOP=1``) are the
-    machine's user, like the CLI, and run it. Gated here because the verb runs in the slash worker process,
-    which cannot see which client sent it."""
+    rule with no admin list: refused. That covers a WebSocket client and a dashboard chat PTY
+    (``HERMES_TUI_DASHBOARD=1``, which a named-profile chat reaches over stdio). The local TUI (stdio) and the
+    desktop app (``HERMES_DESKTOP=1``) are the machine's user, like the CLI, and run it. Gated here because the
+    verb runs in the slash worker process, which cannot see which client sent it."""
     import os as _os
 
     from tui_gateway.transport import current_transport
     from tui_gateway.ws import WSTransport
     from utils import is_truthy_value as _truthy
 
-    if not isinstance(current_transport(), WSTransport) or _truthy(_os.environ.get("HERMES_DESKTOP")):
+    if _truthy(_os.environ.get("HERMES_DESKTOP")):
+        return None
+    if not (isinstance(current_transport(), WSTransport) or _truthy(_os.environ.get("HERMES_TUI_DASHBOARD"))):
         return None
     from hermes_cli.kanban import _CHAT_ADMIN_ONLY_ACTIONS, chat_admin_refusal, slash_action
 
@@ -1172,7 +1175,8 @@ def _(rid, params: dict) -> dict:
     base = _resolve_name((parts[0] if parts else "").lower())
     arg = parts[1] if len(parts) > 1 else ""
     sid = params.get("session_id", "")
-    if base == "kanban" and (refusal := _web_kanban_refusal(arg)):
+    # A unique prefix (/kanb) reaches /kanban only inside the worker's prefix expansion: gate it here too.
+    if base and "kanban".startswith(base) and (refusal := _web_kanban_refusal(arg)):
         return _ok(rid, {"output": refusal})
     live_output = _live_slash_command_output(sid, session, base, arg)
     if live_output is not None:
