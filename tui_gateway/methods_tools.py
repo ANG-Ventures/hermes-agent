@@ -1142,6 +1142,8 @@ def _(rid, params: dict) -> dict:
     cmd = params.get("command", "").strip()
     if not cmd:
         return _err(rid, 4004, "empty command")
+    from hermes_constants import rewrite_model_effort_command
+    cmd = rewrite_model_effort_command(cmd)  # `/m high` routes as `/reasoning high` (Ace 2026-12-07)
     # Skill/bundle and _PENDING_INPUT_COMMANDS must NOT reach the slash worker. Plugin
     # commands also bypass it but return normal slash.exec output (TUI keeps the pager path).
     parts = cmd.lstrip("/").split(maxsplit=1)
