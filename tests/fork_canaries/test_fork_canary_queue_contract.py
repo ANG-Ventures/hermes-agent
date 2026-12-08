@@ -244,7 +244,7 @@ async def test_new_queue_item_goes_active_while_held(rig):
     _seed(runner, adapter, "a")
     qm.hold_user_items(runner, KEY, adapter)
     reply = await runner._busy_queue_command(_ev("/queue z"), KEY, _source())
-    assert reply.startswith("Queued for the next turn.") and "1 older prompt(s) still held" in reply
+    assert reply.startswith("⏳ Queued") and "1 older prompt(s) still held" in reply
     assert _held(runner) == ["a"] and adapter._pending_messages[KEY].text == "z"
     adapter._pending_messages.pop(KEY)
     async def _ack(*_a):

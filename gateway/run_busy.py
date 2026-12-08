@@ -2368,6 +2368,7 @@ class GatewayBusySessionMixin:
         refused = queue_mgmt.refuse_command_prompt(queued_text) or queue_mgmt.cap_reply(self, quick_key, adapter)
         if refused:
             return refused
+        _queued_event = None
         if adapter:
             _queued_event = MessageEvent(
                 text=queued_text, message_type=event.message_type if has_media else MessageType.TEXT,
@@ -2389,8 +2390,30 @@ class GatewayBusySessionMixin:
         held = queue_mgmt.held_note(self, quick_key)
         if not held and self._queue_ack_muted(source):
             return None  # t_0b3f66c2: queued as usual; the ack is muted in this chat
+        if _queued_event is not None and getattr(_queued_event, "_gateway_accepted", False):
+            return self._queue_person_ack(quick_key, adapter, source, _queued_event) + held
         return (t("gateway.queue.queued") + (t("gateway.queue.queued_depth", depth=depth) if depth > 1 else "")
                 + held)
+
+    def _queue_person_ack(self, quick_key: str, adapter: Any, source, queued_event) -> str:
+        """The busy /queue ack, from the person's side (t_85d6a430): where HE stands and why it waits.
+        Counts people only; internal wakes run after him (``select_person_first``)."""
+        from gateway import queue_mgmt
+        state = self._peek_session_state(quick_key)
+        started = state.turn.started_ts if state else 0.0
+        age = ""
+        if started:
+            minutes = int(max(0.0, time.time() - started) / 60)
+            age = (t("gateway.queue.ack_age_min", minutes=minutes) if minutes
+                   else t("gateway.queue.ack_age_now"))
+        ahead = queue_mgmt.people_ahead(self, quick_key, adapter, queued_event)
+        reply = (t("gateway.queue.ack_behind", age=age, count=ahead) if ahead
+                 else t("gateway.queue.ack_next", age=age))
+        try:
+            steer = self._effective_busy_input_mode(source) == "steer"
+        except Exception:
+            steer = False
+        return reply + (t("gateway.queue.ack_steer_hint") if steer else "")
 
     def _queue_ack_muted(self, source) -> bool:
         """``display.queue_ack_muted_chats`` lists chat ids where the busy ``/queue`` ack ("Queued for

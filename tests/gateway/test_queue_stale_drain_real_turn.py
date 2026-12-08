@@ -188,7 +188,7 @@ async def test_queue_while_held_runs_after_the_turn_then_held_releases(monkeypat
     runner, adapter, calls = await _drive(monkeypatch, tmp_path, queue_mid_turn)
     assert calls == ["first", "z", "a"]
     assert queue_mgmt.held_list(runner, SESSION_KEY) == []
-    assert replies[0].startswith("Queued for the next turn.") and "1 older prompt(s) still held" in replies[0]
+    assert replies[0].startswith("⏳ Queued") and "1 older prompt(s) still held" in replies[0]
 
 
 @pytest.mark.asyncio
