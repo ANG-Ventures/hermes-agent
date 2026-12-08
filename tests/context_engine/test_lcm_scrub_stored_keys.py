@@ -1,0 +1,89 @@
+"""scripts/lcm_scrub_stored_keys.py: dry run counts only and writes nothing; --apply masks only the key spans (t_66d769d6)."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.engine import LCMEngine
+
+_ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("lcm_scrub_stored_keys", _ROOT / "scripts" / "lcm_scrub_stored_keys.py")
+scrub = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(scrub)
+
+_GHP = "ghp_" + "Zq7Xw2Lm9Pv4Rt8Ks1Hd6Jf3Nb5Cg0Yaq1Bc"
+_AIZA = "AIza" + "SyD8Qm2Lx7Wv4Rt9Ks1Hd6Jf3Nb5Cg0Ya"
+_SHA = "683aadae39f1c2b3d4e5f60718293a4b5c6d7e8f"
+
+
+@pytest.fixture
+def store(tmp_path: Path):
+    db = tmp_path / "lcm.db"
+    eng = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(tmp_path))
+    rows = [
+        ("user", f"deploy with {_GHP} please"),
+        ("tool", json.dumps({"stdout": "ready\n" + _AIZA, "rc": 0})),  # key after an escaped newline
+        ("assistant", f"commit {_SHA} nothing secret"),
+    ]
+    ids = eng._store.append_batch("s1", [{"role": r, "content": "x"} for r, _ in rows])
+    for sid, (_, text) in zip(ids, rows):
+        eng._store._conn.execute(
+            "UPDATE messages SET content = ?, search_content = ? WHERE store_id = ?", (text, text, sid))
+    eng._store._conn.commit()
+    eng.shutdown()
+    return db, ids, rows
+
+
+def _digest(db: Path) -> str:
+    return hashlib.sha256(db.read_bytes()).hexdigest()
+
+
+def test_dry_run_counts_and_writes_nothing(store, capsys):
+    db, ids, _ = store
+    before = _digest(db)
+    assert scrub.main(["--db", str(db), "--since", "2000-01-01"]) == 0
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert report["mode"] == "dry-run"
+    assert report["rows_with_key_shape"] == 2 and report["rows_with_key_shape_since"] == 2
+    # the escaped-newline key _PREFIX_RE alone misses, once in content and once in search_content
+    assert report["spans_after_json_escape"] == 2
+    assert report["by_prefix"] == {"ghp_": 1, "AIza": 1}
+    assert _GHP not in out and _AIZA not in out and "deploy" not in out  # counts only
+    assert _digest(db) == before
+
+
+def test_apply_masks_only_the_spans_and_lists_ids(store, tmp_path, capsys):
+    db, ids, rows = store
+    changed = tmp_path / "changed.txt"
+    assert scrub.main(["--db", str(db), "--apply", "--changed-ids", str(changed)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["rows_changed"] == 2
+    assert changed.read_text().split() == [str(ids[0]), str(ids[1])]
+    conn = sqlite3.connect(db)
+    got = dict(conn.execute("SELECT store_id, content FROM messages").fetchall())
+    assert got[ids[0]] == "deploy with «redacted:ghp_…» please"
+    assert json.loads(got[ids[1]]) == {"stdout": "ready\n«redacted:AIza…»", "rc": 0}
+    assert got[ids[2]] == rows[2][1]  # untouched
+    for sid in ids[:2]:
+        search = conn.execute("SELECT search_content FROM messages WHERE store_id = ?", (sid,)).fetchone()[0]
+        assert search == got[sid]
+    # The full-text index followed the update: the key's body is no longer findable.
+    assert conn.execute("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH ?",
+                        ('"Zq7Xw2Lm9Pv4Rt8Ks1Hd6Jf3Nb5Cg0Yaq1Bc"',)).fetchone()[0] == 0
+    conn.close()
+    # Idempotent: a second dry run finds nothing.
+    scrub.main(["--db", str(db)])
+    assert json.loads(capsys.readouterr().out)["rows_with_key_shape"] == 0
+
+
+def test_apply_requires_changed_ids(store):
+    db, _, _ = store
+    with pytest.raises(SystemExit):
+        scrub.main(["--db", str(db), "--apply"])

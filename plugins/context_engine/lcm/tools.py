@@ -57,6 +57,7 @@ from .reasoning import (
     resolve_occurrence_time,
 )
 from .presets import preset_status_payload
+from . import secret_mask as _lcm_secret_mask
 from .rollup_periods import (
     CoverageNode,
     RecentPeriodWindow,
@@ -1041,6 +1042,15 @@ def _slice_content_for_response(content: str, max_tokens: int, content_offset: i
         sliced = content[content_offset:content_offset + 1]
     next_content_offset = content_offset + len(sliced)
     has_more = next_content_offset < len(content)
+    if content_offset or has_more:
+        # A cut row: mask it whole first, so a cut inside a key cannot drop its prefix (t_66d769d6).
+        masked = _masked_slice(
+            content,
+            content_offset,
+            lambda view: len(_truncate_text_to_token_budget(view, max_tokens)[0]),
+        )
+        if masked is not None:
+            return masked
     return {
         "content": sliced,
         "content_chars": len(content),
@@ -1099,9 +1109,36 @@ def _content_offset_for_query_match(content: str, query: str | None) -> int:
     return 0
 
 
+def _masked_slice(content: str, content_offset: int, keep) -> dict[str, Any] | None:
+    """Page of a row whose keys are masked before the cut; offsets in source coordinates. None: nothing to mask.
+
+    ``content_offset`` may snap back to the start of a masked span it fell inside; ``content_returned_chars`` and
+    ``next_content_offset`` count SOURCE chars, so ``exact_ref`` and the next page stay on the stored row.
+    """
+    segments = _lcm_secret_mask.masked_segments(content)
+    if segments is None:
+        return None
+    page = _lcm_secret_mask.masked_page(content, segments, content_offset, keep)
+    has_more = page.end < len(content)
+    return {
+        "content": page.text,
+        "content_chars": len(content),
+        "content_offset": page.start,
+        "content_returned_chars": page.end - page.start,
+        "content_truncated": has_more,
+        "next_content_offset": page.end if has_more else 0,
+        "has_more": has_more,
+        "content_masked_spans": page.masked_spans,
+    }
+
+
 def _full_content_slice(content: str, content_offset: int = 0) -> dict[str, Any]:
     content = content or ""
     content_offset = min(max(0, content_offset), len(content))
+    if content_offset:
+        masked = _masked_slice(content, content_offset, None)
+        if masked is not None:
+            return masked
     sliced = content[content_offset:]
     return {
         "content": sliced,
