@@ -74,3 +74,11 @@ def test_display_words_are_left_to_the_worker(live, monkeypatch, command):
     monkeypatch.setattr(server, "_set_reasoning", lambda *a, **k: calls.append(a) or {})
     assert server._mirror_slash_side_effects("sid-eff", session, command) == ""
     assert calls == [] and writes == []
+
+
+# Red if: the mirror gate drifts from parse_reasoning_effort (Prism 7bb4e51f2212 on #761).
+@pytest.mark.parametrize("word", ["none", "false", "disabled", "DISABLED"])
+def test_every_disable_spelling_reaches_the_live_agent(live, word):
+    session, _ = live
+    assert server._mirror_slash_side_effects("sid-eff", session, f"/reasoning {word} --session") == ""
+    assert session["agent"].reasoning_config == {"enabled": False}
