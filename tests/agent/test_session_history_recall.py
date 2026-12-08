@@ -185,6 +185,23 @@ def test_p5_current_session_messages_are_excluded(engine):
     assert "this very session" not in out
 
 
+
+def test_p5_current_session_rows_never_take_the_hit_budget(engine):
+    # Prism 4068d8fa721a: the current session's better-ranked rows used to fill the search LIMIT first.
+    engine._store.append_batch("cur", [
+        {"role": "user", "content": f"ibis ledger ibis ledger ibis ledger {i}"} for i in range(20)
+    ])
+    engine._store.append_batch("old", [{"role": "user", "content": "the ibis ledger was signed off in march by finance"}])
+    out = _turn(_agent(engine, cfg=dict(ON, max_hits=4), session_id="cur"), "ibis ledger")
+    assert "signed off in march" in out
+
+
+def test_p5_exclusion_is_refused_outside_the_any_term_all_sessions_search(engine):
+    out = __import__("json").loads(engine.handle_tool_call(
+        "lcm_grep", {"query": "ibis", "session_scope": "current", "exclude_session_id": "cur"}))
+    assert "exclude_session_id requires" in out["error"]
+
+
 # P6 ---------------------------------------------------------------------------------------------------------------
 
 def _block_lines(out: str) -> list:
@@ -247,3 +264,14 @@ def test_p7_default_config_ships_the_switch_off():
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
     assert DEFAULT_CONFIG["memory"]["session_history_recall"]["enabled"] is False
+
+
+def test_leg_start_failure_keeps_the_provider_prefetch(engine, monkeypatch):
+    # Prism 11f0c2571fb5: a leg failure must not skip the provider's recall.
+    def boom(*a, **k):
+        raise RuntimeError("leg down")
+
+    monkeypatch.setattr(shr, "begin", boom)
+    agent = _agent(engine)
+    assert _memory_turn_start_and_prefetch(agent, "kestrel provider row") == MEM0_TEXT
+    assert agent._memory_manager.queries == ["kestrel provider row"]

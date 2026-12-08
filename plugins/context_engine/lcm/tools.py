@@ -2501,6 +2501,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             requested_session_scope,
         )
 
+    # Internal (not in the tool schema): the turn-start recall leg drops its own session before LIMIT (t_0bfb2615).
+    exclude_session_id = str(args.get("exclude_session_id") or "").strip() or None
+    if exclude_session_id is not None and not (match_any and session_scope == "all"):
+        return json.dumps({"error": "exclude_session_id requires match=any and session_scope=all"})
+
     searches_externalized = content_scope in {"externalized", "both"}
     if searches_externalized and session_scope != "current":
         return json.dumps({
@@ -2525,6 +2530,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     role=role,
                     time_from=time_from,
                     time_to=time_to,
+                    exclude_session_id=exclude_session_id,
                 )
             else:
                 msg_hits = engine._store.search(

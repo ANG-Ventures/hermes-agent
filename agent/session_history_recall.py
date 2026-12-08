@@ -85,9 +85,12 @@ def _search_block(agent: Any, query: str, cfg: Dict[str, Any], deadline: float) 
         return "empty", ""
     max_hits = max(1, int(cfg.get("max_hits", _DEFAULT_MAX_HITS)))
     max_chars = max(200, int(cfg.get("max_chars", _DEFAULT_MAX_CHARS)))
+    session_id = str(getattr(agent, "session_id", "") or "")
     try:
-        # Over-fetch by the hits the current session can take, so they never starve the budget.
-        payload = search(words, limit=max_hits * 3, timeout_s=max(0.0, deadline - time.monotonic()))
+        # The store drops this session's rows before LIMIT, so they cannot take the budget.
+        payload = search(
+            words, limit=max_hits, timeout_s=max(0.0, deadline - time.monotonic()), exclude_session_id=session_id,
+        )
     except Exception as exc:
         logger.debug("session history recall search failed: %s", exc)
         return "error", ""
@@ -97,7 +100,6 @@ def _search_block(agent: Any, query: str, cfg: Dict[str, Any], deadline: float) 
         return "timeout", ""
     if payload.get("error"):
         return "error", ""
-    session_id = str(getattr(agent, "session_id", "") or "")
     hits = [
         r for r in payload.get("results") or []
         if isinstance(r, dict) and r.get("type") == "message" and not r.get("from_current_session")

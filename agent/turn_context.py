@@ -1088,9 +1088,11 @@ def _memory_turn_start_and_prefetch(
     _history_leg = None
     with suppress(Exception):
         if not is_trivial_prompt(_query):
-            # t_0bfb2615: session-history leg on this turn's query, in parallel with the provider prefetch.
-            from agent import session_history_recall
-            _history_leg = session_history_recall.begin(agent, _query)
+            # t_0bfb2615: session-history leg on this turn's query, in parallel with the provider prefetch;
+            # its own suppress, so a leg failure never skips the provider prefetch.
+            with suppress(Exception):
+                from agent import session_history_recall
+                _history_leg = session_history_recall.begin(agent, _query)
             ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
     if _history_leg is not None:
         with suppress(Exception):

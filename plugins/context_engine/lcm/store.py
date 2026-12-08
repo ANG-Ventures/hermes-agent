@@ -1607,7 +1607,8 @@ class MessageStore:
                    conversation_id: str | None = None,
                    role: str | None = None,
                    time_from: float | None = None,
-                   time_to: float | None = None) -> List[Dict[str, Any]]:
+                   time_to: float | None = None,
+                   exclude_session_id: str | None = None) -> List[Dict[str, Any]]:
         """Any-term, bm25-ranked, bounded FTS5 search for natural-language text (lcm_grep ``match="any"``).
 
         Same filters and result shape as :meth:`search`. The query's rarest tokens (document frequency counted
@@ -1616,6 +1617,7 @@ class MessageStore:
         them are returned newest first, without bm25. ``snippet()`` runs only for the returned rows.
         Characters the index cannot spell (emoji) are dropped rather than sent to the unbounded LIKE scan; only a
         flagged index takes :meth:`_search_like`, the fail-closed rule :meth:`search` follows (C6).
+        ``exclude_session_id`` drops that session's rows in the WHERE clause, before ``LIMIT``.
         """
         from . import search_query as _sq
 
@@ -1626,6 +1628,7 @@ class MessageStore:
             return self._search_like(
                 query, session_id=session_id, limit=limit, sort="relevance", source=source,
                 conversation_id=conversation_id, role=role, time_from=time_from, time_to=time_to,
+                exclude_session_id=exclude_session_id,
             )
         cap = int(_sq.ANY_TERM_DF_CAP)
         probe = sorted(tokens, key=lambda t: (-len(t), tokens.index(t)))[: int(_sq.ANY_TERM_PROBE_MAX)]
@@ -1654,6 +1657,9 @@ class MessageStore:
         if session_id is not None:
             where.append("m.session_id = ?")
             args.append(session_id)
+        if exclude_session_id is not None:
+            where.append("m.session_id != ?")
+            args.append(exclude_session_id)
         source_clause, source_args = _source_filter_clause("m.source", source)
         if source_clause:
             where.append(source_clause)
@@ -1708,7 +1714,8 @@ class MessageStore:
                      conversation_id: str | None = None,
                      role: str | None = None,
                      time_from: float | None = None,
-                     time_to: float | None = None) -> List[Dict[str, Any]]:
+                     time_to: float | None = None,
+                     exclude_session_id: str | None = None) -> List[Dict[str, Any]]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         safe_query = sanitize_like_query(query)
@@ -1723,6 +1730,9 @@ class MessageStore:
         if session_id is not None:
             where.append("session_id = ?")
             args.append(session_id)
+        if exclude_session_id is not None:
+            where.append("session_id != ?")
+            args.append(exclude_session_id)
         source_clause, source_args = _source_filter_clause("source", source)
         if source_clause:
             where.append(source_clause)
