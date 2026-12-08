@@ -26,10 +26,12 @@ def _env(tmp_path, monkeypatch):
 
 
 class _SlowChild:
-    """Works for ``seconds`` (reporting activity), then answers."""
+    """Works until ``release`` is set (reporting activity), then answers. ``hold=False`` answers at once."""
 
-    def __init__(self, seconds: float):
-        self._seconds = seconds
+    def __init__(self, hold: bool):
+        self.release = threading.Event()
+        if not hold:
+            self.release.set()
         self._subagent_id = "sa-0-slow"
         self._parent_subagent_id = None
         self._delegate_depth = 1
@@ -52,7 +54,7 @@ class _SlowChild:
         pass
 
     def run_conversation(self, user_message, task_id=None, stream_callback=None, **_kw):
-        time.sleep(self._seconds)
+        self.release.wait(30)
         self.finished.set()
         return {"final_response": "slow child real summary", "completed": True, "api_calls": 1}
 
@@ -88,9 +90,9 @@ def _run_cron_background(monkeypatch, child, timeout_s):
 
 
 def test_forced_sync_note_names_timed_out_running_child_and_action_list(monkeypatch):
-    child = _SlowChild(2.0)
-    out = _run_cron_background(monkeypatch, child, timeout_s=1.0)
+    child = _SlowChild(hold=True)
     try:
+        out = _run_cron_background(monkeypatch, child, timeout_s=1.0)
         [entry] = out["results"]
         assert entry["status"] == dt.TIMED_OUT_RUNNING
         note = out["note"]
@@ -98,11 +100,12 @@ def test_forced_sync_note_names_timed_out_running_child_and_action_list(monkeypa
         assert "sa-0-slow" in note
         assert "action='list'" in note
     finally:
+        child.release.set()
         child.finished.wait(10)
 
 
 def test_forced_sync_note_unchanged_when_every_child_finished(monkeypatch):
-    out = _run_cron_background(monkeypatch, _SlowChild(0.0), timeout_s=None)
+    out = _run_cron_background(monkeypatch, _SlowChild(hold=False), timeout_s=None)
     [entry] = out["results"]
     assert entry["status"] == "completed"
     assert entry["summary"] == "slow child real summary"

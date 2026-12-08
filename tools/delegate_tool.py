@@ -35,7 +35,7 @@ from tools.delegate_tool_config import (  # noqa: F401
     _resolve_child_runtime, _resolve_delegation_credentials,
     _subagent_auto_approve, _subagent_auto_deny,
 )
-from tools.delegate_tool_dispatch import _Batch, _announce_batch, _capture_origin, _run_batch
+from tools.delegate_tool_dispatch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch
 from tools.delegate_tool_progress import (  # noqa: F401
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
@@ -4426,36 +4426,15 @@ def _delegate_task_impl(
         # Finite chat (-Q/--oneshot/non-TTY stdio, HERMES_SINGLE_QUERY_SESSION=1) owns no later turn to
         # consume a detached result; its lifecycle marker forces the inline join even when a
         # wake-capable session id is bound (upstream 49ef015ca3).
-        _finite = False
-        try:
-            from gateway.session_context import delegation_async_supported, get_session_env
-            _finite = get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1"
-            _async_ok = (not _finite) and delegation_async_supported()
-        except Exception:
-            _async_ok = True
+        # One rule (t_02b39be4, operator ruling 2b): "" = push delivery, a session id = an api_server request
+        # that DECLARED session-history delivery (the result is persisted for its next turn), None = no surface
+        # can take a later result (finite chat, cron, ACP, a headerless api_server request) -> inline join. Uses
+        # the origin captured before child construction (see _origin_wake_sid above).
+        from gateway.session_context import session_history_delivery_supported
 
-        _wake_sid = ""
-        if not _async_ok and not _finite:
-            # The adapter itself cannot push, but if a raw session id is
-            # bound (the API server always binds one — see
-            # ApiServerAdapter._bind_api_server_session), gateway.wake can
-            # still reach the session by self-POSTing /v1/chat/completions
-            # with that id in X-Hermes-Session-Id once the batch completes.
-            # Only fall back to forced-sync execution when there is truly no
-            # session id to wake. Uses the origin captured before child
-            # construction (see _origin_wake_sid above) — reading
-            # HERMES_SESSION_ID here would return the subagent's internal id.
-            _wake_sid = _origin_wake_sid
-            if _wake_sid:
-                logger.info(
-                    "delegate_task: async delivery unsupported on this "
-                    "session, but a session id is bound (%s) — dispatching "
-                    "in the background and waking the session via self-post "
-                    "when it completes instead of forcing synchronous "
-                    "execution.",
-                    _wake_sid,
-                )
-                _async_ok = True
+        _wake_sid = _resolve_async_wake_sid(_origin_wake_sid, session_history_delivery_supported())
+        _async_ok = _wake_sid is not None
+        _wake_sid = _wake_sid or ""
         if _async_ok:
             # Admission BEFORE any child is built: a refusal costs zero child sessions and returns
             # now. A background call never degrades into a synchronous join of the same work.
@@ -4930,8 +4909,9 @@ def _delegate_task_impl(
                     "SYNCHRONOUSLY and the result is included above."
                     if not _still_running else
                     "SYNCHRONOUSLY. Still running past the child timeout, so their results are NOT included "
-                    f"above: {', '.join(_still_running)}. Read them with delegate_task action='list' "
-                    "(late_results) before this turn ends."
+                    f"above: {', '.join(_still_running)}. Nothing delivers their results automatically; once "
+                    "they finish, read them with delegate_task action='list' (late_results). A finite session "
+                    "(cron, one-shot) may end before they finish."
                 )
                 _sync_result["note"] = (
                     "background=true is not available in this session — it cannot "
