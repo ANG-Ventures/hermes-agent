@@ -356,3 +356,82 @@ def test_a_pid_reused_within_one_second_names_another_owner_file(board, monkeypa
         monkeypatch.setattr(dsg, "_process_created", lambda pid, _c=created: _c)
         paths.append(dsg._own_path()[0])
     assert paths[0] != paths[1]
+
+
+def test_a_foreground_batch_in_a_chat_that_takes_later_results_says_how_long_it_held_the_turn(board, monkeypatch):
+    """t_34bddd1c: background=false from a chat that could have taken the result later holds the chat for the whole
+    batch; the tool result names that time. A session with no later-result consumer gets no such line."""
+    dt, _child = _patch(monkeypatch, _ok)
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=_parent()))
+    assert out["results"][0]["status"] == "completed", out
+    assert out["turn_held_seconds"] == out["total_duration_seconds"]
+    assert "held your turn, and the chat, for" in out["turn_held"]
+
+    set_session_vars(platform="cron", session_id="cron-sess", async_delivery=False)
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=_parent()))
+    assert out["results"][0]["status"] == "completed", out
+    assert "turn_held_seconds" not in out and "turn_held" not in out
+
+
+def test_an_ungranted_foreground_batch_in_a_chat_carries_no_turn_held_fields(board, monkeypatch):
+    """t_34bddd1c round 1: turn_held is the cost line for background=false on a GRANTED batch; an ungranted batch (the
+    gateway's boomerang wake child, any internal caller) returns the same result shape as before."""
+    dt, _child = _patch(monkeypatch, _ok)
+    task = {k: v for k, v in _task(board).items() if k != "sign_grant"}
+    out = json.loads(dt.delegate_task(tasks=[task], background=False, parent_agent=_parent()))
+    assert out["results"][0]["status"] == "completed", out
+    assert "turn_held_seconds" not in out and "turn_held" not in out
+
+
+def _bind_acp(session_id="acp-sess"):
+    """Bind the session vars exactly as acp_adapter.server binds them per prompt (async delivery left at default)."""
+    set_session_vars(session_key=session_id, session_id=session_id, cwd="/tmp", cron_session="")
+
+
+def test_a_granted_call_with_background_omitted_in_an_acp_session_stays_in_the_foreground(board, monkeypatch):
+    """t_34bddd1c round 1 (Prism 124a24ecf8c2): nothing in the ACP adapter drains completions, so a granted call with
+    no `background` must run in this turn and return its results inline, with a turn-bound grant."""
+    from tools.delegate_tool import _model_background_value
+
+    dt, _child = _patch(monkeypatch, _ok)
+    _bind_acp()
+    parent = _parent()
+    parent.platform = "acp"
+    call = {"tasks": [_task(board)]}
+    assert _model_background_value(call, parent) is False
+    out = json.loads(dt.delegate_task(tasks=call["tasks"], background=_model_background_value(call, parent),
+                                      parent_agent=parent))
+    assert out.get("status") != "dispatched", out
+    assert out["results"][0]["status"] == "completed", out
+    assert len(parent.__dict__.get("_sign_grants") or []) == 1
+    assert "turn_held_seconds" not in out
+
+
+@pytest.mark.parametrize("surface", ["gateway_chat", "tui", "cli"])
+def test_a_granted_call_with_background_omitted_on_a_draining_surface_goes_to_the_background(board, surface):
+    """The surfaces that drain completions into a later turn keep the t_34bddd1c default: background."""
+    from tools.delegate_tool import _model_background_value
+
+    parent = _parent()
+    parent.platform = {"gateway_chat": "discord", "tui": "tui", "cli": "cli"}[surface]
+    if surface == "gateway_chat":
+        set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s", async_delivery=True)
+    elif surface == "tui":
+        set_session_vars(session_key="k", session_id="s", source="tui", ui_session_id="ui-1", cron_session="")
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is True
+
+
+@pytest.mark.parametrize("surface", ["tui", "cli"])
+def test_a_granted_call_with_background_omitted_in_a_side_agent_stays_in_the_foreground(board, surface):
+    """t_34bddd1c round 2 (Prism 8f6b9f4f6790): a CLI/TUI /bg side agent is one turn; a later completion is keyed to
+    its bg_* session (CLI) or becomes a main-chat turn (TUI), never this agent's reply. Omitted `background` keeps the
+    foreground there; an explicit value still wins."""
+    from tools.delegate_tool import _model_background_value
+
+    parent = _parent()
+    parent.platform = surface
+    parent.side_agent = True
+    if surface == "tui":
+        set_session_vars(session_key="k", session_id="s", source="tui", ui_session_id="ui-1", cron_session="")
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is False
+    assert _model_background_value({"tasks": [_task(board)], "background": True}, parent) is True

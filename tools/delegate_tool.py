@@ -5226,9 +5226,18 @@ def _delegate_task_impl(
     # ----- Synchronous path -----
     # A recovered async unit (_recovery_spec) delivers only via its own
     # completion event, so it joins timed_out_running children too.
-    return json.dumps(
-        _execute_and_aggregate(join_late=bool(_recovery_spec)), ensure_ascii=False
-    )
+    _sync_out = _execute_and_aggregate(join_late=bool(_recovery_spec))
+    # A top-level GRANTED foreground batch in a session that could have taken the result later held the chat for its
+    # whole run; say for how long, so the caller sees the cost of background=false (t_34bddd1c). An ungranted batch's
+    # result is left exactly as it was.
+    if (isinstance(_sync_out, dict) and sign_grants and not _recovery_spec and parent_agent is not None
+            and getattr(parent_agent, "_delegate_depth", 0) == 0 and _parent_receives_later_result(parent_agent)):
+        _held = float(_sync_out.get("total_duration_seconds") or round(time.monotonic() - overall_start, 2))
+        _sync_out["turn_held_seconds"] = _held
+        _sync_out["turn_held"] = (
+            f"This foreground batch held your turn, and the chat, for {_held / 60:.1f} min; messages sent meanwhile "
+            "waited in the queue. Omit background (or pass background=true) to keep the chat free.")
+    return json.dumps(_sync_out, ensure_ascii=False)
 
 
 @functools.wraps(_delegate_task_impl)
@@ -5466,9 +5475,9 @@ DELEGATE_TASK_SCHEMA = {
                             "Optional scoped board-signing grant (needs kanban.sign_grants: on, inherit_context, "
                             "and an operator session): {cards: [t_...], verbs: [verdict, approve, "
                             "request_changes, release], expires_in_min: <=120 (default 45), by: 'reviewer'}. The child "
-                            "may sign comments as `by` on those cards only. Foreground (default): the grant ends with "
-                            "your turn. With background=true it ends with the batch: a completed child's stamps stay "
-                            "valid until expiry, any other outcome voids them.",
+                            "may sign comments as `by` on those cards only. In the background (the default where a later "
+                            "result can reach you) it ends with the batch: a completed child's stamps stay valid until "
+                            "expiry, any other outcome voids them. With background=false it ends with your turn.",
                         ),
                     },
                     "required": ["goal"],
@@ -5511,8 +5520,14 @@ DELEGATE_TASK_SCHEMA = {
                 "string", "Reason to use a model id the provider's live model list does not know "
                 "(otherwise refused with the valid list).",
             ),
-            # `background` (bool) is also accepted — DEPRECATED, ignored: top-level
-            # delegations always run in the background. Unadvertised; do not re-add.
+            # Honoured only on a call carrying a sign_grant (_model_background_value, t_34bddd1c); every other
+            # top-level call runs in the background whatever it says.
+            "background": _p(
+                "boolean",
+                "Only read on a call carrying a sign_grant (any other call already runs in the background). Omitted: "
+                "background when this session can receive a later result, else this turn. false = foreground: the "
+                "batch holds your turn, and the chat, until every child ends.",
+            ),
             "action": _p(
                 "string",
                 "Default 'spawn'. Live control of running children: "
@@ -5545,16 +5560,41 @@ def _model_background_value(args: dict, parent_agent=None) -> bool:
     within its own turn. The live path is ``run_agent._dispatch_delegate_task``; this mirrors it for the rare case
     the intercept is bypassed. Direct Python callers keep the synchronous default.
 
-    A call carrying a ``sign_grant`` is the one place the model chooses: foreground by default (the grant is the
-    parent TURN's, so the parent can gate on the child's stamp in this turn), background only with an explicit
-    ``background: true`` (the grant then ends with its batch, t_4548202f)."""
+    A call carrying a ``sign_grant`` is the one place the model chooses. An explicit ``background`` wins. Omitted, it
+    runs in the background when this session can receive a later result (gateway chat, interactive CLI: the grant then
+    ends with its batch, t_4548202f), so a granted batch never holds the chat (t_34bddd1c); a session with no
+    later-result consumer (cron, one-shot, Kanban worker, stateless HTTP) keeps the foreground, turn-bound grant."""
     from tools.delegate_tool_sign_grant import carries_sign_grant
 
     if getattr(parent_agent, "_delegate_depth", 0) > 0:
         return False
     if carries_sign_grant(args):
-        return args.get("background") is True or str(args.get("background")).strip().lower() == "true"
+        raw = args.get("background")
+        if raw is None:
+            return _parent_receives_later_result(parent_agent)
+        return raw is True or str(raw).strip().lower() == "true"
     return True
+
+
+def _parent_receives_later_result(parent_agent=None) -> bool:
+    """True only on a surface KNOWN to drain detached completions into a later turn: a gateway chat (session platform
+    bound), a TUI prompt turn (UI session id bound) or the interactive CLI (agent platform ``cli``), each with async
+    delivery not declared off and not a finite -Q/--oneshot chat. An unbound async-delivery flag means "unknown", not
+    "has a consumer": ACP and any other surface answer False and keep the foreground (t_34bddd1c round 1). A one-turn
+    side agent (CLI/TUI /bg) answers False: it ends before a later result could reach it. Any read error answers
+    False."""
+    if getattr(parent_agent, "side_agent", False) is True:
+        return False
+    try:
+        from gateway.session_context import async_delivery_supported, get_session_env
+
+        if get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1" or not async_delivery_supported():
+            return False
+        if get_session_env("HERMES_SESSION_PLATFORM") or get_session_env("HERMES_UI_SESSION_ID"):
+            return True
+        return getattr(parent_agent, "platform", None) == "cli"
+    except Exception:
+        return False
 
 _MODEL_HIDDEN_TASK_FIELDS = {"acp_command", "acp_args"}
 

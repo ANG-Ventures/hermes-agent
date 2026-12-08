@@ -319,24 +319,92 @@ def test_mint_refuses_when_no_dispatched_model_is_known(board):
         dsg.mint_for_child(_task(board), child, parent)
 
 
-def test_model_dispatch_path_runs_a_granted_delegation_in_the_foreground_unless_asked(board):
-    """The LIVE model path (AIAgent._dispatch_delegate_task) forwards sign_grant and runs it in the foreground (turn-
-    bound, so the parent can gate on the stamp in this turn); an explicit background=true backgrounds it (the grant
-    then ends with its batch, t_4548202f); an ungranted top-level call keeps backgrounding."""
+@pytest.fixture
+def _session_ctx():
+    """Restore the session ContextVars a test binds (async delivery, finite-chat marker)."""
+    import gateway.session_context as sc
+
+    yield sc
+    for var in sc._VAR_MAP.values():
+        var.set(sc._UNSET)
+    sc._SESSION_ASYNC_DELIVERY.set(sc._UNSET)
+
+
+def _dispatched_background(board, calls, depth=0):
     from unittest.mock import patch
 
     from run_agent import AIAgent
 
-    agent = SimpleNamespace(_delegate_depth=0)
+    agent = SimpleNamespace(_delegate_depth=depth)
     seen = []
     with patch("tools.delegate_tool.delegate_task", side_effect=lambda **kw: seen.append(kw) or "{}"):
-        AIAgent._dispatch_delegate_task(agent, {"tasks": [{"goal": "g", "sign_grant": {"cards": [board]}}]})
-        AIAgent._dispatch_delegate_task(agent, {"tasks": [{"goal": "g"}], "sign_grant": {"cards": [board]}})
-        AIAgent._dispatch_delegate_task(agent, {"tasks": [{"goal": "g"}]})
-        AIAgent._dispatch_delegate_task(agent, {"tasks": [{"goal": "g", "sign_grant": {"cards": [board]}}],
-                                                "background": True})
-    assert [kw["background"] for kw in seen] == [False, False, True, True]
+        for call in calls:
+            AIAgent._dispatch_delegate_task(agent, call)
+    return seen
+
+
+def _granted_calls(board, **extra):
+    return [dict({"tasks": [{"goal": "g", "sign_grant": {"cards": [board]}}]}, **extra),
+            dict({"tasks": [{"goal": "g"}], "sign_grant": {"cards": [board]}}, **extra)]
+
+
+def test_granted_call_from_a_chat_that_takes_later_results_runs_in_the_background(board, _session_ctx):
+    """t_34bddd1c: a granted top-level call with no `background` from a session that can receive a later result
+    (gateway chat) runs in the background on the batch-owned grant path, so it never holds the chat."""
+    _session_ctx.set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s",
+                                  async_delivery=True)
+    seen = _dispatched_background(board, _granted_calls(board) + [{"tasks": [{"goal": "g"}]}])
+    assert [kw["background"] for kw in seen] == [True, True, True]
     assert seen[1]["sign_grant"] == {"cards": [board]}
+
+
+def test_granted_call_with_background_false_runs_in_the_foreground(board, _session_ctx):
+    _session_ctx.set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s",
+                                  async_delivery=True)
+    seen = _dispatched_background(board, _granted_calls(board, background=False)
+                                  + _granted_calls(board, background="false"))
+    assert [kw["background"] for kw in seen] == [False, False, False, False]
+
+
+def test_granted_call_from_a_delegate_child_stays_in_the_foreground(board, _session_ctx):
+    _session_ctx.set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s",
+                                  async_delivery=True)
+    seen = _dispatched_background(board, _granted_calls(board) + _granted_calls(board, background=True), depth=1)
+    assert [kw["background"] for kw in seen] == [False, False, False, False]
+
+
+@pytest.mark.parametrize("session", ["cron", "oneshot", "kanban_worker"])
+def test_granted_call_from_a_session_with_no_later_result_consumer_stays_synchronous(
+        board, _session_ctx, monkeypatch, session):
+    """Cron / one-shot / Kanban worker: nothing consumes a detached result, so the grant stays turn-bound and the
+    batch runs in this call; an explicit background=true is still honoured (delegate_task joins it inline)."""
+    if session == "cron":
+        _session_ctx.set_session_vars(platform="cron", session_id="s", async_delivery=False)
+    elif session == "oneshot":
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    else:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_00000000")
+    seen = _dispatched_background(board, _granted_calls(board) + _granted_calls(board, background=True))
+    assert [kw["background"] for kw in seen] == [False, False, True, True]
+
+
+def test_registry_handler_resolves_background_like_the_live_path(board, _session_ctx):
+    from tools.delegate_tool import _model_background_value
+
+    _session_ctx.set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s",
+                                  async_delivery=True)
+    parent = SimpleNamespace(_delegate_depth=0)
+    assert _model_background_value(_granted_calls(board)[0], parent) is True
+    assert _model_background_value(_granted_calls(board, background=False)[0], parent) is False
+    _session_ctx.set_session_vars(platform="cron", session_id="s", async_delivery=False)
+    assert _model_background_value(_granted_calls(board)[0], parent) is False
+
+
+def test_background_is_listed_in_the_model_facing_schema():
+    from tools.delegate_tool import DELEGATE_TASK_SCHEMA
+
+    desc = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["background"]["description"]
+    assert "sign_grant" in desc and "holds your turn, and the chat, until every child ends" in desc
 
 
 def test_provider_spelling_of_the_same_model_is_not_drift(board):
