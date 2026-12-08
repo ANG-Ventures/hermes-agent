@@ -183,6 +183,27 @@ def _page(body: str) -> bool:
     return bool(send(body))
 
 
+def _write_latch(latch: Path, key: str) -> None:
+    """Write a fresh regular file and rename it over the latch entry. Never opens the existing entry for writing,
+    so a symlink's target is not truncated and a FIFO cannot hang the write."""
+    tmp = latch.with_name(f".{latch.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(key + "\n")
+        os.replace(tmp, latch)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _send_stale_page(body: str, latch: Path, key: str) -> None:
     """Thread body: send, latch only on success (in memory first: the file write can fail), always clear the
     in-flight flag."""
@@ -191,7 +212,7 @@ def _send_stale_page(body: str, latch: Path, key: str) -> None:
         if _page(body):
             with _lock:
                 _paged_key = key
-            latch.write_text(key + "\n", encoding="utf-8")
+            _write_latch(latch, key)
     except Exception:
         _log.warning("kanban dispatch-pause: stale page failed", exc_info=True)
     finally:

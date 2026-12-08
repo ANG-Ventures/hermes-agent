@@ -325,6 +325,36 @@ def test_non_utf8_latch_reads_as_not_latched(home, pages):
     assert len(pages) == 1
 
 
+def test_latch_write_replaces_a_symlink_never_its_target(home, pages):
+    target = home / "victim.bin"
+    target.write_bytes(b"\xff\xfe")
+    kdp.engage("forgot", "apollo", now=0.0)
+    latch = home / "state" / "kanban-dispatch-pause.paged"
+    latch.symlink_to(target)
+    assert _check(logging.getLogger("t"), now=kdp.STALE_AFTER_S + 1) is True
+    assert len(pages) == 1
+    assert target.read_bytes() == b"\xff\xfe", "the link's target was opened for writing"
+    assert not latch.is_symlink() and latch.read_text(encoding="utf-8").strip() == "0.000"
+
+
+def test_fifo_latch_does_not_hang_the_send_thread(home, pages):
+    kdp.engage("forgot", "apollo", now=0.0)
+    latch = home / "state" / "kanban-dispatch-pause.paged"
+    os.mkfifo(latch)
+    kdp.check(logging.getLogger("t"), now=kdp.STALE_AFTER_S + 1)
+    thread = kdp._page_thread
+    thread.join(timeout=2)
+    try:
+        assert not thread.is_alive(), "the latch write opened the FIFO and waits for a reader"
+        assert kdp._page_inflight is False and len(pages) == 1
+        assert latch.is_file() and not latch.is_fifo()
+    finally:
+        if thread.is_alive():   # release the hung open so the test process can exit
+            fd = os.open(latch, os.O_RDONLY | os.O_NONBLOCK)
+            thread.join(timeout=5)
+            os.close(fd)
+
+
 def test_hung_pager_starts_one_send_past_the_backoff(home, monkeypatch):
     import threading
 
