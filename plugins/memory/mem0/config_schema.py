@@ -57,6 +57,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "capture": _STR,
     "capture_model": _STR,
     "capture_provenance": _BOOL + _STR,
+    "capture_source": _DICT + _BOOL + _STR,
     "dedup_candidate_k": _NUM,
     "dedup_cosine_threshold": _NUM,
     "dedup_embed_model": _STR,

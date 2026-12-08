@@ -97,6 +97,7 @@ class CapturePipeline:
         conclude_add_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
         conclude_exists_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
         target: str = "",   # the mem0 host this provider writes to; scopes the shared queue file
+        source_fn: Optional[Callable[[str, str], Optional[str]]] = None,  # capture_source.write
     ):
         try:
             from .capture_queue import CaptureQueue
@@ -145,6 +146,7 @@ class CapturePipeline:
             # Conclude rows are deliberate writes the agent already made; they drain regardless.
             turn_rows_allowed=lambda: self.active,
             target=self._target,
+            source_fn=source_fn,
         )
         self._concludes = conclude_add_fn is not None and conclude_exists_fn is not None
         self._started = False

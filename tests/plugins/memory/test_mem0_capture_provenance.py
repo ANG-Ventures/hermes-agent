@@ -261,3 +261,13 @@ def test_real_turn_hands_its_user_message_time_to_sync_turn(tmp_path, monkeypatc
         assert got[0] == ARRIVED                # the platform event time, not the sync time
     else:
         assert before <= got[0] <= time.time()  # stamped when the CLI message was staged
+
+
+def test_late_sync_after_a_session_switch_keeps_the_conclude_session(on):
+    """Prism 999e5b8bce9a (PR 736): a turn that syncs after a session switch must not move the
+    session mem0_conclude writes are tagged with back to the old session."""
+    provider, store = on
+    provider.on_session_switch("sess-new")
+    provider.sync_turn("I moved the NAS to 192.168.1.50.", "Noted.", session_id="sess-old")
+    assert provider._session_id == "sess-new"
+    assert provider._conclude_metadata({})["source_session_id"] == "sess-new"

@@ -101,6 +101,18 @@ identifiers and telling the model to call `lcm_grep` with them (`session_scope='
 text itself: `lcm_grep` searches the session store under the normal tool-result path and its masking. Off, or a query
 with no identifier: the reply is byte-identical to before. Keys: `enabled`, `max_terms` 6. Design: card t_1d8d5081.
 
+## Source turn (`capture_source`, default off)
+
+The capture gate drops PR numbers, SHAs and work narration from the facts it keeps. With
+`"capture_source": {"write": true}` the drain also stores the turn itself on each fact it adds, as
+metadata `source_text`: `user: ...\nassistant: ...`, at most `max_chars` (6000; head and tail kept)
+and `max_json_bytes` (24000) encoded, every line that trips `capture_scrub.scan` replaced by
+`[redacted: <pattern>]`. It is stored on the server, so recall on any host can read it, and it is
+deleted with its fact. With `"recall": true`, prefetch shows an excerpt of it under each auto fact
+(`source turn: ...`) and `mem0_search` adds `source_turn`: the window of `excerpt_chars` (800) with
+the most query terms, one per source turn, at most `recall_budget_chars` (2400) per query. `true`
+turns both on. Rows written while `write` was off carry no source.
+
 ## OSS (Self-Hosted) Mode
 
 Run Mem0 locally with your own LLM, embedder, and vector store. This is the in-process SDK mode. To instead connect to a Mem0 server you run via Docker, see [Self-Hosted Dashboard (Server) Mode](#self-hosted-dashboard-server-mode) above.

@@ -36,7 +36,7 @@ from tools.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import gbrain_recall
+from . import capture_source, gbrain_recall
 from . import history_hint
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -595,6 +595,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_overfetch = _TEMPORAL_DEFAULT_OVERFETCH
         self._capture = "auto"
         self._capture_provenance = False
+        self._source_cfg = capture_source.resolve(None)
         self._session_id = ""
         self._prefetch_result = ""
         self._prefetch_docs = ""
@@ -1346,6 +1347,9 @@ class Mem0MemoryProvider(MemoryProvider):
         # source_session_id on mem0_conclude writes. Metadata only (the server refuses
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
+        # capture_source (default OFF, inert on deploy): `write` stores the scrubbed turn on each
+        # auto fact as metadata source_text; `recall` shows an excerpt of it under the fact.
+        self._source_cfg = capture_source.resolve(self._config.get("capture_source"))
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -1876,6 +1880,14 @@ class Mem0MemoryProvider(MemoryProvider):
                         if epoch == self._prefetch_epoch:
                             if results:
                                 lines = [r.get("memory", "") for r in results if r.get("memory")]
+                                _sources = self._sources_for(run_query, results)
+                                if _sources:
+                                    # capture_source.recall: the turn each fact came from, indented under it
+                                    lines = [
+                                        r["memory"] + ("\n  source turn: " + _sources[i].replace("\n", "\n    ")
+                                                         if i in _sources else "")
+                                        for i, r in enumerate(results) if r.get("memory")
+                                    ]
                                 self._prefetch_result = "\n".join(f"- {l}" for l in lines)
                                 _injected = len(lines)
                             else:
@@ -2119,6 +2131,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 conclude_add_fn=self._land_queued_conclude,
                 conclude_exists_fn=self._queued_conclude_landed,
                 target=self._host,
+                source_fn=self._source_fn(),
             )
             self._capture_pipeline = pipe
             return pipe
@@ -2127,6 +2140,24 @@ class Mem0MemoryProvider(MemoryProvider):
             self._capture_pipeline = None
             return None
 
+
+    def _source_fn(self):
+        """(user, assistant) -> source_text for the drain, or None while capture_source.write is off."""
+        cs = self._source_cfg
+        if not cs.get("write"):
+            return None
+        return lambda user, assistant: capture_source.build_source(
+            user, assistant, max_chars=cs["max_chars"], max_json_bytes=cs["max_json_bytes"])
+
+    def _sources_for(self, query: str, results: list) -> Dict[int, str]:
+        """{result index: source excerpt} while capture_source.recall is on, else {}. Never raises."""
+        if not self._source_cfg.get("recall"):
+            return {}
+        try:
+            return capture_source.attach(results, query, self._source_cfg)
+        except Exception as e:
+            logger.debug("mem0 source attach skipped: %s", e)
+            return {}
 
     def on_session_switch(self, new_session_id: str, **kwargs) -> None:
         """Keep the session a mem0_conclude write is tagged with current (capture_provenance)."""
@@ -2214,8 +2245,6 @@ class Mem0MemoryProvider(MemoryProvider):
                                   session_id=session_id or "default",
                                   turn_ordinal=self._capture_turn_ordinal)
             else:
-                if session_id:
-                    self._session_id = session_id
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",
                                   turn_ordinal=self._capture_turn_ordinal,
@@ -2342,6 +2371,8 @@ class Mem0MemoryProvider(MemoryProvider):
                         return json.dumps(out)
                     return json.dumps({"result": "No relevant memories found."})
                 items = [{"memory": r.get("memory", ""), "score": r.get("score", 0)} for r in results]
+                for i, src in self._sources_for(query, results).items():
+                    items[i]["source_turn"] = src  # capture_source.recall (default off: no key)
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
