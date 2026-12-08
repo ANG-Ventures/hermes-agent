@@ -259,6 +259,41 @@ def test_approve_writer_exception_surfaces_not_the_attempted_action(env, gh):
     _assert_surfaced(res, entry, "write failed: RuntimeError: writer wiring broke", "review")
 
 
+
+def _connect_fails_in_the_executor(env):
+    """kb.connect raises OperationalError for the executor's own connection only (other board reads are real)."""
+    import sqlite3
+    import sys
+
+    real = kb.connect
+
+    def connect(*a, **k):
+        if sys._getframe(1).f_code.co_name in ("execute_verdict", "_execute_verdict"):
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+    env["monkeypatch"].setattr(kb, "connect", connect)
+
+
+def test_an_operational_error_at_connect_on_a_valid_approve_surfaces(env, gh):
+    """read749b Q2.4: kb.connect raising on a valid approve is a surface naming it; nothing escapes, no stamp."""
+    entry = _human_entry(env, gh)
+    _connect_fails_in_the_executor(env)
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    assert res["action"] == "surface" and res.get("surface") and not res["ok"], res
+    assert "OperationalError: database is locked" in res["degraded"] and "OperationalError" in res["detail"]
+    assert gh["stamps"] == [] and _receipts(entry["task_id"]) == [] and _status(entry["task_id"]) == "review"
+
+
+def test_an_operational_error_at_connect_never_escapes_run_entry_and_keeps_the_wake(env, gh):
+    """Through the real run_entry: the claim ends terminal ``surfaced`` with the owner's turn pending/delivered."""
+    entry = _human_entry(env, gh)
+    _connect_fails_in_the_executor(env)
+    _run(env, entry, "completed", _verdict(entry, "approve", head=HEAD))
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "surfaced", claim
+    assert claim.get("resurfaced") is True
+    assert gh["stamps"] == []
+
 def test_a_stamp_refused_late_surfaces_as_posted_then_refused(env, gh):
     """P5: writer rc 2 REFUSED-LATE after the post: the stamp IS on the card; the surface line says so."""
     entry = _human_entry(env, gh)

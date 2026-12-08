@@ -1936,6 +1936,22 @@ def _stale_refusal(entry: dict, stage: str, *, fork_died: bool = False, surfaced
 
 def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[BoomerangWakeState] = None,
                     handback: bool = False, wake_home: bool = False) -> dict:
+    """``_execute_verdict`` with no escape (t_671c1ea1, read749b Q2.4): ANY exception (kb.connect, claim
+    persistence, receipt reads, close) ends as a ``surface`` naming it, so run_entry never loses the wake. Built from
+    the exception alone: the board/state that raised is not read again here."""
+    try:
+        return _execute_verdict(entry, child_final_message, state=state, handback=handback, wake_home=wake_home)
+    except Exception as exc:   # noqa: BLE001
+        why = f"executor error: {type(exc).__name__}: {exc}"
+        logger.warning("kanban boomerang-wake: %s verdict not applied cleanly, surfaced: %s delegation=%s",
+                       entry.get("task_id"), why, entry.get("delegation_id"))
+        text = _comment_text(f"{why}; the verdict's outcome is unknown, the owner reads the card")
+        return {"ok": False, "action": "surface", "reason": why, "summary": text, "surface": True,
+                "degraded": why, "detail": text[:600], "evidence": []}
+
+
+def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[BoomerangWakeState] = None,
+                     handback: bool = False, wake_home: bool = False) -> dict:
     """Validate the child's verdict and do at most ONE allowlisted board write (§5.8, D-19).
 
     Gateway process only (never a child context). Returns ``{"ok", "action", "reason",
