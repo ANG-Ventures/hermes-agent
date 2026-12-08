@@ -956,7 +956,7 @@ def _pool_codex_credential() -> Tuple[str, str]:
     Fallback for ``resolve_codex_runtime_credentials`` when the singleton has no creds; reads
     through ``read_credential_pool`` so a profile inherits the global-root pool (#34143)."""
     from agent.credential_pool import _parse_absolute_timestamp
-    from hermes_cli.auth import _nonempty_str, read_credential_pool
+    from hermes_cli.auth import _codex_access_token_is_expiring, _nonempty_str, read_credential_pool
     try:
         for entry in _codex_pool_dicts(read_credential_pool("openai-codex")):
             token = entry.get("access_token")
@@ -964,7 +964,11 @@ def _pool_codex_credential() -> Tuple[str, str]:
             # raw reads as far-future here and as elapsed there, hiding a usable entry (#103349).
             reset_at = _parse_absolute_timestamp(entry.get("last_error_reset_at"))
             in_cooldown = reset_at is not None and reset_at > time.time()
-            if _nonempty_str(token) and not in_cooldown:
+            # A refresh-less row (role-mirror access-only, hermes-home t_998ff11a) past its exp can never be made
+            # good here: handing it out only buys a 401. Rows with a refresh token stay, a forced refresh rotates them.
+            dead = (_nonempty_str(token) and not _nonempty_str(entry.get("refresh_token"))
+                    and _codex_access_token_is_expiring(token.strip(), 0))
+            if _nonempty_str(token) and not in_cooldown and not dead:
                 return token.strip(), _stripped(entry.get("base_url"))
     except Exception:
         logger.debug("Codex pool fallback lookup failed", exc_info=True)

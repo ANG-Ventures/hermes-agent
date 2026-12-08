@@ -52,6 +52,24 @@ def _tokens(store):
     return store.get("providers", {}).get(PROVIDER, {}).get("tokens", {})
 
 
+def _is_singleton_row(store, row):
+    """The row IS bound to the store's singleton: load() binds the one device_code row to providers.openai-codex.tokens
+    whenever that singleton is present and not suppressed (more than one such row is refused there), whatever access
+    token the row holds. A pool-only device_code row (no singleton behind it) is not."""
+    tokens = _tokens(store)
+    return (
+        row.source == "device_code"
+        and bool(tokens.get("access_token"))
+        and "device_code" not in store.get("suppressed_sources", {}).get(PROVIDER, [])
+    )
+
+
+def _fenced(owner, entry):
+    """A generation receipt fences a row only when it is keyed on a real refresh token. The merge-base runtime wrote
+    receipts keyed on the EMPTY token for refresh-less rows; nothing was spent, so they fence nothing."""
+    return bool((entry.refresh_token or "").strip()) and _receipt(owner, entry).exists()
+
+
 def resolve_owner():
     local = auth._auth_file_path()
     store = auth._load_auth_store(local)
@@ -284,7 +302,7 @@ def load():
         # A killed writer leaves the original row but its receipt fences it.
         pool._entries = [
             replace(e, last_status="dead", last_error_reason="codex_refresh_uncertain")
-            if _receipt(owner, e).exists()
+            if _fenced(owner, e)
             else e
             for e in pool._entries
         ]
@@ -347,7 +365,7 @@ def _current(pool, entry):
             "Codex credential was removed or replaced; reload the pool.",
             "codex_row_removed",
         )
-    if _receipt(pool._auth_owner, current).exists():
+    if _fenced(pool._auth_owner, current):
         raise _error(
             "Codex refresh outcome is uncertain; authenticate a new grant at its owner."
         )
@@ -380,6 +398,16 @@ def refresh(pool, entry, force):
             pool._owner_baseline[current.id] = _snapshot(current)
             return current  # peer committed; even forced waiters must not POST again
         _require_usable(current)
+        if not (current.refresh_token or "").strip():
+            # Nothing to spend, so nothing to fence: a receipt keyed on the empty token would quarantine EVERY
+            # refresh-less row of this owner for good (role-mirror hosts keep access-only rows; hermes-home
+            # t_998ff11a). refresh_codex_oauth_pure would refuse before any POST anyway. Only the singleton row keeps
+            # codex_auth_missing_refresh_token (the #68004 CLI-import recovery); a pool row's verdict must not send the
+            # resolver to the raw pool fallback, which would hand out a row the owner just fenced.
+            if not force and not auth._codex_access_token_is_expiring(current.access_token, 0):
+                return entry  # access-only and still valid: serve it to exp, the keeper re-mirrors it
+            code = "codex_auth_missing_refresh_token" if _is_singleton_row(store, current) else "codex_access_only_no_refresh"
+            raise _error("Codex credential has no refresh token; authenticate at its owner.", code)
         receipt = _reserve(pool._auth_owner, current)  # durable BEFORE any POST
         try:
             refreshed = auth.refresh_codex_oauth_pure(

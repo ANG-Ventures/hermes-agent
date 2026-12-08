@@ -40,20 +40,49 @@ def _token_pair(tokens: Any) -> tuple[str, str]:
     return _clean(tokens.get("access_token")), _clean(tokens.get("refresh_token"))
 
 
+# hermes-home's xai-token-keeper in role-mirror mode (XTK_MIRROR_FROM_ROLE) blanks every refresh token on the host
+# and marks the slot with this key: the NAS owns the single-use refresh chain, so a marked slot with no refresh token
+# is an access-only grant, usable until its JWT exp and never refreshed here.
+_XAI_MIRROR_MARK = "mirror_from_role"
+
+
+def _xai_mirror_access_only(holder: Any, tokens: Any) -> bool:
+    """True for a role-mirrored, access-only slot: marked by the keeper, access token present, no refresh token."""
+    access_token, refresh_token = _token_pair(tokens)
+    return isinstance(holder, dict) and holder.get(_XAI_MIRROR_MARK) is True and bool(access_token) and not refresh_token
+
+
+def _xai_mirror_expired(holder: Any, tokens: Any) -> bool:
+    """An access-only mirror past its JWT exp: not a candidate while a usable slot remains."""
+    return _xai_mirror_access_only(holder, tokens) and _xai_access_token_is_expiring(_token_pair(tokens)[0], 0)
+
+
 def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Return usable xAI OAuth state from provider state or credential pool."""
-    from hermes_cli.auth import _load_provider_state
-    state = _load_provider_state(auth_store, "xai-oauth")
-    if isinstance(state, dict) and all(_token_pair(state.get("tokens"))):
+    from hermes_cli.auth import _load_provider_state, _provider_state_in
+    # A role-mirrored root state (marked) must not answer for a profile with its own usable pool row: then select from
+    # THIS store only (singleton, then pool) and leave root to the caller's second pass. With no mark, root's state
+    # answers first exactly as before. Either way root state still lends metadata (discovery, redirect_uri,
+    # auth_mode) to a pool row.
+    meta = _load_provider_state(auth_store, "xai-oauth")
+    state = _provider_state_in(auth_store, "xai-oauth")
+    if state is None and not (isinstance(meta, dict) and meta.get(_XAI_MIRROR_MARK) is True):
+        state = meta
+    if _xai_oauth_state_has_usable_tokens(state):
         return state
 
     credential_pool = auth_store.get("credential_pool")
     entries = credential_pool.get("xai-oauth") if isinstance(credential_pool, dict) else None
+    expired_mirror: Optional[Dict[str, Any]] = None
     for entry in entries if isinstance(entries, list) else ():
         access_token, refresh_token = _token_pair(entry)
-        if not access_token or not refresh_token:
+        mirrored = _xai_mirror_access_only(entry, entry)
+        if not access_token or not (refresh_token or mirrored):
             continue
-        merged = dict(state or {})
+        merged = dict(meta or {})
+        merged.pop(_XAI_MIRROR_MARK, None)
+        if mirrored:
+            merged[_XAI_MIRROR_MARK] = True
         merged["tokens"] = {
             "access_token": access_token, "refresh_token": refresh_token,
             "token_type": str(entry.get("token_type") or "Bearer"),
@@ -61,22 +90,35 @@ def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str
         if entry.get("last_refresh"):
             merged["last_refresh"] = entry.get("last_refresh")
         merged.setdefault("auth_mode", "oauth_pkce")
+        if mirrored and _xai_mirror_expired(entry, entry):
+            # Keep looking for a usable slot; report this one (xai_mirror_access_expired) only if none remains.
+            expired_mirror = expired_mirror or merged
+            continue
         return merged
 
-    return state if isinstance(state, dict) else None
+    if not isinstance(state, dict):
+        return expired_mirror
+    return expired_mirror if expired_mirror is not None and not _xai_mirror_access_only(state, state.get("tokens")) \
+        else state
 
 
 def _xai_oauth_state_has_usable_tokens(state: Optional[Dict[str, Any]]) -> bool:
-    return isinstance(state, dict) and all(_token_pair(state.get("tokens")))
+    if not isinstance(state, dict):
+        return False
+    tokens = state.get("tokens")
+    return all(_token_pair(tokens)) or (
+        _xai_mirror_access_only(state, tokens) and not _xai_mirror_expired(state, tokens))
 
 
 def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
     from hermes_cli.auth import _load_global_auth_store
     state = _xai_oauth_state_from_store(_load_auth_store_maybe_locked(_lock))
+    from_global_root = False
     if not _xai_oauth_state_has_usable_tokens(state):
         global_state = _xai_oauth_state_from_store(_load_global_auth_store())
-        if _xai_oauth_state_has_usable_tokens(global_state):
-            state = global_state
+        # A profile with no state at all reports root's (unusable) state, so its error code is root's, as before.
+        if _xai_oauth_state_has_usable_tokens(global_state) or (state is None and global_state is not None):
+            state, from_global_root = global_state, True
     if not state:
         raise _xai_err(
             "No xAI OAuth credentials stored. Select xAI Grok OAuth (SuperGrok / Premium+) in `hermes model`.",
@@ -86,7 +128,8 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
     if not isinstance(tokens, dict):
         raise _xai_err(f"xAI OAuth state is missing tokens. {_RELOGIN}", "xai_auth_invalid_shape", relogin=True)
     access_token, refresh_token = _token_pair(tokens)
-    for value, field in ((access_token, "access_token"), (refresh_token, "refresh_token")):
+    mirrored = _xai_mirror_access_only(state, tokens)
+    for value, field in ((access_token, "access_token"), (refresh_token or mirrored, "refresh_token")):
         if not value:
             raise _xai_err(
                 f"xAI OAuth state is missing {field}. {_RELOGIN}", f"xai_auth_missing_{field}", relogin=True,
@@ -94,6 +137,9 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
     return {
         "tokens": tokens, "last_refresh": state.get("last_refresh"),
         "discovery": state.get("discovery") or {}, "redirect_uri": state.get("redirect_uri"),
+        _XAI_MIRROR_MARK: mirrored,
+        # A refresh of a grant read from root must rotate it in root, even when the profile has its own slot.
+        "from_global_root": from_global_root,
     }
 
 
@@ -127,7 +173,7 @@ def _write_through_xai_oauth_to_global_root(state: Dict[str, Any]) -> None:
 def _save_xai_oauth_tokens(
     tokens: Dict[str, Any], *, discovery: Optional[Dict[str, Any]] = None, redirect_uri: str = "",
     last_refresh: Optional[str] = None, auth_mode: str = "oauth_device_code",
-    set_active: bool = True,
+    set_active: bool = True, to_global_root: bool = False,
 ) -> None:
     """Persist xAI OAuth tokens; *set_active* also promotes ``xai-oauth`` to ``active_provider``.
 
@@ -143,6 +189,11 @@ def _save_xai_oauth_tokens(
         # must write the rotated chain back to root or root keeps a revoked refresh token. Decide by
         # where the grant was resolved FROM (key presence lies: _store_provider_state creates it).
         state, source_path = _load_provider_state_with_source(auth_store, "xai-oauth")
+        global_root = _global_auth_file_path()
+        if to_global_root and global_root is not None:
+            # The grant came from root past an unusable profile slot (an expired role mirror): rotate root's state.
+            from hermes_cli.auth import _load_global_auth_store, _provider_state_in
+            state, source_path = _provider_state_in(_load_global_auth_store(), "xai-oauth"), global_root
         state = state if state is not None else {}
         state.update(tokens=tokens, last_refresh=last_refresh, auth_mode=auth_mode)
         if discovery:
@@ -152,7 +203,6 @@ def _save_xai_oauth_tokens(
         # Persisting good tokens resolves any prior refresh/login failure; a stale revoked-token
         # error left behind after a successful re-login looks like a live outage (fork #326).
         state.pop("last_auth_error", None)
-        global_root = _global_auth_file_path()
         if source_path is not None and global_root is not None and _same_path(source_path, global_root):
             # Root-only write-back: a profile copy would shadow root and disable write-through.
             _write_through_xai_oauth_to_global_root(state)
@@ -355,7 +405,8 @@ def refresh_xai_oauth_pure(
 
 
 def _refresh_xai_oauth_tokens(
-    tokens: Dict[str, Any], *, token_endpoint: str, redirect_uri: str = "", timeout_seconds: float
+    tokens: Dict[str, Any], *, token_endpoint: str, redirect_uri: str = "", timeout_seconds: float,
+    to_global_root: bool = False,
 ) -> Dict[str, Any]:
     # Keep the stored auth_mode (legacy logins may carry ``oauth_pkce``): refresh must not relabel it.
     from hermes_cli.auth import _load_auth_store, _load_provider_state, refresh_xai_oauth_pure
@@ -381,6 +432,7 @@ def _refresh_xai_oauth_tokens(
     _save_xai_oauth_tokens(
         updated_tokens, discovery={"token_endpoint": token_endpoint}, redirect_uri=redirect_uri,
         last_refresh=refreshed["last_refresh"], auth_mode=auth_mode, set_active=False,
+        to_global_root=to_global_root,
     )
     return updated_tokens
 
@@ -425,6 +477,14 @@ def resolve_xai_oauth_runtime_credentials(
 
     def _should_refresh(data: Dict[str, Any]) -> bool:
         access_token = _clean(data["tokens"].get("access_token"))
+        if data.get(_XAI_MIRROR_MARK):
+            # Role-mirror access-only grant: never refreshed on this host (the keeper re-mirrors it from the role).
+            if _xai_access_token_is_expiring(access_token, 0):
+                raise _xai_err(
+                    "xAI OAuth access token mirrored from the cpa role has expired and is never refreshed here; "
+                    "check xai-token-keeper on this host.", "xai_mirror_access_expired", relogin=False,
+                )
+            return False
         skew = (
             int(refresh_skew_seconds) if refresh_skew_seconds is not None
             else _xai_proactive_refresh_skew_seconds(access_token)
@@ -449,7 +509,7 @@ def resolve_xai_oauth_runtime_credentials(
                 try:
                     tokens = _refresh_xai_oauth_tokens(
                         tokens, token_endpoint=token_endpoint, redirect_uri=_clean(data.get("redirect_uri")),
-                        timeout_seconds=refresh_timeout_seconds,
+                        timeout_seconds=refresh_timeout_seconds, to_global_root=bool(data.get("from_global_root")),
                     )
                 except AuthError as exc:
                     if _is_terminal_xai_oauth_refresh_error(exc):
