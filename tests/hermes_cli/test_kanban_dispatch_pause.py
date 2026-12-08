@@ -256,7 +256,9 @@ def _write_marker(home, data: bytes):
     b'{"by": "x", "reason": "r", "engaged_at": -Infinity}',
     b'{"by": "x", "reason": "r", "engaged_at": 1e400}',
     b"[" * 200000,
-], ids=["nan", "inf", "-inf", "1e400", "deep-nesting"])
+    b"[" * 60000,                                  # under READ_CAP: json itself hits the recursion limit
+    b'{"engaged_at": 1' + b"0" * 400 + b"}",       # an integer past float range
+], ids=["nan", "inf", "-inf", "1e400", "deep-nesting", "deep-nesting-under-cap", "int-past-float"])
 def test_garbled_marker_holds_and_banner_says_unreadable(home, pages, body):
     assert _cli(home, "--board", "default", "init").returncode == 0
     _write_marker(home, body)
@@ -395,3 +397,69 @@ def test_check_returns_fast_with_a_slow_pager(home, monkeypatch):
     t0 = time.monotonic()
     assert kdp.check(logging.getLogger("t"), now=kdp.STALE_AFTER_S + 1) is True
     assert time.monotonic() - t0 < 0.2
+
+
+# ---- t_af2197c9: loose ends from the #772 desk read ----
+
+def test_lone_surrogate_marker_reads_unreadable_and_pages_once(home, pages):
+    path = _write_marker(home, b'{"by": "x", "reason": "\\ud800", "engaged_at": 1000}')
+    old = 1000.0
+    os.utime(path, (old, old))
+    state = kdp.get_state()
+    assert state["unreadable"] is True and state["reason"] is None, state
+    line = kdp.status_line(now=old + 60)
+    assert "unreadable" in line
+    line.encode("utf-8")
+    assert _check(logging.getLogger("t"), now=old + kdp.STALE_AFTER_S + 1) is True
+    assert len(pages) == 1
+    pages[0].encode("utf-8")
+
+
+def test_engage_with_a_lone_surrogate_reads_back_readable(home):
+    kdp.engage("bad byte \udcff here", "apollo", now=100.0)
+    state = kdp.get_state()
+    assert state["unreadable"] is False and state["by"] == "apollo", state
+    kdp.status_line().encode("utf-8")
+
+
+@pytest.mark.parametrize("reason", ["r" * 70000, "\u00e9" * 70000, "\U0001f600" * 70000],
+                         ids=["ascii", "bmp", "astral"])
+def test_overlong_reason_is_truncated_to_fit_the_read_cap(home, reason):
+    path = kdp.engage(reason, "apollo", now=100.0)
+    assert path.stat().st_size <= kdp.READ_CAP
+    state = kdp.get_state()
+    assert state["unreadable"] is False and state["by"] == "apollo" and state["engaged_at"] == 100.0, state
+    assert state["reason"].endswith(kdp.TRUNCATED_MARK) and state["reason"].startswith(reason[:100])
+
+
+def test_short_reason_is_not_truncated(home):
+    kdp.engage("decoy trip", "apollo", now=100.0)
+    assert kdp.get_state()["reason"] == "decoy trip"
+
+
+def test_oversize_regular_file_with_valid_json_prefix_is_unreadable(home):
+    head = b'{"by": "x", "reason": "r", "engaged_at": 1000}'
+    _write_marker(home, head + b" " * (kdp.READ_CAP - len(head)) + b"trailing garbage" * 400)
+    state = kdp.get_state()
+    assert state["unreadable"] is True and state["by"] is None, state
+
+
+def test_resume_lifts_an_empty_directory_marker(home):
+    (home / "state").mkdir()
+    kdp.marker_path().mkdir()
+    assert kdp.is_paused() is True
+    r = _cli(home, "dispatch-resume")
+    assert r.returncode == 0 and "resumed" in r.stdout, (r.stdout, r.stderr)
+    assert kdp.is_paused() is False
+
+
+def test_resume_refuses_a_non_empty_directory_marker_without_a_traceback(home):
+    (home / "state").mkdir()
+    kdp.marker_path().mkdir()
+    (kdp.marker_path() / "keep").write_text("x")
+    r = _cli(home, "dispatch-resume")
+    assert r.returncode != 0
+    out = r.stdout + r.stderr
+    assert str(kdp.marker_path()) in out and "STILL PAUSED" in out, out
+    assert "Traceback" not in out, out
+    assert kdp.is_paused() is True

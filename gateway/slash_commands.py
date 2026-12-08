@@ -653,9 +653,21 @@ class GatewaySlashCommandsMixin(
             link = await asyncio.to_thread(dashboard_link, invoking_session_id)
             return link or "Dashboard link unavailable: configure dashboard.public_url."
 
+        # Chat sets/lifts the dispatch pause only for a sender on the scope's admin list; with no
+        # list configured nobody qualifies (fail closed, t_af2197c9). run_slash checks the parsed verb.
+        try:
+            from gateway.slash_access import policy_for_runner_source
+
+            _policy = policy_for_runner_source(self, event.source)
+            _uid = getattr(event.source, "user_id", None)
+            chat_admin = bool(_policy.enabled and _uid and str(_uid) in _policy.admin_user_ids)
+        except Exception as exc:
+            logger.warning("/kanban: slash policy unresolved (%s); treating sender as non-admin", exc)
+            chat_admin = False
+
         try:
             output = await asyncio.to_thread(
-                run_slash, text, session_id=invoking_session_id
+                run_slash, text, session_id=invoking_session_id, chat_admin=chat_admin
             )
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)

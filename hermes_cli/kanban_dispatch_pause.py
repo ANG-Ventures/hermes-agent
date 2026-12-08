@@ -44,6 +44,7 @@ STALE_AFTER_S = 24 * 3600
 PAGE_RETRY_S = 600
 RESUME_CMD = "hermes kanban dispatch-resume"
 READ_CAP = 64 * 1024
+TRUNCATED_MARK = " [truncated]"
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -93,6 +94,19 @@ def _read_small(path: Path) -> bytes:
         os.close(fd)
 
 
+def _utf8_ok(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _utf8_safe(text: str) -> str:
+    """``text`` with any lone surrogate written as its ``\\udXXX`` escape, so it encodes as UTF-8."""
+    return text if _utf8_ok(text) else text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def get_state() -> Optional[dict]:
     """``{"by", "reason", "engaged_at", "unreadable"}`` or None when not paused. A corrupt body (or a non-finite
     ``engaged_at``) reports the file mtime as engaged_at and unreadable True."""
@@ -118,29 +132,62 @@ def get_state() -> Optional[dict]:
                 return state
             if not math.isfinite(at):   # NaN / ±Infinity / 1e400: no age, no page; keep the mtime
                 return state
+        by, reason = raw.get("by") or None, raw.get("reason") or None
+        for field in (by, reason):
+            if field is not None and not _utf8_ok(str(field)):   # a lone surrogate: no banner, no page body
+                return state
         state["unreadable"] = False
-        state["by"] = raw.get("by") or None
-        state["reason"] = raw.get("reason") or None
+        state["by"] = by
+        state["reason"] = reason
         if numeric:
             state["engaged_at"] = at
     return state
 
 
 def engage(reason: str, by: str, now: Optional[float] = None) -> Path:
-    """Write the marker (tmp + rename). Re-engaging replaces who/why/when."""
+    """Write the marker (tmp + rename). Re-engaging replaces who/why/when.
+
+    The body always reads back readable: a lone surrogate (an undecodable argv byte) is written escaped, and a
+    reason (then a by) too long for READ_CAP is cut, ending in TRUNCATED_MARK."""
     path = marker_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    body = {"by": by, "reason": reason, "engaged_at": time.time() if now is None else float(now)}
+    body = {"by": _utf8_safe(by), "reason": _utf8_safe(reason),
+            "engaged_at": time.time() if now is None else float(now)}
+
+    def _text() -> str:
+        return json.dumps(body, indent=2) + "\n"
+
+    for field in ("reason", "by"):
+        if len(_text().encode("utf-8")) <= READ_CAP:
+            break
+        # The longest prefix that fits (a char serializes to 1..12 bytes, so search, do not estimate).
+        full, lo, hi = body[field], 0, len(body[field])
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            body[field] = full[:mid] + TRUNCATED_MARK
+            if len(_text().encode("utf-8")) <= READ_CAP:
+                lo = mid
+            else:
+                hi = mid - 1
+        body[field] = full[:lo] + TRUNCATED_MARK
+    text = _text()
     tmp = path.with_name(f".{MARKER_NAME}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
     return path
 
 
 def disengage() -> bool:
-    """Remove the marker (and its page latch). True when a marker was removed."""
+    """Remove the marker (and its page latch). True when a marker was removed.
+
+    A DIRECTORY of the marker's name is removed only when empty; a non-empty one raises OSError (the caller names
+    the path), as does any other entry that cannot be removed. The pause then still holds."""
+    path = marker_path()
     try:
-        marker_path().unlink()
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            os.rmdir(path)
+        else:
+            path.unlink()
         lifted = True
     except FileNotFoundError:
         lifted = False

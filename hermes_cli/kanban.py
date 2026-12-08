@@ -2920,7 +2920,12 @@ def _cmd_dispatch_pause(args: argparse.Namespace) -> int:
 def _cmd_dispatch_resume(args: argparse.Namespace) -> int:
     """``dispatch-resume`` (t_86945556): remove the dispatch-pause marker; placement resumes on the next tick."""
     from hermes_cli import kanban_dispatch_pause as kdp
-    if kdp.disengage():
+    try:
+        lifted = kdp.disengage()
+    except OSError as exc:   # e.g. a non-empty directory of the marker's name: it still holds
+        return _err(f"dispatch-resume: cannot remove the marker at {kdp.marker_path()} "
+                    f"({exc.strerror or exc}); dispatch is STILL PAUSED. Remove it by hand.")
+    if lifted:
         print("kanban dispatch resumed: placement picks up on the next dispatcher tick")
     else:
         print(f"kanban dispatch is not paused (no marker at {kdp.marker_path()})")
@@ -5452,7 +5457,12 @@ Read-only commands are safe while an agent is running.\
 """
 
 
-def run_slash(rest: str, *, session_id: Optional[str] = None) -> str:
+# Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause is set and lifted
+# from a shell, or from chat only by a sender on the gateway's admin list for that scope.
+_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume"})
+
+
+def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None) -> str:
     """Execute a ``/kanban …`` string and return captured stdout/stderr.
 
     ``rest`` is everything after ``/kanban`` (may be empty).  Used from
@@ -5462,19 +5472,24 @@ def run_slash(rest: str, *, session_id: Optional[str] = None) -> str:
     ``session_id`` is the invoking chat session. The gateway passes it
     explicitly so ``create`` stamps it and the home-session guard sees it;
     ``None`` falls back to :func:`_caller_session_id`'s normal resolution.
+
+    ``chat_admin`` is set by the gateway: True when the sender is on the
+    scope's admin list (``allow_admin_from``), False otherwise, including
+    when no admin list is configured. False refuses
+    ``_CHAT_ADMIN_ONLY_ACTIONS``. ``None`` (the interactive CLI) is a shell.
     """
     token = _SLASH_SESSION_ID.set((session_id or "").strip() or None)
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.
     hand = kb.HAND_TYPED_SLASH.set(True)
     try:
-        return _run_slash(rest)
+        return _run_slash(rest, chat_admin=chat_admin)
     finally:
         kb.HAND_TYPED_SLASH.reset(hand)
         _SLASH_SESSION_ID.reset(token)
 
 
-def _run_slash(rest: str) -> str:
+def _run_slash(rest: str, *, chat_admin: Optional[bool] = None) -> str:
     import io
 
     # Non-posix split (Windows) keeps backslashes as path separators but
@@ -5533,6 +5548,13 @@ def _run_slash(rest: str) -> str:
         if tokens and tokens[0] in kvi.VERB_SCHEMAS and "input: required" not in str(exc):
             schema = kvi.schema_text(tokens[0]) + "\n"
         return f"⚠ /kanban usage error\n{_usage_for_error()}\n{schema}error: {exc}"
+
+    # Checked on the PARSED verb, so no spelling of it reaches the handler from chat.
+    action = getattr(args, "kanban_action", None)
+    if chat_admin is False and action in _CHAT_ADMIN_ONLY_ACTIONS:
+        return (f"/kanban {action} refused: the dispatch pause is set and lifted from a shell "
+                f"(`hermes kanban {action}`), or from chat only by a sender listed in this platform's "
+                "allow_admin_from. Nothing was changed.")
 
     with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
         try:
