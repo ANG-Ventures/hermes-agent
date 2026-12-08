@@ -1332,7 +1332,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # changes only WHICH rows rank, not the injected payload size/prefix (INV-3).
         self._temporal_search = self._truthy(self._config.get("temporal_search", False))
         # capture_provenance (default OFF, inert on deploy): stamp source_session_id,
-        # source_turn_index and source_turn_at on every auto-captured fact, and
+        # source_message_id and source_turn_at on every auto-captured fact, and
         # source_session_id on mem0_conclude writes. Metadata only (the server refuses
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
@@ -2123,35 +2123,31 @@ class Mem0MemoryProvider(MemoryProvider):
         if new_session_id:
             self._session_id = str(new_session_id)
 
-    @staticmethod
-    def _turn_arrival_ts(messages: Optional[List[Dict[str, Any]]]) -> Optional[float]:
-        """Wall-clock time the turn's user message arrived: the ``timestamp`` the turn builder
-        stamps on it (the platform event time for gateway input). None when absent."""
-        for m in reversed(messages or []):
-            if isinstance(m, dict) and m.get("role") == "user":
-                ts = m.get("timestamp")
-                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts) and ts > 0:
-                    return float(ts)
-                return None
-        return None
-
-    def _turn_provenance(self, session_id: str, turn_index: Optional[int],
-                         messages: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    def _turn_provenance(self, session_id: str,
+                         turn_user_message: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """source_* metadata for one auto-captured turn, or None while capture_provenance is off.
-        source_turn_at falls back to now (sync time, at most one turn late; never drain time)."""
+
+        source_session_id + source_message_id address the persisted user message that opened the turn
+        (its durable ``message_uid``, kept by every compaction copy and restore). source_turn_at is that
+        message's own timestamp; without one it is sync time and source_turn_at_defaulted is True."""
         if not self._capture_provenance:
             return None
         from datetime import datetime, timezone
-        ts = self._turn_arrival_ts(messages)
+        msg = turn_user_message if isinstance(turn_user_message, dict) else {}
+        ts = msg.get("timestamp")
+        known = isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts) and ts > 0
         prov: Dict[str, Any] = {
             "source_turn_at": datetime.fromtimestamp(
-                ts if ts is not None else time.time(), tz=timezone.utc).isoformat(),
+                float(ts) if known else time.time(), tz=timezone.utc).isoformat(),
         }
+        if not known:
+            prov["source_turn_at_defaulted"] = True
         sid = session_id or self._session_id
         if sid:
             prov["source_session_id"] = sid
-        if isinstance(turn_index, int) and not isinstance(turn_index, bool) and turn_index > 0:
-            prov["source_turn_index"] = turn_index
+        uid = msg.get("message_uid")
+        if isinstance(uid, str) and uid:
+            prov["source_message_id"] = uid
         return prov
 
     def _conclude_metadata(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
@@ -2161,8 +2157,7 @@ class Mem0MemoryProvider(MemoryProvider):
         return metadata
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
-                  messages: Optional[List[Dict[str, Any]]] = None,
-                  turn_index: Optional[int] = None) -> None:
+                  turn_user_message: Optional[Dict[str, Any]] = None) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2199,7 +2194,7 @@ class Mem0MemoryProvider(MemoryProvider):
         try:
             # a stable per-turn ordinal so the idempotency key is deterministic across retries
             self._capture_turn_ordinal = getattr(self, "_capture_turn_ordinal", 0) + 1
-            provenance = self._turn_provenance(session_id, turn_index, messages)
+            provenance = self._turn_provenance(session_id, turn_user_message)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",

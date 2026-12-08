@@ -66,19 +66,31 @@ class TestSyncExternalMemoryForTurn:
         assert kwargs["turn_author"] == {"id": "bot:alpha", "name": "Alpha", "is_bot": True}
         assert kwargs["session_id"] == "test_session_001"
 
-    # --- Per-turn index (mem0 capture_provenance) ------------------------
+    # --- The turn's own user message (mem0 capture_provenance) ----------
 
-    def test_user_turn_count_reaches_sync_all_as_turn_index(self):
+    def test_persist_anchor_reaches_sync_all_as_turn_user_message(self):
         agent = _bare_agent()
-        agent._user_turn_count = 4
+        turn_user = {"role": "user", "content": "What changed?", "message_uid": "u" * 32, "timestamp": 1.0}
+        # The LAST user message in the list is a later steer, not this turn's opener.
+        messages = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "a"},
+                    turn_user, {"role": "assistant", "content": "b"}, {"role": "user", "content": "steer"}]
+        agent._persist_user_message_idx = 2
         agent._sync_external_memory_for_turn(
             original_user_message="What changed?", final_response="Nothing.", interrupted=False,
+            messages=messages,
         )
-        assert agent._memory_manager.sync_all.call_args.kwargs["turn_index"] == 4
+        assert agent._memory_manager.sync_all.call_args.kwargs["turn_user_message"] is turn_user
 
-    def test_no_turn_count_sends_no_turn_index(self):
-        agent = _bare_agent()   # bare agent: no _user_turn_count attribute
-        agent._sync_external_memory_for_turn(
-            original_user_message="What changed?", final_response="Nothing.", interrupted=False,
-        )
-        assert "turn_index" not in agent._memory_manager.sync_all.call_args.kwargs
+    def test_no_valid_anchor_sends_no_turn_user_message(self):
+        for idx, messages in ((None, [{"role": "user", "content": "x"}]),      # bare agent: no anchor
+                              (5, [{"role": "user", "content": "x"}]),          # out of range
+                              (0, [{"role": "assistant", "content": "x"}]),     # not a user row
+                              (0, None)):                                       # no transcript
+            agent = _bare_agent()
+            if idx is not None:
+                agent._persist_user_message_idx = idx
+            agent._sync_external_memory_for_turn(
+                original_user_message="What changed?", final_response="Nothing.", interrupted=False,
+                messages=messages,
+            )
+            assert "turn_user_message" not in agent._memory_manager.sync_all.call_args.kwargs

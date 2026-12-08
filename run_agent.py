@@ -1063,10 +1063,14 @@ class AIAgent(
             turn_author = getattr(self, "_turn_author", None)
             if turn_author is not None:
                 sync_kwargs["turn_author"] = turn_author
-            # 1-based index of this user turn in the session (hydrated from history on resume).
-            turn_index = getattr(self, "_user_turn_count", None)
-            if isinstance(turn_index, int) and turn_index > 0:
-                sync_kwargs["turn_index"] = turn_index
+            # The user message that opened this turn: the persist anchor (re-anchored by compaction), already
+            # flushed, so it carries its durable message_uid and timestamp. Passed as the dict, not an index,
+            # because the background sync may run after the live list has moved on.
+            turn_user_idx = getattr(self, "_persist_user_message_idx", None)
+            if messages is not None and type(turn_user_idx) is int and 0 <= turn_user_idx < len(messages):
+                turn_user_message = messages[turn_user_idx]
+                if isinstance(turn_user_message, dict) and turn_user_message.get("role") == "user":
+                    sync_kwargs["turn_user_message"] = turn_user_message
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
             if not is_trivial_prompt(user_text):

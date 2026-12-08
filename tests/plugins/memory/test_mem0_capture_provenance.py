@@ -1,9 +1,10 @@
-"""capture_provenance: source_session_id / source_turn_index / source_turn_at on auto-captured facts.
+"""capture_provenance: source_session_id / source_message_id / source_turn_at on auto-captured facts.
 
 Switch OFF (the default) must leave every write byte-identical to before: the drain path stamps
-only ``capture_idem`` and a mem0_conclude write gains nothing. Switch ON stamps the three fields
-on the drain path (``source_turn_at`` = when the user's message arrived, not drain time) and only
-``source_session_id`` on mem0_conclude writes.
+only ``capture_idem`` and a mem0_conclude write gains nothing. Switch ON stamps, on the drain path,
+the session-store address of the user message that opened the turn (session + durable
+``message_uid``) and that message's own time (``source_turn_at``, with ``source_turn_at_defaulted``
+when it had none), and only ``source_session_id`` on mem0_conclude writes.
 
 The provider runs the REAL ``_DirectRestMem0Client`` against a local HTTP stub of the mem0 REST
 API, so what is asserted is the JSON body that would reach the server. No production store.
@@ -63,14 +64,17 @@ def off(monkeypatch, tmp_path):
     server.stop()
 
 
-def _messages(ts=ARRIVED):
-    user = {"role": "user", "content": "I moved the NAS to 192.168.1.50."}
+UID = "a" * 32
+
+
+def _turn_user(ts=ARRIVED, uid=UID):
+    """The persisted user message that opened the turn, as the agent hands it over after the flush."""
+    msg = {"role": "user", "content": "I moved the NAS to 192.168.1.50."}
     if ts is not None:
-        user["timestamp"] = ts
-    return [{"role": "user", "content": "earlier turn", "timestamp": ts - 600 if ts else None},
-            {"role": "assistant", "content": "ok"},
-            user,
-            {"role": "assistant", "content": "Noted."}]
+        msg["timestamp"] = ts
+    if uid is not None:
+        msg["message_uid"] = uid
+    return msg
 
 
 def _sync_and_drain(provider, **kw):
@@ -89,41 +93,45 @@ def test_switch_defaults_off(off):
     assert provider._capture_provenance is False
 
 
-def test_drain_write_carries_the_three_fields_when_on(on):
+def test_drain_write_carries_the_turn_reference_when_on(on):
     provider, store = on
-    _sync_and_drain(provider, session_id="sess-42", messages=_messages(), turn_index=7)
+    _sync_and_drain(provider, session_id="sess-42", turn_user_message=_turn_user())
     posts = _auto_posts(store)
     assert len(posts) == 1
     md = posts[0]["metadata"]
     assert md["source_session_id"] == "sess-42"
-    assert md["source_turn_index"] == 7
-    assert md["source_turn_at"] == ARRIVED_ISO          # arrival time, not drain time
+    assert md["source_message_id"] == UID
+    assert md["source_turn_at"] == ARRIVED_ISO          # the message's own time, not drain time
+    assert "source_turn_at_defaulted" not in md
+    assert "source_turn_index" not in md                # dropped: not stable across compaction/resume
     assert md["capture_idem"]                           # existing link unchanged
 
 
 def test_drain_write_is_unchanged_when_off(off):
     provider, store = off
-    _sync_and_drain(provider, session_id="sess-42", messages=_messages(), turn_index=7)
+    _sync_and_drain(provider, session_id="sess-42", turn_user_message=_turn_user())
     posts = _auto_posts(store)
     assert len(posts) == 1
     assert set(posts[0]["metadata"]) == {"write_kind", "capture_idem"}
 
 
-def test_turn_at_falls_back_to_sync_time_without_a_stamped_user_message(on):
+def test_turn_at_falls_back_to_sync_time_and_says_so(on):
     provider, store = on
     before = time.time()
-    _sync_and_drain(provider, session_id="sess-42", messages=_messages(ts=None), turn_index=3)
+    _sync_and_drain(provider, session_id="sess-42", turn_user_message=_turn_user(ts=None))
     md = _auto_posts(store)[0]["metadata"]
     got = datetime.fromisoformat(md["source_turn_at"]).timestamp()
     assert before - 1 <= got <= time.time() + 1
-    assert md["source_turn_index"] == 3
+    assert md["source_turn_at_defaulted"] is True
+    assert md["source_message_id"] == UID
 
 
-def test_missing_turn_index_is_omitted_not_invented(on):
+def test_no_turn_message_omits_the_id_and_defaults_the_time(on):
     provider, store = on
-    _sync_and_drain(provider, session_id="sess-42", messages=_messages())
+    _sync_and_drain(provider, session_id="sess-42")
     md = _auto_posts(store)[0]["metadata"]
-    assert "source_turn_index" not in md
+    assert "source_message_id" not in md
+    assert md["source_turn_at_defaulted"] is True
     assert md["source_session_id"] == "sess-42"
 
 
@@ -133,7 +141,7 @@ def test_conclude_gains_only_session_id_when_on(on):
     assert out == {"result": "Fact stored."}
     md = store.posts[-1]["metadata"]
     assert md["source_session_id"] == "sess-init"
-    assert "source_turn_index" not in md and "source_turn_at" not in md
+    assert set(md) == {"write_kind", "dedup_hash", "source_session_id"}
 
 
 def test_conclude_session_follows_session_switch(on):
@@ -159,8 +167,8 @@ def test_drain_passes_only_known_provenance_keys():
         def lease_one(self, **kw):
             return {"idem_key": "k1", "attempts": 0, "kind": "turn", "payload": {
                 "user": "u", "assistant": "a", "provenance": {
-                    "source_session_id": "s", "source_turn_index": 2, "source_turn_at": ARRIVED_ISO,
-                    "write_kind": "deliberate", "source_bogus": 1}}}
+                    "source_session_id": "s", "source_message_id": UID, "source_turn_at": ARRIVED_ISO,
+                    "source_turn_at_defaulted": True, "write_kind": "deliberate", "source_bogus": 1}}}
 
         def __getattr__(self, name):
             return MagicMock()
@@ -171,5 +179,84 @@ def test_drain_passes_only_known_provenance_keys():
     assert worker.drain_once() is True
     md = added[0]["metadata"]
     assert md == {"write_kind": "auto", "capture_idem": "k1", "source_session_id": "s",
-                  "source_turn_index": 2, "source_turn_at": ARRIVED_ISO}
+                  "source_message_id": UID, "source_turn_at": ARRIVED_ISO, "source_turn_at_defaulted": True}
     assert set(PROVENANCE_KEYS) <= set(md)
+
+
+# --- The stamped reference resolves to the turn's user message across compaction and resume ---------
+#
+# A real AIAgent + SessionDB: compaction (in place, and rotation to a child session) and a cold resume
+# from the store run between turns. The (source_session_id, source_message_id) pair a fact carries must
+# select exactly the user message that opened its turn, and source_turn_at must be that row's time.
+# A turn counter cannot do this: rotation does not reset it and a resume re-counts the compacted history.
+
+def _resolve(db, md):
+    rows = db._conn.execute(
+        "SELECT content, timestamp FROM messages WHERE session_id = ? AND message_uid = ? AND active = 1",
+        (md["source_session_id"], md["source_message_id"])).fetchall()
+    assert len(rows) == 1, rows
+    content, ts = rows[0]
+    assert md["source_turn_at"] == datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    return content
+
+
+def _run_turn(agent, provider, store, messages, text, arrived):
+    """One turn the way finalize_turn ends it: persist, then the external-memory sync, then the drain."""
+    agent._memory_manager = MagicMock()
+    messages.append({"role": "user", "content": text, "timestamp": arrived})
+    agent._persist_user_message_idx = len(messages) - 1
+    # A mid-turn steer after the opener: the last user message is NOT this turn's.
+    messages.append({"role": "assistant", "content": "working"})
+    messages.append({"role": "user", "content": f"steer during {text}", "timestamp": arrived + 5})
+    messages.append({"role": "assistant", "content": "done"})
+    agent._persist_session(messages, conversation_history=None)
+    agent._sync_external_memory_for_turn(original_user_message=text, final_response="done",
+                                         interrupted=False, messages=messages)
+    kw = agent._memory_manager.sync_all.call_args.kwargs
+    provider.sync_turn(text, "done", session_id=kw["session_id"], turn_user_message=kw["turn_user_message"])
+    worker = provider._capture_pipeline._worker
+    while worker.drain_once():
+        pass
+    return _auto_posts(store)[-1]["metadata"]
+
+
+@pytest.mark.parametrize("in_place", [True, False], ids=["in_place", "rotation"])
+def test_reference_resolves_across_compaction_and_resume(on, tmp_path, in_place):
+    from contextlib import closing
+
+    from agent.conversation_compression import compress_context
+    from hermes_state import SessionDB
+
+    from tests.agent.test_context_engine_message_uid import _make_agent, _seed
+
+    provider, store = on
+    db_path = tmp_path / "sessions" / "state.db"
+    db_path.parent.mkdir()
+    sid = f"20261207_170000_{'inplace' if in_place else 'rotate'}"
+    with closing(SessionDB(db_path=db_path)) as db:
+        _seed(db, sid)                                   # three earlier user turns
+        restored = db.get_messages_as_conversation(sid)
+        agent = _make_agent(db, sid)
+        agent.compression_in_place = in_place
+        agent._session_db_created = True
+        agent._last_flushed_db_idx = len(restored)
+        messages, _ = compress_context(agent, restored, approx_tokens=100_000, system_message="sys")
+        if not in_place:
+            assert agent.session_id != sid               # rotated to a child session
+
+        md1 = _run_turn(agent, provider, store, messages, "turn after compaction", ARRIVED)
+        assert md1["source_session_id"] == agent.session_id
+        assert _resolve(db, md1) == "turn after compaction"
+        live_sid = agent.session_id
+
+    # Cold resume: a fresh store handle and a fresh agent restored from it.
+    with closing(SessionDB(db_path=db_path)) as db2:
+        history = db2.get_messages_as_conversation(live_sid)
+        agent2 = _make_agent(db2, live_sid)
+        agent2._session_db_created = True
+        agent2._last_flushed_db_idx = len(history)
+        md2 = _run_turn(agent2, provider, store, list(history), "turn after resume", ARRIVED + 60)
+        assert _resolve(db2, md2) == "turn after resume"
+        # The fact written before the restart still addresses its own turn.
+        assert _resolve(db2, md1) == "turn after compaction"
+        assert md1["source_message_id"] != md2["source_message_id"]
