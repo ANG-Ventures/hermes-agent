@@ -465,3 +465,64 @@ def test_a_complete_that_the_kernel_routes_to_review_is_no_receipt(env, gh):
     res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
     assert res.get("surface") and "not done" in res["degraded"], res
     assert not [r for r in _receipts(entry["task_id"]) if r.get("action") == "complete"]
+
+
+# --- Prism round 3 (bd36bf57) -----------------------------------------------------------------------------------
+
+def test_an_open_pr_recorded_only_in_survivor_metadata_surfaces(env, gh):
+    """Prism a4931117b696: survivor.refs / survivor.claims PRs are named (must be merged), never own."""
+    _pr(gh, 71)
+    _pr(gh, 90, state="open")
+    entry = _mechanical(env, result="done")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, metadata) "
+                     "VALUES (?,?,?,?,?,?)", (entry["task_id"], "daedalus", "done", 1, 2, json.dumps(
+                         {"pr_url": f"https://github.com/{REPO}/pull/71",
+                          "survivor": {"refs": [{"pr": f"{REPO}#90"}]}})))
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
+    assert res.get("surface") and f"{REPO.lower()}#90 is open" in res["degraded"].lower(), res
+    assert _status(entry["task_id"]) == "blocked" and not _receipts(entry["task_id"])
+
+
+def test_a_survivor_ref_alone_is_not_the_cards_own_pr(env, gh):
+    _pr(gh, 71, head_ref="feature/no-card-id")
+    entry = _mechanical(env, result="done")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, metadata) "
+                     "VALUES (?,?,?,?,?,?)", (entry["task_id"], "daedalus", "done", 1, 2, json.dumps(
+                         {"survivor": {"claims": [{"pr": f"{REPO}#71"}]}})))
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
+    assert res.get("surface") and "no PR of its own" in res["degraded"], res
+
+
+def test_the_kernel_route_is_refused_before_any_write(env, gh):
+    """Prism 47b2e2074759 (r3): the exact text complete_task gets is checked with the kernel's reader first; a route
+    to review is a surface with the card untouched and complete_task never called."""
+    _pr(gh, 71)
+    entry = _mechanical(env, status="ready")
+    seen: list = []
+    env["monkeypatch"].setattr(yes, "kernel_open_fn",
+                               lambda result, summary, md, tid: seen.append(summary) or [f"{REPO}#90"])
+    called: list = []
+    env["monkeypatch"].setattr(kb, "complete_task", lambda *a, **k: called.append(1) or True)
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
+    assert res.get("surface") and "route the handoff to review" in res["degraded"], res
+    assert seen and seen[0].startswith(ah.MARKER) and not called
+    assert _status(entry["task_id"]) == "ready" and not _receipts(entry["task_id"])
+
+
+def test_default_pr_read_is_pinned_to_github_com(monkeypatch):
+    """Prism 74342424b7fd: a GH_HOST in the env must not answer the merge guard."""
+    import subprocess as sp
+
+    argv: list = []
+
+    class P:
+        returncode, stdout = 0, json.dumps({"state": "closed", "merged_at": "x", "draft": False,
+                                            "head": {"sha": HEAD, "ref": "b"}, "merge_commit_sha": MERGE})
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(sp, "run", lambda a, **k: argv.append(a) or P())
+    pr = yes._default_pr_read(REPO, 71)
+    assert argv[0][:4] == ["gh", "api", "--hostname", "github.com"], argv
+    assert pr["state"] == "merged" and pr["merge_sha"] == MERGE

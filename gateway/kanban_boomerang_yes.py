@@ -61,9 +61,15 @@ def _default_pr_read(repo: str, number: int) -> Optional[dict]:
     """``{state: open|closed|merged, draft, head, merge_sha, head_ref}`` from ONE REST read (never GraphQL), None = unknown."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
-    from gateway.kanban_owner_wake import _gh_json
+    import json
 
-    pr = _gh_json(f"repos/{repo}/pulls/{int(number)}")
+    try:   # pinned to github.com like the kernel's reader: a GH_HOST in the env must not answer (Prism 74342424b7fd)
+        proc = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{repo}/pulls/{int(number)}"],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                              check=False)
+        pr = json.loads(proc.stdout or "null") if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
     if not isinstance(pr, dict) or not pr.get("state"):
         return None
     return {"state": "merged" if pr.get("merged_at") else str(pr["state"]), "draft": bool(pr.get("draft")),
@@ -160,6 +166,22 @@ def _default_close_gate(conn: Any, task_id: str) -> Optional[str]:
 close_gate_fn = _default_close_gate
 
 
+def _default_kernel_open(result: Optional[str], summary: str, metadata: dict, task_id: str) -> list:
+    """The open PRs ``complete_task`` would route this exact handoff to review on: the kernel's own reader over the
+    exact text it is about to be given (Prism 47b2e2074759). Unreadable = open there, so it is open here too."""
+    from hermes_cli import kanban_open_pr as _op
+
+    query = _op._default_query()   # noqa: SLF001 -- None inside pytest: the seam is replaced there
+    if query is None:
+        return []
+    return [f"{r.repo}#{r.number}" for r in _op.open_pr_refs(result, summary, metadata=metadata, query_fn=query,
+                                                              task_id=task_id)]
+
+
+#: ``(result, summary, metadata, task_id) -> ["o/r#n", ...]``
+kernel_open_fn = _default_kernel_open
+
+
 # --- the card's PRs ----------------------------------------------------------------------------------------------
 
 def _refs(texts: list, metadata: Optional[dict] = None) -> list:
@@ -188,6 +210,8 @@ def card_prs(kb: Any, conn: Any, task: Any) -> tuple:
         prose += _refs([run.summary])
         if isinstance(run.metadata, dict):
             declared += _refs([], run.metadata)
+            # Prism a4931117b696: survivor refs/claims the board records are named (must be merged), never own.
+            prose += _refs(_op.recorded_pr_refs(run.metadata))
     named = declared + prose + _refs([getattr(task, "body", None)])
     dedup = lambda xs: list(dict.fromkeys((r.lower(), n) for r, n, _f in xs))   # noqa: E731
     own = dedup([x for x in declared if x[2]])

@@ -1646,8 +1646,15 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
                 # Prism fcb1c6c24780: complete_task stores ``result`` from its argument; a guarded close keeps the
                 # card's own result (its PR evidence and handoff), the child's line goes in the summary.
                 keep = getattr(task, "result", None) if entry.get("row") in _yes.COMPLETE_ROWS else None
-                if not kb.complete_task(conn, tid, summary=f"{MARKER} {summary}", result=keep,
-                                        metadata={"via": VIA, "delegation_id": entry["delegation_id"]}):
+                sent, md = f"{MARKER} {summary}", {"via": VIA, "delegation_id": entry["delegation_id"]}
+                if status != "review" and entry.get("row") in _yes.COMPLETE_ROWS:
+                    # Prism 47b2e2074759: refuse BEFORE the write when the kernel would route this exact handoff
+                    # to review (it reads the clipped text it is given, with its own reader).
+                    routed = _yes.kernel_open_fn(keep, sent, md, tid)
+                    if routed:
+                        raise _YesRefused("the board would route the handoff to review on open PR "
+                                          + ", ".join(routed[:3]))
+                if not kb.complete_task(conn, tid, summary=sent, result=keep, metadata=md):
                     raise RuntimeError("complete refused")
                 # Prism 47b2e2074759: complete_task may route the card to review instead; that is no close.
                 after = getattr(kb.get_task(conn, tid), "status", None)
