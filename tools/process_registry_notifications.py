@@ -222,12 +222,15 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         idx, r_truncated = r.get("task_index", 0), _is_truncated(r)
         r_status, r_summary, r_error = r.get("status", "?"), r.get("summary"), r.get("error")
         r_goal = goals[idx] if idx < len(goals) else r.get("goal", "")
-        icon = "⚠" if r_truncated else ("✓" if r_status in _DONE else "✗")
+        r_schema_bad = r.get("schema_valid") is False
+        icon = "⚠" if r_truncated or (r_schema_bad and r_status in _DONE) else ("✓" if r_status in _DONE else "✗")
         header = (f"--- {icon} TASK {idx + 1}/{n}" + (f": {r_goal}" if r_goal else "") + f"  (status={r_status}"
                   + (f", api_calls={r['api_calls']}" if r.get("api_calls") else "")
                   + (f", {r['duration_seconds']}s" if r.get("duration_seconds") is not None else "")
-                  + (", TRUNCATED: hit max_iterations — work may be incomplete" if r_truncated else ""))
+                  + (", TRUNCATED: hit max_iterations — work may be incomplete" if r_truncated else "")
+                  + (f", schema_valid={str(r['schema_valid']).lower()}" if "schema_valid" in r else ""))
         lines += ["", header + ") ---"]
+        lines += _schema_lines(r)
         if r_status in _DONE and r_summary:
             if r_truncated:
                 lines.append(_TRUNCATED_SUMMARY_NOTE)
@@ -242,6 +245,20 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
             lines.append(f"Full live transcript (complete tool/assistant trace): {r['live_transcript']}")
         lines += _process_accounting_lines(r)
     return "\n".join(lines)
+
+
+def _schema_lines(r: dict) -> list:
+    """The output_schema outcome the foreground tool result carries (``schema_errors``, ``schema_note``), so a background
+    completion never presents raw, unvalidated text as if it satisfied the schema (Prism fadbcaca6370, t_cf8d3646)."""
+    if r.get("schema_valid") is not False:
+        return []
+    retries = r.get("schema_retries")
+    lines = ["OUTPUT_SCHEMA NOT SATISFIED" + (f" (after {retries} retry)" if retries else "")
+             + ": the text below is the child's raw, unvalidated final answer."]
+    lines += [f"  schema error: {e}" for e in (r.get("schema_errors") or [])]
+    if r.get("schema_note"):
+        lines.append(r["schema_note"])
+    return lines
 
 
 def _process_accounting_lines(r: dict) -> list:

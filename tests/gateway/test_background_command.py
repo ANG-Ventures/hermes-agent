@@ -92,7 +92,9 @@ class TestRunBackgroundTask:
             mock_agent_instance = MagicMock()
             mock_agent_instance.shutdown_memory_provider = MagicMock()
             mock_agent_instance.close = MagicMock()
-            mock_agent_instance.run_conversation.return_value = mock_result
+            flag_at_run = []
+            mock_agent_instance.run_conversation.side_effect = lambda **_kw: (
+                flag_at_run.append(mock_agent_instance.background_task_agent), mock_result)[1]
             MockAgent.return_value = mock_agent_instance
 
             await runner._run_background_task("say hello", source, "bg_test")
@@ -109,6 +111,9 @@ class TestRunBackgroundTask:
         assert agent_kwargs["checkpoint_max_file_size_mb"] == 3
         mock_agent_instance.shutdown_memory_provider.assert_called_once()
         mock_agent_instance.close.assert_called_once()
+        # t_cf8d3646: marked as a one-turn /background agent before it runs, so a defaulted granted delegate_task
+        # keeps its result in this reply (tools.delegate_tool._parent_receives_later_result).
+        assert flag_at_run == [True]
 
 # ---------------------------------------------------------------------------
 # /bg in help and known_commands

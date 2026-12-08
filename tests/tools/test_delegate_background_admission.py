@@ -115,6 +115,8 @@ def test_pool_capacity_refusal_is_a_non_start(monkeypatch):
     assert out["status"] == "rejected", out
     assert out["reason"] == "pool_capacity"
     assert out["started"] is False
+    # t_cf8d3646 S3: background=false is not honoured for an ungranted model call; the note must not offer it.
+    assert "background=false" not in out["note"], out["note"]
     assert seen["built"] == [], "a refused call must not create a child session"
     assert seen["ran"] == [], "a refused call must not run child work"
     assert elapsed < 5
@@ -204,3 +206,43 @@ def test_finite_session_keeps_its_synchronous_contract(monkeypatch):
 
     assert out.get("status") != "rejected", out
     assert seen["ran"] == ["investigate X"]
+
+
+def test_refusal_note_offers_the_foreground_only_when_the_caller_can_use_it():
+    """t_cf8d3646 S3: only a call carrying a sign_grant can rerun in this turn with background=false."""
+    import tools.delegate_tool as dt
+
+    granted = json.loads(dt._background_not_started({"reason": "pool_capacity"}, ["g"], foreground_ok=True))
+    ungranted = json.loads(dt._background_not_started({"reason": "pool_capacity"}, ["g"]))
+    assert "pass background=false to run it in this turn" in granted["note"]
+    assert "background=false" not in ungranted["note"]
+    assert ungranted["note"].endswith("Retry later, or do the work yourself.")
+
+
+def test_background_completion_carries_output_schema_failure(monkeypatch):
+    """t_cf8d3646 S1 (Prism fadbcaca6370): a background batch whose child failed output_schema validation tells the
+    parent so in the completion message, as the foreground tool result does (schema_valid/errors/note)."""
+    from tools.process_registry_notifications import _format_async_delegation
+
+    dt, seen = _seams(monkeypatch)
+
+    def run(task_index, goal, child=None, parent_agent=None, **kw):
+        return {"task_index": task_index, "status": "completed", "summary": "not json at all", "api_calls": 1,
+                "duration_seconds": 0.0, "model": "m", "exit_reason": "completed", "schema_valid": False,
+                "schema_retries": 1, "schema_errors": ["$: expected object"],
+                "schema_note": "Final answer does not satisfy the declared output_schema (after 1 retry)"}
+
+    monkeypatch.setattr(dt, "_run_single_child", run)
+    set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",
+                     async_delivery=True)
+    out = json.loads(dt.delegate_task(goal="investigate X", background=True, parent_agent=_parent()))
+    assert out["status"] == "dispatched", out
+    evt = process_registry.completion_queue.get(timeout=10)
+    while evt.get("delegation_id") != out["delegation_id"]:  # an earlier test's occupier may finish late
+        evt = process_registry.completion_queue.get(timeout=10)
+    text = _format_async_delegation(evt)
+    assert "schema_valid=false" in text, text
+    assert "OUTPUT_SCHEMA NOT SATISFIED (after 1 retry)" in text
+    assert "schema error: $: expected object" in text
+    assert "Final answer does not satisfy the declared output_schema" in text
+    assert "--- ⚠ TASK 1/1" in text

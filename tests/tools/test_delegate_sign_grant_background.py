@@ -38,6 +38,7 @@ def _clean_queue_and_context(monkeypatch):
     for var in sc._VAR_MAP.values():
         var.set(sc._UNSET)
     sc._SESSION_ASYNC_DELIVERY.set(sc._UNSET)
+    sc._SESSION_DELEGATION_ASYNC.set(True)  # 757's flag: a direct declare_stateless_for_delegation() must not leak
     os.environ.pop("HERMES_SESSION_ID", None)
     _drain_all()
 
@@ -435,3 +436,117 @@ def test_a_granted_call_with_background_omitted_in_a_side_agent_stays_in_the_for
         set_session_vars(session_key="k", session_id="s", source="tui", ui_session_id="ui-1", cron_session="")
     assert _model_background_value({"tasks": [_task(board)]}, parent) is False
     assert _model_background_value({"tasks": [_task(board)], "background": True}, parent) is True
+
+
+def test_a_gateway_background_task_agent_keeps_a_defaulted_granted_call_in_the_foreground(board):
+    """t_cf8d3646 S4: a gateway /background task agent has the chat's platform bound but is one turn replied to as its
+    own message; a later completion would land as a new main-chat turn. Omitted `background` keeps the foreground; an
+    explicit value still wins."""
+    from tools.delegate_tool import _model_background_value
+
+    parent = _parent()
+    parent.platform = "discord"
+    set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s", async_delivery=True)
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is True  # the main chat agent: background
+    parent.background_task_agent = True
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is False
+    assert _model_background_value({"tasks": [_task(board)], "background": True}, parent) is True
+
+
+def test_a_direct_delegation_stateless_declaration_is_declared_here():
+    """Hygiene (t_cf8d3646): set #757's delegation-async flag off WITHOUT the adapter's reset. The next test fails if
+    this module's fixture does not restore it."""
+    from gateway.session_context import declare_stateless_for_delegation, delegation_async_supported
+
+    declare_stateless_for_delegation()
+    assert delegation_async_supported() is False
+
+
+def test_the_delegation_stateless_declaration_does_not_leak_into_the_next_test():
+    from gateway.session_context import delegation_async_supported
+
+    assert delegation_async_supported() is True
+
+
+# --- Mutation survivors of #747's foreground/background decision (t_cf8d3646 send-back 1, desk read K5) ---
+
+
+def test_m3_a_granted_call_with_background_omitted_in_a_single_query_chat_runs_in_this_turn(board, monkeypatch):
+    """M3: a -Q/--oneshot chat (HERMES_SINGLE_QUERY_SESSION=1) on an agent whose platform is cli owns no later turn.
+    Omitted `background` resolves to False, the batch runs inline with no forced-sync note, and the grant is the
+    TURN's (live after the batch until the turn revokes it)."""
+    from tools.delegate_tool import _model_background_value
+
+    seen = {}
+
+    def body(task_index, goal, *a, **kw):
+        seen["goal"] = goal
+        return _ok(task_index, goal)
+
+    dt, _child = _patch(monkeypatch, body)
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    parent = _parent()
+    parent.platform = "cli"
+    call = {"tasks": [_task(board)]}
+    assert _model_background_value(call, parent) is False
+    out = json.loads(dt.delegate_task(tasks=call["tasks"], background=_model_background_value(call, parent),
+                                      parent_agent=parent))
+    assert out["results"][0]["status"] == "completed", out
+    assert "note" not in out, out
+    assert "your parent's turn" in seen["goal"]
+    assert len(parent.__dict__.get("_sign_grants") or []) == 1
+    assert "turn_held" not in out
+
+
+def test_m10_a_granted_foreground_batch_below_the_top_level_carries_no_turn_held_fields(board, monkeypatch):
+    """M10: turn_held is the top-level chat's cost line; an orchestrator child (depth 1) has no chat to hold.
+
+    On the real path a depth-1 call never holds a grant (mint refuses it), so the depth check in the turn_held block
+    is a second guard; the second arm lets a grant through the mint seam so that guard alone decides."""
+    import tools.delegate_tool_sign_grant as sg
+
+    dt, _child = _patch(monkeypatch, _ok)
+    monkeypatch.setattr(dt, "_get_max_spawn_depth", lambda: 2)
+    parent = _parent()
+    parent._delegate_depth = 1
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=parent))
+    assert "only a top-level session may mint" in out.get("error", ""), out
+    assert "turn_held_seconds" not in out and "turn_held" not in out, out
+
+    monkeypatch.setattr(sg, "mint_for_children", lambda children, *a, **k: [{"grant_id": "g-depth1"}])
+    monkeypatch.setattr(sg, "register_turn_grants", lambda *a, **k: None)
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=parent))
+    assert out["results"][0]["status"] == "completed", out
+    assert "turn_held_seconds" not in out and "turn_held" not in out, out
+
+
+def test_m11_a_read_error_keeps_a_defaulted_granted_call_in_the_foreground(board, monkeypatch):
+    """M11: `_parent_receives_later_result` fails closed: a session-context read error answers False."""
+    import gateway.session_context as sc
+    from tools.delegate_tool import _model_background_value, _parent_receives_later_result
+
+    parent = _parent()
+    parent.platform = "discord"
+    set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s", async_delivery=True)
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is True  # control: a draining chat
+
+    def boom(*_a, **_k):
+        raise RuntimeError("session context unreadable")
+
+    monkeypatch.setattr(sc, "async_delivery_supported", boom)
+    assert _parent_receives_later_result(parent) is False
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is False
+
+
+@pytest.mark.parametrize("raw, expected", [("true", True), (" TRUE ", True), ("false", False), (True, True),
+                                           (False, False)])
+def test_m14_a_string_background_value_on_a_granted_call_is_honoured(board, raw, expected):
+    """M14: a model may send background as a string; "true" is background even where the default is foreground."""
+    from tools.delegate_tool import _model_background_value
+
+    _bind_acp()
+    parent = _parent()
+    parent.platform = "acp"
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is False  # control: the ACP default
+    assert _model_background_value({"tasks": [_task(board)], "background": raw}, parent) is expected
+
