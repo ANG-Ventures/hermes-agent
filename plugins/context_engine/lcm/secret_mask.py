@@ -161,7 +161,11 @@ def _piece_segments(content: str, lo: int, hi: int, masked: str) -> list[Segment
 #   counted in DECODED chars (a ``\uXXXX`` escape is one char, an escaped newline is whitespace, Prism
 #   528337f2cbf1). Any row that parses as JSON takes this path, whatever its size (Prism 9d93449b7b74).
 # - PEM private keys (``[\s\S]*?`` up to END, or base64 lines of any length) are not bounded: a row that holds
-#   ``PRIVATE KEY`` is masked whole, as is any row the region would cover anyway.
+#   ``PRIVATE KEY`` is masked whole, as is any row the region would cover anyway. A JSON leaf is checked DECODED,
+#   so an escaped header (``PRIVATE \u004bEY``) still masks the leaf whole (Prism 528337f2cbf1).
+# - Quoted fields (``"cookie": "a=b; c=d"``, ``{'cookie': '...'}``) may hold spaces and have no length bound, so a
+#   region inside a long one sees neither its label nor its closing quote. A text row or JSON leaf holding such a
+#   field longer than the margin is masked whole (Prism f19c3f63db6f); shorter ones fit the margin.
 REGION_MARGIN = 4096
 _CONTEXT = 256  # non-whitespace chars kept past a token that touches the region edge (label + separator)
 _STEP = 256  # least chars read per step of the walk, so a long whitespace run is crossed in few steps
@@ -176,6 +180,18 @@ def _margin() -> int:
     from agent.redact import registered_redaction_max_len
 
     return max(REGION_MARGIN, registered_redaction_max_len())
+
+
+def _long_quoted_field(text: str, margin: int) -> bool:
+    """True when ``text`` holds a quoted credential-field match (JSON or Python-repr shape) longer than ``margin``."""
+    if ":" not in text:
+        return False
+    from agent.redact import _JSON_FIELD_RE, _PYTHON_REPR_FIELD_RE
+
+    for rx, quote in ((_JSON_FIELD_RE, '"'), (_PYTHON_REPR_FIELD_RE, "'")):
+        if quote in text and any(m.end() - m.start() > margin for m in rx.finditer(text)):
+            return True
+    return False
 
 
 def _units(chunk: str, encoded: bool) -> int:
@@ -287,7 +303,8 @@ def _json_pieces(content: str, start: int, end: int, margin: int) -> list[tuple[
         elif (parent is not None and value and _JSON_KEY_FULL_RE.fullmatch(parent)
               and not _ENV_LOOKUP_VALUE_RE.match(value)):
             masked = _mask_token(value)  # redact_sensitive_json's key rule: the value under such a key, whole
-        elif len(raw) > 2 * margin + (end - start) and value.lstrip()[:1] not in ("{", "["):
+        elif (len(raw) > 2 * margin + (end - start) and value.lstrip()[:1] not in ("{", "[")
+              and _PEM_ANCHOR not in value and not _long_quoted_field(value, margin)):
             pieces.extend(_text_pieces(content, tok_s + 1, tok_e - 1, start, end, margin, encode))
             continue
         else:
@@ -327,6 +344,8 @@ def masked_segments(content: str, start: int = 0, end: int | None = None) -> tup
         pieces = [(0, n, mask_text(content))]
     elif _is_json_row(content):
         pieces = _json_pieces(content, start, end, margin)
+    elif _long_quoted_field(content, margin):
+        pieces = [(0, n, mask_text(content))]
     else:
         a, b = _region(content, 0, n, start, end, margin)
         if a == 0 and b == n:

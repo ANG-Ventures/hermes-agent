@@ -259,3 +259,33 @@ def test_grep_snippet_with_literal_markers_in_the_row_is_decided_on_the_whole_ro
     row = json.dumps({"password": s, "pad": "word " * 2000, "public": s.replace(">>>", "").replace("<<<", "")})
     out = lcm_tools._masked_hit_snippet({"content": row, "snippet": build_snippet(row, ["NEEDLE"])}, "NEEDLE")
     assert out is not None and "prefix>>>NEEDLE" not in out, out
+
+
+# --- Prism round 2 (c556701f2f39) ----------------------------------------------------------------------------------
+
+_FIX = "Opaque" + "FixtureValueOnly"
+_COOKIES = "name=value; " * 600
+
+
+@pytest.mark.parametrize("row", [
+    "{'cookie': '" + _COOKIES + _FIX + "; " + _COOKIES + "'}",  # Python repr field
+    'prose "cookie": "' + _COOKIES + _FIX + "; " + _COOKIES + '" tail',  # JSON field inside a text row
+    json.dumps({"output": "log: {'cookie': '" + _COOKIES + _FIX + "; " + _COOKIES + "'}"}),  # repr field in a JSON leaf
+], ids=["repr", "json-field-in-text", "repr-in-json-leaf"])
+def test_cut_deep_in_a_long_quoted_credential_field_is_masked(row):  # f19c3f63db6f
+    at = row.index(_FIX)
+    whole = _whole_row_window(row, at, 22)
+    assert _FIX not in whole
+    region = _region_window(row, at, 22)
+    assert region == whole and _FIX not in region
+
+
+def test_pem_header_escaped_in_a_json_leaf_masks_the_leaf_whole():  # 528337f2cbf1
+    pem = "-----BEGIN RSA " + "PRIVATE KEY-----\n" + ("    " + "QUJD" * 16 + "\n") * 200 + "-----END RSA " + "PRIVATE KEY-----"
+    row = json.dumps({"output": pem}).replace("PRIVATE KEY", "PRIVATE \\u004bEY")
+    assert sm._PEM_ANCHOR not in row and json.loads(row)["output"] == pem
+    at = row.index("QUJD") + 7000
+    whole = _whole_row_window(row, at, 60)
+    assert "QUJD" not in whole
+    region = _region_window(row, at, 60)
+    assert region == whole and "QUJD" not in region
