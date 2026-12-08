@@ -550,3 +550,59 @@ def test_m14_a_string_background_value_on_a_granted_call_is_honoured(board, raw,
     assert _model_background_value({"tasks": [_task(board)]}, parent) is False  # control: the ACP default
     assert _model_background_value({"tasks": [_task(board)], "background": raw}, parent) is expected
 
+
+
+# --- t_d2f74bed: follow-ups after #767 ---
+
+
+def test_a_background_task_agent_foreground_call_joins_a_child_past_its_budget(board, monkeypatch):
+    """Prism c4562a87c0ec: a gateway /background task agent's reply is its only delivery. A granted foreground call
+    whose child outlives delegation.child_timeout_seconds must wait for the late result (bounded late join), not
+    return timed_out_running and lose the result when the one-turn agent closes."""
+    seen = {}
+
+    def body(task_index, goal, child=None, *a, **kw):
+        seen["join_late_flag"] = getattr(child, "_delegate_join_late", None)
+        late_id = f"late-bgtask-{task_index}"
+        handle = dt._LateCompletion(late_id, absorbed=True)
+        handle.entry = {"task_index": task_index, "status": "completed", "summary": "late answer", "api_calls": 3,
+                        "duration_seconds": 700.0, "model": MODEL, "exit_reason": "completed"}
+        handle.done.set()
+        with dt._late_results_lock:
+            dt._late_handles[late_id] = handle
+        return {"task_index": task_index, "status": dt.TIMED_OUT_RUNNING, "summary": None, "api_calls": 1,
+                "duration_seconds": 600.0, "model": MODEL, "late_result_id": late_id}
+
+    dt, child = _patch(monkeypatch, body)
+    parent = _parent()
+    parent.platform = "discord"
+    parent.background_task_agent = True
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=parent))
+    assert out["results"][0]["status"] == "completed", out
+    assert out["results"][0]["summary"] == "late answer", out
+    assert seen["join_late_flag"] is True
+
+    # Control: the main chat agent keeps its non-blocking contract (late result arrives later as a steer/turn).
+    parent2 = _parent()
+    parent2.platform = "discord"
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=parent2))
+    assert out["results"][0]["status"] == dt.TIMED_OUT_RUNNING, out
+
+
+def test_a_json_string_tasks_array_with_a_per_task_grant_is_a_granted_call(board):
+    """Prism 4dc51902e3e1 / d1393867b2c9: the model dispatcher reads the grant before delegate_task decodes a JSON-string
+    `tasks`. background=false on such a call must run it in the foreground (and the refusal note must offer it)."""
+    from tools.delegate_tool import _model_background_value
+    from tools.delegate_tool_sign_grant import carries_sign_grant
+
+    parent = _parent()
+    parent.platform = "discord"
+    set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s", async_delivery=True)
+    as_string = json.dumps([_task(board)])
+    assert carries_sign_grant({"tasks": as_string}) is True
+    assert _model_background_value({"tasks": as_string, "background": False}, parent) is False
+    assert _model_background_value({"tasks": as_string}, parent) is True
+    # Ungranted or undecodable strings are not grants.
+    assert carries_sign_grant({"tasks": json.dumps([{"goal": "review it"}])}) is False
+    assert carries_sign_grant({"tasks": "[not json"}) is False
+    assert _model_background_value({"tasks": json.dumps([{"goal": "g"}]), "background": False}, parent) is True

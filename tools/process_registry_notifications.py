@@ -247,6 +247,17 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
     return "\n".join(lines)
 
 
+_SCHEMA_MAX_ERRORS, _SCHEMA_ERROR_MAX_CHARS = 5, 300
+
+
+def _clip(text: str) -> str:
+    """Head and tail of a long line: jsonschema puts the reason AFTER the quoted value (Prism 4cad3b84ff97)."""
+    if len(text) <= _SCHEMA_ERROR_MAX_CHARS:
+        return text
+    half = _SCHEMA_ERROR_MAX_CHARS // 2
+    return f"{text[:half]}… [{len(text) - 2 * half} chars omitted] …{text[-half:]}"
+
+
 def _schema_lines(r: dict) -> list:
     """The output_schema outcome the foreground tool result carries (``schema_errors``, ``schema_note``), so a background
     completion never presents raw, unvalidated text as if it satisfied the schema (Prism fadbcaca6370, t_cf8d3646)."""
@@ -255,9 +266,15 @@ def _schema_lines(r: dict) -> list:
     retries = r.get("schema_retries")
     lines = ["OUTPUT_SCHEMA NOT SATISFIED" + (f" (after {retries} retry)" if retries else "")
              + ": the text below is the child's raw, unvalidated final answer."]
-    lines += [f"  schema error: {e}" for e in (r.get("schema_errors") or [])]
+    errors = r.get("schema_errors") or []
+    # Bounded: a jsonschema message can quote the whole rejected value (Prism a3078664a189 / f51910001a50).
+    for e in errors[:_SCHEMA_MAX_ERRORS]:
+        e = str(e)
+        lines.append("  schema error: " + _clip(e))
+    if len(errors) > _SCHEMA_MAX_ERRORS:
+        lines.append(f"  (+{len(errors) - _SCHEMA_MAX_ERRORS} more schema error(s) omitted)")
     if r.get("schema_note"):
-        lines.append(r["schema_note"])
+        lines.append(_clip(str(r["schema_note"])))
     return lines
 
 
@@ -303,6 +320,7 @@ def _format_async_delegation(evt: dict) -> str:
         f"Status: {status}   API calls: {evt.get('api_calls', 0)}   Duration: {evt.get('duration_seconds', '?')}s"
         + (" [TRUNCATED: hit max_iterations — work may be incomplete]" if truncated else ""),
         "--- RESULT ---"]
+    lines += _schema_lines(evt)  # recovery-built single-goal events take this branch too
     if status in _DONE and summary:
         if truncated:
             lines.append(_TRUNCATED_SUMMARY_NOTE)

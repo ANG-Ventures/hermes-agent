@@ -5232,8 +5232,11 @@ def _delegate_task_impl(
 
     # ----- Synchronous path -----
     # A recovered async unit (_recovery_spec) delivers only via its own
-    # completion event, so it joins timed_out_running children too.
-    _sync_out = _execute_and_aggregate(join_late=bool(_recovery_spec))
+    # completion event, so it joins timed_out_running children too. So does a
+    # gateway /background task agent: its one reply is the only delivery, and a
+    # late result would otherwise never reach the user (Prism c4562a87c0ec).
+    _sync_out = _execute_and_aggregate(join_late=bool(_recovery_spec) or (
+        getattr(parent_agent, "background_task_agent", False) is True))
     # A top-level GRANTED foreground batch in a session that could have taken the result later held the chat for its
     # whole run; say for how long, so the caller sees the cost of background=false (t_34bddd1c). An ungranted batch's
     # result is left exactly as it was.
