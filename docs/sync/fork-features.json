@@ -1821,5 +1821,28 @@
       "discord",
       "telegram"
     ]
+  },
+  {
+    "feature": "/model <effort word> (and /m high, /m med --global) sets reasoning effort instead of switching model",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_model_effort_typo.py"
+    ],
+    "paths": [
+      "hermes_constants.py",
+      "gateway/run_inbound.py",
+      "cli.py",
+      "tui_gateway/methods_tools.py",
+      "tui_gateway/methods_slash.py",
+      "tui_gateway/server.py"
+    ],
+    "why": "Ace types /m high meaning /r high (2026-12-07). A bare effort word or synonym (med, mid, min, x-high) as the whole /model argument is rewritten to /reasoning <level> at the gateway's shared entry, CLI process_command and TUI slash.exec + live mirror. Real model ids are never captured.",
+    "lifecycle": "fork-only",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli",
+      "tui"
+    ]
   }
 ]

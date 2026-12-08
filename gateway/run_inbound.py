@@ -1017,6 +1017,21 @@ class GatewayInboundMixin:
                     return False, None, event.get_command()
         return False, None, None
 
+    @staticmethod
+    def _hm_model_effort_typo(event: "MessageEvent") -> None:
+        """Rewrite ``/model high`` (and ``/m low``, ``/m med --global`` ...) to ``/reasoning <level>``.
+
+        Fork, Ace 2026-12-07: a bare effort word after /model is always meant as an effort change.
+        Runs once at the shared entry, so the idle path, the busy path and Discord interaction
+        passthrough all see the rewritten command.
+        """
+        if not event.is_command():
+            return
+        from hermes_constants import rewrite_model_effort_command
+        rewritten = rewrite_model_effort_command(event.text or "")
+        if rewritten != (event.text or ""):
+            event.text = rewritten
+
     async def _hm_resolve_command(
         self, event: "MessageEvent", source: SessionSource, _quick_key: str
     ) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
@@ -1572,6 +1587,7 @@ class GatewayInboundMixin:
         if _admitted is None:
             return None
         event, source, is_internal = _admitted
+        self._hm_model_effort_typo(event)
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)

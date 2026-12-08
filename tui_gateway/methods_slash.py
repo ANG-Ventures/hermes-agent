@@ -367,6 +367,8 @@ def _compute_host_slash(sid: str, session: dict, name: str, command: str) -> tup
 
 def _mirror_slash_side_effects(sid: str, session: dict, command: str) -> str:
     """Apply side effects that must also hit the gateway's live agent."""
+    from hermes_constants import rewrite_model_effort_command
+    command = rewrite_model_effort_command(command)  # /m high mirrors as /reasoning high
     parts = command.lstrip("/").split(None, 1)
     if not parts:
         return ""

@@ -1102,6 +1102,44 @@ def export_scratch_tmp_env() -> bool:
 
 VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
+# Shorthands Ace types for a level (fork, Ace 2026-12-07). Each maps to exactly one real level.
+REASONING_EFFORT_SYNONYMS = {
+    "min": "minimal", "med": "medium", "mid": "medium",
+    "x-high": "xhigh", "extra-high": "xhigh", "extrahigh": "xhigh",
+}
+
+
+def effort_level_from_model_args(args: str) -> str | None:
+    """``/model high`` is a typo for ``/reasoning high`` (fork, Ace 2026-12-07).
+
+    Returns the ``/reasoning`` argument string when the WHOLE ``/model`` argument is one effort word
+    (``none`` or a level or a synonym), optionally followed by ``--global``; otherwise ``None`` and the
+    text stays a model switch. No model id is a bare effort word, so this never steals a real switch.
+    """
+    tokens = (args or "").strip().lower().split()
+    if not tokens or len(tokens) > 2 or (len(tokens) == 2 and tokens[1] != "--global"):
+        return None
+    level = REASONING_EFFORT_SYNONYMS.get(tokens[0], tokens[0])
+    if level != "none" and level not in VALID_REASONING_EFFORTS:
+        return None
+    return " ".join([level, *tokens[1:]])
+
+
+def rewrite_model_effort_command(command: str) -> str:
+    """Whole-command form of :func:`effort_level_from_model_args` for surfaces that pass raw text
+    (TUI slash.exec and its live mirror): ``/m high`` -> ``/reasoning high``; anything else unchanged."""
+    parts = (command or "").strip().lstrip("/").split(maxsplit=1)
+    if not parts:
+        return command
+    try:
+        from hermes_cli.commands import resolve_command
+        cmd = resolve_command(parts[0].lower().split("@", 1)[0])  # Telegram /model@bot
+    except Exception:
+        return command
+    if cmd is None or cmd.name != "model":
+        return command
+    level = effort_level_from_model_args(parts[1] if len(parts) > 1 else "")
+    return command if level is None else f"/reasoning {level}"
 
 def parse_reasoning_effort(effort) -> dict | None:
     """Parse a reasoning effort level into a config dict.
@@ -1123,6 +1161,7 @@ def parse_reasoning_effort(effort) -> dict | None:
         level = str(effort.get("effort") or "").strip()
         return {"enabled": True, "effort": level} if level else None
     effort = str(effort).strip().lower()  # False -> "false" -> disabled; "" matches neither set
+    effort = REASONING_EFFORT_SYNONYMS.get(effort, effort)
     if effort in {"none", "false", "disabled"}:
         return {"enabled": False}
     if effort in VALID_REASONING_EFFORTS:
