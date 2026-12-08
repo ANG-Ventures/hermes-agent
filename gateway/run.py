@@ -5054,6 +5054,11 @@ class GatewayRunner(
     # Per-session pending follow-up cap for busy_input_mode=queue (and paths sharing that entry point):
     # a stuck agent + rapid-fire user must not grow the overflow list unboundedly.
     _BUSY_QUEUE_MAX_PENDING = 32
+    # t_fae510f4: internal wakes (kanban, boomerang, deadman, delegation, watch...) have their own
+    # budget and never take one of the person's _BUSY_QUEUE_MAX_PENDING slots. 32 holds the largest
+    # measured burst one card per slot (2026-12-07 17:28: 27 system items queued behind one turn in
+    # #dgx-spark); past it, further wakes fold into ONE [wake digest] item, never refused.
+    _BUSY_QUEUE_MAX_SYSTEM = 32
 
     @dataclasses.dataclass
     class _BusySteerOutcome:

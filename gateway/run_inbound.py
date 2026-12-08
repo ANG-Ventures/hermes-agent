@@ -671,8 +671,8 @@ class GatewayInboundMixin:
                 # A person's unread steer at the head: the merge would REPLACE it when it cannot merge
                 # (a photo whose download failed), where main's slot holds the next item. Queue behind
                 # it instead, which refuses a leftover head as a merge target (read 3 P2-1).
-                if (self._queue_depth(_quick_key, adapter=adapter) < self._BUSY_QUEUE_MAX_PENDING
-                        or getattr(event, "internal", False)):
+                _depth, _cap = self._queue_budget(_quick_key, adapter, event)
+                if _depth < _cap or getattr(event, "internal", False):
                     self._queue_or_replace_pending_event(_quick_key, event)
                     return
                 # At the queue cap a new slot is refused, where main merges into or replaces its head
