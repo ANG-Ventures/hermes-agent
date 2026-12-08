@@ -264,3 +264,40 @@ def test_scrubber_nl_credentials_no_false_positives():
     ]
     for f in clean:
         assert scrub.is_secret(f) is False, f"false positive on: {f}"
+
+
+# ---- Unprefixed credential labels (Prism 774d138fee4a, t_c704bd3b) -----------------------------
+# The mem0 admin key has no vendor prefix (see __init__.initialize), so only its LABEL can flag it.
+# The label pattern used to need a word boundary on both sides of `api_key`, so an underscore
+# before it (`MEM0_ADMIN_API_KEY=`, `"admin_api_key"`) or a closing JSON quote after it hid the
+# value. Values are synthetic and assembled from fragments (gitleaks-clean source bytes).
+_FX_ADMIN = "m0Q7rT2x" + "Lp9KzW4vN8bC" + "3dF6hJ1"
+
+UNPREFIXED_LABEL_CORPUS = [
+    ("env line MEM0_ADMIN_API_KEY", f"MEM0_ADMIN_API_KEY={_FX_ADMIN}"),
+    ("json admin_api_key", '{"host": "https://mem0.ace", "admin_api_key": "' + _FX_ADMIN + '"}'),
+    # Other labels the provider documents for the same unprefixed admin key (README self-hosted).
+    ("env line MEM0_API_KEY", f'echo "MEM0_API_KEY={_FX_ADMIN}" >> ~/.hermes/.env'),
+    ("server env ADMIN_API_KEY", f"export ADMIN_API_KEY='{_FX_ADMIN}'"),
+    ("json api_key", '{"host": "http://localhost:8888", "api_key": "' + _FX_ADMIN + '"}'),
+]
+
+
+@pytest.mark.parametrize("label,text", UNPREFIXED_LABEL_CORPUS)
+def test_scrubber_catches_unprefixed_credential_labels(label, text):
+    assert "labeled_secret_assignment" in scrub.scan(text), f"{label}: admin key leaked through"
+
+
+def test_scrubber_unprefixed_label_near_misses_stay_clean():
+    clean = [
+        # the label named in prose, no value assigned
+        "Set admin_api_key in mem0.json to the server's ADMIN_API_KEY before restarting.",
+        # a 1Password reference is a pointer, not the secret
+        "MEM0_ADMIN_API_KEY=op://Fleet/mem0-selfhost/admin_api_key",
+        # the README placeholder is too short to be a key
+        '{"api_key": "your-admin-api-key"}',
+        # a longer identifier that only contains the label is not the label
+        "the api_key_rotation_schedule: monthly_on_the_first_sunday",
+    ]
+    for f in clean:
+        assert scrub.is_secret(f) is False, f"false positive on: {f}"
