@@ -118,6 +118,10 @@ def test_same_tick_rewrite_with_all_stamps_equal_is_seen(home, monkeypatch):
     path = home / "config" / "model-slots.json"
     now = time.time_ns()
     _coarse_stat(monkeypatch, path, ino=path.stat().st_ino, mtime=now, ctime=now)
+    # Hold the registry's clock at the stamp, so a stalled worker cannot age it past the racy window.
+    import hermes_cli.model_registry as registry
+
+    monkeypatch.setattr(registry.time, "time_ns", lambda: now)
     assert slot_resolve("sol")[0] == SOL_ID
     path.write_text(path.read_text(encoding="utf-8").replace(SOL_ID, NEXT_SOL_ID), encoding="utf-8")
     assert slot_resolve("sol")[0] == NEXT_SOL_ID
