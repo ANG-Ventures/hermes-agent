@@ -333,10 +333,20 @@ def _mirror_reasoning(sid: str, session: dict, agent, arg: str) -> str:
     """``/reasoning <level> [--global]`` (and ``/m <effort>``, rewritten above) through slash.exec: apply it
     to the live session with the same setter ``config.set reasoning`` uses. Without this the slash worker
     answered "reasoning set" while the live agent kept its old effort (Prism P1 on #746)."""
-    words = (arg or "").split()
+    # Same scope-flag rule as the CLI's ``_split_scope_flags`` (the slash worker runs that one): lowercase,
+    # ``--global`` persists, ``--session`` is an explicit no-op. Missing it made ``/reasoning high --session``
+    # look unknown here while the worker reported it applied.
+    from hermes_constants import parse_reasoning_effort
+
+    words = (arg or "").lower().split()
     is_global = "--global" in words
-    value = " ".join(w for w in words if w != "--global")
-    if not value:
+    value = " ".join(w for w in words if w not in ("--global", "--session"))
+    # Effort levels only. Display words (show/hide/full/clamp/...) are fully handled by the slash worker; routing
+    # them through _set_reasoning also rewrote display.sections.thinking (Prism e24bffbb7760 on #761). An unknown
+    # value is reported by the worker, once.
+    # Gate on the parser the worker and _set_reasoning share, so every spelling it accepts (false, disabled,
+    # synonyms) reaches the live agent and display words / unknown values never do (Prism 7bb4e51f2212).
+    if parse_reasoning_effort(value) is None:
         return ""
     params = {"session_id": sid, "scope": "global" if is_global else ""}
     reply = _set_reasoning(None, params, "reasoning", value, session) or {}
