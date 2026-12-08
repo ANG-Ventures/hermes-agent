@@ -90,7 +90,8 @@ def _wake_notice_kind(event: Any) -> str:
     """Short name of one notice for the folded-kinds line: ``review deadman``, else the sub-kind
     (handback, boomerang, review, ...), the caller name, or the wake kind."""
     if _is_deadman_wake(event):
-        return "review deadman"
+        # Prism 8759a3217b36 / c31646a50aae: the tier stays visible wherever the page is folded.
+        return "review deadman FAILSAFE" if _is_failsafe(event) else "review deadman"
     meta = getattr(event, "metadata", None) or {}
     return str(meta.get("wake_sub") or meta.get("wake_name") or getattr(event, "wake_kind", None) or "wake")
 
@@ -129,6 +130,7 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
         line["kinds"].append(_wake_notice_kind(event))
         if not line["text"] or not _is_deadman_wake(event):
             line["text"] = _first_line(event.text)
+            line["full"] = (event.text or "") if _keeps_full_text(event) else ""
     else:
         state["other"].append(getattr(event, "text", None) or "")
     digest.text = _render_wake_digest(state)
@@ -141,7 +143,8 @@ def digest_released_wakes(events: List[Any]) -> List[Any]:
     binding, at the position of the first one folded; a lone wake, a plugin injection, a non-internal
     item (a goal continuation) and a wake that absorbed a person's input keep their own turn."""
     foldable = [e for e in events if getattr(e, "internal", False) and not _is_plugin_wake(e)
-                and not getattr(e, "_absorbed_person_input", False)]
+                and not getattr(e, "_absorbed_person_input", False)
+                and not getattr(e, "media_urls", None)]   # Prism d78990f79b5a: a digest carries text only
     # Prism d78990f79b5a: only a destination with 2+ wakes saves a turn; a lone wake keeps its full text.
     per_binding: Dict[tuple, int] = {}
     for e in foldable:
@@ -175,6 +178,16 @@ def digest_released_wakes(events: List[Any]) -> List[Any]:
     return out
 
 
+def _is_failsafe(event: Any) -> bool:
+    return "FAILSAFE" in (getattr(event, "text", None) or "")
+
+
+def _keeps_full_text(event: Any) -> bool:
+    """A boomerang turn's text is the child's read, the only full copy (kanban_wake_freshness): a digest
+    keeps it whole instead of one line (Prism c4c851944a6d)."""
+    return (getattr(event, "metadata", None) or {}).get("wake_sub") == "boomerang"
+
+
 def _with_folded_note(text: str, kinds: List[str]) -> str:
     n = len(kinds)
     return f"{text}\n\n[{n} earlier notice{'s' if n != 1 else ''} for this card: {', '.join(kinds)}]"
@@ -197,6 +210,9 @@ def _render_wake_digest(state: dict) -> str:
                    "with `hermes kanban show <id>` before acting on it."]
     for card, line in cards.items():
         lines.append(f"- {card} ({', '.join(line['kinds'])}): {line['text']}")
+    for card, line in cards.items():   # the child's read, kept whole (Prism c4c851944a6d)
+        if line.get("full"):
+            lines.append(f"--- {card}, the child's read:\n{line['full']}")
     for text in other:
         lines.append(f"---\n{text}")
     return "\n".join(lines)
@@ -1095,10 +1111,16 @@ class GatewayBusySessionMixin:
                     and not getattr(old, "_leftover_steer", False) and not _is_plugin_wake(old)):
                 continue
             kinds = [*(old_meta.get(WAKE_FOLDED_KINDS) or []), _wake_notice_kind(event if _is_deadman_wake(event) else old)]
-            if _is_deadman_wake(event) and not _is_deadman_wake(old):
+            both = _is_deadman_wake(event) and _is_deadman_wake(old)
+            if _is_deadman_wake(event) and (not _is_deadman_wake(old) or (_is_failsafe(old) and not _is_failsafe(event))):
+                # Prism 63b1808fb7c3: a tier-1 page never overwrites an unread FAILSAFE either.
                 self._note_deadman_suppressed(session_key, old, event, card, kinds)
                 return True
             event.metadata = {**meta, WAKE_FOLDED_KINDS: kinds, "wake_folded": len(kinds)}
+            if both:   # Prism 63b1808fb7c3: a FAILSAFE replacing a queued tier-1 page is still escalated
+                if old_meta.get("deadman_suppressed"):
+                    event.metadata["deadman_suppressed"] = old_meta["deadman_suppressed"]
+                self._record_deadman_episode(session_key, card, event.metadata, event, "review deadman")
             event._wake_base_text = event.text
             event.text = _with_folded_note(event.text, kinds)
             store[idx] = event
@@ -1165,7 +1187,7 @@ class GatewayBusySessionMixin:
                      if getattr(e, "_wake_digest", None) is not None
                      and (e._wake_digest["binding"] == binding
                           or (any_binding and card in e._wake_digest["cards"]))
-                     and (card is None or any_binding or card in e._wake_digest["cards"])
+                     and (card is None or card in e._wake_digest["cards"])
                      and not getattr(e, "_absorbed_person_input", False)), None)   # never rewrite a person's text
 
     def _fold_card_into_digest_line(self, session_key: str, event: MessageEvent, adapter: Any, card: str) -> bool:
@@ -1177,6 +1199,7 @@ class GatewayBusySessionMixin:
         line["kinds"].append(_wake_notice_kind(event))
         if not _is_deadman_wake(event):
             line["text"] = _first_line(event.text)
+            line["full"] = (event.text or "") if _keeps_full_text(event) else ""
         else:   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
             self._record_deadman_episode(session_key, card, line, event, "wake digest")
         digest.text = _render_wake_digest(digest._wake_digest)
@@ -1191,7 +1214,7 @@ class GatewayBusySessionMixin:
         line (deduped by card: its newest first line and the kinds folded into it); a wake that names
         no card keeps its whole text below the card lines, so nothing is dropped (queue ruling 1).
         The digest is one turn when it runs. A plugin injection is never folded (False: refused as before)."""
-        if _is_plugin_wake(event):
+        if _is_plugin_wake(event) or getattr(event, "media_urls", None):   # a digest carries text only
             return False
         digest = self._wake_digest(session_key, adapter, event)
         if digest is None:

@@ -2820,7 +2820,7 @@ async def _superseded_informational(entry: dict, status: str, tried: Optional[st
     line = (f"boomerang-wake superseded {tid}: card moved to {moved} before the wake ran; child tried {action}; "
             f"informational, no wake turn" + (f"; staged read: {staged}" if staged else ""))
     # Prism 25c483f9d220: the whole read reaches #logs, in bounded parts, never cut.
-    head = str(read_text).split("\n---\n", 1)[0] if read_text else ""
+    head = str(read_text) if read_text else ""   # whole (Prism b1d457173edb): a read can hold its own ---
     parts = [head[i:i + _LOGS_READ_MAX] for i in range(0, len(head), _LOGS_READ_MAX)]
     messages = [line + ("\n" + parts[0] if parts else "")]
     messages += [f"boomerang-wake superseded {tid} (read, part {n}/{len(parts)}):\n{p}"

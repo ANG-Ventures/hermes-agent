@@ -248,8 +248,8 @@ async def test_tier2_page_for_a_card_in_the_digest_is_escalated_once(tmp_path, m
         calls = _inbox_calls(home)
         assert len(calls) == 1 and "t_00000002" in calls[0][2], calls
         digest = [e for e in _queued(runner, adapter, key) if e.text.startswith("[wake digest]")][0].text
-        assert "- t_00000002 (handback, review deadman, review deadman, review deadman): [kanban] t_00000002 in " \
-               "the digest" in digest, digest
+        assert ("- t_00000002 (handback, review deadman FAILSAFE, review deadman FAILSAFE, review deadman FAILSAFE): "
+                "[kanban] t_00000002 in the digest") in digest, digest
     finally:
         release.set()
         await adapter.disconnect()
@@ -287,7 +287,7 @@ async def test_superseded_read_reaches_logs_whole_in_bounded_parts(monkeypatch):
         def update_claim(self, *a, **k):
             return None
 
-    read = "x" * 1500 + "\n- finding: CI failed"
+    read = "x" * 1500 + "\n---\n- finding: CI failed"   # Prism b1d457173edb: a --- inside the read
     await ah._superseded_informational({"task_id": "t_0000abcd", "key": "k"}, "done", "complete", _State(),
                                        "state moved", read)
     assert len(posted) == 2 and all(len(p) < 1800 for p in posted)
@@ -329,6 +329,79 @@ async def test_unpinned_deadman_page_finds_its_card_in_a_pinned_digest(tmp_path,
         digests = [e for e in _queued(runner, adapter, key) if e.text.startswith("[wake digest]")]
         assert len(digests) == 1 and "review deadman" in digests[0].text
         assert len(_inbox_calls(home)) == 1
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+# --- Prism round 3 on #745 --------------------------------------------------------------------------------------
+
+
+def _ev(text, card, **meta):
+    src = SessionSource(platform=Platform.DISCORD, chat_id="c", user_id="u", chat_type="group")
+    return MessageEvent(text=text, source=src, internal=True, wake_kind=KANBAN, metadata={"card_id": card, **meta})
+
+
+def test_digest_keeps_the_childs_read_whole_and_the_failsafe_tier():
+    """Prism c4c851944a6d: a boomerang turn's text is the only copy of the child's read. Prism 8759a3217b36: a
+    FAILSAFE folded behind a notice stays visible as such."""
+    from gateway.run_busy import digest_released_wakes
+    read = "[boomerang-wake] child surfaced t_0000000a\nfinding 1\nfinding 2"
+    out = digest_released_wakes([_ev(read, "t_0000000a", wake_sub="boomerang"),
+                                 _ev("[kanban review deadman] review deadman FAILSAFE (tier 2): card t_0000000a",
+                                     "t_0000000a", wake_name="kanban review deadman"),
+                                 _ev("[kanban] t_0000000b handback\nsecond line", "t_0000000b", wake_sub="handback")])
+    [digest] = out
+    assert read in digest.text
+    assert "(boomerang, review deadman FAILSAFE)" in digest.text
+
+
+def test_media_wakes_are_never_folded():
+    from gateway.run_busy import digest_released_wakes
+    a = _ev("chart", "t_0000000a")
+    a.media_urls = ["/tmp/chart.png"]
+    b, c = _ev("x", "t_0000000b"), _ev("y", "t_0000000c")
+    out = digest_released_wakes([a, b, c])
+    assert out[0] is a and len(out) == 2
+
+
+@pytest.mark.asyncio
+async def test_failsafe_behind_a_queued_tier1_page_is_escalated_and_never_overwritten(tmp_path, monkeypatch):
+    """Prism 63b1808fb7c3."""
+    home = _fake_fleet_root(tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        await _deadman(adapter, source, "t_00000009", tier=1)
+        await _deadman(adapter, source, "t_00000009", tier=2)
+        await _deadman(adapter, source, "t_00000009", tier=1)
+        [queued] = _queued(runner, adapter, key)
+        assert "FAILSAFE (tier 2)" in queued.text
+        assert len(_inbox_calls(home)) == 1
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_deadman_page_skips_a_digest_without_its_card(tmp_path, monkeypatch):
+    """Prism 7011d7f92e51 (rewritten): an unpinned digest ahead of the pinned one holding the card."""
+    home = _fake_fleet_root(tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        runner._BUSY_QUEUE_MAX_SYSTEM = 1
+        await deliver_wake(adapter, text="filler", source=source, wake_kind=WATCHER)
+        await deliver_wake(adapter, text="unpinned other", source=source, wake_kind=WATCHER)
+        await deliver_wake(adapter, text="[kanban] t_00000009 owner wake", source=source, wake_kind=KANBAN,
+                           metadata={**wake_meta(sub="review", card_id="t_00000009"),
+                                     "gateway_session_key": key, "gateway_session_id": "sess-1"})
+        await _deadman(adapter, source, "t_00000009")
+        digests = [e for e in _queued(runner, adapter, key) if e.text.startswith("[wake digest]")]
+        assert len(digests) == 2 and "t_00000009" not in digests[0].text
+        assert "review deadman FAILSAFE" in digests[1].text and len(_inbox_calls(home)) == 1
     finally:
         release.set()
         await adapter.disconnect()

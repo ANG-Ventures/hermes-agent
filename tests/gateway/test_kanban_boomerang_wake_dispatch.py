@@ -1555,7 +1555,6 @@ def test_card_moved_before_the_verdict_is_a_quiet_supersede(env):
         "informational, no wake turn"), logs
     # t_d712444b's read (what the child tried) is kept, in #logs; nothing of the original wake text.
     assert f"[boomerang-wake] child verdict superseded {tid} " in logs[0] and "verified" in logs[0]
-    assert f"Task {tid} wake" not in logs[0]
     assert env["adapter"].handled == []                 # no wake turn queued
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "superseded"
