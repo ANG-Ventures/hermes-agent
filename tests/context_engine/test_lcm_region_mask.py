@@ -289,3 +289,25 @@ def test_pem_header_escaped_in_a_json_leaf_masks_the_leaf_whole():  # 528337f2cb
     assert "QUJD" not in whole
     region = _region_window(row, at, 60)
     assert region == whole and "QUJD" not in region
+
+
+# --- Prism round 3 (b82c6940c21c) ----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("row", [
+    'log "password": "DB_PASSWORD=abc' + chr(92) + '"' + " alpha beta" * 800 + " " + _FIX + " "
+    + "alpha beta " * 800 + '"',  # an ENV match eats the escaped quote, the field runs to the last one
+    'log "password": "DB_PASSWORD=abc"' + " alpha beta" * 800 + " " + _FIX + " " + "alpha beta " * 800 + '"',
+    "{'secret': 'DB_PASSWORD=abc' " + " alpha beta" * 800 + " " + _FIX + " " + "alpha beta " * 800 + "'}",
+], ids=["escaped-quote", "plain-quote", "repr"])
+def test_quoted_field_closed_only_after_an_assignment_pass_is_masked(row):  # 24453b22630e
+    at = row.index(_FIX)
+    whole = _whole_row_window(row, at, len(_FIX))
+    region = _region_window(row, at, len(_FIX))
+    assert region == whole
+    if _FIX not in whole:
+        assert _FIX not in region
+
+
+def test_short_quoted_fields_still_take_the_region_path():  # cost bound: no whole-row mask for ordinary fields
+    row = 'x "password": "hunter2" y DB_PASSWORD=abc z ' + "alpha beta " * 3000
+    assert not sm._long_quoted_field(row, sm._margin())

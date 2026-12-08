@@ -182,15 +182,46 @@ def _margin() -> int:
     return max(REGION_MARGIN, registered_redaction_max_len())
 
 
+_REPR_OPEN_RE = re.compile(r"'[A-Za-z_][A-Za-z0-9_]*'\s*:\s*[bB]?(['\"])")
+
+
 def _long_quoted_field(text: str, margin: int) -> bool:
-    """True when ``text`` holds a quoted credential-field match (JSON or Python-repr shape) longer than ``margin``."""
+    """True when ``text`` may hold a quoted credential-field match (JSON or Python-repr shape) longer than ``margin``.
+
+    Measured from each field opener to the first closing quote no earlier pass can consume: the ENV / config
+    assignment passes run before the quoted-field passes and their ``\\S+`` / ``[^\\s&]+`` values can swallow a
+    quote, after which the field runs on to a later one (Prism 24453b22630e). Those matches are blanked (length
+    kept) before the closing quote is looked for; blanking more than the redactor would only masks more rows whole.
+    """
     if ":" not in text:
         return False
-    from agent.redact import _JSON_FIELD_RE, _PYTHON_REPR_FIELD_RE
+    from agent.redact import (_CFG_ANCHORED_RE, _CFG_DOTTED_RE, _CFG_SECRET_WORD_RE, _ENV_ASSIGN_LOWER_RE,
+                              _ENV_ASSIGN_RE, _JSON_KEY_NAMES)
 
-    for rx, quote in ((_JSON_FIELD_RE, '"'), (_PYTHON_REPR_FIELD_RE, "'")):
-        if quote in text and any(m.end() - m.start() > margin for m in rx.finditer(text)):
-            return True
+    def blank(w: str) -> str:
+        if "=" not in w:
+            return w
+        rxs = [_ENV_ASSIGN_RE, _ENV_ASSIGN_LOWER_RE]
+        if _CFG_SECRET_WORD_RE.search(w):
+            rxs += [_CFG_DOTTED_RE, _CFG_ANCHORED_RE]
+        for rx in rxs:
+            w = rx.sub(lambda m: "x" * len(m.group(0)), w)
+        return w
+
+    openers = []
+    if '"' in text:
+        openers.append((re.compile(rf'"{_JSON_KEY_NAMES}"\s*:\s*"', re.IGNORECASE), '"', False))
+    if "'" in text:
+        openers.append((_REPR_OPEN_RE, None, True))
+    for rx, quote, escapes in openers:
+        for m in rx.finditer(text):
+            q = quote or m.group(1)
+            w = blank(text[m.end():m.start() + margin + 1])
+            i = w.find(q)
+            while escapes and i > 0 and w[i - 1] == "\\":  # repr values may hold escaped quotes
+                i = w.find(q, i + 1)
+            if i < 0 and m.start() + margin < len(text):  # no close within the margin (an unclosed field never matches)
+                return True
     return False
 
 
