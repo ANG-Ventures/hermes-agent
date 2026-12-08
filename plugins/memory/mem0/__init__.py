@@ -37,7 +37,7 @@ from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import gbrain_recall
-from . import session_fts
+from . import history_hint
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -614,13 +614,9 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_enabled = False
         self._gbrain_prefetch_enabled = False
         self._gbrain_search_enabled = False
-        # Session-history full-text leg state (default off; t_1d8d5081). mem0_search only.
-        self._session_fts_cfg = session_fts.load_session_fts_config(None)
-        self._session_fts_enabled = False
-        self._session_fts_db = None   # pinned at initialize() under the bound profile
-        # Current session, so mem0_search's session leg never returns the asker's own turns
-        # (tool calls carry no session id).
-        self._session_id = ""
+        # lcm_grep hint for identifier queries (default off; t_1d8d5081).
+        self._history_hint_cfg = history_hint.load_history_hint_config(None)
+        self._history_hint_enabled = False
         # Circuit breaker state
         self._consecutive_failures = 0
         self._breaker_open_until = 0.0
@@ -1329,19 +1325,12 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_search_enabled = self._gbrain_enabled and self._truthy(
             self._gbrain_cfg.get("search_enabled", True)
         )
-        # Session-history full-text leg (`mem0_session_fts` block, default OFF): an
-        # identifier-shaped mem0_search query also searches the local LCM session store.
-        # Off -> mem0_search replies are byte-identical. No prefetch leg (operator ruling 2).
-        self._session_fts_cfg = session_fts.load_session_fts_config(
-            self._config.get("mem0_session_fts")
+        # `mem0_history_hint` block (default OFF): an identifier-shaped mem0_search query gets an
+        # additive `history_hint` key pointing the model at lcm_grep. Off -> byte-identical reply.
+        self._history_hint_cfg = history_hint.load_history_hint_config(
+            self._config.get("mem0_history_hint")
         )
-        self._session_fts_enabled = self._truthy(self._session_fts_cfg.get("enabled", False))
-        # The store path is resolved HERE, under the caller-bound profile scope (like
-        # _admin_key_path above), from that profile's home -- never from the launch profile's
-        # process env. One store per profile, single-owner fleet: see session_fts.bound_db_path.
-        self._session_fts_db = session_fts.bound_db_path(
-            str(self._session_fts_cfg.get("db_path") or ""))
-        self._session_id = session_id or ""
+        self._history_hint_enabled = self._truthy(self._history_hint_cfg.get("enabled", False))
         # W3-TEMPORAL (tau_m created_at window) — plugin-side, config-gated, reversible
         # (INV-4). Off by default so deploy is inert until the flag flips. When on,
         # mem0_search detects a temporal expression, resolves it to a created_at
@@ -1789,27 +1778,6 @@ class Mem0MemoryProvider(MemoryProvider):
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
-    def _session_hits(self, query: str, *, session_id: str = "") -> list:
-        """Session-history full-text leg (t_1d8d5081). [] for a non-identifier query, a host
-        with no session store, or any failure; never raises. Each window's text is card-masked
-        exactly as the recall query is (agent/turn_context.py), on a mask error dropped."""
-        t0 = time.monotonic()
-        try:
-            hits = session_fts.search_sessions(
-                query, exact_re=self._EXACT_TOKEN_RE, cfg=self._session_fts_cfg,
-                exclude_session_id=session_id or "", db_path=self._session_fts_db)
-            from agent.redact_cards import card_knob, mask_card_numbers
-            if hits and card_knob("mask_card_numbers_memory_capture"):
-                for h in hits:
-                    h["text"] = mask_card_numbers(h.get("text", ""))
-        except Exception as e:  # belt-and-suspenders; search_sessions already swallows
-            logger.debug("session_fts leg failed: %s", e)
-            hits = []
-        logger.info("mem0.session_fts hits=%d chars=%d ms=%.1f q=%s",
-                    len(hits), sum(len(h.get("text", "")) for h in hits),
-                    (time.monotonic() - t0) * 1000.0, self._prefetch_query_hash(query))
-        return hits
-
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if self._is_breaker_open():
             return
@@ -2151,11 +2119,6 @@ class Mem0MemoryProvider(MemoryProvider):
             return None
 
 
-    def on_session_switch(self, new_session_id: str, **kwargs) -> None:
-        """Rebind the session the mem0_search session leg excludes (/new, /resume, compression)."""
-        if new_session_id:
-            self._session_id = new_session_id
-
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
@@ -2304,25 +2267,25 @@ class Mem0MemoryProvider(MemoryProvider):
                     limit=int(self._gbrain_cfg.get("search_limit", 5)),
                     deadline_s=float(self._gbrain_cfg.get("total_deadline_s", 4.0)),
                 ) if self._gbrain_search_enabled else []
-                # Session-history full-text leg (t_1d8d5081): additive `sessions` key only;
-                # off, non-identifier query or no hits -> no key, byte-identical reply.
-                sessions = [
-                    {"session_id": h["session_id"], "timestamp": h["timestamp"], "text": h["text"]}
-                    for h in self._session_hits(query, session_id=self._session_id)
-                ] if self._session_fts_enabled else []
+                # t_1d8d5081: additive `history_hint` key only; off or no identifier -> no key.
+                hint = history_hint.history_hint(history_hint.identifier_terms(
+                    query, self._EXACT_TOKEN_RE, int(self._history_hint_cfg.get("max_terms", 6)))
+                ) if self._history_hint_enabled else ""
                 if not results:
-                    out = {"result": "No relevant memories found."}
-                    if docs:
-                        out["docs"] = docs
-                    if sessions:
-                        out["sessions"] = sessions
-                    return json.dumps(out)
+                    if docs or hint:
+                        out = {"result": "No relevant memories found."}
+                        if docs:
+                            out["docs"] = docs
+                        if hint:
+                            out["history_hint"] = hint
+                        return json.dumps(out)
+                    return json.dumps({"result": "No relevant memories found."})
                 items = [{"memory": r.get("memory", ""), "score": r.get("score", 0)} for r in results]
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
-                if sessions:
-                    out["sessions"] = sessions
+                if hint:
+                    out["history_hint"] = hint
                 return json.dumps(out)
             except Exception as e:
                 self._record_failure()

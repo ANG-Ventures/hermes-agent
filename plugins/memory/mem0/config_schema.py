@@ -63,8 +63,8 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "mem0_capture_router": _DICT,
     # document leg
     "mem0_gbrain": _DICT,
+    "mem0_history_hint": _DICT,
     "gbrain": _DICT,
-    "mem0_session_fts": _DICT,
     # destructive tools
     "destructive_tools_enabled": _BOOL + _STR,
     "max_bulk": _NUM,
@@ -97,10 +97,7 @@ BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
                     "search_enabled": _BOOL + _STR, "url": _STR, "creds_path": _STR,
                     "total_deadline_s": _NUM, "mem0_budget_s": _NUM, "min_score": _NUM,
                     "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM},
-    "mem0_session_fts": {"enabled": _BOOL + _STR, "db_path": _STR, "deadline_s": _NUM,
-                         "max_hits": _NUM, "candidate_pool": _NUM,
-                         "context_messages": _NUM, "window_chars": _NUM, "char_budget": _NUM,
-                         "max_terms": _NUM},
+    "mem0_history_hint": {"enabled": _BOOL + _STR, "max_terms": _NUM},
     "graph": {"ssh_host": _STR, "container": _STR},
 }
 BLOCKS["gbrain"] = BLOCKS["mem0_gbrain"]
