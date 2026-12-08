@@ -188,7 +188,7 @@ unless the wake needs human judgment.
   and that the card has not moved, then does the ONE write, signed `[boomerang-wake]` as a machine. The "yes"
   verbs are executor-guarded (t_671c1ea1): `complete` on `mechanical_wake` / `review_park_return` /
   `blocked_assess` closes the card only when every PR it names is merged (live + a `proof` line when it owes a
-  live proof) and its blocking parents are done; `approve` on `own_repo_review_human` (with the 40-hex `head`)
+  live proof), its blocking parents are done and no manual `close-on:` gate holds it; `approve` on `own_repo_review_human` (with the 40-hex `head`)
   posts one operator APPROVE stamp as `boomerang/operator` at that head when the PR is open, not draft and on that
   head, and land-on-approve merges it. Any failed check surfaces, naming it. It never merges or enqueues itself
   (`land_inherited` is retired). If you are the child: no verdict block, or a malformed one, means nothing

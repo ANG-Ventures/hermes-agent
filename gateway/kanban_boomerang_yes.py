@@ -33,7 +33,6 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 COMPLETE_ROWS = frozenset({"mechanical_wake", "review_park_return", "blocked_assess"})
-APPROVE_ROWS = frozenset({"own_repo_review_human"})
 COMPLETE_STOP_FILE = "boomerang-wake-guarded-complete.disabled"
 APPROVE_STOP_FILE = "boomerang-wake-approve.disabled"
 APPROVE_BY = "boomerang/operator"
@@ -41,7 +40,9 @@ APPROVE_BY = "boomerang/operator"
 CLOSABLE = frozenset({"review", "blocked", "ready", "todo", "done"})
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 #: The card owes an observation after the merge: a live proof, a live-evidence declaration or a code-loading restart.
-LIVE_RE = re.compile(r"live[- ]evidence:\s*yes|\blive[- ](?:proof|verif\w*)\b|^\s*LIVE:|\brestart", re.I | re.M)
+#: ``LIVE:`` also as a list item (``- LIVE:``, ``1. LIVE:``; Prism 47d6bb89bd2b).
+LIVE_RE = re.compile(r"live[- ]evidence:\s*yes|\blive[- ](?:proof|verif\w*)\b|^\s*(?:[-*+]\s+|\d+[.)]\s+)?LIVE:|\brestart",
+                     re.I | re.M)
 _MACHINE_AUTHORS = ("boomerang-wake", "kanban-dispatcher", "dispatcher")
 
 
@@ -118,7 +119,8 @@ def _default_stamp(card: str, head: str, pr: str, items: list, batch_id: str) ->
         argv += ["--item", item]
     env = {k: v for k, v in os.environ.items() if k not in ("HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_TASK")}
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=300, env=env, check=False)
+        proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=300, env=env, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"stamp writer failed: {type(exc).__name__}: {exc}"
     lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
@@ -134,12 +136,37 @@ def _default_stamp(card: str, head: str, pr: str, items: list, batch_id: str) ->
 stamp_fn = _default_stamp
 
 
+def _default_close_gate(conn: Any, task_id: str) -> Optional[str]:
+    """None when the card's effective ``close-on:`` gate lets a merged card close (no gate, or ``merged``); else why
+    not (Prism d6a1ffe3e929: a manual or predicate gate is the closer's, never this executor's). The closer's own
+    reader (hermes-home ``close_on.latest`` with the merge pass's gate-setter rule); unloadable = refused."""
+    from hermes_cli import kanban_close_on_guard as _g
+
+    lib, authors, ops = _g._load("close_on"), _g._load("our_authors"), _g._load("operator_identity")  # noqa: SLF001
+    setter = _g.gate_setter_from(authors, ops) if lib is not None and authors is not None else None
+    if setter is None or not hasattr(lib, "latest") or not hasattr(lib, "parse_release"):
+        return "the close-on reader is unavailable"
+    st = lib.latest(conn, task_id, trusted=lambda a: setter(a, ""), is_machine=authors.is_machine)
+    if not st:
+        return None
+    raw = " ".join(str(st.get("raw") or "").split())
+    if (lib.parse_release(raw) or {}).get("kind") == "merged":
+        return None
+    return f"the card's close-on gate holds it: {raw[:160] or '(unparseable)'}"
+
+
+#: ``(conn, task_id) -> None | why`` (the card's close-on gate)
+close_gate_fn = _default_close_gate
+
+
 # --- the card's PRs ----------------------------------------------------------------------------------------------
 
 def _refs(texts: list, metadata: Optional[dict] = None) -> list:
+    """``[(repo, n, is_fleet)]``: every PR reference, fleet or not (Prism 1a234ec78985: a foreign PR the card names
+    must be merged too; only ``own`` is fleet-restricted)."""
     from hermes_cli import kanban_open_pr as _op
 
-    return [(r.repo, int(r.number)) for r in _op.extract_pr_refs(*texts, metadata=metadata) if _op.is_fleet_ref(r)]
+    return [(r.repo, int(r.number), _op.is_fleet_ref(r)) for r in _op.extract_pr_refs(*texts, metadata=metadata)]
 
 
 def card_prs(kb: Any, conn: Any, task: Any) -> tuple:
@@ -153,8 +180,8 @@ def card_prs(kb: Any, conn: Any, task: Any) -> tuple:
     for run in kb.list_runs(conn, tid):
         own += _refs([run.summary], run.metadata if isinstance(run.metadata, dict) else None)
     named = own + _refs([getattr(task, "body", None)])
-    dedup = lambda xs: list(dict.fromkeys((r.lower(), n) for r, n in xs))   # noqa: E731
-    return dedup(own), dedup(named)
+    dedup = lambda xs: list(dict.fromkeys((r.lower(), n) for r, n, _f in xs))   # noqa: E731
+    return dedup([x for x in own if x[2]]), dedup(named)
 
 
 def owes_live_proof(kb: Any, conn: Any, task: Any) -> bool:
@@ -187,6 +214,9 @@ def complete_refusal(entry: dict, verdict: dict, kb: Any, conn: Any) -> Optional
     own, named = card_prs(kb, conn, task)
     if not own:
         return "the card names no PR of its own (no handback, run or result names one)"
+    gate = close_gate_fn(conn, task.id)
+    if gate:
+        return gate
     live_owed = owes_live_proof(kb, conn, task)
     proof = str(verdict.get("proof") or "").strip()
     if live_owed and not proof:

@@ -360,11 +360,15 @@ board write for it:
   verdict into `surface` with the check named, and nothing is written.
   - `complete` on `mechanical_wake` / `review_park_return` / `blocked_assess`: the card is not running and every
     blocking parent is done; the card names at least one PR of its own (handbacks, runs, result) and every PR it
-    names (those plus the body's) is MERGED; when the card owes a live proof or a code-loading restart (`LIVE:`,
+    names (those plus the body's, fleet or not) is MERGED; the card's effective `close-on:` gate (hermes-home
+    `close_on.latest`) is absent or `merged` (a manual or predicate gate is the closer's; an unreadable reader
+    refuses); when the card owes a live proof or a code-loading restart (`LIVE:` incl. as a list item,
     `live-evidence: yes`, `live proof`, `restart` in the body or a non-machine comment, or run metadata
     `live_evidence: yes`), every merge sha is an ancestor of the live tree (hermes-agent: the running gateway's
     booted sha; hermes-home: the home checkout's HEAD; any other repo: unknown, refused) and the verdict carries
-    a `proof` line. Then one `complete_task` (from review/blocked/ready/todo), the receipt and one comment.
+    a `proof` line. Then one `complete_task` (from review/blocked/ready/todo; the card's stored `result` is kept),
+    the receipt and one comment. A refused `approve` takes the same surface path as a child's own surface (a PR that
+    merged mid-read still reaches the owner while the card is open on a human).
     Kill switch: `state/boomerang-wake-guarded-complete.disabled`.
   - `approve` on `own_repo_review_human` (replaces D-19's "never approves" for this row only): the verdict
     carries the 40-hex `head`; the PR the claim names is open, not draft, and its live head equals it. Then ONE

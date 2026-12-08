@@ -1101,18 +1101,16 @@ def collect_candidates(kb: Any, conn: Any, board: str, task: Any, events: list, 
 # --- card state at claim / write time (RC-3: the PR comes from the CARD) -------------------
 
 def _card_pr(kb: Any, conn: Any, task_id: str) -> Optional[tuple]:
-    from hermes_cli import kanban_open_pr as _op
-
+    """The card's own PR from its newest handback: the same evidence the classifier reads (event summary, card
+    result, the handback run's metadata; Prism e71991fc9a36: a PR declared only in ``pr_url`` metadata)."""
     task = kb.get_task(conn, task_id)
-    texts = [getattr(task, "result", None)] if task else []
+    payload, run_id = None, None
     for ev in reversed(kb.list_events(conn, task_id)):
         if ev.kind in ("review_requested", "completed") and ev.payload:
-            texts.insert(0, ev.payload.get("summary"))
+            payload, run_id = ev.payload, ev.run_id
             break
-    for ref in _op.extract_pr_refs(*texts):
-        if _op.is_fleet_ref(ref):
-            return ref.repo, int(ref.number)
-    return None
+    refs = _handback_refs(kb, conn, getattr(task, "result", None) if task else None, payload, run_id)
+    return (refs[0].repo, int(refs[0].number)) if refs else None
 
 
 def _default_pr_head(repo: str, number: int) -> Optional[str]:
@@ -1592,12 +1590,37 @@ class _YesRefused(RuntimeError):
     """t_671c1ea1: the approve stamp's writer refused (nothing posted); the verdict becomes ``surface``."""
 
 
-def _yes_surface(action: str, why: str, summary: str, finding: dict) -> dict:
-    """t_671c1ea1: a guarded yes verb whose re-check failed is a surface naming the failed check."""
+def _surface_result(live: dict, summary: str, finding: dict, *, reason: str = "child surfaced it") -> dict:
+    """A surface verdict's result: stale -> dropped; a PR that merged while the card is still open on a human ->
+    delivered with ``merged`` (t_2db728c5 / t_c9540659); else a plain surface."""
+    action = "surface"
+    why = _stale_refusal(live, "execute_verdict")
+    merged = None
+    if why and why.startswith(_MERGED_REFUSAL) and merged_open_deliver_enabled():
+        # t_2db728c5: the child chose surface; a card still open on a human gets the read, whatever its wording.
+        merged, why = why[len(_MERGED_REFUSAL) + 2:], _stale_refusal(live, "execute_verdict", surfaced=True)
+    if why:
+        return {"ok": False, "action": action, "reason": why, "summary": summary, "stale": True, **finding}
+    if merged:
+        # Prism 0e902bbbf0f3: the read may live only in the staged file; the turn, line and card comment name it.
+        staged = _staged_read(live, [finding.get("detail"), *(finding.get("evidence") or []), summary])
+        # Up front: the passive line keeps only the first 300 chars of the summary.
+        where = f"staged read {staged}: " if staged else ""
+        return {"ok": False, "action": action, "reason": f"{reason}; PR merged",
+                "summary": f"the PR has merged ({merged}): {where}{summary}", "surface": True, "merged": merged,
+                **finding, "detail": f"{where}{finding.get('detail') or summary}", "staged_read": staged}
+    return {"ok": False, "action": action, "reason": reason, "summary": summary, "surface": True, **finding}
+
+
+def _yes_surface(live: dict, action: str, why: str, summary: str, finding: dict) -> dict:
+    """t_671c1ea1: a guarded yes verb whose re-check failed is a surface naming the failed check, through the same
+    surface path as a child's own (Prism 4b2446a7ac31: an approve refused because the PR merged mid-read still
+    reaches the owner while the card is open on a human)."""
     logger.info("kanban boomerang-wake: %s verdict degraded to surface: %s", action, why)
     text = f"{action} not taken: {why}; child said: {summary}"
-    return {"ok": False, "action": "surface", "surface": True, "reason": f"{action} degraded: {why}",
-            "degraded": why, **finding, "summary": _comment_text(text), "detail": f"{text}"[:600]}
+    res = _surface_result(live, _comment_text(text), {**finding, "detail": text[:600]},
+                          reason=f"{action} degraded: {why}")
+    return {**res, "degraded": why}
 
 
 def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
@@ -1620,7 +1643,10 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
         if action == "complete":
             # t_671c1ea1: a guarded row (re-verified in execute_verdict) also closes a blocked/ready/todo card
             if status == "review" or (status in ("blocked", "ready", "todo") and entry.get("row") in _yes.COMPLETE_ROWS):
-                if not kb.complete_task(conn, tid, summary=f"{MARKER} {summary}",
+                # Prism fcb1c6c24780: complete_task stores ``result`` from its argument; a guarded close keeps the
+                # card's own result (its PR evidence and handoff), the child's line goes in the summary.
+                keep = getattr(task, "result", None) if entry.get("row") in _yes.COMPLETE_ROWS else None
+                if not kb.complete_task(conn, tid, summary=f"{MARKER} {summary}", result=keep,
                                         metadata={"via": VIA, "delegation_id": entry["delegation_id"]}):
                     raise RuntimeError("complete refused")
             elif status != "done":   # a done card: the verification receipt IS the write
@@ -1961,23 +1987,7 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
             return {"ok": False, "action": "surface", "reason": "block resolution not established",
                     "summary": summary, "surface": True, **finding}
     if action == "surface":
-        why = _stale_refusal(live, "execute_verdict")
-        merged = None
-        if why and why.startswith(_MERGED_REFUSAL) and merged_open_deliver_enabled():
-            # t_2db728c5: the child chose surface; a card still open on a human gets the read, whatever its wording.
-            merged, why = why[len(_MERGED_REFUSAL) + 2:], _stale_refusal(live, "execute_verdict", surfaced=True)
-        if why:
-            return {"ok": False, "action": action, "reason": why, "summary": summary, "stale": True, **finding}
-        if merged:
-            # Prism 0e902bbbf0f3: the read may live only in the staged file; the turn, line and card comment name it.
-            staged = _staged_read(live, [finding.get("detail"), *(finding.get("evidence") or []), summary])
-            # Up front: the passive line keeps only the first 300 chars of the summary.
-            where = f"staged read {staged}: " if staged else ""
-            return {"ok": False, "action": action, "reason": "child surfaced it; PR merged",
-                    "summary": f"the PR has merged ({merged}): {where}{summary}", "surface": True, "merged": merged,
-                    **finding, "detail": f"{where}{finding.get('detail') or summary}", "staged_read": staged}
-        return {"ok": False, "action": action, "reason": "child surfaced it", "summary": summary, "surface": True,
-                **finding}
+        return _surface_result(live, summary, finding)
     conn = kb.connect(board=live.get("board"))
     try:
         if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
@@ -2002,11 +2012,11 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
         if action == "complete" and live.get("row") in _yes.COMPLETE_ROWS:
             why = _yes.complete_refusal(live, verdict, kb, conn)
             if why:
-                return _yes_surface(action, why, summary, finding)
+                return _yes_surface(live, action, why, summary, finding)
         if action == "approve":
             why, verdict["_pr"], verdict["_head"] = _yes.approve_refusal(live, verdict)
             if why:
-                return _yes_surface(action, why, summary, finding)
+                return _yes_surface(live, action, why, summary, finding)
         if action in ("redispatch", "retry"):
             task = kb.get_task(conn, live["task_id"])
             if kb._operator_todo(task):  # noqa: SLF001
@@ -2021,7 +2031,7 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
             _write_action(kb, conn, live, verdict)                                  # RC-5 (2)
         except _YesRefused as exc:
             state.update_claim(key, state=STATE_RUNNING)
-            return _yes_surface(action, str(exc), summary, finding)
+            return _yes_surface(live, action, str(exc), summary, finding)
         except Exception as exc:
             state.update_claim(key, state=STATE_RUNNING)
             return {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary}

@@ -41,11 +41,13 @@ def gh(env):
         return stamp_answer["posted"], stamp_answer["detail"]
 
     mp.setattr(yes, "stamp_fn", fake_stamp)
-    return {"prs": prs, "live": live, "stamps": stamps, "stamp": stamp_answer}
+    gate: dict = {"why": None}
+    mp.setattr(yes, "close_gate_fn", lambda conn, tid: gate["why"], raising=False)
+    return {"prs": prs, "live": live, "stamps": stamps, "stamp": stamp_answer, "gate": gate}
 
 
-def _pr(gh, n, state="merged", head=HEAD, draft=False):
-    gh["prs"][(REPO.lower(), n)] = {"state": state, "draft": draft, "head": head,
+def _pr(gh, n, state="merged", head=HEAD, draft=False, repo=REPO):
+    gh["prs"][(repo.lower(), n)] = {"state": state, "draft": draft, "head": head,
                                     "merge_sha": MERGE if state == "merged" else ""}
 
 
@@ -93,6 +95,40 @@ def test_mechanical_wake_complete_closes_a_blocked_card_with_merged_pr(env, gh):
     with kb.connect_closing() as conn:
         bodies = [c.body for c in kb.list_comments(conn, tid)]
     assert any("guarded complete" in b and entry["delegation_id"] in b for b in bodies), bodies
+
+
+def test_guarded_complete_keeps_the_cards_stored_result(env, gh):
+    """Prism fcb1c6c24780: complete_task stores ``result`` from its argument; the guarded close must not erase it."""
+    _pr(gh, 71)
+    result = f"PR {REPO}#71 merged; artifact at /tmp/report"
+    entry = _mechanical(env, result=result)
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
+    assert res["ok"], res
+    with kb.connect_closing() as conn:
+        task = kb.get_task(conn, entry["task_id"])
+    assert (task.status, task.result) == ("done", result)
+
+
+def test_default_close_gate_reads_the_closers_latest(monkeypatch):
+    """The real seam: close_on.latest through the merge pass's gate-setter; only `merged` (or no gate) passes, an
+    unloadable reader refuses."""
+    from types import SimpleNamespace
+
+    from hermes_cli import kanban_close_on_guard as g
+
+    state = {"st": None}
+    lib = SimpleNamespace(latest=lambda con, tid, trusted, is_machine: state["st"],
+                          parse_release=lambda raw: {"kind": "merged"} if raw == "merged" else {"kind": "gate"})
+    mods = {"close_on": lib, "our_authors": SimpleNamespace(is_ours=lambda a: True, is_machine=lambda b: False),
+            "operator_identity": SimpleNamespace(is_operator=lambda a: True)}
+    monkeypatch.setattr(g, "_load", lambda name: mods.get(name))
+    assert yes._default_close_gate(None, "t_x") is None
+    state["st"] = {"raw": "merged"}
+    assert yes._default_close_gate(None, "t_x") is None
+    state["st"] = {"raw": "manual: Ace reads the dashboard"}
+    assert "manual: Ace reads the dashboard" in yes._default_close_gate(None, "t_x")
+    mods.pop("close_on")
+    assert "unavailable" in yes._default_close_gate(None, "t_x")
 
 
 def test_live_proof_owed_closes_with_proof_line_and_live_merge(env, gh):
@@ -158,6 +194,9 @@ def _assert_surfaced(res, entry, needle, status):
     ("no_pr", "names no PR of its own"),
     ("body_pr_open", "is open, not merged"),
     ("proof_missing", "carries no proof line"),
+    ("proof_missing_bullet", "carries no proof line"),   # Prism 47d6bb89bd2b: `- LIVE:` is a LIVE line
+    ("foreign_pr_open", "is open, not merged"),         # Prism 1a234ec78985: a non-fleet PR the body names
+    ("close_gate", "close-on gate holds it"),           # Prism d6a1ffe3e929: a manual close-on gate on the card
     ("not_live", "not in the live tree"),
     ("live_unknown", "unknown live tree"),
     ("switch", "guarded complete disabled"),
@@ -175,6 +214,13 @@ def test_complete_guard_failure_surfaces(env, gh, arm, needle):
     elif arm == "body_pr_open":
         body = f"Depends on {REPO}#90 landing."
         _pr(gh, 90, state="open")
+    elif arm == "proof_missing_bullet":
+        body = "Done when:\n- LIVE: verify the new endpoint in production after deploy"
+    elif arm == "foreign_pr_open":
+        body = "Needs https://github.com/someone-else/lib/pull/5 merged first."
+        _pr(gh, 5, state="open", repo="someone-else/lib")
+    elif arm == "close_gate":
+        gh["gate"]["why"] = "the card's close-on gate holds it: manual: Ace reads the dashboard"
     elif arm in ("proof_missing", "not_live", "live_unknown"):
         body = "LIVE: the gateway restart picks it up"
         gh["live"]["answer"] = {"not_live": False, "live_unknown": None}.get(arm, True)
@@ -183,9 +229,9 @@ def test_complete_guard_failure_surfaces(env, gh, arm, needle):
 
         stop = get_hermes_home() / "state" / yes.COMPLETE_STOP_FILE
         stop.parent.mkdir(parents=True, exist_ok=True)
-        stop.write_text("")
+        stop.write_text("", encoding="utf-8")
     entry = _mechanical(env, result=result, body=body)
-    kw = {} if arm == "proof_missing" else {"proof": "observed X"}
+    kw = {} if arm.startswith("proof_missing") else {"proof": "observed X"}
     res = ah.execute_verdict(entry, _verdict(entry, "complete", **kw))
     _assert_surfaced(res, entry, needle, "blocked")
 
@@ -286,11 +332,46 @@ def test_approve_failure_surfaces_naming_why(env, gh, arm, needle):
 
         stop = get_hermes_home() / "state" / yes.APPROVE_STOP_FILE
         stop.parent.mkdir(parents=True, exist_ok=True)
-        stop.write_text("")
+        stop.write_text("", encoding="utf-8")
     res = ah.execute_verdict(entry, _verdict(entry, "approve", head=head))
     _assert_surfaced(res, entry, needle, "review")
     assert len(gh["stamps"]) == (1 if arm == "refused" else 0)
     assert ah.BoomerangWakeState().get_claim(entry["key"])["state"] != ah.STATE_TERMINAL
+
+
+def test_approve_targets_a_pr_declared_only_in_handback_metadata(env, gh):
+    """Prism e71991fc9a36: the claim's PR comes from the same handback evidence as dispatch (run metadata pr_url)."""
+    from tests.gateway.test_kanban_boomerang_wake_dispatch import WORKER_SID
+
+    _green(env, 3202)
+    _pr(gh, 3202, state="open")
+    tid = _card(env)
+    _sub(tid)
+    with kb.connect_closing() as conn, \
+            kb.mutation_actor(session_ids=[WORKER_SID], profile="worker", surface="worker"):
+        ok = kb.request_review(conn, tid, force=True, summary="Implementation and checks are ready",
+                               reviewer="human:apollo",
+                               metadata={"pr_url": f"https://github.com/{REPO}/pull/3202"})
+    assert ok is True or (isinstance(ok, tuple) and ok[0]), ok
+    _tick(env)
+    entry = ah.BoomerangWakeState().get_claim(env["dispatched"][-1]["key"])
+    assert entry["row"] == "own_repo_review_human" and entry["pr"] == f"{REPO}#3202", entry
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    assert res["ok"] and res["action"] == "approve", res
+    assert [s[2] for s in gh["stamps"]] == [f"{REPO}#3202"]
+
+
+def test_approve_refused_because_the_pr_merged_still_reaches_the_owner(env, gh):
+    """Prism 4b2446a7ac31: the PR merged mid-read, card still in review on human:apollo; the degraded approve goes
+    through the merged-open surface path (delivered), like a child's own surface."""
+    entry = _human_entry(env, gh)
+    _pr(gh, 3201, state="merged")
+    env["health"][(REPO, 3201)] = {"state": "merged", "merged": True, "failing": [], "head": HEAD}
+    res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD))
+    assert res["action"] == "surface" and res.get("surface") and not res.get("stale"), res
+    assert res.get("merged") == f"{REPO}#3201", res
+    assert ah.handback_row(entry, res)[1]["merged_open"] is True
+    assert gh["stamps"] == []
 
 
 def test_approve_is_refused_on_other_rows(env, gh):
@@ -306,7 +387,7 @@ def test_default_stamp_parses_the_writer(monkeypatch, tmp_path):
 
     script = tmp_path / "scripts" / "lib" / "operator_approve.py"
     script.parent.mkdir(parents=True)
-    script.write_text("")
+    script.write_text("", encoding="utf-8")
     monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: tmp_path)
     seen = {}
 
