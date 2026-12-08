@@ -19,6 +19,7 @@ import stat
 import time
 from pathlib import Path
 from typing import Any, BinaryIO, Dict
+from .secret_mask import mask_for_storage_safe
 
 DEFAULT_LARGE_OUTPUT_DIRNAME = "lcm-large-outputs"
 _EXTERNALIZED_REF_RE = re.compile(
@@ -932,6 +933,14 @@ def reassign_externalized_payloads(
     return moved
 
 
+def _masked_for_storage(content: str, config) -> str:
+    """Payload text as it is saved: keys masked with the store's masker (t_1481197e). Same length, so the
+    ``content_chars`` a placeholder and the reconcile lookups carry stay what they were."""
+    if not content or not getattr(config, "ingest_key_mask_enabled", True):
+        return content
+    return mask_for_storage_safe(content)
+
+
 def find_externalized_payload_for_message(
     content: str,
     *,
@@ -944,6 +953,7 @@ def find_externalized_payload_for_message(
 ) -> Dict[str, Any] | None:
     if not content:
         return None
+    content = _masked_for_storage(content, config)
     storage_dir = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
     if not storage_dir.exists() or not storage_dir.is_dir():
         return None
@@ -1080,6 +1090,7 @@ def externalize_ingest_payload(
 ) -> Dict[str, Any] | None:
     if not content:
         return None
+    content = _masked_for_storage(content, config)
     try:
         storage_dir = resolve_large_output_storage_dir(config, hermes_home=hermes_home)
     except OSError as exc:
@@ -1168,6 +1179,7 @@ def maybe_externalize_payload(
     threshold = max(1, int(getattr(config, "large_output_externalization_threshold_chars", 0) or 0))
     if not content or (len(content) <= threshold and not force):
         return None
+    content = _masked_for_storage(content, config)
 
     try:
         storage_dir = resolve_large_output_storage_dir(config, hermes_home=hermes_home)

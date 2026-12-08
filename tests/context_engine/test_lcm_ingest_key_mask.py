@@ -1,0 +1,431 @@
+"""Keys are masked when a message is SAVED, with the read path's masker (t_1481197e).
+
+Follow-up of t_66d769d6: the read path masks every LCM tool, but MessageStore saved keys raw (105 key-bearing rows on
+the Studio store since 2026-12-01). The store now masks content, search_content and tool_calls with
+secret_mask.mask_text (agent.redact, JSON-aware) before encryption, as same-length non-reusable labels.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from agent import redact
+from plugins.context_engine.lcm import secret_mask, storage_security
+from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.engine import LCMEngine
+from plugins.context_engine.lcm.store import MessageStore
+
+J = "".join
+# The key shapes t_66d769d6 found in the Studio store. Built from parts so no literal key sits in the source.
+KEYS = {
+    "sk-": J(["sk-", "proj-", "A1b2C3d4" * 6]),
+    "AIza": J(["AIza", "Sy", "B" * 33]),
+    "ghp_": J(["ghp_", "x" * 36]),
+    "AKIA": J(["AKIA", "ABCDEFGHIJKLMNOP"]),
+    "hf_": J(["hf_", "Q" * 34]),
+    "pypi-": J(["pypi-", "AgEIcHlwaS5vcmc", "z" * 40]),
+    "mem0_": J(["mem0_", "k" * 40]),
+}
+ALL_KEYS = list(KEYS.values())
+
+_SCRUB_PATH = Path(__file__).resolve().parents[2] / "scripts" / "lcm_scrub_stored_keys.py"
+
+
+def _scrub_module():
+    spec = importlib.util.spec_from_file_location("lcm_scrub_stored_keys_for_ingest_test", _SCRUB_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _store(tmp_path, **cfg) -> MessageStore:
+    db = tmp_path / "lcm.db"
+    return MessageStore(db, ingest_protection_config=LCMConfig(database_path=str(db), **cfg))
+
+
+def _raw_row(store: MessageStore, store_id: int) -> tuple[str | None, str | None, str | None]:
+    conn = sqlite3.connect(str(store.db_path))
+    try:
+        return conn.execute(
+            "SELECT content, search_content, tool_calls FROM messages WHERE store_id = ?", (store_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def _leaks(*values) -> list[str]:
+    return [k for k in ALL_KEYS for v in values if isinstance(v, str) and k in v]
+
+
+def _tool_messages(key: str) -> list[dict]:
+    return [
+        {"role": "user", "content": f"my key is {key} thanks"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "terminal", "arguments": json.dumps({"command": f"export GITHUB_TOKEN={key}"})},
+            }],
+        },
+        # A key right after a JSON escape: the encoded row reads ``\\n<key>``.
+        {"role": "tool", "tool_call_id": "call_1", "content": json.dumps({"output": f"line\n{key}\nend", "exit_code": 0})},
+    ]
+
+
+@pytest.mark.parametrize("label", sorted(KEYS))
+def test_append_saves_no_key_in_any_column(tmp_path, label):
+    store = _store(tmp_path)
+    key = KEYS[label]
+    ids = [store.append("s1", msg) for msg in _tool_messages(key)]
+    for sid in ids:
+        assert _leaks(*_raw_row(store, sid)) == []
+    # The label names the kind, never the key's head or tail.
+    content = _raw_row(store, ids[0])[0]
+    assert f"«redacted:{label}…»" in content
+    assert key[-4:] not in content
+
+
+@pytest.mark.parametrize("label", sorted(KEYS))
+def test_append_batch_saves_no_key_in_any_column(tmp_path, label):
+    store = _store(tmp_path)
+    ids = store.append_batch("s1", _tool_messages(KEYS[label]))
+    for sid in ids:
+        assert _leaks(*_raw_row(store, sid)) == []
+
+
+def test_masked_columns_keep_length_offsets_and_json(tmp_path):
+    store = _store(tmp_path)
+    key = KEYS["ghp_"]
+    msgs = _tool_messages(key)
+    ids = store.append_batch("s1", msgs)
+    user, assistant, tool = (_raw_row(store, sid) for sid in ids)
+    # Same length as the source, every unmasked char at its source offset.
+    src = msgs[0]["content"]
+    assert len(user[0]) == len(src)
+    at = src.index(key)
+    assert user[0][:at] == src[:at] and user[0][at + len(key):] == src[at + len(key):]
+    # The label is the scrub script's, so ingest and --apply write the same bytes.
+    assert user[0][at:at + len(key)] == _scrub_module().fixed_width_mask(key)
+    assert user[1] == user[0]
+    # The tool row stays valid JSON, its escape intact.
+    decoded = json.loads(tool[0])
+    assert decoded["output"].startswith("line\n«redacted:ghp_…»") and decoded["output"].endswith("\nend")
+    assert len(tool[0]) == len(msgs[2]["content"])
+    # tool_calls stay valid JSON; the key inside the arguments string is masked.
+    calls = json.loads(assistant[2])
+    assert "GITHUB_TOKEN=«redacted:ghp_…»" in calls[0]["function"]["arguments"]
+    json.loads(calls[0]["function"]["arguments"])
+
+
+def test_get_range_reads_back_masked(tmp_path):
+    store = _store(tmp_path)
+    store.append_batch("s1", _tool_messages(KEYS["sk-"]))
+    rows = store.get_range("s1", limit=10)
+    assert len(rows) == 3
+    assert _leaks(*(json.dumps(r, default=str) for r in rows)) == []
+
+
+def test_config_key_turns_it_off(tmp_path):
+    store = _store(tmp_path, ingest_key_mask_enabled=False)
+    key = KEYS["ghp_"]
+    sid = store.append("s1", {"role": "user", "content": f"key {key}"})
+    assert key in _raw_row(store, sid)[0]
+
+
+def test_config_key_reads_env(monkeypatch):
+    monkeypatch.setenv("LCM_INGEST_KEY_MASK_ENABLED", "false")
+    assert LCMConfig.from_env().ingest_key_mask_enabled is False
+    monkeypatch.delenv("LCM_INGEST_KEY_MASK_ENABLED")
+    assert LCMConfig.from_env().ingest_key_mask_enabled is True
+
+
+def test_masker_error_stores_row_masked_by_plain_text_pass(tmp_path, monkeypatch):
+    def boom(_text):
+        raise RuntimeError("json masker broke")
+
+    monkeypatch.setattr(secret_mask, "mask_text", boom)
+    store = _store(tmp_path)
+    key = KEYS["AIza"]
+    ids = store.append_batch("s1", _tool_messages(key))
+    assert len(ids) == 3
+    for sid in ids:
+        row = _raw_row(store, sid)
+        assert _leaks(*row) == []
+    assert "«redacted:AIza…»" in _raw_row(store, ids[0])[0]
+
+
+def test_both_maskers_failing_still_stores_row_with_prefix_mask(tmp_path, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("masker broke")
+
+    monkeypatch.setattr(secret_mask, "mask_text", boom)
+    monkeypatch.setattr(secret_mask, "redact_sensitive_text", boom)
+    store = _store(tmp_path)
+    key = KEYS["hf_"]
+    sid = store.append("s1", {"role": "user", "content": f"token {key} end"})
+    content = _raw_row(store, sid)[0]
+    assert key not in content and content.startswith("token «redacted:hf_…»") and content.endswith(" end")
+
+
+def test_masking_a_stored_row_again_is_a_no_op():
+    texts = []
+    for key in ALL_KEYS:
+        texts += [
+            f"key {key} ok",
+            f"GITHUB_TOKEN={key}",
+            json.dumps({"output": f"a\n{key}\nb", "exit_code": 0}),
+            json.dumps({"output": f"a\n{key}\nb é"}, ensure_ascii=False),
+            json.dumps([{"function": {"arguments": json.dumps({"command": f"export TOKEN={key}"})}}]),
+            f'{{"api_key": "{key}"}}',
+        ]
+    for text in texts:
+        once = secret_mask.mask_for_storage(text)
+        assert len(once) == len(text)
+        assert _leaks(once) == []
+        assert secret_mask.mask_for_storage(once) == once
+
+
+def test_formatting_only_json_differences_are_not_masked():
+    # Re-encoding a JSON row can change escapes and spacing; only the key span may change.
+    key = KEYS["hf_"]
+    text = '{"a":  1, "url": "http:\\/\\/example.com", "k": "%s"}' % key
+    out = secret_mask.mask_for_storage(text)
+    assert out.startswith('{"a":  1, "url": "http:\\/\\/example.com", "k": "«redacted:hf_…»')
+    assert key not in out and len(out) == len(text)
+
+
+def test_encrypted_rows_are_masked_before_encryption(tmp_path):
+    if not storage_security.aead_available():
+        pytest.skip("cryptography AESGCM is not available in this environment")
+    profile = tmp_path / "profile"
+    cfg = LCMConfig(
+        database_path=str(profile / "lcm.db"),
+        encryption_enabled=True,
+        encryption_key_path=str(profile / "lcm-row.key"),
+    )
+    engine = LCMEngine(config=cfg, hermes_home=str(profile))
+    engine.on_session_start("s-enc", conversation_id="c-enc")
+    key = KEYS["ghp_"]
+    ids = engine._store.append_batch("s-enc", _tool_messages(key))
+    cipher = engine._store._cipher
+    for sid in ids:
+        content, search_content, tool_calls = _raw_row(engine._store, sid)
+        for field, value in (("content", content), ("tool_calls", tool_calls)):
+            if value is None:
+                continue
+            assert value.startswith(storage_security.AEAD_PREFIX)  # ciphertext, not a masked ciphertext
+            plain = cipher.decrypt_text(value, field=field)
+            assert key not in plain
+        assert _leaks(search_content) == []
+    user_plain = cipher.decrypt_text(_raw_row(engine._store, ids[0])[0], field="content")
+    assert "«redacted:ghp_…»" in user_plain
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "api_key=abcdefghijkl0123456789",
+        '"api_key": "abcdefghijkl0123456789"',
+        "client_secret: abcdefghijkl0123456789",
+        "Authorization: Bearer abcdefghijklmnop0123456789",
+        "password=hunter2hunter2",
+        '{"password": "hunter2hunter2"}',
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+    ],
+)
+def test_default_sensitive_pattern_shapes_are_masked_with_lcm_patterns_off(tmp_path, text):
+    """lcm.sensitive_patterns_enabled stays off: the ingest mask covers its default list's assignment, header-Bearer
+    and PEM shapes. A bare ``Bearer <token>`` outside an Authorization header is the one shape agent.redact does not
+    mask (read path included); see the handback."""
+    store = _store(tmp_path)
+    assert store._ingest_protection_config.sensitive_patterns_enabled is False
+    sid = store.append("s1", {"role": "user", "content": text})
+    content = _raw_row(store, sid)[0]
+    assert content != text and len(content) == len(text)
+    secret = text.split("=")[-1].split(": ")[-1].strip('"').split("\n")[1 if "BEGIN" in text else 0]
+    assert secret not in content
+    assert "LCM sensitive redaction" not in content  # one masker, not two
+
+
+def _ingest_twice(tmp_path, *, first_mask: bool) -> list[tuple]:
+    db = tmp_path / "lcm.db"
+    key = KEYS["ghp_"]
+    msgs = _tool_messages(key) + [{"role": "assistant", "content": "done"}]
+    first = LCMEngine(config=LCMConfig(database_path=str(db), ingest_key_mask_enabled=first_mask), hermes_home=str(tmp_path))
+    first.on_session_start("s1", conversation_id="c1")
+    first.ingest(list(msgs))
+    # Restart: a new engine replays the same transcript plus one new message.
+    second = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(tmp_path))
+    second.on_session_start("s1", conversation_id="c1")
+    second.ingest(list(msgs) + [{"role": "user", "content": "next"}])
+    conn = sqlite3.connect(str(db))
+    try:
+        return conn.execute("SELECT role, content FROM messages ORDER BY store_id").fetchall()
+    finally:
+        conn.close()
+
+
+def test_restart_replay_matches_masked_rows_no_duplicates(tmp_path):
+    rows = _ingest_twice(tmp_path, first_mask=True)
+    assert [r[0] for r in rows] == ["user", "assistant", "tool", "assistant", "user"]
+    assert _leaks(*(r[1] for r in rows)) == []
+
+
+def test_restart_replay_matches_legacy_raw_rows_no_duplicates(tmp_path):
+    # Rows saved raw before this change must still match the (now masked) replay.
+    rows = _ingest_twice(tmp_path, first_mask=False)
+    assert [r[0] for r in rows] == ["user", "assistant", "tool", "assistant", "user"]
+
+
+def test_session_end_prefix_compare_matches_masked_row(tmp_path):
+    db = tmp_path / "lcm.db"
+    engine = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(tmp_path))
+    engine.on_session_start("s1", conversation_id="c1")
+    msgs = _tool_messages(KEYS["sk-"])
+    engine.ingest(list(msgs))
+    assert engine._session_end_store_prefix_count("s1", list(msgs), conversation_id="c1") == len(msgs)
+
+
+def test_redact_prefix_matcher_is_read_at_call_time():
+    # The fallback reads agent.redact._PREFIX_RE through the module: a plugin pattern registered later counts.
+    assert secret_mask._redact is redact
+
+
+# -- Externalized payloads (lcm-large-outputs) and summary nodes (operator scope add, 2026-12-08) -----------------
+
+
+def _payload_files(root: Path) -> list[Path]:
+    return sorted(p for p in root.rglob("*.json") if "lcm-large-outputs" in p.parts)
+
+
+def test_externalized_tool_output_payload_is_saved_masked(tmp_path):
+    db = tmp_path / "lcm.db"
+    cfg = LCMConfig(
+        database_path=str(db),
+        large_output_externalization_enabled=True,
+        large_output_externalization_threshold_chars=200,
+    )
+    engine = LCMEngine(config=cfg, hermes_home=str(tmp_path))
+    engine.on_session_start("s1", conversation_id="c1")
+    key = KEYS["pypi-"]
+    big = json.dumps({"output": "x" * 400 + "\n" + key + "\n" + "y" * 400, "exit_code": 0})
+    msgs = _tool_messages(KEYS["ghp_"])[:2] + [{"role": "tool", "tool_call_id": "call_1", "content": big}]
+    ids = engine._store.append_batch("s1", msgs)
+    tool_content = _raw_row(engine._store, ids[2])[0]
+    assert "Externalized" in tool_content  # the row is a placeholder; the payload went to a file
+    files = _payload_files(tmp_path)
+    assert files, "no externalized payload written"
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert _leaks(text) == [], path.name
+        payload = json.loads(text)
+        assert payload["content_chars"] == len(big)  # same-length mask: placeholder metadata unchanged
+        assert "«redacted:pypi-…»" in payload["content"]
+    # The placeholder still resolves, and the same content finds its payload again (no duplicate file).
+    from plugins.context_engine.lcm.externalize import find_externalized_payload_for_message
+
+    found = find_externalized_payload_for_message(
+        big, tool_call_id="call_1", session_id="s1", kind="tool_result", role="tool", config=cfg, hermes_home=str(tmp_path)
+    )
+    assert found is not None and found["ref"] == files[0].name
+
+
+def test_externalize_ingest_payload_is_saved_masked(tmp_path):
+    from plugins.context_engine.lcm.externalize import externalize_ingest_payload, maybe_externalize_payload
+
+    cfg = LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True,
+                    large_output_externalization_threshold_chars=10)
+    key = KEYS["mem0_"]
+    a = externalize_ingest_payload(f"payload {key} end", field_path="content", config=cfg, hermes_home=str(tmp_path))
+    b = maybe_externalize_payload(f"other {key} end", kind="raw_payload", config=cfg, hermes_home=str(tmp_path))
+    for res in (a, b):
+        text = Path(res["path"]).read_text(encoding="utf-8")
+        assert key not in text and "«redacted:mem0_…»" in text
+
+
+def test_externalized_payload_raw_when_mask_off(tmp_path):
+    from plugins.context_engine.lcm.externalize import maybe_externalize_payload
+
+    cfg = LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True,
+                    large_output_externalization_threshold_chars=10, ingest_key_mask_enabled=False)
+    key = KEYS["hf_"]
+    res = maybe_externalize_payload(f"other {key} end", kind="raw_payload", config=cfg, hermes_home=str(tmp_path))
+    assert key in Path(res["path"]).read_text(encoding="utf-8")
+
+
+def test_summary_nodes_are_built_from_masked_text(tmp_path, monkeypatch):
+    db = tmp_path / "lcm.db"
+    cfg = LCMConfig(
+        database_path=str(db),
+        leaf_chunk_tokens=120,
+        condensation_fanin=2,
+        fresh_tail_count=2,
+        context_threshold=0.05,
+    )
+    engine = LCMEngine(config=cfg, hermes_home=str(tmp_path))
+    engine.on_session_start("s-sum")
+    seen: list[str] = []
+    real = engine._serialize_messages
+
+    def spy(messages):
+        out = real(messages)
+        seen.append(out)
+        return out
+
+    monkeypatch.setattr(engine, "_serialize_messages", spy)
+    key = KEYS["ghp_"]
+    msgs = []
+    for i in range(30):
+        if i == 7:
+            msgs += _tool_messages(key)
+            msgs.append({"role": "assistant", "content": f"noted {i}"})
+            continue
+        msgs.append({"role": "user", "content": f"benign message number {i} " + "z" * 40})
+        msgs.append({"role": "assistant", "content": f"ok {i}"})
+    engine.compress(msgs, current_tokens=10**9)
+    assert seen, "compaction never serialized a chunk for the summarizer"
+    assert _leaks(*seen) == []
+    assert any("«redacted:ghp_…»" in s for s in seen)
+    conn = sqlite3.connect(str(db))
+    try:
+        nodes = conn.execute("SELECT summary, expand_hint FROM summary_nodes").fetchall()
+    finally:
+        conn.close()
+    assert nodes, "no summary node written"
+    assert _leaks(*(v for row in nodes for v in row)) == []
+
+
+def test_serialize_messages_masks_live_messages(tmp_path):
+    # The summarizer input is masked even for messages that never went through the store.
+    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
+    engine.on_session_start("s1")
+    key = KEYS["AKIA"]
+    text = engine._serialize_messages(_tool_messages(key) + [{"role": "assistant", "content": "ok"}])
+    assert key not in text and "«redacted:AKIA…»" in text
+
+
+def test_prefix_net_catches_a_key_the_alignment_missed(monkeypatch):
+    # On one real Studio row (escaped test fixtures in tool_calls) the token alignment resynced on a repeated run and
+    # left a masked key outside every span. The redactor's prefix patterns run over the result as a net.
+    key = KEYS["sk-"]
+    text = f'"a": "{key}", "b": "x"'
+    monkeypatch.setattr(
+        secret_mask, "masked_segments",
+        lambda content, mask=None: (secret_mask.Segment(0, len(content), None),),  # "nothing masked here"
+    )
+    out = secret_mask.mask_for_storage(text)
+    assert key not in out and "«redacted:sk-…»" in out and len(out) == len(text)
+
+
+def test_key_after_a_literal_escape_in_plain_text_is_masked():
+    # Not JSON, so the JSON-aware pass cannot decode it; the escape-aware prefix pass masks it, as the scrub does.
+    key = KEYS["ghp_"]
+    text = f"log line: token\\n{key} end"
+    out = secret_mask.mask_for_storage(text)
+    assert key not in out and out.endswith(" end") and len(out) == len(text)

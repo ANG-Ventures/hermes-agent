@@ -137,6 +137,7 @@ from .compaction import CompactionMixin
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .lifecycle_state import LifecycleStateStore
+from .secret_mask import mask_for_storage_safe, mask_tool_calls_for_storage
 from .message_content import (
     normalize_content_value,
     stored_text_content_for_pattern_matching,
@@ -4171,7 +4172,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._config,
             parse_json_strings=False,
         )
-        return normalize_content_value(content)
+        content = normalize_content_value(content)
+        if getattr(self._config, "ingest_key_mask_enabled", True) and content:
+            content = mask_for_storage_safe(content)  # the store saved it masked (t_1481197e)
+        return content
 
     def _session_end_prefix_compare_tool_calls(
         self,
@@ -4190,6 +4194,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         if tool_calls is None or tool_calls == [] or tool_calls == {}:
             tool_calls = None
+        elif getattr(self._config, "ingest_key_mask_enabled", True):
+            tool_calls = mask_tool_calls_for_storage(tool_calls)
         return json.dumps(
             tool_calls,
             ensure_ascii=False,
@@ -6838,6 +6844,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """Serialize messages into labeled text for the summarizer."""
         parts = []
         matched_tool_ids = _matched_tool_call_ids(messages)
+        mask_keys = getattr(self._config, "ingest_key_mask_enabled", True)
         for msg in messages:
             role = msg.get("role", "unknown")
             content = redact_sensitive_value(
@@ -6845,6 +6852,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._config,
                 parse_json_strings=False,
             )
+            if mask_keys and isinstance(content, str):
+                content = mask_for_storage_safe(content)  # summaries are built from masked text (t_1481197e)
             if role == "tool":
                 tool_id = str(msg.get("tool_call_id") or "").strip()
                 externalized = maybe_externalize_tool_output(
@@ -6889,6 +6898,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                                 self._config,
                                 parse_json_strings=True,
                             )
+                            if mask_keys and isinstance(args, str):
+                                args = mask_for_storage_safe(args)
                             args = sanitize_pre_compaction_tool_arguments(args)
                             if len(args) > 500:
                                 args = args[:400] + "..."

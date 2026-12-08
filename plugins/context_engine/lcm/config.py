@@ -540,6 +540,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
         float,
     ),
     _EnvFieldSpec("sensitive_patterns_enabled", "LCM_SENSITIVE_PATTERNS_ENABLED", bool),
+    _EnvFieldSpec("ingest_key_mask_enabled", "LCM_INGEST_KEY_MASK_ENABLED", bool),
     _EnvFieldSpec("large_output_externalization_enabled", "LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED", bool),
     _EnvFieldSpec("large_output_externalization_threshold_chars", "LCM_LARGE_OUTPUT_EXTERNALIZATION_THRESHOLD_CHARS", int),
     _EnvFieldSpec("large_output_externalization_path", "LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH", str),
@@ -812,6 +813,9 @@ class LCMConfig:
     )
     # Diagnostics: where the sensitive pattern list came from.
     sensitive_patterns_source: str = "default"
+    # Mask API-key shapes in content / search_content / tool_calls before a row is saved, with the read path's
+    # masker (agent.redact via secret_mask; same-length labels). On by default (t_1481197e).
+    ingest_key_mask_enabled: bool = True
 
     # -- Large tool-output externalization ---
     # When enabled, oversized tool results are written to plugin-managed storage

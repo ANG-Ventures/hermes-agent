@@ -57,6 +57,7 @@ from .search_query import (
     should_apply_directness_rank_adjustment,
 )
 from .message_content import normalize_content_value as _normalize_content_value
+from .secret_mask import mask_for_storage_safe
 from .storage_security import RowCipher, ensure_lcm_file_permissions
 from .tokens import count_message_tokens
 from .sqlite_util import StoreClosed, guard_connection  # noqa: F401  (StoreClosed re-exported)
@@ -140,6 +141,24 @@ def _normalize_source_value(source: str | None) -> str:
 def _index_safe_text(value: Any, config: LCMConfig) -> str | None:
     redacted = redact_sensitive_value(value, config, parse_json_strings=False)
     return _normalize_content_value(redacted)
+
+
+def _mask_row_values(config: LCMConfig, content: str | None, search_content: str | None,
+                     tool_calls: str | None) -> tuple[str | None, str | None, str | None]:
+    """Mask key shapes in the three stored text columns before encryption (t_1481197e).
+
+    Same masker as the read path (secret_mask.mask_text: agent.redact, JSON-aware), written as same-length
+    non-reusable labels so every offset into the row stays valid. ``ingest_key_mask_enabled: false`` turns it off.
+    """
+    if not getattr(config, "ingest_key_mask_enabled", True):
+        return content, search_content, tool_calls
+    masked_content = mask_for_storage_safe(content) if content else content
+    if search_content == content:
+        masked_search = masked_content
+    else:
+        masked_search = mask_for_storage_safe(search_content) if search_content else search_content
+    masked_tool_calls = mask_for_storage_safe(tool_calls) if tool_calls else tool_calls
+    return masked_content, masked_search, masked_tool_calls
 
 
 def _encrypted_or_plain(cipher: RowCipher, value: str | None, *, field: str) -> str | None:
@@ -681,6 +700,9 @@ class MessageStore:
         tc_json = json.dumps(tool_calls) if tool_calls else None
         content_plain = _normalize_content_value(msg.get("content"))
         search_content = _index_safe_text(msg.get("content"), self._ingest_protection_config)
+        content_plain, search_content, tc_json = _mask_row_values(
+            self._ingest_protection_config, content_plain, search_content, tc_json
+        )
         content_stored = _encrypted_or_plain(self._cipher, content_plain, field="content")
         tool_calls_stored = _encrypted_or_plain(self._cipher, tc_json, field="tool_calls")
         observed_at = _normalize_observed_at(msg.get("timestamp"))
@@ -758,6 +780,9 @@ class MessageStore:
                 tc_json = json.dumps(tc) if tc else None
                 content_plain = _normalize_content_value(msg.get("content"))
                 search_content = _index_safe_text(msg.get("content"), self._ingest_protection_config)
+                content_plain, search_content, tc_json = _mask_row_values(
+                    self._ingest_protection_config, content_plain, search_content, tc_json
+                )
                 content_stored = _encrypted_or_plain(self._cipher, content_plain, field="content")
                 tool_calls_stored = _encrypted_or_plain(self._cipher, tc_json, field="tool_calls")
                 # Timestamp contract (fork-preserving + upstream columns):

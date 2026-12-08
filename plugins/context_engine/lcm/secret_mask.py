@@ -12,10 +12,15 @@ span start, and an end inside one stops before it (or takes it whole when the pa
 """
 from __future__ import annotations
 
+import json
+import logging
 import re
 from typing import Callable, NamedTuple
 
-from agent.redact import redact_sensitive_json
+from agent import redact as _redact
+from agent.redact import redact_sensitive_json, redact_sensitive_text
+
+logger = logging.getLogger(__name__)
 
 
 def mask_text(text: str) -> str:
@@ -109,12 +114,12 @@ def _align(a: list[str], b: list[str]):
         i, j = ni, nj
 
 
-def masked_segments(content: str) -> tuple[Segment, ...] | None:
-    """Align ``mask_text(content)`` to ``content``; None when nothing in the row is masked.
+def masked_segments(content: str, mask: Callable[[str], str] | None = None) -> tuple[Segment, ...] | None:
+    """Align ``mask(content)`` (default ``mask_text``) to ``content``; None when nothing in the row is masked.
 
     Not cached: the mask depends on the profile's registered secrets, which change at runtime (Prism 11512670fbcc).
     """
-    masked = mask_text(content)
+    masked = (mask or mask_text)(content)
     if masked == content:
         return None
     p = _common_prefix_len(content, masked)
@@ -229,3 +234,165 @@ def masked_head(content: str, chars: int) -> str:
         return content
     page = masked_window(content, 0, chars)
     return content[:chars] if page is None else page.text
+
+
+# What the redactor writes where it masked something. A span whose replacement adds none of these is a formatting
+# difference from re-encoding a JSON leaf (``\/`` -> ``/``, spacing), not a mask: the stored text keeps the source.
+# ``redacted`` also covers the ASCII-escaped label (``\\u00abredacted:ghp_\\u2026\\u00bb``) of an ensure_ascii JSON row.
+_MASK_MARKS = ("redacted", "REDACTED", "***", "...", "…", "\\u2026")
+
+
+def fixed_width_mask(token: str) -> str:
+    """The redactor's non-reusable label (``«redacted:ghp_…»``), padded with ``*`` to ``len(token)``.
+
+    Same as scripts/lcm_scrub_stored_keys.fixed_width_mask: same length keeps every offset into the row valid. A token
+    shorter than the label becomes all ``*``.
+    """
+    label = _redact._mask_token_nonreusable(token)
+    return label.ljust(len(token), "*") if len(label) <= len(token) else "*" * len(token)
+
+
+def _span_cut(src: str, repl: str, after_escape: bool) -> int:
+    """Where the secret starts in one masked span. Text the mask kept before it stays (an assignment name like
+    ``api_key=``, the letter of a JSON escape like the ``n`` of ``\\n``); the rest becomes the fixed-width label,
+    never the head/tail chars the display mask keeps."""
+    p = _common_prefix_len(src, repl)
+    gates = _redact._PREFIX_SUBSTRINGS
+    cut = next((i for i in range(p + 1) if src.startswith(gates, i)), None)
+    if cut is None:
+        cut = src.rfind("=", 0, p) + 1
+        if not cut and after_escape:
+            cut = _escape_len(src, p)
+    return cut
+
+
+_UNICODE_ESCAPE_RE = re.compile(r"u[0-9a-fA-F]{4}")
+
+
+def _escape_len(src: str, p: int) -> int:
+    """Length of the escape tail (``n`` of ``\\n``, ``u00e9`` of ``\\u00e9``) a span opens with, when the mask kept it."""
+    if src[:1] in "nrtbf" and p >= 1:
+        return 1
+    if _UNICODE_ESCAPE_RE.match(src) and p >= 5:
+        return 5
+    return 0
+
+
+def _after_escape(text: str, at: int) -> bool:
+    """True when ``text[at]`` is the letter of a backslash escape (an odd run of backslashes before it)."""
+    run = 0
+    while at - run - 1 >= 0 and text[at - run - 1] == "\\":
+        run += 1
+    return run % 2 == 1
+
+
+def _is_mask_span(src: str, repl: str) -> bool:
+    return any(repl.count(m) > src.count(m) for m in _MASK_MARKS)
+
+
+# A label mask_for_storage (or the scrub script) already wrote: kept as is, so masking a stored row again is a no-op
+# (reconcile compares a stored row with the same message replayed raw, both masked).
+# The opt-in LCM catalog's placeholder (lcm.sensitive_patterns_enabled) counts as a label too: kept, never re-masked.
+_LABEL = r"(?:«redacted(?::[^«»\s]{1,40}…|-secret|-vault-secret)»|\[LCM sensitive redaction: [^\[\]\n]{1,200}\])"
+_STORED_LABEL_RE = re.compile(_LABEL + r"\**")
+_STORED_KEEP_RE = re.compile(r"(?:" + _LABEL + r"|\*)*")
+
+
+def mask_for_storage(text: str, mask: Callable[[str], str] | None = None) -> str:
+    """``text`` with every span the read-path masker (``mask_text``) masks replaced by a same-length label (t_1481197e).
+
+    Used at ingest so keys are not saved; the result is as long as ``text`` and every unmasked char sits at its
+    source offset. Idempotent: a label already in ``text`` is hidden from the masker (as ``*``) and kept.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    work = (
+        _STORED_LABEL_RE.sub(lambda m: "*" * len(m.group(0)), text)
+        if "«redacted" in text or "[LCM sensitive redaction:" in text
+        else text
+    )
+    segments = masked_segments(work, mask)
+    if segments is None:
+        return _prefix_pass(text) if _redact._has_known_prefix_substring(text) else text
+    out: list[str] = []
+    for seg in segments:
+        src = work[seg.src_start:seg.src_end]
+        orig = text[seg.src_start:seg.src_end]
+        if seg.text is None or not src or not _is_mask_span(src, seg.text):
+            out.append(orig)
+            continue
+        cut = _span_cut(src, seg.text, _after_escape(work, seg.src_start))
+        if _STORED_KEEP_RE.fullmatch(orig, cut):
+            out.append(orig)  # nothing but labels (or padding) past the kept text: already masked
+        else:
+            out.append(orig[:cut] + fixed_width_mask(orig[cut:]))
+    stored = "".join(out)
+    # Safety net: the alignment can resync on a repeated run of tokens and leave a masked key outside every span
+    # (a Studio tool_calls row of escaped test fixtures, t_1481197e). The redactor's own prefix patterns catch any
+    # vendor-prefixed key left, also right after a JSON escape.
+    return _prefix_pass(stored) if _redact._has_known_prefix_substring(stored) else stored
+
+
+def _plain_text_mask(text: str) -> str:
+    return redact_sensitive_text(text, force=True)
+
+
+_LOOKBEHIND = "(?<![A-Za-z0-9_-])"
+_ESCAPED_PREFIX_RX: dict[str, re.Pattern[str]] = {}
+
+
+def _prefix_pass(text: str) -> str:
+    """agent.redact's prefix patterns (plugin ones included), also right after a real JSON escape (``\\n<key>``), as
+    same-length labels. A net after the alignment, and the last resort when both maskers fail; the plain text pass
+    cannot see a key whose look-behind is an escape letter."""
+    pattern = _redact._PREFIX_RE.pattern
+    rx = _ESCAPED_PREFIX_RX.get(pattern)
+    if rx is None:
+        body = pattern[len(_LOOKBEHIND):] if pattern.startswith(_LOOKBEHIND) else pattern
+        rx = re.compile(r"(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt\"\\/]))" + body)
+        _ESCAPED_PREFIX_RX.clear()
+        _ESCAPED_PREFIX_RX[pattern] = rx
+
+    def repl(m: re.Match[str]) -> str:
+        at = m.start(1)
+        if at and text[at - 1] in "nrt" and not _after_escape(text, at - 1):
+            return m.group(0)  # a plain letter n/r/t, not an escape: the key-boundary rule applies
+        return fixed_width_mask(m.group(1))
+
+    return rx.sub(repl, text)
+
+
+def mask_for_storage_safe(text: str) -> str:
+    """``mask_for_storage`` that never raises: on a masker error the plain text pass (no JSON decode; the
+    escape-aware prefix pass still runs after it) masks the row; if that fails too, the prefix pass alone does.
+    Ingest stores the row either way."""
+    try:
+        return mask_for_storage(text)
+    except Exception:
+        logger.warning("LCM ingest mask failed; using the plain text pass", exc_info=True)
+    try:
+        return mask_for_storage(text, _plain_text_mask)
+    except Exception:
+        logger.warning("LCM ingest plain text mask failed; using the prefix patterns", exc_info=True)
+    return _prefix_pass(text)
+
+
+def mask_tool_calls_for_storage(tool_calls):
+    """``tool_calls`` as the store saves them (``json.dumps`` then ``mask_for_storage_safe``), decoded again.
+
+    Reconcile and the session-end prefix check compare a live message with its stored row; the live side has to go
+    through the same mask or a message holding a key never matches its own row.
+    """
+    if not tool_calls:
+        return tool_calls
+    try:
+        encoded = json.dumps(tool_calls)
+    except (TypeError, ValueError):
+        return tool_calls
+    masked = mask_for_storage_safe(encoded)
+    if masked == encoded:
+        return tool_calls
+    try:
+        return json.loads(masked)
+    except ValueError:
+        return masked
