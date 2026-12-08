@@ -5600,9 +5600,10 @@ def _parent_receives_later_result(parent_agent=None) -> bool:
     if getattr(parent_agent, "side_agent", False) is True:
         return False
     try:
-        from gateway.session_context import async_delivery_supported, get_session_env
+        from gateway.session_context import delegation_async_supported, get_session_env
 
-        if get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1" or not async_delivery_supported():
+        # delegation_async_supported() also honours declare_stateless_for_delegation() (t_02b39be4).
+        if get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1" or not delegation_async_supported():
             return False
         if get_session_env("HERMES_SESSION_PLATFORM") or get_session_env("HERMES_UI_SESSION_ID"):
             return True

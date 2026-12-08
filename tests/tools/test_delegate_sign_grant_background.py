@@ -435,3 +435,21 @@ def test_a_granted_call_with_background_omitted_in_a_side_agent_stays_in_the_for
         set_session_vars(session_key="k", session_id="s", source="tui", ui_session_id="ui-1", cron_session="")
     assert _model_background_value({"tasks": [_task(board)]}, parent) is False
     assert _model_background_value({"tasks": [_task(board)], "background": True}, parent) is True
+
+
+def test_a_granted_call_with_background_omitted_in_a_surface_stateless_for_delegation_stays_in_the_foreground(board):
+    """t_02b39be4 item 3: one later-result predicate. A gateway-style binding (platform set) that also declares itself
+    stateless for delegation has no consumer for a detached result, so an omitted `background` keeps the foreground."""
+    import gateway.session_context as sc
+    from tools.delegate_tool import _model_background_value, _parent_receives_later_result
+
+    parent = _parent()
+    parent.platform = "discord"
+    set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s", async_delivery=True)
+    assert _parent_receives_later_result(parent) is True
+    token = sc.declare_stateless_for_delegation()
+    try:
+        assert _parent_receives_later_result(parent) is False
+        assert _model_background_value({"tasks": [_task(board)]}, parent) is False
+    finally:
+        sc._SESSION_DELEGATION_ASYNC.reset(token)
