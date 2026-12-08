@@ -1036,8 +1036,9 @@ def _json_dup_keys_hook(pairs):
 
 
 class _JsonNumberLiteral:
-    """A JSON float literal kept as its source text, so a decode/re-encode cannot change it (Prism 7a75c5ec86a9,
-    3aa8b8c8917a): ``1e400`` would come back as ``Infinity`` and a long decimal would be rounded. The leaf keeps
+    """A JSON number literal kept as its source text, so a decode/re-encode cannot change it (Prism 7a75c5ec86a9,
+    3aa8b8c8917a, 5863457c6855): ``1e400`` would come back as ``Infinity``, a long decimal would be rounded, ``-0``
+    would lose its sign, and an integer over Python's digit limit would fail to decode. The leaf keeps
     structural redaction of its strings either way."""
 
     __slots__ = ("literal",)
@@ -1082,7 +1083,9 @@ def _redact_json_string_leaf(text: str, kwargs: dict):
     if head not in ("{", "["):
         return None
     try:
-        decoded = json.loads(text, object_pairs_hook=_json_dup_keys_hook, parse_float=_JsonNumberLiteral)
+        decoded = json.loads(
+            text, object_pairs_hook=_json_dup_keys_hook, parse_float=_JsonNumberLiteral, parse_int=_JsonNumberLiteral
+        )
     except (ValueError, RecursionError):
         return None
     redacted = redact_sensitive_json(decoded, json_strings=True, **kwargs)

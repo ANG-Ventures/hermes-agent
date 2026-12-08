@@ -260,3 +260,23 @@ def test_expand_query_context_is_masked_before_the_aux_model(monkeypatch):
         model="claude-haiku-4-5", max_tokens=64, timeout=5.0,
     )
     assert sent and _BODY not in json.dumps(sent)
+
+
+def test_huge_integer_keeps_structural_redaction_of_siblings():
+    """Prism 5863457c6855: an integer over Python's 4300-digit limit must not send the leaf to the text path."""
+    big = "9" * 4301
+    leaf = json.dumps({"stdout": "ready\n" + _GHP}, separators=(",", ":"))[:-1] + ',"n":' + big + ',"z":-0}'
+    out = redact_sensitive_json(leaf, force=True, json_strings=True)
+    assert _BODY not in out and out.endswith(',"n":' + big + ',"z":-0}'), out[:200]
+    for lit in ("0", "-0", "12", "-7"):
+        same = '{"a":' + lit + "}"
+        assert redact_sensitive_json(same, force=True, json_strings=True) == same
+
+
+def test_expand_query_raw_match_snippet_does_not_show_a_key_body(engine):
+    """Prism 3897d2b7de69: the FTS snippet (``>>>ghp<<<_...``) in raw_matches is cut from the masked row."""
+    from plugins.context_engine.lcm import tools as lcm_tools
+    content = "deploy " + _GHP + " done"
+    row = {"store_id": 1, "role": "tool", "content": content, "snippet": "deploy >>>ghp<<<_" + _BODY + " done"}
+    _block, matches = lcm_tools._collect_raw_match_context_block(engine, [row], 10_000, query="ghp")
+    assert matches and _BODY not in json.dumps(matches), matches

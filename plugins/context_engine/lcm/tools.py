@@ -1678,7 +1678,8 @@ def _collect_raw_match_context_block(
             {
                 "store_id": store_id,
                 "role": row.get("role"),
-                "snippet": row.get("snippet") or content[:300],
+                # FTS highlights ``>>>ghp<<<_body``, which the dispatcher cannot mask (Prism 3897d2b7de69).
+                "snippet": _masked_hit_snippet(row, query) or row.get("snippet") or content[:300],
                 "search_rank": row.get("search_rank"),
             }
         )
