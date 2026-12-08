@@ -160,3 +160,48 @@ def test_crlf_does_not_pad_short_fallback(kanban_home):
     with kb.connect() as conn:
         with pytest.raises(kb.FactoryFirstError):
             kb.create_task(conn, title="x", body=body, created_by="apollo")
+
+
+@pytest.mark.parametrize("body", [
+    FOS + "\nkind: review\n",
+    FOS + "\nkind: measure\n",
+    "kind: operator\n" + FOS,
+    (FOS + "\nkind: review\n").replace("\n", "\r\n"),
+], ids=["kind-review", "kind-measure", "kind-operator-first-line", "kind-review-crlf"])
+def test_kind_line_admits_non_code_card(kanban_home, body):
+    """t_99429437: a column-0 ``kind: review|measure|operator`` line marks a card that changes no code."""
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="relay gate flake", body=body, created_by="apollo")
+
+
+@pytest.mark.parametrize("title", [
+    "Review fleet-ops-scripts#42 before landing",
+    "review: relay gate PR",
+    "Read only: relay gate flake rate over 7 days",
+    "Measure relay gate p95 on ci-box",
+    "Outside read: fleet-ops-scripts#42",
+    "OUTSIDE READ of the relay gate change",
+], ids=["Review", "review-lower", "Read", "Measure", "Outside-read", "outside-read-upper"])
+def test_non_code_title_prefix_admits(kanban_home, title):
+    """t_99429437: titles that start with Review / Read / Measure / Outside read are not code work."""
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title=title, body=FOS, created_by="apollo")
+
+
+@pytest.mark.parametrize("body,title", [
+    (FOS + "\nThis code change adds a kind: review line to the parser.\n", "relay gate flake"),
+    (FOS + "\n  kind: review\n", "relay gate flake"),
+    (FOS + "\nkind: review the gate and then fix it\n", "relay gate flake"),
+    (FOS + "\nkind: code\n", "relay gate flake"),
+    (FOS, "Reviewer routing: fix the relay gate"),
+    (FOS, "Readiness probe for the relay gate"),
+    (FOS, "Measurement harness: add a p95 column"),
+    (FOS, "Fix: review relay gate output"),
+], ids=["kind-mid-line-prose", "kind-indented", "kind-with-trailing-words", "kind-code",
+        "title-Reviewer", "title-Readiness", "title-Measurement", "title-review-not-first"])
+def test_code_card_still_refused(kanban_home, body, title):
+    """t_99429437: only an exact column-0 kind line or a whole-word title prefix admits; prose does not."""
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError) as ei:
+            kb.create_task(conn, title=title, body=body, created_by="apollo")
+    assert "kind: review" in str(ei.value)
