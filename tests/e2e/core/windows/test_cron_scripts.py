@@ -68,6 +68,11 @@ def _run_script_job(home: WinHome, script: str, env_extra: dict[str, str] | None
     return job, outputs[-1].read_text(encoding="utf-8") if outputs else ""
 
 
+@pytest.mark.slow_test(
+    120,
+    reason="Hosted 4-vCPU Windows: measured body 46.6-47.7s; `cron create` is 43s of it (two 15s "
+    "Get-CimInstance gateway-scan timeouts, no wmic), `cron run` 4s",
+)
 def test_python_script_job_delivers_stdout(tmp_path: Path) -> None:
     marker = nonce("PYJOB")
     home = make_home(tmp_path, "http://127.0.0.1:9/v1")  # no-agent: the model is never called
