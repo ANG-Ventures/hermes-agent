@@ -229,29 +229,27 @@ def _long_quoted_field(text: str, margin: int) -> bool:
     return False
 
 
-_EQ_QUOTE_RUN_RE = re.compile(r"(?==\s*(\S*['\"]\S*))")  # each "=" (overlapping): its value is the run after it
+_EQ_QUOTE_RUN_RE = re.compile(r"=\s*(\S*['\"]\S*)")  # an assignment value is one non-whitespace run after its "="
 _QUOTED_RUN_RE = re.compile(r"(['\"])[^'\"]+\1")  # a nonempty quoted value: the rewrite keeps both quotes
 _ANCHOR_PREFIX_RE = re.compile(r"[ \t]*(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?(?:export[ \t]+)?", re.IGNORECASE)
+_NAME_TAIL_RE = re.compile(r"[A-Za-z0-9_.\-]*")  # every assignment pattern's name chars (matched on the reversed text)
 _NAME_CAP = 8192
 
 
 def _name_start(text: str, name_end: int) -> int | None:
     """Where an assignment name ending at ``name_end`` can start, or None when it cannot be bounded.
 
-    Names hold no whitespace except the one space of ``api key`` (_SECRET_CFG_NAMES); the line-anchored config pass
-    also needs the line start, behind an indent, a line-number gutter and ``export`` (Prism 23d5b7daec36).
+    Names are runs of ``[A-Za-z0-9_.-]`` except the one space of ``api key`` (_SECRET_CFG_NAMES); the line-anchored
+    config pass also needs the line start, behind an indent, a line-number gutter and ``export`` (Prism 23d5b7daec36).
     """
     floor = max(0, name_end - _NAME_CAP)
-    i = name_end
-    while i > floor and not text[i - 1].isspace():
-        i -= 1
+    i = name_end - _NAME_TAIL_RE.match(text[floor:name_end][::-1]).end()
     if i == floor and floor > 0:
         return None
     if i >= 4 and text[i - 1] == " " and text[i - 4:i - 1].lower() == "api" and text[i:i + 3].lower() == "key":
-        i -= 4
-        while i > floor and not text[i - 1].isspace():
-            i -= 1
-        if i == floor and floor > 0:
+        i -= 1
+        i -= _NAME_TAIL_RE.match(text[max(0, i - _NAME_CAP):i][::-1]).end()
+        if i <= max(0, name_end - 2 * _NAME_CAP) and i > 0:
             return None
     ls = text.rfind("\n", 0, i) + 1  # an indent of any length may precede the anchored pass's name
     if _ANCHOR_PREFIX_RE.fullmatch(text, ls, i):
@@ -275,7 +273,7 @@ def _quote_rewrite(text: str) -> bool:
                               _ENV_ASSIGN_RE)
 
     for c in _EQ_QUOTE_RUN_RE.finditer(text):
-        if _QUOTED_RUN_RE.fullmatch(c.group(1)):
+        if "=" not in c.group(1) and _QUOTED_RUN_RE.fullmatch(c.group(1)):  # a run with "=" may hold an assignment
             continue
         name_end = c.start()
         while name_end and text[name_end - 1].isspace():  # ``\s*=``: any whitespace between the name and "="
@@ -350,9 +348,9 @@ def _field_spans(content: str, lo: int, hi: int, encoded: bool) -> tuple[tuple[i
     from agent.redact import _AUTH_HEADER_RE, _JSON_FIELD_RE, _PYTHON_REPR_FIELD_RE
 
     raw = content[lo:hi]
+    if ":" not in raw and not (encoded and ("\\u003a" in raw or "\\u003A" in raw)):  # an escaped colon decodes to one
+        return ()  # (Prism 3b1f83f062bd); checked before decoding, which costs a json.loads of every long leaf
     text = json.loads('"' + raw + '"') if encoded else raw
-    if ":" not in text:  # checked DECODED: an escaped colon (``\u003a``) still makes a header / field (Prism 3b1f83f062bd)
-        return ()
     spans: list[tuple[int, int]] = []
     if '"' in text:
         spans += [m.span() for m in _JSON_FIELD_RE.finditer(text)]
