@@ -301,3 +301,20 @@ def test_scrubber_unprefixed_label_near_misses_stay_clean():
     ]
     for f in clean:
         assert scrub.is_secret(f) is False, f"false positive on: {f}"
+
+
+# ---- An assignment never borrows its value from the next line (Prism ec42bc4c719b, t_c704bd3b) --
+# scan() strips op:// refs; the stripped label used to be left as `KEY=` and `\s*` crossed the
+# newline, so the next .env setting read as the credential and the fact was dropped.
+def test_scrubber_label_does_not_borrow_value_across_lines():
+    clean = [
+        "MEM0_ADMIN_API_KEY=op://Fleet/mem0-selfhost/admin_api_key\nMEM0_PREFETCH_JOIN_TIMEOUT_S=10",
+        "MEM0_ADMIN_API_KEY=\nMEM0_PREFETCH_JOIN_TIMEOUT_S=10",
+        "MEM0_ADMIN_API_KEY=op://Fleet/mem0-selfhost/admin_api_key MEM0_PREFETCH_JOIN_TIMEOUT_S",
+    ]
+    for f in clean:
+        assert scrub.is_secret(f) is False, f"false positive on: {f!r}"
+    # a real value on the label's own line is still caught when the next line is a setting
+    assert "labeled_secret_assignment" in scrub.scan(
+        f"MEM0_ADMIN_API_KEY={_FX_ADMIN}\nMEM0_PREFETCH_JOIN_TIMEOUT_S=10"
+    )
