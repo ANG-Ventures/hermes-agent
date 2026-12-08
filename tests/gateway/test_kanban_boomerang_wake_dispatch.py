@@ -1539,7 +1539,8 @@ def test_interrupt_outside_shutdown_still_fails_without_partial_output(env):
 
 def test_card_moved_before_the_verdict_is_a_quiet_supersede(env):
     """t_ce8bd439: the card left the claim-time status before the verdict ran. No origin-chat
-    line, one #logs line, the original wake still re-surfaces, outcome superseded."""
+    line, outcome superseded. t_fae510f4: informational, so NO wake turn is queued; #logs gets the
+    notice with the child's read and the card one fixed-words comment."""
     logs: list = []
     env["monkeypatch"].setattr(ah, "post_logs", logs.append)
     tid = _card(env)
@@ -1549,15 +1550,21 @@ def test_card_moved_before_the_verdict_is_a_quiet_supersede(env):
         assert kb.reopen_task(conn, tid, actor="ci-sendback", reason="CI red")[0]
     _run(env, entry, "completed", _verdict(entry, "complete"))
     assert env["adapter"].sent == [], env["adapter"].sent
-    assert logs == [f"boomerang-wake superseded {tid}: card moved to ready before the wake ran; "
-                    f"original wake re-delivered"], logs
-    turns = [t.text for t in env["adapter"].handled]   # t_d712444b: the child's read rides ahead of the wake
-    assert len(turns) == 1 and turns[0].endswith(f"\n---\nTask {tid} wake"), turns
-    assert turns[0].startswith(f"[boomerang-wake] child verdict superseded {tid} ") and "verified" in turns[0]
+    assert len(logs) == 1 and logs[0].startswith(
+        f"boomerang-wake superseded {tid}: card moved to ready before the wake ran; child tried complete; "
+        "informational, no wake turn"), logs
+    # t_d712444b's read (what the child tried) is kept, in #logs; nothing of the original wake text.
+    assert f"[boomerang-wake] child verdict superseded {tid} " in logs[0] and "verified" in logs[0]
+    assert f"Task {tid} wake" not in logs[0]
+    assert env["adapter"].handled == []                 # no wake turn queued
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "superseded"
     assert claim["tried_action"] == "complete"
-    assert claim["reason"] == "state moved" and claim["resurface_delivered"] is True
+    assert claim["reason"] == "state moved" and not claim.get("resurfaced")
+    with kb.connect_closing() as conn:
+        notes = [c.body for c in kb.list_comments(conn, tid) if c.author == ah.AUTHOR]
+    assert any("superseded: the card moved to ready before the child's complete was written; informational, "
+               "no wake turn" in b for b in notes), notes
 
 
 def test_card_moved_with_no_live_home_keeps_one_plain_chat_line(env):
@@ -3685,6 +3692,8 @@ def _another_deadman_episode(env, tid, entry):
 
 @pytest.mark.parametrize("how", ["owner_comment", "status_change", "moved_head", "worker_event", "other_deadman"])
 def test_real_moves_still_supersede_and_the_wake_carries_the_child_read(env, how):
+    logs: list = []
+    env["monkeypatch"].setattr(ah, "post_logs", logs.append)
     tid, entry = _human_review_claim(env)
     _machine_noise(tid, entry)
     if how == "owner_comment":
@@ -3713,11 +3722,10 @@ def test_real_moves_still_supersede_and_the_wake_carries_the_child_read(env, how
     assert kinds.count("changes_requested") == (how == "status_change"), f"{how}: send-back written"
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["outcome"] == "superseded" and claim["tried_action"] == "request_changes"
-    turns = [t.text for t in env["adapter"].handled]
-    assert len(turns) == 1, turns
-    assert "child verdict superseded" in turns[0] and "five findings on #3120" in turns[0]
-    assert "- Prism P1 reproduced" in turns[0] and "staged read: " in turns[0]
-    assert turns[0].endswith(f"Task {tid} wake")
+    assert env["adapter"].handled == []   # t_fae510f4: informational, no wake turn; the read goes to #logs
+    assert len(logs) == 1, logs
+    assert "child verdict superseded" in logs[0] and "five findings on #3120" in logs[0]
+    assert "- Prism P1 reproduced" in logs[0] and "staged read: " in logs[0]
 
 
 # --- t_d712444b round 2: kernel bookkeeping, derived approvals, mutants of the noise rule -----------------------
@@ -3866,7 +3874,9 @@ def test_derived_approve_next_to_an_operator_stamp_still_refuses(env, stamp):
 
 def test_pr_merged_after_a_derived_approve_carries_the_findings_in_the_wake(env):
     """The PR merges (card done) between the derived approval and the verdict: the status change refuses the send-back
-    and the re-delivered wake carries the reader's findings."""
+    and the reader's findings are kept (t_fae510f4: in the #logs notice, no wake turn)."""
+    logs: list = []
+    env["monkeypatch"].setattr(ah, "post_logs", logs.append)
     tid, entry = _human_review_claim(env)
     with kb.connect_closing() as conn:
         kb.add_comment(conn, tid, "default", DERIVED)
@@ -3876,15 +3886,17 @@ def test_pr_merged_after_a_derived_approve_carries_the_findings_in_the_wake(env)
                                            findings=["own CI red the reader named"]))
     with kb.connect_closing() as conn:
         assert not any(e.kind == "changes_requested" for e in kb.list_events(conn, tid))
-    turns = [t.text for t in env["adapter"].handled]
-    assert len(turns) == 1 and "child verdict superseded" in turns[0], turns
-    assert "- own CI red the reader named" in turns[0]
+    assert env["adapter"].handled == []
+    assert len(logs) == 1 and "child verdict superseded" in logs[0], logs
+    assert "- own CI red the reader named" in logs[0]
 
 
 def test_superseded_wake_names_the_staged_read(env):
     """Kills the mutant 'staged = None in superseded_text'."""
     from hermes_constants import get_hermes_home
 
+    logs: list = []
+    env["monkeypatch"].setattr(ah, "post_logs", logs.append)
     tid, entry = _human_review_claim(env)
     staged = get_hermes_home() / "cache" / "scratch" / entry["delegation_id"]
     staged.mkdir(parents=True)
@@ -3892,8 +3904,8 @@ def test_superseded_wake_names_the_staged_read(env):
             kb.mutation_actor(session_ids=[env["group"].session_id], profile="default", surface="gateway"):
         kb.add_comment(conn, tid, "default", "holding this one, I read it myself")
     _run(env, entry, "completed", _verdict(entry, "request_changes", findings=["x"]))
-    turns = [t.text for t in env["adapter"].handled]
-    assert len(turns) == 1 and f"staged read: {staged}\n" in turns[0], turns
+    assert env["adapter"].handled == []
+    assert len(logs) == 1 and f"staged read: {staged}\n" in logs[0], logs
 
 
 # --- t_d712444b round 3: bind each comment event to exactly one row; a superseded read survives a merged PR --------
@@ -3902,7 +3914,9 @@ def test_superseded_wake_names_the_staged_read(env):
 def test_derived_approve_next_to_a_whitespace_padded_operator_stamp_still_refuses(env):
     """Outside review B: the kernel stores ``body.strip()`` but the event carries the input length, so a same-second
     operator stamp padded with spaces to the record's length has an event that looks like the record's. Neither event
-    can be bound to exactly one row: both are moves, the verdict is refused and the read re-delivered."""
+    can be bound to exactly one row: both are moves, the verdict is refused and the read kept (t_fae510f4: #logs)."""
+    logs: list = []
+    env["monkeypatch"].setattr(ah, "post_logs", logs.append)
     tid, entry = _human_review_claim(env)
     with kb.connect_closing() as conn:
         kb.add_comment(conn, tid, "default", DERIVED)
@@ -3911,14 +3925,16 @@ def test_derived_approve_next_to_a_whitespace_padded_operator_stamp_still_refuse
                                            findings=["own CI red the reader named"]))
     with kb.connect_closing() as conn:
         assert not any(e.kind == "changes_requested" for e in kb.list_events(conn, tid))
-    turns = [t.text for t in env["adapter"].handled]
-    assert len(turns) == 1 and "child verdict superseded" in turns[0], turns
-    assert "four findings" in turns[0] and "- own CI red the reader named" in turns[0]
+    assert env["adapter"].handled == []
+    assert len(logs) == 1 and "child verdict superseded" in logs[0], logs
+    assert "four findings" in logs[0] and "- own CI red the reader named" in logs[0]
 
 
 def test_superseded_read_is_delivered_when_the_pr_merged(env):
     """Outside review D/G: the card completed AND its PR merged at the same head before the child's request_changes
-    returned. The write is refused; the superseded read is not dropped by the stale-surface guard at delivery."""
+    returned. The write is refused; the superseded read is not dropped (t_fae510f4: it goes to #logs, no wake turn)."""
+    logs: list = []
+    env["monkeypatch"].setattr(ah, "post_logs", logs.append)
     tid, entry = _human_review_claim(env)
     with kb.connect_closing() as conn:
         kb.add_comment(conn, tid, "default", DERIVED)
@@ -3929,14 +3945,9 @@ def test_superseded_read_is_delivered_when_the_pr_merged(env):
                                            findings=["own CI red the reader named"]))
     with kb.connect_closing() as conn:
         assert not any(e.kind == "changes_requested" for e in kb.list_events(conn, tid))
-    turns = [t.text for t in env["adapter"].handled]
-    assert len(turns) == 1 and "child verdict superseded" in turns[0], turns
-    assert "four findings" in turns[0] and "- own CI red the reader named" in turns[0]
-    # Prism 914ed5501793: the release-time re-check (a busy session's dequeue) keeps it too.
-    from gateway import kanban_wake_freshness as fresh
-
-    assert fresh.filter_event(env["adapter"].handled[0]) is False
-    assert env["adapter"].handled[0].text == turns[0]
+    assert env["adapter"].handled == []
+    assert len(logs) == 1 and "child verdict superseded" in logs[0], logs
+    assert "four findings" in logs[0] and "- own CI red the reader named" in logs[0]
 
 
 def test_derived_approve_next_to_a_rowless_comment_event_still_refuses(env):

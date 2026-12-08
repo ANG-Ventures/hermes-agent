@@ -2770,9 +2770,11 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     # retries silently forever, so the origin chat keeps ONE plain line (Prism c-4e2273b5aa3cb68a).
     quiet = superseded and await _home_is_live(runner, entry)
     if quiet:
-        handback[1]["parts"] = [PART_TURN]
-        handback[1]["line"] = ""
-    elif superseded:
+        # t_fae510f4: the card moved under the child, so its verdict is news, not work: it goes to the
+        # card and #logs and queues NO wake turn (it filled busy queues next to the card's real wake).
+        await _superseded_informational(entry, status, tried, state, reason, text if read else None)
+        return
+    if superseded:
         handback[1]["line"] = (f"boomerang-wake superseded {entry['task_id']}: card moved to {status} before "
                                f"the wake ran; no live home session, so the original wake was NOT re-delivered")
     elif stopped:
@@ -2783,15 +2785,48 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
                             outcome="superseded" if superseded else "stopped" if stopped else "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,
                             **({"tried_action": tried} if tried else {}))
-    if quiet:
-        line = (f"boomerang-wake superseded {entry['task_id']}: card moved to {status} before the wake ran; "
-                f"original wake re-delivered")
-        logger.info("kanban boomerang-wake: %s", line)
-        try:
-            post_logs(line)
-        except Exception as exc:
-            logger.debug("kanban boomerang-wake: superseded #logs line failed: %s", exc)
     await deliver_handbacks(runner, state, delegation_id=entry["delegation_id"])
+
+
+_WORD_RE = re.compile(r"[a-z_:-]{1,40}\Z")
+
+
+def _word(value: Any, default: str) -> str:
+    """A status / action name for a fixed-words line, else *default* (never free text)."""
+    text = str(value or "").strip().lower()
+    return text if _WORD_RE.match(text) else default
+
+
+_LOGS_READ_MAX = 1500
+
+
+async def _superseded_informational(entry: dict, status: str, tried: Optional[str], state: BoomerangWakeState,
+                                    reason: str, read_text: Optional[str] = None) -> None:
+    """t_fae510f4 (owner, 2026-12-07): ``child verdict superseded`` (the card moved under the child before
+    its verdict was written) is informational. The claim closes ``superseded`` with no re-delivered wake;
+    the card gets ONE fixed-words comment (no child text, no path: t_53549b28) and #logs gets the notice
+    with the child's read (``superseded_text``: what it tried, its findings, the staged read), so the
+    reader's work is kept where the owner can find it. The card's next real event wakes its owner."""
+    tid = entry["task_id"]
+    moved, action = _word(status, "another status"), _word(tried, "verdict")
+    await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="superseded",
+                            reason=reason, resurfaced=False, **({"tried_action": tried} if tried else {}))
+    _breadcrumb(entry, {"summary": f"superseded: the card moved to {moved} before the child's {action} was "
+                                   "written; informational, no wake turn"})
+    try:
+        staged = await asyncio.to_thread(_scratch_dir, entry)
+    except Exception:
+        staged = None
+    line = (f"boomerang-wake superseded {tid}: card moved to {moved} before the wake ran; child tried {action}; "
+            f"informational, no wake turn" + (f"; staged read: {staged}" if staged else ""))
+    if read_text:
+        head = str(read_text).split("\n---\n", 1)[0]
+        line += "\n" + (head if len(head) <= _LOGS_READ_MAX else head[:_LOGS_READ_MAX - 1] + "…")
+    logger.info("kanban boomerang-wake: %s", line)
+    try:
+        post_logs(line)
+    except Exception as exc:
+        logger.debug("kanban boomerang-wake: superseded #logs line failed: %s", exc)
 
 
 # --- parent source (pass-1 R2) + the child ------------------------------------------------
