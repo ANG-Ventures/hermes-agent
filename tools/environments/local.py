@@ -1100,6 +1100,16 @@ class LocalEnvironment(BaseEnvironment):
                 result.pop("cwd_observed", None)
                 result.pop("cwd", None)
 
+    def release_shell_scope(self, key):
+        """Also delete the ended child's snapshot now, not at cleanup(). No ``.tmp.`` sweep here: that is a
+        listing of a temp dir that can hold 56k entries (~90 ms) on every child end, for a leftover only a
+        killed seed step leaves."""
+        snap = super().release_shell_scope(key)
+        if snap:
+            with contextlib.suppress(OSError):
+                os.unlink(snap)
+        return snap
+
     def cleanup(self):
         """Clean up temp files, including orphaned atomic-write snapshots
         (``snap.tmp.<bashpid>``) a failed/interrupted mv could leave behind."""

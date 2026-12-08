@@ -580,6 +580,22 @@ def call_shell_scope(task_id: Optional[str], session_key: Optional[str]):
         _shell_scope.reset(token)
 
 
+def release_delegate_shell_scope(task_id: Optional[str]) -> None:
+    """A delegated child's run ended: drop its own snapshot from the environment it shared with its parent, so
+    a long-lived environment does not keep one file per child until cleanup() (t_c14301d5). Never raises."""
+    try:
+        if _delegate_shell_scope(task_id) is None:
+            return
+        eff = _resolve_container_task_id(task_id)
+        with _env_lock:
+            env = _active_environments.get(eff) or _active_environments.get(task_id)
+        release = getattr(env, "release_shell_scope", None)
+        if release is not None:
+            release(task_id)
+    except Exception:
+        logger.debug("release_delegate_shell_scope(%s) failed", task_id, exc_info=True)
+
+
 def _resolve_container_alias(task_id: str) -> str:
     """Follow the child→parent alias chain (cycle-safe) for *task_id*."""
     seen = set()

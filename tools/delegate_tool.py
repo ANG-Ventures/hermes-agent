@@ -2674,6 +2674,7 @@ def _run_single_child(
             # the PARENT's container — register the alias so the child's
             # task_id resolves to the parent's container key.
             register_container_alias(child_task_id, parent_task_id)
+            child._delegate_shell_key = child_task_id  # its shell scope, released in _release_child_handles
         except Exception as e:
             logger.debug("Child cwd seed failed: %s", e)
 
@@ -3401,6 +3402,11 @@ def _release_child_handles(
     from tools.delegate_pool_placement import release as _release_pool_lease
 
     _release_pool_lease(getattr(child, "_pool_lease", None))
+
+    # The child's run is over: drop its shell-scope snapshot now, not at the shared env's cleanup().
+    from tools.terminal_tool import release_delegate_shell_scope
+
+    release_delegate_shell_scope(getattr(child, "_delegate_shell_key", None))
 
     # Remove child from active tracking
 
