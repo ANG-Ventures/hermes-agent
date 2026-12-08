@@ -37,6 +37,7 @@ from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import gbrain_recall
+from . import history_hint
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -615,6 +616,9 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_enabled = False
         self._gbrain_prefetch_enabled = False
         self._gbrain_search_enabled = False
+        # lcm_grep hint for identifier queries (default off; t_1d8d5081).
+        self._history_hint_cfg = history_hint.load_history_hint_config(None)
+        self._history_hint_enabled = False
         # Circuit breaker state
         self._consecutive_failures = 0
         self._breaker_open_until = 0.0
@@ -1323,6 +1327,12 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_search_enabled = self._gbrain_enabled and self._truthy(
             self._gbrain_cfg.get("search_enabled", True)
         )
+        # `mem0_history_hint` block (default OFF): an identifier-shaped mem0_search query gets an
+        # additive `history_hint` key pointing the model at lcm_grep. Off -> byte-identical reply.
+        self._history_hint_cfg = history_hint.load_history_hint_config(
+            self._config.get("mem0_history_hint")
+        )
+        self._history_hint_enabled = self._truthy(self._history_hint_cfg.get("enabled", False))
         # W3-TEMPORAL (tau_m created_at window) — plugin-side, config-gated, reversible
         # (INV-4). Off by default so deploy is inert until the flag flips. When on,
         # mem0_search detects a temporal expression, resolves it to a created_at
@@ -2318,14 +2328,25 @@ class Mem0MemoryProvider(MemoryProvider):
                     limit=int(self._gbrain_cfg.get("search_limit", 5)),
                     deadline_s=float(self._gbrain_cfg.get("total_deadline_s", 4.0)),
                 ) if self._gbrain_search_enabled else []
+                # t_1d8d5081: additive `history_hint` key only; off or no identifier -> no key.
+                hint = history_hint.history_hint(history_hint.identifier_terms(
+                    query, self._EXACT_TOKEN_RE, int(self._history_hint_cfg.get("max_terms", 6)))
+                ) if self._history_hint_enabled else ""
                 if not results:
-                    if docs:
-                        return json.dumps({"result": "No relevant memories found.", "docs": docs})
+                    if docs or hint:
+                        out = {"result": "No relevant memories found."}
+                        if docs:
+                            out["docs"] = docs
+                        if hint:
+                            out["history_hint"] = hint
+                        return json.dumps(out)
                     return json.dumps({"result": "No relevant memories found."})
                 items = [{"memory": r.get("memory", ""), "score": r.get("score", 0)} for r in results]
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
+                if hint:
+                    out["history_hint"] = hint
                 return json.dumps(out)
             except Exception as e:
                 self._record_failure()
