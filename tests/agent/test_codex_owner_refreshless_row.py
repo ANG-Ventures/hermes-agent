@@ -103,3 +103,42 @@ def test_the_real_singleton_row_keeps_the_recovery_code(stores, posts):  # noqa:
         owner.refresh(pool, entry, True)
     assert e.value.code == "codex_auth_missing_refresh_token"
     assert posts == []
+
+
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("force", [False, True])
+def test_refresh_less_device_code_copy_never_makes_a_full_singleton_refuse(stores, posts, monkeypatch, expired, force):  # noqa: F811
+    """Apollo 22:15 12-07 (reviewer finding 3, flag off): a store with a FULL singleton and a device_code pool row with a
+    different access token, no refresh token and a newer last_refresh must not refuse with codex_access_only_no_refresh;
+    the merge base serves or refreshes the singleton. Only the singleton's own refresh token may be spent."""
+    _, local = stores
+    monkeypatch.setattr(auth, "_probe_codex_quota_restored", lambda *a, **kw: False)
+    single = jwt_row("single", expired=True)
+    copy = dict(jwt_row("copy", expired=expired, source="device_code"), refresh_token="",
+                last_refresh="2026-12-07T23:00:00Z")
+    put(local, [copy], providers={P: {"tokens": {"access_token": single["access_token"],
+                                                 "refresh_token": single["refresh_token"]},
+                                      "last_refresh": "2026-12-01T00:00:00Z"}})
+    creds = auth.resolve_codex_runtime_credentials(force_refresh=force)
+    assert creds["api_key"]
+    assert set(posts) <= {single["refresh_token"]}
+
+
+def test_empty_token_receipt_never_fences_an_access_only_row(stores, posts, monkeypatch):  # noqa: F811
+    """Apollo 22:15 12-07 (runtime half of N4): the merge-base runtime wrote a receipt keyed on the EMPTY refresh token
+    for a refresh-less row. With one on disk, access-only rows are still served, and nothing is POSTed."""
+    import hashlib
+    _, local = stores
+    monkeypatch.setattr(auth, "_probe_codex_quota_restored", lambda *a, **kw: False)
+    fresh = dict(jwt_row("fresh"), refresh_token="")
+    other = dict(jwt_row("other"), refresh_token="")
+    put(local, [fresh, other])
+    stale = local.with_name(local.name + ".codex-refresh") / (hashlib.sha256(b"").hexdigest() + ".json")
+    stale.parent.mkdir(parents=True)
+    stale.write_text('{"version": 2, "outcome": "uncertain"}')
+    assert auth.resolve_codex_runtime_credentials()["api_key"] == fresh["access_token"]
+    pool = owner.load()
+    assert all(e.last_status != "dead" for e in pool._entries)
+    for e in pool._entries:
+        assert owner.sync(pool, e).access_token == e.access_token
+    assert posts == []

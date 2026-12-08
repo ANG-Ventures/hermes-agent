@@ -53,15 +53,21 @@ def _tokens(store):
 
 
 def _is_singleton_row(store, row):
-    """The row IS the store's singleton (the one load() binds to providers.openai-codex.tokens), not merely a row
-    labelled device_code: a pool-only device_code row has no singleton behind it."""
+    """The row IS bound to the store's singleton: load() binds the one device_code row to providers.openai-codex.tokens
+    whenever that singleton is present and not suppressed (more than one such row is refused there), whatever access
+    token the row holds. A pool-only device_code row (no singleton behind it) is not."""
     tokens = _tokens(store)
     return (
         row.source == "device_code"
         and bool(tokens.get("access_token"))
         and "device_code" not in store.get("suppressed_sources", {}).get(PROVIDER, [])
-        and tokens.get("access_token") == row.access_token
     )
+
+
+def _fenced(owner, entry):
+    """A generation receipt fences a row only when it is keyed on a real refresh token. The merge-base runtime wrote
+    receipts keyed on the EMPTY token for refresh-less rows; nothing was spent, so they fence nothing."""
+    return bool((entry.refresh_token or "").strip()) and _receipt(owner, entry).exists()
 
 
 def resolve_owner():
@@ -296,7 +302,7 @@ def load():
         # A killed writer leaves the original row but its receipt fences it.
         pool._entries = [
             replace(e, last_status="dead", last_error_reason="codex_refresh_uncertain")
-            if _receipt(owner, e).exists()
+            if _fenced(owner, e)
             else e
             for e in pool._entries
         ]
@@ -359,7 +365,7 @@ def _current(pool, entry):
             "Codex credential was removed or replaced; reload the pool.",
             "codex_row_removed",
         )
-    if _receipt(pool._auth_owner, current).exists():
+    if _fenced(pool._auth_owner, current):
         raise _error(
             "Codex refresh outcome is uncertain; authenticate a new grant at its owner."
         )

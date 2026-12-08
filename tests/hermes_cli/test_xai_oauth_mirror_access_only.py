@@ -287,3 +287,40 @@ def test_root_full_singleton_beats_profile_pool_row_with_no_marker(tmp_path, mon
 @pytest.mark.parametrize("rp", _POOL_KINDS)
 def test_no_marker_selection_matches_merge_base(tmp_path, monkeypatch, ps, pp, rs, rp):
     assert _no_marker_outcome(tmp_path, monkeypatch, ps, pp, rs, rp) == _NO_MARKER_BASE[(ps, pp, rs, rp)]
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_expired_profile_pool_pair_never_overwrites_root_singleton_with_no_marker(tmp_path, monkeypatch, force):
+    """Apollo 22:15 12-07 (reviewer matrix, 6 cells at ec998ee3): profile has no singleton and one pool row with an
+    EXPIRED full pair (account B); root has a full singleton (account A); no marker anywhere. The bearer is A's, no
+    refresh spends B's refresh token, and root's stored refresh token is its own (unchanged or its own rotation)."""
+    from hermes_cli import auth
+
+    profile_path = tmp_path / "profiles" / "work" / "auth.json"
+    root_path = tmp_path / "root" / "auth.json"
+    monkeypatch.setattr(auth, "_auth_file_path", lambda: profile_path)
+    monkeypatch.setattr(auth, "_global_auth_file_path", lambda: root_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "not-the-root"))
+    profile_path.parent.mkdir(parents=True)
+    root_path.parent.mkdir(parents=True)
+    endpoint = {"token_endpoint": "https://auth.x.ai/oauth2/token"}
+    at_a = _jwt(6 * 3600) + "A"
+    root_path.write_text(json.dumps({"version": 1, "providers": {"xai-oauth": {
+        "auth_mode": "oauth_device_code", "discovery": endpoint,
+        "tokens": {"access_token": at_a, "refresh_token": "rt-A"}}}}))
+    profile_path.write_text(json.dumps({"version": 1, "providers": {}, "credential_pool": {"xai-oauth": [
+        {"id": "b", "source": "manual:device_code", "access_token": _jwt(-60) + "B", "refresh_token": "rt-B"}]}}))
+    spent = []
+
+    def _pure(access_token, refresh_token, **kw):
+        spent.append(refresh_token)
+        acct = refresh_token.split("-", 1)[1][:1]
+        return {"access_token": _jwt(7200) + acct + "~r", "refresh_token": f"rt-{acct}~r",
+                "last_refresh": "2026-12-08T00:00:00Z"}
+
+    monkeypatch.setattr(auth, "refresh_xai_oauth_pure", _pure)
+    bearer = resolve_xai_oauth_runtime_credentials(force_refresh=force)["api_key"]
+    assert bearer.endswith(("A", "A~r"))                        # root's account, never the profile row's
+    assert "rt-B" not in spent
+    root_rt = json.loads(root_path.read_text())["providers"]["xai-oauth"]["tokens"]["refresh_token"]
+    assert root_rt in ("rt-A", "rt-A~r")
