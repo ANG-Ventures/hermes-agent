@@ -7,11 +7,19 @@ it. The gateway dispatcher reads it every tick through ``gateway.kanban_watchers
 Narrower than ``hermes pause`` (agent/estop.py), on purpose (t_86945556): running workers are left alone, and cron
 ticks and new gateway turns are untouched, so a containment pause never stops the watches that produce the signal.
 Narrower than ``fleet-work pause <host> --lanes kanban`` too: that is per host and the allocator re-places an
-unpinned card elsewhere; this holds the whole board.
+unpinned card elsewhere; this holds the whole board. Not the legacy ``state/fleet-pause/kinds.json`` reader either (a
+kanban kind row, scope one host or ``all``): it is read per placement decision (``placement.choose`` and the local
+start check), so the dispatcher tick still runs and each card is refused at placement; this marker skips the tick.
+
+While paused the WHOLE dispatcher tick is skipped, as under the fleet ESTOP: a crashed worker's expired claim is not
+reclaimed either, until resume.
 
 The marker body is JSON ``{"by", "reason", "engaged_at"}`` (epoch seconds). A corrupt or empty marker still pauses
-(fail safe, e.g. ``touch``); its age then comes from the file mtime. A marker older than ``STALE_AFTER_S`` pages
-#alerts ONCE per engagement (a forgotten pause), latched in ``kanban-dispatch-pause.paged``. The page is sent from a
+(fail safe, e.g. ``touch``); its age then comes from the file mtime. Any directory entry of that name pauses (a
+dangling link too), and only a regular file of at most ``READ_CAP`` bytes is read, without blocking (a FIFO is
+unreadable, never waited on). A marker older than ``STALE_AFTER_S`` pages
+#alerts ONCE per engagement (a forgotten pause), latched in ``kanban-dispatch-pause.paged`` and, for this
+process, in memory (so a latch that cannot be written does not re-page). The page is sent from a
 daemon thread, never on the caller's thread: ``check()`` runs on the gateway event loop, so it must cost a stat. A
 failed send is retried at most once per ``PAGE_RETRY_S``.
 
@@ -22,7 +30,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -33,6 +43,7 @@ LATCH_NAME = "kanban-dispatch-pause.paged"
 STALE_AFTER_S = 24 * 3600
 PAGE_RETRY_S = 600
 RESUME_CMD = "hermes kanban dispatch-resume"
+READ_CAP = 64 * 1024
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -40,6 +51,7 @@ _logged_key: Optional[str] = None
 _page_inflight = False
 _page_last: Optional[tuple] = None          # (engagement key, check time) of the last send started
 _page_thread: Optional[threading.Thread] = None
+_paged_key: Optional[str] = None             # engagement key whose page was sent by this process
 
 
 def marker_path() -> Path:
@@ -54,7 +66,7 @@ def _latch_path() -> Path:
 def is_paused() -> bool:
     """True when the marker exists; fail SAFE (True) on a stat error."""
     try:
-        os.stat(marker_path())   # not Path.exists(): from 3.14 it swallows the error and reads as absent
+        os.lstat(marker_path())   # not Path.exists() (3.14 swallows errors); lstat: a dangling link still holds
     except FileNotFoundError:
         return False
     except OSError:
@@ -62,28 +74,55 @@ def is_paused() -> bool:
     return True
 
 
+def _read_small(path: Path) -> bytes:
+    """The bytes of a REGULAR file of at most READ_CAP bytes, opened without blocking; raises otherwise."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > READ_CAP:
+            raise OSError(f"{path}: not a regular file of at most {READ_CAP} bytes")
+        chunks, left = [], READ_CAP
+        while left > 0:
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def get_state() -> Optional[dict]:
-    """``{"by", "reason", "engaged_at", "unreadable"}`` or None when not paused. A corrupt body reports by/reason
-    None, the file mtime as engaged_at and unreadable True."""
+    """``{"by", "reason", "engaged_at", "unreadable"}`` or None when not paused. A corrupt body (or a non-finite
+    ``engaged_at``) reports the file mtime as engaged_at and unreadable True."""
     path = marker_path()
     try:
-        st = path.stat()
+        st = os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError:
         return {"by": None, "reason": None, "engaged_at": None, "unreadable": True}
-    state = {"by": None, "reason": None, "engaged_at": st.st_mtime, "unreadable": True}
+    state = {"by": None, "reason": None, "engaged_at": float(st.st_mtime), "unreadable": True}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+        raw = json.loads(_read_small(path).decode("utf-8-sig"))
+    except Exception:   # OSError, ValueError, RecursionError (deep nesting): unreadable, still holds
         return state
     if isinstance(raw, dict):
+        at = raw.get("engaged_at")
+        numeric = isinstance(at, (int, float)) and not isinstance(at, bool)
+        if numeric:
+            try:
+                at = float(at)   # an integer past float range overflows here
+            except OverflowError:
+                return state
+            if not math.isfinite(at):   # NaN / ±Infinity / 1e400: no age, no page; keep the mtime
+                return state
         state["unreadable"] = False
         state["by"] = raw.get("by") or None
         state["reason"] = raw.get("reason") or None
-        at = raw.get("engaged_at")
-        if isinstance(at, (int, float)) and not isinstance(at, bool):
-            state["engaged_at"] = float(at)
+        if numeric:
+            state["engaged_at"] = at
     return state
 
 
@@ -127,8 +166,8 @@ def status_line(now: Optional[float] = None) -> Optional[str]:
     t = time.time() if now is None else float(now)
     at = state.get("engaged_at")
     age = f" {_age_text(t - at)} ago" if isinstance(at, float) else ""
-    tail = (f": no new card is placed; running workers, cron and gateway turns continue. "
-            f"`{RESUME_CMD}` to lift")
+    tail = (f": no new card is placed and no expired claim is reclaimed; running workers, cron and gateway turns "
+            f"continue. `{RESUME_CMD}` to lift")
     if state.get("unreadable"):
         return f"⏸️  KANBAN DISPATCH PAUSED{age} (marker unreadable: {marker_path()}; it still holds){tail}"
     by = state.get("by") or "?"
@@ -144,12 +183,36 @@ def _page(body: str) -> bool:
     return bool(send(body))
 
 
+def _write_latch(latch: Path, key: str) -> None:
+    """Write a fresh regular file and rename it over the latch entry. Never opens the existing entry for writing,
+    so a symlink's target is not truncated and a FIFO cannot hang the write."""
+    tmp = latch.with_name(f".{latch.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(key + "\n")
+        os.replace(tmp, latch)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _send_stale_page(body: str, latch: Path, key: str) -> None:
-    """Thread body: send, latch only on success, always clear the in-flight flag."""
-    global _page_inflight
+    """Thread body: send, latch only on success (in memory first: the file write can fail), always clear the
+    in-flight flag."""
+    global _page_inflight, _paged_key
     try:
         if _page(body):
-            latch.write_text(key + "\n", encoding="utf-8")
+            with _lock:
+                _paged_key = key
+            _write_latch(latch, key)
     except Exception:
         _log.warning("kanban dispatch-pause: stale page failed", exc_info=True)
     finally:
@@ -168,10 +231,13 @@ def _note_stale(state: dict, now: float) -> None:
         return
     key = f"{at:.3f}"
     latch = _latch_path()
-    try:
-        if latch.read_text(encoding="utf-8-sig").strip() == key:
+    with _lock:
+        if _paged_key == key:
             return
-    except OSError:
+    try:
+        if _read_small(latch).decode("utf-8-sig").strip() == key:
+            return
+    except Exception:   # any read error (missing, not a file, not UTF-8): not latched
         pass
     body = (f"⏸️ kanban dispatch has been paused {_age_text(now - at)} (by {state.get('by') or '?'}: "
             f"{state.get('reason') or 'no reason recorded'}). No new card is placed until `{RESUME_CMD}`. "
