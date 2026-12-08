@@ -182,7 +182,7 @@ async def test_card_wake_at_cap_evicts_a_watch_notice_instead_of_being_refused(t
     runner, adapter, source, key = _route()
     release = await _busy(runner, adapter, source)
     try:
-        cap = runner._BUSY_QUEUE_MAX_PENDING
+        cap = runner._BUSY_QUEUE_MAX_SYSTEM
         for i in range(runner._BUSY_QUEUE_MAX_WATCH):
             await deliver_wake(adapter, text=f"[watch] match {i}", source=source, wake_kind=WATCHER,
                                metadata={**wake_meta(name="watch"), WATCH_NOTIFICATION_META: True})

@@ -205,3 +205,90 @@ def test_deadman_card_is_read_only_from_the_deadmans_own_wake():
     _, d = control_wake_identity({}, "[kanban review deadman] card t_1234abcd and card t_9999abcd")
     assert "card_id" not in d                                # bundled: no single card
     assert json.dumps(d)
+
+
+# --- Prism round 1 on #745 --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mixed_owner_wake_batch_with_a_deadman_item_is_not_suppressed():
+    """Prism 9f4bb886b423: an owner-wake batch reads wake_sub=deadman when ANY item is a deadman page; only a
+    deadman-only batch (wake_deadman_only) may fold into the queued wake."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    card = "t_0000c0de"
+    try:
+        await _kanban(adapter, source, card, "handback", f"[kanban] {card} old handback")
+        await deliver_wake(adapter, text=f"[kanban] {card} review requested + deadman", source=source,
+                           wake_kind=KANBAN, metadata=wake_meta(sub="deadman", card_id=card))
+        [queued] = _queued(runner, adapter, key)
+        assert queued.text.startswith(f"[kanban] {card} review requested + deadman"), queued.text
+        await deliver_wake(adapter, text=f"[kanban] {card} deadman page only", source=source, wake_kind=KANBAN,
+                           metadata={**wake_meta(sub="deadman", card_id=card), "wake_deadman_only": True})
+        [queued] = _queued(runner, adapter, key)
+        assert queued.text.startswith(f"[kanban] {card} review requested + deadman"), queued.text
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_tier2_page_for_a_card_in_the_digest_is_escalated_once(tmp_path, monkeypatch):
+    """Prism b618f0186631: the digest line gets the same once-per-episode inbox item as a standalone slot."""
+    home = _fake_fleet_root(tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        runner._BUSY_QUEUE_MAX_SYSTEM = 1
+        await _kanban(adapter, source, "t_00000001", "handback", "[kanban] t_00000001")
+        await _kanban(adapter, source, "t_00000002", "handback", "[kanban] t_00000002 in the digest")
+        for _ in range(3):
+            await _deadman(adapter, source, "t_00000002")
+        calls = _inbox_calls(home)
+        assert len(calls) == 1 and "t_00000002" in calls[0][2], calls
+        digest = [e for e in _queued(runner, adapter, key) if e.text.startswith("[wake digest]")][0].text
+        assert "- t_00000002 (handback, review deadman, review deadman, review deadman): [kanban] t_00000002 in " \
+               "the digest" in digest, digest
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_wakes_pinned_to_different_sessions_never_share_a_digest():
+    """Prism 77c8e2481627: the digest keeps its wakes' routing guards; a different binding gets its own digest."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        runner._BUSY_QUEUE_MAX_SYSTEM = 1
+        await deliver_wake(adapter, text="filler", source=source, wake_kind=WATCHER)
+        for sid in ("sess-A", "sess-A", "sess-B"):
+            await deliver_wake(adapter, text=f"wake for {sid}", source=source, wake_kind=WATCHER,
+                               metadata={"gateway_session_key": key, "gateway_session_id": sid})
+        digests = [e for e in _queued(runner, adapter, key) if e.text.startswith("[wake digest]")]
+        assert [d.metadata.get("gateway_session_id") for d in digests] == ["sess-A", "sess-B"]
+        assert digests[0].text.count("wake for sess-A") == 2 and "sess-B" not in digests[0].text
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_superseded_read_reaches_logs_whole_in_bounded_parts(monkeypatch):
+    """Prism 25c483f9d220: a long read is split, never cut."""
+    from gateway import kanban_boomerang_wake as ah
+    posted: list = []
+    monkeypatch.setattr(ah, "post_logs", posted.append)
+    monkeypatch.setattr(ah, "_breadcrumb", lambda *a, **k: None)
+    monkeypatch.setattr(ah, "_scratch_dir", lambda entry: None)
+
+    class _State:
+        def update_claim(self, *a, **k):
+            return None
+
+    read = "x" * 1500 + "\n- finding: CI failed"
+    await ah._superseded_informational({"task_id": "t_0000abcd", "key": "k"}, "done", "complete", _State(),
+                                       "state moved", read)
+    assert len(posted) == 2 and all(len(p) < 1800 for p in posted)
+    assert "- finding: CI failed" in posted[1] and "part 2/2" in posted[1]

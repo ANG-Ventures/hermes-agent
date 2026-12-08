@@ -213,7 +213,8 @@ LIVE, STALE_TERMINAL, STALE_NOTICE = "live", "stale-terminal", "stale-notice"
 STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
 BUSY_META_KEY = "kanban_wake_busy_at_enqueue"
 #: The note busy-queue coalescing appends to a folded card wake (run_busy._coalesce_card_wake).
-_FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card folded into this one\]\Z")
+# run_busy._with_folded_note; the ``: <kinds>`` form is t_fae510f4's, the other one is t_4a891379's.
+_FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card(?: folded into this one|: [^\n\]]*)\]\Z")
 # (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
 _RELEASED: dict = {}
 _LOGGED: dict = {}

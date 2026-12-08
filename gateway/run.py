@@ -5055,10 +5055,11 @@ class GatewayRunner(
     # a stuck agent + rapid-fire user must not grow the overflow list unboundedly.
     _BUSY_QUEUE_MAX_PENDING = 32
     # t_fae510f4: internal wakes (kanban, boomerang, deadman, delegation, watch...) have their own
-    # budget and never take one of the person's _BUSY_QUEUE_MAX_PENDING slots. 32 holds the largest
-    # measured burst one card per slot (2026-12-07 17:28: 27 system items queued behind one turn in
-    # #dgx-spark); past it, further wakes fold into ONE [wake digest] item, never refused.
-    _BUSY_QUEUE_MAX_SYSTEM = 32
+    # budget and never take one of the person's _BUSY_QUEUE_MAX_PENDING slots. Past it, further wakes
+    # fold into ONE [wake digest] item, never refused. 8: on 2026-12-07 #dgx-spark held 22 open review
+    # cards and bursts of 27-33 wakes (17:28, 19:50 holds); one slot per card would still be 22 turns.
+    # With 8, any burst is at most 8 wake turns + 1 digest turn, and the queue stays mostly free.
+    _BUSY_QUEUE_MAX_SYSTEM = 8
 
     @dataclasses.dataclass
     class _BusySteerOutcome:

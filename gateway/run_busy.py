@@ -78,9 +78,12 @@ def _is_plugin_wake(event: Any) -> bool:
 
 
 def _is_deadman_wake(event: Any) -> bool:
-    """A review-deadman page: the owner-wake tier-1 event (sub ``deadman``) or its control wake."""
+    """A review-deadman page and nothing else: the deadman's control wake, or an owner-wake turn whose
+    every item is a deadman page (``wake_deadman_only``). A mixed owner-wake batch reads ``wake_sub=deadman``
+    too but carries other news, so it is a normal wake (Prism 9f4bb886b423)."""
     meta = getattr(event, "metadata", None) or {}
-    return meta.get("wake_sub") == "deadman" or meta.get("wake_name") == DEADMAN_WAKE_NAME
+    return meta.get("wake_name") == DEADMAN_WAKE_NAME or bool(
+        meta.get("wake_sub") == "deadman" and meta.get("wake_deadman_only"))
 
 
 def _wake_notice_kind(event: Any) -> str:
@@ -90,6 +93,81 @@ def _wake_notice_kind(event: Any) -> str:
         return "review deadman"
     meta = getattr(event, "metadata", None) or {}
     return str(meta.get("wake_sub") or meta.get("wake_name") or getattr(event, "wake_kind", None) or "wake")
+
+
+#: Routing guards a wake carries (run_turn reads them at dequeue); a digest keeps its wakes' binding.
+_BINDING_META_KEYS = ("gateway_session_key", "gateway_session_id", "gateway_session_strict")
+
+
+def _wake_binding(event: Any) -> tuple:
+    src = getattr(event, "source", None)
+    meta = getattr(event, "metadata", None) or {}
+    where = tuple(str(getattr(src, k, None) or "") for k in ("chat_id", "session_id", "user_id", "chat_type"))
+    return where + tuple(str(meta.get(k) or "") for k in _BINDING_META_KEYS)
+
+
+def _new_wake_digest(event: Any) -> MessageEvent:
+    """An empty ``[wake digest]`` item under *event*'s source and destination binding."""
+    from gateway.wake_kind import DIGEST
+    meta = getattr(event, "metadata", None) or {}
+    digest = MessageEvent(text="", message_type=MessageType.TEXT, source=event.source, internal=True,
+                          allow_gateway_control=False, wake_kind=DIGEST,
+                          metadata={"notification_category": "result",
+                                    **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
+    digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event)}
+    return digest
+
+
+def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
+    """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
+    returns the card id, if any."""
+    from gateway.wake_kind import CARD_ID_KEY
+    state = digest._wake_digest
+    card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
+    if card:
+        line = state["cards"].setdefault(card, {"text": "", "kinds": []})
+        line["kinds"].append(_wake_notice_kind(event))
+        if not line["text"] or not _is_deadman_wake(event):
+            line["text"] = _first_line(event.text)
+    else:
+        state["other"].append(getattr(event, "text", None) or "")
+    digest.text = _render_wake_digest(state)
+    return card
+
+
+def digest_released_wakes(events: List[Any]) -> List[Any]:
+    """Operator 2026-12-07 19:53 (t_fae510f4): a /stop release of 32 system items ran as 32 turns after
+    the owner's one. System items released together become ONE ``[wake digest]`` per destination
+    binding, at the position of the first one folded; a lone wake, a plugin injection, a non-internal
+    item (a goal continuation) and a wake that absorbed a person's input keep their own turn."""
+    foldable = [e for e in events if getattr(e, "internal", False) and not _is_plugin_wake(e)
+                and not getattr(e, "_absorbed_person_input", False)]
+    if len(foldable) < 2:
+        return list(events)
+    out: List[Any] = []
+    digests: Dict[tuple, Any] = {}
+    for e in events:
+        if not any(e is f for f in foldable):
+            out.append(e)
+            continue
+        binding = _wake_binding(e)
+        if getattr(e, "_wake_digest", None) is not None and binding not in digests:
+            digests[binding] = e
+            out.append(e)
+            continue
+        digest = digests.get(binding)
+        if digest is None:
+            digest = digests[binding] = _new_wake_digest(e)
+            out.append(digest)
+        if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
+            for card, line in e._wake_digest["cards"].items():
+                mine = digest._wake_digest["cards"].setdefault(card, {"text": line["text"], "kinds": []})
+                mine["kinds"].extend(line["kinds"])
+            digest._wake_digest["other"].extend(e._wake_digest["other"])
+            digest.text = _render_wake_digest(digest._wake_digest)
+        else:
+            _add_to_wake_digest(digest, e)
+    return out
 
 
 def _with_folded_note(text: str, kinds: List[str]) -> str:
@@ -1035,10 +1113,7 @@ class GatewayBusySessionMixin:
         qmeta = dict(getattr(queued, "metadata", None) or {})
         qmeta[WAKE_FOLDED_KINDS] = kinds
         qmeta["wake_folded"] = len(kinds)
-        first = not qmeta.get("deadman_suppressed")
-        tier2 = "FAILSAFE" in (page.text or "")
-        filed = qmeta.get("deadman_suppressed") == "tier2"
-        qmeta["deadman_suppressed"] = "tier2" if (tier2 or filed) else "tier1"
+        self._record_deadman_episode(session_key, card, qmeta, page, _wake_notice_kind(queued))
         queued.metadata = qmeta
         base = getattr(queued, "_wake_base_text", None)
         if base is None:
@@ -1046,10 +1121,18 @@ class GatewayBusySessionMixin:
         queued.text = _with_folded_note(base, kinds)
         page._gateway_accepted = True
         inbox_log.log_disposition("merged-into-head", session_key, page, path="deadman_suppressed")
+
+    @staticmethod
+    def _record_deadman_episode(session_key: str, card: str, episode: dict, page: MessageEvent, waiting: str) -> None:
+        """Once per episode (*episode*: the queued slot's metadata, or the card's digest line): one log
+        line, and for a tier-2 (FAILSAFE) page one agent-inbox item."""
+        first = not episode.get("deadman_suppressed")
+        tier2 = "FAILSAFE" in (page.text or "")
+        filed = episode.get("deadman_suppressed") == "tier2"
+        episode["deadman_suppressed"] = "tier2" if (tier2 or filed) else "tier1"
         if first:
             logger.warning("Suppressed review-deadman page for %s in session %s: its %s wake is still queued "
-                           "and unread (no slot taken; episode open until that wake runs)",
-                           card, session_key, _wake_notice_kind(queued))
+                           "and unread (no slot taken; episode open until that wake runs)", card, session_key, waiting)
         if tier2 and not filed:
             from gateway.wake import record_deadman_suppression
             record_deadman_suppression(session_key, card)
@@ -1064,21 +1147,26 @@ class GatewayBusySessionMixin:
                     if queue_mgmt.is_person_item(self, item) == person)
         return depth, (self._BUSY_QUEUE_MAX_PENDING if person else self._BUSY_QUEUE_MAX_SYSTEM)
 
-    def _wake_digest(self, session_key: str, adapter: Any) -> Optional[MessageEvent]:
+    def _wake_digest(self, session_key: str, adapter: Any, event: MessageEvent) -> Optional[MessageEvent]:
+        """The queued digest for *event*'s destination binding (Prism 77c8e2481627: a digest is one turn
+        under ONE binding, so wakes pinned to different sessions/topics never share one)."""
         from gateway import queue_mgmt
+        binding = _wake_binding(event)
         return next((e for e in queue_mgmt.active_items(self, session_key, adapter)
-                     if getattr(e, "_wake_digest", None) is not None
+                     if getattr(e, "_wake_digest", None) is not None and e._wake_digest["binding"] == binding
                      and not getattr(e, "_absorbed_person_input", False)), None)   # never rewrite a person's text
 
     def _fold_card_into_digest_line(self, session_key: str, event: MessageEvent, adapter: Any, card: str) -> bool:
         """A wake for a card already named in the queued digest updates that card's line in place."""
-        digest = self._wake_digest(session_key, adapter)
+        digest = self._wake_digest(session_key, adapter, event)
         if digest is None or card not in digest._wake_digest["cards"]:
             return False
         line = digest._wake_digest["cards"][card]
         line["kinds"].append(_wake_notice_kind(event))
         if not _is_deadman_wake(event):
             line["text"] = _first_line(event.text)
+        else:   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
+            self._record_deadman_episode(session_key, card, line, event, "wake digest")
         digest.text = _render_wake_digest(digest._wake_digest)
         event._gateway_accepted = True
         logger.info("Folded %s wake for %s into its wake digest line in session %s",
@@ -1093,34 +1181,22 @@ class GatewayBusySessionMixin:
         The digest is one turn when it runs. A plugin injection is never folded (False: refused as before)."""
         if _is_plugin_wake(event):
             return False
-        from gateway.wake_kind import CARD_ID_KEY, DIGEST
-        digest = self._wake_digest(session_key, adapter)
+        digest = self._wake_digest(session_key, adapter, event)
         if digest is None:
-            digest = MessageEvent(text="", message_type=MessageType.TEXT, source=event.source, internal=True,
-                                  allow_gateway_control=False, wake_kind=DIGEST,
-                                  metadata={"notification_category": "result"})
-            digest._wake_digest = {"cards": {}, "other": []}
+            digest = _new_wake_digest(event)
             self._enqueue_fifo(session_key, digest, adapter)
-        state = digest._wake_digest
-        card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
-        if card:
-            line = state["cards"].setdefault(card, {"text": "", "kinds": []})
-            line["kinds"].append(_wake_notice_kind(event))
-            if not line["text"] or not _is_deadman_wake(event):
-                line["text"] = _first_line(event.text)
-        else:
-            state["other"].append(event.text or "")
-        digest.text = _render_wake_digest(state)
+        card = _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         inbox_log.log_disposition("merged-into-head", session_key, event, path="wake_digest")
         logger.info("Folded %s wake%s into the wake digest of session %s (%d cards, %d other)",
                     _wake_notice_kind(event), f" for {card}" if card else "", session_key,
-                    len(state["cards"]), len(state["other"]))
+                    len(digest._wake_digest["cards"]), len(digest._wake_digest["other"]))
         return True
 
-    # Of _BUSY_QUEUE_MAX_PENDING, the last RESERVED slots never hold a watch notification, and at
-    # most MAX_WATCH watch notifications are queued per session at once (t_469a7ef8).
-    _BUSY_QUEUE_RESERVED_SLOTS = 8
+    # Of the wake budget (_BUSY_QUEUE_MAX_SYSTEM since t_fae510f4), the last RESERVED slots never hold a
+    # watch notification, and at most MAX_WATCH watch notifications are queued per session at once
+    # (t_469a7ef8).
+    _BUSY_QUEUE_RESERVED_SLOTS = 4
     _BUSY_QUEUE_MAX_WATCH = 4
 
     def _queued_watch_notification_count(self, session_key: str, adapter: Any) -> int:

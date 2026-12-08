@@ -2819,14 +2819,18 @@ async def _superseded_informational(entry: dict, status: str, tried: Optional[st
         staged = None
     line = (f"boomerang-wake superseded {tid}: card moved to {moved} before the wake ran; child tried {action}; "
             f"informational, no wake turn" + (f"; staged read: {staged}" if staged else ""))
-    if read_text:
-        head = str(read_text).split("\n---\n", 1)[0]
-        line += "\n" + (head if len(head) <= _LOGS_READ_MAX else head[:_LOGS_READ_MAX - 1] + "…")
-    logger.info("kanban boomerang-wake: %s", line)
-    try:
-        post_logs(line)
-    except Exception as exc:
-        logger.debug("kanban boomerang-wake: superseded #logs line failed: %s", exc)
+    # Prism 25c483f9d220: the whole read reaches #logs, in bounded parts, never cut.
+    head = str(read_text).split("\n---\n", 1)[0] if read_text else ""
+    parts = [head[i:i + _LOGS_READ_MAX] for i in range(0, len(head), _LOGS_READ_MAX)]
+    messages = [line + ("\n" + parts[0] if parts else "")]
+    messages += [f"boomerang-wake superseded {tid} (read, part {n}/{len(parts)}):\n{p}"
+                 for n, p in enumerate(parts[1:], start=2)]
+    logger.info("kanban boomerang-wake: %s", messages[0])
+    for message in messages:
+        try:
+            post_logs(message)
+        except Exception as exc:
+            logger.debug("kanban boomerang-wake: superseded #logs line failed: %s", exc)
 
 
 # --- parent source (pass-1 R2) + the child ------------------------------------------------

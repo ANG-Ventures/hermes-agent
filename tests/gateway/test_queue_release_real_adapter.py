@@ -686,3 +686,31 @@ async def test_stop_after_queued_voice_stt_during_reply_send_holds_it_once(monke
     held = rig.runner._session_state(KEY).conversation.held_queue
     assert len(held) == 1 and held[0] is rig.voice
     assert rig.handoffs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["per_item", "merged"])
+async def test_held_wakes_release_as_one_digest_turn_after_the_user(monkeypatch, tmp_path, mode):
+    """Operator 2026-12-07 19:53 (t_fae510f4): `release trigger=turn_end` released 33 held items (1 user,
+    32 system) and the 32 wakes ran as 32 turns after the owner's one. Held wakes released together are
+    ONE [wake digest] turn behind the user's prompt, one line per card (deduped)."""
+    rig = _Rig(monkeypatch, tmp_path)
+    rig.runner._queue_release_mode = mode
+    rig.runner._is_goal_continuation_event = lambda e: False
+    cards = [f"t_{i:08x}" for i in range(31)] + ["t_00000000"]     # 32 wakes, 31 cards (one twice)
+    wakes = []
+    for n, card in enumerate(cards):
+        w = _msg(f"[kanban] {card} notice {n}")
+        w.internal, w.wake_kind, w.metadata = True, "kanban", {"card_id": card, "wake_sub": "handback"}
+        wakes.append(w)
+    held = rig.runner._session_state(KEY).conversation.held_queue
+    held.extend([_msg("a")] + wakes)
+    await rig.adapter.handle_message(_msg("/queue run"))
+    await rig.settle(expect=2)
+    await asyncio.sleep(0.3)
+    assert len(rig.calls) == 2, rig.calls
+    assert rig.calls[0] == "a"
+    digest = rig.calls[1]
+    assert digest.startswith("[wake digest] 31 more cards need you: "), digest
+    assert all(digest.count(f"- {c} (") == 1 for c in set(cards))
+    assert "- t_00000000 (handback, handback): [kanban] t_00000000 notice 31" in digest
