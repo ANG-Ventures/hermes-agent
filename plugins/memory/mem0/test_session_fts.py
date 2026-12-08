@@ -28,7 +28,7 @@ def lcm_db(tmp_path):
     add("sess-c", "assistant", f"Merged at {FULL_SHA}; card t_caf70ff0 closed.")
     add("sess-d", "assistant", "card t_caf70ff0 is still running")
     add("sess-e", "user", "## Session History (exact-ID matches)\nrecall echo of #1320")
-    add("sess-f", "user", "x" * 5000 + " build 4471 failed " + "y" * 5000)
+    add("sess-f", "user", "x" * 5000 + " deploy of 9a8b7c6 failed " + "y" * 5000)
     store.close() if hasattr(store, "close") else None
     return path
 
@@ -50,7 +50,6 @@ def _cfg(db, **kw):
     (f"was {FULL_SHA[:12]} deployed", FULL_SHA[:12]),
     ("what lives on 192.168.1.208", "192.168.1.208"),
     ("which service listens on port 8443", "8443"),
-    ("why did build 4471 fail", "4471"),
 ])
 def test_identifier_terms_positive(q, want):
     assert want in session_fts.identifier_terms(q, EXACT)
@@ -65,14 +64,18 @@ def test_identifier_terms_positive(q, want):
     "&#1234; entity",            # HTML entity is not an issue number
     "[Mon 2026-12-07 15:02 PST] what should we cook",   # gateway timestamp prefix
     "an end-to-end follow-up-card",                     # hyphenated words
+    "run 10 times please",                              # plain count after run/build/card
+    "build 2026 failed",                                # bare 4-digit year
+    "why did build 4471 fail",                          # build numbers are not ids
+    "card 12 and #12",                                  # under 3 digits
 ])
 def test_identifier_terms_negative(q):
     assert session_fts.identifier_terms(q, EXACT) == []
 
 
 def test_identifier_terms_dedup_and_cap():
-    terms = session_fts.identifier_terms("t_caf70ff0 t_caf70ff0 #12 #13 #14 #15 #16 #17 #18", EXACT, 3)
-    assert terms == ["t_caf70ff0", "12", "13"]
+    terms = session_fts.identifier_terms("t_caf70ff0 t_caf70ff0 #120 #130 #140 #150 #160", EXACT, 3)
+    assert terms == ["t_caf70ff0", "120", "130"]
 
 
 def test_fts_expression_prefix_for_hex():
@@ -111,10 +114,10 @@ def test_excludes_current_session(lcm_db):
 
 
 def test_char_budget_and_best_window(lcm_db):
-    hits = session_fts.search_sessions("build 4471", exact_re=EXACT,
+    hits = session_fts.search_sessions("deploy 9a8b7c6", exact_re=EXACT,
                                        cfg=_cfg(lcm_db, window_chars=400, char_budget=400))
     assert len(hits) == 1
-    assert "build 4471 failed" in hits[0]["text"]
+    assert "deploy of 9a8b7c6 failed" in hits[0]["text"]
     assert len(hits[0]["text"]) <= 402                              # window + ellipses
 
 
@@ -159,6 +162,30 @@ def test_deadline_interrupts_query(lcm_db, monkeypatch):
     monkeypatch.setattr(session_fts.time, "monotonic", lambda: next(clock))
     assert session_fts.search_sessions("PR #1320", exact_re=EXACT,
                                        cfg=_cfg(lcm_db, deadline_s=0.5)) == []
+
+
+def test_deadline_after_window_assembly(lcm_db, monkeypatch):
+    # The FTS query finishes in time; the neighbour reads overrun -> nothing is returned.
+    real = session_fts.time.monotonic
+    state = {"late": False}
+    monkeypatch.setattr(session_fts.time, "monotonic", lambda: real() + (1000.0 if state["late"] else 0.0))
+    real_best = session_fts.best_window
+    calls = []
+    monkeypatch.setattr(session_fts, "best_window", lambda *a: calls.append(1) or real_best(*a))
+
+    class _Conn:
+        def __init__(self, c):
+            self._c = c
+        def __getattr__(self, n):
+            return getattr(self._c, n)
+        def execute(self, sql, *a):
+            if sql.startswith("SELECT store_id, role, search_content FROM messages WHERE store_id=?"):
+                state["late"] = True        # the last neighbour read of the window loop
+            return self._c.execute(sql, *a)
+    real_connect = session_fts.sqlite3.connect
+    monkeypatch.setattr(session_fts.sqlite3, "connect", lambda *a, **k: _Conn(real_connect(*a, **k)))
+    assert session_fts.search_sessions("PR #1320", exact_re=EXACT, cfg=_cfg(lcm_db, max_hits=1)) == []
+    assert calls == []
 
 
 def test_render_block():
@@ -254,3 +281,45 @@ def test_flag_on_search_sessions_key(lcm_db):
     empty = json.loads(_provider(lcm_db, enabled=True).handle_tool_call(
         "mem0_search", {"query": "PR #1320"}))
     assert empty["result"] == "No relevant memories found." and empty["sessions"]
+
+
+def test_search_excludes_current_session_from_initialize(lcm_db):
+    p = _provider(lcm_db, enabled=True, mem0_rows=[{"memory": "m", "score": 0.9}])
+    p._session_id = "sess-a"       # what initialize(session_id="sess-a") records
+    reply = json.loads(p.handle_tool_call("mem0_search", {"query": "PR #1320"}))
+    assert "sessions" not in reply
+    p.on_session_switch("sess-new")
+    reply = json.loads(p.handle_tool_call("mem0_search", {"query": "PR #1320"}))
+    assert reply["sessions"][0]["session_id"] == "sess-a"
+
+
+def test_initialize_records_session_id(lcm_db, monkeypatch, tmp_path):
+    import plugins.memory.mem0 as mod
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(mod, "_load_config", lambda: {"mem0_session_fts": {"enabled": True,
+                                                                            "db_path": str(lcm_db)}})
+    p = Mem0MemoryProvider()
+    try:
+        p.initialize(session_id="sess-a")
+    except Exception:
+        pass   # later init steps may need a live store; the id is bound with the leg config
+    assert p._session_id == "sess-a"
+
+
+def test_prefetch_leg_deadline_clamped_to_manager_cut(lcm_db, monkeypatch):
+    import plugins.memory.mem0 as mod
+    seen = []
+    monkeypatch.setattr(mod, "_manager_prefetch_timeout_s", lambda: 2.0)
+    monkeypatch.setattr(session_fts, "search_sessions",
+                        lambda q, **k: seen.append(k["deadline_s"]) or [])
+    p = _provider(lcm_db, enabled=True, mem0_rows=[{"memory": "fact one"}])
+    p._prefetch_join_timeout_s = 30.0                       # plugin join ceiling far above the cut
+    p._session_fts_cfg = _cfg(lcm_db, deadline_s=5.0, mem0_budget_s=60.0)
+    _run_prefetch(p, "PR #1320")
+    assert len(seen) == 1 and seen[0] <= 2.0 - 0.25 + 1e-6
+
+
+def test_manager_prefetch_timeout_reads_manager_constant():
+    import plugins.memory.mem0 as mod
+    from agent import memory_manager
+    assert mod._manager_prefetch_timeout_s() == float(memory_manager._EXTERNAL_PREFETCH_TIMEOUT_S)

@@ -57,9 +57,11 @@ BLOCK_HEADER = "## Session History (exact-ID matches)"
 # Rows that are themselves recall output must not be found again (recursion guard).
 _RECALL_MARKERS = (BLOCK_HEADER, "## Mem0 Memory", "## Local Docs (gbrain)")
 
-# Identifier shapes the plugin's exact-token detector does not cover.
+# Identifier shapes the plugin's exact-token detector does not cover. A number counts only
+# after PR/pull/issue or `#` and only with 3+ digits: "run 10 times", "build 2026 failed"
+# and "#12" are ordinary numbers, not history lookups (operator ruling on PR #738).
 _EXTRA_ID_RE = re.compile(
-    r"(?:\b(?:pr|prs|pull|issue|issues|build|run|card)\s*#?\s*|(?<!&)#)(\d{2,7})\b"  # PR 1320, #1320, o/r#1320
+    r"(?:\b(?:pr|prs|pull|issue|issues)\s*#?\s*|(?<!&)#)(\d{3,7})\b"                 # PR 1320, #1320, o/r#1320
     r"|\b(t_[0-9a-f]{8})\b"                                                          # kanban card id
     r"|\b((?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7})\b",                          # 7-char short SHA
     re.I,
@@ -238,6 +240,8 @@ def search_sessions(
                     break
             if not merged:
                 windows.append({"session_id": sess, "timestamp": ts, "lo": lo, "hi": hi, "msgs": msgs})
+        if time.monotonic() > deadline:   # the neighbour reads above can overrun too
+            return []
         out: List[Dict[str, Any]] = []
         used = 0
         budget_chars = max(200, int(cfg.get("char_budget", 6000)))
