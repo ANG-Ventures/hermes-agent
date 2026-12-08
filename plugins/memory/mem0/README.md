@@ -236,27 +236,20 @@ Inspect: `sqlite3 <queue.db> "SELECT status,attempts,last_error FROM capture_que
 ### The capture queue keeps growing
 
 Done rows are kept forever unless `capture_retention` is on in mem0.json (default off):
-`{"capture_retention": {"enabled": true, "keep_days": 14, "archive_dir": "<local dir>", "interval_h": 24, "max_rows_per_run": 5000, "archive_keep_days": 365}}`.
-The check runs on a background thread (the turn path does no retention I/O). Once per interval
-(a per-target stamp file in `archive_dir`, shared by every process on the host) it takes up to
-`max_rows_per_run` done rows older than `keep_days` **of its own target** (the mem0 host this
-profile writes to; other targets' rows are never touched), scrubs secrets out of each row with
-`capture_scrub.redact` (a token becomes `[REDACTED:<kind>]`; a text with a natural-language
-password disclosure is replaced whole), writes them to `archive_dir/capture-done-*.jsonl.gz`
-(0600), reads the file back row by row, and only then deletes them. A run that hits the cap
-leaves the target due, so the next hourly check continues. Pending, inflight and dead rows are
-never touched. Archive files older than `archive_keep_days` are deleted. Each run appends its
-before/after counts to `archive_dir/retention-log.jsonl`. A `keep_days` or `archive_keep_days`
-that is not a finite number of at least 1 turns retention off for that process (logged as a
-warning, counted in `capture_retention.POLICY_REFUSALS`); it is never clamped, and no archive is
-touched.
-
-`archive_dir` defaults to `<queue dir>/archive`, a local folder on the host. Do not point it at a
-network mount: the archive still holds (scrubbed) turn text, and a hung mount stalls the retention
-thread (never a turn) so nothing is pruned until it returns. Manual run, or a preview with `--dry-run`:
-`python3 plugins/memory/mem0/capture_retention.py --db <queue.db> --archive-dir <dir> --target <mem0 host> --keep-days 14`.
-Deleting rows does not shrink the file (SQLite reuses the pages); add `--vacuum` once, in a quiet
-window, to return the space (it locks the queue while it runs).
+`{"capture_retention": {"enabled": true, "keep_days": 14, "max_rows_per_run": 5000}}`.
+At most once an hour per process, on a background thread (the turn path does no retention I/O),
+it deletes up to `max_rows_per_run` done **turn** rows older than `keep_days` **of its own
+target** (the mem0 host this profile writes to), each only if it is still done with the
+`updated_at` read when it was selected. A capped run continues on the next hourly check. Never
+deleted: conclude rows, pending/inflight/dead rows, other targets' rows, and rows with an empty
+target (legacy rows queued before targets were recorded). A profile with no mem0 host runs no
+retention. No archive is written: the turn text is also in the session store (state.db / LCM).
+A `keep_days` or `max_rows_per_run` that is not a number (a bool included) or is out of range
+turns retention off (logged as a warning, counted in `capture_retention.POLICY_REFUSALS`); a
+direct call refuses the same way. Manual run, or a preview with `--dry-run`:
+`python3 plugins/memory/mem0/capture_retention.py --db <queue.db> --target <mem0 host> --keep-days 14`.
+Deleting rows does not shrink the file (SQLite reuses the pages); run `sqlite3 <queue.db> VACUUM`
+once, in a quiet window, to return the space (it locks the queue while it runs).
 
 ### OSS: Qdrant connection refused
 
