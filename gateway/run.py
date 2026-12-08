@@ -9735,10 +9735,10 @@ class GatewayRunner(
                 n_slot, items = taken.setdefault(key, (0, []))
                 taken[key] = (n_slot, items + tail)
         total = 0
-        for key, (n_slot, items) in taken.items():
-            done: set = set()
-            persons: List[Any] = []
-            try:
+        done: set = set()
+        try:
+            for key, (n_slot, items) in taken.items():
+                persons: List[Any] = []
                 for e in items:
                     try:
                         if queue_mgmt.is_person_item(self, e):
@@ -9754,17 +9754,20 @@ class GatewayRunner(
                         ok = False
                     if ok:
                         done.add(id(event))
-            finally:
-                # Everything not durably spooled (incl. items never reached) goes back, in order.
+                spooled = sum(1 for e in items if id(e) in done)
+                total += spooled
+                logger.warning(
+                    "PHASE=restart_queue_spooled session=%s slot=%d overflow=%d spooled=%d persons=%d failed=%d",
+                    key, n_slot, len(items) - n_slot, spooled, len(persons), len(items) - spooled,
+                )
+        finally:
+            # The whole extracted batch is rolled back, not just the current session: anything not
+            # durably spooled (failed, or never reached because a cancel/raise cut the loop short)
+            # goes back on its session's overflow, in order, for the late sweep / flush.
+            for key, (_n_slot, items) in taken.items():
                 failed = [e for e in items if id(e) not in done]
                 if failed:
                     self._session_state(key).conversation.queued_events[:0] = failed
-            spooled = len(done)
-            total += spooled
-            logger.warning(
-                "PHASE=restart_queue_spooled session=%s slot=%d overflow=%d spooled=%d persons=%d failed=%d",
-                key, n_slot, len(items) - n_slot, spooled, len(persons), len(failed),
-            )
         return total
 
     async def _send_startup_restore_ack(

@@ -217,3 +217,37 @@ async def test_secondary_profile_slot_is_taken_with_its_overflow(home, caplog):
     finally:
         first._profile_adapters = {}
         await asyncio.wait_for(first.stop(), timeout=30)
+
+
+@pytest.mark.asyncio
+async def test_cancel_mid_spool_puts_every_unwritten_session_back(home, monkeypatch):
+    """Prism 1a3898e61fe9 (round 2): cancelling the sweep while the FIRST session's write is
+    suspended must leave the second session's items (never visited) back on its overflow too."""
+    first = _runner(home, [])
+    await asyncio.wait_for(first.start(), timeout=60)
+    key2 = KEY + "x"
+    try:
+        q1 = first._session_state(KEY).conversation.queued_events
+        q2 = first._session_state(key2).conversation.queued_events
+        a, b, c = _wake("a"), _wake("b"), _wake("c")
+        q1.append(a)
+        q2.extend([b, c])
+        entered = asyncio.Event()
+
+        async def _hang(key, event, _ctx):
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(first, "_preserve_followup_across_restart", _hang)
+        task = asyncio.ensure_future(first._spool_queued_for_restart())
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert list(first._queued_events.get(KEY) or []) == [a]
+        assert list(first._queued_events.get(key2) or []) == [b, c]
+    finally:
+        monkeypatch.undo()
+        first._queued_events.pop(KEY, None)
+        first._queued_events.pop(key2, None)
+        await asyncio.wait_for(first.stop(), timeout=30)
