@@ -347,7 +347,7 @@ class CaptureDrainWorker:
                 # A crash after the add but before routing lands here on the next lease;
                 # route now or the turn's world/event facts are never staged. Staging is
                 # keyed by turn id, so re-routing an already-routed turn overwrites in place.
-                self._maybe_route(key, payload, messages)
+                self._maybe_route(key, payload, messages, occurred_at=row.get("created_at"))
                 self._q.mark_done(key)
                 self.stats["drained"] += 1
                 return True
@@ -463,7 +463,7 @@ class CaptureDrainWorker:
         # (flag ON) — the two dedicated passes extract world/event facts and stage them to disk. This
         # runs AFTER the row's mem0 write+scrub is proven clean and BEFORE mark_done, but a router
         # failure must NEVER requeue or fail the turn: the mem0 write is already durable and complete.
-        self._maybe_route(key, payload, messages)
+        self._maybe_route(key, payload, messages, occurred_at=row.get("created_at"))
 
         self._q.mark_done(key)
         self.stats["drained"] += 1
@@ -507,7 +507,7 @@ class CaptureDrainWorker:
         self.stats["drained"] += 1
         return True
 
-    def _maybe_route(self, key, payload, messages) -> None:
+    def _maybe_route(self, key, payload, messages, occurred_at=None) -> None:
         """Invoke the Arm-B router for this turn if one is wired (flag ON). Fully fail-soft: any
         error is swallowed (the mem0 write path is already complete and durable). No-op when the
         router is None -> byte-identical to today."""
@@ -518,7 +518,10 @@ class CaptureDrainWorker:
             res = self._router.route_turn(
                 payload.get("user", ""), payload.get("assistant", ""),
                 turn_id=key[:16], session=session, ts=payload.get("ts"),
-                profile=payload.get("profile"))
+                profile=payload.get("profile"),
+                # only the experience lane reads the turn time; lane off => call unchanged
+                **({"occurred_at": occurred_at}
+                   if getattr(self._router, "_experience", None) is not None else {}))
             if res.get("error"):
                 logger.warning("capture-router: turn %s routed with extract error: %s",
                                key[:16], res["error"])

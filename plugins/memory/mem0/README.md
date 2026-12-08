@@ -79,6 +79,13 @@ partitions candidates deterministically by class:
 
 Every candidate goes through the same salience path; there is no correction-specific bypass.
 
+`mem0_capture_router.experience_lane` (default off) adds a third pass for work-history events (what was done,
+the PR/commit/card/run ids involved, the outcome, the turn's date), which the salience gate drops by design.
+Events never go to mem0: they are written as markdown with `type: experience`, the ids verbatim and the turn's
+`occurred_at`, to `~/.hermes/state/capture-experience-staged/` (`staging_mode: true`) or `brain_dir`
+(default `~/gbrain/brain/experience`, which gbrain-nightly-sync must list as an import root). An event is kept
+only if one of its ids occurs in the turn. See `capture_experience.py`.
+
 ## OSS (Self-Hosted) Mode
 
 Run Mem0 locally with your own LLM, embedder, and vector store. This is the in-process SDK mode. To instead connect to a Mem0 server you run via Docker, see [Self-Hosted Dashboard (Server) Mode](#self-hosted-dashboard-server-mode) above.

@@ -88,11 +88,16 @@ def parse_candidates(text: str) -> Optional[List[Dict[str, Any]]]:
     out: List[Dict[str, Any]] = []
     for x in c:
         if isinstance(x, dict) and x.get("content"):
-            out.append({
+            cand = {
                 "content": str(x["content"]),
                 "class": str(x.get("class", "")).strip(),
                 "confidence": x.get("confidence"),
-            })
+            }
+            # experience-lane fields (capture_experience.py); absent from the prefs/world shapes
+            for k in ("ids", "outcome", "occurred"):
+                if k in x:
+                    cand[k] = x[k]
+            out.append(cand)
     return out
 
 
@@ -505,6 +510,37 @@ def _load_prompt(name: str) -> str:
         return fh.read()
 
 
+def _experience_module():
+    try:
+        from . import capture_experience
+    except ImportError:  # loaded as a top-level module (tests / live_e2e harness)
+        import capture_experience  # type: ignore
+    return capture_experience
+
+
+def build_experience_lane(router_cfg: Dict[str, Any]) -> Optional[Any]:
+    """The experience lane from `mem0_capture_router.experience_lane`, or None when absent/off
+    (the default). A bad sub-block logs and returns None: it must never take the live world/prefs
+    router down with it."""
+    lane_cfg = router_cfg.get("experience_lane") or {}
+    if not isinstance(lane_cfg, dict) or str(lane_cfg.get("enabled", False)).strip().lower() not in (
+            "1", "true", "yes", "on"):
+        return None
+    try:
+        ce = _experience_module()
+        return ce.ExperienceLane(
+            prompt=_load_prompt(ce.PROMPT_FILE),
+            staging_dir=str(lane_cfg.get("staging_dir", ce.DEFAULT_STAGING_DIR)),
+            brain_dir=str(lane_cfg.get("brain_dir", ce.DEFAULT_BRAIN_DIR)),
+            staging_mode=bool(lane_cfg.get("staging_mode", True)),
+            max_events_per_turn=int(lane_cfg.get("max_events_per_turn", ce.DEFAULT_MAX_EVENTS)),
+            prefilter=bool(lane_cfg.get("prefilter", True)),
+        )
+    except Exception as e:
+        logger.warning("capture-router: experience lane build failed (lane off): %s", e)
+        return None
+
+
 class CaptureRouter:
     """Deterministic class router around the two-pass extractor. Pure routing logic + staged writes;
     the extractor is injected so tests never touch the network."""
@@ -521,8 +557,11 @@ class CaptureRouter:
         confidence_floor: float = 0.0,
         now_fn: Optional[Callable[[], datetime]] = None,
         write_fn: Optional[Callable[[str, str], None]] = None,
+        experience_lane: Optional[Any] = None,
     ):
         self._extractor = extractor or BridgeExtractor()
+        # Work-history lane (capture_experience.py). None => off, route_turn unchanged.
+        self._experience = experience_lane
         self._prefs_prompt = prefs_prompt if prefs_prompt is not None else _load_prompt(_PREFS_PROMPT_FILE)
         self._world_prompt = world_prompt if world_prompt is not None else _load_prompt(_WORLD_PROMPT_FILE)
         self._staging_dir = os.path.expanduser(staging_dir)
@@ -563,10 +602,13 @@ class CaptureRouter:
         return out
 
     def route_turn(self, user: str, assistant: str, *, turn_id: str, session: str,
-                   ts: Optional[str] = None, profile: Optional[str] = None) -> Dict[str, Any]:
+                   ts: Optional[str] = None, profile: Optional[str] = None,
+                   occurred_at: Optional[float] = None) -> Dict[str, Any]:
         """Full router pass for ONE turn. Runs the two concurrent extractions, applies the
         deterministic class router + dedup, and STAGES world/event facts. Returns a structured
-        result for observability/replay. Never raises (fail-soft)."""
+        result for observability/replay. Never raises (fail-soft).
+
+        occurred_at: the turn's enqueue time (epoch s); read only by the experience lane."""
         result: Dict[str, Any] = {
             "turn_id": turn_id, "session": session, "ts": ts,
             "prefs_facts": [], "world_facts": [], "world_dropped": [],
@@ -588,12 +630,21 @@ class CaptureRouter:
             )
             result["staged_path"] = str(existing[0])
             return result
+        exp_pool = exp_future = None
+        if getattr(self, "_experience", None) is not None:  # lane off => unchanged path
+            exp_pool, exp_future = self._start_experience(user, assistant, turn_id=turn_id,
+                                                          profile=profile, occurred_at=occurred_at,
+                                                          result=result)
         try:
             passes = self.two_pass_extract(user, assistant, profile)
         except Exception as e:  # ThreadPool/executor level failure — should be rare (extract is soft)
             self.stats["extract_errors"] += 1
             result["error"] = f"two_pass_extract failed: {e}"
             return result
+        finally:
+            if exp_future is not None:
+                self._finish_experience(exp_pool, exp_future, user, assistant, turn_id=turn_id,
+                                        session=session, occurred_at=occurred_at, result=result)
 
         prefs_res, world_res = passes["prefs"], passes["world"]
         result["providers"] = {"prefs": prefs_res.get("provider"), "world": world_res.get("provider")}
@@ -645,6 +696,79 @@ class CaptureRouter:
 
         self.stats["turns_routed"] += 1
         return result
+
+    # -- experience lane (capture_experience.py) -----------------------------
+    def _start_experience(self, user: str, assistant: str, *, turn_id: str,
+                          profile: Optional[str], occurred_at: Optional[float],
+                          result: Dict[str, Any]):
+        """Submit the experience pass so it runs CONCURRENTLY with the two existing passes.
+        Returns (pool, future); (None, None) when the lane is off, the turn is already staged,
+        or the prefilter finds no identifier in the turn. Never raises."""
+        lane = getattr(self, "_experience", None)
+        if lane is None:
+            return None, None
+        try:
+            ce = _experience_module()
+            lane.stats["turns_seen"] += 1
+            done = lane.already_staged(turn_id)
+            if done:
+                result["experience"] = {"staged_path": done, "skipped": "already_staged"}
+                return None, None
+            if lane.prefilter and not ce.has_identifier(f"{user}\n{assistant}"):
+                lane.stats["turns_prefiltered"] += 1
+                result["experience"] = {"events": [], "skipped": "no_identifier"}
+                return None, None
+            date = ce.occurred_iso(occurred_at, self._now())[:10]
+            pool = ThreadPoolExecutor(max_workers=1)
+            fut = pool.submit(self._extractor.extract, lane.system_prompt(date), user, assistant,
+                              profile)
+            return pool, fut
+        except Exception as e:
+            lane.stats["extract_errors"] += 1
+            result["experience"] = {"events": [], "error": f"start failed: {e}"}
+            return None, None
+
+    def _finish_experience(self, pool, fut, user: str, assistant: str, *, turn_id: str,
+                           session: str, occurred_at: Optional[float],
+                           result: Dict[str, Any]) -> None:
+        """Collect the experience pass, ground it (id guard, scrub, cap) and stage it. Never raises."""
+        lane = self._experience
+        try:
+            res = fut.result()
+            ce = _experience_module()
+            try:
+                from . import capture_scrub
+            except ImportError:
+                import capture_scrub  # type: ignore
+            if res.get("error"):
+                lane.stats["extract_errors"] += 1
+            lane.stats["turns_extracted"] += 1
+            g = ce.ground_events(res.get("candidates") or [], f"{user}\n{assistant}",
+                                 max_events=lane.max_events, is_secret=capture_scrub.is_secret)
+            lane.stats["events_dropped_no_id"] += g["dropped_no_id"]
+            lane.stats["events_dropped_secret"] += g["dropped_secret"]
+            lane.stats["events_dropped_cap"] += g["dropped_cap"]
+            out = {"events": g["kept"], "dropped_no_id": g["dropped_no_id"],
+                   "dropped_secret": g["dropped_secret"], "dropped_cap": g["dropped_cap"],
+                   "ids_dropped": g["ids_dropped"], "usage": res.get("usage") or {},
+                   "provider": res.get("provider"), "error": res.get("error"),
+                   "destination": "staging" if lane.staging_mode else "brain"}
+            if g["kept"]:
+                now = self._now()
+                content = ce.render_markdown(g["kept"], turn_id=turn_id, session=session,
+                                             occurred_at=ce.occurred_iso(occurred_at, now),
+                                             staged_at=now.isoformat())
+                path = os.path.join(lane.dest_dir, now.strftime("%Y-%m-%d"), f"{turn_id}.md")
+                self._write(path, content)
+                out["staged_path"] = path
+                lane.stats["events_staged"] += len(g["kept"])
+            result["experience"] = out
+        except Exception as e:
+            lane.stats["extract_errors"] += 1
+            result["experience"] = {"events": [], "error": f"experience lane failed: {e}"}
+            logger.warning("capture-router: experience lane failed for turn %s: %s", turn_id, e)
+        finally:
+            pool.shutdown(wait=False)
 
     # -- staged write -------------------------------------------------------
     @staticmethod
@@ -739,6 +863,7 @@ def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
             brain_inbox_dir=str(router_cfg.get("brain_inbox_dir", _DEFAULT_BRAIN_INBOX)),
             staging_mode=bool(router_cfg.get("staging_mode", True)),
             confidence_floor=float(router_cfg.get("confidence_floor", 0.0)),
+            experience_lane=build_experience_lane(router_cfg),
         )
     except Exception as e:
         logger.warning("capture-router: build failed (router disabled): %s", e)
