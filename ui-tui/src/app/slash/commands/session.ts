@@ -208,7 +208,7 @@ export const sessionCommands: SlashCommand[] = [
       const effort = effortLevelFromModelArg(arg)
 
       if (effort) {
-        return runReasoningCommand(effort, ctx)
+        return runReasoningCommand(effort, ctx, 'reasoning')
       }
 
       const switchModel = (confirmExpensiveModel = false) =>
@@ -642,9 +642,7 @@ export const sessionCommands: SlashCommand[] = [
     aliases: ['r'],
     help: 'inspect or set reasoning effort (updates live agent)',
     name: 'reasoning',
-    run: (arg, ctx) => {
-      return runReasoningCommand(arg, ctx)
-    }
+    run: (arg, ctx, name) => runReasoningCommand(arg, ctx, name)
   },
 
   {
