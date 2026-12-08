@@ -1239,13 +1239,95 @@ def test_red_wake_text_names_the_judged_check_run_url(monkeypatch):
 
 def test_f_scheduled_wake_on_nonspawnable_card_wakes_owner_once(env):
     tid = _card(env, title="scheduled apollo card")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET assignee = 'apollo' WHERE id = ?", (tid,))
     _event(tid, "schedule_elapsed")
     _event(tid, "unblocked")
     _event(tid, "skipped_nonspawnable", {"assignee": "apollo"})
     text = _one_turn(env, _tick(env))
     assert tid in text and "scheduled wake elapsed; card is assigned to apollo and cannot auto-spawn" in text
+    assert text.count("scheduled wake elapsed") == 1, "schedule_elapsed + its skip are one wake (t_a3fdba7e)"
     env["adapter"].handled.clear()
     assert _tick(env) == [], "the second tick must not re-wake"
+
+
+def test_f_skip_written_by_another_home_still_wakes(env):
+    """A skipped_nonspawnable for an assignee this home CAN spawn (another home's dispatcher, its own
+    kanban.dispatch_profiles) still wakes once: the schedule_elapsed here did not."""
+    sid = env["owner"].session_id
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, boomerang_wake=False, title="shared", assignee="default", session_id=sid)
+    _event(tid, "schedule_elapsed")
+    _event(tid, "skipped_nonspawnable", {"assignee": "default"})
+    text = _one_turn(env, _tick(env))
+    assert text.count("scheduled wake elapsed; card is assigned to default") == 1
+
+
+def _scheduled_wake_elapses(env, assignee):
+    """The real path: park with a wake time, then the dispatcher's wake_due_scheduled, with the real
+    kanban_lifecycle_guards triggers installed by init_db (t_a3fdba7e)."""
+    sid = env["owner"].session_id
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, boomerang_wake=False, title="scheduled wake", assignee=assignee, session_id=sid)
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert {"tasks_human_ready_insert", "tasks_human_ready_update"} <= names
+        wake = int(time.time()) - 60
+        assert kb.schedule_task(conn, tid, reason="park until the wake", wake_at=wake)
+        assert kb.wake_due_scheduled(conn, now=wake + 1) == [tid]
+    return tid
+
+
+def test_scheduled_wake_on_human_card_wakes_owner_once(env):
+    """t_a3fdba7e: the human-ready trigger demotes the woken card to todo inside the same statement, so the
+    dispatcher never sees it ready and never writes skipped_nonspawnable; schedule_elapsed itself wakes."""
+    tid = _scheduled_wake_elapses(env, "human:apollo")
+    with kb.connect_closing() as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "todo"
+        kinds = [r[0] for r in conn.execute("SELECT kind FROM task_events WHERE task_id = ?", (tid,))]
+    assert "schedule_elapsed" in kinds and "skipped_nonspawnable" not in kinds
+    handled = _tick(env)
+    text = _one_turn(env, handled)
+    assert tid in text and "scheduled wake elapsed; card is assigned to human:apollo" in text
+    env["adapter"].handled.clear()
+    assert _tick(env) == [], "the second tick must not re-wake"
+
+
+def test_scheduled_wake_claimed_by_another_home_does_not_wake(env):
+    """Prism 7523c52873b5: this home's kanban.dispatch_profiles refuses `default`, but another home's
+    dispatcher on the shared board claimed the card after the wake; the owner must not be told it cannot
+    spawn."""
+    import hermes_cli.kanban_db_dispatch as kdd
+
+    env["monkeypatch"].setattr(kdd, "_dispatch_profile_allowlist", lambda _norm: frozenset({"sage"}))
+    tid = _scheduled_wake_elapses(env, "default")
+    _event(tid, "claimed", {"lock": "other-home:1"})
+    assert _tick(env) == []
+
+
+def test_scheduled_wake_back_into_review_wakes_the_owner_once(env):
+    """Prism 4110afae5b9c: a review card parked with `kanban schedule` resumes in review. With no subscription
+    and no red PR nothing else wakes the owner, so schedule_elapsed gives exactly one owner turn per wake; any
+    other turn for the same wake coalesces in one turn per card per COALESCE_SECONDS."""
+    sid = env["owner"].session_id
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, boomerang_wake=False, title="parked review", assignee="default", session_id=sid)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'review', assignee = 'human:apollo' WHERE id = ?", (tid,))
+        wake = int(time.time()) - 60
+        assert kb.schedule_task(conn, tid, reason="wait for the readback", wake_at=wake)
+        assert kb.wake_due_scheduled(conn, now=wake + 1) == [tid]
+        assert conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "review"
+    text = _one_turn(env, _tick(env))
+    assert tid in text and text.count("scheduled wake elapsed; card is assigned to human:apollo") == 1
+    env["adapter"].handled.clear()
+    assert _tick(env) == [], "the second tick must not re-wake"
+
+
+def test_scheduled_wake_on_spawnable_card_does_not_wake(env):
+    tid = _scheduled_wake_elapses(env, "default")   # profile_exists("default") is always True
+    with kb.connect_closing() as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "ready"
+    assert _tick(env) == []
 
 
 def test_f_plain_nonspawnable_skip_does_not_wake(env):
