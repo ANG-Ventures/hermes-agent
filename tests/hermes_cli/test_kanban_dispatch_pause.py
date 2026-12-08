@@ -1,0 +1,235 @@
+"""Dispatcher-only pause (t_86945556): ``hermes kanban dispatch-pause`` / ``dispatch-resume``.
+
+The marker ``<kanban_home()>/state/kanban-dispatch-pause.json`` holds new placement only: the gateway's per-tick gate
+``_kanban_dispatch_allowed`` reads it, the cron tick and the ESTOP do not.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_dispatch_pause as kdp
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
+    monkeypatch.setattr(kdp, "_logged_key", None)
+    monkeypatch.setattr(kdp, "_page_inflight", False)
+    monkeypatch.setattr(kdp, "_page_last", None)
+    monkeypatch.setattr(kdp, "_page_thread", None)
+    yield root
+    _join_page()
+
+
+def _join_page():
+    if kdp._page_thread is not None:
+        kdp._page_thread.join(timeout=10)
+
+
+def _check(log, now):
+    """check() then wait for any page thread it started, so the send is observable."""
+    r = kdp.check(log, now=now)
+    _join_page()
+    return r
+
+
+@pytest.fixture
+def pages(monkeypatch):
+    sent = []
+    monkeypatch.setattr(kdp, "_page", lambda body: sent.append(body) or True)
+    return sent
+
+
+def test_marker_round_trip_and_gate(home):
+    from gateway.kanban_watchers_common import _kanban_dispatch_allowed
+
+    assert kdp.is_paused() is False and _kanban_dispatch_allowed() is True
+    path = kdp.engage("decoy trip", "apollo", now=1000.0)
+    assert path == home / "state" / "kanban-dispatch-pause.json"
+    assert json.loads(path.read_text()) == {"by": "apollo", "reason": "decoy trip", "engaged_at": 1000.0}
+    assert _kanban_dispatch_allowed() is False
+    assert kdp.disengage() is True
+    assert _kanban_dispatch_allowed() is True, "removing the marker resumes on the next gate read"
+    assert kdp.disengage() is False
+
+
+def test_corrupt_marker_still_pauses(home):
+    (home / "state").mkdir()
+    (home / "state" / "kanban-dispatch-pause.json").write_text("")
+    assert kdp.check(logging.getLogger("t")) is True
+    st = kdp.get_state()
+    assert st["by"] is None and isinstance(st["engaged_at"], float)
+
+
+def test_malformed_marker_banner_says_unreadable(home):
+    (home / "state").mkdir()
+    path = home / "state" / "kanban-dispatch-pause.json"
+    path.write_text("{not json", encoding="utf-8")
+    line = kdp.status_line()
+    assert "unreadable" in line and str(path) in line and "still holds" in line, line
+    assert "by ?" not in line and "no reason recorded" not in line
+    assert kdp.get_state()["unreadable"] is True
+    kdp.engage("r", "apollo")
+    assert kdp.get_state()["unreadable"] is False and "unreadable" not in kdp.status_line()
+
+
+def test_stale_after_is_24_hours():
+    assert kdp.STALE_AFTER_S == 24 * 3600
+
+
+def test_dispatch_pause_does_not_engage_the_estop(home):
+    from agent import estop
+
+    kdp.engage("x", "apollo")
+    assert estop.is_engaged() is False
+
+
+def test_cron_tick_runs_while_dispatch_paused(home, monkeypatch):
+    from cron import scheduler
+
+    calls = []
+    monkeypatch.setattr(scheduler, "get_due_jobs", lambda: calls.append(1) or [])
+    kdp.engage("x", "apollo")
+    scheduler.tick(verbose=False)
+    assert calls == [1], "a dispatch-only pause must not stop cron ticks"
+
+
+def test_stale_marker_pages_once_per_engagement(home, pages):
+    log = logging.getLogger("t")
+    kdp.engage("forgot", "apollo", now=1000.0)
+    assert _check(log, now=1000.0 + kdp.STALE_AFTER_S - 1) is True
+    assert pages == []
+    assert _check(log, now=1000.0 + kdp.STALE_AFTER_S + 1) is True
+    assert _check(log, now=1000.0 + kdp.STALE_AFTER_S + 2 * kdp.PAGE_RETRY_S) is True
+    assert len(pages) == 1 and "forgot" in pages[0] and "dispatch-resume" in pages[0]
+    kdp.engage("again", "apollo", now=5000.0)   # a new engagement re-arms the page
+    assert _check(log, now=5000.0 + kdp.STALE_AFTER_S + 1) is True
+    assert len(pages) == 2
+
+
+def test_failed_page_backs_off_then_retries(home, monkeypatch):
+    sent = []
+    monkeypatch.setattr(kdp, "_page", lambda body: sent.append(body) and False)
+    kdp.engage("forgot", "apollo", now=0.0)
+    log = logging.getLogger("t")
+    _check(log, now=kdp.STALE_AFTER_S + 1)
+    _check(log, now=kdp.STALE_AFTER_S + 60)
+    assert len(sent) == 1, "a failed page is not re-sent every tick"
+    _check(log, now=kdp.STALE_AFTER_S + 1 + kdp.PAGE_RETRY_S)
+    assert len(sent) == 2, "the latch is written only after a send went out, so it retries after the backoff"
+
+
+def test_stale_page_never_blocks_the_gate(home, monkeypatch):
+    """The gate runs on the gateway event loop: a slow or hung pager must not stall it."""
+    import threading
+    import time
+
+    from gateway.kanban_watchers_common import _kanban_dispatch_allowed
+
+    release = threading.Event()
+    sent = []
+
+    def _slow_failing_page(body):
+        sent.append(body)
+        release.wait(2.0)
+        return False
+
+    monkeypatch.setattr(kdp, "_page", _slow_failing_page)
+    kdp.engage("forgot", "apollo", now=time.time() - kdp.STALE_AFTER_S - 60)
+    try:
+        for _ in range(2):
+            t0 = time.monotonic()
+            assert _kanban_dispatch_allowed() is False
+            assert time.monotonic() - t0 < 0.2
+    finally:
+        release.set()
+    _join_page()
+    assert len(sent) == 1, "one send in flight at a time"
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _cli(home, *argv):
+    env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home), HOME=str(home.parent))
+    for name in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE",
+                 "HERMES_KANBAN_WORKSPACES_ROOT"):
+        env.pop(name, None)
+    return subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", *argv],
+                          cwd=ROOT, capture_output=True, text=True, env=env, timeout=120)
+
+
+def test_cli_pause_stats_resume(home):
+    r = _cli(home, "--board", "default", "init")
+    assert r.returncode == 0, r.stderr
+    r = _cli(home, "dispatch-pause", "--reason", "containment c1: decoy:trip", "--by", "containment")
+    assert r.returncode == 0, r.stderr
+    assert "KANBAN DISPATCH PAUSED by containment" in r.stdout
+    assert json.loads((home / "state" / "kanban-dispatch-pause.json").read_text())["by"] == "containment"
+    r = _cli(home, "--board", "default", "stats")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.startswith("⏸️  KANBAN DISPATCH PAUSED by containment"), r.stdout
+    r = _cli(home, "--board", "default", "stats", "--json")
+    assert json.loads(r.stdout)["dispatch_pause"]["reason"] == "containment c1: decoy:trip"
+    r = _cli(home, "dispatch-resume")
+    assert r.returncode == 0 and "resumed" in r.stdout
+    assert not (home / "state" / "kanban-dispatch-pause.json").exists()
+    r = _cli(home, "--board", "default", "stats")
+    assert "PAUSED" not in r.stdout
+    assert json.loads(_cli(home, "--board", "default", "stats", "--json").stdout)["dispatch_pause"] is None
+
+
+def test_cli_pause_requires_a_reason(home):
+    r = _cli(home, "dispatch-pause")
+    assert r.returncode != 0
+    assert not (home / "state" / "kanban-dispatch-pause.json").exists()
+
+
+def test_stat_error_holds(home, monkeypatch):
+    def _denied(*_a, **_k):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(kdp.os, "stat", _denied)
+    assert kdp.is_paused() is True, "an unreadable marker must hold, not read as absent (3.14 Path.exists)"
+    assert kdp.check(logging.getLogger("t")) is True
+
+
+def test_cli_pause_and_resume_work_with_a_broken_board_db(home):
+    assert _cli(home, "--board", "default", "init").returncode == 0
+    dbs = [p for p in home.rglob("kanban.db")]
+    assert dbs, "init made no kanban.db"
+    for db in dbs:
+        db.write_bytes(b"not a sqlite database" * 64)
+    r = _cli(home, "dispatch-pause", "--reason", "containment", "--by", "containment")
+    assert r.returncode == 0, r.stderr
+    assert (home / "state" / "kanban-dispatch-pause.json").exists()
+    r = _cli(home, "dispatch-resume")
+    assert r.returncode == 0, r.stderr
+    assert not (home / "state" / "kanban-dispatch-pause.json").exists()
+
+
+@pytest.mark.parametrize("verb", ["dispatch-pause", "dispatch-resume"])
+def test_delegated_child_cannot_pause_or_resume(home, monkeypatch, verb):
+    import argparse
+
+    from agent import delegation_context
+    from hermes_cli import kanban as kcli
+
+    assert _cli(home, "--board", "default", "init").returncode == 0   # a real board, so only the fence can refuse
+    monkeypatch.setattr(delegation_context, "kanban_path_is_fenced", lambda _p: True)
+    if verb == "dispatch-resume":
+        kdp.engage("x", "apollo")
+    rc = kcli.kanban_command(argparse.Namespace(kanban_action=verb, reason="x", by=None))
+    assert rc != 0
+    assert (home / "state" / "kanban-dispatch-pause.json").exists() is (verb == "dispatch-resume")

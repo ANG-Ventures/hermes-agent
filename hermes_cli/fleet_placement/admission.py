@@ -41,6 +41,10 @@ from typing import Iterable, List, Mapping, Optional, Sequence
 
 SCHEMA = 1
 DEFAULT_SETTLE_S = 90.0     # a lease older than (sample.at - this) is assumed inside the sample (2 x 30 s sampler + slack)
+# A sample older than this is stale (equal to placement.DEFAULT_STALE_AFTER_S; a test pins it). ramp_by_sample_age extends a
+# ramp by the sample's age only for a sample within it; an older fleet sample is charged as with the switch off
+# (Prism e835788ce8dd, t_9eb4886b).
+SAMPLE_STALE_AFTER_S = 60.0
 DARWIN_UNMEASURABLE = ("psi_cpu_some10", "psi_mem_some10", "psi_io_some10")
 
 
@@ -85,6 +89,9 @@ class Limits:
     ramp_cpus: tuple = ()              # ((job_class, cpus), ...): an UNSETTLED lease of that class is charged its
                                        # measured first-settle_s CPU instead of its full estimate (live_leases ramp;
                                        # t_7566ba56). () = every lease at its full estimate (the rule before)
+    ramp_by_sample_age: bool = False   # t_aeb2c1f8: the ramp lasts settle_s + the sample's age (live_leases
+                                       # by_sample_age), so a lease the sample cannot show yet keeps the ramp.
+                                       # False = the ramp ends at settle_s of the lease's own age (the rule before)
     fleet_cap: tuple = ()              # ((axis, N | "P%"), ...), axis in FLEET_CAP_AXES: the host's ONE cap on fleet
                                        # work (config/fleet-hosts.json hosts.<id>.fleet_cap, t_31911eb0). () = no cap
 
@@ -185,7 +192,7 @@ def _num(v) -> bool:
 
 def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], *,
                 settle_s: float = DEFAULT_SETTLE_S, ramp: Optional[Mapping[str, float]] = None,
-                now: Optional[float] = None) -> Estimate:
+                now: Optional[float] = None, by_sample_age: bool = False) -> Estimate:
     """Sum of the leases on ``host`` the sample cannot show yet. A lease admitted before (sample.at - settle_s) is in
     the sample already; counting it again would double-book the job (the load1 double-count of t_bfb88c23).
 
@@ -194,7 +201,15 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
     the full charge reached busy in 0-7% of 2,144 cpu-line refusals). A holdback lease (queued work, never started)
     keeps its full estimate, and so does memory. The ramp prices a lease's first settle_s by ITS OWN age at decision
     time ``now``, not by the sample's: a stale sample keeps an older lease unsettled while it may already run at its
-    full estimate (Prism f13ea302b5d8). No ``now`` = no ramp, the full estimate."""
+    full estimate (Prism f13ea302b5d8). No ``now`` = no ramp, the full estimate.
+
+    ``by_sample_age`` (Limits.ramp_by_sample_age, t_aeb2c1f8): the ramp lasts settle_s PLUS the sample's age at ``now``
+    (now - sample_at), so a lease keeps its ramp for exactly as long as it is unsettled for this sample. With the lease-age rule a ci lease 90..120 s old against a ~30 s old sample was charged its full estimate
+    while the sample could not show it yet (2/3 of ci-box's ci charge at cpu-line refusals, t_36393d80 4b). The
+    sample's age is bounded by the caller's freshness check (placement DEFAULT_STALE_AFTER_S 60 s)."""
+    ramp_s = settle_s
+    if by_sample_age and _num(now) and sample_at is not None and _num(sample_at):
+        ramp_s = settle_s + float(now) - float(sample_at)
     tot = Estimate()
     for le in leases:
         if le.host != host:
@@ -203,7 +218,7 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
             need = le.need
             r = (ramp or {}).get(le.job_class)
             if (not le.holdback and math.isfinite(le.at) and _num(r) and 0 <= r < need.cpus and _num(now)
-                    and float(now) - le.at < settle_s):
+                    and float(now) - le.at < ramp_s):
                 need = dataclasses.replace(need, cpus=float(r))
             tot = tot.plus(need)
     return tot
@@ -244,7 +259,7 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     leases = list(leases)
     at = sample.get("at")
     ramp = dict(limits.ramp_cpus)
-    held = live_leases(leases, host, at, settle_s=settle_s, ramp=ramp, now=now)
+    held = live_leases(leases, host, at, settle_s=settle_s, ramp=ramp, now=now, by_sample_age=limits.ramp_by_sample_age)
     free: dict = {}
     # an unmeasured axis is noted and the rest still computed: a MEASURED saturation names the refusal ahead of it,
     # so the band reads hot, not unknown, when memory refuses and cpu_busy is missing (t_f64c6d34, Prism d60feae165ed)
@@ -301,7 +316,10 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     if caps:
         fleet_at = sample.get("fleet_at")
         if _num(fleet_at) and fleet_at != at:
-            held_fleet = live_leases(leases, host, fleet_at, settle_s=settle_s, ramp=ramp, now=now)
+            # fleet_at never passed placement's freshness check: extend the ramp only for a fresh one (Prism e835788ce8dd)
+            fresh = _num(now) and float(now) - float(fleet_at) <= SAMPLE_STALE_AFTER_S
+            held_fleet = live_leases(leases, host, fleet_at, settle_s=settle_s, ramp=ramp, now=now,
+                                     by_sample_age=limits.ramp_by_sample_age and fresh)
     for ax, (cap, spec) in caps.items():
         key, used = f"fleet_cap_{ax}", sample.get(FLEET_CAP_AXES[ax][0])
         if cap is None or not _num(used):

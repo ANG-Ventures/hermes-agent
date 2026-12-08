@@ -678,6 +678,12 @@ _SPECS = [
         _arg("--operator", default=None, help="Who clears it (recorded on the event)"),
         _json_flag(help="Emit the dict the text is printed from"),
     ], help="Fleet-pause holds: every host manifest (live or stale) and every card labelled pause_hold"),
+    _cmd("dispatch-pause", [
+        _arg("--reason", required=True, help="Why (stored in the marker, shown in `kanban stats`)"),
+        _arg("--by", default=None, help="Who pauses (default $USER)"),
+    ], help="Dispatcher-only pause: no new card is placed from the next tick; running workers, cron and gateway "
+            "turns continue. Undo: `kanban dispatch-resume`"),
+    _cmd("dispatch-resume", [], help="Lift `kanban dispatch-pause`: placement resumes on the next dispatcher tick"),
     # rehome (t_808bc8e6)
     _cmd("rehome", [
         _arg("task_id"),

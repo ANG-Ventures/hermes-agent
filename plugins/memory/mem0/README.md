@@ -79,6 +79,28 @@ partitions candidates deterministically by class:
 
 Every candidate goes through the same salience path; there is no correction-specific bypass.
 
+`mem0_capture_router.experience_lane` (default off) adds a third pass for work-history events (what was done,
+the PR/commit/card/run ids involved, the outcome, the turn's date), which the salience gate drops by design.
+Events never go to mem0: they are written as markdown with `type: experience`, the ids verbatim and the turn's
+`occurred_at`, as `<date>/<turn_id>.experience.md` under `$HERMES_HOME/state/capture-experience-staged/` of the
+home that queued the turn (`staging_mode: true`) or under `brain_dir` (default `~/gbrain/brain/experience`,
+which gbrain-nightly-sync must list as an import root). Each queued turn carries the HERMES_HOME it was queued
+from; the drain reads that home's own mem0.json, and a row whose home config cannot be read (or that names no
+home) skips the lane (`experience_unresolved`). The pass only runs on turns with an identifier-shaped token.
+A lane whose dirs overlap the world lane's is refused. An event is kept only if one of its ids occurs in the
+turn as a whole token; `outcome` outside the prompt's list becomes `other`; an event carrying a secret or an
+http(s) `user:password@` URL is dropped. See `capture_experience.py`.
+
+## Identifier hint (`mem0_history_hint`, default off)
+
+The capture gate drops PR numbers, SHAs and card ids on purpose, so mem0 cannot answer "what happened on PR 1320".
+With `mem0_history_hint.enabled: true`, a `mem0_search` query that carries an identifier (the rerank gate's
+exact-token shapes plus `PR 1320` / `#1320` with 3+ digits, `owner/repo#1320` kept whole, `t_<8 hex>`, 7-char short
+SHAs; dates, clock times, `run 10`, `build 2026` do not count) gets one additive key, `history_hint`, naming those
+identifiers and telling the model to call `lcm_grep` with them (`session_scope='all'`). The plugin reads no session
+text itself: `lcm_grep` searches the session store under the normal tool-result path and its masking. Off, or a query
+with no identifier: the reply is byte-identical to before. Keys: `enabled`, `max_terms` 6. Design: card t_1d8d5081.
+
 ## OSS (Self-Hosted) Mode
 
 Run Mem0 locally with your own LLM, embedder, and vector store. This is the in-process SDK mode. To instead connect to a Mem0 server you run via Docker, see [Self-Hosted Dashboard (Server) Mode](#self-hosted-dashboard-server-mode) above.

@@ -88,11 +88,16 @@ def parse_candidates(text: str) -> Optional[List[Dict[str, Any]]]:
     out: List[Dict[str, Any]] = []
     for x in c:
         if isinstance(x, dict) and x.get("content"):
-            out.append({
+            cand = {
                 "content": str(x["content"]),
                 "class": str(x.get("class", "")).strip(),
                 "confidence": x.get("confidence"),
-            })
+            }
+            # experience-lane fields (capture_experience.py); absent from the prefs/world shapes
+            for k in ("ids", "outcome", "occurred"):
+                if k in x:
+                    cand[k] = x[k]
+            out.append(cand)
     return out
 
 
@@ -200,6 +205,33 @@ def reset_primary_cooldowns() -> None:
 # gemini-bridge records these as CLAIMED fields only (attribution SPEC I5): they never decide auth
 # or consumer. Charset/length match the bridge's claim sanitizer. Sent on the fallback leg only.
 _CLAIM_RE = re.compile(r"[^A-Za-z0-9_.:/-]")
+
+
+def _reply_shape(text: Any) -> str:
+    """A model reply described by length and (for a JSON object) its top-level keys only."""
+    if not isinstance(text, str):
+        return f"type={type(text).__name__}"
+    shape = f"len={len(text)}"
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return shape
+    if isinstance(obj, dict):
+        shape += f" keys={sorted(str(k)[:40] for k in obj)[:10]}"
+    else:
+        shape += f" json={type(obj).__name__}"
+    return shape
+
+
+def active_home() -> str:
+    """The HERMES_HOME of the CALLER's context (per-request override included), as an absolute
+    path. Stamped on each queued turn so the drain can read the queuing home's own config: the
+    profile label cannot name homes outside the profiles layout ("custom"). Never raises ("")."""
+    try:
+        from hermes_constants import get_hermes_home
+        return str(Path(get_hermes_home()).expanduser().absolute())
+    except Exception:
+        return ""
 
 
 def active_profile_name() -> str:
@@ -429,7 +461,8 @@ class BridgeExtractor:
         usage = resp.get("usage", {}) or {}
         cands = parse_candidates(text)
         if cands is None:
-            raise ValueError(f"unparseable extraction output: {text[:200]}")
+            # Never the reply text: it can echo a credential and this message reaches warning logs.
+            raise ValueError(f"unparseable extraction output: {_reply_shape(text)}")
         return cands, usage, latency
 
     def _call_with_auth_retry(self, url: str, secret_ref: str, model: str, system_prompt: str,
@@ -505,6 +538,80 @@ def _load_prompt(name: str) -> str:
         return fh.read()
 
 
+def _experience_module():
+    try:
+        from . import capture_experience
+    except ImportError:  # loaded as a top-level module (tests / live_e2e harness)
+        import capture_experience  # type: ignore
+    return capture_experience
+
+
+def _experience_enabled(router_cfg: Any) -> bool:
+    lane_cfg = router_cfg.get("experience_lane") if isinstance(router_cfg, dict) else None
+    return isinstance(lane_cfg, dict) and str(lane_cfg.get("enabled", False)).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def build_experience_lane(router_cfg: Dict[str, Any], home: Optional[str] = None) -> Optional[Any]:
+    """The experience lane from `mem0_capture_router.experience_lane`, or None when absent/off
+    (the default). `home` is the owning profile's HERMES_HOME (default staging dir lives under it;
+    None = this context's home). A bad sub-block, or one whose roots overlap the world lane's roots,
+    logs and returns None: it must never take the live world/prefs router down with it."""
+    if not _experience_enabled(router_cfg):
+        return None
+    lane_cfg = router_cfg["experience_lane"]
+    try:
+        ce = _experience_module()
+        staging = lane_cfg.get("staging_dir")
+        lane = ce.ExperienceLane(
+            prompt=_load_prompt(ce.PROMPT_FILE),
+            staging_dir=str(staging) if staging is not None else None,
+            brain_dir=str(lane_cfg.get("brain_dir", ce.DEFAULT_BRAIN_DIR)),
+            staging_mode=bool(lane_cfg.get("staging_mode", True)),
+            max_events_per_turn=int(lane_cfg.get("max_events_per_turn", ce.DEFAULT_MAX_EVENTS)),
+            home=home,
+        )
+        clash = lane.overlaps(os.path.expanduser(str(router_cfg.get("staging_dir", _DEFAULT_STAGING_DIR))),
+                              os.path.expanduser(str(router_cfg.get("brain_inbox_dir", _DEFAULT_BRAIN_INBOX))))
+        if clash:
+            logger.warning("capture-router: experience lane refused (lane off): its roots overlap the "
+                           "world lane's %s", clash)
+            return None
+        return lane
+    except Exception as e:
+        logger.warning("capture-router: experience lane build failed (lane off): %s", e)
+        return None
+
+
+def experience_lane_for_home(home: Optional[str]) -> Tuple[Optional[Any], bool]:
+    """The experience lane of the home that QUEUED a turn, from THAT home's own mem0.json.
+
+    One drain serves every home that shares the queue file, so the drain owner's config must not
+    decide another home's lane. Returns (lane-or-None, unresolved). unresolved=True (no home on the
+    row, a relative path, a missing dir, an unreadable or non-object mem0.json) means the caller
+    skips the lane and counts it (fail closed). A home with no mem0.json, the switch off, or a
+    refused block is (None, False). Never raises. Built per routed turn (no cache)."""
+    home = str(home or "").strip()
+    if not home or not os.path.isabs(home):
+        return None, True
+    try:
+        if not os.path.isdir(home):
+            return None, True
+        path = os.path.join(home, "mem0.json")
+        if not os.path.exists(path):
+            return None, False
+        with open(path, encoding="utf-8-sig") as fh:
+            cfg = json.load(fh)
+        if not isinstance(cfg, dict):
+            return None, True
+    except Exception as e:
+        logger.debug("capture-router: experience lane: home unresolved: %s", type(e).__name__)
+        return None, True
+    router_cfg = cfg.get("mem0_capture_router") or {}
+    router_cfg = router_cfg if isinstance(router_cfg, dict) else {}
+    return build_experience_lane(router_cfg, home=home), False
+
+
 class CaptureRouter:
     """Deterministic class router around the two-pass extractor. Pure routing logic + staged writes;
     the extractor is injected so tests never touch the network."""
@@ -563,10 +670,16 @@ class CaptureRouter:
         return out
 
     def route_turn(self, user: str, assistant: str, *, turn_id: str, session: str,
-                   ts: Optional[str] = None, profile: Optional[str] = None) -> Dict[str, Any]:
+                   ts: Optional[str] = None, profile: Optional[str] = None,
+                   occurred_at: Optional[float] = None,
+                   experience_lane: Optional[Any] = None) -> Dict[str, Any]:
         """Full router pass for ONE turn. Runs the two concurrent extractions, applies the
         deterministic class router + dedup, and STAGES world/event facts. Returns a structured
-        result for observability/replay. Never raises (fail-soft)."""
+        result for observability/replay. Never raises (fail-soft).
+
+        occurred_at: the turn's enqueue time (epoch s); read only by the experience lane.
+        experience_lane: this turn's lane (the queuing home's, resolved by the drain); None = off,
+        route_turn unchanged."""
         result: Dict[str, Any] = {
             "turn_id": turn_id, "session": session, "ts": ts,
             "prefs_facts": [], "world_facts": [], "world_dropped": [],
@@ -588,12 +701,22 @@ class CaptureRouter:
             )
             result["staged_path"] = str(existing[0])
             return result
+        exp_pool = exp_future = None
+        lane = experience_lane
+        if lane is not None:  # lane off => unchanged path
+            exp_pool, exp_future = self._start_experience(lane, user, assistant, turn_id=turn_id,
+                                                          profile=profile, occurred_at=occurred_at,
+                                                          result=result)
         try:
             passes = self.two_pass_extract(user, assistant, profile)
         except Exception as e:  # ThreadPool/executor level failure — should be rare (extract is soft)
             self.stats["extract_errors"] += 1
             result["error"] = f"two_pass_extract failed: {e}"
             return result
+        finally:
+            if exp_future is not None:
+                self._finish_experience(lane, exp_pool, exp_future, user, assistant, turn_id=turn_id,
+                                        session=session, occurred_at=occurred_at, result=result)
 
         prefs_res, world_res = passes["prefs"], passes["world"]
         result["providers"] = {"prefs": prefs_res.get("provider"), "world": world_res.get("provider")}
@@ -645,6 +768,68 @@ class CaptureRouter:
 
         self.stats["turns_routed"] += 1
         return result
+
+    # -- experience lane (capture_experience.py) -----------------------------
+    def _start_experience(self, lane, user: str, assistant: str, *, turn_id: str,
+                          profile: Optional[str], occurred_at: Optional[float],
+                          result: Dict[str, Any]):
+        """Submit the experience pass so it runs CONCURRENTLY with the two existing passes.
+        Returns (pool, future); (None, None) when the turn is already staged, the lane's roots
+        overlap this router's world roots, or the prefilter finds no identifier. Never raises."""
+        try:
+            ce = _experience_module()
+            clash = lane.overlaps(self._staging_dir, self._brain_inbox)
+            if clash:
+                result["experience"] = {"events": [], "skipped": "dir_collision"}
+                return None, None
+            done = lane.already_staged(turn_id)
+            if done:
+                result["experience"] = {"staged_path": done, "skipped": "already_staged"}
+                return None, None
+            if not ce.has_identifier(f"{user}\n{assistant}"):
+                result["experience"] = {"events": [], "skipped": "no_identifier"}
+                return None, None
+            date = ce.occurred_iso(occurred_at, self._now())[:10]
+            pool = ThreadPoolExecutor(max_workers=1)
+            fut = pool.submit(self._extractor.extract, lane.system_prompt(date), user, assistant,
+                              profile)
+            return pool, fut
+        except Exception as e:
+            result["experience"] = {"events": [], "error": f"start failed: {e}"}
+            return None, None
+
+    def _finish_experience(self, lane, pool, fut, user: str, assistant: str, *, turn_id: str,
+                           session: str, occurred_at: Optional[float],
+                           result: Dict[str, Any]) -> None:
+        """Collect the experience pass, ground it (id guard, scrub, cap) and stage it. Never raises."""
+        try:
+            res = fut.result()
+            ce = _experience_module()
+            try:
+                from . import capture_scrub
+            except ImportError:
+                import capture_scrub  # type: ignore
+            g = ce.ground_events(res.get("candidates") or [], f"{user}\n{assistant}",
+                                 max_events=lane.max_events, is_secret=capture_scrub.is_secret)
+            out = {"events": g["kept"], "dropped_no_id": g["dropped_no_id"],
+                   "dropped_secret": g["dropped_secret"], "dropped_cap": g["dropped_cap"],
+                   "ids_dropped": g["ids_dropped"], "usage": res.get("usage") or {},
+                   "provider": res.get("provider"), "error": res.get("error"),
+                   "destination": "staging" if lane.staging_mode else "brain"}
+            if g["kept"]:
+                now = self._now()
+                content = ce.render_markdown(g["kept"], turn_id=turn_id, session=session,
+                                             occurred_at=ce.occurred_iso(occurred_at, now),
+                                             staged_at=now.isoformat())
+                path = lane.path_for(now.strftime("%Y-%m-%d"), turn_id)
+                self._write(path, content)
+                out["staged_path"] = path
+            result["experience"] = out
+        except Exception as e:
+            result["experience"] = {"events": [], "error": f"experience lane failed: {e}"}
+            logger.warning("capture-router: experience lane failed for turn %s: %s", turn_id, e)
+        finally:
+            pool.shutdown(wait=False)
 
     # -- staged write -------------------------------------------------------
     @staticmethod
@@ -739,6 +924,8 @@ def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
             brain_inbox_dir=str(router_cfg.get("brain_inbox_dir", _DEFAULT_BRAIN_INBOX)),
             staging_mode=bool(router_cfg.get("staging_mode", True)),
             confidence_floor=float(router_cfg.get("confidence_floor", 0.0)),
+            # No experience lane here: the drain serves every profile on the queue and resolves
+            # each row's lane from the queuing home's own config (experience_lane_for_home).
         )
     except Exception as e:
         logger.warning("capture-router: build failed (router disabled): %s", e)

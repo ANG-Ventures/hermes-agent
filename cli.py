@@ -1278,6 +1278,11 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
         _base_word = cmd_lower.split()[0].lstrip("/")
         _cmd_def = _resolve_cmd(_base_word)
         canonical = _cmd_def.name if _cmd_def else _base_word
+        if canonical == "model":  # `/model high` means `/reasoning high` (fork, Ace 2026-12-07)
+            from hermes_constants import effort_level_from_model_args
+            _level = effort_level_from_model_args(_slash_args(cmd_original))
+            if _level is not None:
+                return self.process_command(f"/reasoning {_level}", redispatch=redispatch)
         # getattr: fork tests drive process_command on bare namespace doubles (no class attrs).
         metrics_surface = getattr(self, "_slash_metrics_surface", None)
         if not redispatch and metrics_surface:
