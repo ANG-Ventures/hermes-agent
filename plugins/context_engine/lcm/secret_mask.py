@@ -2,8 +2,9 @@
 
 The dispatcher (``LCMEngine.handle_tool_call``) masks every tool result, but a page cut out of a row first can start
 or end inside a key: ``lcm_expand(content_offset=4)`` on ``ghp_<body>`` dropped the prefix and the body no longer
-matched any pattern (Prism 0861ca4655b8). So a cut row is masked whole first, with the same redactor the dispatcher
-uses, and the page is cut from the masked row.
+matched any pattern (Prism 0861ca4655b8). So a cut row is masked first, with the same redactor the dispatcher
+uses, and the page is cut from the masked row. Only a region around the cut is masked, not the whole row
+(t_f1a0f66e, see REGION_MARGIN).
 
 Offsets stay in SOURCE coordinates (indexes into the stored row), so ``next_content_offset`` and ``exact_ref`` keep
 meaning what they meant: the masked row is aligned to the stored row as a list of segments, plain segments map 1:1
@@ -12,6 +13,7 @@ span start, and an end inside one stops before it (or takes it whole when the pa
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Callable, NamedTuple
 
@@ -109,27 +111,22 @@ def _align(a: list[str], b: list[str]):
         i, j = ni, nj
 
 
-def masked_segments(content: str) -> tuple[Segment, ...] | None:
-    """Align ``mask_text(content)`` to ``content``; None when nothing in the row is masked.
-
-    Not cached: the mask depends on the profile's registered secrets, which change at runtime (Prism 11512670fbcc).
-    """
-    masked = mask_text(content)
-    if masked == content:
-        return None
-    p = _common_prefix_len(content, masked)
-    s = _common_suffix_len(content, masked, min(len(content), len(masked)) - p)
+def _piece_segments(content: str, lo: int, hi: int, masked: str) -> list[Segment]:
+    """Align ``masked`` (the mask of ``content[lo:hi]``) to that piece of ``content``, in source coordinates."""
+    src = content[lo:hi]
+    p = _common_prefix_len(src, masked)
+    s = _common_suffix_len(src, masked, min(len(src), len(masked)) - p)
     # Widen to whole tokens, so a masked key is one span even where the mask keeps its first / last chars.
-    while p and not _DELIM_RE.match(content[p - 1]):
+    while p and not _DELIM_RE.match(src[p - 1]):
         p -= 1
-    while s and not _DELIM_RE.match(content[len(content) - s]):
+    while s and not _DELIM_RE.match(src[len(src) - s]):
         s -= 1
-    src_mid, dst_mid = content[p:len(content) - s], masked[p:len(masked) - s]
-    a, a_at = _tokens(src_mid, p)
+    src_mid, dst_mid = src[p:len(src) - s], masked[p:len(masked) - s]
+    a, a_at = _tokens(src_mid, lo + p)
     b, b_at = _tokens(dst_mid, p)
     segs: list[Segment] = []
     if p:
-        segs.append(Segment(0, p, None))
+        segs.append(Segment(lo, lo + p, None))
     for op, i1, i2, j1, j2 in _align(a, b):
         if op == "equal":
             segs.append(Segment(a_at[i1], a_at[i2], None))
@@ -141,7 +138,177 @@ def masked_segments(content: str) -> tuple[Segment, ...] | None:
         else:
             segs.append(Segment(a_at[i1], a_at[i2], repl))
     if s:
-        segs.append(Segment(len(content) - s, len(content), None))
+        segs.append(Segment(hi - s, hi, None))
+    return segs
+
+
+# Region masking (t_f1a0f66e). Masking a whole 300 KB row for a 200-char snippet made every lcm_grep hit cost
+# ~140 ms (Studio p95 2.3-2.8 s per call). A cut now masks only a REGION around it:
+# - text: the cut plus REGION_MARGIN chars on each side, each edge then pushed outward to the nearest ASCII space.
+#   No pattern match without whitespace can cross a space, so every key, JWT, URL, token, control-split token
+#   (token chars + control chars only) and form body that touches the cut lies wholly in the region, at ANY length.
+#   Matches that may contain whitespace are the assignment / header shapes (name, ``\s*``, separator, value: the
+#   JSON ``"password": "a b c"`` and Python-repr values may hold spaces) and registered vault values; the margin
+#   (4,096 chars, raised to the longest registered vault value) covers any of those up to that length. Context
+#   checks that look beyond a match (``://`` gates, line start, the PASS/FAIL counter, the form-body shape) can
+#   only see LESS of the row in a region, which masks more, never less, and only within a margin of the region
+#   edge, which is outside the cut.
+# - JSON rows (the dispatcher masks a JSON container leaf by leaf, a sensitive key's value whole): only the string
+#   tokens that overlap the cut are masked, each exactly as the whole-row pass masks it (key text, key rule under
+#   its parent key, nested JSON decoded); a string leaf longer than the region gets the text region inside it.
+# - PEM private keys (``[\s\S]*?`` up to END, or base64 lines of any length) are not bounded: a row that holds
+#   ``PRIVATE KEY`` is masked whole, as is any row the region would cover anyway.
+REGION_MARGIN = 4096
+_PEM_ANCHOR = "PRIVATE KEY"
+_JSON_STR_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
+_JSON_KEY_COLON_RE = re.compile(r"\s*:")
+_JSON_COLON_RE = re.compile(r"\s*:\s*")
+
+
+def _margin() -> int:
+    from agent.redact import registered_redaction_max_len
+
+    return max(REGION_MARGIN, registered_redaction_max_len())
+
+
+def _snap(content: str, lo_bound: int, hi_bound: int, a: int, b: int) -> tuple[int, int]:
+    """``[a, b)`` widened to the nearest ASCII space on each side, inside ``[lo_bound, hi_bound)``."""
+    if a <= lo_bound:
+        a = lo_bound
+    else:
+        i = content.rfind(" ", lo_bound, a)
+        a = lo_bound if i < 0 else i + 1
+    if b >= hi_bound:
+        b = hi_bound
+    else:
+        i = content.find(" ", b, hi_bound)
+        b = hi_bound if i < 0 else i
+    return a, b
+
+
+def _no_dup_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate JSON object key")
+    return None
+
+
+def _is_json_row(content: str) -> bool:
+    """True when ``mask_text`` takes the structural JSON path for this row (same test as the redactor's)."""
+    if content.lstrip()[:1] not in ("{", "["):
+        return False
+    try:
+        json.loads(content, object_pairs_hook=_no_dup_keys, parse_float=str, parse_int=str)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _text_pieces(content: str, lo: int, hi: int, start: int, end: int, margin: int, encode=None):
+    """The masked text region around ``[start, end)``, inside ``[lo, hi)``: ``[(a, b, masked)]`` or ``[]``."""
+    from agent.redact import redact_sensitive_text
+
+    a, b = _snap(content, lo, hi, start - margin, end + margin)
+    src = content[a:b] if encode is None else json.loads('"' + content[a:b] + '"')
+    masked = redact_sensitive_text(src, force=True)
+    if masked == src:
+        return []
+    return [(a, b, masked if encode is None else encode(masked)[1:-1])]
+
+
+def _json_pieces(content: str, start: int, end: int, margin: int) -> list[tuple[int, int, str]]:
+    """Masked string tokens of a JSON row that overlap ``[start, end)``, each masked as the whole-row pass does."""
+    from agent.redact import _ENV_LOOKUP_VALUE_RE, _JSON_KEY_FULL_RE, _mask_token, redact_sensitive_json
+    from agent.redact import redact_sensitive_text
+
+    ascii_only = content.isascii()
+
+    def encode(value: str) -> str:
+        return json.dumps(value, ensure_ascii=ascii_only)
+
+    pieces: list[tuple[int, int, str]] = []
+    prev = None
+    for m in _JSON_STR_RE.finditer(content):
+        if m.end() <= start:
+            prev = m
+            continue
+        if m.start() >= end:
+            break
+        tok_s, tok_e = m.span()
+        raw = m.group(0)
+        value = json.loads(raw)
+        parent = None
+        if prev is not None and _JSON_COLON_RE.fullmatch(content, prev.end(), tok_s):
+            parent = json.loads(prev.group(0))
+        prev = m
+        if _JSON_KEY_COLON_RE.match(content, tok_e):  # an object key
+            masked = redact_sensitive_text(value, force=True)
+        elif (parent is not None and value and _JSON_KEY_FULL_RE.fullmatch(parent)
+              and not _ENV_LOOKUP_VALUE_RE.match(value)):
+            masked = _mask_token(value)  # redact_sensitive_json's key rule: the value under such a key, whole
+        elif len(raw) > 2 * margin + (end - start) and value.lstrip()[:1] not in ("{", "["):
+            pieces.extend(_text_pieces(content, tok_s + 1, tok_e - 1, start, end, margin, encode))
+            continue
+        else:
+            masked = redact_sensitive_json(value, json_strings=True, force=True)
+        if masked != value:
+            pieces.append((tok_s, tok_e, encode(masked)))
+    return pieces
+
+
+def _clip(segs: list[Segment], start: int, end: int) -> list[Segment]:
+    """Segments over ``[start, end)``; a masked span that crosses an edge is kept whole."""
+    out: list[Segment] = []
+    for seg in segs:
+        if seg.text is None:
+            s, e = max(seg.src_start, start), min(seg.src_end, end)
+            if s < e:
+                out.append(Segment(s, e, None))
+        elif (seg.src_start < end and seg.src_end > start) or (
+                seg.src_start == seg.src_end and start <= seg.src_start <= end):
+            out.append(seg)
+    return out
+
+
+def masked_segments(content: str, start: int = 0, end: int | None = None) -> tuple[Segment, ...] | None:
+    """Align the masked row to ``content`` over at least ``[start, end)``; None when nothing there is masked.
+
+    Default: the whole row. With a range, only a region around it is masked (see REGION_MARGIN) and the segments
+    cover ``[start, end)``, widened to whole masked spans at either edge.
+
+    Not cached: the mask depends on the profile's registered secrets, which change at runtime (Prism 11512670fbcc).
+    """
+    n = len(content)
+    start = min(max(0, start), n)
+    end = n if end is None else min(max(start, end), n)
+    margin = _margin()
+    if (start - margin <= 0 and end + margin >= n) or _PEM_ANCHOR in content:
+        pieces = [(0, n, mask_text(content))]
+    elif n > 2 * margin and _is_json_row(content):
+        pieces = _json_pieces(content, start, end, margin)
+    else:
+        a, b = _snap(content, 0, n, start - margin, end + margin)
+        if a == 0 and b == n:
+            pieces = [(0, n, mask_text(content))]
+        else:
+            pieces = _text_pieces(content, 0, n, start, end, margin)
+    pieces = [p for p in pieces if p[2] != content[p[0]:p[1]]]
+    if not pieces:
+        return None
+    lo, hi = min(start, pieces[0][0]), max(end, pieces[-1][1])
+    segs: list[Segment] = []
+    pos = lo
+    for a, b, masked in pieces:
+        if a > pos:
+            segs.append(Segment(pos, a, None))
+        segs.extend(_piece_segments(content, a, b, masked))
+        pos = b
+    if pos < hi:
+        segs.append(Segment(pos, hi, None))
+    if lo < start or hi > end:
+        segs = _clip(segs, start, end)
+    if not any(seg.text is not None for seg in segs):
+        return None
     return tuple(segs)
 
 
@@ -209,16 +376,38 @@ def masked_page(
     return MaskedPage(offset, end, "".join(out), spans)
 
 
+def region_page(content: str, offset: int, keep: Callable[[str], int] | None, span: int) -> MaskedPage | None:
+    """``masked_page`` from ``offset``, masked over a region around the page instead of the whole row (t_f1a0f66e).
+
+    ``span``: source chars the page is expected to cover (the plain cut's length). None when nothing in the region
+    is masked: the caller's plain cut of at most ``span`` chars from ``offset`` is then the masked cut. A page that
+    reaches the end of the masked region (masks shortened the text, so the budget takes more source) is redone
+    over a larger region, so the page is the one the whole-row mask gives.
+    """
+    n = len(content)
+    offset = min(max(0, offset), n)
+    span = max(1, span)
+    end = min(n, offset + span)
+    segments = masked_segments(content, offset, end)
+    if segments is None:
+        return None
+    while True:
+        page = masked_page(content, segments, offset, keep)
+        covered = segments[-1].src_end
+        if page.end < covered or covered >= n:
+            return page
+        end = min(n, covered + max(span, covered - offset))
+        segments = masked_segments(content, offset, end) or (Segment(offset, end, None),)
+
+
 def masked_window(content: str, start: int, chars: int) -> MaskedPage | None:
-    """``chars`` chars of ``content`` from ``start``, keys masked before the cut; None when the row has nothing to mask.
+    """``chars`` chars of ``content`` from ``start``, keys masked before the cut; None when the region around the
+    window has nothing to mask.
 
     The cut never lands inside a masked span (``masked_page``), so a window edge cannot leave a key fragment that is
     too short for the dispatcher's patterns.
     """
-    segments = masked_segments(content)
-    if segments is None:
-        return None
-    return masked_page(content, segments, start, lambda _view: chars)
+    return region_page(content, start, lambda _view: chars, chars)
 
 
 def masked_head(content: str, chars: int) -> str:

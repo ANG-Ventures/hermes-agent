@@ -1,0 +1,190 @@
+"""Region masking around a cut (t_f1a0f66e).
+
+#773 masked a WHOLE stored row before every cut, so each lcm_grep hit on a 300 KB tool row paid ~140 ms in the
+redactor (Studio p95 2.3-2.8 s per call). A cut now masks a region around it: the cut, REGION_MARGIN chars on
+each side, each edge pushed out to the nearest space; a JSON row masks only the string tokens the cut touches.
+These tests pin that the region cut shows what the whole-row cut shows, and that the region stays bounded.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from plugins.context_engine.lcm import secret_mask as sm
+
+# Built at runtime so no literal key shape sits in the source.
+_BODY = "Zq7Xw2Lm9Pv4Rt8Ks1Hd6Jf3Nb5Cg0Yaq1Bc"
+_KEY = "ghp_" + _BODY
+_M = sm.REGION_MARGIN
+
+
+def _filler(n: int) -> str:
+    unit = "alpha beta gamma delta note line output value "
+    return (unit * (n // len(unit) + 1))[:n]
+
+
+def _whole_row_window(content: str, start: int, chars: int, segs=False) -> str:
+    segs = sm.masked_segments(content) if segs is False else segs
+    if segs is None:
+        return content[start:start + chars]
+    return sm.masked_page(content, segs, start, lambda _v: chars).text
+
+
+def _region_window(content: str, start: int, chars: int) -> str:
+    page = sm.masked_window(content, start, chars)
+    return content[start:start + chars] if page is None else page.text
+
+
+def _longest_body_run(text: str) -> int:
+    return max((n for n in range(1, len(_BODY) + 1) for i in range(len(_BODY) - n + 1) if _BODY[i:i + n] in text),
+               default=0)
+
+
+@pytest.fixture
+def spy(monkeypatch):
+    """Lengths of every text the redactor is asked to mask."""
+    import agent.redact as redact
+
+    sizes: list[int] = []
+    real = redact.redact_sensitive_text
+
+    def wrapped(text, *a, **kw):
+        sizes.append(len(text or ""))
+        return real(text, *a, **kw)
+
+    monkeypatch.setattr(redact, "redact_sensitive_text", wrapped)
+    return sizes
+
+
+# --- the card's case: a key just outside the old cut, just inside the margin ------------------------------------
+
+@pytest.mark.parametrize("gap", [1, 5, 40, _M // 2, _M - 60])
+def test_key_just_outside_the_cut_and_inside_the_margin(gap):
+    head = _filler(3 * _M)
+    content = head + " " + _filler(200) + " " * gap + _KEY + " " + _filler(3 * _M)
+    start, chars = len(head) + 1, 200  # the cut ends `gap` chars before the key
+    assert content[start + chars:].lstrip().startswith(_KEY)
+    region = _region_window(content, start, chars)
+    assert region == _whole_row_window(content, start, chars) == content[start:start + chars]
+    assert "ghp_" not in region
+
+
+@pytest.mark.parametrize("into", [1, 4, 10, 20, len(_KEY) - 1])
+def test_key_straddling_the_cut_end_is_masked_like_the_whole_row(into):
+    head = _filler(3 * _M)
+    content = head + " " + _KEY + " " + _filler(3 * _M)
+    start = len(head) + 1 + into - 200
+    region = _region_window(content, start, 200)
+    assert region == _whole_row_window(content, start, 200)
+    assert _longest_body_run(region) <= 4
+
+
+@pytest.mark.parametrize("into", [1, 4, 10, 20, len(_KEY) - 1])
+def test_cut_starting_inside_a_key_snaps_back_like_the_whole_row(into):
+    content = _filler(3 * _M) + " " + _KEY + " " + _filler(3 * _M)
+    start = content.index(_KEY) + into
+    whole = sm.masked_page(content, sm.masked_segments(content), start, lambda _v: 200)
+    page = sm.masked_window(content, start, 200)
+    assert page == whole and page.start == content.index(_KEY)
+    assert _longest_body_run(page.text) <= 4
+
+
+# --- equivalence on large rows ------------------------------------------------------------------------------------
+
+def _text_row() -> str:
+    parts = [_filler(9000), _KEY, "DB_PASSWORD=" + _BODY, "Authorization: Bearer " + _BODY,
+             '"password": "correct horse ' + _BODY + '"', "ghp_abc\n123" + _BODY, _filler(9000)]
+    return " ".join(p + " " + _filler(700) for p in parts)
+
+
+def test_region_cut_equals_whole_row_cut_on_a_large_text_row():
+    content = _text_row()
+    assert len(content) > 4 * _M and "://" not in content
+    whole = sm.masked_segments(content)
+    for start in range(0, len(content), 97):
+        for chars in (20, 200, 1000):
+            assert _region_window(content, start, chars) == _whole_row_window(content, start, chars, whole), (
+                start, chars)
+
+
+def _json_row(indent=None) -> str:
+    return json.dumps({
+        "output": _filler(12000) + "\nprefix line\n" + _KEY + " done " + _filler(12000),  # \\n before the key
+        "items": [{"token": "tiny value", "note": _filler(500)} for _ in range(20)],
+        "nested": json.dumps({"password": "hunter2 x", "log": "line\nghp_" + _BODY + " end"}),
+        "tail": _filler(3000),
+    }, indent=indent)
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+def test_region_cut_equals_whole_row_cut_on_a_large_json_row(indent):
+    content = _json_row(indent)
+    assert len(content) > 4 * _M and sm._is_json_row(content)
+    whole = sm.masked_segments(content)
+    for start in range(0, len(content), 89):
+        for chars in (20, 200, 1000):
+            assert _region_window(content, start, chars) == _whole_row_window(content, start, chars, whole), (
+                start, chars)
+
+
+def test_json_key_after_an_escaped_newline_deep_in_a_large_leaf_is_masked():
+    content = _json_row()
+    at = content.index("\\n" + _KEY) + 2
+    for start in range(at - 150, at + 30, 7):
+        region = _region_window(content, start, 200)
+        assert _longest_body_run(region) <= 4, (start, region)
+
+
+def test_json_value_under_a_secret_key_is_masked_whole():
+    content = _json_row()
+    at = content.index('"token": "tiny value"')
+    region = _region_window(content, at, 60)
+    assert "tiny value" not in region and region == _whole_row_window(content, at, 60)
+
+
+# --- bounded cost -------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("row", ["text", "json"])
+def test_mask_work_is_bounded_by_the_region_not_the_row(row, spy):
+    content = (_filler(150_000) + " " + _KEY + " " + _filler(150_000)) if row == "text" else json.dumps(
+        {"output": _filler(150_000) + "\n" + _KEY + " " + _filler(150_000), "exit_code": 0})
+    start = content.index(_KEY) - 100
+    spy.clear()
+    page = sm.masked_window(content, start, 200)
+    assert page is not None and _longest_body_run(page.text) <= 4
+    assert spy and max(spy) <= 2 * _M + 200 + 400, max(spy)  # margin both sides, plus the snap to a space
+
+
+def test_pem_row_is_masked_whole():
+    pem = "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(["QUJD" * 16] * 200) + "\n-----END RSA PRIVATE KEY-----"
+    content = _filler(3 * _M) + "\n" + pem + "\n" + _filler(3 * _M)
+    start = content.index("QUJD") + 9000
+    region = _region_window(content, start, 200)
+    assert "QUJD" not in region and region == _whole_row_window(content, start, 200)
+
+
+# --- lcm_grep snippet: decided on the region around the FTS snippet ----------------------------------------------
+
+def test_fts_snippet_kept_when_the_key_is_far_from_it():
+    from plugins.context_engine.lcm import tools as lcm_tools
+    content = _KEY + " " + _filler(3 * _M) + " NEEDLEWORD here " + _filler(200)
+    at = content.index("NEEDLEWORD")
+    hit = {"content": content, "snippet": "..." + content[at - 12:at] + ">>>NEEDLEWORD<<< here..."}
+    assert lcm_tools._masked_hit_snippet(hit, "NEEDLEWORD") is None  # the FTS snippet stands
+
+
+def test_fts_snippet_replaced_when_a_key_is_near_it():
+    from plugins.context_engine.lcm import tools as lcm_tools
+    content = _filler(3 * _M) + " NEEDLEWORD " + _KEY + " " + _filler(3 * _M)
+    hit = {"content": content, "snippet": "...>>>NEEDLEWORD<<< >>>ghp<<<_" + _BODY + "..."}
+    out = lcm_tools._masked_hit_snippet(hit, "NEEDLEWORD")
+    assert out is not None and ">>>" not in out and _longest_body_run(out) <= 4, out
+
+
+def test_unlocatable_fts_snippet_falls_back_to_the_whole_row():
+    from plugins.context_engine.lcm import tools as lcm_tools
+    content = _KEY + " " + _filler(3 * _M) + " NEEDLEWORD " + _filler(200)
+    hit = {"content": content, "snippet": "...text that is not in the row..."}
+    out = lcm_tools._masked_hit_snippet(hit, "NEEDLEWORD")
+    assert out is not None and "NEEDLEWORD" in out  # row holds a key: plain window around the term, as before
