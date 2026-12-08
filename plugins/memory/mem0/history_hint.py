@@ -77,13 +77,25 @@ def identifier_terms(query: str, exact_re: Pattern[str], max_terms: int = 6) -> 
     return out
 
 
+_SHA_RE = re.compile(r"^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}$", re.I)
+
+
+def lcm_query(term: str) -> str:
+    """The lcm_grep query for one identifier. The session store indexes whole tokens, so a short
+    SHA only finds the full commit hash as an FTS prefix query (`8f415da*`, measured on the Studio
+    store: the bare token returned 0 hits, the prefix form matched); everything else is quoted."""
+    if _SHA_RE.match(term):
+        return f"{term}*"
+    return f'"{term}"'
+
+
 def history_hint(terms: List[str]) -> str:
-    """The text of the `history_hint` key for these identifiers ("" when there are none)."""
+    """The text of the `history_hint` key for these identifiers (\"\" when there are none)."""
     if not terms:
         return ""
-    quoted = ", ".join(f'"{t}"' for t in terms)
+    queries = ", ".join(repr(lcm_query(t)) for t in terms)
     return (
-        f"Memory does not keep work identifiers. For exact session history about {quoted}, "
-        f"call lcm_grep with one identifier per call as a quoted query, e.g. "
-        f"lcm_grep(query='\"{terms[0]}\"', session_scope='all')."
+        f"Memory does not keep work identifiers. For exact session history, call lcm_grep "
+        f"once per identifier with these queries: {queries}, "
+        f"e.g. lcm_grep(query={lcm_query(terms[0])!r}, session_scope='all')."
     )

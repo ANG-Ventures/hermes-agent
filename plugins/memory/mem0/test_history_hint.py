@@ -78,6 +78,19 @@ def test_hint_text_names_terms_and_lcm_grep():
     assert '"1320"' in h and '"t_caf70ff0"' in h and "lcm_grep" in h and "session_scope='all'" in h
 
 
+@pytest.mark.parametrize("term,query", [
+    ("f40fcfb", "f40fcfb*"),                 # short SHA -> FTS prefix, finds the full hash
+    (FULL_SHA[:12], FULL_SHA[:12] + "*"),
+    ("1320", '"1320"'),                      # all digits: not a SHA, quoted
+    ("t_caf70ff0", '"t_caf70ff0"'),
+    ("192.168.1.208", '"192.168.1.208"'),
+])
+def test_lcm_query_prefix_for_shas(term, query):
+    # Prism 68cbbb95a852: a quoted short SHA never matches the stored full hash token.
+    assert history_hint.lcm_query(term) == query
+    assert repr(query) in history_hint.history_hint([term])
+
+
 # -- provider wiring ----------------------------------------------------------------------
 
 def _provider(enabled, mem0_rows=None):
