@@ -25,7 +25,23 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
     monkeypatch.setattr(kdp, "_logged_key", None)
-    return root
+    monkeypatch.setattr(kdp, "_page_inflight", False)
+    monkeypatch.setattr(kdp, "_page_last", None)
+    monkeypatch.setattr(kdp, "_page_thread", None)
+    yield root
+    _join_page()
+
+
+def _join_page():
+    if kdp._page_thread is not None:
+        kdp._page_thread.join(timeout=10)
+
+
+def _check(log, now):
+    """check() then wait for any page thread it started, so the send is observable."""
+    r = kdp.check(log, now=now)
+    _join_page()
+    return r
 
 
 @pytest.fixture
@@ -56,6 +72,22 @@ def test_corrupt_marker_still_pauses(home):
     assert st["by"] is None and isinstance(st["engaged_at"], float)
 
 
+def test_malformed_marker_banner_says_unreadable(home):
+    (home / "state").mkdir()
+    path = home / "state" / "kanban-dispatch-pause.json"
+    path.write_text("{not json", encoding="utf-8")
+    line = kdp.status_line()
+    assert "unreadable" in line and str(path) in line and "still holds" in line, line
+    assert "by ?" not in line and "no reason recorded" not in line
+    assert kdp.get_state()["unreadable"] is True
+    kdp.engage("r", "apollo")
+    assert kdp.get_state()["unreadable"] is False and "unreadable" not in kdp.status_line()
+
+
+def test_stale_after_is_24_hours():
+    assert kdp.STALE_AFTER_S == 24 * 3600
+
+
 def test_dispatch_pause_does_not_engage_the_estop(home):
     from agent import estop
 
@@ -76,23 +108,54 @@ def test_cron_tick_runs_while_dispatch_paused(home, monkeypatch):
 def test_stale_marker_pages_once_per_engagement(home, pages):
     log = logging.getLogger("t")
     kdp.engage("forgot", "apollo", now=1000.0)
-    assert kdp.check(log, now=1000.0 + kdp.STALE_AFTER_S - 1) is True
+    assert _check(log, now=1000.0 + kdp.STALE_AFTER_S - 1) is True
     assert pages == []
-    assert kdp.check(log, now=1000.0 + kdp.STALE_AFTER_S + 1) is True
-    assert kdp.check(log, now=1000.0 + kdp.STALE_AFTER_S + 600) is True
+    assert _check(log, now=1000.0 + kdp.STALE_AFTER_S + 1) is True
+    assert _check(log, now=1000.0 + kdp.STALE_AFTER_S + 2 * kdp.PAGE_RETRY_S) is True
     assert len(pages) == 1 and "forgot" in pages[0] and "dispatch-resume" in pages[0]
     kdp.engage("again", "apollo", now=5000.0)   # a new engagement re-arms the page
-    assert kdp.check(log, now=5000.0 + kdp.STALE_AFTER_S + 1) is True
+    assert _check(log, now=5000.0 + kdp.STALE_AFTER_S + 1) is True
     assert len(pages) == 2
 
 
-def test_failed_page_is_retried(home, monkeypatch):
+def test_failed_page_backs_off_then_retries(home, monkeypatch):
     sent = []
     monkeypatch.setattr(kdp, "_page", lambda body: sent.append(body) and False)
     kdp.engage("forgot", "apollo", now=0.0)
-    kdp.check(logging.getLogger("t"), now=kdp.STALE_AFTER_S + 1)
-    kdp.check(logging.getLogger("t"), now=kdp.STALE_AFTER_S + 2)
-    assert len(sent) == 2, "the latch is written only after a send went out"
+    log = logging.getLogger("t")
+    _check(log, now=kdp.STALE_AFTER_S + 1)
+    _check(log, now=kdp.STALE_AFTER_S + 60)
+    assert len(sent) == 1, "a failed page is not re-sent every tick"
+    _check(log, now=kdp.STALE_AFTER_S + 1 + kdp.PAGE_RETRY_S)
+    assert len(sent) == 2, "the latch is written only after a send went out, so it retries after the backoff"
+
+
+def test_stale_page_never_blocks_the_gate(home, monkeypatch):
+    """The gate runs on the gateway event loop: a slow or hung pager must not stall it."""
+    import threading
+    import time
+
+    from gateway.kanban_watchers_common import _kanban_dispatch_allowed
+
+    release = threading.Event()
+    sent = []
+
+    def _slow_failing_page(body):
+        sent.append(body)
+        release.wait(2.0)
+        return False
+
+    monkeypatch.setattr(kdp, "_page", _slow_failing_page)
+    kdp.engage("forgot", "apollo", now=time.time() - kdp.STALE_AFTER_S - 60)
+    try:
+        for _ in range(2):
+            t0 = time.monotonic()
+            assert _kanban_dispatch_allowed() is False
+            assert time.monotonic() - t0 < 0.2
+    finally:
+        release.set()
+    _join_page()
+    assert len(sent) == 1, "one send in flight at a time"
 
 
 ROOT = Path(__file__).resolve().parents[2]

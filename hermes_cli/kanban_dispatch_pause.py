@@ -11,7 +11,9 @@ unpinned card elsewhere; this holds the whole board.
 
 The marker body is JSON ``{"by", "reason", "engaged_at"}`` (epoch seconds). A corrupt or empty marker still pauses
 (fail safe, e.g. ``touch``); its age then comes from the file mtime. A marker older than ``STALE_AFTER_S`` pages
-#alerts ONCE per engagement (a forgotten pause), latched in ``kanban-dispatch-pause.paged``.
+#alerts ONCE per engagement (a forgotten pause), latched in ``kanban-dispatch-pause.paged``. The page is sent from a
+daemon thread, never on the caller's thread: ``check()`` runs on the gateway event loop, so it must cost a stat. A
+failed send is retried at most once per ``PAGE_RETRY_S``.
 
 Path root is ``kanban_home()`` (the fleet root, never a profile home), the same root the board lives under.
 """
@@ -29,11 +31,15 @@ from typing import Optional
 MARKER_NAME = "kanban-dispatch-pause.json"
 LATCH_NAME = "kanban-dispatch-pause.paged"
 STALE_AFTER_S = 24 * 3600
+PAGE_RETRY_S = 600
 RESUME_CMD = "hermes kanban dispatch-resume"
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _logged_key: Optional[str] = None
+_page_inflight = False
+_page_last: Optional[tuple] = None          # (engagement key, check time) of the last send started
+_page_thread: Optional[threading.Thread] = None
 
 
 def marker_path() -> Path:
@@ -57,21 +63,22 @@ def is_paused() -> bool:
 
 
 def get_state() -> Optional[dict]:
-    """``{"by", "reason", "engaged_at"}`` or None when not paused. A corrupt body reports by/reason None and the
-    file mtime as engaged_at."""
+    """``{"by", "reason", "engaged_at", "unreadable"}`` or None when not paused. A corrupt body reports by/reason
+    None, the file mtime as engaged_at and unreadable True."""
     path = marker_path()
     try:
         st = path.stat()
     except FileNotFoundError:
         return None
     except OSError:
-        return {"by": None, "reason": None, "engaged_at": None}
-    state = {"by": None, "reason": None, "engaged_at": st.st_mtime}
+        return {"by": None, "reason": None, "engaged_at": None, "unreadable": True}
+    state = {"by": None, "reason": None, "engaged_at": st.st_mtime, "unreadable": True}
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return state
     if isinstance(raw, dict):
+        state["unreadable"] = False
         state["by"] = raw.get("by") or None
         state["reason"] = raw.get("reason") or None
         at = raw.get("engaged_at")
@@ -120,10 +127,13 @@ def status_line(now: Optional[float] = None) -> Optional[str]:
     t = time.time() if now is None else float(now)
     at = state.get("engaged_at")
     age = f" {_age_text(t - at)} ago" if isinstance(at, float) else ""
+    tail = (f": no new card is placed; running workers, cron and gateway turns continue. "
+            f"`{RESUME_CMD}` to lift")
+    if state.get("unreadable"):
+        return f"⏸️  KANBAN DISPATCH PAUSED{age} (marker unreadable: {marker_path()}; it still holds){tail}"
     by = state.get("by") or "?"
     reason = state.get("reason") or "no reason recorded"
-    return (f"⏸️  KANBAN DISPATCH PAUSED by {by}{age} ({reason}): no new card is placed; running workers, cron and "
-            f"gateway turns continue. `{RESUME_CMD}` to lift")
+    return f"⏸️  KANBAN DISPATCH PAUSED by {by}{age} ({reason}){tail}"
 
 
 def _page(body: str) -> bool:
@@ -134,8 +144,25 @@ def _page(body: str) -> bool:
     return bool(send(body))
 
 
+def _send_stale_page(body: str, latch: Path, key: str) -> None:
+    """Thread body: send, latch only on success, always clear the in-flight flag."""
+    global _page_inflight
+    try:
+        if _page(body):
+            latch.write_text(key + "\n", encoding="utf-8")
+    except Exception:
+        _log.warning("kanban dispatch-pause: stale page failed", exc_info=True)
+    finally:
+        with _lock:
+            _page_inflight = False
+
+
 def _note_stale(state: dict, now: float) -> None:
-    """ONE #alerts page per engagement once the marker is older than STALE_AFTER_S; latched after the send."""
+    """ONE #alerts page per engagement once the marker is older than STALE_AFTER_S; latched after the send.
+
+    Never blocks: the send runs on a daemon thread (one at a time), and a failed send is retried at most once per
+    PAGE_RETRY_S for the same engagement."""
+    global _page_inflight, _page_last, _page_thread
     at = state.get("engaged_at")
     if not isinstance(at, float) or now - at < STALE_AFTER_S:
         return
@@ -149,11 +176,22 @@ def _note_stale(state: dict, now: float) -> None:
     body = (f"⏸️ kanban dispatch has been paused {_age_text(now - at)} (by {state.get('by') or '?'}: "
             f"{state.get('reason') or 'no reason recorded'}). No new card is placed until `{RESUME_CMD}`. "
             f"Marker: {marker_path()}")
+    with _lock:
+        if _page_inflight:
+            return
+        if _page_last is not None and _page_last[0] == key and now - _page_last[1] < PAGE_RETRY_S:
+            return
+        _page_inflight = True
+        _page_last = (key, now)
     try:
-        if _page(body):
-            latch.write_text(key + "\n", encoding="utf-8")
+        thread = threading.Thread(target=_send_stale_page, args=(body, latch, key), daemon=True,
+                                  name="kanban-dispatch-pause-page")
+        thread.start()
+        _page_thread = thread
     except Exception:
-        _log.warning("kanban dispatch-pause: stale page failed", exc_info=True)
+        with _lock:
+            _page_inflight = False
+        _log.warning("kanban dispatch-pause: could not start the stale page thread", exc_info=True)
 
 
 def check(logger: logging.Logger, now: Optional[float] = None) -> bool:
