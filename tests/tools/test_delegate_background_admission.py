@@ -246,3 +246,33 @@ def test_background_completion_carries_output_schema_failure(monkeypatch):
     assert "schema error: $: expected object" in text
     assert "Final answer does not satisfy the declared output_schema" in text
     assert "--- ⚠ TASK 1/1" in text
+
+
+def test_schema_diagnostics_are_bounded():
+    """Prism a3078664a189 / f51910001a50: a jsonschema message can quote the whole rejected value; the block keeps the
+    failure marker and the first errors, each capped, and counts the rest."""
+    from tools.process_registry_notifications import _schema_lines
+
+    huge = "$: " + "x" * 200_000 + " is not of type 'object'"
+    lines = _schema_lines({"schema_valid": False, "schema_retries": 1,
+                           "schema_errors": [huge] + [f"$.f{i}: bad" for i in range(40)], "schema_note": "n" * 50_000})
+    text = "\n".join(lines)
+    assert lines[0].startswith("OUTPUT_SCHEMA NOT SATISFIED (after 1 retry)")
+    assert "schema error: $: xxx" in text
+    assert "schema error: $.f0: bad" in text
+    assert "more schema error(s) omitted" in text
+    assert len(text) < 3_000, len(text)
+
+
+def test_single_event_completion_carries_output_schema_failure():
+    """S1 gap (t_d2f74bed): a recovery-built single-goal event (is_batch False, no results list) renders the schema
+    outcome too, not the raw answer as if it satisfied the schema."""
+    from tools.process_registry_notifications import _format_async_delegation
+
+    text = _format_async_delegation({"delegation_id": "d-1", "goal": "investigate X", "status": "completed",
+                                     "summary": "not json at all", "schema_valid": False,
+                                     "schema_errors": ["$: expected object"]})
+    assert "[ASYNC DELEGATION COMPLETE" in text
+    assert "OUTPUT_SCHEMA NOT SATISFIED" in text, text
+    assert "schema error: $: expected object" in text
+    assert text.index("OUTPUT_SCHEMA NOT SATISFIED") < text.index("not json at all")

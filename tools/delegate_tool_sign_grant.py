@@ -38,6 +38,10 @@ def carries_sign_grant(args: Any) -> bool:
     if args.get("sign_grant"):
         return True
     tasks = args.get("tasks")
+    if isinstance(tasks, str):  # the model dispatcher sees a JSON-string array before delegate_task decodes it
+        from tools.delegate_tool_tasks import _recover_tasks_from_json_string
+
+        tasks = _recover_tasks_from_json_string(tasks)[0]
     return isinstance(tasks, list) and any(isinstance(t, dict) and t.get("sign_grant") for t in tasks)
 
 
