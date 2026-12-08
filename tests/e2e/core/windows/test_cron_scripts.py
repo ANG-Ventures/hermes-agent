@@ -54,12 +54,15 @@ def _native_process_path() -> str:
 
 
 def _run_script_job(home: WinHome, script: str, env_extra: dict[str, str] | None = None) -> tuple[dict, str]:
+    import time as _probe_t; _t0 = _probe_t.monotonic()  # PROBE t_e48a44b2 (removed before handback)
     created = hermes(home, "cron", "create", "1d", "--name", "win-script", "--script", script,
                      "--no-agent", "--deliver", "local", cwd=home.profile, env_extra=env_extra)
     match = _JOB_ID.search(created.stdout)
     assert created.returncode == 0 and match, created.tail()
     job_id = match.group(1)
+    _t1 = _probe_t.monotonic()
     ran = hermes(home, "cron", "run", job_id, cwd=home.profile, env_extra=env_extra)
+    print(f"PROBE t_e48a44b2 create={_t1 - _t0:.1f}s run={_probe_t.monotonic() - _t1:.1f}s")
     assert ran.returncode == 0 and "Ran now:" in ran.stdout, f"job did not run synchronously:\n{ran.tail()}"
     # Runtime fields (last_status, last_error) live in cron/runtime_state.db since t_94e91559;
     # jobs.json is a coalesced mirror a short-lived `cron run` exits before flushing.
@@ -74,6 +77,7 @@ def _run_script_job(home: WinHome, script: str, env_extra: dict[str, str] | None
     "Get-CimInstance gateway-scan timeouts, no wmic), `cron run` 4s",
 )
 def test_python_script_job_delivers_stdout(tmp_path: Path) -> None:
+    import time as _probe_t; _tb = _probe_t.monotonic()  # PROBE t_e48a44b2
     marker = nonce("PYJOB")
     home = make_home(tmp_path, "http://127.0.0.1:9/v1")  # no-agent: the model is never called
     scripts = home.hermes_home / "scripts"
@@ -82,6 +86,7 @@ def test_python_script_job_delivers_stdout(tmp_path: Path) -> None:
     job, output = _run_script_job(home, "report.py")
     assert job["last_status"] == "ok", f"python script job failed: {job.get('last_error')}\n{output}"
     assert f"{marker} win32" in output, f"script stdout not delivered:\n{output}"
+    print(f"PROBE t_e48a44b2 body={_probe_t.monotonic() - _tb:.1f}s")
 
 
 def test_sh_script_job_runs_under_git_bash(tmp_path: Path) -> None:
