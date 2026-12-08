@@ -59,8 +59,12 @@ def _xai_mirror_expired(holder: Any, tokens: Any) -> bool:
 
 def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Return usable xAI OAuth state from provider state or credential pool."""
-    from hermes_cli.auth import _load_provider_state
-    state = _load_provider_state(auth_store, "xai-oauth")
+    from hermes_cli.auth import _load_provider_state, _provider_state_in
+    # Select from THIS store only (singleton, then pool): _load_provider_state's root fallback must not answer for a
+    # profile with its own usable pool row. Root is the caller's second pass. Root state still lends metadata
+    # (discovery, redirect_uri, auth_mode) to a pool row, as before.
+    meta = _load_provider_state(auth_store, "xai-oauth")
+    state = _provider_state_in(auth_store, "xai-oauth")
     if _xai_oauth_state_has_usable_tokens(state):
         return state
 
@@ -72,7 +76,7 @@ def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str
         mirrored = _xai_mirror_access_only(entry, entry)
         if not access_token or not (refresh_token or mirrored):
             continue
-        merged = dict(state or {})
+        merged = dict(meta or {})
         merged.pop(_XAI_MIRROR_MARK, None)
         if mirrored:
             merged[_XAI_MIRROR_MARK] = True
@@ -109,7 +113,8 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
     from_global_root = False
     if not _xai_oauth_state_has_usable_tokens(state):
         global_state = _xai_oauth_state_from_store(_load_global_auth_store())
-        if _xai_oauth_state_has_usable_tokens(global_state):
+        # A profile with no state at all reports root's (unusable) state, so its error code is root's, as before.
+        if _xai_oauth_state_has_usable_tokens(global_state) or (state is None and global_state is not None):
             state, from_global_root = global_state, True
     if not state:
         raise _xai_err(

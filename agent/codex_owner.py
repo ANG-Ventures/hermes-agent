@@ -52,6 +52,18 @@ def _tokens(store):
     return store.get("providers", {}).get(PROVIDER, {}).get("tokens", {})
 
 
+def _is_singleton_row(store, row):
+    """The row IS the store's singleton (the one load() binds to providers.openai-codex.tokens), not merely a row
+    labelled device_code: a pool-only device_code row has no singleton behind it."""
+    tokens = _tokens(store)
+    return (
+        row.source == "device_code"
+        and bool(tokens.get("access_token"))
+        and "device_code" not in store.get("suppressed_sources", {}).get(PROVIDER, [])
+        and tokens.get("access_token") == row.access_token
+    )
+
+
 def resolve_owner():
     local = auth._auth_file_path()
     store = auth._load_auth_store(local)
@@ -388,7 +400,7 @@ def refresh(pool, entry, force):
             # resolver to the raw pool fallback, which would hand out a row the owner just fenced.
             if not force and not auth._codex_access_token_is_expiring(current.access_token, 0):
                 return entry  # access-only and still valid: serve it to exp, the keeper re-mirrors it
-            code = "codex_auth_missing_refresh_token" if current.source == "device_code" else "codex_access_only_no_refresh"
+            code = "codex_auth_missing_refresh_token" if _is_singleton_row(store, current) else "codex_access_only_no_refresh"
             raise _error("Codex credential has no refresh token; authenticate at its owner.", code)
         receipt = _reserve(pool._auth_owner, current)  # durable BEFORE any POST
         try:

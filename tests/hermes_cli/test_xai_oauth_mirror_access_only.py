@@ -165,3 +165,26 @@ def test_root_grant_reached_past_an_expired_profile_mirror_rotates_in_root(tmp_p
     assert (root["access_token"], root["refresh_token"]) == (new_access, "root-rt-2")
     prof = json.loads(profile_path.read_text())["providers"]["xai-oauth"]
     assert prof["tokens"]["refresh_token"] == "" and prof["mirror_from_role"] is True
+
+
+def test_profile_pool_row_wins_over_a_root_mirror_singleton(tmp_path, monkeypatch):
+    """Prism d7b724f8ad19: the first pass reads the PROFILE store only. Root's marked access-only singleton (account A)
+    must not answer for a profile that has its own usable pool row (account B)."""
+    from hermes_cli import auth
+
+    profile_path = tmp_path / "profiles" / "work" / "auth.json"
+    root_path = tmp_path / "root" / "auth.json"
+    monkeypatch.setattr(auth, "_auth_file_path", lambda: profile_path)
+    monkeypatch.setattr(auth, "_global_auth_file_path", lambda: root_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "not-the-root"))
+    profile_path.parent.mkdir(parents=True)
+    root_path.parent.mkdir(parents=True)
+    endpoint = {"token_endpoint": "https://auth.x.ai/oauth2/token"}
+    at_a, at_b = _jwt(6 * 3600), _jwt(5 * 3600)
+    root_path.write_text(json.dumps({"version": 1, "providers": {"xai-oauth": {
+        "auth_mode": "oauth_device_code", "mirror_from_role": True, "discovery": endpoint,
+        "tokens": {"access_token": at_a, "refresh_token": ""}}}}))
+    profile_path.write_text(json.dumps({"version": 1, "providers": {}, "credential_pool": {"xai-oauth": [
+        {"id": "b", "source": "manual:device_code", "access_token": at_b, "refresh_token": "rt-b"}]}}))
+    monkeypatch.setattr(auth, "refresh_xai_oauth_pure", lambda *a, **k: pytest.fail("no refresh expected"))
+    assert resolve_xai_oauth_runtime_credentials()["api_key"] == at_b

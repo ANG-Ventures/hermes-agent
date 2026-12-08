@@ -74,3 +74,32 @@ def test_near_expiry_refresh_less_row_is_served_to_its_exp(stores, posts, monkey
     put(local, [near])
     assert auth.resolve_codex_runtime_credentials()["api_key"] == near["access_token"]
     assert posts == []
+
+
+def test_pool_only_device_code_row_does_not_reopen_the_raw_fallback(stores, posts, monkeypatch):  # noqa: F811
+    """Prism 671817f5fbd4: a pool row labelled device_code with no singleton behind it is not the singleton. Its
+    refusal must not be codex_auth_missing_refresh_token, or the resolver's raw pool fallback returns the fenced row."""
+    _, local = stores
+    monkeypatch.setattr(auth, "_probe_codex_quota_restored", lambda *a, **kw: False)
+    fenced = jwt_row("fenced", expired=True)
+    stale = dict(jwt_row("stale", expired=True, source="device_code"), refresh_token="")
+    put(local, [fenced, stale])   # no providers.openai-codex.tokens: the device_code row is pool-only
+    owner._reserve(local, owner.load()._entries[0])
+    for _ in range(2):
+        with pytest.raises(auth.AuthError) as e:
+            auth.resolve_codex_runtime_credentials()
+        assert e.value.code != "codex_auth_missing_refresh_token"
+    assert posts == []
+
+
+def test_the_real_singleton_row_keeps_the_recovery_code(stores, posts):  # noqa: F811
+    """The #68004 recovery verdict stays on the row bound to providers.openai-codex.tokens."""
+    _, local = stores
+    single = dict(jwt_row("single", expired=True, source="device_code"), refresh_token="")
+    put(local, [single], providers={P: {"tokens": {"access_token": single["access_token"], "refresh_token": ""}}})
+    pool = owner.load()
+    entry = next(e for e in pool._entries if e.source == "device_code")
+    with pytest.raises(auth.AuthError) as e:
+        owner.refresh(pool, entry, True)
+    assert e.value.code == "codex_auth_missing_refresh_token"
+    assert posts == []
