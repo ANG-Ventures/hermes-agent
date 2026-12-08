@@ -28,6 +28,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(kdp, "_page_inflight", False)
     monkeypatch.setattr(kdp, "_page_last", None)
     monkeypatch.setattr(kdp, "_page_thread", None)
+    monkeypatch.setattr(kdp, "_paged_key", None)
     yield root
     _join_page()
 
@@ -200,7 +201,7 @@ def test_stat_error_holds(home, monkeypatch):
     def _denied(*_a, **_k):
         raise PermissionError(13, "denied")
 
-    monkeypatch.setattr(kdp.os, "stat", _denied)
+    monkeypatch.setattr(kdp.os, "lstat", _denied)   # is_paused uses lstat (a dangling link holds, t_46862975)
     assert kdp.is_paused() is True, "an unreadable marker must hold, not read as absent (3.14 Path.exists)"
     assert kdp.check(logging.getLogger("t")) is True
 
@@ -233,3 +234,134 @@ def test_delegated_child_cannot_pause_or_resume(home, monkeypatch, verb):
     rc = kcli.kanban_command(argparse.Namespace(kanban_action=verb, reason="x", by=None))
     assert rc != 0
     assert (home / "state" / "kanban-dispatch-pause.json").exists() is (verb == "dispatch-resume")
+
+
+# ---- t_46862975: hand-garbled markers and latches, and the two guards no test pinned ----
+
+def _gate():
+    from gateway.kanban_watchers_common import _kanban_dispatch_allowed
+    return _kanban_dispatch_allowed()
+
+
+def _write_marker(home, data: bytes):
+    (home / "state").mkdir(exist_ok=True)
+    path = home / "state" / "kanban-dispatch-pause.json"
+    path.write_bytes(data)
+    return path
+
+
+@pytest.mark.parametrize("body", [
+    b'{"by": "x", "reason": "r", "engaged_at": NaN}',
+    b'{"by": "x", "reason": "r", "engaged_at": Infinity}',
+    b'{"by": "x", "reason": "r", "engaged_at": -Infinity}',
+    b'{"by": "x", "reason": "r", "engaged_at": 1e400}',
+    b"[" * 200000,
+], ids=["nan", "inf", "-inf", "1e400", "deep-nesting"])
+def test_garbled_marker_holds_and_banner_says_unreadable(home, pages, body):
+    assert _cli(home, "--board", "default", "init").returncode == 0
+    _write_marker(home, body)
+    assert _gate() is False
+    line = kdp.status_line()
+    assert line is not None and "unreadable" in line, line
+    r = _cli(home, "--board", "default", "stats")
+    assert r.returncode == 0, r.stderr
+    assert "unreadable" in r.stdout.splitlines()[0], r.stdout
+
+
+def test_infinite_engaged_at_still_pages_by_mtime(home, pages):
+    path = _write_marker(home, b'{"engaged_at": Infinity}')
+    old = 1000.0
+    os.utime(path, (old, old))
+    assert _check(logging.getLogger("t"), now=old + kdp.STALE_AFTER_S + 1) is True
+    assert len(pages) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_fifo_marker_holds_without_blocking(home):
+    import threading
+
+    (home / "state").mkdir()
+    fifo = home / "state" / "kanban-dispatch-pause.json"
+    os.mkfifo(fifo)
+    out = []
+    t = threading.Thread(target=lambda: out.append(_gate()), daemon=True)
+    try:
+        t.start()
+        t.join(0.2)
+        assert not t.is_alive(), "the gate blocked on a FIFO marker"
+        assert out == [False]
+    finally:
+        if t.is_alive():   # release a blocked reader so the thread ends
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+            t.join(5)
+
+
+def test_dangling_symlink_marker_holds(home):
+    (home / "state").mkdir()
+    (home / "state" / "kanban-dispatch-pause.json").symlink_to(home / "state" / "nowhere")
+    assert _gate() is False
+    assert "unreadable" in kdp.status_line()
+
+
+def test_unwritable_latch_pages_once(home, pages):
+    kdp.engage("forgot", "apollo", now=0.0)
+    (home / "state" / "kanban-dispatch-pause.paged").mkdir()   # the latch can never be written
+    log = logging.getLogger("t")
+    for dt in (1, 15 * 60, 30 * 60):
+        assert _check(log, now=kdp.STALE_AFTER_S + dt) is True
+    assert len(pages) == 1, "a send that could not be latched is remembered for this process"
+
+
+def test_non_utf8_latch_reads_as_not_latched(home, pages):
+    import time
+
+    kdp.engage("forgot", "apollo", now=time.time() - kdp.STALE_AFTER_S - 60)
+    (home / "state" / "kanban-dispatch-pause.paged").write_bytes(b"\xff\xfe")
+    assert _gate() is False
+    _join_page()
+    assert len(pages) == 1
+
+
+def test_hung_pager_starts_one_send_past_the_backoff(home, monkeypatch):
+    import threading
+
+    release = threading.Event()
+    sent = []
+
+    def _hung(body):
+        sent.append(body)
+        release.wait(30)
+        return True
+
+    monkeypatch.setattr(kdp, "_page", _hung)
+    kdp.engage("forgot", "apollo", now=0.0)
+    log = logging.getLogger("t")
+    try:
+        for dt in (1, 605, 6000):
+            assert kdp.check(log, now=kdp.STALE_AFTER_S + dt) is True
+        names = [t.name for t in threading.enumerate() if t.name == "kanban-dispatch-pause-page"]
+        assert len(sent) == 1 and len(names) == 1, (sent, names)
+    finally:
+        release.set()
+
+
+def test_fleet_stop_closes_the_gate_without_a_marker(home, monkeypatch):
+    from agent import estop
+
+    assert _gate() is True
+    monkeypatch.setattr(estop, "check_paused", lambda *_a, **_k: True)
+    assert not kdp.marker_path().exists()
+    assert _gate() is False
+
+
+def test_check_returns_fast_with_a_slow_pager(home, monkeypatch):
+    import time
+
+    monkeypatch.setattr(kdp, "_page", lambda body: time.sleep(2) or True)
+    kdp.engage("forgot", "apollo", now=0.0)
+    t0 = time.monotonic()
+    assert kdp.check(logging.getLogger("t"), now=kdp.STALE_AFTER_S + 1) is True
+    assert time.monotonic() - t0 < 0.2
