@@ -360,6 +360,10 @@ def kanban_command(args: argparse.Namespace) -> int:
     if action == "locate":
         return _cmd_locate(args)
 
+    # Marker file only: a containment pause/resume must work while the board DB is broken.
+    if action in ("dispatch-pause", "dispatch-resume"):
+        return _HANDLERS[action](args)
+
     from hermes_cli import kanban_board_select as kbsel
 
     # S7 D2: the verb names its board, or the DB pin or its card id does; otherwise it is refused
@@ -602,7 +606,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -2899,6 +2903,30 @@ def _cmd_placement(args: argparse.Namespace) -> int:
     return 0 if not rep["errors"] else 1
 
 
+def _cmd_dispatch_pause(args: argparse.Namespace) -> int:
+    """``dispatch-pause --reason R [--by WHO]`` (t_86945556): hold every new placement on the next dispatcher tick."""
+    from hermes_cli import kanban_dispatch_pause as kdp
+    reason = (getattr(args, "reason", None) or "").strip()
+    if not reason:
+        return _err("dispatch-pause: --reason is required (who reads the board next needs the why)", 2)
+    by = (getattr(args, "by", None) or os.environ.get("USER") or "operator").strip()
+    already = kdp.is_paused()
+    path = kdp.engage(reason, by)
+    print(f"{'still paused, record replaced' if already else 'kanban dispatch paused'}: {path}")
+    print(kdp.status_line())
+    return 0
+
+
+def _cmd_dispatch_resume(args: argparse.Namespace) -> int:
+    """``dispatch-resume`` (t_86945556): remove the dispatch-pause marker; placement resumes on the next tick."""
+    from hermes_cli import kanban_dispatch_pause as kdp
+    if kdp.disengage():
+        print("kanban dispatch resumed: placement picks up on the next dispatcher tick")
+    else:
+        print(f"kanban dispatch is not paused (no marker at {kdp.marker_path()})")
+    return 0
+
+
 def _cmd_placement_holds(args: argparse.Namespace) -> int:
     """``placement-holds [--clear ID]`` (t_0c5a95ab): host manifests + pause_hold-labelled cards, live or stale."""
     from hermes_cli import kanban_pause_hold as kph
@@ -4668,8 +4696,14 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         stats = kb.board_stats(conn)
         stats["review_awaiting_human"] = kb.review_awaiting_human(conn)
+    from hermes_cli import kanban_dispatch_pause as _kdp
+    stats["dispatch_pause"] = _kdp.get_state()
     if _json_out(args, stats):
         return 0
+    _pause_line = _kdp.status_line()
+    if _pause_line:   # a paused board is never a silent one (t_86945556)
+        print(_pause_line)
+        print()
     # Print active lane overrides FIRST: when spawns are being re-routed
     # board-wide, that's the context for every number below it.
     lane_overrides = stats.get("lane_model_overrides") or []
@@ -5365,6 +5399,7 @@ _HANDLERS = {
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics, "allocation": _cmd_placement,
     "placement-holds": _cmd_placement_holds,
+    "dispatch-pause": _cmd_dispatch_pause, "dispatch-resume": _cmd_dispatch_resume,
     "link": _cmd_link, "rehome": _cmd_rehome, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
