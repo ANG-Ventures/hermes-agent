@@ -188,3 +188,102 @@ def test_profile_pool_row_wins_over_a_root_mirror_singleton(tmp_path, monkeypatc
         {"id": "b", "source": "manual:device_code", "access_token": at_b, "refresh_token": "rt-b"}]}}))
     monkeypatch.setattr(auth, "refresh_xai_oauth_pure", lambda *a, **k: pytest.fail("no refresh expected"))
     assert resolve_xai_oauth_runtime_credentials()["api_key"] == at_b
+
+
+# --- No mirror marker anywhere: selection must equal the merge base (e6b0e113) ------------------------------------
+
+_SINGLETON_KINDS = ("full", "unusable", "absent")
+_POOL_KINDS = ("full", "absent")
+
+
+def _no_marker_outcome(tmp_path, monkeypatch, ps, pp, rs, rp):
+    """Account label of the bearer (PS/PP/RS/RP = profile/root singleton/pool row) or the AuthError code.
+
+    A profile store and a root store, neither carrying ``mirror_from_role``. "unusable" = access token, no refresh."""
+    from hermes_cli import auth
+
+    profile_path = tmp_path / "profiles" / "work" / "auth.json"
+    root_path = tmp_path / "root" / "auth.json"
+    monkeypatch.setattr(auth, "_auth_file_path", lambda: profile_path)
+    monkeypatch.setattr(auth, "_global_auth_file_path", lambda: root_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "not-the-root"))
+    profile_path.parent.mkdir(parents=True)
+    root_path.parent.mkdir(parents=True)
+    endpoint = {"token_endpoint": "https://auth.x.ai/oauth2/token"}
+    labels = {}
+
+    def _store(prefix, singleton, pool):
+        store = {"version": 1, "providers": {}}
+        if singleton != "absent":
+            at = _jwt(6 * 3600) + prefix + "S"
+            labels[at] = prefix + "S"
+            store["providers"]["xai-oauth"] = {"auth_mode": "oauth_device_code", "discovery": endpoint, "tokens": {
+                "access_token": at, "refresh_token": f"rt-{prefix}S" if singleton == "full" else ""}}
+        if pool == "full":
+            at = _jwt(5 * 3600) + prefix + "P"
+            labels[at] = prefix + "P"
+            store["credential_pool"] = {"xai-oauth": [
+                {"id": prefix.lower(), "source": "manual:device_code", "access_token": at, "refresh_token": f"rt-{prefix}P"}]}
+        return store
+
+    profile_path.write_text(json.dumps(_store("P", ps, pp)))
+    root_path.write_text(json.dumps(_store("R", rs, rp)))
+    monkeypatch.setattr(auth, "refresh_xai_oauth_pure", lambda *a, **k: pytest.fail("no refresh expected"))
+    try:
+        return labels[resolve_xai_oauth_runtime_credentials()["api_key"]]
+    except AuthError as exc:
+        return exc.code
+
+
+# Captured from the merge base e6b0e113 by running _no_marker_outcome over every cell (handback has the command).
+_NO_MARKER_BASE = {
+    ('full', 'full', 'full', 'full'): 'PS',
+    ('full', 'full', 'full', 'absent'): 'PS',
+    ('full', 'full', 'unusable', 'full'): 'PS',
+    ('full', 'full', 'unusable', 'absent'): 'PS',
+    ('full', 'full', 'absent', 'full'): 'PS',
+    ('full', 'full', 'absent', 'absent'): 'PS',
+    ('full', 'absent', 'full', 'full'): 'PS',
+    ('full', 'absent', 'full', 'absent'): 'PS',
+    ('full', 'absent', 'unusable', 'full'): 'PS',
+    ('full', 'absent', 'unusable', 'absent'): 'PS',
+    ('full', 'absent', 'absent', 'full'): 'PS',
+    ('full', 'absent', 'absent', 'absent'): 'PS',
+    ('unusable', 'full', 'full', 'full'): 'PP',
+    ('unusable', 'full', 'full', 'absent'): 'PP',
+    ('unusable', 'full', 'unusable', 'full'): 'PP',
+    ('unusable', 'full', 'unusable', 'absent'): 'PP',
+    ('unusable', 'full', 'absent', 'full'): 'PP',
+    ('unusable', 'full', 'absent', 'absent'): 'PP',
+    ('unusable', 'absent', 'full', 'full'): 'RS',
+    ('unusable', 'absent', 'full', 'absent'): 'RS',
+    ('unusable', 'absent', 'unusable', 'full'): 'RP',
+    ('unusable', 'absent', 'unusable', 'absent'): 'xai_auth_missing_refresh_token',
+    ('unusable', 'absent', 'absent', 'full'): 'RP',
+    ('unusable', 'absent', 'absent', 'absent'): 'xai_auth_missing_refresh_token',
+    ('absent', 'full', 'full', 'full'): 'RS',
+    ('absent', 'full', 'full', 'absent'): 'RS',
+    ('absent', 'full', 'unusable', 'full'): 'PP',
+    ('absent', 'full', 'unusable', 'absent'): 'PP',
+    ('absent', 'full', 'absent', 'full'): 'PP',
+    ('absent', 'full', 'absent', 'absent'): 'PP',
+    ('absent', 'absent', 'full', 'full'): 'RS',
+    ('absent', 'absent', 'full', 'absent'): 'RS',
+    ('absent', 'absent', 'unusable', 'full'): 'RP',
+    ('absent', 'absent', 'unusable', 'absent'): 'xai_auth_missing_refresh_token',
+    ('absent', 'absent', 'absent', 'full'): 'RP',
+    ('absent', 'absent', 'absent', 'absent'): 'xai_auth_missing',
+}
+
+
+def test_root_full_singleton_beats_profile_pool_row_with_no_marker(tmp_path, monkeypatch):
+    """Apollo 21:50 12-07: root full singleton (A) + profile pool row (B), no marker anywhere -> A, as on the base."""
+    assert _no_marker_outcome(tmp_path, monkeypatch, "absent", "full", "full", "absent") == "RS"
+
+
+@pytest.mark.parametrize("ps", _SINGLETON_KINDS)
+@pytest.mark.parametrize("pp", _POOL_KINDS)
+@pytest.mark.parametrize("rs", _SINGLETON_KINDS)
+@pytest.mark.parametrize("rp", _POOL_KINDS)
+def test_no_marker_selection_matches_merge_base(tmp_path, monkeypatch, ps, pp, rs, rp):
+    assert _no_marker_outcome(tmp_path, monkeypatch, ps, pp, rs, rp) == _NO_MARKER_BASE[(ps, pp, rs, rp)]

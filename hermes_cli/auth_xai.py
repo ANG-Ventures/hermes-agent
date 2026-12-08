@@ -60,11 +60,14 @@ def _xai_mirror_expired(holder: Any, tokens: Any) -> bool:
 def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Return usable xAI OAuth state from provider state or credential pool."""
     from hermes_cli.auth import _load_provider_state, _provider_state_in
-    # Select from THIS store only (singleton, then pool): _load_provider_state's root fallback must not answer for a
-    # profile with its own usable pool row. Root is the caller's second pass. Root state still lends metadata
-    # (discovery, redirect_uri, auth_mode) to a pool row, as before.
+    # A role-mirrored root state (marked) must not answer for a profile with its own usable pool row: then select from
+    # THIS store only (singleton, then pool) and leave root to the caller's second pass. With no mark, root's state
+    # answers first exactly as before. Either way root state still lends metadata (discovery, redirect_uri,
+    # auth_mode) to a pool row.
     meta = _load_provider_state(auth_store, "xai-oauth")
     state = _provider_state_in(auth_store, "xai-oauth")
+    if state is None and not (isinstance(meta, dict) and meta.get(_XAI_MIRROR_MARK) is True):
+        state = meta
     if _xai_oauth_state_has_usable_tokens(state):
         return state
 
