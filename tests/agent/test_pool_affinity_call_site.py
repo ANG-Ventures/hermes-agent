@@ -238,7 +238,6 @@ def test_pinned_relay_face_lane_src_survives_per_attempt_stamp(live_relays):
     _APX,                                                    # direct seat proxy
     ("anthropic", "https://api.anthropic.com"),              # vendor
     ("openrouter", "https://openrouter.ai/api/v1"),          # non-Claude
-    ("claude-dslx-3", "http://127.0.0.1:18816/v1"),          # other relay (dlr), not affinity
 ])
 def test_non_affinity_endpoint_carries_none(live_relays, provider, url):
     agent = _pinned(provider, url)
@@ -301,3 +300,160 @@ def test_switch_off_relay_to_chat_completions_drops_headers(live_relays, provide
     cch.stamp_correlation_headers(agent, kw)
     if not rh._LANE_SRC_PROVIDER_RE.fullmatch(provider):  # apx-N stamps its own (pre-existing)
         assert _LANE_SRC not in kw["extra_headers"]
+
+
+# ── d-family and b-tui relay lanes (t_b86e96e1) ──────────────────────────────
+#
+# dlr (claude-dtlr / claude-dtlrf, pinned claude-dtlx-N, :18816) and the bpr relay's tui
+# face (claude-btpr, :18811) speak the OpenAI wire. They get x-hermes-lane +
+# x-hermes-lane-src by the same relay-origin rule, but never x-hermes-session: on that
+# wire the session is the body ``user`` key (hermes-sess:<sid>), which the bridge keys
+# its CLI session on. claude-bpr keeps its own opt-in bridge lane (stamp_bridge_lane).
+# URLs are what the Studio's live PROVIDER_REGISTRY resolved on 2026-12-08.
+
+_DL_URLS = {
+    **_LIVE_URLS,
+    "claude-dtlr": "http://127.0.0.1:18816/v1",
+    "claude-dtlrs": "http://127.0.0.1:18816/v1",
+    "claude-dtlrf": "http://127.0.0.1:18816/face/claude-dtlrf/v1",
+    "claude-btpr": "http://127.0.0.1:18811/v1",
+    "claude-bpr-tui": "http://127.0.0.1:18811/v1",
+    "claude-bpr": "http://127.0.0.1:18811/v1",
+}
+_LANE_ONLY = [
+    ("claude-dtlr", "http://127.0.0.1:18816/v1"),
+    ("claude-dtlrf", "http://127.0.0.1:18816/face/claude-dtlrf/v1"),
+    ("claude-dtlx-3", "http://127.0.0.1:18816/v1"),               # pinned dlr face
+    ("claude-btpr", "http://127.0.0.1:18811/v1"),
+    ("claude-btpx-3", "http://127.0.0.1:18816/v1"),               # seat pin on a host's dlr relay
+    ("claude-dslx-3", "http://127.0.0.1:18816/v1"),
+]
+
+
+@pytest.fixture
+def dl_relays(monkeypatch):
+    monkeypatch.setattr(rh, "_provider_base_url", _DL_URLS.get)
+    rh.reset_affinity_relay_origins()
+    yield
+    rh.reset_affinity_relay_origins()
+
+
+def _openai_agent(provider, url, *, platform="discord", delegate_depth=0, sid="20261208_010000_dlsid"):
+    from types import SimpleNamespace
+    return SimpleNamespace(provider=provider, requested_provider=provider, api_mode="chat_completions",
+                           base_url=url, _anthropic_base_url=None, session_id=sid,
+                           platform=platform, _delegate_depth=delegate_depth)
+
+
+def _openai_wire(agent):
+    """The built kwargs (pool merge) then the per-attempt stamp, as interruptible_api_call runs them."""
+    kw = cch._merge_pool_affinity_headers(agent, {"extra_headers": {"x-hermes-accepts": "error-class-v2"}})
+    cch.stamp_correlation_headers(agent, kw)
+    return kw["extra_headers"]
+
+
+@pytest.mark.parametrize("provider,url", _LANE_ONLY)
+def test_d_and_btui_lanes_carry_lane_not_session(dl_relays, provider, url):
+    eh = _openai_wire(_openai_agent(provider, url))
+    assert eh.get(_LANE) == "interactive", f"{provider}: {eh}"
+    assert eh.get(_LANE_SRC) == "platform=discord;delegate_depth=0;aux_task=-", f"{provider}: {eh}"
+    assert _SESSION not in eh, f"{provider}: the OpenAI wire carries the session in body `user`"
+    assert eh["x-hermes-accepts"] == "error-class-v2"             # built headers survive
+
+
+@pytest.mark.parametrize("provider,url", _LANE_ONLY)
+def test_d_and_btui_background_calls_read_background(dl_relays, provider, url):
+    sub = _openai_agent(provider, url, delegate_depth=1)
+    assert _openai_wire(sub).get(_LANE) == "background"
+    assert _openai_wire(sub).get(_LANE_SRC) == "platform=discord;delegate_depth=1;aux_task=-"
+    aux = rh._pool_affinity_headers(_openai_agent(provider, url, platform="cron"), aux_task="compression")
+    assert aux == {_LANE: "background", _LANE_SRC: "platform=cron;delegate_depth=0;aux_task=compression"}
+
+
+@pytest.mark.parametrize("provider,url", [
+    ("claude-btpx-3", "http://100.110.132.0:3556/v1"),            # tui pin on its own box bridge
+    ("claude-apx-3", "http://100.110.132.0:18801/v1"),            # direct seat proxy
+    ("openrouter", "https://openrouter.ai/api/v1"),               # vendor
+])
+def test_d_and_btui_rule_never_reaches_a_direct_box_or_vendor(dl_relays, provider, url):
+    agent = _openai_agent(provider, url)
+    assert rh._pool_affinity_headers(agent) == {}
+    eh = _openai_wire(agent)
+    assert _LANE not in eh and _SESSION not in eh, f"{provider} @ {url}: {eh}"
+    # apx-N keeps the lane-src the S7 per-attempt stamp already gave it; nothing else does.
+    assert (_LANE_SRC in eh) == bool(rh._LANE_SRC_PROVIDER_RE.fullmatch(provider)), eh
+
+
+def test_bpr_and_direct_bpx_keep_todays_headers(dl_relays):
+    # claude-bpr shares :18811 with claude-btpr but its lane is the opt-in bridge lane;
+    # bpr and the direct bpx-N box keep only the lane-src the S7 stamp gave them.
+    for provider, url in (("claude-bpr", "http://127.0.0.1:18811/v1"),
+                          ("claude-bpx-3", "http://100.110.132.0:3556/v1")):
+        agent = _openai_agent(provider, url)
+        assert rh._pool_affinity_headers(agent) == {}, provider
+        eh = _openai_wire(agent)
+        assert _LANE not in eh and _SESSION not in eh, f"{provider}: {eh}"
+        assert eh.get(_LANE_SRC) == "platform=discord;delegate_depth=0;aux_task=-"
+
+
+@pytest.mark.parametrize("from_provider,url", [("claude-dtlx-3", "http://127.0.0.1:18816/v1"),
+                                                ("claude-btpr", "http://127.0.0.1:18811/v1")])
+@pytest.mark.parametrize("to_provider,to_url", [("openrouter", "https://openrouter.ai/api/v1"),
+                                                ("claude-bpx-3", "http://100.110.132.0:3556/v1")])
+def test_d_and_btui_switch_off_relay_drops_lane(dl_relays, from_provider, url, to_provider, to_url):
+    # #750 stale-URL case on the OpenAI wire: the switch replaces provider + base_url.
+    agent = _openai_agent(from_provider, url)
+    assert _openai_wire(agent).get(_LANE) == "interactive"
+    agent.provider = agent.requested_provider = to_provider
+    agent.base_url = to_url
+    assert rh._pool_affinity_headers(agent) == {}
+    kw = {"extra_headers": {_LANE_SRC: "stale"}}
+    cch.stamp_correlation_headers(agent, kw)
+    if to_provider == "openrouter":
+        assert _LANE_SRC not in kw["extra_headers"]
+    else:                                          # bpx-N stamps its own (pre-existing)
+        assert kw["extra_headers"][_LANE_SRC] == "platform=discord;delegate_depth=0;aux_task=-"
+
+
+@pytest.mark.parametrize("from_provider,url", [("claude-dtlx-3", "http://127.0.0.1:18816/v1"),
+                                                ("claude-btpr", "http://127.0.0.1:18811/v1")])
+def test_d_and_btui_switch_to_anthropic_wire_ignores_stale_base_url(dl_relays, from_provider, url):
+    # Same case on the Anthropic wire: base_url still names the old relay, the active
+    # destination is _anthropic_base_url.
+    agent = _openai_agent(from_provider, url)
+    agent.provider = agent.requested_provider = "anthropic"
+    agent.api_mode, agent._anthropic_base_url = "anthropic_messages", "https://api.anthropic.com"
+    assert agent.base_url == url
+    assert rh._pool_affinity_headers(agent) == {}
+    kw = {"extra_headers": {_LANE_SRC: "stale"}}
+    cch.stamp_correlation_headers(agent, kw)
+    assert _LANE_SRC not in kw["extra_headers"]
+
+
+def test_a_family_bytes_unchanged_with_d_rule(dl_relays):
+    for provider, url in (("claude-apr", _LIVE_URLS["claude-apr"]), ("claude-alr", _LIVE_URLS["claude-alr"]),
+                          _ALX):
+        h = _headers(_pinned(provider, url, session_id="sid_a"))
+        assert {k: h.get(k) for k in _ALL} == {
+            _SESSION: "sid_a", _LANE: "interactive",
+            _LANE_SRC: "platform=discord;delegate_depth=0;aux_task=-"}, provider
+    # alr on the OpenAI wire keeps the session too (t_814ad411), unchanged.
+    eh = _openai_wire(_openai_agent("claude-alr", "http://127.0.0.1:18818/v1"))
+    assert eh.get(_SESSION) == "20261208_010000_dlsid"
+
+
+def test_dtlr_built_request_on_the_openai_wire_carries_lane(dl_relays, monkeypatch):
+    # The real chat_completions call site (profile path), then the per-attempt stamp.
+    import providers
+    from providers.base import ProviderProfile
+
+    monkeypatch.setattr(providers, "get_provider_profile", lambda name: ProviderProfile(name=name))
+    agent = _agent(provider="claude-dtlx-3", session_id="20261208_020000_wire")
+    agent.api_mode, agent.base_url = "chat_completions", "http://127.0.0.1:18816/v1"
+    agent._anthropic_base_url = None
+    kw = agent._build_api_kwargs(list(_MSGS))
+    cch.stamp_correlation_headers(agent, kw)
+    eh = kw.get("extra_headers") or {}
+    assert eh.get(_LANE) == "interactive", eh
+    assert eh.get(_LANE_SRC) == "platform=discord;delegate_depth=0;aux_task=-", eh
+    assert _SESSION not in eh, eh
