@@ -399,6 +399,17 @@ class BaseEnvironment(ABC):
         base = self._snapshot_path[:-3] if self._snapshot_path.endswith(".sh") else self._snapshot_path
         return f"{base}-{hashlib.sha256(key.encode()).hexdigest()[:12]}.sh"
 
+    def release_shell_scope(self, key: str | None) -> str | None:
+        """Forget delegated child *key*'s snapshot once its run ended, so the cleanup list stays bounded by the
+        live children instead of growing by one per child for the life of the environment. Returns the
+        forgotten path (subclasses that own the file delete it), or None when *key* had none."""
+        snap = self._scoped_snapshot_path(key) if key else None
+        paths = self.__dict__.get("_scoped_snapshot_paths")
+        if snap is None or not paths or snap not in paths:
+            return None
+        paths.discard(snap)
+        return snap
+
     def _active_snapshot_path(self) -> str:
         """Snapshot the next command will source, as ``_wrap_command`` picks it: the active
         :func:`shell_scope`'s own file, else (first command, not seeded yet) the seed scope's, else

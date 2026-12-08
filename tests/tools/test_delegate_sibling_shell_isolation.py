@@ -143,6 +143,41 @@ def test_cleanup_removes_child_snapshots():
     assert not os.path.exists(child_snap) and not os.path.exists(env._snapshot_path)
 
 
+def test_ended_children_are_pruned_so_the_cleanup_list_stays_bounded():
+    """t_c14301d5: one entry per child, never pruned, left a long-lived env unlinking ~1.5k files at shutdown."""
+    for i in range(20):
+        child = f"child-{i}"
+        _spawn_child(child)
+        _run(child, f"export N={i}")
+        (env,) = tt._active_environments.values()
+        snap = env._scoped_snapshot_path(child)
+        assert os.path.exists(snap)
+        tt.release_delegate_shell_scope(child)  # what _release_child_handles does when the child's run ends
+        assert not os.path.exists(snap)
+        assert len(env.__dict__.get("_scoped_snapshot_paths", ())) == 0
+    assert os.path.exists(env._snapshot_path)  # the parent's own shell is untouched
+    _spawn_child("live")
+    _run("live", "true")
+    tt.release_delegate_shell_scope("child-0")  # an already-released or unknown key is a no-op
+    tt.release_delegate_shell_scope(PARENT)  # the parent has no scope of its own
+    assert env._scoped_snapshot_paths == {env._scoped_snapshot_path("live")}
+
+
+def test_release_child_handles_releases_the_childs_shell_scope():
+    """The delegate teardown hook every path (normal end and late completion) goes through."""
+    from types import SimpleNamespace
+
+    from tools.delegate_tool import _release_child_handles
+
+    _spawn_child("child-a")
+    _run("child-a", "export X=1")
+    (env,) = tt._active_environments.values()
+    snap = env._scoped_snapshot_path("child-a")
+    child = SimpleNamespace(_delegate_shell_key="child-a", _pool_lease=None)
+    _release_child_handles(child, SimpleNamespace(), None, None, None)
+    assert not os.path.exists(snap) and not env._scoped_snapshot_paths
+
+
 # --- Readers that model the shell a call runs in (send-back on #640 @ 556843d33b) -----------------------
 # Each must name the child's own shell, like execution does: the home-deletion guard's exports and cwd,
 # the pre-tool hook's ``session_cwd`` and ``session_git_env``, and the remote background launch's cwd.

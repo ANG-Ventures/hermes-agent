@@ -186,6 +186,11 @@ def _run_seam(name: str, default: Any) -> Any:
     return getattr(_run, name, default)
 
 
+# Held back from the shutdown leash for the phases after adapter teardown (runtime-state release, executor
+# quiesce, SessionDB close, exit-state persist): 0.02-0.10 s on the profile gateways' 12-07 stops.
+_POST_ADAPTER_TEARDOWN_RESERVE_S = 3.0
+
+
 def _armed_watchdog_delay(runner: object, *, elapsed_s: float = 0.0) -> float:
     """Fork: the deadline the shutdown watchdog is ACTUALLY armed with (``gateway.restart.
     resolve_armed_shutdown_watchdog_delay``), fed the measured last teardown so a sample above the
@@ -2331,6 +2336,16 @@ class GatewayShutdownMixin:
             await self._notify_interrupted_cron_jobs(_interrupted_cron_jobs)
         logger.info("Shutdown phase: cron interrupt notices done at +%.2fs", ctx.elapsed())
 
+    def _adapter_teardown_deadline(self, ctx: "GatewayShutdownMixin._StopContext") -> Optional[float]:
+        """``time.monotonic()`` by which adapter teardown must end: the armed watchdog deadline (absolute
+        from the start of stop()) minus the reserve the later phases need. None before stop() started."""
+        if ctx.started_at is None:
+            return None
+        armed = getattr(self, "_armed_shutdown_deadline_s", None)
+        if armed is None:
+            armed = _armed_watchdog_delay(self)
+        return ctx.started_at + float(armed) - _POST_ADAPTER_TEARDOWN_RESERVE_S
+
     async def _stop_finalize_agents_and_adapters(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
         """Detached restart launch, agent finalization, idle-cache cleanup, adapter teardown."""
         if self._restart_requested and self._restart_detached:
@@ -2354,13 +2369,16 @@ class GatewayShutdownMixin:
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
             await cancel_completion_batches()
+        # Every adapter disconnect is capped to what is left of the shutdown leash, so a slow teardown (Telegram
+        # Updater.stop() on a dead socket, 3 of 9 watchdog fires 11-24..12-07) cannot outrun the hard exit.
+        _deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
         for platform, adapter in list(self.adapters.items()):
-            await self._bounded_adapter_teardown(adapter, platform)
+            await self._bounded_adapter_teardown(adapter, platform, deadline=_deadline)
         # Disconnect secondary-profile adapters (multiplex mode).
         _profile_adapters = getattr(self, "_profile_adapters", {})
         for _prof, _amap in list(_profile_adapters.items()):
             for platform, adapter in list(_amap.items()):
-                await self._bounded_adapter_teardown(adapter, platform, profile=_prof)
+                await self._bounded_adapter_teardown(adapter, platform, profile=_prof, deadline=_deadline)
             _amap.clear()
         _profile_adapters.clear()
         logger.info("Shutdown phase: all adapters disconnected at +%.2fs", ctx.elapsed())

@@ -41,6 +41,9 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 _UNSET = object()  # "no per-profile human_delay snapshot": fall back to the primary's value
+# Shortest step a shutdown-leash-clamped adapter teardown gets: disconnect() still runs its synchronous
+# prefix (mark disconnected, release the token lock) when the leash is already spent.
+_ADAPTER_TEARDOWN_MIN_STEP_S = 0.1
 
 
 class _UnresolvedProfileHome:
@@ -97,15 +100,30 @@ class GatewayAdapterLifecycleMixin:
                     timeout, label,
                 )
 
-    async def _bounded_adapter_teardown(self, adapter, platform, *, profile: Optional[str] = None) -> None:
+    async def _bounded_adapter_teardown(
+        self, adapter, platform, *, profile: Optional[str] = None, deadline: Optional[float] = None,
+    ) -> None:
         """Tear down one adapter on the shutdown path with bounded awaits (never raises). Unbounded,
         a half-dead transport stalls past systemd's ``TimeoutStopSec``; the SIGKILL skips ``atexit``
         PID-file cleanup and the next start dies with "PID file race lost".
 
         Both ``cancel_background_tasks()`` and ``disconnect()`` can block indefinitely when a platform's
         network state is half-dead (e.g. a wedged Feishu/Lark WebSocket thread waiting on I/O). See #14128.
+
+        ``deadline`` (``time.monotonic()``) caps ``disconnect()`` to what is left of the shutdown leash, so a
+        slow transport close (Telegram ``Updater.stop()`` on a dead socket) runs out the adapter's own time,
+        not the watchdog's (t_c14301d5). ``cancel_background_tasks()`` keeps the configured bound: it owns
+        the restart spool of parked follow-ups (the pending sink below), and cancelling it early drops them.
         """
-        timeout = self._adapter_disconnect_timeout_secs()
+        configured = self._adapter_disconnect_timeout_secs()
+
+        def _step_timeout() -> float:
+            if deadline is None:
+                return configured
+            # Floor above 0: a timeout <= 0 means "unbounded" to _await_adapter_cleanup_with_timeout.
+            left = max(deadline - time.monotonic(), _ADAPTER_TEARDOWN_MIN_STEP_S)
+            return left if configured <= 0 else min(configured, left)
+
         suffix = f" (profile: {profile})" if profile else ""
         started_at = time.monotonic()
         # t_e253d9d5: cancel_background_tasks() clears _pending_messages into a non-replayable
@@ -116,6 +134,7 @@ class GatewayAdapterLifecycleMixin:
         except Exception:
             logger.debug("pending-sink install failed%s", suffix, exc_info=True)
         try:
+            timeout = configured
             if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), timeout):
                 logger.warning(
                     "✗ %s background-task cancel timed out after %.1fs - forcing continue%s",
@@ -127,6 +146,7 @@ class GatewayAdapterLifecycleMixin:
             logging.ERROR, "✗ %s disconnect error after %.2fs%s: %s",
             platform.value, time.monotonic() - started_at, suffix,
         ):
+            timeout = _step_timeout()
             if await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), timeout):
                 logger.info(
                     "✓ %s disconnected (%.2fs)%s", platform.value, time.monotonic() - started_at, suffix,
