@@ -4,7 +4,9 @@ Short tokens (< 18 chars) are fully masked; longer ones keep the first 6 and
 last 4 characters for debuggability.
 """
 
+import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -1026,7 +1028,77 @@ def _mask_token_nonreusable(token: str) -> str:
 _JSON_KEY_FULL_RE = re.compile(_JSON_KEY_NAMES, re.IGNORECASE)
 
 
-def redact_sensitive_json(value, **kwargs):
+def _json_dup_keys_hook(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate JSON object key")
+    return dict(pairs)
+
+
+class _JsonNumberLiteral:
+    """A JSON number literal kept as its source text, so a decode/re-encode cannot change it (Prism 7a75c5ec86a9,
+    3aa8b8c8917a, 5863457c6855): ``1e400`` would come back as ``Infinity``, a long decimal would be rounded, ``-0``
+    would lose its sign, and an integer over Python's digit limit would fail to decode. The leaf keeps
+    structural redaction of its strings either way."""
+
+    __slots__ = ("literal",)
+
+    def __init__(self, literal: str):
+        self.literal = literal
+
+    def __eq__(self, other):
+        return isinstance(other, _JsonNumberLiteral) and other.literal == self.literal
+
+    def __hash__(self):
+        return hash(self.literal)
+
+
+def _json_dumps_literals(obj, **fmt) -> str:
+    """json.dumps that writes each _JsonNumberLiteral back as its source text."""
+    literals: list[str] = []
+    nonce = os.urandom(8).hex()
+
+    def default(o):
+        if isinstance(o, _JsonNumberLiteral):
+            literals.append(o.literal)
+            return f"{nonce}:{len(literals) - 1}"
+        raise TypeError(f"not JSON serializable: {type(o).__name__}")
+
+    out = json.dumps(obj, default=default, **fmt)
+    if literals:
+        out = re.sub('"' + nonce + r':(\d+)"', lambda m: literals[int(m.group(1))], out)
+    return out
+
+
+def _redact_json_string_leaf(text: str, kwargs: dict):
+    """Redact a string leaf that is itself a JSON object/array, structurally (t_66d769d6).
+
+    Returns the leaf unchanged when nothing in it needed masking, the re-encoded leaf (same separators / indent /
+    ASCII escaping as the original when one of the common json.dumps forms reproduces it) when something did, and
+    None when the leaf is not a JSON container (or has duplicate keys, which a decode/encode would drop): the caller
+    then takes the text path. Encoded text hides keys from the text patterns (``\\nghp_...`` reads as the letter
+    n before the prefix) and lets an assignment pattern swallow the closing quote and the next fields.
+    """
+    head = text.lstrip()[:1]
+    if head not in ("{", "["):
+        return None
+    try:
+        decoded = json.loads(
+            text, object_pairs_hook=_json_dup_keys_hook, parse_float=_JsonNumberLiteral, parse_int=_JsonNumberLiteral
+        )
+    except (ValueError, RecursionError):
+        return None
+    redacted = redact_sensitive_json(decoded, json_strings=True, **kwargs)
+    if redacted == decoded:
+        return text
+    ascii_only = text.isascii()
+    for fmt in ({}, {"separators": (",", ":")}, {"indent": 2}, {"indent": 4}):
+        if _json_dumps_literals(decoded, ensure_ascii=ascii_only, **fmt) == text:
+            return _json_dumps_literals(redacted, ensure_ascii=ascii_only, **fmt)
+    return _json_dumps_literals(redacted, ensure_ascii=ascii_only)
+
+
+def redact_sensitive_json(value, *, json_strings: bool = False, **kwargs):
     """Redact a JSON-compatible structure leaf by leaf; return a new structure.
 
     Use this instead of ``redact_sensitive_text(json.dumps(obj))`` followed by
@@ -1038,8 +1110,15 @@ def redact_sensitive_json(value, **kwargs):
     syntax. The serialized path's key-based rule (``"password": "..."``,
     _JSON_FIELD_RE) is kept: a string value under such a key is masked
     whole. ``kwargs`` are passed through to redact_sensitive_text.
+
+    ``json_strings=True``: a string leaf that is itself a JSON object/array is decoded, redacted the same way
+    (recursively) and re-encoded; only non-JSON strings take the text patterns (t_66d769d6).
     """
     if isinstance(value, str):
+        if json_strings:
+            nested = _redact_json_string_leaf(value, kwargs)
+            if nested is not None:
+                return nested
         return redact_sensitive_text(value, **kwargs)
     if isinstance(value, dict):
         key_rule = (
@@ -1067,10 +1146,10 @@ def redact_sensitive_json(value, **kwargs):
             ):
                 out[new_k] = _mask_token(v)
             else:
-                out[new_k] = redact_sensitive_json(v, **kwargs)
+                out[new_k] = redact_sensitive_json(v, json_strings=json_strings, **kwargs)
         return out
     if isinstance(value, (list, tuple)):
-        return [redact_sensitive_json(v, **kwargs) for v in value]
+        return [redact_sensitive_json(v, json_strings=json_strings, **kwargs) for v in value]
     return value
 
 

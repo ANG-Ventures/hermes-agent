@@ -519,7 +519,8 @@ def _redact_lcm_tool_result(result: str) -> str:
 
     LCM results are JSON. The text patterns are not JSON-aware (an ``X_KEY="..."`` value eats the closing
     quote of its string), so a JSON result is redacted leaf by leaf and re-encoded only when a leaf changed;
-    an unchanged result is returned byte for byte.
+    an unchanged result is returned byte for byte. A string leaf that is itself JSON (a stored tool row) is
+    decoded and redacted the same way (t_66d769d6).
     """
     if not isinstance(result, str):
         return result
@@ -527,7 +528,7 @@ def _redact_lcm_tool_result(result: str) -> str:
         decoded = json.loads(result)
     except ValueError:
         return _redact_secrets_text(result, force=True)
-    redacted = _redact_secrets_json(decoded, force=True)
+    redacted = _redact_secrets_json(decoded, force=True, json_strings=True)
     if redacted == decoded:
         return result
     return json.dumps(redacted, ensure_ascii=result.isascii())

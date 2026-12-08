@@ -25,6 +25,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
+from .secret_mask import masked_head
 from .sqlite_util import connect_read
 
 if TYPE_CHECKING:
@@ -181,7 +182,7 @@ def _shape_summary_hit(node: Any) -> dict[str, Any]:
         "depth": f"d{node.depth}",
         "node_id": node.node_id,
         "session_id": node.session_id,
-        "snippet": node.summary[:300],
+        "snippet": masked_head(node.summary, 300),  # keys masked before the cut (t_66d769d6)
         "token_count": node.token_count,
         "expand_hint": node.expand_hint,
         "earliest_at": node.earliest_at,

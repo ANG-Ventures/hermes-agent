@@ -57,6 +57,8 @@ from .reasoning import (
     resolve_occurrence_time,
 )
 from .presets import preset_status_payload
+from . import secret_mask as _lcm_secret_mask
+from agent.redact import redact_sensitive_json as _redact_sensitive_json
 from .rollup_periods import (
     CoverageNode,
     RecentPeriodWindow,
@@ -1041,6 +1043,15 @@ def _slice_content_for_response(content: str, max_tokens: int, content_offset: i
         sliced = content[content_offset:content_offset + 1]
     next_content_offset = content_offset + len(sliced)
     has_more = next_content_offset < len(content)
+    if content_offset or has_more:
+        # A cut row: mask it whole first, so a cut inside a key cannot drop its prefix (t_66d769d6).
+        masked = _masked_slice(
+            content,
+            content_offset,
+            lambda view: len(_truncate_text_to_token_budget(view, max_tokens)[0]),
+        )
+        if masked is not None:
+            return masked
     return {
         "content": sliced,
         "content_chars": len(content),
@@ -1099,9 +1110,87 @@ def _content_offset_for_query_match(content: str, query: str | None) -> int:
     return 0
 
 
+def _masked_slice(content: str, content_offset: int, keep) -> dict[str, Any] | None:
+    """Page of a row whose keys are masked before the cut; offsets in source coordinates. None: nothing to mask.
+
+    ``content_offset`` may snap back to the start of a masked span it fell inside; ``content_returned_chars`` and
+    ``next_content_offset`` count SOURCE chars, so ``exact_ref`` and the next page stay on the stored row.
+    """
+    segments = _lcm_secret_mask.masked_segments(content)
+    if segments is None:
+        return None
+    page = _lcm_secret_mask.masked_page(content, segments, content_offset, keep)
+    has_more = page.end < len(content)
+    return {
+        "content": page.text,
+        "content_chars": len(content),
+        "content_offset": page.start,
+        "content_returned_chars": page.end - page.start,
+        "content_truncated": has_more,
+        "next_content_offset": page.end if has_more else 0,
+        "has_more": has_more,
+        "content_masked_spans": page.masked_spans,
+    }
+
+
+def _redact_secrets_for_aux(value: Any) -> Any:
+    return _redact_sensitive_json(value, force=True, json_strings=True)
+
+
+_SNIPPET_LEAD_CHARS = 60
+_SNIPPET_CHARS = 200
+
+
+def _masked_hit_snippet(hit: Dict[str, Any], query: str | None) -> str | None:
+    """A grep snippet cut from the masked row, for a row that holds a key; None: keep the FTS snippet.
+
+    FTS splits ``ghp_<body>`` at ``_`` and highlights ``>>>ghp<<<``, so the key prefix is no longer contiguous and the
+    dispatcher cannot mask it (Prism 3f532bc35941). Such a row gets a plain window (no highlight markers) around the
+    first query term, cut from the row after masking.
+    """
+    content = hit.get("content")
+    if not isinstance(content, str) or not content:
+        return None
+    segments = _lcm_secret_mask.masked_segments(content)
+    if segments is None:
+        return None
+    start = max(0, _content_offset_for_query_match(content, query) - _SNIPPET_LEAD_CHARS)
+    page = _lcm_secret_mask.masked_page(content, segments, start, lambda _view: _SNIPPET_CHARS)
+    return ("..." if page.start else "") + page.text + ("..." if page.end < len(content) else "")
+
+
+def _masked_recall_snippet(engine: "LCMEngine", hit: Dict[str, Any], snippet: str, query: str | None) -> str:
+    """A delivered lcm_recall message snippet, cut from its masked row when the row holds a key (t_66d769d6).
+
+    Runs at delivery, after reference selection proved the raw snippet against the row, so the published span stays
+    in source coordinates. A verbatim snippet keeps its window; any other (FTS markers, chunk text) gets the grep
+    window from ``_masked_hit_snippet``.
+    """
+    if not snippet or hit.get("kind") == "summary" or hit.get("store_id") is None:
+        return snippet
+    try:
+        row = engine._store.get(int(hit["store_id"]))
+    except Exception:
+        return snippet
+    content = str((row or {}).get("content") or "")
+    if not content or snippet == content:
+        return snippet
+    segments = _lcm_secret_mask.masked_segments(content)
+    if segments is None:
+        return snippet
+    offset = hit.get("content_offset")
+    if isinstance(offset, int) and offset >= 0 and content[offset:offset + len(snippet)] == snippet:
+        return _lcm_secret_mask.masked_page(content, segments, offset, lambda _view: len(snippet)).text
+    return _masked_hit_snippet({"content": content}, query) or snippet
+
+
 def _full_content_slice(content: str, content_offset: int = 0) -> dict[str, Any]:
     content = content or ""
     content_offset = min(max(0, content_offset), len(content))
+    if content_offset:
+        masked = _masked_slice(content, content_offset, None)
+        if masked is not None:
+            return masked
     sliced = content[content_offset:]
     return {
         "content": sliced,
@@ -1362,12 +1451,14 @@ def _expand_child_nodes(
                 has_more = True
                 break
             summary, summary_truncated = _truncate_text_to_token_budget(summary, remaining_tokens)
+            if summary_truncated:
+                summary = _lcm_secret_mask.masked_head(child.summary, len(summary))
         expanded.append(
             {
                 "node_id": child.node_id,
                 "source_index": source_index,
                 "depth": child.depth,
-                "summary": summary[:1000] if max_tokens is None else summary,
+                "summary": _lcm_secret_mask.masked_head(summary, 1000) if max_tokens is None else summary,
                 "summary_truncated": summary_truncated or (max_tokens is None and len(child.summary) > 1000),
                 "token_count": child.token_count,
                 "source_token_count": child.source_token_count,
@@ -1508,6 +1599,8 @@ def _collect_context_blocks_for_node(
     from .tokens import count_tokens
 
     summary, summary_truncated = _truncate_text_to_token_budget(node.summary, max_tokens)
+    if summary_truncated:
+        summary = _lcm_secret_mask.masked_head(node.summary, len(summary))
     blocks: list[dict[str, Any]] = [
         {
             "type": "summary",
@@ -1614,7 +1707,8 @@ def _collect_raw_match_context_block(
             {
                 "store_id": store_id,
                 "role": row.get("role"),
-                "snippet": row.get("snippet") or content[:300],
+                # FTS highlights ``>>>ghp<<<_body``, which the dispatcher cannot mask (Prism 3897d2b7de69).
+                "snippet": _masked_hit_snippet(row, query) or row.get("snippet") or content[:300],
                 "search_rank": row.get("search_rank"),
             }
         )
@@ -1702,7 +1796,8 @@ def _synthesize_expansion_answer(
     user_prompt = (
         f"QUESTION:\n{prompt}\n\n"
         "EXPANDED CONTEXT:\n"
-        f"{json.dumps(context_blocks, ensure_ascii=False, indent=2)}"
+        # Masked here: the dispatcher only sees the tool result, not this aux-model request (Prism 5790b24951d6).
+        f"{json.dumps(_redact_secrets_for_aux(context_blocks), ensure_ascii=False, indent=2)}"
     )
     call_kwargs = {
         "task": "compression",
@@ -1761,6 +1856,17 @@ def _slice_loaded_content(content: Any, max_content_chars: int) -> dict[str, Any
     text = content or ""
     sliced = text[:max_content_chars]
     has_more = len(sliced) < len(text)
+    if has_more and max_content_chars > 0:
+        # A cut row: mask it whole first, so the cut cannot leave a key fragment (t_66d769d6).
+        masked = _masked_slice(text, 0, lambda _view: max_content_chars)
+        if masked is not None:
+            return {
+                "content": masked["content"],
+                "content_chars": len(text),
+                "content_returned_chars": masked["content_returned_chars"],
+                "content_truncated": masked["content_truncated"],
+                "next_content_offset": masked["next_content_offset"],
+            }
     return {
         "content": sliced,
         "content_chars": len(text),
@@ -2291,10 +2397,16 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
         content = str(section.get("content") or "")
         low, high = 0, len(content)
         best: dict[str, Any] | None = None
+        segments = _lcm_secret_mask.masked_segments(content)  # cut from the masked section (t_66d769d6)
         while low <= high:
             midpoint = (low + high) // 2
             candidate = dict(section)
-            candidate["content"] = content[:midpoint]
+            if segments is None or midpoint <= 0 or midpoint >= len(content):
+                candidate["content"] = content[:midpoint]
+            else:
+                candidate["content"] = _lcm_secret_mask.masked_page(
+                    content, segments, 0, lambda _view, n=midpoint: n
+                ).text
             candidate["content_truncated"] = midpoint < len(content)
             response["sections"].append(candidate)
             response["returned_sections"] = len(response["sections"])
@@ -2585,13 +2697,15 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     time_to=time_to,
                 )
             for hit in msg_hits:
-                results.append(
-                    _shape_message_hit(
-                        hit,
-                        current_session_id=current_session_id,
-                        has_current_session=has_current_session,
-                    )
+                shaped = _shape_message_hit(
+                    hit,
+                    current_session_id=current_session_id,
+                    has_current_session=has_current_session,
                 )
+                masked_snippet = _masked_hit_snippet(hit, query)
+                if masked_snippet is not None:
+                    shaped["snippet"] = masked_snippet
+                results.append(shaped)
         except Exception as exc:
             logger.warning("Message search failed: %s", exc)
 
@@ -2763,12 +2877,18 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             line = content.count("\n", 0, match.start()) + 1
             snippet_start = max(0, match.start() - 120)
             snippet_end = min(len(content), match.end() + 180)
+            snippet = content[snippet_start:snippet_end]
+            if snippet_start or snippet_end < len(content):
+                # Cut from the masked payload, so a window edge inside a key cannot drop its prefix (t_66d769d6).
+                page = _lcm_secret_mask.masked_window(content, snippet_start, snippet_end - snippet_start)
+                if page is not None:
+                    snippet = page.text
             item = {
                 "type": "externalized",
                 "depth": "payload",
                 "ref": ref,
                 "tool_call_id": payload.get("tool_call_id") or "",
-                "snippet": content[snippet_start:snippet_end],
+                "snippet": snippet,
                 "line": line,
                 "byte_position": byte_position,
                 "original_content_bytes": payload.get("original_content_bytes"),
@@ -3403,7 +3523,7 @@ def _lcm_grep_semantic(
             "depth": f"d{node.depth}",
             "node_id": node.node_id,
             "session_id": node.session_id,
-            "snippet": node.summary[:_LCM_GREP_SEMANTIC_SNIPPET_CHARS],
+            "snippet": _lcm_secret_mask.masked_head(node.summary, _LCM_GREP_SEMANTIC_SNIPPET_CHARS),
             "token_count": node.token_count,
             "expand_hint": node.expand_hint,
             "earliest_at": node.earliest_at,
@@ -4182,12 +4302,18 @@ def _lcm_recall_content_window(
         midpoint = (start + end) // 2
         offset = min(max(0, midpoint - char_cap // 2), content_chars - char_cap)
     bounded = text[offset:offset + char_cap]
+    returned = len(bounded)
+    if returned < content_chars:
+        # Cut from the masked row; offsets stay in source coordinates (t_66d769d6).
+        page = _lcm_secret_mask.masked_window(text, offset, char_cap)
+        if page is not None:
+            bounded, offset, returned = page.text, page.start, page.end - page.start
     return {
         "content": bounded,
         "content_chars": content_chars,
         "content_offset": offset,
-        "content_returned_chars": len(bounded),
-        "content_truncated": len(bounded) < content_chars,
+        "content_returned_chars": returned,
+        "content_truncated": returned < content_chars,
         "evidence_span": {"char_start": start, "char_end": end},
     }
 
@@ -4577,7 +4703,7 @@ def _lcm_recall_summary_arm(
             "store_id": source_store_id,
             "session_id": node.session_id,
             "timestamp": node.latest_at or node.created_at or 0,
-            "snippet": (node.summary or "")[:_LCM_RECALL_SNIPPET_CHARS],
+            "snippet": _lcm_secret_mask.masked_head(node.summary or "", _LCM_RECALL_SNIPPET_CHARS),
             "from_current_session": bool(current) and node.session_id == current,
         }
         hit["expand_hint"] = _lcm_recall_summary_expand_hint(hit)
@@ -5214,6 +5340,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 unreferenced_omitted += 1
                 continue
             item["content_offset"], item["content_returned_chars"] = span
+        item["snippet"] = _masked_recall_snippet(engine, hit, item["snippet"], query)
         item_chars = len(json.dumps(item, ensure_ascii=False))
         if hits_out and response_chars + item_chars > _LCM_RECALL_RESPONSE_CHAR_CAP:
             response_cap_truncated = True
@@ -5378,7 +5505,7 @@ def lcm_describe(args: Dict[str, Any], **kwargs) -> str:
                 "content_chars": payload.get("content_chars", 0),
                 "content_bytes": payload.get("content_bytes", 0),
                 "created_at": payload.get("created_at"),
-                "content_preview": (payload.get("content") or "")[:500],
+                "content_preview": _lcm_secret_mask.masked_head(str(payload.get("content") or ""), 500),
             }
         )
 
@@ -5818,7 +5945,7 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
         {
             "node_id": node.node_id,
             "depth": node.depth,
-            "summary": node.summary[:300],
+            "summary": _lcm_secret_mask.masked_head(node.summary, 300),
             "expand_hint": node.expand_hint,
         }
         for node in selected_nodes
