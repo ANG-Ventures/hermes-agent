@@ -5221,10 +5221,11 @@ def _delegate_task_impl(
     # A recovered async unit (_recovery_spec) delivers only via its own
     # completion event, so it joins timed_out_running children too.
     _sync_out = _execute_and_aggregate(join_late=bool(_recovery_spec))
-    # A top-level foreground batch in a session that could have taken the result later held the chat for its whole
-    # run; say for how long, so the caller sees the cost of background=false (t_34bddd1c).
-    if (isinstance(_sync_out, dict) and not _recovery_spec and parent_agent is not None
-            and getattr(parent_agent, "_delegate_depth", 0) == 0 and _parent_receives_later_result()):
+    # A top-level GRANTED foreground batch in a session that could have taken the result later held the chat for its
+    # whole run; say for how long, so the caller sees the cost of background=false (t_34bddd1c). An ungranted batch's
+    # result is left exactly as it was.
+    if (isinstance(_sync_out, dict) and sign_grants and not _recovery_spec and parent_agent is not None
+            and getattr(parent_agent, "_delegate_depth", 0) == 0 and _parent_receives_later_result(parent_agent)):
         _held = float(_sync_out.get("total_duration_seconds") or round(time.monotonic() - overall_start, 2))
         _sync_out["turn_held_seconds"] = _held
         _sync_out["turn_held"] = (
@@ -5564,18 +5565,25 @@ def _model_background_value(args: dict, parent_agent=None) -> bool:
     if carries_sign_grant(args):
         raw = args.get("background")
         if raw is None:
-            return _parent_receives_later_result()
+            return _parent_receives_later_result(parent_agent)
         return raw is True or str(raw).strip().lower() == "true"
     return True
 
 
-def _parent_receives_later_result() -> bool:
-    """True when a detached batch's result can reach this session after the turn ends (async delivery supported and
-    not a finite -Q/--oneshot chat). Any read error answers False: the caller keeps the foreground default."""
+def _parent_receives_later_result(parent_agent=None) -> bool:
+    """True only on a surface KNOWN to drain detached completions into a later turn: a gateway chat (session platform
+    bound), a TUI prompt turn (UI session id bound) or the interactive CLI (agent platform ``cli``), each with async
+    delivery not declared off and not a finite -Q/--oneshot chat. An unbound async-delivery flag means "unknown", not
+    "has a consumer": ACP and any other surface answer False and keep the foreground (t_34bddd1c round 1). Any read
+    error answers False."""
     try:
         from gateway.session_context import async_delivery_supported, get_session_env
 
-        return get_session_env("HERMES_SINGLE_QUERY_SESSION") != "1" and bool(async_delivery_supported())
+        if get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1" or not async_delivery_supported():
+            return False
+        if get_session_env("HERMES_SESSION_PLATFORM") or get_session_env("HERMES_UI_SESSION_ID"):
+            return True
+        return getattr(parent_agent, "platform", None) == "cli"
     except Exception:
         return False
 
