@@ -41,6 +41,10 @@ from typing import Iterable, List, Mapping, Optional, Sequence
 
 SCHEMA = 1
 DEFAULT_SETTLE_S = 90.0     # a lease older than (sample.at - this) is assumed inside the sample (2 x 30 s sampler + slack)
+# A sample older than this is stale (equal to placement.DEFAULT_STALE_AFTER_S; a test pins it). ramp_by_sample_age extends a
+# ramp by the sample's age only for a sample within it; an older fleet sample is charged as with the switch off
+# (Prism e835788ce8dd, t_9eb4886b).
+SAMPLE_STALE_AFTER_S = 60.0
 DARWIN_UNMEASURABLE = ("psi_cpu_some10", "psi_mem_some10", "psi_io_some10")
 
 
@@ -312,8 +316,10 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     if caps:
         fleet_at = sample.get("fleet_at")
         if _num(fleet_at) and fleet_at != at:
+            # fleet_at never passed placement's freshness check: extend the ramp only for a fresh one (Prism e835788ce8dd)
+            fresh = _num(now) and float(now) - float(fleet_at) <= SAMPLE_STALE_AFTER_S
             held_fleet = live_leases(leases, host, fleet_at, settle_s=settle_s, ramp=ramp, now=now,
-                                     by_sample_age=limits.ramp_by_sample_age)
+                                     by_sample_age=limits.ramp_by_sample_age and fresh)
     for ax, (cap, spec) in caps.items():
         key, used = f"fleet_cap_{ax}", sample.get(FLEET_CAP_AXES[ax][0])
         if cap is None or not _num(used):
