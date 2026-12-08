@@ -2811,8 +2811,8 @@ async def _superseded_informational(entry: dict, status: str, tried: Optional[st
     moved, action = _word(status, "another status"), _word(tried, "verdict")
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="superseded",
                             reason=reason, resurfaced=False, **({"tried_action": tried} if tried else {}))
-    _breadcrumb(entry, {"summary": f"superseded: the card moved to {moved} before the child's {action} was "
-                                   "written; informational, no wake turn"})
+    await asyncio.to_thread(_breadcrumb, entry, {"summary": f"superseded: the card moved to {moved} before the child's "
+                                                            f"{action} was written; informational, no wake turn"})
     try:
         staged = await asyncio.to_thread(_scratch_dir, entry)
     except Exception:

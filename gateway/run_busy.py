@@ -1067,7 +1067,8 @@ class GatewayBusySessionMixin:
     def _wake_digest(self, session_key: str, adapter: Any) -> Optional[MessageEvent]:
         from gateway import queue_mgmt
         return next((e for e in queue_mgmt.active_items(self, session_key, adapter)
-                     if getattr(e, "_wake_digest", None) is not None), None)
+                     if getattr(e, "_wake_digest", None) is not None
+                     and not getattr(e, "_absorbed_person_input", False)), None)   # never rewrite a person's text
 
     def _fold_card_into_digest_line(self, session_key: str, event: MessageEvent, adapter: Any, card: str) -> bool:
         """A wake for a card already named in the queued digest updates that card's line in place."""
