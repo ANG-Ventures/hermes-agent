@@ -110,9 +110,10 @@ class GatewayAdapterLifecycleMixin:
         Both ``cancel_background_tasks()`` and ``disconnect()`` can block indefinitely when a platform's
         network state is half-dead (e.g. a wedged Feishu/Lark WebSocket thread waiting on I/O). See #14128.
 
-        ``deadline`` (``time.monotonic()``) caps each step to what is left of the shutdown leash, so a slow
-        teardown (Telegram ``Updater.stop()`` on a dead socket) runs out the adapter's own time, not the
-        watchdog's (t_c14301d5).
+        ``deadline`` (``time.monotonic()``) caps ``disconnect()`` to what is left of the shutdown leash, so a
+        slow transport close (Telegram ``Updater.stop()`` on a dead socket) runs out the adapter's own time,
+        not the watchdog's (t_c14301d5). ``cancel_background_tasks()`` keeps the configured bound: it owns
+        the restart spool of parked follow-ups (the pending sink below), and cancelling it early drops them.
         """
         configured = self._adapter_disconnect_timeout_secs()
 
@@ -133,7 +134,7 @@ class GatewayAdapterLifecycleMixin:
         except Exception:
             logger.debug("pending-sink install failed%s", suffix, exc_info=True)
         try:
-            timeout = _step_timeout()
+            timeout = configured
             if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), timeout):
                 logger.warning(
                     "✗ %s background-task cancel timed out after %.1fs - forcing continue%s",

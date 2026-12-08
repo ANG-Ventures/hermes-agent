@@ -3,7 +3,9 @@
 3 of 9 shutdown-watchdog fires (11-24..12-07, Studio default gateway) died with Telegram's
 ``Updater.stop()`` in flight. A 30 s drain timeout leaves about 16 s of the 50 s leash, and the adapter
 loop gave every adapter its own configured bound per step (cancel + disconnect, 5 s each by default)
-regardless of what was left. Now each step gets ``min(configured, leash left - reserve)``.
+regardless of what was left. Now ``disconnect()`` gets ``min(configured, leash left - reserve)``;
+``cancel_background_tasks()`` keeps the configured bound because it spools parked follow-ups (Prism
+017b9dc9c459 on #754).
 """
 
 import asyncio
@@ -76,13 +78,13 @@ async def test_hanging_telegram_updater_stop_ends_inside_the_leash(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_every_adapter_step_is_capped_by_the_deadline():
-    """Three wedged adapters with 5 s configured steps share the 0.3 s that is left."""
+async def test_every_adapter_disconnect_is_capped_by_the_deadline():
+    """Three wedged disconnects with 5 s configured bounds share the 0.3 s that is left."""
     runner = object.__new__(GatewayRunner)
     adapters = []
     for _ in range(3):
         a = MagicMock()
-        a.cancel_background_tasks = AsyncMock(side_effect=_hang_forever)
+        a.cancel_background_tasks = AsyncMock(return_value=None)
         a.disconnect = AsyncMock(side_effect=_hang_forever)
         adapters.append(a)
     deadline = time.monotonic() + 0.3
@@ -106,3 +108,34 @@ async def test_no_deadline_keeps_the_configured_bound(monkeypatch):
     started = time.monotonic()
     await runner._bounded_adapter_teardown(a, Platform.TELEGRAM)
     assert 0.15 < time.monotonic() - started < 1.0
+
+
+@pytest.mark.asyncio
+async def test_spent_leash_still_spools_parked_followups(monkeypatch):
+    """Prism 017b9dc9c459: leash already spent, a background handler that takes 300 ms to unwind on cancel.
+    cancel_background_tasks() must still reach the pending sink, or the parked follow-up is lost."""
+    monkeypatch.delenv("HERMES_GATEWAY_ADAPTER_DISCONNECT_TIMEOUT", raising=False)
+    adapter = _telegram_with_hanging_updater_stop(monkeypatch, [])
+
+    async def _slow_unwind():
+        try:
+            await _hang_forever()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.3)
+            raise
+
+    adapter._background_tasks.add(asyncio.ensure_future(_slow_unwind()))
+    await asyncio.sleep(0)
+    followup = MagicMock(name="followup")
+    adapter._pending_messages["session-1"] = followup
+    spooled: list = []
+
+    async def _sink(a, seen=None):
+        spooled.append(a._pending_messages.pop("session-1", None))
+        return len(spooled)
+
+    runner = object.__new__(GatewayRunner)
+    runner._spool_one_adapter_pending = _sink
+    await runner._bounded_adapter_teardown(adapter, Platform.TELEGRAM, deadline=time.monotonic() - 1.0)
+
+    assert spooled == [followup]

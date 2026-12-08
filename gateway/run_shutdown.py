@@ -2359,7 +2359,7 @@ class GatewayShutdownMixin:
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
             await cancel_completion_batches()
-        # Every adapter step is capped to what is left of the shutdown leash, so a slow teardown (Telegram
+        # Every adapter disconnect is capped to what is left of the shutdown leash, so a slow teardown (Telegram
         # Updater.stop() on a dead socket, 3 of 9 watchdog fires 11-24..12-07) cannot outrun the hard exit.
         _deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
         for platform, adapter in list(self.adapters.items()):
