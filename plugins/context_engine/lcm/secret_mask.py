@@ -231,6 +231,32 @@ def _long_quoted_field(text: str, margin: int) -> bool:
 
 _EQ_QUOTE_RUN_RE = re.compile(r"(?==\s*(\S*['\"]\S*))")  # each "=" (overlapping): its value is the run after it
 _QUOTED_RUN_RE = re.compile(r"(['\"])[^'\"]+\1")  # a nonempty quoted value: the rewrite keeps both quotes
+_ANCHOR_PREFIX_RE = re.compile(r"[ \t]*(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?(?:export[ \t]+)?", re.IGNORECASE)
+_NAME_CAP = 8192
+
+
+def _name_start(text: str, name_end: int) -> int | None:
+    """Where an assignment name ending at ``name_end`` can start, or None when it cannot be bounded.
+
+    Names hold no whitespace except the one space of ``api key`` (_SECRET_CFG_NAMES); the line-anchored config pass
+    also needs the line start, behind an indent, a line-number gutter and ``export`` (Prism 23d5b7daec36).
+    """
+    floor = max(0, name_end - _NAME_CAP)
+    i = name_end
+    while i > floor and not text[i - 1].isspace():
+        i -= 1
+    if i == floor and floor > 0:
+        return None
+    if i >= 4 and text[i - 1] == " " and text[i - 4:i - 1].lower() == "api" and text[i:i + 3].lower() == "key":
+        i -= 4
+        while i > floor and not text[i - 1].isspace():
+            i -= 1
+        if i == floor and floor > 0:
+            return None
+    ls = text.rfind("\n", 0, i) + 1  # an indent of any length may precede the anchored pass's name
+    if _ANCHOR_PREFIX_RE.fullmatch(text, ls, i):
+        i = ls
+    return i
 
 
 def _quote_rewrite(text: str) -> bool:
@@ -238,27 +264,34 @@ def _quote_rewrite(text: str) -> bool:
 
     Those passes run before the quoted-field passes, and a value such as ``DB_PASSWORD=abc"`` takes a quote with it,
     so the field passes pair quotes differently from the raw text that ``_field_spans`` reads. Then no region edge is
-    safe and the row (or leaf) is masked whole (Prism 3b1f83f062bd). A value's own enclosing quotes (``\\2``) are kept
-    by the rewrite and do not count. Gates are dropped (``://``), so this flags more rows, never fewer. The four
-    patterns cost ~70 ms on a 370 KB row, so they run only when some ``=`` run holds a quote that is not one nonempty
-    quoted value (``=""`` is a value of two quotes, Prism f89a60308116); over the whole text, since a config key may
-    hold spaces (``api key=``, Prism 23d5b7daec36).
+    safe and the row (or leaf) is masked whole (Prism 3b1f83f062bd). A value's own nonempty enclosing quotes (``\\2``)
+    are kept by the rewrite and do not count; ``=""`` is a value of two quotes (Prism f89a60308116). Gates are dropped
+    (``://``), so this flags more rows, never fewer. The four patterns over a whole 370 KB row cost ~70 ms, so each
+    ``=`` whose value run holds a quote is matched in a window from its name start (``_name_start``) instead.
     """
     if "=" not in text or ('"' not in text and "'" not in text):
-        return False
-    if all(_QUOTED_RUN_RE.fullmatch(c.group(1)) for c in _EQ_QUOTE_RUN_RE.finditer(text)):
         return False
     from agent.redact import (_CFG_ANCHORED_RE, _CFG_DOTTED_RE, _CFG_SECRET_WORD_RE, _ENV_ASSIGN_LOWER_RE,
                               _ENV_ASSIGN_RE)
 
-    rxs = [_ENV_ASSIGN_RE, _ENV_ASSIGN_LOWER_RE]
-    if _CFG_SECRET_WORD_RE.search(text):
-        rxs += [_CFG_DOTTED_RE, _CFG_ANCHORED_RE]
-    for rx in rxs:
-        for m in rx.finditer(text):
-            name_value = m.group(1) + m.group(3)
-            if '"' in name_value or "'" in name_value:
-                return True
+    for c in _EQ_QUOTE_RUN_RE.finditer(text):
+        if _QUOTED_RUN_RE.fullmatch(c.group(1)):
+            continue
+        name_end = c.start()
+        while name_end and text[name_end - 1].isspace():  # ``\s*=``: any whitespace between the name and "="
+            name_end -= 1
+        lo = _name_start(text, name_end)
+        if lo is None:
+            return True
+        window = text[lo:c.end(1)]
+        rxs = [_ENV_ASSIGN_RE, _ENV_ASSIGN_LOWER_RE]
+        if _CFG_SECRET_WORD_RE.search(window):
+            rxs += [_CFG_DOTTED_RE, _CFG_ANCHORED_RE]
+        for rx in rxs:
+            for m in rx.finditer(window):
+                name_value = m.group(1) + m.group(3)
+                if '"' in name_value or "'" in name_value:
+                    return True
     return False
 
 
