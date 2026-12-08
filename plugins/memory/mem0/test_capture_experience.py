@@ -125,7 +125,7 @@ def test_lane_on_stages_grounded_events_with_turn_time(tmp_path):
     assert exp["dropped_no_id"] == 1 and len(exp["events"]) == 1
     path = tmp_path / "exp-staged" / "2026-12-08" / "t1.md"
     assert exp["staged_path"] == str(path)
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8-sig")
     assert "occurred_at: 2026-12-07T23:30:00+00:00" in text and "`3f9c2ab7`" in text
     assert lane.stats["events_staged"] == 1
     # world/prefs result unchanged by the lane
@@ -199,4 +199,4 @@ def test_drain_hands_the_queue_row_time_to_the_lane(tmp_path):
     files = list((tmp_path / "exp-staged").glob("*/*.md"))
     assert len(files) == 1
     want = datetime.fromtimestamp(created, tz=timezone.utc).isoformat()
-    assert f"occurred_at: {want}" in files[0].read_text()
+    assert f"occurred_at: {want}" in files[0].read_text(encoding="utf-8-sig")

@@ -23,18 +23,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-
-import capture_experience as ce  # noqa: E402
-import capture_scrub  # noqa: E402
-from capture_router import BridgeExtractor  # noqa: E402
-
 _CAP = 16000  # sync_turn's turn cap (assistant side is cut first)
 
 
 def _op_read(ref: str) -> str:
     tool = os.path.expanduser("~/.hermes/scripts/op-cached-read")
-    out = subprocess.run([sys.executable, tool, ref], capture_output=True, text=True, timeout=30,
+    out = subprocess.run([sys.executable, tool, ref], capture_output=True, text=True, encoding="utf-8",
+                         timeout=30,
                          stdin=subprocess.DEVNULL)
     return out.stdout.strip() if out.returncode == 0 else ""
 
@@ -53,14 +48,22 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=4)
     a = ap.parse_args()
 
-    cfg = json.load(open(os.path.expanduser(a.config)))["mem0_capture_router"]
+    # Standalone script: the path change and the sibling imports stay inside main() so importing
+    # this module (the boot preload walks the plugin tree) changes no process state.
+    sys.path.insert(0, HERE)
+    import capture_experience as ce
+    import capture_scrub
+    from capture_router import BridgeExtractor
+
+    with open(os.path.expanduser(a.config), encoding="utf-8-sig") as fh:
+        cfg = json.load(fh)["mem0_capture_router"]
     ext = BridgeExtractor(
         primary_url=cfg.get("primary_url", "http://127.0.0.1:18812/v1/chat/completions"),
         fallback_url=cfg.get("fallback_url", "http://127.0.0.1:18813/v1/chat/completions"),
         model=cfg.get("model", "gpt-6-astra"), fallback_model=cfg.get("fallback_model"),
         primary_secret_ref=cfg["primary_secret_ref"], fallback_secret_ref=cfg["fallback_secret_ref"],
         auth_fn=_op_read)
-    prompt = open(os.path.join(HERE, "assets", ce.PROMPT_FILE), encoding="utf-8").read()
+    prompt = open(os.path.join(HERE, "assets", ce.PROMPT_FILE), encoding="utf-8-sig").read()
     lane = ce.ExperienceLane(prompt=prompt)
 
     db = sqlite3.connect(f"file:{os.path.expanduser(a.queue)}?mode=ro", uri=True)
