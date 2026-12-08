@@ -78,7 +78,7 @@ from .retrieval_core import (
     run_knn,
 )
 from .rollup_store import RollupStore
-from .search_query import AGE_DECAY_RATE, normalize_search_sort
+from .search_query import AGE_DECAY_RATE, normalize_match_mode, normalize_search_sort
 from .session_patterns import build_session_match_keys, compile_session_pattern
 from .sqlite_util import _sqlite_savepoint, connect_read
 from .store import build_message_fts_spec
@@ -2402,7 +2402,12 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     requested_limit = parsed_limit
     limit_cap = int(kwargs.get("_limit_cap", _LCM_GREP_HARD_LIMIT_CAP))
     limit = min(requested_limit, limit_cap)
-    sort = normalize_search_sort(args.get("sort"))
+    # match="any" (t_f73a3e8d): any-term, bm25-ranked, bounded message search; relevance order unless asked.
+    match_any = normalize_match_mode(args.get("match")) == "any"
+    if match_any and not args.get("sort"):
+        sort = "relevance"
+    else:
+        sort = normalize_search_sort(args.get("sort"))
     source_limit = max(limit * 4, limit, 20)
 
     content_scope = str(args.get("content_scope") or "history").strip().lower()
@@ -2510,17 +2515,29 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
 
     if content_scope in {"history", "both"}:
         try:
-            msg_hits = engine._store.search(
-                query,
-                session_id=search_session_id,
-                limit=source_limit,
-                sort=sort,
-                source=source,
-                conversation_id=conversation_id,
-                role=role,
-                time_from=time_from,
-                time_to=time_to,
-            )
+            if match_any:
+                msg_hits = engine._store.search_any(
+                    query,
+                    session_id=search_session_id,
+                    limit=source_limit,
+                    source=source,
+                    conversation_id=conversation_id,
+                    role=role,
+                    time_from=time_from,
+                    time_to=time_to,
+                )
+            else:
+                msg_hits = engine._store.search(
+                    query,
+                    session_id=search_session_id,
+                    limit=source_limit,
+                    sort=sort,
+                    source=source,
+                    conversation_id=conversation_id,
+                    role=role,
+                    time_from=time_from,
+                    time_to=time_to,
+                )
             for hit in msg_hits:
                 results.append(
                     _shape_message_hit(
@@ -2537,7 +2554,9 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     # contract would push this tool toward a memory-system shape rather than
     # a plugin-local archive search. Raw-message hits remain expandable across
     # sessions via lcm_expand(store_id=...).
-    if content_scope in {"history", "both"} and session_scope == "current" and not raw_message_filter_active:
+    # Summary nodes have no any-term search; match="any" returns raw messages only (reported below).
+    if (content_scope in {"history", "both"} and session_scope == "current" and not raw_message_filter_active
+            and not match_any):
         try:
             node_hits = engine._dag.search(
                 query,
@@ -2765,6 +2784,10 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         "total_results": len(results),
         "results": results[:limit],
     }
+    if match_any:
+        response["match"] = "any"
+        if content_scope in {"history", "both"} and session_scope == "current":
+            response["summary_results_omitted"] = True
     if role is not None:
         response["role"] = role
     if time_from is not None:
