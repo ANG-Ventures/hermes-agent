@@ -427,3 +427,12 @@ def test_assignment_pass_that_eats_a_quote_does_not_change_the_region_pairing(le
         out = lcm_tools._masked_slice(row, at, lambda _v: 32, 32)
         text = row[at:at + 32] if out is None else out["content"]
     assert _no_synth(text), text[:80]
+
+
+def test_authorization_header_with_an_escaped_colon_in_a_json_leaf_keeps_the_label():  # Prism 3b1f83f062bd (round 2)
+    row = "Authorization: " + "S" * 600 + " " + "v" * 10000 + " tail"
+    leaf = json.dumps({"output": row}).replace("Authorization:", "Authorization\\u003a")
+    assert json.loads(leaf)["output"] == row
+    at = leaf.index("vvvv") + 4500
+    assert "vvvvvvvv" not in _whole_row_window(leaf, at, 32)
+    assert "vvvvvvvv" not in _region_window(leaf, at, 32)

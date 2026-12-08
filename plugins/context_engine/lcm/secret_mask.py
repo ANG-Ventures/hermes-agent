@@ -324,9 +324,9 @@ def _field_spans(content: str, lo: int, hi: int, encoded: bool) -> tuple[tuple[i
     from agent.redact import _AUTH_HEADER_RE, _JSON_FIELD_RE, _PYTHON_REPR_FIELD_RE
 
     raw = content[lo:hi]
-    if ":" not in raw:
-        return ()
     text = json.loads('"' + raw + '"') if encoded else raw
+    if ":" not in text:  # checked DECODED: an escaped colon (``\u003a``) still makes a header / field (Prism 3b1f83f062bd)
+        return ()
     spans: list[tuple[int, int]] = []
     if '"' in text:
         spans += [m.span() for m in _JSON_FIELD_RE.finditer(text)]
