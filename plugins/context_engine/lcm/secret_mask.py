@@ -321,7 +321,15 @@ def _mask_runs(text: str) -> str:
         lead = len(run) - len(run.lstrip())
         return run[:lead] + fixed_width_mask(body) + run[lead + len(body):]
 
-    return _SECRET_RUN_RE.sub(repl, text)
+    masked = _SECRET_RUN_RE.sub(repl, text)
+    if masked != text:
+        return masked
+    # A secret made only of JSON punctuation has no run to mask (Prism 5f7c896d2e41, round 2): mask everything but
+    # unescaped quotes and whitespace, so the string around it stays a string.
+    return _PUNCT_SECRET_RE.sub(lambda m: fixed_width_mask(m.group(0)), text)
+
+
+_PUNCT_SECRET_RE = re.compile(r"(?:\\.|[^\"\s\\])+", re.S)
 
 
 # A label mask_for_storage (or the scrub script) already wrote: kept as is, so masking a stored row again is a no-op

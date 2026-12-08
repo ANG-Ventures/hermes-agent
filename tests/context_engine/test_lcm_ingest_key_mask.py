@@ -550,3 +550,75 @@ def test_serialize_messages_masks_structured_content_and_dict_arguments(tmp_path
         },
     ])
     assert key not in text and "«redacted:ghp_…»" in text
+
+
+# -- Prism round 2 on hermes-agent#781 ------------------------------------------------------------------------------
+
+
+def test_password_of_only_json_punctuation_is_masked(tmp_path):
+    # A detected password with no run between JSON punctuation chars kept every char (Prism 5f7c896d2e41, round 2).
+    pw = "{[,]},::,[]{}"
+    text = json.dumps({"password": pw, "a": 1})
+    out = secret_mask.mask_for_storage(text)
+    assert len(out) == len(text)
+    decoded = json.loads(out)
+    assert decoded["password"] != pw and decoded["a"] == 1
+
+
+def test_compact_json_password_keeps_its_quotes():
+    # Prism b4daebf9317a repro, run: compact separators before the value, default after it.
+    text = '{"password":"hunter2 hunter2", "a": 1}'
+    out = secret_mask.mask_for_storage(text)
+    assert "hunter2" not in out and len(out) == len(text)
+    assert json.loads(out)["a"] == 1
+
+
+def _spill_marker(path, preview):
+    return (
+        "<persisted-output>\nThis tool result was too large (104,100 characters, 101.7 KB).\n"
+        f"Full output saved to: {path}\n"
+        "Use the read_file tool with offset and limit to access specific sections of this output.\n\n"
+        f"Preview (first 1500 chars):\n{preview}\n...\n</persisted-output>"
+    )
+
+
+def test_restart_replay_of_spilled_tool_result_with_key_appends_only_new_row(tmp_path, monkeypatch, with_key=True):
+    # Prism 2970968d9fd5 / d68ea7e8a689 repro, end to end: externalization on, an unchanged Hermes spill holding a
+    # key after its preview, restart, replay the exchange plus one new user message.
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    preview = '{"success": true, "name": "spill-preview"}'
+    spill = tmp_path / "hermes-results" / "call_sp1.txt"
+    spill.parent.mkdir()
+    body = preview + "x" * 2000 + "\n" + (KEYS["ghp_"] if with_key else "z" * len(KEYS["ghp_"])) + "\n"
+    spill.write_text(body + "y" * (104_100 - len(body)))
+    cfg = LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True,
+                    large_output_externalization_threshold_chars=500)
+    msgs = [
+        {"role": "user", "content": "read the spill"},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_sp1", "type": "function",
+            "function": {"name": "terminal", "arguments": json.dumps({"command": "cat big"})},
+        }]},
+        {"role": "tool", "tool_call_id": "call_sp1", "content": _spill_marker(spill, preview)},
+        {"role": "assistant", "content": "read it"},
+    ]
+    first = LCMEngine(config=cfg, hermes_home=str(tmp_path))
+    first.on_session_start("s1", conversation_id="c1")
+    first.ingest([dict(m) for m in msgs])
+    conn = sqlite3.connect(str(tmp_path / "lcm.db"))
+    try:
+        n0 = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
+        assert _leaks(*(r[0] for r in conn.execute("SELECT content FROM messages"))) == []
+    finally:
+        conn.close()
+    second = LCMEngine(config=cfg, hermes_home=str(tmp_path))
+    second.on_session_start("s1", conversation_id="c1")
+    second.ingest([dict(m) for m in msgs] + [{"role": "user", "content": "next"}])
+    conn = sqlite3.connect(str(tmp_path / "lcm.db"))
+    try:
+        n1 = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
+    finally:
+        conn.close()
+    assert n1 == n0 + 1
