@@ -1104,12 +1104,20 @@ class LocalEnvironment(BaseEnvironment):
         """Clean up temp files, including orphaned atomic-write snapshots
         (``snap.tmp.<bashpid>``) a failed/interrupted mv could leave behind."""
         # See #38249.
-        import glob
         snaps = (self._snapshot_path, *getattr(self, "_scoped_snapshot_paths", ()))  # + delegated children's
-        try:
-            stale = [t for snap in snaps for t in glob.glob(f"{snap}.tmp.*")]
-        except Exception:
-            stale = []
+        # One listing per directory, not one glob per snapshot: a session env collects one scoped path per
+        # delegated child (1,489 on one Studio env), and each glob re-read a 56k-entry temp dir (~90 ms),
+        # which held gateway shutdown past its 50 s watchdog (t_57c86369).
+        bases_by_dir: dict[str, set[str]] = {}
+        for snap in snaps:
+            bases_by_dir.setdefault(os.path.dirname(snap), set()).add(os.path.basename(snap))
+        stale = []
+        for d, bases in bases_by_dir.items():
+            try:
+                names = os.listdir(d or ".")
+            except Exception:
+                continue
+            stale += [os.path.join(d, n) for n in names if ".tmp." in n and n.split(".tmp.", 1)[0] in bases]
         for f in (*snaps, self._cwd_file, *stale):
             with contextlib.suppress(OSError):
                 os.unlink(f)
