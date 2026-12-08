@@ -44,6 +44,22 @@ _INTERACTIVE_PLATFORMS = frozenset({
     "discord", "telegram", "slack", "whatsapp", "imessage", "signal", "sms",
     "messenger", "instagram", "matrix", "teams", "line", "wechat", "webhook",
     "tui", "desktop", "web", "api",
+    # t_b86e96e1 (Prism P1 31f697d6d5a3): gateway adapters a person chats through that were
+    # missing, so their live turns read `background`. Keys as gateway.config.Platform and
+    # the bundled plugins/platforms/ name them.
+    "api_server", "homeassistant", "mattermost", "whatsapp_cloud", "bluebubbles", "feishu",
+    "dingtalk", "wecom", "wecom_callback", "weixin", "qqbot", "yuanbao", "relay",
+    "google_chat", "irc", "simplex", "buzz", "photon", "raft", "ntfy",
+})
+
+# Sources no person waits on, kept explicit so every gateway platform key is in one of the
+# two sets (tests/agent/test_pool_affinity_header.py walks the registry). The lane
+# verdict does not read this set: anything outside _INTERACTIVE_PLATFORMS is background.
+# "cli" (and gateway Platform.LOCAL, which the turn runner passes as "cli") serves both an
+# interactive CLI and headless runs under one key; it stays background as on main.
+_NONINTERACTIVE_PLATFORMS = frozenset({
+    "cli", "local", "cron", "kanban", "subagent", "background_review", "curator", "gateway",
+    "tool", "email", "msgraph_webhook", "a2a",
 })
 
 
@@ -94,7 +110,7 @@ _POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs",
 # therefore the request's relay origin, read from the registry entries of the pooled names
 # above; a direct seat proxy (claude-apx-N, its own box) never shares one.
 _AFFINITY_ORIGIN_TTL_S = 60.0
-_affinity_origins_cache: "tuple[float, frozenset[str]] | None" = None
+_origins_cache: "dict[frozenset, tuple[float, frozenset[str]]]" = {}
 
 
 def _provider_base_url(name):
@@ -105,21 +121,19 @@ def _provider_base_url(name):
 
 
 def reset_affinity_relay_origins() -> None:
-    global _affinity_origins_cache
-    _affinity_origins_cache = None
+    _origins_cache.clear()
 
 
-def _affinity_relay_origins() -> frozenset:
-    """Origins (scheme://host:port) of the relays the pooled affinity lanes dial."""
-    global _affinity_origins_cache
+def _relay_origins_of(names: frozenset) -> frozenset:
+    """Origins (scheme://host:port) of the relays the pooled ``names`` dial."""
     import time
 
     now = time.monotonic()
-    cached = _affinity_origins_cache
+    cached = _origins_cache.get(names)
     if cached is not None and now - cached[0] < _AFFINITY_ORIGIN_TTL_S:
         return cached[1]
     origins = set()
-    for name in sorted(_POOL_AFFINITY_PROVIDERS):
+    for name in sorted(names):
         try:
             url = _provider_base_url(name)
         except Exception:
@@ -128,25 +142,56 @@ def _affinity_relay_origins() -> frozenset:
         if origin:
             origins.add(origin)
     out = frozenset(origins)
-    _affinity_origins_cache = (now, out)
+    _origins_cache[names] = (now, out)
     return out
 
 
-def _on_affinity_relay(agent) -> bool:
-    """True when the request goes to a relay a pooled affinity lane uses (pooled or pinned)."""
-    provider = getattr(agent, "provider", "")
-    provider = provider.strip().lower() if isinstance(provider, str) else ""
-    if provider in _POOL_AFFINITY_PROVIDERS:
-        return True
-    # The ACTIVE transport's destination: a switch/fallback to an OpenAI-wire route
-    # replaces base_url + api_mode but leaves the old _anthropic_base_url behind.
+def _affinity_relay_origins() -> frozenset:
+    """Origins (scheme://host:port) of the relays the pooled affinity lanes dial."""
+    return _relay_origins_of(_POOL_AFFINITY_PROVIDERS)
+
+
+def _active_origin(agent) -> str:
+    """The ACTIVE transport's relay origin: a switch/fallback to an OpenAI-wire route
+    replaces base_url + api_mode but leaves the old _anthropic_base_url behind."""
     url = getattr(agent, "base_url", None)
     if getattr(agent, "api_mode", None) == "anthropic_messages":
         url = getattr(agent, "_anthropic_base_url", None) or url
     if not isinstance(url, str) or not url.strip():
-        return False
-    origin = _relay_origin(url)
+        return ""
+    return _relay_origin(url)
+
+
+def _on_affinity_relay(agent) -> bool:
+    """True when the request goes to a relay a pooled affinity lane uses (pooled or pinned)."""
+    if _provider_of(agent) in _POOL_AFFINITY_PROVIDERS:
+        return True
+    origin = _active_origin(agent)
     return bool(origin) and origin in _affinity_relay_origins()
+
+
+# t_b86e96e1 (Ace 2026-12-08: dlr and dlx send the lane headers too): the dlr relay
+# (claude-dtlr / claude-dtlrs / claude-dtlrf, pinned claude-dtlx-N, :18816) and the bpr
+# relay's tui face (claude-btpr / claude-bpr-tui, :18811) get x-hermes-lane and
+# x-hermes-lane-src by the same relay-origin rule, but NOT x-hermes-session: they speak
+# the OpenAI wire, where the session is the body ``user`` key (hermes-sess:<sid>) the
+# bridge keys its CLI session on (the relay takes the header over ``user`` when both
+# are present). claude-bpr shares :18811 but keeps its own opt-in bridge lane
+# (stamp_bridge_lane), so it is excluded by name.
+_POOL_LANE_PROVIDERS = frozenset({
+    "claude-dtlr", "claude-dtlrs", "claude-dtlrf", "claude-btpr", "claude-bpr-tui",
+})
+_LANE_EXCLUDED_PROVIDERS = frozenset({"claude-bpr"})
+
+
+def _on_lane_relay(agent) -> bool:
+    """True when the request goes to the dlr relay or the bpr tui face (pooled or pinned).
+    Origin only, also for the pooled names (Prism P2 bd70d4665718): claude-btpr pointed at
+    another base URL gets nothing. The a-family keeps its name fast path as on main."""
+    if _provider_of(agent) in _LANE_EXCLUDED_PROVIDERS:
+        return False
+    origin = _active_origin(agent)
+    return bool(origin) and origin in _relay_origins_of(_POOL_LANE_PROVIDERS)
 
 
 # Pool relays that speak the error-class-v2 contract (fallback spec 2026-09-25
@@ -455,7 +500,7 @@ def stamp_correlation_headers(agent, api_kwargs):
         eh.pop(ROUTE_ID_HEADER, None)
     if _LANE_SRC_PROVIDER_RE.fullmatch(provider):
         eh[LANE_SRC_HEADER] = _pool_lane_src(agent)
-    elif not _on_affinity_relay(agent):
+    elif not (_on_affinity_relay(agent) or _on_lane_relay(agent)):
         eh.pop(LANE_SRC_HEADER, None)
     if eh or "extra_headers" in api_kwargs:
         api_kwargs["extra_headers"] = eh
@@ -696,7 +741,8 @@ def _pool_affinity_headers(agent, aux_task=None) -> dict:
       * POOL-SCOPED — only stamped for ``claude-apr`` (the api-proxy pool, api_mode
         ``anthropic_messages``; the legacy ``claude-app`` alias was retired 2026-07-08) and its
         a-family faces, plus any pinned face dialing one of their relays (t_f2d7a918,
-        :func:`_on_affinity_relay`), so they are never sent to a direct Anthropic endpoint
+        :func:`_on_affinity_relay`); the dlr relay and the bpr tui face get the lane pair
+        only (t_b86e96e1, :func:`_on_lane_relay`). None is ever sent to a direct Anthropic endpoint
         or any third party. The relay strips them before dispatching upstream (routing
         metadata on a loopback hop, no egress, no telemetry — satisfies the
         no-outbound-attribution rubric).
@@ -711,12 +757,15 @@ def _pool_affinity_headers(agent, aux_task=None) -> dict:
     ``aux_task`` (when this is called from the auxiliary-client path) drives the lane
     criticality split; a main turn passes ``aux_task=None``.
     """
-    if not _on_affinity_relay(agent):
+    if _on_affinity_relay(agent):
+        sid = getattr(agent, "session_id", None)
+        out = {}
+        if sid and isinstance(sid, str):
+            out["x-hermes-session"] = sid
+    elif _on_lane_relay(agent):
+        out = {}   # lane only: no x-hermes-session (t_b86e96e1, see _POOL_LANE_PROVIDERS)
+    else:
         return {}
-    sid = getattr(agent, "session_id", None)
-    out = {}
-    if sid and isinstance(sid, str):
-        out["x-hermes-session"] = sid
     out["x-hermes-lane"] = _pool_lane(agent, aux_task)
     out["x-hermes-lane-src"] = _pool_lane_src(agent, aux_task)
     return out
