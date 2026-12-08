@@ -2622,7 +2622,9 @@ DEFAULT_CONFIG = {
         # ``Repo:`` line(s) name only repos listed here is refused with a
         # pointer to Linear team FAC (skill factory-spec), unless the body
         # carries ``factory-fallback: <reason>`` (10+ chars). Worker follow-up
-        # cards and ``main-red:`` / ``main-tip red:`` titles are exempt.
+        # cards and ``main-red:`` / ``main-tip red:`` titles are exempt, and so
+        # is a non-code card (t_99429437): a column-0 ``kind: review|measure|
+        # operator`` body line, or a Review/Read/Measure/Outside read title.
         # enabled: false (or repos: []) turns it off.
         "factory_first": {"enabled": True, "repos": ["ANG-Ventures/fleet-ops-scripts"]},
         # Scoped board-signing grants for same-model delegate children

@@ -5972,6 +5972,10 @@ _FACTORY_FILLER_WORDS = frozenset({"and", "&", "+", "at", "in", "on", "pr", "onl
 _FACTORY_FALLBACK_RE = re.compile(r"^[ \t>*_`-]*factory-fallback:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 FACTORY_FALLBACK_MIN_CHARS = 10
 FACTORY_EXEMPT_TITLE_PREFIXES = ("main-red:", "main-tip red:")
+# Not code work (t_99429437): a column-0 ``kind: review|measure|operator`` body line, or a title that starts with
+# Review / Read / Measure / Outside read. A ``kind:`` mention mid-line in prose does not count.
+_FACTORY_NONCODE_KIND_RE = re.compile(r"^kind:[ \t]*(?:review|measure|operator)[ \t\r]*$", re.IGNORECASE | re.MULTILINE)
+_FACTORY_NONCODE_TITLE_RE = re.compile(r"^(?:outside read|review|read|measure)\b", re.IGNORECASE)
 
 
 class FactoryFirstError(ValueError):
@@ -6036,6 +6040,8 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
         return
     if (title or "").strip().lower().startswith(FACTORY_EXEMPT_TITLE_PREFIXES):
         return
+    if _FACTORY_NONCODE_TITLE_RE.match((title or "").strip()) or _FACTORY_NONCODE_KIND_RE.search(body or ""):
+        return
     enabled, factory = _factory_first_cfg()
     if not enabled or not factory:
         return
@@ -6046,7 +6052,9 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
         return
     raise FactoryFirstError(
         "factory first: %s is a factory repo; file this as a Linear issue in team FAC (skill factory-spec), not a "
-        "kanban card. If the factory cannot take it, add a body line 'factory-fallback: <why>' (%d+ chars)."
+        "kanban card. A card that changes no code passes with a body line 'kind: review', 'kind: measure' or "
+        "'kind: operator' (column 0). If the factory cannot take code work, add a body line "
+        "'factory-fallback: <why>' (%d+ chars)."
         % (", ".join(sorted(repos)), FACTORY_FALLBACK_MIN_CHARS))
 
 
