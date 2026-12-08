@@ -1086,23 +1086,52 @@ class MessageStore:
         anchor_store_id: int,
         before: int = 2,
         after: int = 3,
+        source: str | None = None,
+        conversation_id: str | None = None,
+        role: str | None = None,
+        time_from: float | None = None,
+        time_to: float | None = None,
     ) -> List[Dict[str, Any]]:
-        """Load one bounded ordered window around an exact message anchor."""
+        """Load one bounded ordered window around an exact message anchor.
+
+        The optional filters are the ones ``search`` / ``search_any`` apply, with the same clauses, so a window
+        built for an lcm_grep hit never carries a row the call's filters exclude (t_0bfb2615).
+        """
         before = min(12, max(0, int(before)))
         after = min(12, max(0, int(after)))
+        extra: List[str] = []
+        extra_args: List[Any] = []
+        source_clause, source_args = _source_filter_clause("source", source)
+        if source_clause:
+            extra.append(source_clause)
+            extra_args.extend(source_args)
+        conversation_clause, conversation_args = _conversation_filter_clause("conversation_id", conversation_id)
+        if conversation_clause:
+            extra.append(conversation_clause)
+            extra_args.extend(conversation_args)
+        if role is not None:
+            extra.append("role = ?")
+            extra_args.append(role)
+        if time_from is not None:
+            extra.append("timestamp >= ?")
+            extra_args.append(time_from)
+        if time_to is not None:
+            extra.append("timestamp <= ?")
+            extra_args.append(time_to)
+        filters = "".join(f" AND {clause}" for clause in extra)
         prior = self._conn.execute(
             f"""SELECT {_MESSAGE_SELECT_COLUMNS}
                 FROM messages
-                WHERE session_id = ? AND store_id < ? AND {_VISIBLE_MESSAGE_CLAUSE}
+                WHERE session_id = ? AND store_id < ? AND {_VISIBLE_MESSAGE_CLAUSE}{filters}
                 ORDER BY store_id DESC LIMIT ?""",
-            (session_id, anchor_store_id, before),
+            (session_id, anchor_store_id, *extra_args, before),
         ).fetchall()
         following = self._conn.execute(
             f"""SELECT {_MESSAGE_SELECT_COLUMNS}
                 FROM messages
-                WHERE session_id = ? AND store_id >= ? AND {_VISIBLE_MESSAGE_CLAUSE}
+                WHERE session_id = ? AND store_id >= ? AND {_VISIBLE_MESSAGE_CLAUSE}{filters}
                 ORDER BY store_id LIMIT ?""",
-            (session_id, anchor_store_id, after + 1),
+            (session_id, anchor_store_id, *extra_args, after + 1),
         ).fetchall()
         rows = list(reversed(prior)) + list(following)
         return [self._row_to_dict(row) for row in rows]

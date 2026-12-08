@@ -89,13 +89,28 @@ def lcm_query(term: str) -> str:
     return f'"{term}"'
 
 
-def history_hint(terms: List[str]) -> str:
-    """The text of the `history_hint` key for these identifiers (\"\" when there are none)."""
+def lcm_grep_match_any_advertised() -> bool:
+    """True when lcm_grep advertises ``match`` (lcm.grep_agent_window_chars > 0, t_0bfb2615). Any failure -> False."""
+    try:
+        from plugins.context_engine.lcm.config import grep_agent_window_chars_setting
+
+        return grep_agent_window_chars_setting() > 0
+    except Exception:
+        return False
+
+
+def history_hint(terms: List[str], match_any: bool = False) -> str:
+    """The text of the `history_hint` key for these identifiers (\"\" when there are none). ``match_any`` (only
+    when lcm_grep advertises ``match``) adds the plain-words any-term search sentence (t_0bfb2615)."""
     if not terms:
         return ""
     queries = ", ".join(repr(lcm_query(t)) for t in terms)
-    return (
+    text = (
         f"Memory does not keep work identifiers. For exact session history, call lcm_grep "
         f"once per identifier with these queries: {queries}, "
         f"e.g. lcm_grep(query={lcm_query(terms[0])!r}, session_scope='all')."
     )
+    if match_any:
+        text += (" For questions about past work, decisions or what happened, call lcm_grep with "
+                 "session_scope='all' and match='any', the question in plain words as the query.")
+    return text

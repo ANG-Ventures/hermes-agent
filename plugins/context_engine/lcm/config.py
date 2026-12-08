@@ -399,6 +399,12 @@ def _hermes_lcm_int(key: str, default: int) -> int:
         return default
 
 
+def grep_agent_window_chars_setting(default: int = 0) -> int:
+    """``lcm.grep_agent_window_chars`` (env LCM_GREP_AGENT_WINDOW_CHARS wins); also read by the mem0 history hint
+    so its match='any' sentence ships only with the lcm_grep switch on (t_0bfb2615)."""
+    return _parse_int_env("LCM_GREP_AGENT_WINDOW_CHARS", _hermes_lcm_int("grep_agent_window_chars", default))
+
+
 def _lcm_config_bool(env_key: str, cfg_key: str, default: bool) -> bool:
     """Resolve a boolean knob: env override → lcm.<cfg_key> config → default.
 
@@ -971,6 +977,13 @@ class LCMConfig:
     embedding_content_policy: str = "conversational"
     ollama_base_url: str = "http://localhost:11434"
     embedding_query_timeout_s: float = 3.0
+    # t_35f51cdc / t_0bfb2615 (default 0 = off, the tool schema and results are unchanged): > 0 exposes lcm_grep's
+    # match="any" in its schema and gives each cross-session match="any" message hit a `window` of this many
+    # characters (the hit and its session neighbours). lcm.grep_agent_window_chars / LCM_GREP_AGENT_WINDOW_CHARS.
+    grep_agent_window_chars: int = 0
+    # With grep_agent_window_chars > 0: one lcm_grep result is at most this many characters; whole hits are cut
+    # from the end and the result says how many. lcm.grep_agent_result_chars / LCM_GREP_AGENT_RESULT_CHARS.
+    grep_agent_result_chars: int = 12_000
     # Dedicated deadline for lcm_recall. It fans out three sequential arms (FTS +
     # summary KNN + chunk KNN) plus fusion, hydration, and an optional rerank, so
     # it needs more headroom than lcm_grep's single-arm query deadline above
@@ -1239,6 +1252,12 @@ class LCMConfig:
         if raw_ignore_messages is not None:
             c.ignore_message_patterns = _parse_pattern_list(raw_ignore_messages)
             c.ignore_message_patterns_source = "env"
+
+        c.grep_agent_window_chars = grep_agent_window_chars_setting(c.grep_agent_window_chars)
+        c.grep_agent_result_chars = _int(
+            "LCM_GREP_AGENT_RESULT_CHARS",
+            _hermes_lcm_int("grep_agent_result_chars", c.grep_agent_result_chars),
+        )
 
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings

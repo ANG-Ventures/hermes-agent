@@ -2376,6 +2376,51 @@ def lcm_recent(args: Dict[str, Any], **kwargs) -> str:
     return _bounded_recent_json(response, sections)
 
 
+_LCM_GREP_HIT_WINDOW_CHAR_CAP = 12_000
+# Set only by LCMEngine.handle_tool_call from config; a caller's value is dropped there (t_0bfb2615).
+LCM_GREP_INTERNAL_WINDOW_ARGS = frozenset({"hit_window_chars", "hit_window_budget"})
+
+
+def _message_hit_window(engine: "LCMEngine", hit: Dict[str, Any], query: str, char_cap: int, *,
+                        filters: Dict[str, Any] | None = None, deadline: float | None = None) -> str:
+    """The hit message and its session neighbours, at most ``char_cap`` characters (t_35f51cdc).
+
+    Built only from existing reads: ``MessageStore.load_session_window`` (its default 2 before / 3 after) and
+    ``_lcm_recall_content_window``, centred on ``_content_offset_for_query_match`` for the hit itself, on the end
+    of a message before it and on the start of a message after it. Nearest messages are filled first, later
+    messages before earlier ones at the same distance; the text is returned in session order.
+    """
+    from agent.redact import redact_sensitive_text
+    from agent.tool_dispatch_helpers import mask_cards_for_tool
+
+    anchor = int(hit["store_id"])
+    # Neighbours obey the call's role / time / source / conversation filters (independent read, case C).
+    rows = engine._store.load_session_window(str(hit.get("session_id") or ""), anchor_store_id=anchor,
+                                             **(filters or {}))
+    at = next((i for i, row in enumerate(rows) if int(row["store_id"]) == anchor), None)
+    if at is None:
+        return ""
+    remaining = char_cap
+    pieces: dict[int, str] = {}
+    for i in sorted(range(len(rows)), key=lambda i: (abs(i - at), i < at)):
+        prefix = f"{rows[i].get('role') or '?'}: "
+        if remaining <= len(prefix) or (deadline is not None and time.monotonic() >= deadline):
+            break
+        # Mask the WHOLE row before any offset or slice (Prism 3b95e777fdc4): a cut between a credential's label
+        # and its value would leave a bare value the result-level redactor no longer recognises.
+        content = mask_cards_for_tool("lcm_grep", redact_sensitive_text(str(rows[i].get("content") or ""), force=True))
+        if i == at:
+            start = _content_offset_for_query_match(content, query)
+        else:
+            start = len(content) if i < at else 0
+        text = _lcm_recall_content_window(
+            content, match_start=start, match_end=start, char_cap=remaining - len(prefix),
+        )["content"]
+        pieces[i] = prefix + text
+        remaining -= len(pieces[i]) + 1
+    return "\n".join(pieces[i] for i in sorted(pieces))
+
+
 def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     """Search raw messages + summaries with optional cross-session scoping.
 
@@ -2387,6 +2432,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     present in ``lcm.db``. ``limit`` is clamped to ``_LCM_GREP_HARD_LIMIT_CAP``
     regardless of input.
     """
+    started = time.monotonic()
     engine = _require_engine(kwargs)
     if engine is None:
         return json.dumps({"error": "LCM engine not initialized"})
@@ -2773,6 +2819,34 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         result.pop("_sort_directness", None)
         result.pop("_hybrid_summary_override", None)
 
+    # Internal (not in the tool schema): wider per-hit text for match="any" message hits (t_35f51cdc). Windows are
+    # built in rank order only while the result budget (lcm.grep_agent_result_chars) can still hold them, and only
+    # before lcm_grep's deadline (lcm.embedding_query_timeout_s); later hits keep their snippet (t_0bfb2615).
+    hit_window_chars = min(_parse_non_negative_int(args.get("hit_window_chars", 0), 0), _LCM_GREP_HIT_WINDOW_CHAR_CAP)
+    hit_window_stop: str | None = None
+    if hit_window_chars and match_any:
+        budget = _parse_non_negative_int(args.get("hit_window_budget", 0), 0) or _LCM_GREP_HIT_WINDOW_CHAR_CAP
+        window_deadline = kwargs.get("_deadline")
+        if window_deadline is None:
+            window_deadline = started + float(getattr(engine._config, "embedding_query_timeout_s", 3.0))
+        window_filters = {"role": role, "time_from": time_from, "time_to": time_to, "source": source,
+                          "conversation_id": conversation_id}
+        spent = len(json.dumps(query, ensure_ascii=False)) + 400  # the response envelope around the hits
+        for result in results[:limit]:
+            if result.get("type") != "message" or result.get("store_id") is None:
+                continue
+            spent += len(json.dumps(result, ensure_ascii=False)) + 16  # the hit itself and its "window" key
+            room = min(hit_window_chars, budget - spent)
+            if room < min(200, hit_window_chars):  # no window of any use still fits under the cap
+                hit_window_stop = "budget"
+                break
+            if time.monotonic() >= window_deadline:
+                hit_window_stop = "deadline"
+                break
+            result["window"] = _message_hit_window(engine, result, query, room,
+                                                   filters=window_filters, deadline=window_deadline)
+            spent += len(json.dumps(result["window"], ensure_ascii=False))
+
     response: Dict[str, Any] = {
         "query": query,
         "sort": sort,
@@ -2812,6 +2886,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["externalized_refs"] = externalized_refs
     if externalized_scan is not None:
         response["externalized_scan"] = externalized_scan
+    if hit_window_stop is not None:
+        response["hit_window_stop"] = hit_window_stop
     return json.dumps(response)
 
 
@@ -2948,6 +3024,7 @@ def _lcm_grep_full_text_with_deadline(
                     args,
                     engine=read_engine,
                     _limit_cap=limit_cap,
+                    _deadline=deadline,
                 )
             )
             if expired[0] or time.monotonic() >= deadline:

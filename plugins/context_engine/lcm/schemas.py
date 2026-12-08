@@ -129,6 +129,34 @@ LCM_GREP = {
     },
 }
 
+# The usage sentence the frozen session-QA bench measured (t_35f51cdc: 83.3 without it, 91.2 with it).
+LCM_GREP_HISTORY_INSTRUCTION = (
+    "For questions about past work, decisions or what happened, call lcm_grep with session_scope='all' and "
+    "match='any', the question in plain words as the query."
+)
+
+
+def lcm_grep_schema_with_match_any(schema: dict) -> dict:
+    """``LCM_GREP`` plus its ``match`` argument and the usage sentence, advertised only when
+    ``lcm.grep_agent_window_chars`` > 0 (t_35f51cdc, t_0bfb2615); with the switch off the advertised schema is
+    ``LCM_GREP`` itself."""
+    import copy
+
+    out = copy.deepcopy(schema)
+    out["description"] = out["description"].rstrip() + " " + LCM_GREP_HISTORY_INSTRUCTION
+    out["parameters"]["properties"]["match"] = {
+        "type": "string",
+        "enum": ["all", "any"],
+        "description": (
+            "'all' (default) matches messages holding every query term (FTS5 AND). 'any' ranks messages by the "
+            "rare query terms they share (bm25), so a plain-words question works as the query: use it with "
+            "session_scope='all' to search earlier sessions. Each 'any' message hit carries `window`, the hit "
+            "with the messages around it in its session."
+        ),
+        "default": "all",
+    }
+    return out
+
 LCM_RECALL = {
     "name": "lcm_recall",
     "description": (

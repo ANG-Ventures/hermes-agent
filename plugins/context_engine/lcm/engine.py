@@ -97,6 +97,7 @@ from .schemas import (
     LCM_EXPAND_QUERY,
     LCM_GREP,
     LCM_INSPECT,
+    lcm_grep_schema_with_match_any,
     LCM_LOAD_SESSION,
     LCM_COMPUTE,
     LCM_COMPILE_EVIDENCE,
@@ -530,6 +531,100 @@ def _redact_lcm_tool_result(result: str) -> str:
     if redacted == decoded:
         return result
     return json.dumps(redacted, ensure_ascii=result.isascii())
+
+
+def _cap_lcm_grep_result(result: str, cap: int) -> str:
+    """At most ``cap`` characters of an lcm_grep JSON result (t_0bfb2615; only with lcm.grep_agent_window_chars > 0).
+
+    The cap is measured on the serialized result, escaping included. Whole hits are cut from the end of
+    ``results`` until it fits; ``results_dropped_for_size`` says how many. A successful search never comes back
+    empty (Prism 8dccb4de52ae, independent read cases B/B2): with only the top hit left, the echoed ``query`` is
+    cut (``query_truncated``), then the hit's ``window`` is shrunk around the query match and removed, then its
+    ``snippet`` is cut, and last the hit is reduced to its type, store id and session id (dropping the echo fields
+    if they alone overflow), which is returned even if it is still over the cap. A result that already fits, or is not lcm_grep's JSON object, is returned
+    unchanged.
+    """
+    if cap <= 0 or not isinstance(result, str) or len(result) <= cap:
+        return result
+    try:
+        decoded = json.loads(result)
+    except ValueError:
+        return result
+    hits = decoded.get("results") if isinstance(decoded, dict) else None
+    if not isinstance(hits, list) or not hits:
+        return result
+    ascii_only = result.isascii()
+    query = str(decoded.get("query") or "")
+
+    def encode(kept: list, query_chars: int | None = None) -> str:
+        out = {**decoded, "results": kept}
+        if query_chars is not None and query_chars < len(query):
+            out["query"] = query[:query_chars]
+            out["query_truncated"] = True
+        if len(kept) < len(hits):
+            out["results_dropped_for_size"] = len(hits) - len(kept)
+        return json.dumps(out, ensure_ascii=ascii_only)
+
+    def largest(make, n: int) -> str | None:
+        """make(k) for the largest k in [0, n] whose result fits the cap (longer k never shrinks it)."""
+        lo, hi, best = 0, n, None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            encoded = make(mid)
+            if len(encoded) <= cap:
+                best, lo = encoded, mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    kept = list(hits)
+    while len(kept) > 1:
+        kept.pop()
+        encoded = encode(kept)
+        if len(encoded) <= cap:
+            return encoded
+    def with_query(hit: dict) -> str | None:
+        """``hit`` alone with the whole query echo if that fits, else with the longest query prefix that does."""
+        encoded = encode([hit])
+        return encoded if len(encoded) <= cap else largest(lambda n: encode([hit], n), len(query))
+
+    over = "x" * (cap + 1)  # stands for "does not fit" in largest()
+    top = kept[0]
+    if not isinstance(top, dict):
+        return encode(kept, 0)
+    # 1. cut the echoed query (the caller already has it)
+    fitted = with_query(top)
+    if fitted is not None:
+        return fitted
+    # 2. shrink the window around the query match. Its text was masked whole before it was cut
+    # (tools._message_hit_window), so a shorter cut exposes nothing new.
+    window = top.get("window")
+    if isinstance(window, str) and window:
+        centre = lcm_tools._content_offset_for_query_match(window, query)
+
+        def with_window(n: int) -> str:
+            text = lcm_tools._lcm_recall_content_window(window, match_start=centre, match_end=centre,
+                                                        char_cap=n)["content"] if n else ""
+            return with_query({**top, "window": text}) or over
+
+        fitted = largest(with_window, len(window) - 1)
+        if fitted is not None and json.loads(fitted)["results"][0]["window"]:
+            return fitted
+    # 3. no window: snippet and store id, the snippet cut to fit (already redacted, so a cut exposes nothing)
+    bare = {k: v for k, v in top.items() if k != "window"}
+    snippet = str(bare.get("snippet") or "")
+    fitted = largest(lambda n: with_query({**bare, "snippet": snippet[:n]}) or over, len(snippet))
+    if fitted is not None:
+        return fitted
+    # 4. the hit's identity alone; if the envelope's echo fields leave no room even for that, they go too and the
+    # result says so. Returned even over the cap: never zero hits for a successful search.
+    ident = {k: top[k] for k in ("type", "store_id", "session_id") if k in top}
+    encoded = encode([ident], 0)
+    if len(encoded) <= cap:
+        return encoded
+    return json.dumps({"results": [ident], "total_results": decoded.get("total_results", len(hits)),
+                       "results_dropped_for_size": len(hits) - 1, "fields_dropped_for_size": True},
+                      ensure_ascii=ascii_only)
 
 
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
@@ -4885,10 +4980,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # every API call). The re-vendor's job was the compaction gate, not tool
         # surface. handle_tool_call may still dispatch more (advertising fewer
         # than are dispatched is the safe direction); plugin.yaml matches these.
+        grep = LCM_GREP
+        if self._grep_agent_window_chars() > 0:  # t_35f51cdc / t_0bfb2615, default off
+            grep = lcm_grep_schema_with_match_any(LCM_GREP)
         return [
             {"type": "function", "function": schema}
             for schema in (
-                LCM_GREP,
+                grep,
                 LCM_LOAD_SESSION,
                 LCM_DESCRIBE,
                 LCM_EXPAND,
@@ -4933,11 +5031,24 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "lcm_doctor": lcm_tools.lcm_doctor,
         }
         handler = handlers.get(name)
+        window_chars = self._grep_agent_window_chars()
+        if name == "lcm_grep" and isinstance(args, dict):  # t_35f51cdc / t_0bfb2615, default off
+            # The window arguments are internal: a caller's value is always dropped and only config sets them.
+            args = {k: v for k, v in args.items() if k not in lcm_tools.LCM_GREP_INTERNAL_WINDOW_ARGS}
+            if window_chars > 0:
+                args["hit_window_chars"] = window_chars
+                args["hit_window_budget"] = int(getattr(self._config, "grep_agent_result_chars", 0) or 0)
         if handler:
             # Rows stored before ingest redaction covered a key shape still hold it raw; mask every tool
             # result on the way out (read path only, stored rows untouched). t_d3fd03ac.
-            return _redact_lcm_tool_result(handler(args, engine=self))
+            result = _redact_lcm_tool_result(handler(args, engine=self))
+            if name == "lcm_grep" and window_chars > 0:
+                result = _cap_lcm_grep_result(result, int(getattr(self._config, "grep_agent_result_chars", 0) or 0))
+            return result
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
+
+    def _grep_agent_window_chars(self) -> int:
+        return int(getattr(self._config, "grep_agent_window_chars", 0) or 0)
 
     def _database_path_source(self) -> str:
         if self._config.database_path:
