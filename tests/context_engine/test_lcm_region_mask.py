@@ -399,3 +399,31 @@ def test_authorization_scheme_longer_than_one_snap_keeps_the_header_label():  # 
     assert "vvvvvvvv" not in whole
     region = _region_window(row, at, 32)
     assert region == whole
+
+
+def _assignment_quote_row(leaf: bool = False) -> str:
+    """Prism 3b1f83f062bd: an earlier ``DB_PASSWORD=abc"`` assignment pass eats a closing quote on the whole row, so
+    the whole row pairs ``"secret"`` with ``"token"`` and masks the password; snapping to raw-row field matches
+    paired ``"token"`` with ``"password"`` instead."""
+    row = ('log "secret": "DB_PASSWORD=abc" ' + "'note': ' " + '"token": "' + "bravo " * 500 + "' "
+           + '"password": "' + "charlie " * 400 + _SYNTH + '" ' + "tail " * 2000)
+    return json.dumps({"output": row}) if leaf else row
+
+
+@pytest.mark.parametrize("leaf", [False, True], ids=["text", "json-leaf"])
+@pytest.mark.parametrize("site", ["masked_window", "masked_page", "_masked_slice"])
+def test_assignment_pass_that_eats_a_quote_does_not_change_the_region_pairing(leaf, site):
+    from plugins.context_engine.lcm import tools as lcm_tools
+
+    row = _assignment_quote_row(leaf)
+    at = row.index("Zq7Synthetic")
+    assert _no_synth(_whole_row_window(row, at, 32))
+    if site == "masked_window":
+        text = _region_window(row, at, 32)
+    elif site == "masked_page":
+        page = sm.region_page(row, at, lambda _v: 32, 32)
+        text = row[at:at + 32] if page is None else page.text
+    else:
+        out = lcm_tools._masked_slice(row, at, lambda _v: 32, 32)
+        text = row[at:at + 32] if out is None else out["content"]
+    assert _no_synth(text), text[:80]

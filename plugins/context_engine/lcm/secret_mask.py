@@ -229,6 +229,30 @@ def _long_quoted_field(text: str, margin: int) -> bool:
     return False
 
 
+def _quote_rewrite(text: str) -> bool:
+    """True when an ENV / config assignment pass may add or drop a quote char in ``text``.
+
+    Those passes run before the quoted-field passes, and a value such as ``DB_PASSWORD=abc"`` takes a quote with it,
+    so the field passes pair quotes differently from the raw text that ``_field_spans`` reads. Then no region edge is
+    safe and the row (or leaf) is masked whole (Prism 3b1f83f062bd). A value's own enclosing quotes (``\\2``) are kept
+    by the rewrite and do not count. Gates are dropped (``://``), so this flags more rows, never fewer.
+    """
+    if "=" not in text or ('"' not in text and "'" not in text):
+        return False
+    from agent.redact import (_CFG_ANCHORED_RE, _CFG_DOTTED_RE, _CFG_SECRET_WORD_RE, _ENV_ASSIGN_LOWER_RE,
+                              _ENV_ASSIGN_RE)
+
+    rxs = [_ENV_ASSIGN_RE, _ENV_ASSIGN_LOWER_RE]
+    if _CFG_SECRET_WORD_RE.search(text):
+        rxs += [_CFG_DOTTED_RE, _CFG_ANCHORED_RE]
+    for rx in rxs:
+        for m in rx.finditer(text):
+            name_value = m.group(1) + m.group(3)
+            if '"' in name_value or "'" in name_value:
+                return True
+    return False
+
+
 def _units(chunk: str, encoded: bool) -> int:
     """Non-whitespace chars in ``chunk``; ``encoded``: in its JSON-decoded form, rounded DOWN (a chunk edge may
     split an escape), so the walk over-reaches, never under-reaches."""
@@ -359,6 +383,11 @@ def _text_pieces(content: str, lo: int, hi: int, start: int, end: int, margin: i
 
     a, b = _region(content, lo, hi, start, end, margin, encode is not None)
     src = content[a:b] if encode is None else json.loads('"' + content[a:b] + '"')
+    if _quote_rewrite(src):  # a region start can let an anchored assignment pass match where the whole row's does not
+        a, b = lo, hi
+        src = content[a:b] if encode is None else json.loads('"' + content[a:b] + '"')
+        masked = mask_text(src)
+        return [] if masked == src else [(a, b, masked if encode is None else encode(masked)[1:-1])]
     masked = redact_sensitive_text(src, force=True)
     if masked == src:
         return []
@@ -396,7 +425,7 @@ def _json_pieces(content: str, start: int, end: int, margin: int) -> list[tuple[
               and not _ENV_LOOKUP_VALUE_RE.match(value)):
             masked = _mask_token(value)  # redact_sensitive_json's key rule: the value under such a key, whole
         elif (len(raw) > 2 * margin + (end - start) and value.lstrip()[:1] not in ("{", "[")
-              and _PEM_ANCHOR not in value and not _long_quoted_field(value, margin)):
+              and _PEM_ANCHOR not in value and not _long_quoted_field(value, margin) and not _quote_rewrite(value)):
             pieces.extend(_text_pieces(content, tok_s + 1, tok_e - 1, start, end, margin, encode))
             continue
         else:
@@ -436,7 +465,7 @@ def masked_segments(content: str, start: int = 0, end: int | None = None) -> tup
         pieces = [(0, n, mask_text(content))]
     elif _is_json_row(content):
         pieces = _json_pieces(content, start, end, margin)
-    elif _long_quoted_field(content, margin):
+    elif _long_quoted_field(content, margin) or _quote_rewrite(content):
         pieces = [(0, n, mask_text(content))]
     else:
         a, b = _region(content, 0, n, start, end, margin)
