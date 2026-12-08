@@ -18,7 +18,7 @@ def test_refresh_less_row_is_refused_without_a_receipt(stores, posts):  # noqa: 
     entry = pool._entries[0]
     with pytest.raises(auth.AuthError) as e:
         owner.refresh(pool, entry, True)
-    assert e.value.code == "codex_access_only_expired"   # a pool row: no #68004 singleton recovery fallthrough
+    assert e.value.code == "codex_access_only_no_refresh"   # a pool row: no #68004 singleton recovery fallthrough
     assert posts == [] and not owner._receipt(local, entry).exists()
 
 
@@ -61,4 +61,16 @@ def test_fenced_row_is_not_handed_out_after_a_refresh_less_row(stores, posts, mo
         with pytest.raises(auth.AuthError) as e:
             auth.resolve_codex_runtime_credentials()
         assert e.value.code != "codex_auth_missing_refresh_token"
+    assert posts == []
+
+
+def test_near_expiry_refresh_less_row_is_served_to_its_exp(stores, posts, monkeypatch):  # noqa: F811
+    """Inside the refresh skew but not yet expired, an access-only row is still a valid bearer: serve it, no POST."""
+    import base64, json, time
+    _, local = stores
+    monkeypatch.setattr(auth, "_probe_codex_quota_restored", lambda *a, **kw: False)
+    body = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 60, "sub": "near"}).encode()).decode().rstrip("=")
+    near = dict(jwt_row("near"), access_token=f"e30.{body}.sig", refresh_token="")
+    put(local, [near])
+    assert auth.resolve_codex_runtime_credentials()["api_key"] == near["access_token"]
     assert posts == []

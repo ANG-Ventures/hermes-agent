@@ -386,7 +386,9 @@ def refresh(pool, entry, force):
             # t_998ff11a). refresh_codex_oauth_pure would refuse before any POST anyway. Only the singleton row keeps
             # codex_auth_missing_refresh_token (the #68004 CLI-import recovery); a pool row's verdict must not send the
             # resolver to the raw pool fallback, which would hand out a row the owner just fenced.
-            code = "codex_auth_missing_refresh_token" if current.source == "device_code" else "codex_access_only_expired"
+            if not force and not auth._codex_access_token_is_expiring(current.access_token, 0):
+                return entry  # access-only and still valid: serve it to exp, the keeper re-mirrors it
+            code = "codex_auth_missing_refresh_token" if current.source == "device_code" else "codex_access_only_no_refresh"
             raise _error("Codex credential has no refresh token; authenticate at its owner.", code)
         receipt = _reserve(pool._auth_owner, current)  # durable BEFORE any POST
         try:
