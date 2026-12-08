@@ -50,8 +50,10 @@ _SECRET_PATTERNS = [
     # JSON dump) and may be followed by a closing quote: the mem0 admin key has no vendor prefix,
     # so its label is the only thing that flags it (Prism 774d138fee4a, t_c704bd3b).
     # Horizontal whitespace only around the separator: a `KEY=` with no value must not take the
-    # next .env line as its value (Prism ec42bc4c719b).
-    (re.compile(r"(?i)(?<![A-Za-z0-9])(?:secret|token|passwd|password|api[_-]?key)\b['\"]?[ \t]*[:=][ \t]*['\"]?[A-Za-z0-9/+=_-]{20,}"), "labeled_secret_assignment"),
+    # next .env line as its value (Prism ec42bc4c719b). A quoted JSON key may still reach a QUOTED
+    # value across lines (pretty-printed mem0.json), so that form allows any whitespace.
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(?:secret|token|passwd|password|api[_-]?key)\b"
+                r"(?:['\"]?[ \t]*[:=][ \t]*['\"]?|['\"]\s*:\s*['\"])[A-Za-z0-9/+=_-]{20,}"), "labeled_secret_assignment"),
 ]
 
 # A 1Password reference (op://...) is SAFE-BY-DESIGN — it's a pointer, not a secret. Never drop it.
@@ -208,7 +210,8 @@ def scan(text: str, *, entropy_check: bool = False) -> List[str]:
     if not text:
         return []
     # Replace (not delete) a ref, so `KEY=op://...` never leaves `KEY=` next to the following token.
-    scrubbed = _OP_REF.sub("<op-ref>", text)
+    # `<>` is too short to read as a quoted password value (Prism 1f7ca75b5b50).
+    scrubbed = _OP_REF.sub("<>", text)
     hits: List[str] = []
     for pat, name in _SECRET_PATTERNS:
         if pat.search(scrubbed):

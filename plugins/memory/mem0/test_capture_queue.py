@@ -318,3 +318,25 @@ def test_scrubber_label_does_not_borrow_value_across_lines():
     assert "labeled_secret_assignment" in scrub.scan(
         f"MEM0_ADMIN_API_KEY={_FX_ADMIN}\nMEM0_PREFETCH_JOIN_TIMEOUT_S=10"
     )
+
+
+# ---- A JSON key and its value may sit on different lines (Prism ec42bc4c719b round 2) ----------
+# Pretty-printed mem0.json puts whitespace (a newline) between `"api_key":` and the quoted value;
+# the same-line rule for .env must not hide that value.
+def test_scrubber_catches_quoted_json_value_on_next_line():
+    for text in (
+        '{"api_key":\n  "' + _FX_ADMIN + '"}',
+        '{\n  "admin_api_key"\n    :\n  "' + _FX_ADMIN + '"\n}',
+    ):
+        assert "labeled_secret_assignment" in scrub.scan(text), f"leaked: {text!r}"
+    # a quoted JSON key whose value is a 1Password ref stays clean, even before another setting
+    assert scrub.is_secret('{"api_key":\n  "op://Fleet/mem0-selfhost/admin_api_key",\n  "timeout": 10}') is False
+
+
+# ---- A quoted 1Password reference is never a quoted password (Prism 1f7ca75b5b50) --------------
+def test_scrubber_quoted_op_ref_after_credential_word_stays_clean():
+    for text in (
+        'The password is "op://Fleet/mem0-selfhost/password".',
+        "the sudo password is 'op://Fleet/studio/sudo'",
+    ):
+        assert scrub.scan(text) == [], f"false positive on: {text!r}"
