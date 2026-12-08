@@ -97,5 +97,7 @@ def history_hint(terms: List[str]) -> str:
     return (
         f"Memory does not keep work identifiers. For exact session history, call lcm_grep "
         f"once per identifier with these queries: {queries}, "
-        f"e.g. lcm_grep(query={lcm_query(terms[0])!r}, session_scope='all')."
+        f"e.g. lcm_grep(query={lcm_query(terms[0])!r}, session_scope='all'). "
+        f"For questions about past work, decisions or what happened, call lcm_grep with session_scope='all' "
+        f"and match='any', the question in plain words as the query."
     )

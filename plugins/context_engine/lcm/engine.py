@@ -97,6 +97,7 @@ from .schemas import (
     LCM_EXPAND_QUERY,
     LCM_GREP,
     LCM_INSPECT,
+    lcm_grep_schema_with_match_any,
     LCM_LOAD_SESSION,
     LCM_COMPUTE,
     LCM_COMPILE_EVIDENCE,
@@ -530,6 +531,32 @@ def _redact_lcm_tool_result(result: str) -> str:
     if redacted == decoded:
         return result
     return json.dumps(redacted, ensure_ascii=result.isascii())
+
+
+def _cap_lcm_grep_result(result: str, cap: int) -> str:
+    """At most ``cap`` characters of an lcm_grep JSON result (t_0bfb2615; only with lcm.grep_agent_window_chars > 0).
+
+    Whole hits are cut from the end of ``results`` until the encoded result fits; ``results_dropped_for_size``
+    says how many. A result that already fits, or is not lcm_grep's JSON object, is returned unchanged.
+    """
+    if cap <= 0 or not isinstance(result, str) or len(result) <= cap:
+        return result
+    try:
+        decoded = json.loads(result)
+    except ValueError:
+        return result
+    hits = decoded.get("results") if isinstance(decoded, dict) else None
+    if not isinstance(hits, list) or not hits:
+        return result
+    ascii_only = result.isascii()
+    kept = list(hits)
+    while kept:
+        kept.pop()
+        out = {**decoded, "results": kept, "results_dropped_for_size": len(hits) - len(kept)}
+        encoded = json.dumps(out, ensure_ascii=ascii_only)
+        if len(encoded) <= cap:
+            return encoded
+    return encoded
 
 
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
@@ -4885,10 +4912,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # every API call). The re-vendor's job was the compaction gate, not tool
         # surface. handle_tool_call may still dispatch more (advertising fewer
         # than are dispatched is the safe direction); plugin.yaml matches these.
+        grep = LCM_GREP
+        if self._grep_agent_window_chars() > 0:  # t_35f51cdc / t_0bfb2615, default off
+            grep = lcm_grep_schema_with_match_any(LCM_GREP)
         return [
             {"type": "function", "function": schema}
             for schema in (
-                LCM_GREP,
+                grep,
                 LCM_LOAD_SESSION,
                 LCM_DESCRIBE,
                 LCM_EXPAND,
@@ -4933,11 +4963,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "lcm_doctor": lcm_tools.lcm_doctor,
         }
         handler = handlers.get(name)
+        window_chars = self._grep_agent_window_chars()
+        if name == "lcm_grep" and window_chars > 0 and isinstance(args, dict):  # t_35f51cdc, default off
+            args = {**args, "hit_window_chars": window_chars}
         if handler:
             # Rows stored before ingest redaction covered a key shape still hold it raw; mask every tool
             # result on the way out (read path only, stored rows untouched). t_d3fd03ac.
-            return _redact_lcm_tool_result(handler(args, engine=self))
+            result = _redact_lcm_tool_result(handler(args, engine=self))
+            if name == "lcm_grep" and window_chars > 0:
+                result = _cap_lcm_grep_result(result, int(getattr(self._config, "grep_agent_result_chars", 0) or 0))
+            return result
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
+
+    def _grep_agent_window_chars(self) -> int:
+        return int(getattr(self._config, "grep_agent_window_chars", 0) or 0)
 
     def _database_path_source(self) -> str:
         if self._config.database_path:

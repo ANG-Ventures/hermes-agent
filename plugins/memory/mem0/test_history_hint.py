@@ -76,6 +76,7 @@ def test_hint_text_names_terms_and_lcm_grep():
     assert history_hint.history_hint([]) == ""
     h = history_hint.history_hint(["1320", "t_caf70ff0"])
     assert '"1320"' in h and '"t_caf70ff0"' in h and "lcm_grep" in h and "session_scope='all'" in h
+    assert "session_scope='all' and match='any'" in h  # t_0bfb2615: the any-term search for plain-words questions
 
 
 @pytest.mark.parametrize("term,query", [
