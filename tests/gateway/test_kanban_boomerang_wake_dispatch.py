@@ -65,7 +65,7 @@ def _config(on: bool) -> None:
         stop.unlink(missing_ok=True)
     else:
         stop.parent.mkdir(parents=True, exist_ok=True)
-        stop.write_text("")
+        stop.write_text("", encoding="utf-8")
 
 
 @pytest.fixture
@@ -443,7 +443,7 @@ def test_refused_surface_for_merged_pr_leaves_one_card_comment(env, staged):
                                      "named": "mine"}[staged]
         path = get_hermes_home() / folder / f"{tid}-read.md"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("Verdict: surface\n")
+        path.write_text("Verdict: surface\n", encoding="utf-8")
         if staged.startswith("named"):
             summary += f"; read staged at {folder}/{tid}-read.md"
     _run(env, entry, "completed", _verdict(entry, "surface", summary=summary))
@@ -504,7 +504,7 @@ def test_merged_pr_surface_delivered_while_card_open_on_a_human(env, arm, delive
     if arm not in ("operator_line", "owner_line", "unresolvable_path", "nothing", "after_read", "still_owed"):
         path = get_hermes_home() / "cache/scratch" / entry["delegation_id"] / "staged" / f"read-{tid}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("Verdict: surface\nOperator must record LIVE-EVIDENCE\n")
+        path.write_text("Verdict: surface\nOperator must record LIVE-EVIDENCE\n", encoding="utf-8")
     _run(env, entry, "completed", _verdict(entry, "surface", summary=summary))
     turns = [str(getattr(e, "text", "")) for e in env["adapter"].handled]
     if delivered:
@@ -656,7 +656,7 @@ def test_stale_read_never_names_a_staged_path_that_spells_a_pr_url(env, stage):
     folder = get_hermes_home() / "cache/scratch" / entry["delegation_id"]
     path = folder / "github.com/ANG-Ventures/hermes-agent/pull/71.md"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("Verdict: surface\n")
+    path.write_text("Verdict: surface\n", encoding="utf-8")
     summary = f"read staged at {path}"
     if stage == "execute":
         _run(env, entry, "completed", _verdict(entry, "surface", summary=summary))
@@ -1371,7 +1371,7 @@ def test_complete_verdict_turn_honours_the_kill_switch(env):
 
     stop = get_hermes_home() / "state" / ah.COMPLETE_TURN_STOP_FILE
     stop.parent.mkdir(parents=True, exist_ok=True)
-    stop.write_text("")
+    stop.write_text("", encoding="utf-8")
     try:
         tid = _card(env)
         _worker_close(tid)
@@ -1713,7 +1713,7 @@ def test_ok_verdict_failed_line_is_retried_by_the_replay_not_nooped(env):
 
     knob = get_hermes_home() / "state" / ah.HANDLED_LINE_CHAT_FILE
     knob.parent.mkdir(parents=True, exist_ok=True)
-    knob.write_text("")
+    knob.write_text("", encoding="utf-8")
     tid = _card(env)
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
@@ -2578,7 +2578,7 @@ def test_review_deadman_row_off_is_the_owner_turn(env):
     """kanban.boomerang_wake_rows.review_deadman: false -> no child; the owner session gets the page as a turn."""
     from hermes_constants import get_hermes_home
 
-    (get_hermes_home() / "config.yaml").write_text("kanban:\n  boomerang_wake_rows:\n    review_deadman: false\n")
+    (get_hermes_home() / "config.yaml").write_text("kanban:\n  boomerang_wake_rows:\n    review_deadman: false\n", encoding="utf-8")
     tid = _deadman_card(env)
     turns = _tick(env)
     assert env["dispatched"] == [] and _claims() == {}
@@ -2739,7 +2739,7 @@ def test_mechanical_wake_off_boomerang_is_the_owner_turn(env):
 def test_mechanical_wake_row_off_is_the_owner_turn(env):
     from hermes_constants import get_hermes_home
 
-    (get_hermes_home() / "config.yaml").write_text("kanban:\n  boomerang_wake_rows:\n    mechanical_wake: false\n")
+    (get_hermes_home() / "config.yaml").write_text("kanban:\n  boomerang_wake_rows:\n    mechanical_wake: false\n", encoding="utf-8")
     tid = _mechanical_card(env)
     turns = _tick(env)
     assert env["dispatched"] == [] and _claims() == {}
@@ -2922,7 +2922,7 @@ def test_bare_retries_file_migrates_restart_counts_once(tmp_path):
     assert (state.retries("t_c"), state.restart_spent("t_c")) == (1, 0)
     assert (state.retries("t_rc"), state.restart_spent("t_rc")) == (1, 1)
     state.update_claim("b|t_c|3", state=ah.STATE_TERMINAL, outcome="complete")
-    doc = json.loads(path.read_text())
+    doc = json.loads(path.read_text(encoding="utf-8-sig"))
     assert doc["retries"] == {"t_c": 1, "t_rc": 1} and doc["restart_spent"] == {"t_r": 1, "t_rc": 1}
     state.update_claim("b|t_r|7#restart1", state=ah.STATE_TERMINAL, outcome="acknowledge")
     assert state.restart_spent("t_r") == 0 and state.retries("t_c") == 1
@@ -2977,7 +2977,7 @@ def test_legacy_seed_is_migrated_once_and_a_crash_retry_is_not_refunded(tmp_path
                    "b|t|2": {"task_id": "t", "state": "running"}}}))
     state = ah.BoomerangWakeState(path)
     assert state.bump_retry("t") == 1
-    assert json.loads(path.read_text())["restart_spent"] == {}, "bump_retry left no persisted map"
+    assert json.loads(path.read_text(encoding="utf-8-sig"))["restart_spent"] == {}, "bump_retry left no persisted map"
     assert state.restart_spent("t") == 0
     state.update_claim("b|t|2", state=ah.STATE_TERMINAL, outcome="retry")
     assert state.retries("t") == 1, "a stale restart claim refunded the crash retry"
@@ -3143,7 +3143,7 @@ def test_pre_blocked_spent_file_migrates_once(tmp_path):
                    "t_both": (2, 0, 0), "t_both_handled": (2, 0, 0), "t_retry_only": (1, 0, 0),
                    "t_two_blk": (2, 0, 0), "t_blk_open": (0, 1, 0)}
     state.bump_retry("t_crash")
-    doc = json.loads(path.read_text())
+    doc = json.loads(path.read_text(encoding="utf-8-sig"))
     assert doc["retries"] == {"t_crash": 2, "t_both": 2, "t_both_handled": 2, "t_retry_only": 1,
                               "t_two_blk": 2}
     assert doc["blocked_spent"] == {"t_blk_open": 1}
@@ -3153,7 +3153,7 @@ def test_pre_blocked_spent_file_migrates_once(tmp_path):
 
 
 def _pre_blocked_file(path, claims, retries):
-    path.write_text(json.dumps({"retries": retries, "restart_spent": {}, "claims": claims}))
+    path.write_text(json.dumps({"retries": retries, "restart_spent": {}, "claims": claims}), encoding="utf-8")
     return ah.BoomerangWakeState(path)
 
 
@@ -3168,7 +3168,7 @@ def test_migration_keeps_an_unattributable_count_with_a_crash_claim(tmp_path):
     }, {"t": 1})
     assert (state.retries("t"), state.blocked_spent("t")) == (1, 0)
     state.bump_restart_retry("t")   # persist the migration
-    doc = json.loads((tmp_path / "s.json").read_text())
+    doc = json.loads((tmp_path / "s.json").read_text(encoding="utf-8-sig"))
     assert doc["retries"] == {"t": 1} and doc["blocked_spent"] == {}
 
 
@@ -3221,7 +3221,8 @@ def test_review_handoff_to_human_reviewer_dispatches_a_child_and_no_turn(env, re
     assert [(e["row"], e["mode"], e["task_id"]) for e in env["dispatched"]] == [("own_repo_review_human", "fork", tid)]
     assert turns == [], [t.text for t in turns]
     goal = ah.build_goal(env["dispatched"][0])
-    assert "allowed actions: request_changes, surface" in goal and "never approve" in goal.lower()
+    assert "allowed actions: approve, request_changes, surface" in goal and "never merge" in goal.lower()
+    assert 'approve: add "head"' in goal   # t_671c1ea1
 
 
 def test_review_handoff_to_human_reviewer_on_a_plain_wake_card_wakes_the_session(env):
@@ -3249,7 +3250,7 @@ def test_review_handoff_off_switch_restores_the_session_wake(env):
     stop = ah.review_handoff_stop_file_path()
     assert stop.name == "boomerang-wake-review-handoff.disabled"
     stop.parent.mkdir(parents=True, exist_ok=True)
-    stop.write_text("")
+    stop.write_text("", encoding="utf-8")
     _green(env, 3204)
     tid = _card(env)
     _sub(tid)
@@ -3366,7 +3367,7 @@ def test_review_deadman_off_switch_after_an_answered_handoff_dispatches_its_chil
     tid, handoff = _answered_handoff(env, 3303)
     stop = ah.review_handoff_stop_file_path()
     stop.parent.mkdir(parents=True, exist_ok=True)
-    stop.write_text("")
+    stop.write_text("", encoding="utf-8")
     _deadman_event(tid, handoff["event_id"], 0)
     env["adapter"].handled.clear()
     _tick(env)
@@ -3435,7 +3436,7 @@ def test_park_return_off_switch_restores_the_session_wake(env):
     stop = ah.park_return_stop_file_path()
     assert stop.name == "boomerang-wake-park-return.disabled"
     stop.parent.mkdir(parents=True, exist_ok=True)
-    stop.write_text("")
+    stop.write_text("", encoding="utf-8")
     tid = _card(env)
     _sub(tid)
     _park_return(tid)
@@ -3559,7 +3560,7 @@ def test_review_deadman_wait_off_switch_forks_during_a_running_handoff_child(env
     assert stop.name == "boomerang-wake-deadman-wait.disabled"
     tid, handoff = _running_handoff(env, 3503)
     stop.parent.mkdir(parents=True, exist_ok=True)
-    stop.write_text("")
+    stop.write_text("", encoding="utf-8")
     _deadman_event(tid, handoff["event_id"])
     env["adapter"].handled.clear()
     _tick(env)
@@ -3574,7 +3575,7 @@ def test_deferred_deadman_page_dispatches_when_the_stop_file_appears(env):
     assert env["dispatched"][1:] == []
     stop = ah.deadman_wait_stop_file_path()
     stop.parent.mkdir(parents=True, exist_ok=True)
-    stop.write_text("")
+    stop.write_text("", encoding="utf-8")
     _tick(env)
     assert [e["row"] for e in env["dispatched"][1:]] == ["review_deadman"]
 
@@ -3623,7 +3624,7 @@ def test_park_return_off_switch_does_not_let_a_surfaced_park_return_answer_the_d
     if stop_files:
         for stop in (ah.park_return_stop_file_path(), ah.deadman_wait_stop_file_path()):
             stop.parent.mkdir(parents=True, exist_ok=True)
-            stop.write_text("")
+            stop.write_text("", encoding="utf-8")
     _deadman_event(tid, child["event_id"], 0)
     env["adapter"].handled.clear()
     turns = _tick(env)
@@ -3679,7 +3680,7 @@ def test_moved_noise_stop_file_restores_the_strict_rule(env):
     _machine_noise(tid, entry)
     stop = get_hermes_home() / "state" / ah.MOVED_NOISE_STOP_FILE
     stop.parent.mkdir(parents=True, exist_ok=True)
-    stop.write_text("")
+    stop.write_text("", encoding="utf-8")
     res = ah.execute_verdict(entry, _verdict(entry, "request_changes", findings=["x"]))
     assert not res["ok"] and res["reason"] == "state moved"
 

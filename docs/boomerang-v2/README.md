@@ -299,7 +299,7 @@ second restart surfaces (no second automatic redispatch).
 `restart_spent[task_id]`, not `retries[task_id]`, and the reconciler decides on `restart_spent` alone
 (`>= MAX_AUTO_RETRIES` means `retry spent`). When any claim on the card goes terminal with a handled
 outcome (`complete`, `request_changes`, `redispatch`, `retry`, `handled`,
-`acknowledge`, `comment_why_waits`, `surfaced`, `stale`, `superseded`, `superseded-by-terminal`),
+`acknowledge`, `approve`, `comment_why_waits`, `surfaced`, `stale`, `superseded`, `superseded-by-terminal`),
 `restart_spent` is cleared, so the next restart cut on the card is redispatched quietly again.
 `failed`, `lost`, `stopped` and `dispatch_failed` clear nothing. `retries` stays the
 per-card-lifetime budget of the crash-class retry (D-13); the blocked assessment has its own
@@ -318,14 +318,16 @@ A boomerang child, fork or summary, runs inside the delegated-child kanban fence
 (`hermes_cli/kanban_db.py::_assert_not_delegated_child_mutation`). It opens board DBs read-only,
 and its only write is a comment tagged ` (subagent)`, which the review machinery treats as
 machine-written. So a boomerang-wake child cannot complete, send back, re-dispatch or approve
-anything itself.
+anything itself; it proposes, and the executor re-verifies before it writes.
 
 Instead, the child ends its final message with ONE verdict block:
 
 ```
 <<<BOOMERANG-VERDICT nonce=<hex16>>>>
-{"action": "complete" | "request_changes" | "redispatch" | "retry" | "surface",
- "evidence": ["<command + result>", ...], "findings": ["..."], "summary": "<line>"}
+{"action": "complete" | "request_changes" | "redispatch" | "retry" | "handled" | "acknowledge"
+           | "comment_why_waits" | "approve" | "surface",
+ "evidence": ["<command + result>", ...], "findings": ["..."], "summary": "<line>",
+ "head": "<40-hex, approve only>"}
 <<<END-VERDICT>>>
 ```
 
@@ -336,12 +338,39 @@ board write for it:
   must come last, and must carry the nonce minted for this dispatch. The nonce is never on the
   board, so a worker cannot pre-forge a verdict.
 - **Only allowed actions.** The action must be allowed for the wake row recorded at claim time:
-  - `completed`: complete, request_changes or surface.
-  - `own_repo_review_red` (a dirty, conflicted PR only since t_88864f95; an unconflicted red takes
-    no fork, like green): request_changes, redispatch or surface.
-  - `changes_requested`: redispatch or surface.
-  - `crash_first_occurrence`: retry or surface.
-  The executor never merges, approves a PR, stamps coverage, edits config or touches another card.
+
+
+  | wake row | allowed actions |
+  |---|---|
+  | `completed` | complete, request_changes, surface |
+  | `own_repo_review_red` (a dirty, conflicted PR only since t_88864f95) | request_changes, redispatch, surface |
+  | `own_repo_review_all_keys_answered` | handled, surface |
+  | `own_repo_review_human` | request_changes, **approve** (guarded), surface |
+  | `review_park_return` | comment_why_waits, surface |
+  | `changes_requested` | redispatch, surface |
+  | `blocked_assess` | retry (proven `block_resolution`; unblocks the card), surface |
+  | `crash_first_occurrence` | retry, surface |
+  | `review_deadman` | comment_why_waits, surface |
+  | `mechanical_wake` | acknowledge, surface |
+
+  The executor never merges, enqueues, edits config or touches another card.
+- **The guarded "yes" verb (t_671c1ea1, Ace 2026-12-07).** Children surfaced 87% of wakes (2,038 rows
+  12-06/07); 41% were a passing first read of a human-review handback with no verb for it.
+  - `approve` on `own_repo_review_human` (replaces D-19's "never approves" for this row only): the verdict
+    carries the 40-hex `head`; the EXECUTOR (`gateway/kanban_boomerang_yes.py`) re-reads the PR over REST: open,
+    not draft, live head equal to it. Then ONE operator APPROVE stamp through hermes-home
+    `scripts/lib/operator_approve.py --by boomerang/operator --release --batch-id <delegation>` (record
+    `kind: boomerang`), so land-on-approve merges it. The writer's own refusals are the only extra gates: open
+    Prism P0/P1, a standing send-back, the read gate (which skips exactly this delegation's `executing` claim,
+    matched by `--batch-id`, and still counts every other fork on the card), and a live head that is not `--head`.
+    On a sensitive PR a boomerang stamp is never the independent read: the lander still holds for an outside
+    reader. Any failed check, writer refusal or exception (guard or write) surfaces naming it, through the same
+    surface path as a child's own surface; a stamp the writer posted and then refused late (`REFUSED-LATE`)
+    surfaces as "stamp posted then refused late; operator check". The card stays in review (the closer closes it
+    on merge). Kill switch: `state/boomerang-wake-approve.disabled` (an unreadable switch counts as present); the
+    identity lives in hermes-home `config/operator-approvers.json` + `config/operator-of-record.json`.
+  - `complete` on `mechanical_wake` / `review_park_return` / `blocked_assess` was CUT from t_671c1ea1 (Apollo
+    send-back 2026-12-07: it must call the closer's own decision, not a second copy of it); it has its own card.
 - **`land_inherited` is retired (t_88864f95, Ace 2026-11-14).** A red check has not held a merge since
   2026-11-09, so no child proves a red is main's. A verdict carrying it is refused as an unknown action.
 - **Card, PR and assignee come from the board, never from the child.** If the card moved since
