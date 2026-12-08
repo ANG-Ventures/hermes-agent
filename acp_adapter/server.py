@@ -768,21 +768,20 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             # rooted at the client's project and edits land outside it. ``cron_session=""`` masks
             # any leaked process-global HERMES_CRON_SESSION. Nothing here drains the completion queue, so
             # a background delegate_task joins inline and its result returns in this turn (t_09a0e73f).
+            # Its own binding, made first: a failure of the session vars below must not skip it (t_02b39be4).
+            def _delegation_stateless() -> Callable[[], None]:
+                from gateway.session_context import _SESSION_DELEGATION_ASYNC, declare_stateless_for_delegation
+
+                delegation_token = declare_stateless_for_delegation()
+                return lambda: _SESSION_DELEGATION_ASYNC.reset(delegation_token)
+
             def _session_context() -> Callable[[], None]:
-                from gateway.session_context import (
-                    _SESSION_DELEGATION_ASYNC, clear_session_vars, declare_stateless_for_delegation, set_session_vars,
-                )
+                from gateway.session_context import clear_session_vars, set_session_vars
 
                 tokens = set_session_vars(
                     session_key=session_id, session_id=session_id, cwd=state.cwd, cron_session="",
                 )
-                delegation_token = declare_stateless_for_delegation()
-
-                def _clear() -> None:
-                    _SESSION_DELEGATION_ASYNC.reset(delegation_token)
-                    clear_session_vars(tokens)
-
-                return _clear
+                return lambda: clear_session_vars(tokens)
 
             def _approval() -> Callable[[], None]:
                 from tools import terminal_tool
@@ -797,6 +796,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 token = set_edit_approval_requester(edit_approval_requester)
                 return lambda: reset_edit_approval_requester(token)
 
+            _bind_guarded(stack, "delegation stateless declaration", _delegation_stateless)
             _bind_guarded(stack, "session context", _session_context)
             if approval_cb:
                 _bind_guarded(stack, "approval callback", _approval)

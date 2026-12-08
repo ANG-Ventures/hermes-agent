@@ -4919,12 +4919,26 @@ def _delegate_task_impl(
             )
             _sync_result = _execute_and_aggregate()
             if isinstance(_sync_result, dict):
+                # A child still working past delegation.child_timeout_seconds returns timed_out_running with no
+                # summary; the note must not claim its result is here (t_02b39be4).
+                _still_running = [
+                    str(r.get("subagent_id") or f"task {r.get('task_index')}")
+                    for r in _sync_result.get("results") or []
+                    if isinstance(r, dict) and r.get("status") == TIMED_OUT_RUNNING
+                ]
+                _outcome = (
+                    "SYNCHRONOUSLY and the result is included above."
+                    if not _still_running else
+                    "SYNCHRONOUSLY. Still running past the child timeout, so their results are NOT included "
+                    f"above: {', '.join(_still_running)}. Read them with delegate_task action='list' "
+                    "(late_results) before this turn ends."
+                )
                 _sync_result["note"] = (
                     "background=true is not available in this session — it cannot "
                     "receive a detached subagent result after the turn ends (a "
                     "finite chat using -Q, --oneshot, or non-TTY stdio, `hermes -z`, a cron job, a Kanban "
                     "worker, an ACP editor session, or a stateless HTTP endpoint). The subagent(s) ran "
-                    "SYNCHRONOUSLY and the result is included above."
+                    + _outcome
                 )
             return json.dumps(_sync_result, ensure_ascii=False)
 
