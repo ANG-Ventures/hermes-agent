@@ -32,6 +32,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+# Provenance metadata on auto-captured facts (capture_provenance switch). The sibling source-turn
+# reader keys on these exact names: source_session_id (str), source_turn_index (int, 1-based user
+# turn in that session), source_turn_at (ISO-8601 UTC, when the user's message arrived).
+PROVENANCE_KEYS = ("source_session_id", "source_turn_index", "source_turn_at")
+
 try:
     from .window import drain_paused as _drain_paused
 except ImportError:  # flat import (test_capture_drain.py runs with PYTHONPATH=<dir>)
@@ -392,6 +397,14 @@ class CaptureDrainWorker:
         kwargs = dict(self._write_filters)
         md = dict(kwargs.get("metadata") or {})
         md["capture_idem"] = key
+        # capture_provenance (default off): the turn's session, 1-based turn index and arrival
+        # time, stamped at enqueue. A row enqueued with the switch off has no "provenance" key, so
+        # its metadata is byte-identical to before. Only the known keys pass, never stray payload.
+        prov = payload.get("provenance")
+        if isinstance(prov, dict):
+            for pk in PROVENANCE_KEYS:
+                if prov.get(pk) not in (None, ""):
+                    md[pk] = prov[pk]
         kwargs["metadata"] = md
         if self._gate:
             kwargs["prompt"] = self._gate

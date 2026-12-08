@@ -65,3 +65,20 @@ class TestSyncExternalMemoryForTurn:
         kwargs = agent._memory_manager.sync_all.call_args.kwargs
         assert kwargs["turn_author"] == {"id": "bot:alpha", "name": "Alpha", "is_bot": True}
         assert kwargs["session_id"] == "test_session_001"
+
+    # --- Per-turn index (mem0 capture_provenance) ------------------------
+
+    def test_user_turn_count_reaches_sync_all_as_turn_index(self):
+        agent = _bare_agent()
+        agent._user_turn_count = 4
+        agent._sync_external_memory_for_turn(
+            original_user_message="What changed?", final_response="Nothing.", interrupted=False,
+        )
+        assert agent._memory_manager.sync_all.call_args.kwargs["turn_index"] == 4
+
+    def test_no_turn_count_sends_no_turn_index(self):
+        agent = _bare_agent()   # bare agent: no _user_turn_count attribute
+        agent._sync_external_memory_for_turn(
+            original_user_message="What changed?", final_response="Nothing.", interrupted=False,
+        )
+        assert "turn_index" not in agent._memory_manager.sync_all.call_args.kwargs

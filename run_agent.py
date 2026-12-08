@@ -1063,6 +1063,10 @@ class AIAgent(
             turn_author = getattr(self, "_turn_author", None)
             if turn_author is not None:
                 sync_kwargs["turn_author"] = turn_author
+            # 1-based index of this user turn in the session (hydrated from history on resume).
+            turn_index = getattr(self, "_user_turn_count", None)
+            if isinstance(turn_index, int) and turn_index > 0:
+                sync_kwargs["turn_index"] = turn_index
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
             if not is_trivial_prompt(user_text):

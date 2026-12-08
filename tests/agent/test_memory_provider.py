@@ -305,6 +305,23 @@ class TestMemoryManager:
         assert messages_only.synced_turns == [("user", "assistant", "s1", None), ("user", "assistant", "", None)]
         assert author_aware.synced_turns == [("user", "assistant", author), ("user", "assistant", None)]
 
+    def test_sync_all_forwards_turn_index_only_to_providers_that_accept_it(self):
+        class IndexMemoryProvider(FakeMemoryProvider):
+            def sync_turn(self, user_content, assistant_content, *, session_id="", turn_index=None):
+                self.synced_turns.append((user_content, assistant_content, turn_index))
+
+        legacy = FakeMemoryProvider("legacy")
+        index_aware = IndexMemoryProvider("index")
+        for p in (legacy, index_aware):
+            mgr = MemoryManager()
+            mgr.add_provider(p)
+            mgr.sync_all("user", "assistant", session_id="s1", turn_index=3)
+            mgr.sync_all("user", "assistant", session_id="s1")
+            mgr.flush_pending(timeout=5)
+
+        assert legacy.synced_turns == [("user", "assistant")] * 2
+        assert index_aware.synced_turns == [("user", "assistant", 3), ("user", "assistant", None)]
+
 
     # -- Tool routing -------------------------------------------------------
 
