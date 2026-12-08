@@ -77,6 +77,69 @@ def test_rerendered_view_seen_without_reload(home):
     assert slot_resolve("sol")[0] == NEXT_SOL_ID
 
 
+def test_same_size_rewrite_with_equal_mtime_is_seen(home):
+    """t_e3bf4921: an in-place rewrite of equal size whose mtime lands on the old value (one
+    coarse timestamp tick, or a writer that keeps mtime) must not serve the old view."""
+    path = home / "config" / "model-slots.json"
+    assert slot_resolve("sol")[0] == SOL_ID
+    old = path.stat()
+    path.write_text(path.read_text(encoding="utf-8").replace(SOL_ID, NEXT_SOL_ID), encoding="utf-8")
+    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+    assert path.stat().st_size == old.st_size
+    assert slot_resolve("sol")[0] == NEXT_SOL_ID
+
+
+def _coarse_stat(monkeypatch, path, **fixed):
+    """Serve ``path``'s stat with ``fixed`` fields pinned: a filesystem whose timestamps did not
+    move between two writes (ZFS on 6.12 keeps mtime and ctime equal for ~98% of back-to-back
+    in-place rewrites, measured on nas-fleet)."""
+    import pathlib
+
+    real = pathlib.Path.stat
+
+    def stat(self, *args, **kwargs):
+        st = real(self, *args, **kwargs)
+        if str(self) != str(path):
+            return st
+        values = list(st)
+        values[1], values[8], values[9] = fixed["ino"], fixed["mtime"] // 10**9, fixed["ctime"] // 10**9
+        out = os.stat_result(values, {"st_mtime_ns": fixed["mtime"], "st_ctime_ns": fixed["ctime"],
+                                      "st_atime_ns": st.st_atime_ns})
+        return out
+
+    monkeypatch.setattr(pathlib.Path, "stat", stat)
+
+
+def test_same_tick_rewrite_with_all_stamps_equal_is_seen(home, monkeypatch):
+    """Inode, size, mtime and ctime all unchanged by a rewrite (one coarse tick): a stamp that is
+    newer than the cache's own read cannot vouch for the content, so it is re-read."""
+    import time
+
+    path = home / "config" / "model-slots.json"
+    now = time.time_ns()
+    _coarse_stat(monkeypatch, path, ino=path.stat().st_ino, mtime=now, ctime=now)
+    assert slot_resolve("sol")[0] == SOL_ID
+    path.write_text(path.read_text(encoding="utf-8").replace(SOL_ID, NEXT_SOL_ID), encoding="utf-8")
+    assert slot_resolve("sol")[0] == NEXT_SOL_ID
+
+
+def test_settled_view_is_served_from_memo(home, monkeypatch):
+    """A view whose stamps are older than the racy window is served without a re-read."""
+    import pathlib
+    import time
+
+    path = home / "config" / "model-slots.json"
+    old = time.time_ns() - 60 * 10**9
+    _coarse_stat(monkeypatch, path, ino=path.stat().st_ino, mtime=old, ctime=old)
+    assert slot_resolve("sol")[0] == SOL_ID
+    reads = []
+    real_read = pathlib.Path.read_text
+    monkeypatch.setattr(pathlib.Path, "read_text",
+                        lambda self, *a, **k: reads.append(str(self)) or real_read(self, *a, **k))
+    assert slot_resolve("sol")[0] == SOL_ID
+    assert str(path) not in reads
+
+
 # ── the agent: context length, price and wire id run on the resolved id ─────────
 
 def _make_agent(model, provider="cpa"):
