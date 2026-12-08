@@ -309,9 +309,9 @@ def _is_mask_span(src: str, repl: str) -> bool:
 _SECRET_RUN_RE = re.compile(r"(?:\\.|[^\"',:{}\[\]\\])+", re.S)
 
 
-def _mask_runs(text: str) -> str:
+def _mask_runs(text: str, row: str = "", at: int = 0) -> str:
     """Each run between structural chars masked as a same-length label; the structure and a run's edge whitespace
-    stay at their offsets."""
+    stay at their offsets. ``row[:at]`` is the row text ahead of ``text`` (tells whether it starts inside a string)."""
 
     def repl(m: re.Match[str]) -> str:
         run = m.group(0)
@@ -324,12 +324,32 @@ def _mask_runs(text: str) -> str:
     masked = _SECRET_RUN_RE.sub(repl, text)
     if masked != text:
         return masked
-    # A secret made only of JSON punctuation has no run to mask (Prism 5f7c896d2e41, round 2): mask everything but
-    # unescaped quotes and whitespace, so the string around it stays a string.
-    return _PUNCT_SECRET_RE.sub(lambda m: fixed_width_mask(m.group(0)), text)
+    # A secret made only of JSON punctuation has no run to mask (Prism 5f7c896d2e41, round 2): mask it, but when the
+    # span holds a quote mask only what sits inside a string, so a key/value colon between strings stays (round 3).
+    units = _UNIT_RE.findall(text)
+    if '"' not in units:
+        return _PUNCT_SECRET_RE.sub(lambda m: fixed_width_mask(m.group(0)), text)
+    inside = len(_UNESCAPED_QUOTE_RE.findall(row, 0, at)) % 2 == 1
+    out: list[str] = []
+    run: list[str] = []
+    for u in units:
+        if u == '"' or not inside or u.isspace():
+            if run:
+                out.append(fixed_width_mask("".join(run)))
+                run = []
+            out.append(u)
+            if u == '"':
+                inside = not inside
+        else:
+            run.append(u)
+    if run:
+        out.append(fixed_width_mask("".join(run)))
+    return "".join(out)
 
 
 _PUNCT_SECRET_RE = re.compile(r"(?:\\.|[^\"\s\\])+", re.S)
+_UNIT_RE = re.compile(r"\\.|.", re.S)
+_UNESCAPED_QUOTE_RE = re.compile(r'(?<!\\)(?:\\\\)*"')
 
 
 # A label mask_for_storage (or the scrub script) already wrote: kept as is, so masking a stored row again is a no-op
@@ -373,7 +393,7 @@ def mask_for_storage(text: str, mask: Callable[[str], str] | None = None) -> str
         if _STORED_KEEP_RE.fullmatch(orig, cut):
             out.append(orig)  # nothing but labels (or padding) past the kept text: already masked
         else:
-            out.append(orig[:cut] + _mask_runs(orig[cut:]))
+            out.append(orig[:cut] + _mask_runs(orig[cut:], text, seg.src_start + cut))
     stored = "".join(out)
     # Safety net: the alignment can resync on a repeated run of tokens and leave a masked key outside every span
     # (a Studio tool_calls row of escaped test fixtures, t_1481197e). The redactor's own prefix patterns catch any

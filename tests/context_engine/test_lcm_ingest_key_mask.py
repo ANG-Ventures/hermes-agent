@@ -565,6 +565,14 @@ def test_password_of_only_json_punctuation_is_masked(tmp_path):
     assert decoded["password"] != pw and decoded["a"] == 1
 
 
+def test_punctuation_only_span_keeps_the_colon_between_strings():
+    # Prism 5f7c896d2e41 round 3 repro: a punctuation-only span that holds the key/value colon keeps it.
+    out = secret_mask._mask_runs('":"{[]}"', '{"password', len('{"password'))
+    assert json.loads('{"password' + out + "}") == {"password": "****"}
+    # Starting inside the value string, the whole span is masked.
+    assert secret_mask._mask_runs('{[,]}"', '{"password":"', len('{"password":"')) == '*****"'
+
+
 def test_compact_json_password_keeps_its_quotes():
     # Prism b4daebf9317a repro, run: compact separators before the value, default after it.
     text = '{"password":"hunter2 hunter2", "a": 1}'
