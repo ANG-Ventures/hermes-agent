@@ -69,13 +69,28 @@ def test_gateway_entry_rewrites_event():
     assert ev.text == "/m opus"
 
 
-def test_gateway_entry_is_wired_into_handle_message():
-    import inspect
-    from gateway import run_inbound
-    src = inspect.getsource(run_inbound)
-    body = src[src.index("async def _handle_message(self, event"):]
-    body = body[:body.index("_hm_estop_gate")]
-    assert "self._hm_model_effort_typo(event)" in body
+@pytest.mark.asyncio
+async def test_gateway_entry_is_wired_into_handle_message():
+    """_handle_message rewrites the event before the estop gate (and everything after it) sees it."""
+    from gateway.run import GatewayRunner
+
+    class _Seen(Exception):
+        pass
+
+    runner = object.__new__(GatewayRunner)
+    ev = _event("/m high")
+
+    async def _admit(event):
+        return event, event.source, True  # internal: skips the metrics hook
+
+    def _gate(event, source, is_internal):
+        raise _Seen(event.text)
+
+    runner._hm_admit_event = _admit
+    runner._hm_estop_gate = _gate
+    with pytest.raises(_Seen) as seen:
+        await runner._handle_message(ev)
+    assert str(seen.value) == "/reasoning high"
 
 
 # Red if: CLI /m high reaches the model switcher.
