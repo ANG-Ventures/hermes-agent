@@ -194,6 +194,18 @@ def user_depth(runner: Any, key: str, adapter: Any) -> int:
     return len(held) + len(active)
 
 
+def people_ahead(runner: Any, key: str, adapter: Any, event: Any) -> int:
+    """Person items in the active store ahead of *event* (the drain runs people first, by position,
+    so internal wakes never run before it). Held items are not counted: they wait for /queue run."""
+    ahead = 0
+    for e in active_items(runner, key, adapter):
+        if e is event:
+            return ahead
+        if is_person_item(runner, e):
+            ahead += 1
+    return ahead
+
+
 def rewrite_active(runner: Any, key: str, adapter: Any, items: List[Any], *, arm: Optional[bool] = True) -> bool:
     """Replace the active store with ``items`` in order; mutates the overflow list in place (I5b).
     Refuses, mutating nothing, when the adapter has no slot dict.

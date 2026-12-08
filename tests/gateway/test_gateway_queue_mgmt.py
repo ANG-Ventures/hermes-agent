@@ -7,6 +7,7 @@ entry-point tests drive ``_busy_queue_command`` / ``_hm_cmd_queue`` themselves.
 
 import asyncio
 import importlib
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -370,9 +371,9 @@ async def test_busy_queue_prompt_goes_active_while_held(rig):
     _seed(runner, adapter, "a")
     qm.hold_user_items(runner, KEY, adapter)
     reply = await runner._busy_queue_command(_cmd("/queue y"), KEY, _source())
-    assert reply == "Queued for the next turn.\n" + _STILL_HELD
+    assert reply == "⏳ Queued: you're next after the running turn.\n" + _STILL_HELD
     reply = await runner._busy_queue_command(_cmd("/queue add z"), KEY, _source())
-    assert reply == "Queued for the next turn. (2 queued)\n" + _STILL_HELD
+    assert reply == "⏳ Queued after the running turn (1 of your messages ahead).\n" + _STILL_HELD
     assert adapter._pending_messages[KEY].text == "y"                  # armed: runs when the turn ends
     assert _active(runner, adapter) == ["y", "z"] and _held(runner) == ["a"]
 
@@ -684,7 +685,7 @@ async def test_queue_ack_posts_without_the_setting(rig, monkeypatch):
     gateway_run = importlib.import_module("gateway.run")
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda *a, **k: {"display": {}})
     reply = await runner._busy_queue_command(_cmd("/q next thing"), KEY, _source())
-    assert reply == "Queued for the next turn."
+    assert reply == "⏳ Queued: you're next after the running turn."
     assert _active(runner, adapter) == ["next thing"]
 
 
@@ -705,7 +706,7 @@ async def test_queue_ack_posts_in_an_unlisted_chat(rig, monkeypatch):
     gateway_run = importlib.import_module("gateway.run")
     monkeypatch.setattr(gateway_run, "_load_gateway_config",
                         lambda *a, **k: {"display": {"queue_ack_muted_chats": ["999"]}})
-    assert await runner._busy_queue_command(_cmd("/q next thing"), KEY, _source()) == "Queued for the next turn."
+    assert await runner._busy_queue_command(_cmd("/q next thing"), KEY, _source()) == "⏳ Queued: you're next after the running turn."
 
 
 @pytest.mark.asyncio
@@ -718,4 +719,38 @@ async def test_queue_ack_mute_keeps_the_held_note(rig, monkeypatch):
     _seed(runner, adapter, "a")
     qm.hold_user_items(runner, KEY, adapter)
     reply = await runner._busy_queue_command(_cmd("/q next thing"), KEY, _source())
-    assert reply and reply.startswith("Queued for the next turn.") and len(reply) > len("Queued for the next turn.")
+    assert reply and reply.startswith("⏳ Queued: you're next after the running turn.\n") and "still held" in reply
+
+
+# --------------------------------------------------------------------------- t_85d6a430: the person's /queue ack
+# Ace 2026-12-08 00:49 (Discord 1579781949864673371): "Queued for the next turn. (9 queued)" counted 8 machine wakes
+# as ahead of him and said nothing about the wait. The ack counts people only and names the running turn's age.
+
+def _wakes(n):
+    return [_ev(f"wake {i}", internal=True) for i in range(n)]
+
+
+@pytest.mark.asyncio
+async def test_person_ack_ignores_system_items_and_names_the_turn_age(rig, monkeypatch):
+    runner, adapter = rig
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda *a, **k: {"display": {}})
+    runner._effective_busy_input_mode = lambda source: "steer"
+    assert qm.rewrite_active(runner, KEY, adapter, _wakes(8))
+    runner._session_state(KEY).turn.started_ts = time.time() - 13 * 60 - 5
+    reply = await runner._busy_queue_command(_cmd("/q how is the build"), KEY, _source())
+    assert reply == ("⏳ Queued: you're next after the running turn (started 13 min ago). "
+                     "Send it without /q to steer it in now.")
+    assert len(qm.active_items(runner, KEY, adapter)) == 9                   # queued as before
+
+
+@pytest.mark.asyncio
+async def test_person_ack_counts_only_people_ahead(rig, monkeypatch):
+    runner, adapter = rig
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda *a, **k: {"display": {}})
+    runner._effective_busy_input_mode = lambda source: "queue"               # no steer hint in queue mode
+    assert qm.rewrite_active(runner, KEY, adapter, _wakes(3) + [_ev("first")] + _wakes(2) + [_ev("second")])
+    runner._session_state(KEY).turn.started_ts = time.time() - 20
+    reply = await runner._busy_queue_command(_cmd("/q third"), KEY, _source())
+    assert reply == "⏳ Queued after the running turn (started under a minute ago) (2 of your messages ahead)."
