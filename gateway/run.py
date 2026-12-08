@@ -9704,13 +9704,19 @@ class GatewayRunner(
         stores synchronously (no await between the snapshot and the clear, so a finishing turn cannot
         dequeue one twice), then spooled in the order the old life's drain would have run them:
         person items first by position, then system items by position (``select_person_first``).
-        An item that fails to spool goes back on the overflow, in order, for the late sweep / flush.
+        An item that fails to spool (writer returns False OR raises) goes back on the overflow, in
+        order, for the late sweep / flush; one bad item never costs the items behind it.
+        Secondary-profile (multiplex) adapter slots are taken too, so a session's slot item is never
+        left behind its own overflow tail.
         """
         from collections.abc import Mapping as _Mapping
         from gateway import queue_mgmt
 
+        adapters = list((getattr(self, "adapters", None) or {}).values())
+        for amap in list((getattr(self, "_profile_adapters", None) or {}).values()):
+            adapters.extend(list((amap or {}).values()))
         taken: Dict[str, Tuple[int, List[Any]]] = {}
-        for adapter in list((getattr(self, "adapters", None) or {}).values()):
+        for adapter in adapters:
             slot = getattr(adapter, "_pending_messages", None)
             if not isinstance(slot, dict):
                 continue
@@ -9730,16 +9736,30 @@ class GatewayRunner(
                 taken[key] = (n_slot, items + tail)
         total = 0
         for key, (n_slot, items) in taken.items():
-            persons = [e for e in items if queue_mgmt.is_person_item(self, e)]
-            ordered = persons + [e for e in items if not any(e is p for p in persons)]
-            spooled, failed = 0, []
-            for event in ordered:
-                if await self._preserve_followup_across_restart(key, event, None):
-                    spooled += 1
-                else:
-                    failed.append(event)
-            if failed:
-                self._session_state(key).conversation.queued_events[:0] = [e for e in items if any(e is f for f in failed)]
+            done: set = set()
+            persons: List[Any] = []
+            try:
+                for e in items:
+                    try:
+                        if queue_mgmt.is_person_item(self, e):
+                            persons.append(e)
+                    except Exception:
+                        logger.debug("person classification failed; spooled as system", exc_info=True)
+                ordered = persons + [e for e in items if not any(e is p for p in persons)]
+                for event in ordered:
+                    try:
+                        ok = await self._preserve_followup_across_restart(key, event, None)
+                    except Exception:
+                        logger.warning("restart spool of a queued item failed session=%s", key, exc_info=True)
+                        ok = False
+                    if ok:
+                        done.add(id(event))
+            finally:
+                # Everything not durably spooled (incl. items never reached) goes back, in order.
+                failed = [e for e in items if id(e) not in done]
+                if failed:
+                    self._session_state(key).conversation.queued_events[:0] = failed
+            spooled = len(done)
             total += spooled
             logger.warning(
                 "PHASE=restart_queue_spooled session=%s slot=%d overflow=%d spooled=%d persons=%d failed=%d",

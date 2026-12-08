@@ -162,3 +162,58 @@ async def test_person_item_replays_first(home, monkeypatch):
     assert texts[0] == "person after wake 5", texts[:3]
     assert texts[1:] == [f"wake {i}" for i in range(N_WAKES + 1)]
     assert events[0].internal is False
+
+
+def _nested(depth):
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.asyncio
+async def test_one_unserializable_item_does_not_cost_the_rest(home, monkeypatch):
+    """Prism ffdc1d02b918: a writer that RAISES (json.dumps RecursionError on deeply nested metadata)
+    must not drop the items behind it; the bad item goes back on the overflow for the flush."""
+    first = _runner(home, [])
+    await asyncio.wait_for(first.start(), timeout=60)
+    try:
+        adapter = first.adapters[Platform.TELEGRAM]
+        poison = _wake("poison")
+        poison.metadata = {"nested": _nested(2000)}
+        first._enqueue_fifo(KEY, poison, adapter)
+        for i in range(1, 4):
+            first._enqueue_fifo(KEY, _wake(i), adapter)
+        n = await first._spool_queued_for_restart()
+        assert n == 3
+        assert list(first._queued_events.get(KEY) or []) == [poison]
+        assert not adapter._pending_messages
+        spooled = len(list(rf.spool_dir().glob("*.json")))
+        assert spooled == 3, spooled
+    finally:
+        first._queued_events.pop(KEY, None)
+        await asyncio.wait_for(first.stop(), timeout=30)
+
+
+@pytest.mark.asyncio
+async def test_secondary_profile_slot_is_taken_with_its_overflow(home, caplog):
+    """Prism 1a3898e61fe9: a multiplex (secondary-profile) adapter's slot is spooled in the early
+    sweep with the session's overflow, slot first, instead of being left for a teardown that a
+    watchdog force-exit skips."""
+    first = _runner(home, [])
+    await asyncio.wait_for(first.start(), timeout=60)
+    try:
+        work = _RecordingAdapter(Platform.TELEGRAM, [])
+        first._profile_adapters = {"work": {Platform.TELEGRAM: work}}
+        key = "agent:work:telegram:dm:701"
+        work._pending_messages[key] = _wake("A")
+        first._session_state(key).conversation.queued_events.append(_wake("B"))
+        with caplog.at_level(logging.INFO):
+            n = await first._spool_queued_for_restart()
+        assert n == 2
+        assert not work._pending_messages
+        assert not list(first._queued_events.get(key) or [])
+        assert f"PHASE=restart_queue_spooled session={key} slot=1 overflow=1 spooled=2" in caplog.text
+    finally:
+        first._profile_adapters = {}
+        await asyncio.wait_for(first.stop(), timeout=30)
