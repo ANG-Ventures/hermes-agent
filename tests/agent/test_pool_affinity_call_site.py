@@ -171,3 +171,133 @@ def test_wire_non_pool_provider_carries_none(provider):
     h = _headers(_agent(provider=provider))
     leaked = [k for k in _ALL if k in h]
     assert not leaked, f"{_WHERE}: non-pool provider {provider!r} carried {leaked}"
+
+
+# ── pinned faces of the pooled relays (t_f2d7a918) ───────────────────────────
+#
+# Membership is the provider's RELAY (base-URL origin), not its name: a pinned face
+# (claude-alx-N, claude-alxf-N) dials the same relay origin as claude-alr / claude-alrf
+# with ``x-hermes-pin-sub`` and must send the same session + lane headers. A direct
+# seat proxy (claude-apx-N, its own box) and any other endpoint get none. URLs below are
+# what the Studio's live PROVIDER_REGISTRY resolved on 2026-12-07.
+
+import agent.fork_ext.relay_headers as rh  # noqa: E402
+
+_LIVE_URLS = {
+    "claude-apr": "http://127.0.0.1:18810/anthropic",
+    "claude-alr": "http://127.0.0.1:18818/anthropic",
+    "claude-alrs": "http://127.0.0.1:18818/anthropic",
+    "claude-alrf": "http://127.0.0.1:18818/face/claude-alrf/anthropic",
+}
+_ALX = ("claude-alx-3", "http://127.0.0.1:18818/anthropic")
+_ALXF = ("claude-alxf-7", "http://127.0.0.1:18818/face/claude-alrf/anthropic")
+_APX = ("claude-apx-3", "http://100.110.132.0:18801/anthropic")
+
+
+@pytest.fixture
+def live_relays(monkeypatch):
+    monkeypatch.setattr(rh, "_provider_base_url", _LIVE_URLS.get)
+    rh.reset_affinity_relay_origins()
+    yield
+    rh.reset_affinity_relay_origins()
+
+
+def _pinned(provider, base_url, **kw):
+    agent = _agent(provider=provider, **kw)
+    agent.base_url = base_url
+    agent._anthropic_base_url = base_url
+    return agent
+
+
+@pytest.mark.parametrize("provider,url", [_ALX, _ALXF])
+def test_pinned_relay_face_carries_session_and_lane(live_relays, provider, url):
+    h = _headers(_pinned(provider, url, session_id="20261207_221500_alxsid"))
+    assert h.get(_SESSION) == "20261207_221500_alxsid", f"{provider}: {h}"
+    assert h.get(_LANE) == "interactive"
+    assert h.get(_LANE_SRC) == "platform=discord;delegate_depth=0;aux_task=-"
+
+
+def test_pinned_relay_face_session_follows_compaction(live_relays):
+    agent = _pinned(*_ALX, session_id="parent_sid")
+    assert _headers(agent).get(_SESSION) == "parent_sid"
+    agent.session_id = "child_sid_after_compaction"
+    assert _headers(agent).get(_SESSION) == "child_sid_after_compaction"
+
+
+def test_pinned_relay_face_lane_src_survives_per_attempt_stamp(live_relays):
+    # stamp_correlation_headers runs per HTTP attempt after the build; it must not
+    # strip the lane-src the build stamped for a relay face.
+    agent = _pinned(*_ALX)
+    kw = agent._build_api_kwargs(list(_MSGS))
+    cch.stamp_correlation_headers(agent, kw)
+    assert kw["extra_headers"].get(_LANE_SRC) == "platform=discord;delegate_depth=0;aux_task=-"
+    assert rh.ROUTE_ID_HEADER not in kw["extra_headers"]
+
+
+@pytest.mark.parametrize("provider,url", [
+    _APX,                                                    # direct seat proxy
+    ("anthropic", "https://api.anthropic.com"),              # vendor
+    ("openrouter", "https://openrouter.ai/api/v1"),          # non-Claude
+    ("claude-dslx-3", "http://127.0.0.1:18816/v1"),          # other relay (dlr), not affinity
+])
+def test_non_affinity_endpoint_carries_none(live_relays, provider, url):
+    agent = _pinned(provider, url)
+    h = _headers(agent)
+    assert not [k for k in _ALL if k in h], f"{provider} @ {url}: {h}"
+    kw = {"extra_headers": {_LANE_SRC: "stale"}}
+    cch.stamp_correlation_headers(agent, kw)
+    if not rh._LANE_SRC_PROVIDER_RE.fullmatch(provider):
+        assert _LANE_SRC not in kw["extra_headers"]
+
+
+@pytest.mark.parametrize("provider", ["claude-apr", "claude-alr"])
+def test_pooled_lane_headers_byte_equal(live_relays, provider, monkeypatch):
+    agent = _pinned(provider, _LIVE_URLS[provider], session_id="sid_pooled")
+    with_registry = _headers(agent)
+    monkeypatch.setattr(rh, "_provider_base_url", lambda name: None)
+    rh.reset_affinity_relay_origins()
+    assert _headers(agent) == with_registry
+    assert {k: with_registry[k] for k in _ALL} == {
+        _SESSION: "sid_pooled", _LANE: "interactive",
+        _LANE_SRC: "platform=discord;delegate_depth=0;aux_task=-"}
+
+
+def test_fork_seat_pin_never_rides_a_pinned_face(live_relays):
+    agent = _pinned(*_ALX)
+    agent._first_request_extra_headers = {rh.POOL_PIN_SUB_HEADER: "sub-vps-9"}
+    h = _headers(agent)
+    assert h.get(rh.POOL_PIN_SUB_HEADER) != "sub-vps-9"
+    assert agent._first_request_extra_headers is None   # consumed, not sent
+
+
+def test_registry_lookup_failure_is_no_headers(monkeypatch):
+    def boom(name):
+        raise RuntimeError("registry down")
+    monkeypatch.setattr(rh, "_provider_base_url", boom)
+    rh.reset_affinity_relay_origins()
+    try:
+        h = _headers(_pinned(*_ALX))
+        assert not [k for k in _ALL if k in h]
+    finally:
+        rh.reset_affinity_relay_origins()
+
+
+@pytest.mark.parametrize("provider,url", [
+    ("openrouter", "https://openrouter.ai/api/v1"),
+    ("claude-apx-3", "http://100.110.132.0:18801/v1"),
+])
+def test_switch_off_relay_to_chat_completions_drops_headers(live_relays, provider, url):
+    # Prism f344b5e63a66: a switch/fallback to an OpenAI-wire route replaces base_url
+    # and api_mode but leaves the old relay's _anthropic_base_url behind. Membership must
+    # follow the ACTIVE transport's destination, never the stale Anthropic field.
+    agent = _pinned(*_ALX, session_id="sid_switched")
+    assert _headers(agent).get(_SESSION) == "sid_switched"
+    agent.provider, agent.api_mode, agent.base_url = provider, "chat_completions", url
+    assert agent._anthropic_base_url == _ALX[1]          # stale field still there
+    assert rh._pool_affinity_headers(agent) == {}
+    kw = cch._merge_pool_affinity_headers(agent, {"extra_headers": {}})
+    assert not [k for k in _ALL if k in kw["extra_headers"]], kw
+    kw = {"extra_headers": {_LANE_SRC: "stale"}}
+    cch.stamp_correlation_headers(agent, kw)
+    if not rh._LANE_SRC_PROVIDER_RE.fullmatch(provider):  # apx-N stamps its own (pre-existing)
+        assert _LANE_SRC not in kw["extra_headers"]
