@@ -6897,6 +6897,7 @@ class GatewayRunner(
             event_fields,
             spool_followup,
         )
+        from gateway.session_identity import transport_profile_of
 
         fields = None
         if pending_event is not None:
@@ -6958,6 +6959,10 @@ class GatewayRunner(
                     # relay) that SessionSource.to_dict never serialises;
                     # MAC-bound so a forged record cannot assert it (t_43e058b7).
                     admission=admission_fields(src),
+                    # The bot that RECEIVED it: under multiplexing the source's
+                    # runtime profile does not name it, so a bot_profile route's
+                    # replay would look for the runtime profile's bot (Prism efa8beb427b3).
+                    transport_profile=transport_profile_of(src),
                 )
             except Exception:
                 logger.debug("restart follow-up spool failed", exc_info=True)
@@ -8559,8 +8564,10 @@ class GatewayRunner(
             from gateway.fork_ext.restart_followups import (
                 event_kwargs,
                 restored_admission,
+                restored_transport_profile,
                 take_followups,
             )
+            from gateway.session_identity import restore_identity
 
             records, stale = await asyncio.to_thread(take_followups)
         except Exception:
@@ -8575,6 +8582,9 @@ class GatewayRunner(
                 source = SessionSource.from_dict(record["source"])
                 for flag, value in restored_admission(record).items():
                     setattr(source, flag, value)
+                # Re-pin the receiving bot so delivery goes through it (or fails closed),
+                # not the runtime profile's bot; a record without the field replays as before.
+                restore_identity(source, runner=self, transport_profile=restored_transport_profile(record))
                 # In-process only: lets the intake report a replay it refuses
                 # as restart_followup_lost (the spool file is already acked).
                 source._restart_followup_session = record.get("session_key")

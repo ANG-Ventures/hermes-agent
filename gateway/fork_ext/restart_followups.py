@@ -216,6 +216,28 @@ def restored_admission(record: Dict[str, Any]) -> Dict[str, bool]:
     return {name: True for name in FAIL_CLOSED_ADMISSION_FIELDS if claimed.get(name) is True}
 
 
+def restored_transport_profile(record: Dict[str, Any]) -> Optional[str]:
+    """The receiving bot's profile a loaded record may pin on its rebuilt source.
+
+    ``None`` for a record written before the field existed (it replays as
+    before) and for one this home's spool key does not vouch for: the name
+    selects which bot's allowlist admits the replay, so an unverified one is
+    not honoured.
+    """
+    name = record.get("transport_profile")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    if record.get("_admission_verified") is not True:
+        logger.warning(
+            "PHASE=restart_followup_untrusted session=%s: transport_profile %r is not "
+            "vouched for by this home's spool key; replaying WITHOUT it",
+            record.get("session_key"),
+            name,
+        )
+        return None
+    return name.strip()
+
+
 def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Serialise every carried MessageEvent field.
 
@@ -291,6 +313,7 @@ def spool_followup(
     now: Optional[float] = None,
     event: Optional[Dict[str, Any]] = None,
     admission: Optional[Dict[str, bool]] = None,
+    transport_profile: Optional[str] = None,
 ) -> Optional[Path]:
     """Durably record ONE follow-up. Returns the file path, or None on failure.
 
@@ -298,6 +321,10 @@ def spool_followup(
     it the record replays as a plain user text message (version 1 shape).
     ``admission`` is ``admission_fields(source)``; it is stored MAC-bound (see
     the trust model above) and only restored when the MAC verifies.
+    ``transport_profile`` names the bot that RECEIVED the follow-up (multiplex
+    ``bot_profile``); the runtime profile in ``source`` does not say which bot
+    answers. Stored MAC-bound like ``admission`` (it picks the authorizing
+    allowlist) and read back by :func:`restored_transport_profile`.
     """
     if not session_key or not isinstance(text, str):
         return None
@@ -318,8 +345,11 @@ def spool_followup(
     }
     if event is not None:
         record["event"] = event
-    if admission:
-        record["admission"] = {k: admission.get(k) is True for k in ADMISSION_FIELDS}
+    if isinstance(transport_profile, str) and transport_profile.strip():
+        record["transport_profile"] = transport_profile.strip()
+    if admission or "transport_profile" in record:
+        if admission:
+            record["admission"] = {k: admission.get(k) is True for k in ADMISSION_FIELDS}
         key = _spool_key(home, create=True)
         if key is not None:
             record["mac"] = _record_mac(key, record)
