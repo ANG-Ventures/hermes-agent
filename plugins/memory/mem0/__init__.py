@@ -2119,6 +2119,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 conclude_add_fn=self._land_queued_conclude,
                 conclude_exists_fn=self._queued_conclude_landed,
                 target=self._host,
+                # Done-row retention (capture_retention.py), mem0.json `capture_retention`;
+                # absent or enabled=false (the default) => done rows are kept as today.
+                retention=self._config.get("capture_retention"),
             )
             self._capture_pipeline = pipe
             return pipe

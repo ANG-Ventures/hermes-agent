@@ -27,6 +27,8 @@ _DEFAULT_QUEUE_PATH = "~/.hermes/state/mem0-capture/capture_queue.db"
 # A queued conclude exists because the store just refused/timed out; the first drain waits this
 # long instead of hammering a store that is down right now.
 _CONCLUDE_FIRST_DRAIN_DELAY_S = 15.0
+# At most one capped retention pass per pipeline per this many seconds.
+_RETENTION_CHECK_S = 3600.0
 
 
 def default_queue_path() -> str:
@@ -97,6 +99,7 @@ class CapturePipeline:
         conclude_add_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
         conclude_exists_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
         target: str = "",   # the mem0 host this provider writes to; scopes the shared queue file
+        retention: Optional[Dict[str, Any]] = None,  # mem0.json capture_retention; None => off
     ):
         try:
             from .capture_queue import CaptureQueue
@@ -149,6 +152,26 @@ class CapturePipeline:
         self._concludes = conclude_add_fn is not None and conclude_exists_fn is not None
         self._started = False
         self._lock = threading.Lock()
+        # Retention of done turn rows (capture_retention.py), default OFF. Checked when the worker
+        # starts, at most once per _RETENTION_CHECK_S per pipeline, always on its own daemon
+        # thread, deleting at most max_rows_per_run rows. Only rows of this pipeline's (non-empty)
+        # target are deleted; a profile with no target runs no retention.
+        self._retention = None
+        try:
+            try:
+                from .capture_retention import resolve_policy
+            except ImportError:
+                from capture_retention import resolve_policy
+            pol = resolve_policy(retention)
+            if pol and not (self._target or "").strip():
+                logger.warning("mem0 capture retention: this profile has no mem0 host (target), "
+                               "so it owns no rows to prune; retention off")
+                pol = None
+            self._retention = pol
+        except Exception as e:
+            logger.warning("mem0 capture retention: policy unreadable (retention off): %s", e)
+        self._retention_checked_at = 0.0
+        self._retention_thread: Optional[threading.Thread] = None
         # Startup drain path (Greptile P1): if this process inherited pending/expired rows from a
         # prior lifetime AND capture is active, start the worker+reaper NOW — don't wait for a new
         # turn to arrive (an idle agent would otherwise never drain durable rows).
@@ -182,6 +205,45 @@ class CapturePipeline:
             if first_start:
                 logger.info("mem0 capture pipeline started (gate %s, model %s, queue depth %s)",
                             self._gate_version, self._model, self._queue.counts())
+        self._maybe_retention()
+
+    def _maybe_retention(self, now: Optional[float] = None) -> Optional[threading.Thread]:
+        """Start one retention check in the background if the policy is on. Never raises.
+        The calling (turn) thread does no I/O here: an in-memory throttle, then a daemon thread
+        that runs the capped delete pass."""
+        pol = self._retention
+        if not pol:
+            return None
+        try:
+            import time as _time
+            now = _time.time() if now is None else now
+            if now - self._retention_checked_at < _RETENTION_CHECK_S:
+                return None
+            self._retention_checked_at = now
+            if self._retention_thread is not None and self._retention_thread.is_alive():
+                return None
+            db_path, target = self._queue.db_path, self._target
+
+            def _run():
+                try:
+                    try:
+                        from .capture_retention import run_retention
+                    except ImportError:
+                        from capture_retention import run_retention
+                    s = run_retention(db_path, keep_days=pol["keep_days"], target=target,
+                                      max_rows=pol["max_rows"])
+                    logger.info("mem0 capture retention: %s", {k: s.get(k) for k in (
+                        "selected", "deleted", "more")})
+                except Exception as e:
+                    logger.warning("mem0 capture retention run failed: %s", e)
+
+            t = threading.Thread(target=_run, name="mem0-capture-retention", daemon=True)
+            self._retention_thread = t
+            t.start()
+            return t
+        except Exception as e:
+            logger.warning("mem0 capture retention check failed (non-fatal): %s", e)
+            return None
 
     def stop(self) -> None:
         with self._lock:

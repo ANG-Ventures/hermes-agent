@@ -233,6 +233,24 @@ tool returns an error and nothing is queued.
 
 Inspect: `sqlite3 <queue.db> "SELECT status,attempts,last_error FROM capture_queue WHERE kind='conclude'"`.
 
+### The capture queue keeps growing
+
+Done rows are kept forever unless `capture_retention` is on in mem0.json (default off):
+`{"capture_retention": {"enabled": true, "keep_days": 14, "max_rows_per_run": 5000}}`.
+At most once an hour per process, on a background thread (the turn path does no retention I/O),
+it deletes up to `max_rows_per_run` done **turn** rows older than `keep_days` **of its own
+target** (the mem0 host this profile writes to), each only if it is still done with the
+`updated_at` read when it was selected. A capped run continues on the next hourly check. Never
+deleted: conclude rows, pending/inflight/dead rows, other targets' rows, and rows with an empty
+target (legacy rows queued before targets were recorded). A profile with no mem0 host runs no
+retention. No archive is written: the turn text is also in the session store (state.db / LCM).
+A `keep_days` or `max_rows_per_run` that is not a number (a bool included) or is out of range
+turns retention off (logged as a warning, counted in `capture_retention.POLICY_REFUSALS`); a
+direct call refuses the same way. Manual run, or a preview with `--dry-run`:
+`python3 plugins/memory/mem0/capture_retention.py --db <queue.db> --target <mem0 host> --keep-days 14`.
+Deleting rows does not shrink the file (SQLite reuses the pages); run `sqlite3 <queue.db> VACUUM`
+once, in a quiet window, to return the space (it locks the queue while it runs).
+
 ### OSS: Qdrant connection refused
 
 ```bash
