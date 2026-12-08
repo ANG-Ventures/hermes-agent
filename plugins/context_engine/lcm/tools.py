@@ -1049,6 +1049,7 @@ def _slice_content_for_response(content: str, max_tokens: int, content_offset: i
             content,
             content_offset,
             lambda view: len(_truncate_text_to_token_budget(view, max_tokens)[0]),
+            len(sliced),
         )
         if masked is not None:
             return masked
@@ -1110,16 +1111,16 @@ def _content_offset_for_query_match(content: str, query: str | None) -> int:
     return 0
 
 
-def _masked_slice(content: str, content_offset: int, keep) -> dict[str, Any] | None:
+def _masked_slice(content: str, content_offset: int, keep, span: int) -> dict[str, Any] | None:
     """Page of a row whose keys are masked before the cut; offsets in source coordinates. None: nothing to mask.
 
     ``content_offset`` may snap back to the start of a masked span it fell inside; ``content_returned_chars`` and
     ``next_content_offset`` count SOURCE chars, so ``exact_ref`` and the next page stay on the stored row.
+    ``span``: source chars of the plain page; only a region around it is masked (t_f1a0f66e).
     """
-    segments = _lcm_secret_mask.masked_segments(content)
-    if segments is None:
+    page = _lcm_secret_mask.region_page(content, content_offset, keep, span)
+    if page is None:
         return None
-    page = _lcm_secret_mask.masked_page(content, segments, content_offset, keep)
     has_more = page.end < len(content)
     return {
         "content": page.text,
@@ -1141,21 +1142,48 @@ _SNIPPET_LEAD_CHARS = 60
 _SNIPPET_CHARS = 200
 
 
+def _snippet_source_span(content: str, snippet: Any) -> tuple[int, int] | None:
+    """Where an FTS / scan snippet sits in its row (highlight markers and edge ellipses dropped); None: not found
+    exactly once."""
+    if not isinstance(snippet, str) or not snippet:
+        return None
+    if ">>>" in content or "<<<" in content:  # literal markers in the row make the stripped core ambiguous (3b85a2d61f0c)
+        return None
+    core = snippet[3:] if snippet.startswith("...") else snippet
+    core = core[:-3] if core.endswith("...") else core
+    core = core.replace(">>>", "").replace("<<<", "")
+    if not core:
+        return None
+    at = content.find(core)
+    if at < 0 or content.find(core, at + 1) >= 0:
+        return None
+    return at, at + len(core)
+
+
 def _masked_hit_snippet(hit: Dict[str, Any], query: str | None) -> str | None:
     """A grep snippet cut from the masked row, for a row that holds a key; None: keep the FTS snippet.
 
     FTS splits ``ghp_<body>`` at ``_`` and highlights ``>>>ghp<<<``, so the key prefix is no longer contiguous and the
     dispatcher cannot mask it (Prism 3f532bc35941). Such a row gets a plain window (no highlight markers) around the
     first query term, cut from the row after masking.
+
+    Only the region around the snippet is masked to decide (t_f1a0f66e); a snippet that cannot be found in the row
+    is decided on the whole row, as before.
     """
     content = hit.get("content")
     if not isinstance(content, str) or not content:
         return None
-    segments = _lcm_secret_mask.masked_segments(content)
-    if segments is None:
+    span = _snippet_source_span(content, hit.get("snippet"))
+    if span is None:
+        if _lcm_secret_mask.masked_segments(content) is None:
+            return None
+    elif _lcm_secret_mask.masked_segments(content, *span) is None:
         return None
     start = max(0, _content_offset_for_query_match(content, query) - _SNIPPET_LEAD_CHARS)
-    page = _lcm_secret_mask.masked_page(content, segments, start, lambda _view: _SNIPPET_CHARS)
+    page = _lcm_secret_mask.region_page(content, start, lambda _view: _SNIPPET_CHARS, _SNIPPET_CHARS)
+    if page is None:
+        text = content[start:start + _SNIPPET_CHARS]
+        page = _lcm_secret_mask.MaskedPage(start, start + len(text), text, 0)
     return ("..." if page.start else "") + page.text + ("..." if page.end < len(content) else "")
 
 
@@ -1175,20 +1203,18 @@ def _masked_recall_snippet(engine: "LCMEngine", hit: Dict[str, Any], snippet: st
     content = str((row or {}).get("content") or "")
     if not content or snippet == content:
         return snippet
-    segments = _lcm_secret_mask.masked_segments(content)
-    if segments is None:
-        return snippet
     offset = hit.get("content_offset")
     if isinstance(offset, int) and offset >= 0 and content[offset:offset + len(snippet)] == snippet:
-        return _lcm_secret_mask.masked_page(content, segments, offset, lambda _view: len(snippet)).text
-    return _masked_hit_snippet({"content": content}, query) or snippet
+        page = _lcm_secret_mask.region_page(content, offset, lambda _view: len(snippet), len(snippet))
+        return snippet if page is None else page.text
+    return _masked_hit_snippet({"content": content, "snippet": snippet}, query) or snippet
 
 
 def _full_content_slice(content: str, content_offset: int = 0) -> dict[str, Any]:
     content = content or ""
     content_offset = min(max(0, content_offset), len(content))
     if content_offset:
-        masked = _masked_slice(content, content_offset, None)
+        masked = _masked_slice(content, content_offset, None, len(content) - content_offset)
         if masked is not None:
             return masked
     sliced = content[content_offset:]
@@ -1858,7 +1884,7 @@ def _slice_loaded_content(content: Any, max_content_chars: int) -> dict[str, Any
     has_more = len(sliced) < len(text)
     if has_more and max_content_chars > 0:
         # A cut row: mask it whole first, so the cut cannot leave a key fragment (t_66d769d6).
-        masked = _masked_slice(text, 0, lambda _view: max_content_chars)
+        masked = _masked_slice(text, 0, lambda _view: max_content_chars, max_content_chars)
         if masked is not None:
             return {
                 "content": masked["content"],
@@ -2395,29 +2421,39 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
         response["sections"].pop()
         response["returned_sections"] = len(response["sections"])
         content = str(section.get("content") or "")
-        low, high = 0, len(content)
-        best: dict[str, Any] | None = None
-        segments = _lcm_secret_mask.masked_segments(content)  # cut from the masked section (t_66d769d6)
-        while low <= high:
-            midpoint = (low + high) // 2
-            candidate = dict(section)
-            if segments is None or midpoint <= 0 or midpoint >= len(content):
-                candidate["content"] = content[:midpoint]
-            else:
-                candidate["content"] = _lcm_secret_mask.masked_page(
-                    content, segments, 0, lambda _view, n=midpoint: n
-                ).text
-            candidate["content_truncated"] = midpoint < len(content)
-            response["sections"].append(candidate)
-            response["returned_sections"] = len(response["sections"])
-            fits = len(encode()) <= _LCM_RECENT_MAX_RESPONSE_CHARS
-            response["sections"].pop()
-            response["returned_sections"] = len(response["sections"])
-            if fits:
-                best = candidate
-                low = midpoint + 1
-            else:
-                high = midpoint - 1
+        # Cut from the masked section (t_66d769d6), masked only over the prefix the search can reach; a fit that
+        # reaches the end of that prefix widens it and searches again (t_f1a0f66e).
+        reach = min(len(content), _LCM_RECENT_MAX_RESPONSE_CHARS)
+        while True:
+            segments = _lcm_secret_mask.masked_segments(content, 0, reach)
+            if segments is not None:
+                reach = max(reach, segments[-1].src_end)
+            low, high = 0, reach
+            best: dict[str, Any] | None = None
+            best_midpoint = -1
+            while low <= high:
+                midpoint = (low + high) // 2
+                candidate = dict(section)
+                if segments is None or midpoint <= 0 or midpoint >= len(content):
+                    candidate["content"] = content[:midpoint]
+                else:
+                    candidate["content"] = _lcm_secret_mask.masked_page(
+                        content, segments, 0, lambda _view, n=midpoint: n
+                    ).text
+                candidate["content_truncated"] = midpoint < len(content)
+                response["sections"].append(candidate)
+                response["returned_sections"] = len(response["sections"])
+                fits = len(encode()) <= _LCM_RECENT_MAX_RESPONSE_CHARS
+                response["sections"].pop()
+                response["returned_sections"] = len(response["sections"])
+                if fits:
+                    best, best_midpoint = candidate, midpoint
+                    low = midpoint + 1
+                else:
+                    high = midpoint - 1
+            if best_midpoint < reach or reach >= len(content):
+                break
+            reach = min(len(content), 2 * reach)
         if best is not None:
             response["sections"].append(best)
             response["returned_sections"] = len(response["sections"])

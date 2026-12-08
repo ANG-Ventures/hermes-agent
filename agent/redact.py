@@ -111,6 +111,18 @@ def redact_registered_vault_values(text: str) -> str:
             text = text.replace(value, "«redacted-vault-secret»")
     return text
 
+
+def registered_redaction_max_len() -> int:
+    """Length of the longest vault secret / configured credential form registered for the current profile (0: none).
+
+    LCM masks a region around a cut instead of a whole row and widens the region's margin to this (t_f1a0f66e).
+    """
+    with _VAULT_REDACTION_LOCK:
+        scope = _vault_scope()
+        lengths = [len(v) for v in (_VAULT_REDACTION_VALUES.get(scope) or ())]
+        lengths += [len(v) for v in (_CREDENTIAL_REDACTION_VALUES.get(scope) or {}).values()]
+    return max(lengths, default=0)
+
 # Sensitive query-string param names (case-insensitive): opaque tokens / OAuth
 # codes / pre-signed signatures with no vendor prefix.
 # Ported from nearai/ironclaw#2529 — catches tokens whose values don't match any known vendor prefix regex
