@@ -1407,6 +1407,10 @@ def _mark_submitted_once(
         return True
 
 
+#: A child result's output_schema outcome fields, carried onto a single-goal completion event.
+SCHEMA_KEYS = ("schema_valid", "schema_retries", "schema_errors", "schema_note")
+
+
 def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: str) -> dict[str, Any]:
     route = record.get("route") or {}
     source = record.get("source") or {}
@@ -1464,6 +1468,12 @@ def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: st
         "completed_at": completed_at,
         "exit_reason": _safe_get(result, "exit_reason"),
     }
+    # The output_schema outcome of a single-goal result, so its completion says the answer is unvalidated
+    # (process_registry_notifications._schema_lines; Prism c13e41309c6f).
+    for key in SCHEMA_KEYS:
+        value = _safe_get(result, key, _MISSING)
+        if value is not _MISSING:
+            payload[key] = value
     # The envelope is MANDATORY and whole-record checksummed. Any
     # runner-controlled value the durable registry cannot serialize would abort
     # the terminal write and lose a completed job, so sweep every field rather

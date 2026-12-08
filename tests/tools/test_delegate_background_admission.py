@@ -276,3 +276,44 @@ def test_single_event_completion_carries_output_schema_failure():
     assert "OUTPUT_SCHEMA NOT SATISFIED" in text, text
     assert "schema error: $: expected object" in text
     assert text.index("OUTPUT_SCHEMA NOT SATISFIED") < text.index("not json at all")
+
+
+def _schema_failed_result():
+    return {"status": "completed", "summary": "not json at all", "api_calls": 2, "duration_seconds": 1.0,
+            "schema_valid": False, "schema_retries": 1, "schema_errors": ["$: expected object"],
+            "schema_note": "Final answer does not satisfy the declared output_schema"}
+
+
+def test_single_goal_completion_builders_carry_the_schema_outcome(monkeypatch):
+    """Prism c13e41309c6f: both single-goal event builders (the in-memory push and the durable terminal payload) keep
+    the child's schema fields, so the single-event formatter can say the answer is unvalidated."""
+    from tools import async_delegation as ad
+    from tools import async_delegation_store as store
+    from tools.process_registry import process_registry
+    from tools.process_registry_notifications import _format_async_delegation
+
+    record = {"delegation_id": "d-s1", "attempt": {"attempt_id": "a1"}, "created_at": 1.0,
+              "source": {"kind": "single", "tasks": [{"goal": "investigate X"}]}, "route": {}, "execution": {}}
+    durable = store._terminal_payload(record, _schema_failed_result(), "completed")
+    assert not durable.get("is_batch")
+    assert durable["schema_errors"] == ["$: expected object"] and durable["schema_valid"] is False
+
+    pushed = []
+    monkeypatch.setattr(ad, "_persist_completion", lambda evt, result: None)
+    monkeypatch.setattr(process_registry.completion_queue, "put", pushed.append)
+    ad._push_completion_event({"delegation_id": "d-s2", "goal": "investigate X"}, _schema_failed_result(), "completed")
+    assert pushed and pushed[0]["schema_errors"] == ["$: expected object"]
+
+    for evt in (durable, pushed[0]):
+        text = _format_async_delegation(evt)
+        assert "OUTPUT_SCHEMA NOT SATISFIED (after 1 retry)" in text, text
+        assert text.index("OUTPUT_SCHEMA NOT SATISFIED") < text.index("not json at all")
+
+
+def test_clipped_schema_error_keeps_the_reason():
+    """Prism 4cad3b84ff97: jsonschema puts the reason after the quoted value; a clipped line keeps both ends."""
+    from tools.process_registry_notifications import _schema_lines
+
+    text = "\n".join(_schema_lines({"schema_valid": False, "schema_errors": ["$: " + "x" * 10_000 + " is not of type 'object'"]}))
+    assert "is not of type 'object'" in text
+    assert "chars omitted" in text and len(text) < 1_000
