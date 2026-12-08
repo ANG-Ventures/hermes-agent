@@ -518,27 +518,92 @@ def _experience_module():
     return capture_experience
 
 
-def build_experience_lane(router_cfg: Dict[str, Any]) -> Optional[Any]:
+def _experience_enabled(router_cfg: Any) -> bool:
+    lane_cfg = router_cfg.get("experience_lane") if isinstance(router_cfg, dict) else None
+    return isinstance(lane_cfg, dict) and str(lane_cfg.get("enabled", False)).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def build_experience_lane(router_cfg: Dict[str, Any], home: Optional[str] = None) -> Optional[Any]:
     """The experience lane from `mem0_capture_router.experience_lane`, or None when absent/off
-    (the default). A bad sub-block logs and returns None: it must never take the live world/prefs
-    router down with it."""
-    lane_cfg = router_cfg.get("experience_lane") or {}
-    if not isinstance(lane_cfg, dict) or str(lane_cfg.get("enabled", False)).strip().lower() not in (
-            "1", "true", "yes", "on"):
+    (the default). `home` is the owning profile's HERMES_HOME (default staging dir lives under it;
+    None = this context's home). A bad sub-block, or one whose roots overlap the world lane's roots,
+    logs and returns None: it must never take the live world/prefs router down with it."""
+    if not _experience_enabled(router_cfg):
         return None
+    lane_cfg = router_cfg["experience_lane"]
     try:
         ce = _experience_module()
-        return ce.ExperienceLane(
+        staging = lane_cfg.get("staging_dir")
+        lane = ce.ExperienceLane(
             prompt=_load_prompt(ce.PROMPT_FILE),
-            staging_dir=str(lane_cfg.get("staging_dir", ce.DEFAULT_STAGING_DIR)),
+            staging_dir=str(staging) if staging is not None else None,
             brain_dir=str(lane_cfg.get("brain_dir", ce.DEFAULT_BRAIN_DIR)),
             staging_mode=bool(lane_cfg.get("staging_mode", True)),
             max_events_per_turn=int(lane_cfg.get("max_events_per_turn", ce.DEFAULT_MAX_EVENTS)),
             prefilter=bool(lane_cfg.get("prefilter", True)),
+            home=home,
         )
+        clash = lane.overlaps(os.path.expanduser(str(router_cfg.get("staging_dir", _DEFAULT_STAGING_DIR))),
+                              os.path.expanduser(str(router_cfg.get("brain_inbox_dir", _DEFAULT_BRAIN_INBOX))))
+        if clash:
+            logger.warning("capture-router: experience lane refused (lane off): its roots overlap the "
+                           "world lane's %s", clash)
+            return None
+        return lane
     except Exception as e:
         logger.warning("capture-router: experience lane build failed (lane off): %s", e)
         return None
+
+
+# profile name -> ((mem0.json path, mtime_ns, size), lane-or-None, status)
+_PROFILE_LANES: Dict[str, Tuple[Any, Optional[Any], str]] = {}
+_PROFILE_LANES_LOCK = threading.Lock()
+
+
+def experience_lane_for_profile(profile: Optional[str]) -> Tuple[Optional[Any], str]:
+    """The experience lane of the profile that QUEUED a turn, from THAT profile's own mem0.json.
+
+    One drain serves every profile that shares the queue file, so the drain owner's config must not
+    decide another profile's lane. Returns (lane, status): status is "on", "off" (switch off or no
+    mem0.json), "refused" (switch on, block invalid or colliding) or "unresolved" (no profile on
+    the row, invalid name, missing home dir, unreadable config): the caller skips the lane (fail
+    closed). Never raises. Cached per profile on the config file's (mtime, size)."""
+    name = str(profile or "").strip()
+    if not name:
+        return None, "unresolved"
+    try:
+        from hermes_cli.profiles import get_profile_dir
+        home = Path(get_profile_dir(name))
+        if not home.is_dir():
+            return None, "unresolved"
+        path = home / "mem0.json"
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return None, "off"
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        with _PROFILE_LANES_LOCK:
+            hit = _PROFILE_LANES.get(name)
+        if hit is not None and hit[0] == key:
+            return hit[1], hit[2]
+        with open(path, encoding="utf-8-sig") as fh:
+            cfg = json.load(fh)
+        if not isinstance(cfg, dict):
+            return None, "unresolved"
+    except Exception as e:
+        logger.debug("capture-router: experience lane: profile %r unresolved: %s", name, e)
+        return None, "unresolved"
+    router_cfg = cfg.get("mem0_capture_router") or {}
+    router_cfg = router_cfg if isinstance(router_cfg, dict) else {}
+    lane = build_experience_lane(router_cfg, home=str(home))
+    status = "on" if lane is not None else ("refused" if _experience_enabled(router_cfg) else "off")
+    with _PROFILE_LANES_LOCK:
+        _PROFILE_LANES[name] = (key, lane, status)
+    return lane, status
+
+
+_LANE_FROM_ROUTER = object()  # route_turn default: use the lane the router was built with
 
 
 class CaptureRouter:
@@ -603,12 +668,15 @@ class CaptureRouter:
 
     def route_turn(self, user: str, assistant: str, *, turn_id: str, session: str,
                    ts: Optional[str] = None, profile: Optional[str] = None,
-                   occurred_at: Optional[float] = None) -> Dict[str, Any]:
+                   occurred_at: Optional[float] = None,
+                   experience_lane: Any = _LANE_FROM_ROUTER) -> Dict[str, Any]:
         """Full router pass for ONE turn. Runs the two concurrent extractions, applies the
         deterministic class router + dedup, and STAGES world/event facts. Returns a structured
         result for observability/replay. Never raises (fail-soft).
 
-        occurred_at: the turn's enqueue time (epoch s); read only by the experience lane."""
+        occurred_at: the turn's enqueue time (epoch s); read only by the experience lane.
+        experience_lane: this turn's lane (the queuing profile's, resolved by the drain), or None
+        for none; omitted = the lane this router was constructed with (direct callers)."""
         result: Dict[str, Any] = {
             "turn_id": turn_id, "session": session, "ts": ts,
             "prefs_facts": [], "world_facts": [], "world_dropped": [],
@@ -631,8 +699,10 @@ class CaptureRouter:
             result["staged_path"] = str(existing[0])
             return result
         exp_pool = exp_future = None
-        if getattr(self, "_experience", None) is not None:  # lane off => unchanged path
-            exp_pool, exp_future = self._start_experience(user, assistant, turn_id=turn_id,
+        lane = getattr(self, "_experience", None) if experience_lane is _LANE_FROM_ROUTER \
+            else experience_lane
+        if lane is not None:  # lane off => unchanged path
+            exp_pool, exp_future = self._start_experience(lane, user, assistant, turn_id=turn_id,
                                                           profile=profile, occurred_at=occurred_at,
                                                           result=result)
         try:
@@ -643,7 +713,7 @@ class CaptureRouter:
             return result
         finally:
             if exp_future is not None:
-                self._finish_experience(exp_pool, exp_future, user, assistant, turn_id=turn_id,
+                self._finish_experience(lane, exp_pool, exp_future, user, assistant, turn_id=turn_id,
                                         session=session, occurred_at=occurred_at, result=result)
 
         prefs_res, world_res = passes["prefs"], passes["world"]
@@ -698,18 +768,19 @@ class CaptureRouter:
         return result
 
     # -- experience lane (capture_experience.py) -----------------------------
-    def _start_experience(self, user: str, assistant: str, *, turn_id: str,
+    def _start_experience(self, lane, user: str, assistant: str, *, turn_id: str,
                           profile: Optional[str], occurred_at: Optional[float],
                           result: Dict[str, Any]):
         """Submit the experience pass so it runs CONCURRENTLY with the two existing passes.
-        Returns (pool, future); (None, None) when the lane is off, the turn is already staged,
-        or the prefilter finds no identifier in the turn. Never raises."""
-        lane = getattr(self, "_experience", None)
-        if lane is None:
-            return None, None
+        Returns (pool, future); (None, None) when the turn is already staged, the lane's roots
+        overlap this router's world roots, or the prefilter finds no identifier. Never raises."""
         try:
             ce = _experience_module()
             lane.stats["turns_seen"] += 1
+            clash = lane.overlaps(self._staging_dir, self._brain_inbox)
+            if clash:
+                result["experience"] = {"events": [], "skipped": "dir_collision"}
+                return None, None
             done = lane.already_staged(turn_id)
             if done:
                 result["experience"] = {"staged_path": done, "skipped": "already_staged"}
@@ -728,11 +799,10 @@ class CaptureRouter:
             result["experience"] = {"events": [], "error": f"start failed: {e}"}
             return None, None
 
-    def _finish_experience(self, pool, fut, user: str, assistant: str, *, turn_id: str,
+    def _finish_experience(self, lane, pool, fut, user: str, assistant: str, *, turn_id: str,
                            session: str, occurred_at: Optional[float],
                            result: Dict[str, Any]) -> None:
         """Collect the experience pass, ground it (id guard, scrub, cap) and stage it. Never raises."""
-        lane = self._experience
         try:
             res = fut.result()
             ce = _experience_module()
@@ -758,7 +828,7 @@ class CaptureRouter:
                 content = ce.render_markdown(g["kept"], turn_id=turn_id, session=session,
                                              occurred_at=ce.occurred_iso(occurred_at, now),
                                              staged_at=now.isoformat())
-                path = os.path.join(lane.dest_dir, now.strftime("%Y-%m-%d"), f"{turn_id}.md")
+                path = lane.path_for(now.strftime("%Y-%m-%d"), turn_id)
                 self._write(path, content)
                 out["staged_path"] = path
                 lane.stats["events_staged"] += len(g["kept"])
@@ -863,7 +933,8 @@ def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
             brain_inbox_dir=str(router_cfg.get("brain_inbox_dir", _DEFAULT_BRAIN_INBOX)),
             staging_mode=bool(router_cfg.get("staging_mode", True)),
             confidence_floor=float(router_cfg.get("confidence_floor", 0.0)),
-            experience_lane=build_experience_lane(router_cfg),
+            # No experience lane here: the drain serves every profile on the queue and resolves
+            # each row's lane from the queuing profile's own config (experience_lane_for_profile).
         )
     except Exception as e:
         logger.warning("capture-router: build failed (router disabled): %s", e)

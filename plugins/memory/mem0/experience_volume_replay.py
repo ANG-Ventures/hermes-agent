@@ -64,7 +64,7 @@ def main() -> int:
         primary_secret_ref=cfg["primary_secret_ref"], fallback_secret_ref=cfg["fallback_secret_ref"],
         auth_fn=_op_read)
     prompt = open(os.path.join(HERE, "assets", ce.PROMPT_FILE), encoding="utf-8-sig").read()
-    lane = ce.ExperienceLane(prompt=prompt)
+    lane = ce.ExperienceLane(prompt=prompt, home=os.path.dirname(os.path.expanduser(a.config)))
 
     db = sqlite3.connect(f"file:{os.path.expanduser(a.queue)}?mode=ro", uri=True)
     since = time.time() - a.days * 86400

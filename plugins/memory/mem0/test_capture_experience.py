@@ -8,7 +8,10 @@ import json
 from datetime import datetime, timezone
 
 import capture_experience as ce
-from capture_router import BridgeExtractor, CaptureRouter, build_router_from_config
+import capture_router
+import capture_scrub
+from capture_router import (BridgeExtractor, CaptureRouter, build_experience_lane,
+                            build_router_from_config, experience_lane_for_profile)
 from capture_queue import CaptureQueue, idem_key
 from capture_drain import CaptureDrainWorker
 
@@ -62,20 +65,30 @@ GOOD = {"content": "PR #1320 merged as 3f9c2ab7", "class": "experience",
 def test_prefilter_sees_identifiers_and_ignores_plain_numbers():
     for text in ("merged PR #1320", "see t_21aeb357", "commit 3f9c2ab7 is bad", "run 4471 failed",
                  "ANG-Ventures/hermes-agent#88", "bumped to v1.3.1",
-                 "https://github.com/o/r/pull/5"):
+                 "https://github.com/o/r/pull/5", "PR #7 merged", "closed #7", "PR 7 is in"):
         assert ce.has_identifier(text), text
     for text in ("I like dark roast coffee", "it took 12 minutes at 3 pm", "deadbeef",
                  "set the thermostat to 68"):
         assert not ce.has_identifier(text), text
 
 
-def test_id_guard_keeps_verbatim_and_rephrased_ids_drops_invented_ones():
+def test_id_guard_needs_the_whole_token_and_stores_the_source_spelling():
     src = TURN_USER + "\n" + TURN_ASSISTANT
-    assert ce.id_in_source("3f9c2ab7", src)
-    assert ce.id_in_source("hermes-agent#1320", src)      # anchors 1320 present
+    assert ce.source_spelling("3F9C2AB7", src) == "3f9c2ab7"      # case aside; turn's spelling
+    assert ce.source_spelling("t_21aeb357", src) == "t_21aeb357"  # before a sentence-ending word
+    assert ce.id_in_source("#1320", src)
     assert not ce.id_in_source("#1321", src)               # invented number
     assert not ce.id_in_source("3f9c2ab7e1", src)          # "completed" sha
-    assert not ce.id_in_source("some-branch", src)         # no anchor, not verbatim
+    assert not ce.id_in_source("3f9c2ab", src)             # shortened sha
+    assert not ce.id_in_source("hermes-agent#1320", src)  # re-qualified: not in the turn
+    assert not ce.id_in_source("some-branch", src)
+    # Prism 9c4b87cdc46b repros
+    assert not ce.id_in_source("#132", "PR #1320 merged")
+    assert not ce.id_in_source("other/repo#1320", "PR #1320 merged")
+    assert not ce.id_in_source("repo#1320", "fixed in owner/repo#1320 today")
+    assert ce.id_in_source("owner/repo#1320", "fixed in owner/repo#1320.")
+    assert not ce.id_in_source("owner/repo#1320", "fixed in other/repo#1320.")
+    assert ce.id_in_source("#7", "PR #7: merged")
 
 
 def test_ground_events_drops_no_id_class_secret_and_caps():
@@ -92,6 +105,26 @@ def test_ground_events_drops_no_id_class_secret_and_caps():
     assert g["dropped_no_id"] == 2 and g["dropped_class"] == 1 and g["dropped_cap"] == 1
     g = ce.ground_events([GOOD], src, is_secret=lambda s: "3f9c" in s)
     assert g["kept"] == [] and g["dropped_secret"] == 1
+
+
+def test_outcome_is_held_to_the_enum_and_every_written_field_is_scrubbed():
+    """Prism 84db4efd28cb: a secret in `outcome` must never reach the markdown."""
+    secret = "AKIA" + "0" * 16
+    assert capture_scrub.is_secret(secret)
+    src = "PR #1320 merged"
+    base = {"content": "PR #1320 merged", "class": "experience", "ids": ["#1320"]}
+    g = ce.ground_events([dict(base, outcome=secret)], src, is_secret=capture_scrub.is_secret)
+    assert [e["outcome"] for e in g["kept"]] == ["other"]
+    md = ce.render_markdown(g["kept"], turn_id="t", session="s", occurred_at="x", staged_at="x")
+    assert secret not in md and "[experience/other]" in md
+    g = ce.ground_events([dict(base, outcome="Merged "), dict(base, outcome="exploded"),
+                          dict(base, outcome=None)], src, max_events=3)
+    assert [e["outcome"] for e in g["kept"]] == ["merged", "other", "other"]
+    # every written field goes through the scrubber: content, ids, outcome, occurred
+    seen = []
+    ce.ground_events([dict(base, outcome="merged", occurred="2026-12-07")], src,
+                     is_secret=lambda v: seen.append(v) or False)
+    assert set(seen) == {"PR #1320 merged", "#1320", "merged", "2026-12-07"}
 
 
 def test_markdown_keeps_ids_verbatim_with_type_and_turn_time():
@@ -123,7 +156,7 @@ def test_lane_on_stages_grounded_events_with_turn_time(tmp_path):
     assert exp_prompt.rstrip().endswith("Event Date: 2026-12-07")   # turn date, not drain date
     exp = res["experience"]
     assert exp["dropped_no_id"] == 1 and len(exp["events"]) == 1
-    path = tmp_path / "exp-staged" / "2026-12-08" / "t1.md"
+    path = tmp_path / "exp-staged" / "2026-12-08" / "t1.experience.md"
     assert exp["staged_path"] == str(path)
     text = path.read_text(encoding="utf-8-sig")
     assert "occurred_at: 2026-12-07T23:30:00+00:00" in text and "`3f9c2ab7`" in text
@@ -165,21 +198,51 @@ def test_lane_failure_never_breaks_the_turn(tmp_path):
     assert res["experience"]["error"]
 
 
+def test_lane_whose_roots_overlap_the_routers_world_roots_is_skipped(tmp_path):
+    http = FakeHTTP([GOOD])
+    lane = ce.ExperienceLane(prompt="work-history", staging_dir=str(tmp_path / "staged"),
+                             brain_dir=str(tmp_path / "exp-brain"))
+    res = _router(tmp_path, http).route_turn(TURN_USER, TURN_ASSISTANT, turn_id="t5", session="s",
+                                             experience_lane=lane)
+    assert res["experience"]["skipped"] == "dir_collision" and len(http.prompts) == 2
+
+
 # -- config ----------------------------------------------------------------------
 
-def test_build_router_lane_default_off_and_bad_block_keeps_router(tmp_path):
-    base = {"mem0_capture_router": {"enabled": True, "staging_dir": str(tmp_path / "s")}}
-    r = build_router_from_config(base)
+def test_build_lane_default_off_explicit_dirs_and_bad_block(tmp_path):
+    base = {"enabled": True, "staging_dir": str(tmp_path / "s")}
+    assert build_experience_lane(base, home=str(tmp_path / "home")) is None
+    lane = build_experience_lane(dict(base, experience_lane={
+        "enabled": True, "staging_dir": str(tmp_path / "e"), "max_events_per_turn": 2}))
+    assert lane.max_events == 2 and lane.staging_dir == str(tmp_path / "e")
+    assert "work-history" in lane.prompt
+    assert build_experience_lane(dict(base, experience_lane={
+        "enabled": True, "max_events_per_turn": "many"}), home=str(tmp_path)) is None
+    # the router built from config never carries a lane: the drain resolves it per row
+    r = build_router_from_config({"mem0_capture_router": dict(base, experience_lane={
+        "enabled": True, "staging_dir": str(tmp_path / "e")})})
     assert r is not None and r._experience is None
-    on = {"mem0_capture_router": dict(base["mem0_capture_router"], experience_lane={
-        "enabled": True, "staging_dir": str(tmp_path / "e"), "max_events_per_turn": 2})}
-    r = build_router_from_config(on)
-    assert r._experience is not None and r._experience.max_events == 2
-    assert "work-history" in r._experience.prompt
-    bad = {"mem0_capture_router": dict(base["mem0_capture_router"], experience_lane={
-        "enabled": True, "max_events_per_turn": "many"})}
-    r = build_router_from_config(bad)
-    assert r is not None and r._experience is None
+
+
+def test_default_staging_dir_is_under_the_owning_profiles_home(tmp_path):
+    """Prism 6534a3730cd0: never the OS home's ~/.hermes."""
+    home = tmp_path / "profiles" / "coder"
+    lane = build_experience_lane({"experience_lane": {"enabled": True}}, home=str(home))
+    assert lane.staging_dir == str(home / "state" / "capture-experience-staged")
+
+
+def test_lane_whose_roots_collide_with_the_world_lane_is_refused(tmp_path):
+    """Prism f7d7842fe156: same root (or one inside the other) => lane off."""
+    world = {"staging_dir": str(tmp_path / "w"), "brain_inbox_dir": str(tmp_path / "inbox")}
+    for exp in ({"staging_dir": str(tmp_path / "w")},
+                {"staging_dir": str(tmp_path / "w" / "exp")},
+                {"staging_dir": str(tmp_path / "e"), "brain_dir": str(tmp_path / "inbox")},
+                {"staging_dir": str(tmp_path)}):
+        cfg = dict(world, experience_lane=dict(exp, enabled=True))
+        assert build_experience_lane(cfg, home=str(tmp_path)) is None, exp
+    cfg = dict(world, experience_lane={"enabled": True, "staging_dir": str(tmp_path / "e"),
+                                       "brain_dir": str(tmp_path / "brain-exp")})
+    assert build_experience_lane(cfg, home=str(tmp_path)) is not None
 
 
 # -- drain -----------------------------------------------------------------------
@@ -193,10 +256,66 @@ def test_drain_hands_the_queue_row_time_to_the_lane(tmp_path):
         created = c.execute("SELECT created_at FROM capture_queue").fetchone()[0]
     lane = _lane(tmp_path)
     w = CaptureDrainWorker(q, add_fn=lambda m, k: {"results": []}, recall_idem_fn=lambda k: 0,
-                           scrub_fn=lambda f: (f, []), router=_router(tmp_path, FakeHTTP([GOOD]), lane))
+                           scrub_fn=lambda f: (f, []), router=_router(tmp_path, FakeHTTP([GOOD])),
+                           experience_lane_fn=lambda p: (lane, "on"))
     assert w.drain_once() is True
     assert q.counts()["done"] == 1
-    files = list((tmp_path / "exp-staged").glob("*/*.md"))
+    files = list((tmp_path / "exp-staged").glob("*/*.experience.md"))
     assert len(files) == 1
     want = datetime.fromtimestamp(created, tz=timezone.utc).isoformat()
     assert f"occurred_at: {want}" in files[0].read_text(encoding="utf-8-sig")
+
+
+# -- drain: one drain, several profiles (Prism ee59ccf93c39) ----------------------
+
+def _profile_home(root, name, lane_on):
+    home = root if name == "default" else root / "profiles" / name
+    home.mkdir(parents=True, exist_ok=True)
+    cfg = {"mem0_capture_router": {"enabled": True, "staging_dir": str(home / "world-staged"),
+                                   "brain_inbox_dir": str(home / "world-inbox"),
+                                   "experience_lane": {"enabled": lane_on}}}
+    (home / "mem0.json").write_text(json.dumps(cfg), encoding="utf-8")
+    return home, cfg
+
+
+def _staged(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*.experience.md"))
+
+
+def test_drain_applies_each_rows_own_profile_lane_in_both_owner_orders(tmp_path, monkeypatch):
+    for owner in ("alpha", "beta"):
+        root = tmp_path / owner / "root"
+        monkeypatch.setenv("HERMES_HOME", str(root))
+        homes = {"alpha": _profile_home(root, "alpha", True), "beta": _profile_home(root, "beta", False)}
+        assert experience_lane_for_profile("alpha")[1] == "on"
+        assert experience_lane_for_profile("beta") == (None, "off")
+        # the drain owner's router comes from the OWNER's config (lane on or off there)
+        router = build_router_from_config(homes[owner][1])
+        router._extractor = BridgeExtractor(http_fn=FakeHTTP([GOOD]), auth_fn=lambda ref: "x")
+        q = CaptureQueue(str(tmp_path / owner / "q.db"))
+        for i, prof in enumerate(("alpha", "beta", "ghost", None)):
+            payload = {"user": TURN_USER, "assistant": TURN_ASSISTANT, "session_id": "s"}
+            if prof:
+                payload["profile"] = prof
+            q.enqueue(idem_key("s", i, TURN_USER, TURN_ASSISTANT), payload)
+        w = CaptureDrainWorker(q, add_fn=lambda m, k: {"results": []}, recall_idem_fn=lambda k: 0,
+                               scrub_fn=lambda f: (f, []), router=router)
+        while w.drain_once():
+            pass
+        assert q.counts()["done"] == 4
+        # alpha (on) wrote exactly one file, under ITS OWN home; beta (off) wrote nothing;
+        # the unresolved rows (unknown profile, no profile) skipped the lane and were counted
+        staged = _staged(tmp_path / owner)
+        assert len(staged) == 1, staged
+        assert staged[0].startswith("root/profiles/alpha/state/capture-experience-staged/"), staged
+        assert w.stats["experience_unresolved"] == 2
+
+
+def test_unresolvable_profile_config_fails_closed(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    home, _ = _profile_home(root, "gamma", True)
+    (home / "mem0.json").write_text("{not json", encoding="utf-8")
+    assert experience_lane_for_profile("gamma") == (None, "unresolved")
+    assert experience_lane_for_profile("../etc") == (None, "unresolved")
+    assert experience_lane_for_profile("") == (None, "unresolved")

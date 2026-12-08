@@ -132,6 +132,8 @@ class CaptureDrainWorker:
         conclude_exists_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
         turn_rows_allowed: Any = True,           # bool, or a zero-arg callable read per lease
         target: Optional[str] = None,            # mem0 host this worker writes to (None = any)
+        # profile -> (experience lane | None, status); None = capture_router.experience_lane_for_profile
+        experience_lane_fn: Optional[Callable[[Optional[str]], Any]] = None,
     ):
         self._q = queue
         # Every profile on the machine shares one queue file, but a worker can only land rows in
@@ -159,6 +161,7 @@ class CaptureDrainWorker:
         # two dedicated extraction passes -> deterministic class router -> world/event facts staged
         # to disk. It NEVER touches mem0 and is fully fail-soft (a router error never fails a turn).
         self._router = router
+        self._experience_lane_fn = experience_lane_fn
         # Foreground mem0_conclude rows that hit a store outage. Without both fns this worker never
         # leases a conclude row (they stay pending for a worker that has them).
         self._conclude_add = conclude_add_fn
@@ -176,7 +179,9 @@ class CaptureDrainWorker:
         self._accepting_work = False
         self._stop = threading.Event()
         # observability counters (read by the digest). scrub_dead = a secret MAY be live in the store.
-        self.stats = {"drained": 0, "dead": 0, "retried": 0, "reaped": 0, "scrubbed": 0, "scrub_dead": 0}
+        self.stats = {"drained": 0, "dead": 0, "retried": 0, "reaped": 0, "scrubbed": 0, "scrub_dead": 0,
+                      # rows whose queuing profile's config could not be read: experience lane skipped
+                      "experience_unresolved": 0}
 
     def _leasable_kinds(self) -> Optional[tuple]:
         """Row kinds this worker may claim now (None = every kind)."""
@@ -515,13 +520,16 @@ class CaptureDrainWorker:
             return
         try:
             session = payload.get("session_id") or "default"
+            lane = self._experience_lane(payload.get("profile"))
             res = self._router.route_turn(
                 payload.get("user", ""), payload.get("assistant", ""),
                 turn_id=key[:16], session=session, ts=payload.get("ts"),
                 profile=payload.get("profile"),
-                # only the experience lane reads the turn time; lane off => call unchanged
-                **({"occurred_at": occurred_at}
-                   if getattr(self._router, "_experience", None) is not None else {}))
+                # The lane is the QUEUING profile's, from its own config, never a lane the router
+                # was built with. No lane anywhere => call unchanged.
+                **({"occurred_at": occurred_at, "experience_lane": lane}
+                   if lane is not None or getattr(self._router, "_experience", None) is not None
+                   else {}))
             if res.get("error"):
                 logger.warning("capture-router: turn %s routed with extract error: %s",
                                key[:16], res["error"])
@@ -529,6 +537,25 @@ class CaptureDrainWorker:
             logger.warning("capture-router: routing failed for turn %s (mem0 write unaffected): %s",
                            key[:16], e)
 
+
+    def _experience_lane(self, profile):
+        """This row's experience lane from its queuing profile's own config, or None (off, or
+        unresolved: fail closed and counted). Never raises."""
+        fn = self._experience_lane_fn
+        try:
+            if fn is None:
+                try:
+                    from .capture_router import experience_lane_for_profile as fn
+                except ImportError:
+                    from capture_router import experience_lane_for_profile as fn  # type: ignore
+            lane, status = fn(profile)
+        except Exception as e:
+            logger.debug("capture-router: experience lane lookup failed: %s", e)
+            lane, status = None, "unresolved"
+        if status == "unresolved":
+            self.stats["experience_unresolved"] += 1
+            return None
+        return lane
 
     def _scrub_written_or_requeue(self, key, row, *, require_rows: bool = False) -> bool:
         """Deterministically scrub the rows written for `key` and FORGET any secret-bearing one.
