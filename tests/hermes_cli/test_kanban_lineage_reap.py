@@ -150,6 +150,9 @@ def test_normal_board_spawn_differs_from_base_by_exactly_the_tag(tmp_path):
             ts = subprocess.run([*git, "show", "-s", "--format=%ct", sha], capture_output=True,
                                 text=True).stdout.strip()
             bases.append((int(ts or 0), sha))
+    if not bases:  # PROBE: a PR checkout is shallow; read the main-push path (base == HEAD)
+        _hs = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        bases.append((0, _hs)); _P["probe_forced_base_head"] = True
     if not bases:
         pytest.skip("no merge-base with main (shallow clone)")
     base_sha = max(bases)[1]
