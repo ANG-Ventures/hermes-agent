@@ -9,7 +9,8 @@ key, a match or any message text.
 
 --apply rewrites only the matched spans, in place, in the columns content, search_content and tool_calls, and
 writes the changed store_ids (one per line) to --changed-ids. Each match is replaced by the redactor's non-reusable
-label (``«redacted:ghp_…»``, agent.redact._mask_token_nonreusable). An UPDATE of search_content fires the store's
+label (``«redacted:ghp_…»``, agent.redact._mask_token_nonreusable) padded with ``*`` to the match's length, so source
+offsets and saved ``lcm:<id>:a-b`` references stay valid. An UPDATE of search_content fires the store's
 msg_fts_update trigger, so the full-text index follows. Stop the gateway (or take a backup) before --apply.
 
 What counts as a key shape: agent.redact's prefix patterns (_PREFIX_RE, the same definition the 56 count used), plus
@@ -57,6 +58,16 @@ def prefix_label(token: str) -> str:
     return next((p for p in redact._PREFIX_SUBSTRINGS if token.startswith(p)), "?")
 
 
+def fixed_width_mask(token: str) -> str:
+    """The redactor's non-reusable label, padded with ``*`` to the token's length (Prism 921171f7ece3).
+
+    Same length keeps every saved offset and ``lcm:<id>:a-b`` reference into the row pointing at the same text after
+    --apply. A token shorter than the label becomes all ``*``.
+    """
+    label = redact._mask_token_nonreusable(token)
+    return label.ljust(len(token), "*") if len(label) <= len(token) else "*" * len(token)
+
+
 def scrub_text(text: str, rx: re.Pattern[str]) -> tuple[str, list[str]]:
     """Return (text with every key-shape span masked, the prefix label of each masked span)."""
     labels: list[str] = []
@@ -68,7 +79,7 @@ def scrub_text(text: str, rx: re.Pattern[str]) -> tuple[str, list[str]]:
             if backslashes % 2 == 0:
                 return m.group(0)
         labels.append(prefix_label(m.group(1)))
-        return redact._mask_token_nonreusable(m.group(1))
+        return fixed_width_mask(m.group(1))
 
     return rx.sub(repl, text), labels
 

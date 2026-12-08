@@ -1035,17 +1035,38 @@ def _json_dup_keys_hook(pairs):
     return dict(pairs)
 
 
-def _json_lossless_float(literal: str) -> float:
-    """parse_float for a leaf we may re-encode: refuse a number a float cannot hold exactly in value (Prism 7a75c5ec86a9).
+class _JsonNumberLiteral:
+    """A JSON float literal kept as its source text, so a decode/re-encode cannot change it (Prism 7a75c5ec86a9,
+    3aa8b8c8917a): ``1e400`` would come back as ``Infinity`` and a long decimal would be rounded. The leaf keeps
+    structural redaction of its strings either way."""
 
-    ``1e400`` would come back as ``Infinity`` and a long decimal would be rounded; the leaf then takes the text path.
-    """
-    from decimal import Decimal
+    __slots__ = ("literal",)
 
-    value = float(literal)
-    if not math.isfinite(value) or Decimal(repr(value)) != Decimal(literal):
-        raise ValueError("JSON number not representable as a float")
-    return value
+    def __init__(self, literal: str):
+        self.literal = literal
+
+    def __eq__(self, other):
+        return isinstance(other, _JsonNumberLiteral) and other.literal == self.literal
+
+    def __hash__(self):
+        return hash(self.literal)
+
+
+def _json_dumps_literals(obj, **fmt) -> str:
+    """json.dumps that writes each _JsonNumberLiteral back as its source text."""
+    literals: list[str] = []
+    nonce = os.urandom(8).hex()
+
+    def default(o):
+        if isinstance(o, _JsonNumberLiteral):
+            literals.append(o.literal)
+            return f"{nonce}:{len(literals) - 1}"
+        raise TypeError(f"not JSON serializable: {type(o).__name__}")
+
+    out = json.dumps(obj, default=default, **fmt)
+    if literals:
+        out = re.sub('"' + nonce + r':(\d+)"', lambda m: literals[int(m.group(1))], out)
+    return out
 
 
 def _redact_json_string_leaf(text: str, kwargs: dict):
@@ -1061,7 +1082,7 @@ def _redact_json_string_leaf(text: str, kwargs: dict):
     if head not in ("{", "["):
         return None
     try:
-        decoded = json.loads(text, object_pairs_hook=_json_dup_keys_hook, parse_float=_json_lossless_float)
+        decoded = json.loads(text, object_pairs_hook=_json_dup_keys_hook, parse_float=_JsonNumberLiteral)
     except (ValueError, RecursionError):
         return None
     redacted = redact_sensitive_json(decoded, json_strings=True, **kwargs)
@@ -1069,12 +1090,9 @@ def _redact_json_string_leaf(text: str, kwargs: dict):
         return text
     ascii_only = text.isascii()
     for fmt in ({}, {"separators": (",", ":")}, {"indent": 2}, {"indent": 4}):
-        try:
-            if json.dumps(decoded, ensure_ascii=ascii_only, **fmt) == text:
-                return json.dumps(redacted, ensure_ascii=ascii_only, **fmt)
-        except (TypeError, ValueError):  # pragma: no cover - decoded JSON always re-encodes
-            break
-    return json.dumps(redacted, ensure_ascii=ascii_only)
+        if _json_dumps_literals(decoded, ensure_ascii=ascii_only, **fmt) == text:
+            return _json_dumps_literals(redacted, ensure_ascii=ascii_only, **fmt)
+    return _json_dumps_literals(redacted, ensure_ascii=ascii_only)
 
 
 def redact_sensitive_json(value, *, json_strings: bool = False, **kwargs):

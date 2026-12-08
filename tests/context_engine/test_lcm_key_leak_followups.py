@@ -216,6 +216,16 @@ def test_numbers_are_not_rewritten_when_a_sibling_is_masked():
     assert "0.1000000000000000000001" in out and "example-password" not in out
 
 
+def test_unrepresentable_number_keeps_structural_redaction_of_siblings():
+    """Prism 3aa8b8c8917a: 1e400 must not send the leaf to the text path, which misses a key after an escaped n."""
+    leaf = json.dumps({"stdout": "ready\n" + _GHP}, separators=(",", ":"))[:-1] + ',"n":1e400}'
+    out = redact_sensitive_json(leaf, force=True, json_strings=True)
+    assert _BODY not in out and out.endswith(',"n":1e400}'), out
+    for lit in ("1.00", "0.1000000000000000000001", "-2.5E-7", "1e400"):
+        plain = '{"a":"x","v":' + lit + "}"
+        assert redact_sensitive_json(plain, force=True, json_strings=True) == plain
+
+
 def test_mask_decision_is_not_cached_across_secret_registration():
     from agent import redact
     text = "note ordinary-vault-value-123456789 end"

@@ -68,8 +68,10 @@ def test_apply_masks_only_the_spans_and_lists_ids(store, tmp_path, capsys):
     assert changed.read_text().split() == [str(ids[0]), str(ids[1])]
     conn = sqlite3.connect(db)
     got = dict(conn.execute("SELECT store_id, content FROM messages").fetchall())
-    assert got[ids[0]] == "deploy with «redacted:ghp_…» please"
-    assert json.loads(got[ids[1]]) == {"stdout": "ready\n«redacted:AIza…»", "rc": 0}
+    ghp_mask = "«redacted:ghp_…»".ljust(len(_GHP), "*")
+    aiza_mask = "«redacted:AIza…»".ljust(len(_AIZA), "*")
+    assert got[ids[0]] == f"deploy with {ghp_mask} please"
+    assert json.loads(got[ids[1]]) == {"stdout": "ready\n" + aiza_mask, "rc": 0}
     assert got[ids[2]] == rows[2][1]  # untouched
     for sid in ids[:2]:
         search = conn.execute("SELECT search_content FROM messages WHERE store_id = ?", (sid,)).fetchone()[0]
@@ -131,3 +133,28 @@ def test_literal_backslash_n_is_not_a_json_newline():
 def test_aead_prefix_matches_the_store():
     from plugins.context_engine.lcm.storage_security import AEAD_PREFIX
     assert scrub.AEAD_PREFIX == AEAD_PREFIX
+
+
+def test_apply_keeps_source_offsets(tmp_path, capsys):
+    """Prism 921171f7ece3: a saved offset after the key still points at the same text after --apply."""
+    db = tmp_path / "lcm.db"
+    eng = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(tmp_path))
+    text = "head " + _GHP + " tail-marker"
+    sid = eng._store.append_batch("s1", [{"role": "tool", "content": "x"}])[0]
+    eng._store._conn.execute("UPDATE messages SET content = ?, search_content = ? WHERE store_id = ?", (text, text, sid))
+    eng._store._conn.commit()
+    eng.shutdown()
+    at = text.index("tail-marker")
+    assert scrub.main(["--db", str(db), "--apply", "--changed-ids", str(tmp_path / "ids.txt")]) == 0
+    capsys.readouterr()
+    conn = sqlite3.connect(db)
+    got = conn.execute("SELECT content FROM messages WHERE store_id = ?", (sid,)).fetchone()[0]
+    conn.close()
+    assert len(got) == len(text) and got[at:] == "tail-marker" and _GHP[4:] not in got
+
+
+@pytest.mark.parametrize("token", [_GHP, _AIZA, "sk-" + "a" * 10])
+def test_fixed_width_mask_keeps_length(token):
+    masked = scrub.fixed_width_mask(token)
+    assert len(masked) == len(token) and token[4:] not in masked
+    assert scrub.scrub_text(masked, scrub.key_regex()) == (masked, [])
