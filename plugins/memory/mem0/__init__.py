@@ -593,6 +593,8 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_tz = _TEMPORAL_DEFAULT_TZ
         self._temporal_overfetch = _TEMPORAL_DEFAULT_OVERFETCH
         self._capture = "auto"
+        self._capture_provenance = False
+        self._session_id = ""
         self._prefetch_result = ""
         self._prefetch_docs = ""
         self._prefetch_lock = threading.Lock()
@@ -1329,6 +1331,12 @@ class Mem0MemoryProvider(MemoryProvider):
         # filter — the best in-window match is never dropped, spec 2.1). This
         # changes only WHICH rows rank, not the injected payload size/prefix (INV-3).
         self._temporal_search = self._truthy(self._config.get("temporal_search", False))
+        # capture_provenance (default OFF, inert on deploy): stamp source_session_id and
+        # source_turn_at (+ source_turn_at_defaulted) on every auto-captured fact, and
+        # source_session_id on mem0_conclude writes. Metadata only (the server refuses
+        # add(timestamp=...)). See _turn_provenance.
+        self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
+        self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
         ).strip()
@@ -1584,6 +1592,7 @@ class Mem0MemoryProvider(MemoryProvider):
         filters = self._write_filters(write_kind="deliberate")
         metadata = dict(filters["metadata"])
         metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
+        self._conclude_metadata(metadata)
         payload = {"text": conclusion, "user_id": filters["user_id"],
                    "agent_id": filters["agent_id"], "metadata": metadata, "host": self._host,
                    "queued_at": time.time()}
@@ -2109,7 +2118,46 @@ class Mem0MemoryProvider(MemoryProvider):
             return None
 
 
-    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
+    def on_session_switch(self, new_session_id: str, **kwargs) -> None:
+        """Keep the session a mem0_conclude write is tagged with current (capture_provenance)."""
+        if new_session_id:
+            self._session_id = str(new_session_id)
+
+    def _turn_provenance(self, session_id: str, turn_user_at: Any) -> Optional[Dict[str, Any]]:
+        """source_* metadata for one auto-captured turn, or None while capture_provenance is off.
+
+        source_turn_at is when this turn's own user message arrived (ISO-8601 UTC); when that time is
+        missing or cannot be converted it is sync time and source_turn_at_defaulted is True. Never raises:
+        provenance must not drop, delay or fail a capture (sync_turn enqueues without it on any error)."""
+        if not self._capture_provenance:
+            return None
+        from datetime import datetime, timezone
+        at = None
+        if isinstance(turn_user_at, (int, float)) and not isinstance(turn_user_at, bool):
+            try:
+                if math.isfinite(turn_user_at) and turn_user_at > 0:
+                    at = datetime.fromtimestamp(float(turn_user_at), tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                at = None  # e.g. a millisecond epoch past datetime's range
+        prov: Dict[str, Any] = {}
+        if at is None:
+            prov["source_turn_at"] = datetime.fromtimestamp(time.time(), tz=timezone.utc).isoformat()
+            prov["source_turn_at_defaulted"] = True
+        else:
+            prov["source_turn_at"] = at
+        sid = session_id or self._session_id
+        if sid:
+            prov["source_session_id"] = str(sid)
+        return prov
+
+    def _conclude_metadata(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """mem0_conclude writes gain only source_session_id, when the switch is on and it is known."""
+        if self._capture_provenance and self._session_id:
+            metadata["source_session_id"] = self._session_id
+        return metadata
+
+    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
+                  turn_user_at: Optional[float] = None) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2146,9 +2194,22 @@ class Mem0MemoryProvider(MemoryProvider):
         try:
             # a stable per-turn ordinal so the idempotency key is deterministic across retries
             self._capture_turn_ordinal = getattr(self, "_capture_turn_ordinal", 0) + 1
-            pipe.enqueue_turn(user_content, assistant_content,
-                              session_id=session_id or "default",
-                              turn_ordinal=self._capture_turn_ordinal)
+            try:
+                provenance = self._turn_provenance(session_id, turn_user_at)
+            except Exception as e:  # provenance never costs a capture: enqueue exactly as without it
+                logger.debug("mem0 capture provenance skipped: %s", e)
+                provenance = None
+            if provenance is None:
+                pipe.enqueue_turn(user_content, assistant_content,
+                                  session_id=session_id or "default",
+                                  turn_ordinal=self._capture_turn_ordinal)
+            else:
+                if session_id:
+                    self._session_id = session_id
+                pipe.enqueue_turn(user_content, assistant_content,
+                                  session_id=session_id or "default",
+                                  turn_ordinal=self._capture_turn_ordinal,
+                                  provenance=provenance)
         except Exception as e:
             logger.warning("mem0 sync_turn enqueue failed (turn not captured): %s", e)
 
@@ -2277,6 +2338,7 @@ class Mem0MemoryProvider(MemoryProvider):
             try:
                 filters = self._write_filters(write_kind="deliberate")
                 filters["metadata"]["dedup_hash"] = self._bgr_norm_hash(conclusion)
+                self._conclude_metadata(filters["metadata"])
                 client.add([{"role": "user", "content": conclusion}], **filters, infer=False)
                 self._record_success()
                 return json.dumps({"result": "Fact stored."})
