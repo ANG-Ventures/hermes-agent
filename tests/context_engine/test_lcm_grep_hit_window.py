@@ -119,6 +119,13 @@ def test_switch_on_widens_hits_and_masks_the_neighbour_row(engine_on):
     assert CARD not in model_bound and CARD[-4:] in window
 
 
+
+def test_switch_on_keeps_the_result_level_redaction(engine_on):
+    """The key row is itself the hit: its snippet (not a window) is masked by the result-level redactor."""
+    out = engine_on.handle_tool_call("lcm_grep", {"query": "18891 tuesday", "session_scope": "all", "match": "any"})
+    hit = next(r for r in json.loads(out)["results"] if r["session_id"] == "old" and "18891" in r["snippet"])
+    assert KEY[:12] not in hit["snippet"] and KEY not in out
+
 def test_switch_on_caps_the_result_by_whole_hits(engine_on):
     args = {"query": "marmoset relay note", "session_scope": "all", "match": "any", "limit": 20}
     full = json.loads(engine_mod._redact_lcm_tool_result(tools.lcm_grep({**args, "hit_window_chars": 6000},
