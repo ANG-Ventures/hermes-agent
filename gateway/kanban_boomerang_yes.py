@@ -6,8 +6,8 @@ GitHub and the board; the child's say-so is never the evidence:
 
 ``complete`` on ``mechanical_wake`` / ``review_park_return`` / ``blocked_assess`` (:func:`complete_refusal`):
   * the card is not running (a live worker owns it) and every blocking parent card is done;
-  * the card names at least one PR of its own (its handbacks, runs, result) and EVERY PR the card names (those plus
-    the body's) is MERGED;
+  * the card has at least one PR of its own (declared in run metadata, or a named PR whose head branch names the
+    card) and EVERY PR the card or the child's summary names is MERGED;
   * when the card owes a live proof or a code-loading restart (body, comments or run metadata say so), every merge
     sha is an ancestor of the live tree (hermes-agent: this gateway's booted code; hermes-home: the home checkout)
     and the verdict carries a ``proof`` line.
@@ -58,7 +58,7 @@ def _stop(name: str) -> bool:
 # --- seams (tests) -----------------------------------------------------------------------------------------------
 
 def _default_pr_read(repo: str, number: int) -> Optional[dict]:
-    """``{state: open|closed|merged, draft, head, merge_sha}`` from ONE REST read (never GraphQL), None = unknown."""
+    """``{state: open|closed|merged, draft, head, merge_sha, head_ref}`` from ONE REST read (never GraphQL), None = unknown."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
     from gateway.kanban_owner_wake import _gh_json
@@ -67,7 +67,8 @@ def _default_pr_read(repo: str, number: int) -> Optional[dict]:
     if not isinstance(pr, dict) or not pr.get("state"):
         return None
     return {"state": "merged" if pr.get("merged_at") else str(pr["state"]), "draft": bool(pr.get("draft")),
-            "head": str((pr.get("head") or {}).get("sha") or ""), "merge_sha": str(pr.get("merge_commit_sha") or "")}
+            "head": str((pr.get("head") or {}).get("sha") or ""), "merge_sha": str(pr.get("merge_commit_sha") or ""),
+            "head_ref": str((pr.get("head") or {}).get("ref") or "")}
 
 
 #: ``(repo, number) -> dict | None``
@@ -170,18 +171,33 @@ def _refs(texts: list, metadata: Optional[dict] = None) -> list:
 
 
 def card_prs(kb: Any, conn: Any, task: Any) -> tuple:
-    """``(own, named)``: ``own`` = PRs the card's work produced (handback/completion summaries, run summaries + run
-    metadata, the stored result); ``named`` = those plus the body's. Deduped, first-seen order."""
+    """``(own, named)``: ``named`` = every PR the card's handbacks, runs, result and body mention; ``own`` = the
+    fleet PRs the card's work produced. Prose is not provenance (Prism 3354b3de6e8c, the kernel's rule in
+    ``kanban_open_pr.open_pr_refs``): a ref counts as own only when run metadata declares it (``pr_url`` /
+    ``own_prs`` / ...) or its head branch names this card; a mentioned dependency stays in ``named`` only.
+    Deduped, first-seen order."""
+    from hermes_cli import kanban_open_pr as _op
+
     tid = task.id
     texts = [getattr(task, "result", None)]
     texts += [(ev.payload or {}).get("summary") for ev in kb.list_events(conn, tid)
               if ev.kind in ("review_requested", "completed") and isinstance(ev.payload, dict)]
-    own: list = _refs(texts)
+    prose: list = _refs(texts)
+    declared: list = []
     for run in kb.list_runs(conn, tid):
-        own += _refs([run.summary], run.metadata if isinstance(run.metadata, dict) else None)
-    named = own + _refs([getattr(task, "body", None)])
+        prose += _refs([run.summary])
+        if isinstance(run.metadata, dict):
+            declared += _refs([], run.metadata)
+    named = declared + prose + _refs([getattr(task, "body", None)])
     dedup = lambda xs: list(dict.fromkeys((r.lower(), n) for r, n, _f in xs))   # noqa: E731
-    return dedup([x for x in own if x[2]]), dedup(named)
+    own = dedup([x for x in declared if x[2]])
+    for repo, n in dedup([x for x in prose if x[2]]):
+        if (repo, n) in own:
+            continue
+        pr = pr_read_fn(repo, n)
+        if isinstance(pr, dict) and _op.branch_names_card(pr.get("head_ref"), tid):
+            own.append((repo, n))
+    return own, dedup(named)
 
 
 def owes_live_proof(kb: Any, conn: Any, task: Any) -> bool:
@@ -213,7 +229,10 @@ def complete_refusal(entry: dict, verdict: dict, kb: Any, conn: Any) -> Optional
         return "blocking parent not done: " + ", ".join(f"{p} ({s})" for p, s in open_parents[:3])
     own, named = card_prs(kb, conn, task)
     if not own:
-        return "the card names no PR of its own (no handback, run or result names one)"
+        return "the card names no PR of its own (no run declares one, no named PR's branch names the card)"
+    # Prism 47b2e2074759: complete_task routes a card to review when the summary it is given names an open PR, so
+    # a PR the child's summary names must be merged too (the write below stays done-only).
+    named = list(dict.fromkeys(named + [(r.lower(), n) for r, n, _f in _refs([verdict.get("summary")])]))
     gate = close_gate_fn(conn, task.id)
     if gate:
         return gate

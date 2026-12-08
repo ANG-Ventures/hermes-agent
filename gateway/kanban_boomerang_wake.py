@@ -1649,6 +1649,10 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
                 if not kb.complete_task(conn, tid, summary=f"{MARKER} {summary}", result=keep,
                                         metadata={"via": VIA, "delegation_id": entry["delegation_id"]}):
                     raise RuntimeError("complete refused")
+                # Prism 47b2e2074759: complete_task may route the card to review instead; that is no close.
+                after = getattr(kb.get_task(conn, tid), "status", None)
+                if after != "done" and entry.get("row") in _yes.COMPLETE_ROWS:
+                    raise _YesRefused(f"complete_task left the card {after}, not done (it routed the handoff)")
             elif status != "done":   # a done card: the verification receipt IS the write
                 raise RuntimeError(f"complete on a {status} card")
         elif action == "approve":   # t_671c1ea1: the ONE write is the operator APPROVE stamp; the card stays in review

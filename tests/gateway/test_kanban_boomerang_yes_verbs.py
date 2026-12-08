@@ -33,7 +33,16 @@ def gh(env):
     stamps: list = []
     stamp_answer: dict = {"posted": True, "detail": "RELEASE=merged"}
     mp = env["monkeypatch"]
-    mp.setattr(yes, "pr_read_fn", lambda repo, n: prs.get((repo.lower(), int(n))))
+
+    def fake_read(repo, n):
+        pr = prs.get((repo.lower(), int(n)))
+        if isinstance(pr, dict) and pr.get("head_ref") is None:   # default: the branch names every card on the board
+            with kb.connect_closing() as conn:
+                ids = [r[0] for r in conn.execute("SELECT id FROM tasks")]
+            pr = {**pr, "head_ref": "daedalus/" + "".join(f"{t}/x/" for t in ids)}
+        return pr
+
+    mp.setattr(yes, "pr_read_fn", fake_read)
     mp.setattr(yes, "is_live_fn", lambda repo, sha: live["answer"])
 
     def fake_stamp(card, head, pr, items, batch_id):
@@ -46,8 +55,8 @@ def gh(env):
     return {"prs": prs, "live": live, "stamps": stamps, "stamp": stamp_answer, "gate": gate}
 
 
-def _pr(gh, n, state="merged", head=HEAD, draft=False, repo=REPO):
-    gh["prs"][(repo.lower(), n)] = {"state": state, "draft": draft, "head": head,
+def _pr(gh, n, state="merged", head=HEAD, draft=False, repo=REPO, head_ref=None):
+    gh["prs"][(repo.lower(), n)] = {"state": state, "draft": draft, "head": head, "head_ref": head_ref,
                                     "merge_sha": MERGE if state == "merged" else ""}
 
 
@@ -207,8 +216,8 @@ def test_complete_guard_failure_surfaces(env, gh, arm, needle):
     result = f"PR {REPO}#71 merged"
     if arm == "pr_open":
         _pr(gh, 71, state="open")
-    elif arm == "pr_unreadable":
-        gh["prs"].clear()
+    elif arm == "pr_unreadable":   # #71 proves ownership; the body's #90 cannot be read
+        body = f"Depends on {REPO}#90 landing."
     elif arm == "no_pr":
         result = "done, nothing to ship"
     elif arm == "body_pr_open":
@@ -406,3 +415,53 @@ def test_default_stamp_parses_the_writer(monkeypatch, tmp_path):
     assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == (False, "REFUSED -- open P1 a1b2")
     seen.update(rc=3, out="BOARD=default\nRELEASE=held-by-label\n")
     assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == (True, "RELEASE=held-by-label")
+
+
+# --- Prism round 2 (abcae908) -----------------------------------------------------------------------------------
+
+def test_a_merged_dependency_mention_is_not_the_cards_own_pr(env, gh):
+    """Prism 3354b3de6e8c: prose is not provenance; #71's branch names another card, so the card has no PR."""
+    _pr(gh, 71, head_ref="worker/t_11111111-dependency")
+    entry = _mechanical(env, result=f"Dependency {REPO}#71 merged")
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="dependency merged"))
+    assert res.get("surface") and "no PR of its own" in res["degraded"], res
+    assert _status(entry["task_id"]) == "blocked" and not _receipts(entry["task_id"])
+
+
+def test_a_pr_declared_in_run_metadata_is_own_whatever_its_branch(env, gh):
+    _pr(gh, 71, head_ref="feature/no-card-id")
+    entry = _mechanical(env, result="done")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        cur = conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, metadata) "
+                           "VALUES (?,?,?,?,?,?)", (entry["task_id"], "daedalus", "done", 1, 2,
+                                                    json.dumps({"pr_url": f"https://github.com/{REPO}/pull/71"})))
+        assert cur.rowcount == 1
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
+    assert res["ok"] and res["action"] == "complete", res
+    assert _status(entry["task_id"]) == "done"
+
+
+def test_an_open_pr_in_the_childs_summary_surfaces_before_any_write(env, gh):
+    """Prism 47b2e2074759: complete_task would route the card to review on an open PR in the summary."""
+    _pr(gh, 71)
+    _pr(gh, 90, state="open")
+    entry = _mechanical(env, status="ready")
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary=f"verified; follow-up is {REPO}#90"))
+    assert res.get("surface") and f"{REPO.lower()}#90 is open" in res["degraded"].lower(), res
+    assert _status(entry["task_id"]) == "ready" and not _receipts(entry["task_id"])
+
+
+def test_a_complete_that_the_kernel_routes_to_review_is_no_receipt(env, gh):
+    """Prism 47b2e2074759: complete_task returned True but the card is in review -> surface, no complete receipt."""
+    _pr(gh, 71)
+    entry = _mechanical(env, status="ready")
+
+    def routed(conn, tid, **kw):
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='review' WHERE id=?", (tid,))
+        return True
+
+    env["monkeypatch"].setattr(kb, "complete_task", routed)
+    res = ah.execute_verdict(entry, _verdict(entry, "complete", summary="verified"))
+    assert res.get("surface") and "not done" in res["degraded"], res
+    assert not [r for r in _receipts(entry["task_id"]) if r.get("action") == "complete"]
