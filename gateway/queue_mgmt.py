@@ -613,6 +613,10 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     if not users and not system:
         return 0
     released = len(users) + len(system)
+    # t_fae510f4 (operator 2026-12-07 19:53): released system items run as ONE [wake digest] turn per
+    # destination, behind the people, not one turn each (33 held -> 1 user turn + 32 wake turns).
+    from gateway.run_busy import digest_released_wakes
+    system = digest_released_wakes(system)
     # Merged mode merges the set main merges: the plain person items. An absorbed wake keeps its own
     # turn ahead of the plain people in every mode, as on main (independent read 2, P1-1: after a
     # lift it sits in active, behind held people). A held leftover steer merges like any person item:

@@ -133,32 +133,38 @@ def _inbox_calls(home: Path):
 
 @pytest.mark.asyncio
 async def test_cap_refusal_files_one_inbox_item_per_episode(tmp_path, monkeypatch):
+    """t_fae510f4: a full PERSON queue no longer refuses wakes (they have their own budget), and past
+    the wake budget a wake folds into the digest. Only a wake the digest cannot hold (a plugin
+    injection) is still refused, and that refusal is filed once per episode."""
     home = _fake_fleet_root(tmp_path)
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
     runner, adapter, source, key = _route()
     release = await _busy(runner, adapter, source)
+    plugin = {"hermes_plugin_id": "p1"}
     try:
         runner._BUSY_QUEUE_MAX_PENDING = 3
+        runner._BUSY_QUEUE_MAX_SYSTEM = 3
         for i in range(3):
             _user(runner, key, source, f"human {i}")
-        for _ in range(12):   # the deadman failsafe's control-socket wake, 12 ticks
+        for i in range(3):   # the person's queue is full; wakes are still admitted on their own budget
+            await deliver_wake(adapter, text=f"[kanban review deadman] page {i}", source=source, wake_kind=WATCHER,
+                               metadata=wake_meta(name="kanban review deadman"))
+        for _ in range(12):
             with pytest.raises(WakeNotAccepted):
-                await deliver_wake(adapter, text="[kanban review deadman] review deadman FAILSAFE (tier 2)",
-                                   source=source, wake_kind=WATCHER,
-                                   metadata=wake_meta(name="kanban review deadman"))
+                await deliver_wake(adapter, text="plugin wake", source=source, wake_kind=WATCHER, metadata=plugin)
         calls = _inbox_calls(home)
         assert len(calls) == 1, calls
         producer, sev, message = calls[0]
         assert producer == "gateway-busy-queue" and sev == "warn"
         assert key in message.splitlines()[0] and "(3/3)" in message.splitlines()[0]
-        assert "kanban review deadman" in message
         # User messages kept their place; nothing was evicted for the refused wakes.
-        assert [e.text for e in _queued(runner, adapter, key)] == ["human 0", "human 1", "human 2"]
-        # The queue drains below the cap: the episode ends; the next fill + refusal is a new episode.
-        runner._promote_queued_event(key, adapter, adapter._pending_messages.pop(key))
-        _user(runner, key, source, "human 3")
+        assert [e.text for e in _queued(runner, adapter, key) if not e.internal] == ["human 0", "human 1", "human 2"]
+        # A wake slot drains: the episode ends; the next fill + refusal is a new episode.
+        overflow = runner._overflow_queue(key)
+        overflow.remove(next(e for e in overflow if e.internal))
+        await deliver_wake(adapter, text="[kanban review deadman] again", source=source, wake_kind=WATCHER)
         with pytest.raises(WakeNotAccepted):
-            await deliver_wake(adapter, text="[kanban review deadman] again", source=source, wake_kind=WATCHER)
+            await deliver_wake(adapter, text="plugin wake", source=source, wake_kind=WATCHER, metadata=plugin)
         assert len(_inbox_calls(home)) == 2
     finally:
         release.set()
@@ -176,7 +182,7 @@ async def test_card_wake_at_cap_evicts_a_watch_notice_instead_of_being_refused(t
     runner, adapter, source, key = _route()
     release = await _busy(runner, adapter, source)
     try:
-        cap = runner._BUSY_QUEUE_MAX_PENDING
+        cap = runner._BUSY_QUEUE_MAX_SYSTEM
         for i in range(runner._BUSY_QUEUE_MAX_WATCH):
             await deliver_wake(adapter, text=f"[watch] match {i}", source=source, wake_kind=WATCHER,
                                metadata={**wake_meta(name="watch"), WATCH_NOTIFICATION_META: True})

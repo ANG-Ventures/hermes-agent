@@ -1,4 +1,5 @@
-"""Watch-pattern notifications vs a busy session's pending queue (t_469a7ef8).
+"""Watch-pattern notifications vs a busy session's pending queue (t_469a7ef8). Since t_fae510f4 wakes
+(watch notices included) fill their own budget, _BUSY_QUEUE_MAX_SYSTEM, not the person's cap.
 
 2026-11-18: a busy Discord session sat at its 32-item queue cap for hours. Its one refused
 watch event was requeued and re-injected every ~2 s watcher tick (524 "injecting" lines, each
@@ -106,7 +107,7 @@ async def test_refused_watch_event_is_not_retried_every_tick(monkeypatch, tmp_pa
     clock = _Clock()
     monkeypatch.setattr(rn.time, "monotonic", clock)
     runner, adapter, injected = _runner(monkeypatch, tmp_path)
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM):
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
     q = queue.Queue()
     q.put(_watch())
@@ -127,10 +128,13 @@ async def test_refused_completion_logs_once_per_minute_with_a_count(monkeypatch,
     clock = _Clock()
     monkeypatch.setattr(rn.time, "monotonic", clock)
     runner, adapter, injected = _runner(monkeypatch, tmp_path)
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM):
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
     evt = {"type": "completion", "session_id": "proc_a", "session_key": KEY, "exit_code": 0, "output": "done"}
     caplog.set_level(logging.INFO, logger="gateway.run")
+    # t_fae510f4: a full wake budget folds a completion into the wake digest; this test needs a wake the
+    # digest cannot hold, so the fold is forced off.
+    monkeypatch.setattr(runner, "_fold_into_wake_digest", lambda *_a: False)
     results = []
     for _ in range(31):  # 60 simulated seconds of 2 s producer polls (t=0..60) with the queue at the cap
         results.append(await runner._deliver_completion_notification("[done]", evt))
@@ -154,11 +158,11 @@ def test_watch_notifications_never_take_the_reserved_slots(monkeypatch, tmp_path
     for n in range(40):
         runner._queue_or_replace_pending_event(KEY, _event(f"watch {n}", watch=True))
     assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_WATCH
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING - runner._BUSY_QUEUE_MAX_WATCH):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM - runner._BUSY_QUEUE_MAX_WATCH):
         event = _event(f"[kanban wake] t_{n}")
         runner._queue_or_replace_pending_event(KEY, event)
         assert event._gateway_accepted is True
-    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_SYSTEM
     late_watch = _event("watch late", watch=True)
     runner._queue_or_replace_pending_event(KEY, late_watch)
     assert getattr(late_watch, "_gateway_accepted", False) is False
@@ -167,16 +171,20 @@ def test_watch_notifications_never_take_the_reserved_slots(monkeypatch, tmp_path
 @pytest.mark.parametrize("internal", [True, False], ids=["kanban-wake", "user-message"])
 def test_full_queue_of_watch_notifications_still_admits_a_wake_or_user_message(monkeypatch, tmp_path, internal):
     runner, adapter, _ = _runner(monkeypatch, tmp_path)
-    runner._BUSY_QUEUE_MAX_WATCH = runner._BUSY_QUEUE_MAX_PENDING  # a queue filled by watch notices
+    runner._BUSY_QUEUE_MAX_WATCH = runner._BUSY_QUEUE_MAX_SYSTEM  # a queue filled by watch notices
     runner._BUSY_QUEUE_RESERVED_SLOTS = 0
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM):
         runner._queue_or_replace_pending_event(KEY, _event(f"watch {n}", watch=True))
-    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_SYSTEM
     event = _event("[kanban wake] failsafe t_430e157f" if internal else "hello", internal=internal)
     runner._queue_or_replace_pending_event(KEY, event)
     assert event._gateway_accepted is True
     queued = _queued(runner, adapter)
-    assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING and queued[-1] is event
+    assert queued[-1] is event
+    if not internal:   # t_fae510f4: a person's message has its own budget; no watch notice is evicted
+        assert len(queued) == runner._BUSY_QUEUE_MAX_SYSTEM + 1
+        return
+    assert len(queued) == runner._BUSY_QUEUE_MAX_SYSTEM
     # The oldest OVERFLOW watch was evicted; the head slot is never evicted.
     assert [e.text for e in queued[:2]] == ["watch 0", "watch 2"]
 
@@ -191,13 +199,14 @@ def test_human_input_merged_into_a_head_watch_notice_is_never_evicted(monkeypatc
     merge_pending_message_event(adapter._pending_messages, KEY, _event("please also check the logs", internal=False),
                                 merge_text=True)   # the busy text debounce merge
     assert adapter._pending_messages[KEY] is head and "please also check the logs" in head.text
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING - 1):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM - 1):
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
     late = _event("another user message", internal=False)
     runner._queue_or_replace_pending_event(KEY, late)
-    assert getattr(late, "_gateway_accepted", False) is False   # refused, not admitted by evicting the head
+    # t_fae510f4: admitted on the person's own budget, never by evicting the head.
+    assert late._gateway_accepted is True
     assert adapter._pending_messages[KEY] is head and "please also check the logs" in head.text
-    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_SYSTEM + 1
 
 
 @pytest.mark.parametrize("internal", [True, False], ids=["kanban-wake", "user-message"])
@@ -206,13 +215,16 @@ def test_an_unmerged_head_watch_notice_is_evicted_when_it_is_the_only_one(monkey
     the notice, so a full queue evicts it rather than refusing a user message or a distinct-card wake."""
     runner, adapter, _ = _runner(monkeypatch, tmp_path)
     runner._queue_or_replace_pending_event(KEY, _event("watch 0", watch=True))
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING - 1):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM - 1):
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
     late = _event("[kanban wake] t_new" if internal else "a user message", internal=internal)
     runner._queue_or_replace_pending_event(KEY, late)
     assert late._gateway_accepted is True
     queued = _queued(runner, adapter)
-    assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING
+    if not internal:   # t_fae510f4: a person's message has its own budget; the watch notice stays
+        assert len(queued) == runner._BUSY_QUEUE_MAX_SYSTEM + 1 and queued[-1] is late
+        return
+    assert len(queued) == runner._BUSY_QUEUE_MAX_SYSTEM
     assert [e.text for e in queued[:1]] == ["[kanban wake] t_0"] and queued[-1] is late
     assert not any(e.metadata.get(WATCH_NOTIFICATION_META) for e in queued)
 
@@ -228,13 +240,19 @@ def test_fold_keeps_the_newest_match_when_an_older_retry_sits_behind_it():
 
 
 def test_user_message_at_cap_with_no_watch_notification_is_still_dropped(monkeypatch, tmp_path):
+    """t_fae510f4: wakes no longer fill the person's slots, so a full wake budget admits the message;
+    the person's OWN cap still refuses."""
     runner, adapter, _ = _runner(monkeypatch, tmp_path)
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM):
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
+    for n in range(runner._BUSY_QUEUE_MAX_PENDING):
+        event = _event(f"hello {n}", internal=False)
+        runner._queue_or_replace_pending_event(KEY, event)
+        assert event._gateway_accepted is True
     event = _event("hello", internal=False)
     runner._queue_or_replace_pending_event(KEY, event)
     assert getattr(event, "_gateway_accepted", False) is False
-    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_SYSTEM + runner._BUSY_QUEUE_MAX_PENDING
 
 
 @pytest.mark.asyncio
@@ -257,13 +275,13 @@ async def test_watch_notice_admitted_to_an_empty_head_slot_by_the_base_adapter_i
                          metadata={WATCH_NOTIFICATION_META: True})
     await admit_internal_event(adapter, watch)
     assert adapter._pending_messages[key] is watch     # the base adapter's head-slot admission
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING - 1):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM - 1):
         await deliver_wake(adapter, text=f"wake t_{n:08x}", source=source, wake_kind="kanban",
                            metadata={"card_id": f"t_{n:08x}"})
     await deliver_wake(adapter, text="wake t_ffffffff", source=source, wake_kind="kanban",
                        metadata={"card_id": "t_ffffffff"})
     queued = [adapter._pending_messages.get(key), *(runner._overflow_queue(key) or ())]
-    assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(queued) == runner._BUSY_QUEUE_MAX_SYSTEM
     assert queued[0].text == "wake t_00000000" and queued[-1].text == "wake t_ffffffff"
     assert not any(e.metadata.get(WATCH_NOTIFICATION_META) for e in queued)
 
@@ -275,11 +293,11 @@ async def test_kanban_failsafe_wake_is_admitted_through_deliver_wake_while_watch
     runner, adapter, _ = _runner(monkeypatch, tmp_path)
     for n in range(10):
         runner._queue_or_replace_pending_event(KEY, _event(f"watch {n}", watch=True))
-    for n in range(runner._BUSY_QUEUE_MAX_PENDING - runner._BUSY_QUEUE_MAX_WATCH):
+    for n in range(runner._BUSY_QUEUE_MAX_SYSTEM - runner._BUSY_QUEUE_MAX_WATCH):
         runner._queue_or_replace_pending_event(KEY, _event(f"[kanban wake] t_{n}"))
-    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_SYSTEM
     for card in ("t_430e157f", "t_718e6208"):  # both at the cap: each evicts one watch notice
         await deliver_wake(adapter, text=f"FAILSAFE wake {card}", source=SOURCE, wake_kind="kanban")
     queued = _queued(runner, adapter)
-    assert len(queued) == runner._BUSY_QUEUE_MAX_PENDING
+    assert len(queued) == runner._BUSY_QUEUE_MAX_SYSTEM
     assert [e.text for e in queued[-2:]] == ["FAILSAFE wake t_430e157f", "FAILSAFE wake t_718e6208"]

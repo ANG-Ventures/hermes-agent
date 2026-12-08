@@ -22,6 +22,7 @@ from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
+from gateway.wake_kind import DEADMAN_WAKE_NAME
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -63,6 +64,158 @@ def _is_watch_notification_event(event: Any) -> bool:
 
 def _watch_content(event: Any) -> tuple:
     return (getattr(event, "text", None), tuple(getattr(event, "media_urls", None) or ()))
+
+
+# --- one slot per card, wake budget, wake digest (t_fae510f4) ------------------------------------
+#: Event metadata: the kinds of the earlier notices a queued card wake folded, oldest first.
+WAKE_FOLDED_KINDS = "wake_folded_kinds"
+_DIGEST_LINE_MAX = 160
+
+
+def _is_plugin_wake(event: Any) -> bool:
+    meta = getattr(event, "metadata", None) or {}
+    return bool(meta.get("hermes_plugin_id") or meta.get("hermes_plugin_injection"))
+
+
+def _is_deadman_wake(event: Any) -> bool:
+    """A review-deadman page and nothing else: the deadman's control wake, or an owner-wake turn whose
+    every item is a deadman page (``wake_deadman_only``). A mixed owner-wake batch reads ``wake_sub=deadman``
+    too but carries other news, so it is a normal wake (Prism 9f4bb886b423)."""
+    meta = getattr(event, "metadata", None) or {}
+    return meta.get("wake_name") == DEADMAN_WAKE_NAME or bool(
+        meta.get("wake_sub") == "deadman" and meta.get("wake_deadman_only"))
+
+
+def _wake_notice_kind(event: Any) -> str:
+    """Short name of one notice for the folded-kinds line: ``review deadman``, else the sub-kind
+    (handback, boomerang, review, ...), the caller name, or the wake kind."""
+    if _is_deadman_wake(event):
+        # Prism 8759a3217b36 / c31646a50aae: the tier stays visible wherever the page is folded.
+        return "review deadman FAILSAFE" if _is_failsafe(event) else "review deadman"
+    meta = getattr(event, "metadata", None) or {}
+    return str(meta.get("wake_sub") or meta.get("wake_name") or getattr(event, "wake_kind", None) or "wake")
+
+
+#: Routing guards a wake carries (run_turn reads them at dequeue); a digest keeps its wakes' binding.
+_BINDING_META_KEYS = ("gateway_session_key", "gateway_session_id", "gateway_session_strict")
+
+
+def _wake_binding(event: Any) -> tuple:
+    src = getattr(event, "source", None)
+    meta = getattr(event, "metadata", None) or {}
+    where = tuple(str(getattr(src, k, None) or "") for k in ("chat_id", "session_id", "user_id", "chat_type"))
+    return where + tuple(str(meta.get(k) or "") for k in _BINDING_META_KEYS)
+
+
+def _new_wake_digest(event: Any) -> MessageEvent:
+    """An empty ``[wake digest]`` item under *event*'s source and destination binding."""
+    from gateway.wake_kind import DIGEST
+    meta = getattr(event, "metadata", None) or {}
+    digest = MessageEvent(text="", message_type=MessageType.TEXT, source=event.source, internal=True,
+                          allow_gateway_control=False, wake_kind=DIGEST,
+                          metadata={"notification_category": "result",
+                                    **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
+    digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event)}
+    return digest
+
+
+def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
+    """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
+    returns the card id, if any."""
+    from gateway.wake_kind import CARD_ID_KEY
+    state = digest._wake_digest
+    card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
+    if card:
+        line = state["cards"].setdefault(card, {"text": "", "kinds": []})
+        line["kinds"].append(_wake_notice_kind(event))
+        if not line["text"] or not _is_deadman_wake(event):
+            line["text"] = _first_line(event.text)
+            line["full"] = (event.text or "") if _keeps_full_text(event) else ""
+    else:
+        state["other"].append(getattr(event, "text", None) or "")
+    digest.text = _render_wake_digest(state)
+    return card
+
+
+def digest_released_wakes(events: List[Any]) -> List[Any]:
+    """Operator 2026-12-07 19:53 (t_fae510f4): a /stop release of 32 system items ran as 32 turns after
+    the owner's one. System items released together become ONE ``[wake digest]`` per destination
+    binding, at the position of the first one folded; a lone wake, a plugin injection, a non-internal
+    item (a goal continuation) and a wake that absorbed a person's input keep their own turn."""
+    foldable = [e for e in events if getattr(e, "internal", False) and not _is_plugin_wake(e)
+                and not getattr(e, "_absorbed_person_input", False)
+                and not getattr(e, "media_urls", None)]   # Prism d78990f79b5a: a digest carries text only
+    # Prism d78990f79b5a: only a destination with 2+ wakes saves a turn; a lone wake keeps its full text.
+    per_binding: Dict[tuple, int] = {}
+    for e in foldable:
+        per_binding[_wake_binding(e)] = per_binding.get(_wake_binding(e), 0) + 1
+    foldable = [e for e in foldable if per_binding[_wake_binding(e)] >= 2]
+    if not foldable:
+        return list(events)
+    out: List[Any] = []
+    digests: Dict[tuple, Any] = {}
+    for e in events:
+        if not any(e is f for f in foldable):
+            out.append(e)
+            continue
+        binding = _wake_binding(e)
+        if getattr(e, "_wake_digest", None) is not None and binding not in digests:
+            digests[binding] = e
+            out.append(e)
+            continue
+        digest = digests.get(binding)
+        if digest is None:
+            digest = digests[binding] = _new_wake_digest(e)
+            out.append(digest)
+        if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
+            for card, line in e._wake_digest["cards"].items():
+                mine = digest._wake_digest["cards"].setdefault(card, {"text": line["text"], "kinds": []})
+                mine["kinds"].extend(line["kinds"])
+            digest._wake_digest["other"].extend(e._wake_digest["other"])
+            digest.text = _render_wake_digest(digest._wake_digest)
+        else:
+            _add_to_wake_digest(digest, e)
+    return out
+
+
+def _is_failsafe(event: Any) -> bool:
+    return "FAILSAFE" in (getattr(event, "text", None) or "")
+
+
+def _keeps_full_text(event: Any) -> bool:
+    """A boomerang turn's text is the child's read, the only full copy (kanban_wake_freshness): a digest
+    keeps it whole instead of one line (Prism c4c851944a6d)."""
+    return (getattr(event, "metadata", None) or {}).get("wake_sub") == "boomerang"
+
+
+def _with_folded_note(text: str, kinds: List[str]) -> str:
+    n = len(kinds)
+    return f"{text}\n\n[{n} earlier notice{'s' if n != 1 else ''} for this card: {', '.join(kinds)}]"
+
+
+def _first_line(text: Any) -> str:
+    line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
+    return line if len(line) <= _DIGEST_LINE_MAX else line[:_DIGEST_LINE_MAX - 1] + "…"
+
+
+def _render_wake_digest(state: dict) -> str:
+    """``[wake digest] N more cards need you: t_a, t_b`` + one line per card + the whole text of
+    every folded wake that names no card."""
+    cards, other = state["cards"], state["other"]
+    n = len(cards)
+    head = f"[wake digest] {n} more card{'s' if n != 1 else ''} need you: {', '.join(cards) or '-'}"
+    if other:
+        head += f" (+{len(other)} other wake{'s' if len(other) != 1 else ''} below)"
+    lines = [head, "These wakes arrived past the session's wake budget; each card is named once. Read a card "
+                   "with `hermes kanban show <id>` before acting on it."]
+    for card, line in cards.items():
+        lines.append(f"- {card} ({', '.join(line['kinds'])}): {line['text']}")
+    for card, line in cards.items():   # the child's read, kept whole (Prism c4c851944a6d)
+        if line.get("full"):
+            lines.append(f"--- {card}, the child's read:\n{line['full']}")
+    for text in other:
+        lines.append(f"---\n{text}")
+    return "\n".join(lines)
 
 
 # Log-only: a producer re-offering one refused event every poll logged a line pair per lap
@@ -843,8 +996,8 @@ class GatewayBusySessionMixin:
         # Below the cap a leftover steer (text as-is, no inbound preparation) is not a merge target: the
         # photo takes its own slot behind it. At the cap the photo merges as on main rather than being
         # refused; the merge clears the as-is flag, so the merged copy is prepared and the photo is seen.
-        leftover_head = bool(getattr(existing, "_leftover_steer", False)) and (
-            self._queue_depth(session_key, adapter=adapter) < self._BUSY_QUEUE_MAX_PENDING)
+        budget_depth, budget_cap = self._queue_budget(session_key, adapter, event)
+        leftover_head = bool(getattr(existing, "_leftover_steer", False)) and budget_depth < budget_cap
         same_security_context = existing is not None and not leftover_head and (
             getattr(existing, "internal", False) == getattr(event, "internal", False)
             and getattr(existing, "allow_gateway_control", True)
@@ -876,8 +1029,7 @@ class GatewayBusySessionMixin:
             and merge_types <= {MessageType.TEXT, MessageType.PHOTO}
             and (merge_types == {MessageType.PHOTO}
                  or getattr(existing, "media_urls", None) or getattr(event, "media_urls", None))
-            and (not self._overflow_queue(session_key)
-                 or self._queue_depth(session_key, adapter=adapter) >= self._BUSY_QUEUE_MAX_PENDING)
+            and (not self._overflow_queue(session_key) or budget_depth >= budget_cap)
         ):
             merge_pending_message_event(
                 adapter._pending_messages, session_key, event,
@@ -890,29 +1042,35 @@ class GatewayBusySessionMixin:
         if self._coalesce_card_wake(session_key, event, adapter):
             return
 
-        depth = self._queue_depth(session_key, adapter=adapter)
+        # t_fae510f4: a person's messages and internal wakes draw on separate budgets, so wakes
+        # never take one of the person's slots.
+        depth, cap = self._queue_budget(session_key, adapter, event)
         refused = self.__dict__.setdefault("_wake_refusal_episodes", set())
         if _is_watch_notification_event(event):
-            # Watch/heartbeat notices never take the last slots: kanban wakes and user messages own
-            # them. Not accepted -> the watch drain defers and folds the event (t_469a7ef8).
-            if (depth >= self._BUSY_QUEUE_MAX_PENDING - self._BUSY_QUEUE_RESERVED_SLOTS
+            # Watch/heartbeat notices never take the last wake slots: kanban wakes own them. Not
+            # accepted -> the watch drain defers and folds the event (t_469a7ef8).
+            if (depth >= cap - self._BUSY_QUEUE_RESERVED_SLOTS
                     or self._queued_watch_notification_count(session_key, adapter) >= self._BUSY_QUEUE_MAX_WATCH):
                 logger.info("Deferring watch notification for busy session %s — queue depth %d.", session_key, depth)
                 return
-        elif depth >= self._BUSY_QUEUE_MAX_PENDING and not self._evict_oldest_watch_notification(session_key, adapter):
+        elif depth >= cap and not (getattr(event, "internal", False)
+                                   and self._evict_oldest_watch_notification(session_key, adapter)):
+            if getattr(event, "internal", False) and self._fold_into_wake_digest(session_key, event, adapter):
+                return   # t_fae510f4: past the wake budget a wake joins the one digest item, accepted
             suffix = _refusal_log_suffix(self, "busy_cap", session_key)
             if suffix is not None:
                 logger.warning(
                     "Dropping busy-mode follow-up for session %s — pending queue at cap (%d).%s",
-                    session_key, self._BUSY_QUEUE_MAX_PENDING, suffix,
+                    session_key, cap, suffix,
                 )
             inbox_log.log_disposition("refused", session_key, event, depth=depth, path="cap")
             # A refused wake raises WakeNotAccepted at its sender; file it ONCE per episode so a
             # session that cannot take wakes shows as that, not as a failing cron (t_4a891379).
+            # Since t_fae510f4 only a wake the digest cannot hold (a plugin injection) gets here.
             if getattr(event, "internal", False) and session_key not in refused:
                 refused.add(session_key)
                 from gateway.wake import record_wake_refusal
-                record_wake_refusal(session_key, depth, self._BUSY_QUEUE_MAX_PENDING, event)
+                record_wake_refusal(session_key, depth, cap, event)
             return
         refused.discard(session_key)   # below the cap: the refusal episode (if any) is over
         _refusal_log_reset(self, "busy_cap", session_key)
@@ -922,15 +1080,25 @@ class GatewayBusySessionMixin:
         self._enqueue_fifo(session_key, event, adapter)
 
     def _coalesce_card_wake(self, session_key: str, event: MessageEvent, adapter: Any) -> bool:
-        """A kanban/boomerang wake for a card that already has a wake waiting in this session's
-        queue REPLACES it in place: the newest text wins, with a note of how many earlier notices it
-        folded. A card never holds more than one slot (t_4a891379: ~33 wakes filled the cap of 32).
-        User messages and every other wake kind are never touched."""
-        from gateway.wake_kind import CARD_ID_KEY, KANBAN
+        """ONE slot per card across every wake kind (t_4a891379, widened in t_fae510f4). A wake for a
+        card that already has a wake waiting in this session's queue (its own slot, or a line of the
+        wake digest) never takes a second slot:
+
+        * a review-deadman page only repeats the wake that is still unread: the queued wake stays as
+          it is and the page is recorded on it (``_note_deadman_suppressed``);
+        * any other kind REPLACES the queued wake in place: newest text first, then one line naming
+          the kinds of the earlier notices it folded.
+
+        The earlier text is dropped, not merged, so the slot always runs under the newest wake's own
+        security context. A slot that absorbed a person's input, and plugin injections, are never
+        touched. User messages are never coalesced."""
+        from gateway.wake_kind import CARD_ID_KEY
         meta = getattr(event, "metadata", None) or {}
         card = meta.get(CARD_ID_KEY)
-        if not (getattr(event, "internal", False) and getattr(event, "wake_kind", None) == KANBAN and card):
+        if not (getattr(event, "internal", False) and card) or _is_plugin_wake(event):
             return False
+        if self._fold_card_into_digest_line(session_key, event, adapter, card):
+            return True
         pending_slot = getattr(adapter, "_pending_messages", None)
         overflow = self._overflow_queue(session_key)
         held = [(pending_slot, session_key)] if isinstance(pending_slot, dict) and session_key in pending_slot else []
@@ -938,25 +1106,132 @@ class GatewayBusySessionMixin:
         for store, idx in held:
             old = store[idx]
             old_meta = getattr(old, "metadata", None) or {}
-            if not (getattr(old, "internal", False) and getattr(old, "wake_kind", None) == KANBAN
-                    and old_meta.get(CARD_ID_KEY) == card
-                    and getattr(old, "allow_gateway_control", True) == getattr(event, "allow_gateway_control", True)
-                    and all(old_meta.get(k) == meta.get(k) for k in self._SECURITY_METADATA_KEYS)):
+            if not (getattr(old, "internal", False) and old_meta.get(CARD_ID_KEY) == card
+                    and not getattr(old, "_absorbed_person_input", False)
+                    and not getattr(old, "_leftover_steer", False) and not _is_plugin_wake(old)):
                 continue
-            folded = int(old_meta.get("wake_folded") or 0) + 1
-            event.metadata = {**meta, "wake_folded": folded}
-            event.text = (f"{event.text}\n\n[{folded} earlier notice{'s' if folded != 1 else ''} for this card "
-                          "folded into this one]")
+            kinds = [*(old_meta.get(WAKE_FOLDED_KINDS) or []), _wake_notice_kind(event if _is_deadman_wake(event) else old)]
+            both = _is_deadman_wake(event) and _is_deadman_wake(old)
+            if _is_deadman_wake(event) and (not _is_deadman_wake(old) or (_is_failsafe(old) and not _is_failsafe(event))):
+                # Prism 63b1808fb7c3: a tier-1 page never overwrites an unread FAILSAFE either.
+                self._note_deadman_suppressed(session_key, old, event, card, kinds)
+                return True
+            event.metadata = {**meta, WAKE_FOLDED_KINDS: kinds, "wake_folded": len(kinds)}
+            if both:   # Prism 63b1808fb7c3: a FAILSAFE replacing a queued tier-1 page is still escalated
+                if old_meta.get("deadman_suppressed"):
+                    event.metadata["deadman_suppressed"] = old_meta["deadman_suppressed"]
+                self._record_deadman_episode(session_key, card, event.metadata, event, "review deadman")
+            event._wake_base_text = event.text
+            event.text = _with_folded_note(event.text, kinds)
             store[idx] = event
             event._gateway_accepted = True
-            logger.info("Coalesced kanban wake for %s into its queued slot in session %s (%d folded)",
-                        card, session_key, folded)
+            logger.info("Coalesced %s wake for %s into its queued slot in session %s (%d folded: %s)",
+                        _wake_notice_kind(event), card, session_key, len(kinds), ", ".join(kinds))
             return True
         return False
 
-    # Of _BUSY_QUEUE_MAX_PENDING, the last RESERVED slots never hold a watch notification, and at
-    # most MAX_WATCH watch notifications are queued per session at once (t_469a7ef8).
-    _BUSY_QUEUE_RESERVED_SLOTS = 8
+    def _note_deadman_suppressed(self, session_key: str, queued: MessageEvent, page: MessageEvent,
+                                 card: str, kinds: List[str]) -> None:
+        """t_fae510f4: a review-deadman page for a card whose wake is still waiting in this session's
+        queue takes no slot of its own (it would only repeat that wake). Accepted, recorded on the
+        queued wake's folded-kinds line, logged once per episode (the episode is the queued slot),
+        and a tier-2 page files one agent-inbox item per episode: the card has waited past tier 2
+        and the session has taken no turn for it, so a session that cannot take turns stays visible."""
+        qmeta = dict(getattr(queued, "metadata", None) or {})
+        qmeta[WAKE_FOLDED_KINDS] = kinds
+        qmeta["wake_folded"] = len(kinds)
+        self._record_deadman_episode(session_key, card, qmeta, page, _wake_notice_kind(queued))
+        queued.metadata = qmeta
+        base = getattr(queued, "_wake_base_text", None)
+        if base is None:
+            base = queued._wake_base_text = queued.text
+        queued.text = _with_folded_note(base, kinds)
+        page._gateway_accepted = True
+        inbox_log.log_disposition("merged-into-head", session_key, page, path="deadman_suppressed")
+
+    @staticmethod
+    def _record_deadman_episode(session_key: str, card: str, episode: dict, page: MessageEvent, waiting: str) -> None:
+        """Once per episode (*episode*: the queued slot's metadata, or the card's digest line): one log
+        line, and for a tier-2 (FAILSAFE) page one agent-inbox item."""
+        first = not episode.get("deadman_suppressed")
+        tier2 = "FAILSAFE" in (page.text or "")
+        filed = episode.get("deadman_suppressed") == "tier2"
+        episode["deadman_suppressed"] = "tier2" if (tier2 or filed) else "tier1"
+        if first:
+            logger.warning("Suppressed review-deadman page for %s in session %s: its %s wake is still queued "
+                           "and unread (no slot taken; episode open until that wake runs)", card, session_key, waiting)
+        if tier2 and not filed:
+            from gateway.wake import record_deadman_suppression
+            record_deadman_suppression(session_key, card)
+
+    def _queue_budget(self, session_key: str, adapter: Any, event: MessageEvent) -> Tuple[int, int]:
+        """``(depth, cap)`` of the budget *event* draws on (t_fae510f4): a person's messages against
+        ``_BUSY_QUEUE_MAX_PENDING``, internal wakes against ``_BUSY_QUEUE_MAX_SYSTEM``. Each side
+        counts only its own queued items, so neither can fill the other's slots."""
+        from gateway import queue_mgmt
+        person = queue_mgmt.is_person_item(self, event)
+        depth = sum(1 for item in queue_mgmt.active_items(self, session_key, adapter)
+                    if queue_mgmt.is_person_item(self, item) == person)
+        return depth, (self._BUSY_QUEUE_MAX_PENDING if person else self._BUSY_QUEUE_MAX_SYSTEM)
+
+    def _wake_digest(self, session_key: str, adapter: Any, event: MessageEvent,
+                     card: Optional[str] = None) -> Optional[MessageEvent]:
+        """The queued digest for *event*'s destination binding (Prism 77c8e2481627: a digest is one turn
+        under ONE binding, so wakes pinned to different sessions/topics never share one). With *card*,
+        a deadman page matches the digest naming that card under ANY binding of this session: its text
+        is dropped, never combined (Prism 7011d7f92e51: the control page carries no pinned binding)."""
+        from gateway import queue_mgmt
+        binding = _wake_binding(event)
+        any_binding = card is not None and _is_deadman_wake(event)
+        return next((e for e in queue_mgmt.active_items(self, session_key, adapter)
+                     if getattr(e, "_wake_digest", None) is not None
+                     and (e._wake_digest["binding"] == binding
+                          or (any_binding and card in e._wake_digest["cards"]))
+                     and (card is None or card in e._wake_digest["cards"])
+                     and not getattr(e, "_absorbed_person_input", False)), None)   # never rewrite a person's text
+
+    def _fold_card_into_digest_line(self, session_key: str, event: MessageEvent, adapter: Any, card: str) -> bool:
+        """A wake for a card already named in the queued digest updates that card's line in place."""
+        digest = self._wake_digest(session_key, adapter, event, card)
+        if digest is None or card not in digest._wake_digest["cards"]:
+            return False
+        line = digest._wake_digest["cards"][card]
+        line["kinds"].append(_wake_notice_kind(event))
+        if not _is_deadman_wake(event):
+            line["text"] = _first_line(event.text)
+            line["full"] = (event.text or "") if _keeps_full_text(event) else ""
+        else:   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
+            self._record_deadman_episode(session_key, card, line, event, "wake digest")
+        digest.text = _render_wake_digest(digest._wake_digest)
+        event._gateway_accepted = True
+        logger.info("Folded %s wake for %s into its wake digest line in session %s",
+                    _wake_notice_kind(event), card, session_key)
+        return True
+
+    def _fold_into_wake_digest(self, session_key: str, event: MessageEvent, adapter: Any) -> bool:
+        """t_fae510f4: past the wake budget a wake joins ONE ``[wake digest]`` item instead of being
+        refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one
+        line (deduped by card: its newest first line and the kinds folded into it); a wake that names
+        no card keeps its whole text below the card lines, so nothing is dropped (queue ruling 1).
+        The digest is one turn when it runs. A plugin injection is never folded (False: refused as before)."""
+        if _is_plugin_wake(event) or getattr(event, "media_urls", None):   # a digest carries text only
+            return False
+        digest = self._wake_digest(session_key, adapter, event)
+        if digest is None:
+            digest = _new_wake_digest(event)
+            self._enqueue_fifo(session_key, digest, adapter)
+        card = _add_to_wake_digest(digest, event)
+        event._gateway_accepted = True
+        inbox_log.log_disposition("merged-into-head", session_key, event, path="wake_digest")
+        logger.info("Folded %s wake%s into the wake digest of session %s (%d cards, %d other)",
+                    _wake_notice_kind(event), f" for {card}" if card else "", session_key,
+                    len(digest._wake_digest["cards"]), len(digest._wake_digest["other"]))
+        return True
+
+    # Of the wake budget (_BUSY_QUEUE_MAX_SYSTEM since t_fae510f4), the last RESERVED slots never hold a
+    # watch notification, and at most MAX_WATCH watch notifications are queued per session at once
+    # (t_469a7ef8).
+    _BUSY_QUEUE_RESERVED_SLOTS = 4
     _BUSY_QUEUE_MAX_WATCH = 4
 
     def _queued_watch_notification_count(self, session_key: str, adapter: Any) -> int:

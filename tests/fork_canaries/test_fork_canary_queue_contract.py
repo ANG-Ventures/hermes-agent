@@ -321,3 +321,32 @@ def test_claim_race_loser_goes_to_the_fifo_before_the_sentinel():  # noqa: sourc
     assert "if _claim_state.turn.agent is not None and" in src[:race]   # the claim-taken check guards the branch
     assert "self._enqueue_fifo(_quick_key, event, _lost_adapter)" in src[:race]
     assert race < src.index("_claim_state.turn.agent = _AGENT_PENDING_SENTINEL")
+
+
+# --------------------------------------------------------------------------- R11: wakes never take a person's slot
+# Owner, 2026-12-07 (#dgx-spark, t_fae510f4): a busy session's queue sat at 32 wakes for 50 min and the owner's /q
+# queued at depth 33. A person's messages and internal wakes have separate budgets (_BUSY_QUEUE_MAX_PENDING vs
+# _BUSY_QUEUE_MAX_SYSTEM); a card holds one slot across every wake kind; past the wake budget wakes fold into ONE
+# [wake digest] item and are accepted, never refused. Red if the busy queue counts wakes against the person cap again,
+# if a second wake for a queued card takes its own slot, or if a wake past the budget is dropped. End to end (real
+# deliver_wake admission) in tests/gateway/test_wake_budget_and_digest.py.
+
+def test_wakes_have_their_own_budget_one_slot_per_card_and_a_digest(rig):
+    runner, adapter = rig
+    runner._BUSY_QUEUE_MAX_PENDING = 2
+    runner._BUSY_QUEUE_MAX_SYSTEM = 2
+    def wake(card, kind):
+        ev = _ev(f"{kind} for {card}", internal=True, wake_kind="kanban", metadata={"card_id": card, "wake_sub": kind})
+        runner._queue_or_replace_pending_event(KEY, ev)
+        return ev
+    assert all(wake(c, "handback")._gateway_accepted for c in ("t_0000000a", "t_0000000b", "t_0000000c"))
+    assert wake("t_0000000a", "boomerang")._gateway_accepted             # same card, new kind: no new slot
+    for text in ("p1", "p2"):                                            # the person's slots are all still free
+        ev = _ev(text)
+        runner._queue_or_replace_pending_event(KEY, ev)
+        assert ev._gateway_accepted is True
+    items = qm.active_items(runner, KEY, adapter)
+    assert [e.text.splitlines()[0] for e in items if not e.internal] == ["p1", "p2"]
+    wakes = [e for e in items if e.internal]
+    assert len(wakes) == 3 and wakes[-1].text.startswith("[wake digest] 1 more card need you: t_0000000c")
+    assert wakes[0].text.startswith("boomerang for t_0000000a")

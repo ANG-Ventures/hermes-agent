@@ -67,12 +67,12 @@ async def test_push_receipt_requires_real_admission_without_displacing_user(raft
         assert adapter._pending_messages[key].text == "human"
         adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
         runner._BUSY_QUEUE_MAX_PENDING = 1
-        with pytest.raises(RuntimeError, match="not accepted"):
-            await deliver_wake(adapter, text="at-cap", source=source)
+        # t_fae510f4: the person's queue is full, but wakes draw on their own budget: admitted, the
+        # human keeps the slot.
+        await deliver_wake(adapter, text="at-cap", source=source)
         assert adapter._pending_messages[key].text == "human"
-        runner._BUSY_QUEUE_MAX_PENDING = 3
         await deliver_wake(adapter, text="busy", source=source)
-        assert runner._queue_depth(key, adapter=adapter) == 2
+        assert runner._queue_depth(key, adapter=adapter) == 3
         rejected = MessageEvent(text="wrong-key", source=source, internal=True,
                                 metadata={"gateway_session_key": "agent:wrong"})
         with pytest.raises(RuntimeError, match="not accepted"):
@@ -80,7 +80,7 @@ async def test_push_receipt_requires_real_admission_without_displacing_user(raft
         assert rejected._gateway_accepted is False
         release.set()
         await drain(adapter)
-        assert received == ["idle", "human", "busy"]
+        assert received == ["idle", "human", "at-cap", "busy"]
         adapter.set_message_handler(None)
         with pytest.raises(RuntimeError, match="not accepted"):
             await deliver_wake(adapter, text="no-handler", source=source)

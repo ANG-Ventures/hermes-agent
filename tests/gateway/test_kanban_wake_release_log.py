@@ -244,6 +244,17 @@ def test_folded_wake_is_still_rechecked(env):
     assert fresh.filter_event(ev) is True
 
 
+def test_folded_wake_with_the_producers_own_note_is_still_rechecked(env):
+    """Prism adf31d88e401 (t_fae510f4): the note the producer writes today, not a hand-copied one."""
+    from gateway.run_busy import _with_folded_note
+    tid = _card(env)
+    _review(tid)
+    ev = _surface(env, tid)
+    ev.text = _with_folded_note(ev.text, ["review", "review deadman"])
+    _done(tid)
+    assert fresh.filter_event(ev) is True
+
+
 def test_merged_human_text_is_never_dropped_but_logged(env):
     tid = _card(env)
     _review(tid)

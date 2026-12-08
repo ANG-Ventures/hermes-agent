@@ -72,6 +72,34 @@ def record_wake_refusal(session_key: str, depth: int, cap: int, event: Any) -> O
         return None
 
 
+def record_deadman_suppression(session_key: str, card: str) -> Optional[str]:
+    """File ONE agent-inbox item when a review-deadman tier-2 page is suppressed because the card's
+    wake is still waiting, unread, in the session's queue (t_fae510f4): the card has waited past
+    tier 2 and the session has taken no turn for it. The caller latches it per episode (the queued
+    slot); the fault key makes it one item per session and card. Fails open like
+    :func:`record_wake_refusal`."""
+    try:
+        from pathlib import Path
+        from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
+        from hermes_constants import get_hermes_home
+        root = _fleet_root(Path(get_hermes_home()))
+        lib = _load_lib(root) if root is not None else None
+        if lib is None:
+            logger.warning("deadman suppression for %s in %s not filed: no agent inbox library", card, session_key)
+            return None
+        text = (f"gateway: review deadman tier 2 for {card} suppressed in session {session_key}\n"
+                "The card's wake has waited in this session's busy queue past tier 2 with no turn taken for it. "
+                "The page was not queued again (it would only repeat that wake); the session is the fault: "
+                "its running turn has not drained the queue.\n"
+                f"-# fault={lib.stamp_key(session_key + '|' + card)}\n-# family=gateway:deadman-suppressed-queued")
+        item = lib.Inbox(lib.inbox_dir(root)).record(WAKE_REFUSAL_PRODUCER, "warn", text)
+        logger.warning("deadman tier 2 for %s suppressed in %s: agent inbox item %s", card, session_key, item.get("id"))
+        return item.get("id")
+    except Exception as exc:
+        logger.warning("deadman suppression for %s in %s not filed in the agent inbox: %r", card, session_key, exc)
+        return None
+
+
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:
     """True when a stateless (``api_server``) destination's raw session id is canonically owned by
     served *profile*'s own session store.

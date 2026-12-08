@@ -1228,6 +1228,10 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                 card_id=single_card(c.get("task_id") for c in cards or []),
             ),
             "kanban_owner_wake": True,
+            # t_fae510f4 (Prism 9f4bb886b423): a turn made ONLY of review-deadman pages may be folded into
+            # the card's queued wake; a mixed batch (or a boomerang re-surface of a deadman row) never is.
+            **({"wake_deadman_only": True} if _items and all(
+                i.get("trigger") == TRIGGER_REVIEW_DEADMAN for i in _items) else {}),
             "gateway_session_key": entry.session_key,
             # Not strict: a turn queued behind a busy session survives a
             # compression rotation. run.py follows the pinned id through its

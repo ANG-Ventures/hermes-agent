@@ -61,6 +61,10 @@ async def test_completion_ack_requires_admission_and_replay_never_repeats(tmp_pa
         await adapter.handle_message(MessageEvent(text="human-pending", source=source))
         adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
         runner._BUSY_QUEUE_MAX_PENDING = 1
+        # t_fae510f4: wakes have their own budget and fold into a digest past it; a wake neither can
+        # hold (here: forced) is the refusal this test needs.
+        runner._BUSY_QUEUE_MAX_SYSTEM = 0
+        runner._fold_into_wake_digest = lambda *_a: False
         for _ in range(10):
             assert await runner._deliver_async_delegation_group(events) is False
         assert adapter._pending_messages[key].text == "human-pending"
@@ -73,6 +77,7 @@ async def test_completion_ack_requires_admission_and_replay_never_repeats(tmp_pa
                      platform="discord", chat_type="dm", chat_id="42")
         assert await runner._inject_watch_notification("wrong-route", wrong) is False
         runner._BUSY_QUEUE_MAX_PENDING = 4
+        runner._BUSY_QUEUE_MAX_SYSTEM = 4
         assert await runner._deliver_async_delegation_group(events) is True
         assert await runner._deliver_async_delegation_group(events) is None
         release.set()

@@ -27,6 +27,8 @@ HANDOFF = "handoff"
 PLUGIN = "plugin"
 STEER = "steer"
 RECALL = "recall"
+#: t_fae510f4: the one queued item wakes past a busy session's wake budget fold into.
+DIGEST = "digest"
 
 #: Header label per kind (Ace 2026-11-08 17:53/18:05 PT). Keep them short: the sub-kind, caller name
 #: and card follow as `` · `` parts.
@@ -44,6 +46,7 @@ WAKE_KIND_LABELS = {
     PLUGIN: "plugin wake",
     STEER: "steer",
     RECALL: "message recalled",
+    DIGEST: "wake digest",
 }
 
 WAKE_KIND_KEY = "wake_kind"
@@ -92,6 +95,9 @@ def single_card(cards: Iterable[Any]) -> Optional[str]:
 
 
 _CARD_ID_RE = re.compile(r"\At_[0-9a-f]{8}\Z")
+#: The review deadman's control-wake name (hermes-home scripts/lib/review_deadman_core.py) and its card grammar.
+DEADMAN_WAKE_NAME = "kanban review deadman"
+_DEADMAN_CARD_RE = re.compile(r"\b[Cc]ard (t_[0-9a-f]{8})\b")
 _TEXT_TAG_RE = re.compile(r"\A\s*\[([A-Za-z][A-Za-z0-9 _-]{0,39})\]")
 
 
@@ -110,6 +116,10 @@ def control_wake_identity(params: dict, text: str) -> tuple:
         tag = _TEXT_TAG_RE.match(text or "")
         name = tag.group(1) if tag else None
     card = str(params.get(CARD_ID_KEY) or "").strip()
+    if not card and name == DEADMAN_WAKE_NAME:
+        # t_fae510f4: the review deadman names its card in fixed words ("card t_x" / "Card t_x");
+        # read from that one producer's own grammar so its page shares the card's one queue slot.
+        card = single_card(_DEADMAN_CARD_RE.findall(text or "")) or ""
     return kind, wake_meta(sub=params.get(WAKE_SUB_KEY), name=name,
                            card_id=card if _CARD_ID_RE.match(card) else None)
 
