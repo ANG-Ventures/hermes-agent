@@ -143,6 +143,9 @@ V2_PSI_CPU_SOME60 = 25.0
 # ignores PSI cpu (both arms, both scorers: admission.Limits.psi_cpu_busy_floor). Absent = admission.PSI_CPU_BUSY_FLOOR
 # (0.5, the rule before this card); 0 = PSI cpu counts at any busy (the rule before t_e0fbc8c9).
 PSI_CPU_BUSY_FLOOR_KEY = "psi_cpu_busy_floor"
+# t_aeb2c1f8: the table's top-level ``ramp_by_sample_age`` (true|false, absent = false) prices a ramp-listed lease at
+# its ramp for settle_s + the sample's age instead of settle_s of its own age (admission.Limits.ramp_by_sample_age).
+RAMP_BY_SAMPLE_AGE_KEY = "ramp_by_sample_age"
 # Intermittent hosts (t_58366dea, MBP-2026; Apollo ruling 2026-11-06 09:15): ``hosts.<h>.power_policy: ac_only`` closes
 # the host unless its CURRENT sample says it runs on AC and sleep is disabled. The sampler measures both (macOS IOKit
 # power source + pmset SleepDisabled); unmeasured = closed, like every other safety axis.
@@ -319,6 +322,8 @@ class HostSpec:
     ramp_cpus: tuple = ()
     # t_78b8cf5a: the table's top-level psi_cpu_busy_floor (admission.Limits.psi_cpu_busy_floor)
     psi_cpu_busy_floor: float = admission.PSI_CPU_BUSY_FLOOR
+    # t_aeb2c1f8: the table's top-level ramp_by_sample_age (admission.Limits.ramp_by_sample_age)
+    ramp_by_sample_age: bool = False
     # t_31911eb0: ((axis, N | "P%"), ...) from hosts.<id>.fleet_cap, the host's ONE cap on fleet work
     # (admission.Limits.fleet_cap); () = no cap
     fleet_cap: tuple = ()
@@ -437,6 +442,12 @@ def ceiling_of(cv: Mapping) -> Optional[int]:
     if cv.get("eligible") is True and "ceiling" in cv:
         return int(cv["ceiling"])
     return None
+
+
+def _ramp_by_sample_age_errors(doc) -> List[str]:
+    """The top-level ``ramp_by_sample_age`` switch (t_aeb2c1f8): absent, or exactly true|false."""
+    v = doc.get(RAMP_BY_SAMPLE_AGE_KEY, False)
+    return [] if isinstance(v, bool) else [f"{RAMP_BY_SAMPLE_AGE_KEY} must be true|false, not {v!r}"]
 
 
 def validate(doc) -> List[str]:
@@ -572,6 +583,7 @@ def validate(doc) -> List[str]:
         bf = doc[PSI_CPU_BUSY_FLOOR_KEY]
         if not _num(bf) or not 0 <= bf <= 1:
             errs.append(f"{PSI_CPU_BUSY_FLOOR_KEY} must be a number 0..1 (a cpu_busy fraction), not {bf!r}")
+    errs.extend(_ramp_by_sample_age_errors(doc))
     sc = doc.get("scorer", DEFAULT_SCORER)
     if sc not in SCORERS:
         errs.append(f"scorer must be one of {list(SCORERS)}, not {sc!r}")
@@ -857,7 +869,8 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
             fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
-            psi_cpu_busy_floor=float(doc.get(PSI_CPU_BUSY_FLOOR_KEY, admission.PSI_CPU_BUSY_FLOOR)))
+            psi_cpu_busy_floor=float(doc.get(PSI_CPU_BUSY_FLOOR_KEY, admission.PSI_CPU_BUSY_FLOOR)),
+            ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True)
     for hid, s in list(hosts.items()):
         # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
         # machine never bypasses the AC-only gate (Prism ed3ec771df33)
@@ -1507,6 +1520,7 @@ def _limits(spec: HostSpec) -> "admission.Limits":
                             cpu_saturable=spec.cpu_saturable and spec.scorer == "v1", r2c=spec.scorer == "v2",
                             unmeasurable=tuple(a for a in spec.unmeasurable_axes if a.startswith("psi_")),
                             psi_cpu_busy_floor=spec.psi_cpu_busy_floor, ramp_cpus=spec.ramp_cpus,
+                            ramp_by_sample_age=spec.ramp_by_sample_age,
                             fleet_cap=spec.fleet_cap)
 
 
@@ -1729,7 +1743,8 @@ def _headroom_utilization(h: Headroom, spec: HostSpec, sample: Sample, fp: Footp
     if "mem_gb" in v.free and "cpu" in v.free and _num(sample.ncpu):
         h.mem_gb, h.cores = v.free["mem_gb"], v.free["cpu"] * float(sample.ncpu)    # cores = CPUs of room left
     # the leases admit() counted, at admit()'s price (Prism 8e3aa5ad12d5; ramp t_7566ba56)
-    held = admission.live_leases(leases, spec.name, row.get("at"), ramp=dict(lim.ramp_cpus), now=now)
+    held = admission.live_leases(leases, spec.name, row.get("at"), ramp=dict(lim.ramp_cpus), now=now,
+                                 by_sample_age=lim.ramp_by_sample_age)
     h.reserved_gb, h.reserved_threads = held.ram_gb, held.cpus
     if fp.scratch_gb > 0 and _num(sample.scratch_free_gb):
         h.scratch_gb = float(sample.scratch_free_gb) - (reserved.scratch_gb if reserved else 0.0) - fp.scratch_gb
