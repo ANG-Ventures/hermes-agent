@@ -75,9 +75,17 @@ def _builtin_gateway_liveness() -> Optional[bool]:
         return None
 
 
-def _warn_if_gateway_not_running() -> None:
-    """Warn at create/list time when the scheduler is not ready; stay silent on an unknown probe result."""
-    if _builtin_gateway_liveness() is not False:
+def _warn_if_gateway_not_running(result: Optional[Dict[str, Any]] = None) -> None:
+    """Warn at create/list time when the scheduler is not ready; stay silent on an unknown probe result.
+
+    ``result`` is the cronjob tool's payload: when it already carries ``gateway_running`` (the tool
+    ran the same probe), reuse it instead of scanning the process table a second time (t_e48a44b2).
+    """
+    if result is not None and "gateway_running" in result:
+        liveness = result["gateway_running"]
+    else:
+        liveness = _builtin_gateway_liveness()
+    if liveness is not False:
         return
     from hermes_cli.profiles import get_active_profile_name
     # Name the inspected profile: the shared gateway may well be running and ticking ANOTHER
@@ -1053,7 +1061,7 @@ def cron_create(args):
         print("  Created PAUSED — resume to schedule, or explicitly run now.")
     else:
         print(f"  Next run: {result['next_run_at']}")
-    _warn_if_gateway_not_running()
+    _warn_if_gateway_not_running(result)
     return 0
 
 

@@ -634,10 +634,10 @@ def _scan_gateway_pids(
 
     try:
         if is_windows():
-            listing = _windows_process_listing()
-            if listing is None:
+            processes = _windows_process_commands()
+            if processes is None:
                 return []
-            for pid, command in _iter_windows_list_processes(listing):
+            for pid, command in processes:
                 _consider(pid, command)
         else:
             # /proc first (Docker without procps), then `ps -Aww`.
@@ -696,6 +696,26 @@ def _iter_windows_list_processes(listing: str):
             with contextlib.suppress(ValueError):
                 yield int(line[len("ProcessId=") :]), current_cmd
             current_cmd = ""
+
+
+def _windows_process_commands() -> list[tuple[int, str]] | None:
+    """``(pid, command_line)`` for every Windows process, or None when no listing is available.
+    psutil reads the process table in-process; the wmic/Get-CimInstance spawn is only the fallback
+    for an install without psutil. On a hosted runner with no wmic, Get-CimInstance ran into its 15 s
+    timeout on every scan, so each ``hermes cron create`` spent ~33 s here (t_e48a44b2).
+    ``list2cmdline`` restores Windows quoting so the quote-aware matchers see paths with spaces whole."""
+    try:
+        import psutil  # type: ignore
+    except ImportError:
+        listing = _windows_process_listing()
+        return None if listing is None else list(_iter_windows_list_processes(listing))
+    rows: list[tuple[int, str]] = []
+    # An AccessDenied cmdline (elevated or other-user process) comes back as None, the same
+    # empty CommandLine the CIM listing reports for it.
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        cmdline = proc.info.get("cmdline")
+        rows.append((proc.info["pid"], subprocess.list2cmdline(cmdline) if cmdline else ""))
+    return rows
 
 
 def _windows_process_listing() -> str | None:
