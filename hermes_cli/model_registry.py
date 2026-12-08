@@ -265,8 +265,13 @@ def retired_rewrite(model: Optional[str]) -> tuple[Optional[str], Optional[str]]
                  f"per config/model-retired-ids.txt + model-successors.json)")
 
 
-#: ``path -> (mtime_ns, size, parsed view)``; one entry per home and view file, re-read when it changes.
-_view_memo: dict[str, tuple[int, int, Any]] = {}
+#: ``path -> (stamp, settled, parsed view)``; one entry per home and view file, re-read when it changes.
+#: ``stamp`` is (mtime_ns, size, ino, ctime_ns): an atomic-rename writer changes the inode, an in-place
+#: write changes ctime. ``settled`` is False while the stamp is within ``_VIEW_RACY_NS`` of the read:
+#: a coarse-clock filesystem (ZFS on Linux 6.12 measured ~98% equal mtime+ctime across back-to-back
+#: in-place rewrites) can give a later same-size write the same four values, so such a hit is re-read.
+_view_memo: dict[str, tuple[tuple[int, int, int, int], bool, Any]] = {}
+_VIEW_RACY_NS = 2_000_000_000
 _view_lock = threading.Lock()
 
 
@@ -277,7 +282,7 @@ def _drop_view(key: str) -> None:
 
 
 def _cached_view(filename: str, parse: Callable[[Any], Any], empty: Any) -> Any:
-    """``parse(json)`` of ``<root>/config/<filename>``, mtime-cached.
+    """``parse(json)`` of ``<root>/config/<filename>``, stat-cached (see ``_view_memo``).
 
     A missing file means ``empty`` (fail open); a file that cannot be read or parsed (a
     checkout rewriting it mid-read) keeps the last good parse.
@@ -291,12 +296,14 @@ def _cached_view(filename: str, parse: Callable[[Any], Any], empty: Any) -> Any:
         key = str(path)
         with _view_lock:
             hit = _view_memo.get(key)
+        read_at = time.time_ns()
         try:
             st = path.stat()
         except FileNotFoundError:
             _drop_view(key)
             return empty
-        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+        if hit is not None and hit[1] and hit[0] == stamp:
             return hit[2]
         try:
             text = path.read_text(encoding="utf-8-sig")
@@ -305,7 +312,7 @@ def _cached_view(filename: str, parse: Callable[[Any], Any], empty: Any) -> Any:
             return empty
         view = parse(json.loads(text))
         with _view_lock:
-            _view_memo[key] = (st.st_mtime_ns, st.st_size, view)
+            _view_memo[key] = (stamp, max(st.st_mtime_ns, st.st_ctime_ns) < read_at - _VIEW_RACY_NS, view)
         return view
     except Exception:
         return hit[2] if hit is not None else empty
