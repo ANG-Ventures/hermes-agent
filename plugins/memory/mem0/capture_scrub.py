@@ -209,9 +209,7 @@ def scan(text: str, *, entropy_check: bool = False) -> List[str]:
     op:// references are stripped before scanning so they never count as a hit."""
     if not text:
         return []
-    # Replace (not delete) a ref, so `KEY=op://...` never leaves `KEY=` next to the following token.
-    # `<>` is too short to read as a quoted password value (Prism 1f7ca75b5b50).
-    scrubbed = _OP_REF.sub("<>", text)
+    scrubbed = _OP_REF.sub("", text)
     hits: List[str] = []
     for pat, name in _SECRET_PATTERNS:
         if pat.search(scrubbed):
