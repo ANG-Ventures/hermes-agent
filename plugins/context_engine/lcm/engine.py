@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.context_engine import ContextEngine
+from agent.redact import redact_sensitive_json as _redact_secrets_json
+from agent.redact import redact_sensitive_text as _redact_secrets_text
 
 from .codex_routing import (
     _codex_oauth_context_cap,
@@ -509,6 +511,25 @@ class _StorageGuard:
                 helper.close()
             except BaseException:  # never raise from a finalizer, incl. during interpreter teardown
                 pass
+
+
+def _redact_lcm_tool_result(result: str) -> str:
+    """Mask credential shapes in an LCM tool result before the model sees it (t_d3fd03ac).
+
+    LCM results are JSON. The text patterns are not JSON-aware (an ``X_KEY="..."`` value eats the closing
+    quote of its string), so a JSON result is redacted leaf by leaf and re-encoded only when a leaf changed;
+    an unchanged result is returned byte for byte.
+    """
+    if not isinstance(result, str):
+        return result
+    try:
+        decoded = json.loads(result)
+    except ValueError:
+        return _redact_secrets_text(result, force=True)
+    redacted = _redact_secrets_json(decoded, force=True)
+    if redacted == decoded:
+        return result
+    return json.dumps(redacted, ensure_ascii=result.isascii())
 
 
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
@@ -4913,7 +4934,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         }
         handler = handlers.get(name)
         if handler:
-            return handler(args, engine=self)
+            # Rows stored before ingest redaction covered a key shape still hold it raw; mask every tool
+            # result on the way out (read path only, stored rows untouched). t_d3fd03ac.
+            return _redact_lcm_tool_result(handler(args, engine=self))
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
     def _database_path_source(self) -> str:
