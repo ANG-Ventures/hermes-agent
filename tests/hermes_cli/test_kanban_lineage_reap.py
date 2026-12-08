@@ -145,6 +145,15 @@ def test_normal_board_spawn_differs_from_base_by_exactly_the_tag(tmp_path):
     if not bases:
         pytest.skip("no merge-base with main (shallow clone)")
     base_sha = max(bases)[1]
+    # Once the tag is on main the base stamps it too and the comparison has nothing to
+    # isolate. Read that from the base's source before exporting and importing a second
+    # tree: on the hosted macOS runner the export alone took 18 s of a 24 s run and the
+    # whole path overran the 60 s cap on main (t_a8b223b1). A miss falls through to the
+    # runtime check below, which stays the authority.
+    stamped = subprocess.run([*git, "grep", "-qF", "_kb.KANBAN_LINEAGE_ENV] = ", base_sha, "--",
+                              "hermes_cli/kanban_db_dispatch.py"], capture_output=True)
+    if stamped.returncode == 0:
+        pytest.skip("base already carries the tag (this PR has landed)")
     # Export the base tree with `git archive` instead of `git worktree add`: a worktree
     # writes into the checkout's shared registry, and a concurrent or leftover entry
     # from another test on the same runner fails the add (main CI run 44858018251).
