@@ -144,31 +144,62 @@ def _piece_segments(content: str, lo: int, hi: int, masked: str) -> list[Segment
 
 # Region masking (t_f1a0f66e). Masking a whole 300 KB row for a 200-char snippet made every lcm_grep hit cost
 # ~140 ms (Studio p95 2.3-2.8 s per call). A cut now masks only a REGION around it:
-# - text: the cut plus REGION_MARGIN chars on each side, each edge then pushed outward to the nearest ASCII space.
-#   No pattern match without whitespace can cross a space, so every key, JWT, URL, token, control-split token
-#   (token chars + control chars only) and form body that touches the cut lies wholly in the region, at ANY length.
-#   Matches that may contain whitespace are the assignment / header shapes (name, ``\s*``, separator, value: the
-#   JSON ``"password": "a b c"`` and Python-repr values may hold spaces) and registered vault values; the margin
-#   (4,096 chars, raised to the longest registered vault value) covers any of those up to that length. Context
-#   checks that look beyond a match (``://`` gates, line start, the PASS/FAIL counter, the form-body shape) can
-#   only see LESS of the row in a region, which masks more, never less, and only within a margin of the region
-#   edge, which is outside the cut.
+# - text: the cut plus REGION_MARGIN NON-WHITESPACE chars on each side (a whitespace run of any length is free: the
+#   assignment / header shapes allow ``\s*`` between a label and its value, Prism d7eb23315aa3 / de99616816a8),
+#   each edge then pushed outward to the nearest ASCII space, then _CONTEXT more non-whitespace chars and a space
+#   again, so a label stays in the region even when a long value sits between it and the cut. No pattern match
+#   without whitespace can cross a space, so every key, JWT, URL, token, control-split token (token chars + control
+#   chars only) and form body that touches the cut lies wholly in the region, at ANY length. Matches that may
+#   contain whitespace are the assignment / header shapes (the JSON ``"password": "a b c"`` and Python-repr values
+#   may hold spaces) and registered vault values; the margin (4,096 non-whitespace chars, raised to the longest
+#   registered vault value) covers any of those up to that length. Context checks that look beyond a match
+#   (``://`` gates, line start, the PASS/FAIL counter, the form-body shape) can only see LESS of the row in a
+#   region, which masks more, never less, and only within a margin of the region edge, which is outside the cut.
 # - JSON rows (the dispatcher masks a JSON container leaf by leaf, a sensitive key's value whole): only the string
 #   tokens that overlap the cut are masked, each exactly as the whole-row pass masks it (key text, key rule under
-#   its parent key, nested JSON decoded); a string leaf longer than the region gets the text region inside it.
+#   its parent key, nested JSON decoded); a string leaf longer than the region gets the text region inside it,
+#   counted in DECODED chars (a ``\uXXXX`` escape is one char, an escaped newline is whitespace, Prism
+#   528337f2cbf1). Any row that parses as JSON takes this path, whatever its size (Prism 9d93449b7b74).
 # - PEM private keys (``[\s\S]*?`` up to END, or base64 lines of any length) are not bounded: a row that holds
 #   ``PRIVATE KEY`` is masked whole, as is any row the region would cover anyway.
 REGION_MARGIN = 4096
+_CONTEXT = 256  # non-whitespace chars kept past a token that touches the region edge (label + separator)
+_STEP = 256  # least chars read per step of the walk, so a long whitespace run is crossed in few steps
 _PEM_ANCHOR = "PRIVATE KEY"
 _JSON_STR_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
 _JSON_KEY_COLON_RE = re.compile(r"\s*:")
 _JSON_COLON_RE = re.compile(r"\s*:\s*")
+_WS_RE = re.compile(r"\s+")
 
 
 def _margin() -> int:
     from agent.redact import registered_redaction_max_len
 
     return max(REGION_MARGIN, registered_redaction_max_len())
+
+
+def _units(chunk: str, encoded: bool) -> int:
+    """Non-whitespace chars in ``chunk``; ``encoded``: in its JSON-decoded form, rounded DOWN (a chunk edge may
+    split an escape), so the walk over-reaches, never under-reaches."""
+    if not encoded:
+        return len(chunk) - sum(map(len, _WS_RE.findall(chunk)))
+    for cut in range(7):  # a trailing split escape (``\``, ``\u00``) does not decode; drop it
+        try:
+            text = json.loads('"' + chunk[:len(chunk) - cut] + '"')
+        except ValueError:
+            continue
+        return max(0, len(text) - sum(map(len, _WS_RE.findall(text))) - 8)
+    return 0
+
+
+def _walk(content: str, lo: int, hi: int, pos: int, need: int, step: int, encoded: bool) -> int:
+    """Move ``pos`` by ``step`` (-1 / +1) until ``need`` non-whitespace chars are passed or a bound is hit."""
+    while need > 0 and lo < pos < hi:
+        size = max(need, _STEP)
+        nxt = max(lo, pos - size) if step < 0 else min(hi, pos + size)
+        need -= _units(content[min(pos, nxt):max(pos, nxt)], encoded)
+        pos = nxt
+    return pos
 
 
 def _snap(content: str, lo_bound: int, hi_bound: int, a: int, b: int) -> tuple[int, int]:
@@ -184,6 +215,16 @@ def _snap(content: str, lo_bound: int, hi_bound: int, a: int, b: int) -> tuple[i
         i = content.find(" ", b, hi_bound)
         b = hi_bound if i < 0 else i
     return a, b
+
+
+def _region(content: str, lo: int, hi: int, start: int, end: int, margin: int,
+            encoded: bool = False) -> tuple[int, int]:
+    """The region masked for the cut ``[start, end)`` inside ``[lo, hi)`` (see REGION_MARGIN)."""
+    start, end = min(max(lo, start), hi), max(min(hi, end), lo)
+    a, b = _snap(content, lo, hi, _walk(content, lo, hi, start, margin, -1, encoded),
+                 _walk(content, lo, hi, end, margin, 1, encoded))
+    return _snap(content, lo, hi, _walk(content, lo, hi, a, _CONTEXT, -1, encoded),
+                 _walk(content, lo, hi, b, _CONTEXT, 1, encoded))
 
 
 def _no_dup_keys(pairs):
@@ -208,7 +249,7 @@ def _text_pieces(content: str, lo: int, hi: int, start: int, end: int, margin: i
     """The masked text region around ``[start, end)``, inside ``[lo, hi)``: ``[(a, b, masked)]`` or ``[]``."""
     from agent.redact import redact_sensitive_text
 
-    a, b = _snap(content, lo, hi, start - margin, end + margin)
+    a, b = _region(content, lo, hi, start, end, margin, encode is not None)
     src = content[a:b] if encode is None else json.loads('"' + content[a:b] + '"')
     masked = redact_sensitive_text(src, force=True)
     if masked == src:
@@ -284,10 +325,10 @@ def masked_segments(content: str, start: int = 0, end: int | None = None) -> tup
     margin = _margin()
     if (start - margin <= 0 and end + margin >= n) or _PEM_ANCHOR in content:
         pieces = [(0, n, mask_text(content))]
-    elif n > 2 * margin and _is_json_row(content):
+    elif _is_json_row(content):
         pieces = _json_pieces(content, start, end, margin)
     else:
-        a, b = _snap(content, 0, n, start - margin, end + margin)
+        a, b = _region(content, 0, n, start, end, margin)
         if a == 0 and b == n:
             pieces = [(0, n, mask_text(content))]
         else:

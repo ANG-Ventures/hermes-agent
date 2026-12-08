@@ -1147,6 +1147,8 @@ def _snippet_source_span(content: str, snippet: Any) -> tuple[int, int] | None:
     exactly once."""
     if not isinstance(snippet, str) or not snippet:
         return None
+    if ">>>" in content or "<<<" in content:  # literal markers in the row make the stripped core ambiguous (3b85a2d61f0c)
+        return None
     core = snippet[3:] if snippet.startswith("...") else snippet
     core = core[:-3] if core.endswith("...") else core
     core = core.replace(">>>", "").replace("<<<", "")

@@ -153,11 +153,13 @@ def test_mask_work_is_bounded_by_the_region_not_the_row(row, spy):
     spy.clear()
     page = sm.masked_window(content, start, 200)
     assert page is not None and _longest_body_run(page.text) <= 4
-    assert spy and max(spy) <= 2 * _M + 200 + 400, max(spy)  # margin both sides, plus the snap to a space
+    unit = _filler(47)  # the margin counts non-whitespace chars: scale by the filler's chars per non-space char
+    bound = 2 * (_M + sm._CONTEXT + 2 * sm._STEP) * len(unit) / len(unit.replace(" ", "")) + 200 + 400
+    assert spy and max(spy) <= bound, (max(spy), bound)  # margin + context both sides, the walk's step, the snaps
 
 
 def test_pem_row_is_masked_whole():
-    pem = "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(["QUJD" * 16] * 200) + "\n-----END RSA PRIVATE KEY-----"
+    pem = "-----BEGIN RSA " + "PRIVATE KEY-----\n" + ("QUJD" * 16 + "\n") * 200 + "-----END RSA " + "PRIVATE KEY-----"
     content = _filler(3 * _M) + "\n" + pem + "\n" + _filler(3 * _M)
     start = content.index("QUJD") + 9000
     region = _region_window(content, start, 200)
@@ -188,3 +190,72 @@ def test_unlocatable_fts_snippet_falls_back_to_the_whole_row():
     hit = {"content": content, "snippet": "...text that is not in the row..."}
     out = lcm_tools._masked_hit_snippet(hit, "NEEDLEWORD")
     assert out is not None and "NEEDLEWORD" in out  # row holds a key: plain window around the term, as before
+
+
+# --- Prism round 1 on #782 ----------------------------------------------------------------------------------------
+
+def test_mid_size_json_row_off_centre_cut_is_masked_as_json():  # 9d93449b7b74
+    content = json.dumps({"a": _filler(4500), "msg": "line one\n" + _KEY + " tail", "b": _filler(800)})
+    assert _M < len(content) <= 2 * _M and sm._is_json_row(content)
+    start = content.index(_KEY)
+    assert start > _M
+    region = _region_window(content, start - 10, 60)
+    assert region == _whole_row_window(content, start - 10, 60)
+    assert _longest_body_run(region) <= 4, region
+
+
+_OPAQUE = "OpaqueFixtureValueOnly"
+
+
+@pytest.mark.parametrize("label", ["DB_PASSWORD =", "Authorization: Bearer"])
+@pytest.mark.parametrize("gap", [5000, 9000])
+def test_label_beyond_a_long_whitespace_gap_stays_in_the_region(label, gap):  # de99616816a8, d7eb23315aa3
+    content = _filler(2 * _M) + " " + label + " " * gap + _OPAQUE + " done " + _filler(2 * _M)
+    at = content.index(_OPAQUE)
+    whole = _whole_row_window(content, at, len(_OPAQUE))
+    assert _OPAQUE not in whole  # the whole-row pass masks it
+    for start, chars in ((at, len(_OPAQUE)), (at + 3, 5), (at - 20, 60)):
+        region = _region_window(content, start, chars)
+        assert region == _whole_row_window(content, start, chars), (start, chars)
+        assert "Fixture" not in region
+
+
+def test_long_value_between_label_and_cut_keeps_the_label():
+    value = "v" * (_M + 500)
+    content = _filler(2 * _M) + " DB_PASSWORD = " + value + " done " + _filler(2 * _M)
+    at = content.index(value) + len(value) - 50
+    whole = _whole_row_window(content, at, 40)
+    assert "vvvv" not in whole
+    assert _region_window(content, at, 40) == whole
+
+
+@pytest.fixture
+def vault_value():
+    import agent.redact as redact
+
+    words = " ".join("漢字語" for _ in range(1000))  # 3,999 decoded chars, ~19,000 when \u-escaped
+    redact.register_vault_redaction_value(words)
+    try:
+        yield words
+    finally:
+        redact.clear_vault_redaction_values()
+
+
+def test_escaped_vault_value_in_a_long_json_leaf_is_masked(vault_value):  # 528337f2cbf1
+    content = json.dumps({"message": _filler(3 * _M) + " " + vault_value + " " + _filler(3 * _M)})
+    assert content.isascii() and len(vault_value) <= sm._margin()
+    mid = content.index("\\u6f22", len(content) // 2 - 200)
+    whole = _whole_row_window(content, mid, 60)
+    assert "\\u6f22" not in whole
+    region = _region_window(content, mid, 60)
+    assert region == whole and "\\u6f22" not in region
+
+
+def test_grep_snippet_with_literal_markers_in_the_row_is_decided_on_the_whole_row():  # 3b85a2d61f0c
+    from plugins.context_engine.lcm import tools as lcm_tools
+    from plugins.context_engine.lcm.search_query import build_snippet
+
+    s = "a" * 80 + "prefix>>>NEEDLE<<<suffix" + "b" * 80
+    row = json.dumps({"password": s, "pad": "word " * 2000, "public": s.replace(">>>", "").replace("<<<", "")})
+    out = lcm_tools._masked_hit_snippet({"content": row, "snippet": build_snippet(row, ["NEEDLE"])}, "NEEDLE")
+    assert out is not None and "prefix>>>NEEDLE" not in out, out
