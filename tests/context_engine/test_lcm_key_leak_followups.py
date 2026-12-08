@@ -170,3 +170,83 @@ def test_json_strings_is_opt_in():
     leaf = json.dumps({"stdout": "ready\n" + _GHP})
     # Default behaviour of the shared helper is unchanged for its other callers.
     assert redact_sensitive_json({"c": leaf}, force=True) == {"c": leaf}
+
+
+# --- Prism round 1 on #773 (f92d6be1fb69) ------------------------------------------------------------------------
+
+from plugins.context_engine.lcm import secret_mask  # noqa: E402
+
+
+def _pages(row: str, budget: int) -> list:
+    segs = secret_mask.masked_segments(row)
+    assert segs is not None
+    out, offset = [], 0
+    for _ in range(len(row) + 5):
+        page = secret_mask.masked_page(row, segs, offset, lambda _v: budget)
+        assert page.end > page.start, (offset, page)  # every page consumes source (3f1746c2a114)
+        out.append(page)
+        if page.end >= len(row):
+            return out
+        offset = page.end
+    pytest.fail("pagination did not finish")  # pragma: no cover
+
+
+def test_insert_only_reencode_whitespace_cannot_stall_pagination():
+    row = '{"a":1, "password":"redact-me"}'
+    segs = secret_mask.masked_segments(row)
+    page = secret_mask.masked_page(row, segs, 5, lambda _v: 1)
+    assert page.end > page.start
+    assert "redact-me" not in "".join(p.text for p in _pages(row, 1))
+
+
+def test_repeated_text_between_two_keys_pages_near_the_offset():
+    row = _MIXED + " " + "word " * 2000 + _MIXED
+    segs = secret_mask.masked_segments(row)
+    page = secret_mask.masked_page(row, segs, 100, lambda _v: 20)
+    assert 90 <= page.start <= 100 and len(page.text) <= 40, (page.start, len(page.text))
+    joined = "".join(p.text for p in _pages(row, 200))
+    assert _MIXED_BODY[2:-4] not in joined and joined.count("word ") == 2000
+
+
+def test_numbers_are_not_rewritten_when_a_sibling_is_masked():
+    out = redact_sensitive_json('{"password":"example-password","value":1e400}', force=True, json_strings=True)
+    assert "Infinity" not in out and "1e400" in out and "example-password" not in out
+    out = redact_sensitive_json('{"password":"example-password","v":0.1000000000000000000001}', force=True,
+                                json_strings=True)
+    assert "0.1000000000000000000001" in out and "example-password" not in out
+
+
+def test_mask_decision_is_not_cached_across_secret_registration():
+    from agent import redact
+    text = "note ordinary-vault-value-123456789 end"
+    assert secret_mask.masked_segments(text) is None
+    redact.register_vault_redaction_value("ordinary-vault-value-123456789")
+    try:
+        assert secret_mask.masked_segments(text) is not None
+    finally:
+        redact.clear_vault_redaction_values()
+
+
+def test_grep_snippet_does_not_show_a_key_body(engine):
+    _seed_raw(engine, "s1", [("tool", "deploy " + _MIXED + " done")])
+    out = engine.handle_tool_call("lcm_grep", {"query": "ghp", "session_scope": "all"})
+    assert json.loads(out)["results"], out
+    assert _MIXED_BODY[2:-4] not in out, out
+
+
+def test_expand_query_context_is_masked_before_the_aux_model(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.context_engine.lcm import tools as lcm_tools
+    sent = []
+
+    def fake(**kw):
+        sent.append(kw["messages"])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    monkeypatch.setattr("agent.auxiliary_client.call_llm", fake)
+    lcm_tools._synthesize_expansion_answer(
+        prompt="Summarize the diagnostic",
+        context_blocks=[{"type": "raw_messages", "messages": [{"content": "diagnostic " + _GHP}]}],
+        model="claude-haiku-4-5", max_tokens=64, timeout=5.0,
+    )
+    assert sent and _BODY not in json.dumps(sent)

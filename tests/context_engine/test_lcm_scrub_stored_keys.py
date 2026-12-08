@@ -87,3 +87,47 @@ def test_apply_requires_changed_ids(store):
     db, _, _ = store
     with pytest.raises(SystemExit):
         scrub.main(["--db", str(db), "--apply"])
+
+
+# --- Prism round 1 on #773 (f92d6be1fb69) ------------------------------------------------------------------------
+
+def test_changed_ids_never_overwrites_an_existing_file(store):
+    db, _, _ = store
+    before = _digest(db)
+    with pytest.raises(SystemExit):
+        scrub.main(["--db", str(db), "--apply", "--changed-ids", str(db)])
+    assert _digest(db) == before
+
+
+def _seed_one(db: Path, text: str) -> int:
+    conn = sqlite3.connect(db)
+    sid = conn.execute("SELECT max(store_id) FROM messages").fetchone()[0]
+    conn.execute("UPDATE messages SET content = ?, search_content = ? WHERE store_id = ?", (text, text, sid))
+    conn.commit()
+    conn.close()
+    return sid
+
+
+def test_encrypted_envelopes_are_skipped_not_rewritten(store, tmp_path, capsys):
+    db, _, _ = store
+    envelope = "lcm-aead-v1:sk-" + "Ab1_" * 12
+    sid = _seed_one(db, envelope)
+    assert scrub.main(["--db", str(db), "--apply", "--changed-ids", str(tmp_path / "c.txt")]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["encrypted_values_skipped"] >= 1
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT content FROM messages WHERE store_id = ?", (sid,)).fetchone()[0] == envelope
+    conn.close()
+
+
+def test_literal_backslash_n_is_not_a_json_newline():
+    rx = scrub.key_regex()
+    literal = json.dumps({"path": "C:\\logs\\nghp_" + "A" * 36})  # decoded: ...\\nghp_ (letter n before ghp_)
+    assert scrub.scrub_text(literal, rx) == (literal, [])
+    real = json.dumps({"out": "ready\n" + "ghp_" + "A" * 36})
+    assert scrub.scrub_text(real, rx)[1] == ["ghp_"]
+
+
+def test_aead_prefix_matches_the_store():
+    from plugins.context_engine.lcm.storage_security import AEAD_PREFIX
+    assert scrub.AEAD_PREFIX == AEAD_PREFIX

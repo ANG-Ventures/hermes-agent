@@ -12,9 +12,7 @@ span start, and an end inside one stops before it (or takes it whole when the pa
 """
 from __future__ import annotations
 
-import functools
 import re
-from difflib import SequenceMatcher
 from typing import Callable, NamedTuple
 
 from agent.redact import redact_sensitive_json
@@ -71,9 +69,51 @@ def _tokens(text: str, base: int) -> tuple[list[str], list[int]]:
     return toks, starts
 
 
-@functools.lru_cache(maxsize=4)
+_SYNC_TOKENS = 4  # a run this long of equal tokens ends a masked span
+_SYNC_WINDOW = 128  # tokens searched ahead on each side for that run
+
+
+def _synced(a: list[str], b: list[str], i: int, j: int) -> bool:
+    if len(a) - i < _SYNC_TOKENS or len(b) - j < _SYNC_TOKENS:
+        return a[i:] == b[j:]
+    return a[i:i + _SYNC_TOKENS] == b[j:j + _SYNC_TOKENS]
+
+
+def _align(a: list[str], b: list[str]):
+    """Opcodes (difflib shape) for the masked tokens ``b`` against the source tokens ``a``.
+
+    Redaction only rewrites short local spans, so this walks both lists together and, at each difference, takes the
+    nearest point where ``_SYNC_TOKENS`` tokens agree again. Linear in the row for a few masked spans, where
+    difflib.SequenceMatcher was quadratic on repeated text without autojunk and, with autojunk, folded repeated text
+    between two keys into one atomic span (Prism 866eb21bcc6f). No sync point within the window: the rest is one span.
+    """
+    i = j = 0
+    while i < len(a) or j < len(b):
+        i0, j0 = i, j
+        while i < len(a) and j < len(b) and a[i] == b[j]:
+            i += 1
+            j += 1
+        if i > i0:
+            yield "equal", i0, i, j0, j
+            continue
+        sync = None
+        for dist in range(1, 2 * _SYNC_WINDOW + 1):
+            for di in range(max(0, dist - _SYNC_WINDOW), min(dist, _SYNC_WINDOW) + 1):
+                if i + di <= len(a) and j + dist - di <= len(b) and _synced(a, b, i + di, j + dist - di):
+                    sync = (i + di, j + dist - di)
+                    break
+            if sync:
+                break
+        ni, nj = sync or (len(a), len(b))
+        yield "replace", i, ni, j, nj
+        i, j = ni, nj
+
+
 def masked_segments(content: str) -> tuple[Segment, ...] | None:
-    """Align ``mask_text(content)`` to ``content``; None when nothing in the row is masked."""
+    """Align ``mask_text(content)`` to ``content``; None when nothing in the row is masked.
+
+    Not cached: the mask depends on the profile's registered secrets, which change at runtime (Prism 11512670fbcc).
+    """
     masked = mask_text(content)
     if masked == content:
         return None
@@ -90,7 +130,7 @@ def masked_segments(content: str) -> tuple[Segment, ...] | None:
     segs: list[Segment] = []
     if p:
         segs.append(Segment(0, p, None))
-    for op, i1, i2, j1, j2 in SequenceMatcher(None, a, b).get_opcodes():
+    for op, i1, i2, j1, j2 in _align(a, b):
         if op == "equal":
             segs.append(Segment(a_at[i1], a_at[i2], None))
             continue
@@ -146,17 +186,17 @@ def masked_page(
     for src_s, src_e, txt, atomic in pieces:
         room = budget - used
         if atomic:
-            if len(txt) > room and (out or end > offset):
+            if len(txt) > room and end > offset:
                 break
             out.append(txt)
             used += len(txt)
             end = src_e
             spans += 1
-            if len(txt) > room:
-                break  # took one span whole so the page is never empty
-            continue
+            if len(txt) > room and end > offset:
+                break  # took one span whole so the page always consumes source
+            continue  # an insert-only span (src_start == src_end) never ends a page on its own
         if room <= 0:
-            if not out and end == offset:
+            if end == offset:
                 out.append(txt[:1])  # always make progress, as the plain slicer does
                 end = src_s + 1
             break

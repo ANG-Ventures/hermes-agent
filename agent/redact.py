@@ -6,6 +6,7 @@ last 4 characters for debuggability.
 
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -1034,6 +1035,19 @@ def _json_dup_keys_hook(pairs):
     return dict(pairs)
 
 
+def _json_lossless_float(literal: str) -> float:
+    """parse_float for a leaf we may re-encode: refuse a number a float cannot hold exactly in value (Prism 7a75c5ec86a9).
+
+    ``1e400`` would come back as ``Infinity`` and a long decimal would be rounded; the leaf then takes the text path.
+    """
+    from decimal import Decimal
+
+    value = float(literal)
+    if not math.isfinite(value) or Decimal(repr(value)) != Decimal(literal):
+        raise ValueError("JSON number not representable as a float")
+    return value
+
+
 def _redact_json_string_leaf(text: str, kwargs: dict):
     """Redact a string leaf that is itself a JSON object/array, structurally (t_66d769d6).
 
@@ -1047,7 +1061,7 @@ def _redact_json_string_leaf(text: str, kwargs: dict):
     if head not in ("{", "["):
         return None
     try:
-        decoded = json.loads(text, object_pairs_hook=_json_dup_keys_hook)
+        decoded = json.loads(text, object_pairs_hook=_json_dup_keys_hook, parse_float=_json_lossless_float)
     except (ValueError, RecursionError):
         return None
     redacted = redact_sensitive_json(decoded, json_strings=True, **kwargs)

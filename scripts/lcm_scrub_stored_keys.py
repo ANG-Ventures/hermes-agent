@@ -2,7 +2,7 @@
 """Count, and on --apply mask, API-key shapes stored in an LCM store's messages table (t_66d769d6).
 
 Rows stored before ingest redaction covered a key shape still hold it raw (56 of 3.7 M on the Studio, 2026-12-08).
-The read path masks them (LCMEngine.handle_tool_call, lcm/secret_mask.py); this removes them from disk.
+The read path masks them (LCMEngine.handle_tool_call, lcm/secret_mask.py); this masks them in the stored rows.
 
 Default is a DRY RUN: the store is opened read-only (mode=ro, query_only) and the script prints counts only, never a
 key, a match or any message text.
@@ -15,6 +15,15 @@ msg_fts_update trigger, so the full-text index follows. Stop the gateway (or tak
 What counts as a key shape: agent.redact's prefix patterns (_PREFIX_RE, the same definition the 56 count used), plus
 the same prefixes right after a JSON escape (``\\n``, ``\\t``, ``\\r``, ``\\"``, ``\\\\``, ``\\/``): in a JSON-encoded
 row the escape's letter sits before the prefix and _PREFIX_RE's look-behind skips it.
+Only a real escape counts: ``\\\\n`` (an escaped backslash, then the letter n) is not one.
+
+Skipped, never rewritten: values in the encrypted-row envelope (``lcm-aead-v1:``); their base64 body can look like a
+key, and rewriting it would destroy the row. They are counted as encrypted_values_skipped.
+
+This is a LOGICAL scrub. Old bytes can stay on disk after --apply: in the WAL (a reader holding an older snapshot), in
+free pages, and in older FTS5 index segments. To purge them, stop every reader, then run
+``INSERT INTO messages_fts(messages_fts) VALUES('optimize')`` and ``VACUUM`` (and check the -wal file is gone). Rotate
+any key that was stored either way; a scrub does not replace rotation.
 
 usage: lcm_scrub_stored_keys.py [--db PATH] [--since YYYY-MM-DD] [--apply --changed-ids FILE]
 """
@@ -35,6 +44,7 @@ sys.path.insert(0, _REPO)
 from agent import redact  # noqa: E402
 
 COLUMNS = ("content", "search_content", "tool_calls")
+AEAD_PREFIX = "lcm-aead-v1:"  # plugins/context_engine/lcm/storage_security.AEAD_PREFIX (the test pins they match)
 BATCH = 5000
 
 
@@ -52,6 +62,11 @@ def scrub_text(text: str, rx: re.Pattern[str]) -> tuple[str, list[str]]:
     labels: list[str] = []
 
     def repl(m: re.Match[str]) -> str:
+        at = m.start(1)
+        if at and text[at - 1] in "nrt":  # matched through the JSON-escape look-behind: is that backslash real?
+            backslashes = len(text[:at - 1]) - len(text[:at - 1].rstrip("\\"))
+            if backslashes % 2 == 0:
+                return m.group(0)
         labels.append(prefix_label(m.group(1)))
         return redact._mask_token_nonreusable(m.group(1))
 
@@ -74,7 +89,7 @@ def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None
     report: dict = {
         "db": db, "mode": "apply" if apply else "dry-run", "rows_scanned": 0, "rows_with_key_shape": 0,
         "rows_by_column": {c: 0 for c in COLUMNS}, "spans": 0, "spans_after_json_escape": 0,
-        "by_role": {}, "by_prefix": {}, "superseded_rows": 0,
+        "by_role": {}, "by_prefix": {}, "superseded_rows": 0, "encrypted_values_skipped": 0,
     }
     if since_ts is not None:
         report["since"] = since
@@ -98,6 +113,9 @@ def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None
             row_labels: list[str] = []
             for col, val in zip(COLUMNS, values):
                 if not isinstance(val, str) or not any(g in val for g in gates):
+                    continue
+                if val.startswith(AEAD_PREFIX):
+                    report["encrypted_values_skipped"] += 1
                     continue
                 new, labels = scrub_text(val, rx)
                 if labels:
@@ -135,7 +153,7 @@ def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None
     if apply:
         report["rows_changed"] = len(changed)
         if changed_ids_path:
-            with open(changed_ids_path, "w", encoding="utf-8") as fh:
+            with open(changed_ids_path, "x", encoding="utf-8") as fh:
                 fh.writelines(f"{sid}\n" for sid in changed)
             report["changed_ids"] = changed_ids_path
     return report
@@ -151,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.apply and not args.changed_ids:
         ap.error("--apply needs --changed-ids FILE")
+    if args.apply and os.path.lexists(args.changed_ids):
+        ap.error(f"--changed-ids {args.changed_ids} exists; name a new file (it is never overwritten)")
     if not os.path.exists(args.db):
         ap.error(f"no store at {args.db}")
     print(json.dumps(run(args.db, apply=args.apply, changed_ids_path=args.changed_ids, since=args.since,

@@ -58,6 +58,7 @@ from .reasoning import (
 )
 from .presets import preset_status_payload
 from . import secret_mask as _lcm_secret_mask
+from agent.redact import redact_sensitive_json as _redact_sensitive_json
 from .rollup_periods import (
     CoverageNode,
     RecentPeriodWindow,
@@ -1132,6 +1133,32 @@ def _masked_slice(content: str, content_offset: int, keep) -> dict[str, Any] | N
     }
 
 
+def _redact_secrets_for_aux(value: Any) -> Any:
+    return _redact_sensitive_json(value, force=True, json_strings=True)
+
+
+_SNIPPET_LEAD_CHARS = 60
+_SNIPPET_CHARS = 200
+
+
+def _masked_hit_snippet(hit: Dict[str, Any], query: str | None) -> str | None:
+    """A grep snippet cut from the masked row, for a row that holds a key; None: keep the FTS snippet.
+
+    FTS splits ``ghp_<body>`` at ``_`` and highlights ``>>>ghp<<<``, so the key prefix is no longer contiguous and the
+    dispatcher cannot mask it (Prism 3f532bc35941). Such a row gets a plain window (no highlight markers) around the
+    first query term, cut from the row after masking.
+    """
+    content = hit.get("content")
+    if not isinstance(content, str) or not content:
+        return None
+    segments = _lcm_secret_mask.masked_segments(content)
+    if segments is None:
+        return None
+    start = max(0, _content_offset_for_query_match(content, query) - _SNIPPET_LEAD_CHARS)
+    page = _lcm_secret_mask.masked_page(content, segments, start, lambda _view: _SNIPPET_CHARS)
+    return ("..." if page.start else "") + page.text + ("..." if page.end < len(content) else "")
+
+
 def _full_content_slice(content: str, content_offset: int = 0) -> dict[str, Any]:
     content = content or ""
     content_offset = min(max(0, content_offset), len(content))
@@ -1739,7 +1766,8 @@ def _synthesize_expansion_answer(
     user_prompt = (
         f"QUESTION:\n{prompt}\n\n"
         "EXPANDED CONTEXT:\n"
-        f"{json.dumps(context_blocks, ensure_ascii=False, indent=2)}"
+        # Masked here: the dispatcher only sees the tool result, not this aux-model request (Prism 5790b24951d6).
+        f"{json.dumps(_redact_secrets_for_aux(context_blocks), ensure_ascii=False, indent=2)}"
     )
     call_kwargs = {
         "task": "compression",
@@ -2576,13 +2604,15 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     time_to=time_to,
                 )
             for hit in msg_hits:
-                results.append(
-                    _shape_message_hit(
-                        hit,
-                        current_session_id=current_session_id,
-                        has_current_session=has_current_session,
-                    )
+                shaped = _shape_message_hit(
+                    hit,
+                    current_session_id=current_session_id,
+                    has_current_session=has_current_session,
                 )
+                masked_snippet = _masked_hit_snippet(hit, query)
+                if masked_snippet is not None:
+                    shaped["snippet"] = masked_snippet
+                results.append(shaped)
         except Exception as exc:
             logger.warning("Message search failed: %s", exc)
 
