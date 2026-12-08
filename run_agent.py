@@ -1516,9 +1516,10 @@ class AIAgent(
         )
         # Top-level MODEL delegations always run in the background (handle returned, results re-enter as
         # messages). An ORCHESTRATOR SUBAGENT (depth > 0) stays synchronous — it needs results in-turn and
-        # owns no gateway session. A delegation carrying a sign_grant runs in the foreground (the grant ends with
-        # this turn) unless the model passes background=true (the grant then ends with its batch, t_4548202f).
-        # Otherwise the schema-level `background` param is intentionally ignored.
+        # owns no gateway session. A delegation carrying a sign_grant reads `background`: omitted, it runs in the
+        # background where a later result can reach this session (the grant ends with its batch, t_4548202f /
+        # t_34bddd1c) and in the foreground elsewhere; background=false forces the foreground (grant ends with this
+        # turn). Otherwise the schema-level `background` param is intentionally ignored.
         return _delegate_task(
             goal=function_args.get("goal"), context=function_args.get("context"),
             tasks=_strip_model_hidden_task_fields(function_args.get("tasks")),

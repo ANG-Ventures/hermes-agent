@@ -356,3 +356,18 @@ def test_a_pid_reused_within_one_second_names_another_owner_file(board, monkeypa
         monkeypatch.setattr(dsg, "_process_created", lambda pid, _c=created: _c)
         paths.append(dsg._own_path()[0])
     assert paths[0] != paths[1]
+
+
+def test_a_foreground_batch_in_a_chat_that_takes_later_results_says_how_long_it_held_the_turn(board, monkeypatch):
+    """t_34bddd1c: background=false from a chat that could have taken the result later holds the chat for the whole
+    batch; the tool result names that time. A session with no later-result consumer gets no such line."""
+    dt, _child = _patch(monkeypatch, _ok)
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=_parent()))
+    assert out["results"][0]["status"] == "completed", out
+    assert out["turn_held_seconds"] == out["total_duration_seconds"]
+    assert "held your turn, and the chat, for" in out["turn_held"]
+
+    set_session_vars(platform="cron", session_id="cron-sess", async_delivery=False)
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=_parent()))
+    assert out["results"][0]["status"] == "completed", out
+    assert "turn_held_seconds" not in out and "turn_held" not in out
