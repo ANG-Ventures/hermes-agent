@@ -103,7 +103,7 @@ def open_holders(db: str) -> list[int] | None:
     lsof = shutil.which("lsof")
     if lsof:
         try:
-            out = subprocess.run([lsof, "-t", "--", *paths], capture_output=True, text=True, timeout=60)
+            out = subprocess.run([lsof, "-t", "--", *paths], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             out = None
         if out is not None and out.returncode in (0, 1):  # lsof exits 1 when no process has the files open
@@ -152,7 +152,7 @@ def count_unscrubbed(conn: sqlite3.Connection, externalized_dir: str | None, rx:
             if not name.endswith(".json") or os.path.islink(path) or not os.path.isfile(path):
                 continue
             try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
+                with open(path, encoding="utf-8-sig", errors="replace") as fh:
                     text = fh.read()
             except OSError:
                 continue
@@ -275,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply and not args.force:
         holders = open_holders(args.db)
         if holders is None:
-            ap.error("cannot tell whether the store is open (no lsof, no /proc); stop the gateway and pass --force")
+            ap.error("cannot tell whether the store is open (no lsof, no /proc); stop the gateway and pass --force")  # windows-footgun: ok (message text, not an open() call)
         if holders:
             ap.error(f"the store is open by pid(s) {', '.join(map(str, holders))}; stop the gateway, or pass --force")
     externalized_dir = args.externalized_dir or os.path.join(os.path.dirname(os.path.abspath(args.db)), "lcm-large-outputs")
