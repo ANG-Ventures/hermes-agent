@@ -419,3 +419,19 @@ def test_a_granted_call_with_background_omitted_on_a_draining_surface_goes_to_th
     elif surface == "tui":
         set_session_vars(session_key="k", session_id="s", source="tui", ui_session_id="ui-1", cron_session="")
     assert _model_background_value({"tasks": [_task(board)]}, parent) is True
+
+
+@pytest.mark.parametrize("surface", ["tui", "cli"])
+def test_a_granted_call_with_background_omitted_in_a_side_agent_stays_in_the_foreground(board, surface):
+    """t_34bddd1c round 2 (Prism 8f6b9f4f6790): a CLI/TUI /bg side agent is one turn; a later completion is keyed to
+    its bg_* session (CLI) or becomes a main-chat turn (TUI), never this agent's reply. Omitted `background` keeps the
+    foreground there; an explicit value still wins."""
+    from tools.delegate_tool import _model_background_value
+
+    parent = _parent()
+    parent.platform = surface
+    parent.side_agent = True
+    if surface == "tui":
+        set_session_vars(session_key="k", session_id="s", source="tui", ui_session_id="ui-1", cron_session="")
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is False
+    assert _model_background_value({"tasks": [_task(board)], "background": True}, parent) is True

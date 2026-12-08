@@ -5574,8 +5574,11 @@ def _parent_receives_later_result(parent_agent=None) -> bool:
     """True only on a surface KNOWN to drain detached completions into a later turn: a gateway chat (session platform
     bound), a TUI prompt turn (UI session id bound) or the interactive CLI (agent platform ``cli``), each with async
     delivery not declared off and not a finite -Q/--oneshot chat. An unbound async-delivery flag means "unknown", not
-    "has a consumer": ACP and any other surface answer False and keep the foreground (t_34bddd1c round 1). Any read
-    error answers False."""
+    "has a consumer": ACP and any other surface answer False and keep the foreground (t_34bddd1c round 1). A one-turn
+    side agent (CLI/TUI /bg) answers False: it ends before a later result could reach it. Any read error answers
+    False."""
+    if getattr(parent_agent, "side_agent", False) is True:
+        return False
     try:
         from gateway.session_context import async_delivery_supported, get_session_env
 
