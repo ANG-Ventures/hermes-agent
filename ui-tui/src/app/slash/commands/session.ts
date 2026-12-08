@@ -81,6 +81,69 @@ const reasoningConfigPayload = (arg: string, sid: string) => {
   }
 }
 
+// `/m high` is a typo for `/reasoning high` (fork, Ace 2026-12-07). Mirrors
+// hermes_constants.effort_level_from_model_args: the WHOLE /model argument must be one
+// effort word (optionally plus --global); anything else stays a model switch.
+const MODEL_ARG_EFFORT_SYNONYMS: Record<string, string> = {
+  'extra-high': 'xhigh',
+  extrahigh: 'xhigh',
+  med: 'medium',
+  mid: 'medium',
+  min: 'minimal',
+  'x-high': 'xhigh'
+}
+
+const MODEL_ARG_EFFORT_LEVELS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+
+export const effortLevelFromModelArg = (arg: string): null | string => {
+  const tokens = arg.trim().toLowerCase().split(/\s+/).filter(Boolean)
+
+  if (!tokens.length || tokens.length > 2 || (tokens.length === 2 && tokens[1] !== '--global')) {
+    return null
+  }
+
+  const level = MODEL_ARG_EFFORT_SYNONYMS[tokens[0]!] ?? tokens[0]!
+
+  return MODEL_ARG_EFFORT_LEVELS.has(level) ? [level, ...tokens.slice(1)].join(' ') : null
+}
+
+const runReasoningCommand: SlashCommand['run'] = (arg, ctx) => {
+      if (!arg) {
+        return ctx.gateway
+          .rpc<ConfigGetValueResponse>('config.get', { key: 'reasoning', session_id: ctx.sid })
+          .then(
+            ctx.guarded<ConfigGetValueResponse>(
+              r =>
+                r.value &&
+                ctx.transcript.sys(t('slashCmd.session.reasoning.currentWithDisplay', r.value, r.display || 'hide'))
+            )
+          )
+      }
+
+      ctx.gateway.rpc<ConfigSetResponse>('config.set', reasoningConfigPayload(arg, ctx.sid ?? '')).then(
+        ctx.guarded<ConfigSetResponse>(r => {
+          if (!r.value) {
+            return
+          }
+
+          if (r.value === 'hide') {
+            patchUiState(state => ({
+              ...state,
+              sections: { ...state.sections, thinking: 'hidden' },
+              showReasoning: false
+            }))
+          } else if (r.value === 'show') {
+            patchUiState(state => ({
+              ...state,
+              sections: { ...state.sections, thinking: 'expanded' },
+              showReasoning: true
+            }))
+          }
+
+          ctx.transcript.sys(t('slashCmd.session.reasoning.current', r.value))
+        })
+      )}
+
 export const sessionCommands: SlashCommand[] = [
   {
     aliases: ['background'],
@@ -140,6 +203,12 @@ export const sessionCommands: SlashCommand[] = [
 
       if (arg.trim() === '--refresh') {
         return patchOverlayState({ modelPicker: { refresh: true } })
+      }
+
+      const effort = effortLevelFromModelArg(arg)
+
+      if (effort) {
+        return runReasoningCommand(effort, ctx)
       }
 
       const switchModel = (confirmExpensiveModel = false) =>
@@ -574,41 +643,7 @@ export const sessionCommands: SlashCommand[] = [
     help: 'inspect or set reasoning effort (updates live agent)',
     name: 'reasoning',
     run: (arg, ctx) => {
-      if (!arg) {
-        return ctx.gateway
-          .rpc<ConfigGetValueResponse>('config.get', { key: 'reasoning', session_id: ctx.sid })
-          .then(
-            ctx.guarded<ConfigGetValueResponse>(
-              r =>
-                r.value &&
-                ctx.transcript.sys(t('slashCmd.session.reasoning.currentWithDisplay', r.value, r.display || 'hide'))
-            )
-          )
-      }
-
-      ctx.gateway.rpc<ConfigSetResponse>('config.set', reasoningConfigPayload(arg, ctx.sid ?? '')).then(
-        ctx.guarded<ConfigSetResponse>(r => {
-          if (!r.value) {
-            return
-          }
-
-          if (r.value === 'hide') {
-            patchUiState(state => ({
-              ...state,
-              sections: { ...state.sections, thinking: 'hidden' },
-              showReasoning: false
-            }))
-          } else if (r.value === 'show') {
-            patchUiState(state => ({
-              ...state,
-              sections: { ...state.sections, thinking: 'expanded' },
-              showReasoning: true
-            }))
-          }
-
-          ctx.transcript.sys(t('slashCmd.session.reasoning.current', r.value))
-        })
-      )
+      return runReasoningCommand(arg, ctx)
     }
   },
 

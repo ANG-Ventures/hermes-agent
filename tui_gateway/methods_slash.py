@@ -329,13 +329,28 @@ def _mirror_stop(sid, session, agent, arg) -> None:
 
 
 # name → mirror(sid, session, agent, arg); a falsy return means "no warning".
+def _mirror_reasoning(sid: str, session: dict, agent, arg: str) -> str:
+    """``/reasoning <level> [--global]`` (and ``/m <effort>``, rewritten above) through slash.exec: apply it
+    to the live session with the same setter ``config.set reasoning`` uses. Without this the slash worker
+    answered "reasoning set" while the live agent kept its old effort (Prism P1 on #746)."""
+    words = (arg or "").split()
+    is_global = "--global" in words
+    value = " ".join(w for w in words if w != "--global")
+    if not value:
+        return ""
+    params = {"session_id": sid, "scope": "global" if is_global else ""}
+    reply = _set_reasoning(None, params, "reasoning", value, session) or {}
+    error = reply.get("error") if isinstance(reply, dict) else None
+    return f"reasoning not applied to the live session: {error.get('message', error)}" if error else ""
+
+
 _SLASH_MIRRORS = {
     "model": lambda sid, session, agent, arg: (
         _apply_model_switch(sid, session, arg).get("warning", "") if arg and agent else ""),
     "approvals": _mirror_approvals, "personality": _mirror_personality,
     "compress": lambda sid, session, agent, arg: (
         _compress_live_with_feedback(sid, session, agent, arg, snapshot_kwargs=False) if agent else ""),
-    "fast": _mirror_fast,
+    "fast": _mirror_fast, "reasoning": _mirror_reasoning,
     "reload-mcp": _mirror_reload_mcp, "stop": _mirror_stop}
 
 
