@@ -251,3 +251,29 @@ async def test_cancel_mid_spool_puts_every_unwritten_session_back(home, monkeypa
         first._queued_events.pop(KEY, None)
         first._queued_events.pop(key2, None)
         await asyncio.wait_for(first.stop(), timeout=30)
+
+
+@pytest.mark.asyncio
+async def test_shared_event_written_for_one_session_is_restored_to_the_other(home, monkeypatch):
+    """Prism 1a3898e61fe9 / 86cc04791158 (round 3): one event object queued under two sessions,
+    spooled for the first and failed for the second, must go back on the second's overflow."""
+    first = _runner(home, [])
+    await asyncio.wait_for(first.start(), timeout=60)
+    key2 = KEY + "x"
+    try:
+        shared = _wake("shared")
+        first._session_state(KEY).conversation.queued_events.append(shared)
+        first._session_state(key2).conversation.queued_events.append(shared)
+
+        async def _only_first(key, event, _ctx):
+            return key == KEY
+
+        monkeypatch.setattr(first, "_preserve_followup_across_restart", _only_first)
+        assert await first._spool_queued_for_restart() == 1
+        assert list(first._queued_events.get(KEY) or []) == []
+        assert list(first._queued_events.get(key2) or []) == [shared]
+    finally:
+        monkeypatch.undo()
+        first._queued_events.pop(KEY, None)
+        first._queued_events.pop(key2, None)
+        await asyncio.wait_for(first.stop(), timeout=30)

@@ -9735,7 +9735,7 @@ class GatewayRunner(
                 n_slot, items = taken.setdefault(key, (0, []))
                 taken[key] = (n_slot, items + tail)
         total = 0
-        done: set = set()
+        done: set = set()  # (session key, id(event)): one event object may sit in two sessions
         try:
             for key, (n_slot, items) in taken.items():
                 persons: List[Any] = []
@@ -9753,8 +9753,8 @@ class GatewayRunner(
                         logger.warning("restart spool of a queued item failed session=%s", key, exc_info=True)
                         ok = False
                     if ok:
-                        done.add(id(event))
-                spooled = sum(1 for e in items if id(e) in done)
+                        done.add((key, id(event)))
+                spooled = sum(1 for e in items if (key, id(e)) in done)
                 total += spooled
                 logger.warning(
                     "PHASE=restart_queue_spooled session=%s slot=%d overflow=%d spooled=%d persons=%d failed=%d",
@@ -9765,7 +9765,7 @@ class GatewayRunner(
             # durably spooled (failed, or never reached because a cancel/raise cut the loop short)
             # goes back on its session's overflow, in order, for the late sweep / flush.
             for key, (_n_slot, items) in taken.items():
-                failed = [e for e in items if id(e) not in done]
+                failed = [e for e in items if (key, id(e)) not in done]
                 if failed:
                     self._session_state(key).conversation.queued_events[:0] = failed
         return total
