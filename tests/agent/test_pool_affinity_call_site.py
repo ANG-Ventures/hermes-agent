@@ -280,3 +280,24 @@ def test_registry_lookup_failure_is_no_headers(monkeypatch):
         assert not [k for k in _ALL if k in h]
     finally:
         rh.reset_affinity_relay_origins()
+
+
+@pytest.mark.parametrize("provider,url", [
+    ("openrouter", "https://openrouter.ai/api/v1"),
+    ("claude-apx-3", "http://100.110.132.0:18801/v1"),
+])
+def test_switch_off_relay_to_chat_completions_drops_headers(live_relays, provider, url):
+    # Prism f344b5e63a66: a switch/fallback to an OpenAI-wire route replaces base_url
+    # and api_mode but leaves the old relay's _anthropic_base_url behind. Membership must
+    # follow the ACTIVE transport's destination, never the stale Anthropic field.
+    agent = _pinned(*_ALX, session_id="sid_switched")
+    assert _headers(agent).get(_SESSION) == "sid_switched"
+    agent.provider, agent.api_mode, agent.base_url = provider, "chat_completions", url
+    assert agent._anthropic_base_url == _ALX[1]          # stale field still there
+    assert rh._pool_affinity_headers(agent) == {}
+    kw = cch._merge_pool_affinity_headers(agent, {"extra_headers": {}})
+    assert not [k for k in _ALL if k in kw["extra_headers"]], kw
+    kw = {"extra_headers": {_LANE_SRC: "stale"}}
+    cch.stamp_correlation_headers(agent, kw)
+    if not rh._LANE_SRC_PROVIDER_RE.fullmatch(provider):  # apx-N stamps its own (pre-existing)
+        assert _LANE_SRC not in kw["extra_headers"]

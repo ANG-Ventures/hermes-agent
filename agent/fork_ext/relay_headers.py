@@ -138,7 +138,11 @@ def _on_affinity_relay(agent) -> bool:
     provider = provider.strip().lower() if isinstance(provider, str) else ""
     if provider in _POOL_AFFINITY_PROVIDERS:
         return True
-    url = getattr(agent, "_anthropic_base_url", None) or getattr(agent, "base_url", None)
+    # The ACTIVE transport's destination: a switch/fallback to an OpenAI-wire route
+    # replaces base_url + api_mode but leaves the old _anthropic_base_url behind.
+    url = getattr(agent, "base_url", None)
+    if getattr(agent, "api_mode", None) == "anthropic_messages":
+        url = getattr(agent, "_anthropic_base_url", None) or url
     if not isinstance(url, str) or not url.strip():
         return False
     origin = _relay_origin(url)
