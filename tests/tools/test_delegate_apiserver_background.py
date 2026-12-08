@@ -180,6 +180,32 @@ def test_apiserver_session_with_id_dispatches_background(monkeypatch):
     assert evt["origin_session_id"] == "raw-sid-7"
 
 
+@pytest.mark.parametrize("history", ["", "1"])
+def test_apiserver_background_detaches_only_with_the_history_declaration(monkeypatch, history):
+    """Operator ruling 2b (t_02b39be4): an api_server request that did not declare session-history delivery has
+    no surface for a later result, so background=true runs INLINE even though a session id is bound. With the
+    declaration ("1") it detaches. Binds the turn the way the adapter does."""
+    from gateway.platforms.api_server import APIServerAdapter
+
+    dt = _patch_delegate(monkeypatch)
+    dispatched = []
+    monkeypatch.setattr(
+        "tools.async_delegation.dispatch_async_delegation_batch",
+        lambda *a, **k: dispatched.append(k) or {"status": "dispatched", "delegation_id": "d1"},
+    )
+    APIServerAdapter._bind_api_server_session(
+        chat_id="a", session_id="a", session_key="a", session_history_delivery=history,
+    )
+    parsed = json.loads(dt.delegate_task(goal="work", background=True, parent_agent=_fake_parent()))
+    if history == "1":
+        assert len(dispatched) == 1, parsed
+        return
+    assert dispatched == [], "a headerless api_server background call was detached"
+    assert parsed["results"][0]["status"] == "completed"
+    assert parsed["results"][0]["summary"] == "done: work"
+    assert "SYNCHRONOUSLY" in parsed["note"]
+
+
 # ---------------------------------------------------------------------------
 # _current_origin_session_id — the clobber-proof origin capture helper
 # ---------------------------------------------------------------------------

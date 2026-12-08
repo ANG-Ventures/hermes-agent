@@ -16,7 +16,7 @@ async def probe():
     from gateway.session_context import clear_session_vars
     from gateway.wake import persist_delegation_delivery
     from hermes_state import SessionDB
-    from tools.delegate_tool_dispatch import _resolve_async_wake_sid
+    from tools.delegate_tool import _resolve_async_wake_sid  # the rule the live delegate_task gate calls
 
     decisions = {}
     for name, capable in (("headerless", ""), ("explicit", "1")):

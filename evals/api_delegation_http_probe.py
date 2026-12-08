@@ -19,7 +19,7 @@ async def probe():
     from gateway.session_context import get_session_env
     from gateway.wake import persist_delegation_delivery
     from hermes_state import SessionDB
-    from tools.delegate_tool_dispatch import _resolve_async_wake_sid
+    from tools.delegate_tool import _resolve_async_wake_sid  # the rule the live delegate_task gate calls
     import gateway.session_context as sc
 
     db = SessionDB(db_path=Path(os.environ["HERMES_HOME"]) / "state.db")
