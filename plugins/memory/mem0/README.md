@@ -79,6 +79,17 @@ partitions candidates deterministically by class:
 
 Every candidate goes through the same salience path; there is no correction-specific bypass.
 
+## Session-history leg (`mem0_session_fts`, default off)
+
+The capture gate drops PR numbers, SHAs and card ids on purpose. With `mem0_session_fts.enabled: true`, a recall
+query that carries an identifier (the rerank gate's exact-token shapes plus `PR 1320` / `#1320`, `t_<8 hex>`, 7-char
+short SHAs; dates and clock times do not count) is also looked up in the local LCM session store (`lcm.db`, read
+only) and the matching message windows are appended: prefetch adds a `## Session History (exact-ID matches)` block
+after the mem0 block, `mem0_search` adds a `sessions` key. The current session is skipped. Hosts with no `lcm.db`
+skip the leg silently. Keys: `prefetch_enabled`, `search_enabled`, `db_path` (default `$LCM_DATABASE_PATH`, else
+`<HERMES_HOME>/lcm.db`), `deadline_s` 1.0, `max_hits` 4, `context_messages` 1, `window_chars` 1500, `char_budget`
+6000. Each run logs `mem0.session_fts hits= chars= ms=`. Design: card t_1d8d5081.
+
 ## OSS (Self-Hosted) Mode
 
 Run Mem0 locally with your own LLM, embedder, and vector store. This is the in-process SDK mode. To instead connect to a Mem0 server you run via Docker, see [Self-Hosted Dashboard (Server) Mode](#self-hosted-dashboard-server-mode) above.

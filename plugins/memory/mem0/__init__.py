@@ -37,6 +37,7 @@ from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import gbrain_recall
+from . import session_fts
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -595,6 +596,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._capture = "auto"
         self._prefetch_result = ""
         self._prefetch_docs = ""
+        self._prefetch_sessions = ""
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread = None
         self._prefetch_executor: Optional[ThreadPoolExecutor] = None
@@ -613,6 +615,10 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_enabled = False
         self._gbrain_prefetch_enabled = False
         self._gbrain_search_enabled = False
+        # Session-history full-text leg state (default off; t_1d8d5081).
+        self._session_fts_cfg = session_fts.load_session_fts_config(None)
+        self._session_fts_prefetch_enabled = False
+        self._session_fts_search_enabled = False
         # Circuit breaker state
         self._consecutive_failures = 0
         self._breaker_open_until = 0.0
@@ -1321,6 +1327,19 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_search_enabled = self._gbrain_enabled and self._truthy(
             self._gbrain_cfg.get("search_enabled", True)
         )
+        # Session-history full-text leg (`mem0_session_fts` block, default OFF): an
+        # identifier-shaped query also searches the local LCM session store. Off ->
+        # every gate False and prefetch / mem0_search replies are byte-identical.
+        self._session_fts_cfg = session_fts.load_session_fts_config(
+            self._config.get("mem0_session_fts")
+        )
+        _sf_on = self._truthy(self._session_fts_cfg.get("enabled", False))
+        self._session_fts_prefetch_enabled = _sf_on and self._truthy(
+            self._session_fts_cfg.get("prefetch_enabled", True)
+        )
+        self._session_fts_search_enabled = _sf_on and self._truthy(
+            self._session_fts_cfg.get("search_enabled", True)
+        )
         # W3-TEMPORAL (tau_m created_at window) — plugin-side, config-gated, reversible
         # (INV-4). Off by default so deploy is inert until the flag flips. When on,
         # mem0_search detects a temporal expression, resolves it to a created_at
@@ -1761,12 +1780,32 @@ class Mem0MemoryProvider(MemoryProvider):
         with self._prefetch_lock:
             result = self._prefetch_result
             docs_block = self._prefetch_docs
+            sessions_block = self._prefetch_sessions
             self._prefetch_result = ""
             self._prefetch_docs = ""
+            self._prefetch_sessions = ""
         # mem0 block is rendered EXACTLY as before (byte-identical when docs off, INV-6/AC1);
         # the document block is strictly additive and only joined when present (INV-3a/m2).
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
-        return gbrain_recall.join_blocks(mem0_block, docs_block)
+        return gbrain_recall.join_blocks(
+            gbrain_recall.join_blocks(mem0_block, docs_block), sessions_block)
+
+    def _session_hits(self, query: str, *, session_id: str = "",
+                      deadline_s: Optional[float] = None) -> list:
+        """Session-history full-text leg (t_1d8d5081). [] for a non-identifier query, a host
+        with no session store, or any failure; never raises."""
+        t0 = time.monotonic()
+        try:
+            hits = session_fts.search_sessions(
+                query, exact_re=self._EXACT_TOKEN_RE, cfg=self._session_fts_cfg,
+                exclude_session_id=session_id or "", deadline_s=deadline_s)
+        except Exception as e:  # belt-and-suspenders; search_sessions already swallows
+            logger.debug("session_fts leg failed: %s", e)
+            hits = []
+        logger.info("mem0.session_fts hits=%d chars=%d ms=%.1f q=%s",
+                    len(hits), sum(len(h.get("text", "")) for h in hits),
+                    (time.monotonic() - t0) * 1000.0, self._prefetch_query_hash(query))
+        return hits
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if self._is_breaker_open():
@@ -1914,6 +1953,27 @@ class Mem0MemoryProvider(MemoryProvider):
                                     self._prefetch_docs = gb_block
             except Exception as e:
                 logger.debug("gbrain prefetch leg failed: %s", e)
+
+            # Session-history full-text leg (flag-gated, t_1d8d5081). Same budget rule as the
+            # gbrain leg: skipped when mem0 overran its budget, deadline capped by what is left
+            # of the join ceiling. Runs only for identifier-shaped queries (gate inside).
+            try:
+                if self._session_fts_prefetch_enabled:
+                    sf_cfg = self._session_fts_cfg
+                    sf_elapsed = time.monotonic() - t_start
+                    sf_remaining = float(self._prefetch_join_timeout_s) - sf_elapsed - 0.25
+                    sf_deadline = min(float(sf_cfg.get("deadline_s", 1.0)), sf_remaining)
+                    sf_block = ""
+                    if (sf_elapsed <= float(sf_cfg.get("mem0_budget_s", 6.0))
+                            and sf_deadline >= 0.1
+                            and session_fts.identifier_terms(run_query, self._EXACT_TOKEN_RE)):
+                        sf_block = session_fts.render_session_block(self._session_hits(
+                            run_query, session_id=session_id, deadline_s=sf_deadline))
+                    with self._prefetch_lock:
+                        if epoch == self._prefetch_epoch:
+                            self._prefetch_sessions = sf_block
+            except Exception as e:
+                logger.debug("session_fts prefetch leg failed: %s", e)
 
         def _run_latest(first_query: str, epoch: int):
             run_query = first_query
@@ -2257,14 +2317,25 @@ class Mem0MemoryProvider(MemoryProvider):
                     limit=int(self._gbrain_cfg.get("search_limit", 5)),
                     deadline_s=float(self._gbrain_cfg.get("total_deadline_s", 4.0)),
                 ) if self._gbrain_search_enabled else []
+                # Session-history full-text leg (t_1d8d5081): additive `sessions` key only;
+                # off, non-identifier query or no hits -> no key, byte-identical reply.
+                sessions = [
+                    {"session_id": h["session_id"], "timestamp": h["timestamp"], "text": h["text"]}
+                    for h in self._session_hits(query)
+                ] if self._session_fts_search_enabled else []
                 if not results:
+                    out = {"result": "No relevant memories found."}
                     if docs:
-                        return json.dumps({"result": "No relevant memories found.", "docs": docs})
-                    return json.dumps({"result": "No relevant memories found."})
+                        out["docs"] = docs
+                    if sessions:
+                        out["sessions"] = sessions
+                    return json.dumps(out)
                 items = [{"memory": r.get("memory", ""), "score": r.get("score", 0)} for r in results]
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
+                if sessions:
+                    out["sessions"] = sessions
                 return json.dumps(out)
             except Exception as e:
                 self._record_failure()
