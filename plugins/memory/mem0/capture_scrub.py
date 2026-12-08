@@ -220,6 +220,35 @@ def is_secret(text: str, *, entropy_check: bool = False) -> bool:
     return bool(scan(text, entropy_check=entropy_check))
 
 
+# A whole armored private key block, any label: RSA/EC/OPENSSH/DSA/ENCRYPTED PRIVATE KEY and
+# PGP PRIVATE KEY BLOCK (the scan pattern above only needs the header to flag it).
+_PEM_BLOCK = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+    r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)")
+
+
+def redact(text: str) -> Tuple[str, List[str]]:
+    """Return (text with secrets replaced by ``[REDACTED:<name>]``, names of what was replaced).
+    For storing raw text (the capture-queue archive), where dropping it is not the goal.
+    Pattern hits are replaced in place. A natural-language disclosure ('the password is ...') has
+    no reliable span, so a text that still trips one is replaced whole (fail closed)."""
+    if not text:
+        return text, []
+    hits: List[str] = []
+    out, n = _PEM_BLOCK.subn("[REDACTED:pem_private_key]", text)
+    if n:
+        hits.append("pem_private_key")
+    for pat, name in _SECRET_PATTERNS:
+        out, n = pat.subn(f"[REDACTED:{name}]", out)
+        if n:
+            hits.append(name)
+    nl = _scan_nl_credentials(_OP_REF.sub("", out))
+    if nl:
+        hits.extend(sorted(set(nl)))
+        out = f"[REDACTED:nl_credential len={len(text)}]"
+    return out, hits
+
+
 def filter_facts(facts: List[str], *, entropy_check: bool = False) -> Tuple[List[str], List[dict]]:
     """Split extracted facts into (kept, dropped). A dropped fact carries the matched pattern
     names so the drop is auditable (logged as a count + reason, never the secret itself)."""

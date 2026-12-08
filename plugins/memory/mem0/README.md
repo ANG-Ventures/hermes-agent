@@ -233,6 +233,28 @@ tool returns an error and nothing is queued.
 
 Inspect: `sqlite3 <queue.db> "SELECT status,attempts,last_error FROM capture_queue WHERE kind='conclude'"`.
 
+### The capture queue keeps growing
+
+Done rows are kept forever unless `capture_retention` is on in mem0.json (default off):
+`{"capture_retention": {"enabled": true, "keep_days": 14, "archive_dir": "<local dir>", "interval_h": 24, "max_rows_per_run": 5000, "archive_keep_days": 365}}`.
+The check runs on a background thread (the turn path does no retention I/O). Once per interval
+(a per-target stamp file in `archive_dir`, shared by every process on the host) it takes up to
+`max_rows_per_run` done rows older than `keep_days` **of its own target** (the mem0 host this
+profile writes to; other targets' rows are never touched), scrubs secrets out of each row with
+`capture_scrub.redact` (a token becomes `[REDACTED:<kind>]`; a text with a natural-language
+password disclosure is replaced whole), writes them to `archive_dir/capture-done-*.jsonl.gz`
+(0600), reads the file back row by row, and only then deletes them. A run that hits the cap
+leaves the target due, so the next hourly check continues. Pending, inflight and dead rows are
+never touched. Archive files older than `archive_keep_days` are deleted. Each run appends its
+before/after counts to `archive_dir/retention-log.jsonl`.
+
+`archive_dir` defaults to `<queue dir>/archive`, a local folder on the host. Do not point it at a
+network mount: the archive still holds (scrubbed) turn text, and a hung mount stalls the retention
+thread (never a turn) so nothing is pruned until it returns. Manual run, or a preview with `--dry-run`:
+`python3 plugins/memory/mem0/capture_retention.py --db <queue.db> --archive-dir <dir> --target <mem0 host> --keep-days 14`.
+Deleting rows does not shrink the file (SQLite reuses the pages); add `--vacuum` once, in a quiet
+window, to return the space (it locks the queue while it runs).
+
 ### OSS: Qdrant connection refused
 
 ```bash
