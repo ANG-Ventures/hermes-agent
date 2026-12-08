@@ -436,3 +436,13 @@ def test_authorization_header_with_an_escaped_colon_in_a_json_leaf_keeps_the_lab
     at = leaf.index("vvvv") + 4500
     assert "vvvvvvvv" not in _whole_row_window(leaf, at, 32)
     assert "vvvvvvvv" not in _region_window(leaf, at, 32)
+
+
+@pytest.mark.parametrize("row", [
+    _assignment_quote_row().replace('DB_PASSWORD=abc"', 'DB_PASSWORD=""'),  # Prism f89a60308116: =""
+    'api key=abc"token": "' + "bravo " * 500 + '"password": "' + "charlie " * 400 + _SYNTH + '" ' + "tail " * 2000,
+], ids=["empty-quotes", "spaced-config-key"])
+def test_quote_rewriting_assignment_shapes_mask_like_the_whole_row(row):  # Prism f89a60308116 / 23d5b7daec36
+    at = row.index(_SYNTH)
+    assert _no_synth(_whole_row_window(row, at, 32))
+    assert _no_synth(_region_window(row, at, 32))
