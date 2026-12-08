@@ -40,20 +40,35 @@ def _token_pair(tokens: Any) -> tuple[str, str]:
     return _clean(tokens.get("access_token")), _clean(tokens.get("refresh_token"))
 
 
+# hermes-home's xai-token-keeper in role-mirror mode (XTK_MIRROR_FROM_ROLE) blanks every refresh token on the host
+# and marks the slot with this key: the NAS owns the single-use refresh chain, so a marked slot with no refresh token
+# is an access-only grant, usable until its JWT exp and never refreshed here.
+_XAI_MIRROR_MARK = "mirror_from_role"
+
+
+def _xai_mirror_access_only(holder: Any, tokens: Any) -> bool:
+    """True for a role-mirrored, access-only slot: marked by the keeper, access token present, no refresh token."""
+    access_token, refresh_token = _token_pair(tokens)
+    return isinstance(holder, dict) and holder.get(_XAI_MIRROR_MARK) is True and bool(access_token) and not refresh_token
+
+
 def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Return usable xAI OAuth state from provider state or credential pool."""
     from hermes_cli.auth import _load_provider_state
     state = _load_provider_state(auth_store, "xai-oauth")
-    if isinstance(state, dict) and all(_token_pair(state.get("tokens"))):
+    if _xai_oauth_state_has_usable_tokens(state):
         return state
 
     credential_pool = auth_store.get("credential_pool")
     entries = credential_pool.get("xai-oauth") if isinstance(credential_pool, dict) else None
     for entry in entries if isinstance(entries, list) else ():
         access_token, refresh_token = _token_pair(entry)
-        if not access_token or not refresh_token:
+        mirrored = _xai_mirror_access_only(entry, entry)
+        if not access_token or not (refresh_token or mirrored):
             continue
         merged = dict(state or {})
+        if mirrored:
+            merged[_XAI_MIRROR_MARK] = True
         merged["tokens"] = {
             "access_token": access_token, "refresh_token": refresh_token,
             "token_type": str(entry.get("token_type") or "Bearer"),
@@ -67,7 +82,8 @@ def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str
 
 
 def _xai_oauth_state_has_usable_tokens(state: Optional[Dict[str, Any]]) -> bool:
-    return isinstance(state, dict) and all(_token_pair(state.get("tokens")))
+    return isinstance(state, dict) and (
+        all(_token_pair(state.get("tokens"))) or _xai_mirror_access_only(state, state.get("tokens")))
 
 
 def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
@@ -86,7 +102,8 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
     if not isinstance(tokens, dict):
         raise _xai_err(f"xAI OAuth state is missing tokens. {_RELOGIN}", "xai_auth_invalid_shape", relogin=True)
     access_token, refresh_token = _token_pair(tokens)
-    for value, field in ((access_token, "access_token"), (refresh_token, "refresh_token")):
+    mirrored = _xai_mirror_access_only(state, tokens)
+    for value, field in ((access_token, "access_token"), (refresh_token or mirrored, "refresh_token")):
         if not value:
             raise _xai_err(
                 f"xAI OAuth state is missing {field}. {_RELOGIN}", f"xai_auth_missing_{field}", relogin=True,
@@ -94,6 +111,7 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
     return {
         "tokens": tokens, "last_refresh": state.get("last_refresh"),
         "discovery": state.get("discovery") or {}, "redirect_uri": state.get("redirect_uri"),
+        _XAI_MIRROR_MARK: mirrored,
     }
 
 
@@ -425,6 +443,14 @@ def resolve_xai_oauth_runtime_credentials(
 
     def _should_refresh(data: Dict[str, Any]) -> bool:
         access_token = _clean(data["tokens"].get("access_token"))
+        if data.get(_XAI_MIRROR_MARK):
+            # Role-mirror access-only grant: never refreshed on this host (the keeper re-mirrors it from the role).
+            if _xai_access_token_is_expiring(access_token, 0):
+                raise _xai_err(
+                    "xAI OAuth access token mirrored from the cpa role has expired and is never refreshed here; "
+                    "check xai-token-keeper on this host.", "xai_mirror_access_expired", relogin=False,
+                )
+            return False
         skew = (
             int(refresh_skew_seconds) if refresh_skew_seconds is not None
             else _xai_proactive_refresh_skew_seconds(access_token)

@@ -380,6 +380,12 @@ def refresh(pool, entry, force):
             pool._owner_baseline[current.id] = _snapshot(current)
             return current  # peer committed; even forced waiters must not POST again
         _require_usable(current)
+        if not (current.refresh_token or "").strip():
+            # Nothing to spend, so nothing to fence: a receipt keyed on the empty token would quarantine EVERY
+            # refresh-less row of this owner for good (role-mirror hosts keep access-only rows; hermes-home
+            # t_998ff11a). refresh_codex_oauth_pure would refuse before any POST anyway.
+            raise _error("Codex credential has no refresh token; authenticate at its owner.",
+                         "codex_auth_missing_refresh_token")
         receipt = _reserve(pool._auth_owner, current)  # durable BEFORE any POST
         try:
             refreshed = auth.refresh_codex_oauth_pure(

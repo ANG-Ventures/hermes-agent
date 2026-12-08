@@ -1,0 +1,35 @@
+"""A refresh-less Codex row (role-mirror access-only, hermes-home t_998ff11a) has nothing to spend: the owner must
+refuse it WITHOUT a generation receipt. A receipt keyed on the empty token would fence every refresh-less row of the
+owner for good, so a later fresh access token written beside it is refused as quarantined."""
+import pytest
+
+import agent.codex_owner as owner
+import agent.credential_pool as cp
+import hermes_cli.auth as auth
+from tests.agent.test_codex_owner_transaction import stores, posts, put, P  # noqa: F401
+from tests.agent.test_codex_owner_selection_review import row as jwt_row
+
+
+def test_refresh_less_row_is_refused_without_a_receipt(stores, posts):  # noqa: F811
+    _, local = stores
+    stale = dict(jwt_row("stale", expired=True), refresh_token="")
+    put(local, [stale])
+    pool = owner.load()
+    entry = pool._entries[0]
+    with pytest.raises(auth.AuthError) as e:
+        owner.refresh(pool, entry, True)
+    assert e.value.code == "codex_auth_missing_refresh_token"
+    assert posts == [] and not owner._receipt(local, entry).exists()
+
+
+def test_refresh_less_rows_stay_usable_after_an_expiring_one(stores, posts, monkeypatch):  # noqa: F811
+    _, local = stores
+    monkeypatch.setattr(auth, "_probe_codex_quota_restored", lambda *a, **kw: False)
+    stale = dict(jwt_row("stale", expired=True), refresh_token="")
+    put(local, [stale])
+    auth.resolve_codex_runtime_credentials()   # the owner meets an expiring row with nothing to refresh with
+    assert not owner._receipt(local, cp.load_pool(P)._entries[0]).exists()
+    fresh = dict(jwt_row("fresh"), refresh_token="")   # the keeper writes the role's newer access token
+    put(local, [fresh])
+    assert auth.resolve_codex_runtime_credentials()["api_key"] == fresh["access_token"]
+    assert posts == []
