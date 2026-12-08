@@ -2115,6 +2115,16 @@ class GatewayShutdownMixin:
                     logger.info("Shutdown phase: spooled %d held /queue item(s) before drain", _held_n)
             except Exception:
                 logger.warning("early held-queue spool failed; late sweep will retry", exc_info=True)
+        # Fork: same for the active queue (slot + overflow FIFO). A draining gateway never runs them,
+        # and a watchdog force-exit skips the late sweep: 31 queued wakes died that way (t_1e76a94a).
+        _spool_queued = getattr(self, "_spool_queued_for_restart", None)
+        if callable(_spool_queued):
+            try:
+                _queued_n = await _spool_queued()
+                if _queued_n:
+                    logger.info("Shutdown phase: spooled %d queued item(s) before drain", _queued_n)
+            except Exception:
+                logger.warning("early queued-item spool failed; late sweep will retry", exc_info=True)
         # Fork: cancel boot auto-resumes that were SCHEDULED but whose turn never started, and
         # re-mark them resumable. BEFORE the drain wait: a pending sentinel still counts in
         # ``len(self._running_agents)``, so leaving these in place makes the drain wait out its full
