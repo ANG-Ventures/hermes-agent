@@ -93,7 +93,7 @@ BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
                             "fallback_model": _STR, "primary_url": _STR, "fallback_url": _STR,
                             "primary_secret_ref": _STR, "fallback_secret_ref": _STR,
                             "timeout_s": _NUM, "staging_dir": _STR, "brain_inbox_dir": _STR,
-                            "confidence_floor": _NUM},
+                            "confidence_floor": _NUM, "experience_lane": _DICT},
     "mem0_gbrain": {"enabled": _BOOL + _STR, "prefetch_enabled": _BOOL + _STR,
                     "search_enabled": _BOOL + _STR, "url": _STR, "creds_path": _STR,
                     "total_deadline_s": _NUM, "mem0_budget_s": _NUM, "min_score": _NUM,

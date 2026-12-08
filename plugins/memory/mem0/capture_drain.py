@@ -137,6 +137,8 @@ class CaptureDrainWorker:
         conclude_exists_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
         turn_rows_allowed: Any = True,           # bool, or a zero-arg callable read per lease
         target: Optional[str] = None,            # mem0 host this worker writes to (None = any)
+        # home -> (experience lane | None, unresolved); None = capture_router.experience_lane_for_home
+        experience_lane_fn: Optional[Callable[[Optional[str]], Any]] = None,
     ):
         self._q = queue
         # Every profile on the machine shares one queue file, but a worker can only land rows in
@@ -164,6 +166,7 @@ class CaptureDrainWorker:
         # two dedicated extraction passes -> deterministic class router -> world/event facts staged
         # to disk. It NEVER touches mem0 and is fully fail-soft (a router error never fails a turn).
         self._router = router
+        self._experience_lane_fn = experience_lane_fn
         # Foreground mem0_conclude rows that hit a store outage. Without both fns this worker never
         # leases a conclude row (they stay pending for a worker that has them).
         self._conclude_add = conclude_add_fn
@@ -181,7 +184,9 @@ class CaptureDrainWorker:
         self._accepting_work = False
         self._stop = threading.Event()
         # observability counters (read by the digest). scrub_dead = a secret MAY be live in the store.
-        self.stats = {"drained": 0, "dead": 0, "retried": 0, "reaped": 0, "scrubbed": 0, "scrub_dead": 0}
+        self.stats = {"drained": 0, "dead": 0, "retried": 0, "reaped": 0, "scrubbed": 0, "scrub_dead": 0,
+                      # rows whose queuing home's config could not be read: experience lane skipped
+                      "experience_unresolved": 0}
 
     def _leasable_kinds(self) -> Optional[tuple]:
         """Row kinds this worker may claim now (None = every kind)."""
@@ -352,7 +357,7 @@ class CaptureDrainWorker:
                 # A crash after the add but before routing lands here on the next lease;
                 # route now or the turn's world/event facts are never staged. Staging is
                 # keyed by turn id, so re-routing an already-routed turn overwrites in place.
-                self._maybe_route(key, payload, messages)
+                self._maybe_route(key, payload, messages, occurred_at=row.get("created_at"))
                 self._q.mark_done(key)
                 self.stats["drained"] += 1
                 return True
@@ -476,7 +481,7 @@ class CaptureDrainWorker:
         # (flag ON) — the two dedicated passes extract world/event facts and stage them to disk. This
         # runs AFTER the row's mem0 write+scrub is proven clean and BEFORE mark_done, but a router
         # failure must NEVER requeue or fail the turn: the mem0 write is already durable and complete.
-        self._maybe_route(key, payload, messages)
+        self._maybe_route(key, payload, messages, occurred_at=row.get("created_at"))
 
         self._q.mark_done(key)
         self.stats["drained"] += 1
@@ -520,7 +525,7 @@ class CaptureDrainWorker:
         self.stats["drained"] += 1
         return True
 
-    def _maybe_route(self, key, payload, messages) -> None:
+    def _maybe_route(self, key, payload, messages, occurred_at=None) -> None:
         """Invoke the Arm-B router for this turn if one is wired (flag ON). Fully fail-soft: any
         error is swallowed (the mem0 write path is already complete and durable). No-op when the
         router is None -> byte-identical to today."""
@@ -528,10 +533,13 @@ class CaptureDrainWorker:
             return
         try:
             session = payload.get("session_id") or "default"
+            lane = self._experience_lane(payload.get("home"))
             res = self._router.route_turn(
                 payload.get("user", ""), payload.get("assistant", ""),
                 turn_id=key[:16], session=session, ts=payload.get("ts"),
-                profile=payload.get("profile"))
+                profile=payload.get("profile"),
+                # The lane is the QUEUING home's, from its own config. No lane => call unchanged.
+                **({"occurred_at": occurred_at, "experience_lane": lane} if lane is not None else {}))
             if res.get("error"):
                 logger.warning("capture-router: turn %s routed with extract error: %s",
                                key[:16], res["error"])
@@ -539,6 +547,25 @@ class CaptureDrainWorker:
             logger.warning("capture-router: routing failed for turn %s (mem0 write unaffected): %s",
                            key[:16], e)
 
+
+    def _experience_lane(self, home):
+        """This row's experience lane from its queuing home's own config (the home stamped on the
+        row at enqueue), or None (off, or unresolved: fail closed and counted). Never raises."""
+        fn = self._experience_lane_fn
+        try:
+            if fn is None:
+                try:
+                    from .capture_router import experience_lane_for_home as fn
+                except ImportError:
+                    from capture_router import experience_lane_for_home as fn  # type: ignore
+            lane, unresolved = fn(home)
+        except Exception as e:
+            logger.debug("capture-router: experience lane lookup failed: %s", type(e).__name__)
+            lane, unresolved = None, True
+        if unresolved:
+            self.stats["experience_unresolved"] += 1
+            return None
+        return lane
 
     def _scrub_written_or_requeue(self, key, row, *, require_rows: bool = False) -> bool:
         """Deterministically scrub the rows written for `key` and FORGET any secret-bearing one.
