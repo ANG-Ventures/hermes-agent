@@ -9,8 +9,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import threading
-import time
 
 import pytest
 
@@ -44,13 +42,17 @@ def _kill_tree(pid: int) -> None:
 def test_psutil_listing_returns_real_child_with_windows_quoting(monkeypatch):
     pytest.importorskip("psutil")
     monkeypatch.setattr(gw, "_windows_process_listing", _no_spawn)
-    argv = [sys.executable, "-c", "import time; time.sleep(60)", "arg with space"]
-    child = subprocess.Popen(argv)
+    argv = [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(60)", "arg with space"]
+    child = subprocess.Popen(argv, stdout=subprocess.PIPE, text=True)
     try:
+        # The real interpreter printed, so a Windows venv launcher has already started it: the
+        # listing and _kill_tree's children() snapshot both see launcher and interpreter.
+        assert child.stdout.readline().strip() == "ready"
         rows = dict(gw._windows_process_commands())
     finally:
         _kill_tree(child.pid)
         child.wait()
+        child.stdout.close()
     assert child.pid in rows
     assert rows[child.pid] == subprocess.list2cmdline(argv)
     assert '"arg with space"' in rows[child.pid]
@@ -78,24 +80,25 @@ def test_listing_survives_a_concurrent_scan_with_other_attrs(monkeypatch):
     """Prism 34dc87963f5c. psutil caches Process objects across ``process_iter`` calls and each
     iterator with ``attrs`` rewrites ``.info``, so a concurrent scan for ``["name", "cmdline"]``
     (hermes_cli/browser_connect.py) swapped ``.info`` under the listing: ``KeyError: 'pid'`` on
-    hosted Windows (job 147391744098). It never went red on Linux (0 in 61,824 calls, CPython
-    3.14.7). The table is narrowed to this process so both iterators hit one cached object."""
+    hosted Windows (job 147391744098). The race is forced, not waited for: the wrapped
+    ``process_iter`` runs the other scan on the same cached Process right before yielding it."""
     psutil = pytest.importorskip("psutil")
     monkeypatch.setattr(gw, "_windows_process_listing", _no_spawn)
     monkeypatch.setattr(psutil, "pids", lambda: [os.getpid()])
-    stop = threading.Event()
+    real_iter = psutil.process_iter
+    # Cache this pid's Process so both scans below get the same object.
+    for _proc in real_iter():
+        pass
+    raced = []
 
-    def other_scan():
-        while not stop.is_set():
-            for _proc in psutil.process_iter(["name", "cmdline"]):
-                pass
+    def racing_iter(attrs=None, ad_value=None):
+        for proc in real_iter(attrs, ad_value):
+            for other in real_iter(["name", "cmdline"]):
+                # Same cached object, so its .info is now the other scan's.
+                assert other is proc
+                raced.append(other.pid)
+            yield proc
 
-    thread = threading.Thread(target=other_scan, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            assert [pid for pid, _cmd in gw._windows_process_commands()] == [os.getpid()]
-    finally:
-        stop.set()
-        thread.join(timeout=10)
+    monkeypatch.setattr(psutil, "process_iter", racing_iter)
+    assert [pid for pid, _cmd in gw._windows_process_commands()] == [os.getpid()]
+    assert raced == [os.getpid()]
