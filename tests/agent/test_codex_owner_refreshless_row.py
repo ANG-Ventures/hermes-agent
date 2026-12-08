@@ -27,9 +27,22 @@ def test_refresh_less_rows_stay_usable_after_an_expiring_one(stores, posts, monk
     monkeypatch.setattr(auth, "_probe_codex_quota_restored", lambda *a, **kw: False)
     stale = dict(jwt_row("stale", expired=True), refresh_token="")
     put(local, [stale])
-    auth.resolve_codex_runtime_credentials()   # the owner meets an expiring row with nothing to refresh with
+    with pytest.raises(auth.AuthError):   # an expired row with nothing to refresh with: an error, never its bearer
+        auth.resolve_codex_runtime_credentials()
     assert not owner._receipt(local, cp.load_pool(P)._entries[0]).exists()
     fresh = dict(jwt_row("fresh"), refresh_token="")   # the keeper writes the role's newer access token
     put(local, [fresh])
     assert auth.resolve_codex_runtime_credentials()["api_key"] == fresh["access_token"]
+    assert posts == []
+
+
+def test_expired_refresh_less_row_is_never_handed_out(stores, posts, monkeypatch):  # noqa: F811
+    """Prism 21dede35098e: the legacy pool fallback must not return an expired bearer it cannot refresh."""
+    _, local = stores
+    monkeypatch.setattr(auth, "_probe_codex_quota_restored", lambda *a, **kw: False)
+    stale = dict(jwt_row("stale", expired=True), refresh_token="")
+    put(local, [stale])
+    for _ in range(2):
+        with pytest.raises(auth.AuthError):
+            auth.resolve_codex_runtime_credentials()
     assert posts == []

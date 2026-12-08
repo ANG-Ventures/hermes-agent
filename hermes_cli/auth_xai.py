@@ -52,6 +52,11 @@ def _xai_mirror_access_only(holder: Any, tokens: Any) -> bool:
     return isinstance(holder, dict) and holder.get(_XAI_MIRROR_MARK) is True and bool(access_token) and not refresh_token
 
 
+def _xai_mirror_expired(holder: Any, tokens: Any) -> bool:
+    """An access-only mirror past its JWT exp: not a candidate while a usable slot remains."""
+    return _xai_mirror_access_only(holder, tokens) and _xai_access_token_is_expiring(_token_pair(tokens)[0], 0)
+
+
 def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Return usable xAI OAuth state from provider state or credential pool."""
     from hermes_cli.auth import _load_provider_state
@@ -61,12 +66,14 @@ def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str
 
     credential_pool = auth_store.get("credential_pool")
     entries = credential_pool.get("xai-oauth") if isinstance(credential_pool, dict) else None
+    expired_mirror: Optional[Dict[str, Any]] = None
     for entry in entries if isinstance(entries, list) else ():
         access_token, refresh_token = _token_pair(entry)
         mirrored = _xai_mirror_access_only(entry, entry)
         if not access_token or not (refresh_token or mirrored):
             continue
         merged = dict(state or {})
+        merged.pop(_XAI_MIRROR_MARK, None)
         if mirrored:
             merged[_XAI_MIRROR_MARK] = True
         merged["tokens"] = {
@@ -76,14 +83,24 @@ def _xai_oauth_state_from_store(auth_store: Dict[str, Any]) -> Optional[Dict[str
         if entry.get("last_refresh"):
             merged["last_refresh"] = entry.get("last_refresh")
         merged.setdefault("auth_mode", "oauth_pkce")
+        if mirrored and _xai_mirror_expired(entry, entry):
+            # Keep looking for a usable slot; report this one (xai_mirror_access_expired) only if none remains.
+            expired_mirror = expired_mirror or merged
+            continue
         return merged
 
-    return state if isinstance(state, dict) else None
+    if not isinstance(state, dict):
+        return expired_mirror
+    return expired_mirror if expired_mirror is not None and not _xai_mirror_access_only(state, state.get("tokens")) \
+        else state
 
 
 def _xai_oauth_state_has_usable_tokens(state: Optional[Dict[str, Any]]) -> bool:
-    return isinstance(state, dict) and (
-        all(_token_pair(state.get("tokens"))) or _xai_mirror_access_only(state, state.get("tokens")))
+    if not isinstance(state, dict):
+        return False
+    tokens = state.get("tokens")
+    return all(_token_pair(tokens)) or (
+        _xai_mirror_access_only(state, tokens) and not _xai_mirror_expired(state, tokens))
 
 
 def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:

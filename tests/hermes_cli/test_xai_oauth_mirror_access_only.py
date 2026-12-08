@@ -104,3 +104,29 @@ def test_marker_with_a_refresh_token_is_the_normal_path(home):
     at = _jwt(6 * 3600)
     _write(h, singleton={"access_token": at, "refresh_token": "rt-1"})
     assert resolve_xai_oauth_runtime_credentials()["api_key"] == at and posts == []
+
+
+@pytest.mark.parametrize("where", ["singleton", "pool_row"])
+def test_expired_mirror_does_not_mask_a_usable_pool_grant(home, where):
+    """Prism c0ada9be3d43: an expired access-only mirror is skipped while a usable slot remains."""
+    h, posts = home
+    good = _jwt(6 * 3600)
+    usable = {"id": "x1", "priority": 1, "source": "manual:device_code", "auth_type": "oauth",
+              "access_token": good, "refresh_token": "rt-1"}
+    expired = {"access_token": _jwt(-30), "refresh_token": ""}
+    if where == "singleton":
+        _write(h, singleton=expired, pool=[usable])
+    else:
+        _write(h, pool=[dict(expired, id="x0", priority=0, source="device_code", auth_type="oauth",
+                             mirror_from_role=True), usable])
+    for _ in range(2):
+        assert resolve_xai_oauth_runtime_credentials()["api_key"] == good and posts == []
+
+
+def test_expired_mirror_pool_row_alone_reports_mirror_expired(home):
+    h, posts = home
+    _write(h, pool=[{"id": "x0", "priority": 0, "source": "device_code", "auth_type": "oauth",
+                     "access_token": _jwt(-30), "refresh_token": "", "mirror_from_role": True}])
+    with pytest.raises(AuthError) as e:
+        resolve_xai_oauth_runtime_credentials()
+    assert e.value.code == "xai_mirror_access_expired" and posts == []
