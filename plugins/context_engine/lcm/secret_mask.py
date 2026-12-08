@@ -229,27 +229,43 @@ def _long_quoted_field(text: str, margin: int) -> bool:
     return False
 
 
+_EQ_QUOTE_RUN_RE = re.compile(r"=\s*(\S*['\"]\S*)")  # an assignment value is one non-whitespace run after its "="
+_QUOTED_RUN_RE = re.compile(r"(['\"])[^'\"]*\1")  # a run that is just a quoted value: the rewrite keeps both quotes
+
+
 def _quote_rewrite(text: str) -> bool:
     """True when an ENV / config assignment pass may add or drop a quote char in ``text``.
 
     Those passes run before the quoted-field passes, and a value such as ``DB_PASSWORD=abc"`` takes a quote with it,
     so the field passes pair quotes differently from the raw text that ``_field_spans`` reads. Then no region edge is
     safe and the row (or leaf) is masked whole (Prism 3b1f83f062bd). A value's own enclosing quotes (``\\2``) are kept
-    by the rewrite and do not count. Gates are dropped (``://``), so this flags more rows, never fewer.
+    by the rewrite and do not count. Gates are dropped (``://``) and each candidate is matched in a window that starts
+    at its name, so this flags more rows, never fewer. Only ``=`` runs holding a quote are matched: a whole-row scan
+    with the four patterns cost ~70 ms on a 370 KB row, the region mask's whole budget.
     """
     if "=" not in text or ('"' not in text and "'" not in text):
         return False
     from agent.redact import (_CFG_ANCHORED_RE, _CFG_DOTTED_RE, _CFG_SECRET_WORD_RE, _ENV_ASSIGN_LOWER_RE,
                               _ENV_ASSIGN_RE)
 
-    rxs = [_ENV_ASSIGN_RE, _ENV_ASSIGN_LOWER_RE]
-    if _CFG_SECRET_WORD_RE.search(text):
-        rxs += [_CFG_DOTTED_RE, _CFG_ANCHORED_RE]
-    for rx in rxs:
-        for m in rx.finditer(text):
-            name_value = m.group(1) + m.group(3)
-            if '"' in name_value or "'" in name_value:
-                return True
+    for c in _EQ_QUOTE_RUN_RE.finditer(text):
+        if _QUOTED_RUN_RE.fullmatch(c.group(1)):
+            continue
+        eq = c.start()
+        name_end = eq
+        while name_end and text[name_end - 1].isspace():  # ``\s*=``: any whitespace between the name and "="
+            name_end -= 1
+        floor = max(0, name_end - 8192)  # names are char-class runs; starting earlier only flags more
+        lo = max(text.rfind(" ", floor, name_end), text.rfind("\n", floor, name_end), floor - 1) + 1
+        window = text[lo:c.end()]
+        rxs = [_ENV_ASSIGN_RE, _ENV_ASSIGN_LOWER_RE]
+        if _CFG_SECRET_WORD_RE.search(window):
+            rxs += [_CFG_DOTTED_RE, _CFG_ANCHORED_RE]
+        for rx in rxs:
+            for m in rx.finditer(window):
+                name_value = m.group(1) + m.group(3)
+                if '"' in name_value or "'" in name_value:
+                    return True
     return False
 
 
