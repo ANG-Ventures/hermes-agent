@@ -1134,6 +1134,26 @@ def _(rid, params: dict) -> dict:
     return _err(rid, 4018, f"not a quick/plugin/bundle/skill command: {name}")
 
 
+def _web_kanban_refusal(arg: str) -> str | None:
+    """The refusal for ``/kanban dispatch-pause|dispatch-resume`` from a browser, else None (operator ruling,
+    t_81d42ebf). A browser web chat is reachable from the house network with no login, so it follows the chat
+    rule with no admin list: refused. The local TUI (stdio) and the desktop app (``HERMES_DESKTOP=1``) are the
+    machine's user, like the CLI, and run it. Gated here because the verb runs in the slash worker process,
+    which cannot see which client sent it."""
+    import os as _os
+
+    from tui_gateway.transport import current_transport
+    from tui_gateway.ws import WSTransport
+    from utils import is_truthy_value as _truthy
+
+    if not isinstance(current_transport(), WSTransport) or _truthy(_os.environ.get("HERMES_DESKTOP")):
+        return None
+    from hermes_cli.kanban import _CHAT_ADMIN_ONLY_ACTIONS, chat_admin_refusal, slash_action
+
+    action = slash_action(arg)
+    return chat_admin_refusal(action, None) if action in _CHAT_ADMIN_ONLY_ACTIONS else None
+
+
 @method("slash.exec")
 def _(rid, params: dict) -> dict:
     session, err = _sess_nowait(params, rid)
@@ -1152,6 +1172,8 @@ def _(rid, params: dict) -> dict:
     base = _resolve_name((parts[0] if parts else "").lower())
     arg = parts[1] if len(parts) > 1 else ""
     sid = params.get("session_id", "")
+    if base == "kanban" and (refusal := _web_kanban_refusal(arg)):
+        return _ok(rid, {"output": refusal})
     live_output = _live_slash_command_output(sid, session, base, arg)
     if live_output is not None:
         return _ok(rid, {"output": live_output or "(no output)"})

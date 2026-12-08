@@ -37,10 +37,10 @@ def _runner(platform_extra):
     return runner
 
 
-def _send(runner, text, user_id="42"):
+def _send(runner, text, user_id="42", chat_type="dm"):
     from gateway.run import GatewayRunner
 
-    source = SimpleNamespace(platform=Platform.TELEGRAM, chat_type="dm", user_id=user_id)
+    source = SimpleNamespace(platform=Platform.TELEGRAM, chat_type=chat_type, user_id=user_id)
     event = SimpleNamespace(text=text, source=source, message_id="1", reply_to_message_id=None)
     return asyncio.run(GatewayRunner._handle_kanban_command(runner, event))
 
@@ -77,3 +77,27 @@ def test_cli_slash_without_chat_flag_still_runs(home):
     kdp.engage("containment", "apollo")
     assert "resumed" in run_slash("dispatch-resume")
     assert kdp.is_paused() is False
+
+
+# ---- t_81d42ebf: Prism 83744ab30d35 and the policy-failure mutation survivor ----
+
+@pytest.mark.parametrize("chat_type,key", [("group", "group_allow_admin_from"), ("dm", "allow_admin_from")])
+def test_refusal_names_the_admin_list_for_the_senders_scope(home, chat_type, key):
+    kdp.engage("containment", "apollo", now=100.0)
+    out = _send(_runner({}), "/kanban dispatch-resume", chat_type=chat_type)
+    assert "refused" in out and f"this platform's {key}" in out, out
+    assert kdp.is_paused() is True
+
+
+def test_policy_resolution_failure_refuses_even_a_listed_admin(home, monkeypatch):
+    """The `except` around the policy read must leave the sender non-admin (fail closed)."""
+    import gateway.slash_access as slash_access
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("policy unreadable")
+
+    monkeypatch.setattr(slash_access, "policy_for_runner_source", _boom)
+    kdp.engage("containment", "apollo", now=100.0)
+    out = _send(_runner({"allow_admin_from": ["42"]}), "/kanban dispatch-resume")
+    assert "refused" in out, out
+    assert kdp.is_paused() is True and kdp.get_state()["by"] == "apollo"
