@@ -94,6 +94,34 @@ class TestCreateSurfacesGatewayLiveness:
         assert result["gateway_running"] is None
         assert "warning" not in result
 
+class TestCliCreateScansOnce:
+    """`hermes cron create` reuses the tool's ``gateway_running`` for its warning instead of
+    scanning the process table a second time (t_e48a44b2: two scans were ~33 s on Windows)."""
+
+    def _cli_create(self):
+        from argparse import Namespace
+
+        from hermes_cli.cron import cron_command
+
+        return cron_command(Namespace(
+            cron_command="create", schedule="every 10m", prompt="say hi", name="cli-scan-once",
+            deliver="local", repeat=None, skill=None, skills=None, script=None, workdir=None,
+            no_agent=False))
+
+    @pytest.mark.parametrize("pids, warned", [([], True), ([12345], False)])
+    def test_create_scans_once_and_keeps_the_warning(self, hermes_env, capsys, pids, warned):
+        from unittest.mock import patch
+
+        import hermes_cli.cron as cron_cli
+
+        with patch_liveness(provider="builtin", pids=pids), patch.object(
+            cron_cli, "_builtin_gateway_liveness", wraps=cron_cli._builtin_gateway_liveness,
+        ) as probe:
+            assert self._cli_create() == 0
+        assert probe.call_count == 1
+        assert ("Scheduler is not ready" in capsys.readouterr().out) is warned
+
+
 class TestListSurfacesGatewayLiveness:
     """The `list` action has the same silent-inert-job failure mode as
     create (#87033): an agent inspecting jobs with no gateway running must
