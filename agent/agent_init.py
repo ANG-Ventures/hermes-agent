@@ -1449,6 +1449,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
                 MemoryStore, get_builtin_memory_config, get_builtin_memory_store_flags,
             )
             mem_config = get_builtin_memory_config(_agent_cfg)
+            # t_0bfb2615: memory.session_history_recall (default off), read per agent from its own config.
+            agent._session_history_recall_cfg = dict(mem_config.get("session_history_recall") or {})
             agent._memory_enabled, agent._user_profile_enabled = get_builtin_memory_store_flags(
                 _agent_cfg
             )

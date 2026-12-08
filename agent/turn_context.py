@@ -1085,9 +1085,16 @@ def _memory_turn_start_and_prefetch(
             author_is_bot=bool(_author.get("is_bot")),
         )
     ext_prefetch_cache = ""
+    _history_leg = None
     with suppress(Exception):
         if not is_trivial_prompt(_query):
+            # t_0bfb2615: session-history leg on this turn's query, in parallel with the provider prefetch.
+            from agent import session_history_recall
+            _history_leg = session_history_recall.begin(agent, _query)
             ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
+    if _history_leg is not None:
+        with suppress(Exception):
+            ext_prefetch_cache = session_history_recall.join(ext_prefetch_cache, _history_leg)
     # Deterministic recall indicator via _emit_status so the model can't silently
     # drop injected memory.
     if ext_prefetch_cache:

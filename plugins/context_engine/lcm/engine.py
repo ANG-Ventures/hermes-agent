@@ -4916,6 +4916,17 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return handler(args, engine=self)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
+    def search_history(self, query: str, *, limit: int, timeout_s: float) -> Dict[str, Any]:
+        """``lcm_grep`` full_text, ``match="any"``, over every session of this engine's store, on read-only
+        connections under a hard deadline: the tool's own search with the tool's own arguments. Used by the
+        turn-start session-history recall leg (``agent/session_history_recall.py``)."""
+        args: Dict[str, Any] = {"query": query, "session_scope": "all", "match": "any", "limit": int(limit)}
+        return lcm_tools._lcm_grep_full_text_with_deadline(
+            args,
+            engine=self,
+            deadline=time.monotonic() + max(0.0, float(timeout_s)),
+        )
+
     def _database_path_source(self) -> str:
         if self._config.database_path:
             return "config.database_path"

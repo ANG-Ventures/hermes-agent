@@ -1563,6 +1563,9 @@ DEFAULT_CONFIG = {
         # External memory provider plugin (empty = built-in only); only ONE at a time: "openviking",
         # "mem0", "holographic", "retaindb", "byterover", or a catalog-installed one ("hindsight").
         "provider": "",
+        # Turn-start session-history leg (agent/session_history_recall.py, t_0bfb2615): lcm_grep over earlier
+        # sessions on the current message, added after the provider's recall. Off by default.
+        "session_history_recall": {"enabled": False, "max_hits": 4, "max_chars": 2000, "timeout_s": 1.5},
     },
     # Subagent delegation — override the provider:model used by delegate_task so children run on a
     # cheaper/faster model. Uses the same runtime provider resolution as CLI/gateway startup, so
