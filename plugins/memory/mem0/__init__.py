@@ -1333,6 +1333,8 @@ class Mem0MemoryProvider(MemoryProvider):
             self._config.get("mem0_history_hint")
         )
         self._history_hint_enabled = self._truthy(self._history_hint_cfg.get("enabled", False))
+        # t_0bfb2615: the match='any' sentence only when lcm_grep advertises `match` (same switch).
+        self._history_hint_match_any = self._history_hint_enabled and history_hint.lcm_grep_match_any_advertised()
         # W3-TEMPORAL (tau_m created_at window) — plugin-side, config-gated, reversible
         # (INV-4). Off by default so deploy is inert until the flag flips. When on,
         # mem0_search detects a temporal expression, resolves it to a created_at
@@ -2333,7 +2335,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 ) if self._gbrain_search_enabled else []
                 # t_1d8d5081: additive `history_hint` key only; off or no identifier -> no key.
                 hint = history_hint.history_hint(history_hint.identifier_terms(
-                    query, self._EXACT_TOKEN_RE, int(self._history_hint_cfg.get("max_terms", 6)))
+                    query, self._EXACT_TOKEN_RE, int(self._history_hint_cfg.get("max_terms", 6))),
+                    match_any=getattr(self, "_history_hint_match_any", False),
                 ) if self._history_hint_enabled else ""
                 if not results:
                     if docs or hint:

@@ -399,6 +399,12 @@ def _hermes_lcm_int(key: str, default: int) -> int:
         return default
 
 
+def grep_agent_window_chars_setting(default: int = 0) -> int:
+    """``lcm.grep_agent_window_chars`` (env LCM_GREP_AGENT_WINDOW_CHARS wins); also read by the mem0 history hint
+    so its match='any' sentence ships only with the lcm_grep switch on (t_0bfb2615)."""
+    return _parse_int_env("LCM_GREP_AGENT_WINDOW_CHARS", _hermes_lcm_int("grep_agent_window_chars", default))
+
+
 def _lcm_config_bool(env_key: str, cfg_key: str, default: bool) -> bool:
     """Resolve a boolean knob: env override → lcm.<cfg_key> config → default.
 
@@ -1247,10 +1253,7 @@ class LCMConfig:
             c.ignore_message_patterns = _parse_pattern_list(raw_ignore_messages)
             c.ignore_message_patterns_source = "env"
 
-        c.grep_agent_window_chars = _int(
-            "LCM_GREP_AGENT_WINDOW_CHARS",
-            _hermes_lcm_int("grep_agent_window_chars", c.grep_agent_window_chars),
-        )
+        c.grep_agent_window_chars = grep_agent_window_chars_setting(c.grep_agent_window_chars)
         c.grep_agent_result_chars = _int(
             "LCM_GREP_AGENT_RESULT_CHARS",
             _hermes_lcm_int("grep_agent_result_chars", c.grep_agent_result_chars),

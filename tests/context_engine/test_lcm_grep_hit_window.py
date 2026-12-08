@@ -213,6 +213,126 @@ def test_cap_falls_back_to_snippet_and_id_then_drops():
     tight = len(json.dumps({**base, "results": [{k: v for k, v in hit.items() if k != "window"}]})) + 2
     out = json.loads(engine_mod._cap_lcm_grep_result(json.dumps(base), tight))
     assert out["results"][0]["store_id"] == 7 and out["results"][0]["snippet"] == "the marmoset"
-    # no room even for that: dropped and counted
+    # no room even for that: the hit's identity survives (independent read case B2: never zero hits)
     out = json.loads(engine_mod._cap_lcm_grep_result(json.dumps(base), 60))
-    assert out["results"] == [] and out["results_dropped_for_size"] == 1
+    assert out["results"] == [{"type": "message", "store_id": 7, "session_id": "s"}]
+
+
+# --- independent read deleg_fe1e1031 (operator send-back at b8a17539): cases A, B, B2, bounded work, C ---------
+
+
+def test_case_a_switch_off_drops_a_caller_hit_window(engine):
+    """Case A: switch at default, the model passes hit_window_chars itself -> exactly what main returns."""
+    args = {"query": "which port marmoset relay", "session_scope": "all", "match": "any", "limit": 13}
+    out = engine.handle_tool_call("lcm_grep", {**args, "hit_window_chars": 12000, "hit_window_budget": 10**9})
+    assert out == engine_mod._redact_lcm_tool_result(tools.lcm_grep(dict(args), engine=engine))
+    assert all("window" not in r for r in json.loads(out)["results"])
+
+
+def test_switch_on_ignores_caller_window_args(engine_on):
+    """On, the window size and budget come from config only: a caller value is dropped."""
+    args = {"query": "quokka zephyr verdict", "session_scope": "all", "match": "any", "limit": 1}
+    out = json.loads(engine_on.handle_tool_call("lcm_grep", {**args, "hit_window_chars": 50}))
+    assert len(out["results"][0]["window"]) > 50
+
+
+def test_case_b_long_query_keeps_hits_and_cuts_the_echo(engine_on):
+    """Case B: a 13,439-char plain-words query; the echoed query is cut, never the last hit."""
+    words = ("marmoset relay port " + "lorem ipsum dolor sit amet consectetur " * 400)
+    query = (words * 2)[:13_439]
+    assert len(query) == 13_439
+    out = engine_on.handle_tool_call("lcm_grep", {"query": query, "session_scope": "all", "match": "any"})
+    decoded = json.loads(out)
+    assert len(out) <= 12_000
+    assert decoded["results"] and decoded["results"][0]["store_id"] is not None
+    assert decoded["query_truncated"] is True and query.startswith(decoded["query"])
+
+
+def test_case_b2_tiny_cap_keeps_the_top_hit_id(tmp_path):
+    """Case B2: grep_agent_result_chars=300 -> the top hit's id survives, never an empty result."""
+    eng = _engine(tmp_path, grep_agent_window_chars=6000, grep_agent_result_chars=300)
+    try:
+        uncapped = json.loads(engine_mod._redact_lcm_tool_result(tools.lcm_grep(
+            {"query": QUESTION, "session_scope": "all", "match": "any"}, engine=eng)))
+        out = eng.handle_tool_call("lcm_grep", {"query": QUESTION, "session_scope": "all", "match": "any"})
+        decoded = json.loads(out)
+        assert len(out) <= 300
+        assert len(decoded["results"]) == 1
+        assert decoded["results"][0]["store_id"] == uncapped["results"][0]["store_id"]
+        assert decoded["results_dropped_for_size"] == len(uncapped["results"]) - 1
+    finally:
+        eng.shutdown()
+
+
+def test_bounded_work_limit_200_on_big_rows_within_the_deadline(tmp_path, monkeypatch):
+    """limit 200 over ~205 KB rows: windows are built only while the cap can still hold them, in rank order,
+    and the call finishes inside lcm_grep's deadline (lcm.embedding_query_timeout_s)."""
+    import time as _time
+
+    eng = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"), grep_agent_window_chars=6000),
+                    hermes_home=str(tmp_path))
+    eng._session_id = "cur"
+    big = "tool output line about nothing in particular\n" * 4600  # ~205 KB
+    try:
+        for i in range(200):
+            eng._store.append_batch(f"s{i}", [
+                {"role": "tool", "content": big},
+                {"role": "user", "content": f"marmoset relay {i}"},
+                {"role": "tool", "content": big},
+            ])
+        built = []
+        real = tools._message_hit_window
+        monkeypatch.setattr(tools, "_message_hit_window",
+                            lambda *a, **k: built.append(1) or real(*a, **k))
+        started = _time.monotonic()
+        out = eng.handle_tool_call("lcm_grep", {"query": "marmoset relay", "session_scope": "all",
+                                                "match": "any", "limit": 200})
+        elapsed = _time.monotonic() - started
+        decoded = json.loads(out)
+        assert decoded["results"] and len(out) <= 12_000
+        assert len(built) <= 3  # 12,000-char budget / 6,000-char windows, not 200
+        assert elapsed < eng._config.embedding_query_timeout_s
+    finally:
+        eng.shutdown()
+
+
+def test_window_reads_stop_at_the_deadline(engine_on, monkeypatch):
+    """Past the deadline no further window is read; the hits come back without one."""
+    engine_on._config.embedding_query_timeout_s = 0.0
+    out = json.loads(engine_on.handle_tool_call("lcm_grep", {"query": QUESTION, "session_scope": "all",
+                                                             "match": "any"}))
+    assert out["results"] and all("window" not in r for r in out["results"])
+    assert out["hit_window_stop"] == "deadline"
+
+
+def test_case_c_neighbours_obey_the_call_filters(tmp_path):
+    """Case C: a window never carries a row the call's role / time / source / conversation filters exclude."""
+    eng = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"), grep_agent_window_chars=6000),
+                    hermes_home=str(tmp_path))
+    eng._session_id = "cur"
+    try:
+        eng._store.append_batch("c", [
+            {"role": "user", "content": "early user note", "timestamp": 100.0},
+            {"role": "user", "content": "where is the marmoset relay", "timestamp": 200.0},
+            {"role": "assistant", "content": "assistant reply ocelot", "timestamp": 300.0},
+            {"role": "user", "content": "later user note", "timestamp": 400.0},
+        ], source="discord", conversation_id="conv-a")
+        eng._store.append_batch("c", [{"role": "user", "content": "other lane wombat", "timestamp": 250.0}],
+                                source="telegram", conversation_id="conv-b")
+
+        def window(**filters):
+            out = json.loads(eng.handle_tool_call("lcm_grep", {"query": "marmoset relay", "session_scope": "all",
+                                                                "match": "any", **filters}))
+            return next(r["window"] for r in out["results"] if "marmoset" in r["snippet"])
+
+        assert "ocelot" in window() and "wombat" in window()  # unfiltered: the neighbours are there
+        w = window(role="user")
+        assert "ocelot" not in w and "later user note" in w
+        w = window(time_to=200.0)
+        assert "ocelot" not in w and "later user note" not in w and "early user note" in w
+        w = window(time_from=200.0)
+        assert "early user note" not in w and "ocelot" in w
+        assert "wombat" not in window(source="discord")
+        assert "wombat" not in window(conversation_id="conv-a")
+    finally:
+        eng.shutdown()

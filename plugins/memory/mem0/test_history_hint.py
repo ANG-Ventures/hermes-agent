@@ -76,7 +76,9 @@ def test_hint_text_names_terms_and_lcm_grep():
     assert history_hint.history_hint([]) == ""
     h = history_hint.history_hint(["1320", "t_caf70ff0"])
     assert '"1320"' in h and '"t_caf70ff0"' in h and "lcm_grep" in h and "session_scope='all'" in h
-    assert "session_scope='all' and match='any'" in h  # t_0bfb2615: the any-term search for plain-words questions
+    assert "match='any'" not in h  # t_0bfb2615: off unless lcm.grep_agent_window_chars > 0
+    h = history_hint.history_hint(["1320", "t_caf70ff0"], match_any=True)
+    assert "session_scope='all' and match='any'" in h  # the any-term search for plain-words questions
 
 
 @pytest.mark.parametrize("term,query", [
@@ -156,3 +158,18 @@ def test_initialize_reads_block(monkeypatch, tmp_path):
     except Exception:
         pass   # later init steps may need a live store; the block is read before them
     assert p._history_hint_enabled is True and p._history_hint_cfg["max_terms"] == 2
+
+
+def test_hint_match_any_sentence_is_gated_on_the_lcm_switch(monkeypatch):
+    """Independent read (deleg_fe1e1031): the match='any' sentence ships only with lcm.grep_agent_window_chars > 0,
+    so merging changes nothing live; off, the text is main's."""
+    main = ("Memory does not keep work identifiers. For exact session history, call lcm_grep "
+            "once per identifier with these queries: '\"1320\"', "
+            "e.g. lcm_grep(query='\"1320\"', session_scope='all').")
+    assert history_hint.history_hint(["1320"]) == main
+    assert history_hint.history_hint(["1320"], match_any=True).startswith(main[:-1])
+    assert "match='any'" in history_hint.history_hint(["1320"], match_any=True)
+    monkeypatch.setenv("LCM_GREP_AGENT_WINDOW_CHARS", "0")
+    assert history_hint.lcm_grep_match_any_advertised() is False
+    monkeypatch.setenv("LCM_GREP_AGENT_WINDOW_CHARS", "6000")
+    assert history_hint.lcm_grep_match_any_advertised() is True
