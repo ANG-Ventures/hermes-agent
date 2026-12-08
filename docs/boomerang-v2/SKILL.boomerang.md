@@ -183,10 +183,15 @@ unless the wake needs human judgment.
 
 - **The child cannot write the board (D-19).** It runs inside the delegated-child kanban fence:
   board reads only, plus ` (subagent)` comments. It verifies and ends its final message with one
-  `<<<BOOMERANG-VERDICT nonce=…>>>` block (`complete|request_changes|redispatch|retry|land_inherited|surface`
-  + evidence). The gateway executor checks the nonce, the allowed-action list and that the card
-  has not moved, then does the ONE write, signed `[boomerang-wake]` as a machine. It never merges,
-  approves or stamps coverage (`land_inherited` only enqueues the operator's own approved head). If you are the child: no verdict block, or a malformed one, means nothing
+  `<<<BOOMERANG-VERDICT nonce=…>>>` block (`complete|request_changes|redispatch|retry|handled|acknowledge|
+  comment_why_waits|approve|surface` + evidence). The gateway executor checks the nonce, the allowed-action list
+  and that the card has not moved, then does the ONE write, signed `[boomerang-wake]` as a machine. The "yes"
+  verbs are executor-guarded (t_671c1ea1): `complete` on `mechanical_wake` / `review_park_return` /
+  `blocked_assess` closes the card only when every PR it names is merged (live + a `proof` line when it owes a
+  live proof) and its blocking parents are done; `approve` on `own_repo_review_human` (with the 40-hex `head`)
+  posts one operator APPROVE stamp as `boomerang/operator` at that head when the PR is open, not draft and on that
+  head, and land-on-approve merges it. Any failed check surfaces, naming it. It never merges or enqueues itself
+  (`land_inherited` is retired). If you are the child: no verdict block, or a malformed one, means nothing
   is written and the wake goes back to the session.
 
 Full tables and downstream effects: `docs/boomerang-v2/README.md`.
