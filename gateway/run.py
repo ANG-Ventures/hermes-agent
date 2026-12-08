@@ -9693,6 +9693,60 @@ class GatewayRunner(
                             events.remove(event)
         return spooled
 
+    async def _spool_queued_for_restart(self) -> int:
+        """Spool every session's active queue (adapter slot + overflow FIFO) BEFORE the drain.
+
+        The late sweep (``_spool_adapter_pending_for_restart``) runs after agent finalization and
+        adapter teardown; when the shutdown watchdog force-exits a wedged finalize it never runs, and
+        every queued wake dies with the process (2026-12-07 22:31: 31 overflow wakes lost, t_1e76a94a).
+        A draining gateway never starts a queued item anyway (the post-turn drain spools it), so
+        taking them now changes nothing but durability. Each session's items are taken out of both
+        stores synchronously (no await between the snapshot and the clear, so a finishing turn cannot
+        dequeue one twice), then spooled in the order the old life's drain would have run them:
+        person items first by position, then system items by position (``select_person_first``).
+        An item that fails to spool goes back on the overflow, in order, for the late sweep / flush.
+        """
+        from collections.abc import Mapping as _Mapping
+        from gateway import queue_mgmt
+
+        taken: Dict[str, Tuple[int, List[Any]]] = {}
+        for adapter in list((getattr(self, "adapters", None) or {}).values()):
+            slot = getattr(adapter, "_pending_messages", None)
+            if not isinstance(slot, dict):
+                continue
+            for key in list(slot):
+                event = slot.pop(key, None)
+                if event is not None:
+                    n_slot, items = taken.setdefault(key, (0, []))
+                    taken[key] = (n_slot + 1, items + [event])
+        overflow_by_key = getattr(self, "_queued_events", None)
+        if isinstance(overflow_by_key, _Mapping):
+            for key, overflow in list(overflow_by_key.items()):
+                tail = [e for e in list(overflow or ()) if e is not None]
+                if not tail:
+                    continue
+                del overflow[:]
+                n_slot, items = taken.setdefault(key, (0, []))
+                taken[key] = (n_slot, items + tail)
+        total = 0
+        for key, (n_slot, items) in taken.items():
+            persons = [e for e in items if queue_mgmt.is_person_item(self, e)]
+            ordered = persons + [e for e in items if not any(e is p for p in persons)]
+            spooled, failed = 0, []
+            for event in ordered:
+                if await self._preserve_followup_across_restart(key, event, None):
+                    spooled += 1
+                else:
+                    failed.append(event)
+            if failed:
+                self._session_state(key).conversation.queued_events[:0] = [e for e in items if any(e is f for f in failed)]
+            total += spooled
+            logger.warning(
+                "PHASE=restart_queue_spooled session=%s slot=%d overflow=%d spooled=%d persons=%d failed=%d",
+                key, n_slot, len(items) - n_slot, spooled, len(persons), len(failed),
+            )
+        return total
+
     async def _send_startup_restore_ack(
         self, adapter: Any, chat_id: Any, *, turn_slot_wait: bool = False,
         metadata: Optional[dict] = None,
