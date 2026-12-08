@@ -39,8 +39,10 @@ PROVENANCE_KEYS = ("source_session_id", "source_turn_at", "source_turn_at_defaul
 
 try:
     from .window import drain_paused as _drain_paused
+    from . import capture_source
 except ImportError:  # flat import (test_capture_drain.py runs with PYTHONPATH=<dir>)
     from window import drain_paused as _drain_paused
+    import capture_source  # type: ignore
 
 # A gateway caches many provider instances, but they all drain the same durable
 # queue. Exactly one process-local owner per queue avoids N cached agents
@@ -139,7 +141,6 @@ class CaptureDrainWorker:
         target: Optional[str] = None,            # mem0 host this worker writes to (None = any)
         # home -> (experience lane | None, unresolved); None = capture_router.experience_lane_for_home
         experience_lane_fn: Optional[Callable[[Optional[str]], Any]] = None,
-        source_fn: Optional[Callable[[str, str], Optional[str]]] = None,  # (user, assistant) -> source_text
     ):
         self._q = queue
         # Every profile on the machine shares one queue file, but a worker can only land rows in
@@ -173,9 +174,6 @@ class CaptureDrainWorker:
         self._conclude_add = conclude_add_fn
         self._conclude_exists = conclude_exists_fn
         self._turn_rows_allowed = turn_rows_allowed
-        # capture_source.write (default off -> None): the scrubbed, capped turn text stored on each
-        # fact as metadata source_text, so recall on any host can show what the gate dropped.
-        self._source_fn = source_fn
         # A down store should land the fact within minutes of coming back, so a conclude row's
         # backoff caps far below the scrub cap.
         self._conclude_backoff_cap_s = 300.0
@@ -414,14 +412,19 @@ class CaptureDrainWorker:
             for pk in PROVENANCE_KEYS:
                 if prov.get(pk) not in (None, ""):
                     md[pk] = prov[pk]
-        if self._source_fn is not None:
+        # capture_source.write (default off): the enqueuing profile's decision, stamped on the row
+        # (True = no secret detector hit on the original turn). A row without it adds no key.
+        flag = payload.get(capture_source.PAYLOAD_KEY)
+        if flag == capture_source.SECRET:
+            self.stats["source_omitted_secret"] = self.stats.get("source_omitted_secret", 0) + 1
+        elif flag is True:
             try:
-                src = self._source_fn(payload.get("user", ""), payload.get("assistant", ""))
+                src = capture_source.build_source(payload.get("user", ""), payload.get("assistant", ""))
             except Exception as e:  # the source never costs a capture
                 logger.debug("capture source skipped: %s", e)
                 src = None
             if src:
-                md["source_text"] = src
+                md[capture_source.SOURCE_KEY] = src
         kwargs["metadata"] = md
         if self._gate:
             kwargs["prompt"] = self._gate

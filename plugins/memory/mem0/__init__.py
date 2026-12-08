@@ -595,7 +595,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_overfetch = _TEMPORAL_DEFAULT_OVERFETCH
         self._capture = "auto"
         self._capture_provenance = False
-        self._source_cfg = capture_source.resolve(None)
+        self._source_write = self._source_recall = False
         self._session_id = ""
         self._prefetch_result = ""
         self._prefetch_docs = ""
@@ -1347,9 +1347,15 @@ class Mem0MemoryProvider(MemoryProvider):
         # source_session_id on mem0_conclude writes. Metadata only (the server refuses
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
-        # capture_source (default OFF, inert on deploy): `write` stores the scrubbed turn on each
-        # auto fact as metadata source_text; `recall` shows an excerpt of it under the fact.
-        self._source_cfg = capture_source.resolve(self._config.get("capture_source"))
+        # capture_source (default OFF, inert on deploy): `write` stores the turn on each auto fact
+        # as metadata source_text (none if a secret detector hits it); `recall` shows an excerpt of
+        # it under the fact. `true` turns both on.
+        _cs = self._config.get("capture_source")
+        if isinstance(_cs, dict):
+            self._source_write = self._truthy(_cs.get("write"))
+            self._source_recall = self._truthy(_cs.get("recall"))
+        else:
+            self._source_write = self._source_recall = self._truthy(_cs)
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -2131,7 +2137,6 @@ class Mem0MemoryProvider(MemoryProvider):
                 conclude_add_fn=self._land_queued_conclude,
                 conclude_exists_fn=self._queued_conclude_landed,
                 target=self._host,
-                source_fn=self._source_fn(),
             )
             self._capture_pipeline = pipe
             return pipe
@@ -2141,20 +2146,12 @@ class Mem0MemoryProvider(MemoryProvider):
             return None
 
 
-    def _source_fn(self):
-        """(user, assistant) -> source_text for the drain, or None while capture_source.write is off."""
-        cs = self._source_cfg
-        if not cs.get("write"):
-            return None
-        return lambda user, assistant: capture_source.build_source(
-            user, assistant, max_chars=cs["max_chars"], max_json_bytes=cs["max_json_bytes"])
-
     def _sources_for(self, query: str, results: list) -> Dict[int, str]:
         """{result index: source excerpt} while capture_source.recall is on, else {}. Never raises."""
-        if not self._source_cfg.get("recall"):
+        if not self._source_recall:
             return {}
         try:
-            return capture_source.attach(results, query, self._source_cfg)
+            return capture_source.attach(results, query)
         except Exception as e:
             logger.debug("mem0 source attach skipped: %s", e)
             return {}
@@ -2224,6 +2221,15 @@ class Mem0MemoryProvider(MemoryProvider):
             logger.debug("mem0 sync_turn: user content exceeds capture size cap (%d chars) — skipped",
                          len(user_content))
             return
+        # capture_source.write: the secret gate runs on the ORIGINAL turn, before the cut below
+        source = None
+        if self._source_write:
+            try:
+                source = (capture_source.SECRET if capture_source.has_secret(user_content, assistant_content)
+                          else True)
+            except Exception as e:  # fail closed: no source, the capture goes ahead
+                logger.debug("mem0 capture source gate failed (no source stored): %s", e)
+                source = capture_source.SECRET
         budget = _CAPTURE_MAX_TURN_CHARS - len(user_content)
         if len(assistant_content) > budget:
             logger.debug("mem0 sync_turn: assistant content truncated %d->%d chars to fit size cap "
@@ -2240,15 +2246,14 @@ class Mem0MemoryProvider(MemoryProvider):
             except Exception as e:  # provenance never costs a capture: enqueue exactly as without it
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
-            if provenance is None:
-                pipe.enqueue_turn(user_content, assistant_content,
-                                  session_id=session_id or "default",
-                                  turn_ordinal=self._capture_turn_ordinal)
-            else:
-                pipe.enqueue_turn(user_content, assistant_content,
-                                  session_id=session_id or "default",
-                                  turn_ordinal=self._capture_turn_ordinal,
-                                  provenance=provenance)
+            extra: Dict[str, Any] = {}  # both switches off: the call is exactly as before
+            if provenance is not None:
+                extra["provenance"] = provenance
+            if source is not None:
+                extra["source"] = source
+            pipe.enqueue_turn(user_content, assistant_content,
+                              session_id=session_id or "default",
+                              turn_ordinal=self._capture_turn_ordinal, **extra)
         except Exception as e:
             logger.warning("mem0 sync_turn enqueue failed (turn not captured): %s", e)
 

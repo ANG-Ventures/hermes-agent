@@ -1,13 +1,14 @@
 """capture_source: the raw turn behind each auto-captured fact, stored server-side and shown at recall.
 
 Off (the default) leaves every write and every recall surface exactly as before. `write` makes the
-drain send a scrubbed, size-capped copy of the turn as metadata ``source_text`` next to
-``capture_idem`` (the mem0 server copies add metadata onto each extracted fact). `recall` attaches
-an excerpt of it, centred on the query, under one character budget per query, once per source turn.
+drain send a size-capped copy of the turn as metadata ``source_text`` next to ``capture_idem`` (the
+mem0 server copies add metadata onto each extracted fact), unless a secret detector matches the
+ORIGINAL turn: then no source is stored at all (a gate, not redaction). `recall` attaches an excerpt
+of it, covering the query's terms, under one character budget per query, once per source turn.
 
 The provider runs the REAL ``_DirectRestMem0Client`` against a local HTTP stub of the mem0 REST
 API, so what is asserted is the JSON that would reach the server and what the model would see.
-No production store.
+No production store. Secret-shaped fixtures are assembled at runtime and are not real credentials.
 """
 
 import json
@@ -24,10 +25,14 @@ from tests.plugins.memory.test_mem0_conclude_queue import _Server, _Store, _free
 USER = "Which PR fixed the NAS fan curve?"
 ASSISTANT = (
     "Investigated the fan controller.\n"
-    "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
     "Merged as ANG-Ventures/fleet-nas#4471 at 8f415da2076c526003ff20437058a843576ff39f; "
     "the NAS fan curve now holds 45C."
 )
+# fake secret shapes (assembled so no literal credential sits in the source)
+GH_TOKEN = "gh" + "p_" + "Q7x" * 12
+PEM_ARMOUR = "PRIVATE" + " KEY-----"
+PEM_BODY = "MIIEowIBAAKCAQEAs3cr3tK3yB0dyL1n3\nQwErTyUiOpAsDfGhJkLzXcVbNm1234567"
+PEM = f"-----BEGIN RSA {PEM_ARMOUR}\n{PEM_BODY}\n-----END RSA {PEM_ARMOUR}"
 
 
 class _SearchStore(_Store):
@@ -76,11 +81,16 @@ def make(monkeypatch, tmp_path):
         s.stop()
 
 
-def _capture(provider, user=USER, assistant=ASSISTANT):
-    provider.sync_turn(user, assistant, session_id="sess-1")
+def _drain(provider):
     worker = provider._capture_pipeline._worker
     while worker.drain_once():
         pass
+    return worker
+
+
+def _capture(provider, user=USER, assistant=ASSISTANT):
+    provider.sync_turn(user, assistant, session_id="sess-1")
+    return _drain(provider)
 
 
 def _auto_posts(store):
@@ -92,11 +102,15 @@ def _search(provider, query):
 
 
 # ------------------------------------------------------------------ switch off: nothing changes
-def test_off_by_default_writes_and_recalls_exactly_as_before(make):
+def test_off_by_default_writes_and_recalls_exactly_as_before(make, monkeypatch):
     provider, store = make()
+    calls = []
+    pipe = provider._get_capture_pipeline()
+    real = pipe.enqueue_turn
+    monkeypatch.setattr(pipe, "enqueue_turn", lambda *a, **k: calls.append(k) or real(*a, **k))
     _capture(provider)
+    assert sorted(calls[0]) == ["session_id", "turn_ordinal"]  # the call main makes
     (post,) = _auto_posts(store)
-    assert "source_text" not in post["metadata"]
     assert sorted(post["metadata"]) == ["capture_idem", "write_kind"]
     out = _search(provider, "NAS fan curve PR")
     assert out["results"] == [{"memory": USER, "score": 0.9}]
@@ -111,18 +125,59 @@ def test_recall_off_never_shows_a_stored_source(make):
 
 
 # ------------------------------------------------------------------ write
-def test_write_stores_the_turn_scrubbed_on_the_fact(make):
+def test_write_stores_a_clean_turn_verbatim(make):
     provider, store = make(capture_source={"write": True})
     _capture(provider)
     (post,) = _auto_posts(store)
-    src = post["metadata"]["source_text"]
     assert post["metadata"]["capture_idem"]
-    assert src.startswith("user: Which PR fixed the NAS fan curve?\nassistant: Investigated")
-    # the identifiers the gate drops survive in the source
-    assert "fleet-nas#4471" in src and "8f415da2076c526003ff20437058a843576ff39f" in src
-    # the secret-bearing line is replaced, never stored
-    assert "ghp_" not in src
-    assert "[redacted: github_token" in src
+    assert post["metadata"]["source_text"] == f"user: {USER}\nassistant: {ASSISTANT}"
+
+
+def _assert_no_source(provider, store, user, assistant):
+    worker = _capture(provider, user, assistant)
+    (post,) = _auto_posts(store)
+    assert sorted(post["metadata"]) == ["capture_idem", "write_kind"]  # the fact, exactly as off
+    assert worker.stats["source_omitted_secret"] == 1
+
+
+def test_a_token_anywhere_in_the_turn_stores_no_source(make):
+    provider, store = make(capture_source={"write": True})
+    _assert_no_source(provider, store, USER, ASSISTANT + f"\nexport GITHUB_TOKEN={GH_TOKEN}")
+
+
+def test_pem_in_the_user_half_repeated_in_the_assistant_half_stores_no_source(make):
+    # Prism 9a0b3f782437: the assistant repeats only the key body, which no pattern matches alone
+    provider, store = make(capture_source={"write": True})
+    _assert_no_source(provider, store, f"Is this key valid?\n{PEM}", f"The body is:\n{PEM_BODY}")
+
+
+def test_a_multi_line_credential_stores_no_source(make):
+    # Prism b92fab3bb75a: a credential whose label and value sit on different lines
+    provider, store = make(capture_source={"write": True})
+    reply = "Authorization: Bearer " + "A" * 24 + "; password:\n" + "b" * 24
+    _assert_no_source(provider, store, "I prefer dark mode.", reply)
+
+
+def test_a_secret_past_the_capture_size_cut_still_stores_no_source(make):
+    # the gate reads the ORIGINAL turn: sync_turn cuts the assistant side to fit the queue row
+    provider, store = make(capture_source={"write": True})
+    _assert_no_source(provider, store, USER, "x " * 9000 + f"token: {GH_TOKEN}")
+
+
+def test_a_secret_split_across_the_user_and_assistant_halves_is_detected():
+    assert not cs.has_secret("my api_key:", "") and not cs.has_secret("", "Q7xQ7xQ7xQ7xQ7xQ7xQ7xQ7x")
+    assert cs.has_secret("my api_key:", "Q7xQ7xQ7xQ7xQ7xQ7xQ7xQ7x")  # matched only when joined
+    assert not cs.has_secret(USER, ASSISTANT)
+
+
+def test_the_enqueuing_profile_decides_not_the_drain_owner(make):
+    # Prism d08f47823802: a row queued by a profile with write off gets no source from an owner
+    # with write on (the decision is stamped on the row at enqueue)
+    provider, store = make(capture_source={"write": True})
+    provider._get_capture_pipeline().enqueue_turn(USER, ASSISTANT, session_id="other", turn_ordinal=1)
+    _drain(provider)
+    (post,) = _auto_posts(store)
+    assert "source_text" not in post["metadata"]
 
 
 def test_a_source_that_cannot_be_built_still_captures_the_turn(make, monkeypatch):
@@ -145,12 +200,12 @@ def test_recall_shows_the_source_turn_under_the_fact(make):
     (item,) = _search(provider, "which PR fixed the NAS fan curve")["results"]
     assert item["memory"] == USER
     assert "fleet-nas#4471" in item["source_turn"]
-    assert "ghp_" not in item["source_turn"]
 
 
-def test_recall_shows_each_source_once_and_keeps_to_the_budget(make):
-    provider, store = make(capture_source={"write": True, "recall": True,
-                                           "recall_budget_chars": 300, "excerpt_chars": 200})
+def test_recall_shows_each_source_once_and_keeps_to_the_budget(make, monkeypatch):
+    monkeypatch.setattr(cs, "RECALL_BUDGET_CHARS", 300)
+    monkeypatch.setattr(cs, "EXCERPT_CHARS", 200)
+    provider, store = make(capture_source={"write": True, "recall": True})
     _capture(provider)
     # a second fact from the same turn (the server extracts several facts per add)
     store.rows.append(dict(store.rows[0], id="m2", memory="The NAS fan curve holds 45C."))
@@ -166,7 +221,7 @@ def test_recall_shows_each_source_once_and_keeps_to_the_budget(make):
 def test_rows_written_before_the_switch_carry_no_source(make):
     provider, store = make()
     _capture(provider)
-    provider._source_cfg = cs.resolve(True)
+    provider._source_recall = True
     out = _search(provider, "NAS fan curve PR")
     assert "source_turn" not in out["results"][0]
 
@@ -188,55 +243,25 @@ def test_prefetch_block_is_unchanged_when_off(make):
     assert block == "## Mem0 Memory\n- Which PR fixed the NAS fan curve?"
 
 
+def test_config_switch_reads_true_dicts_and_strings(make):
+    for raw, want in ((None, (False, False)), ("garbage", (False, False)), (True, (True, True)),
+                      ("on", (True, True)), ({"recall": "yes"}, (False, True)), ({"write": True}, (True, False))):
+        provider, _ = make(**({} if raw is None else {"capture_source": raw}))
+        assert (provider._source_write, provider._source_recall) == want, raw
+
+
 # ------------------------------------------------------------------ unit: capture_source
-def test_resolve_defaults_off_and_reads_keys():
-    assert cs.resolve(None)["write"] is False and cs.resolve(None)["recall"] is False
-    assert cs.resolve("garbage")["write"] is False
-    on = cs.resolve(True)
-    assert on["write"] and on["recall"]
-    d = cs.resolve({"recall": "yes", "excerpt_chars": 50, "max_chars": -1})
-    assert d["recall"] and not d["write"] and d["excerpt_chars"] == 50
-    assert d["max_chars"] == cs.DEFAULTS["max_chars"]
-
-
-def test_build_source_keeps_head_and_tail_of_a_long_reply():
-    reply = "start " + "x" * 9000 + " merged as abc1234def"
-    src = cs.build_source("q", reply, max_chars=1000, max_json_bytes=100000)
+def test_build_source_keeps_head_and_tail_of_a_long_reply(monkeypatch):
+    monkeypatch.setattr(cs, "MAX_CHARS", 1000)
+    src = cs.build_source("q", "start " + "x" * 9000 + " merged as abc1234def")
     assert len(src) <= 1000
     assert src.startswith("user: q\nassistant: start")
     assert src.endswith("merged as abc1234def")
 
 
 def test_build_source_fits_the_metadata_byte_cap_for_non_ascii_text():
-    src = cs.build_source("😀" * 5000, "ok", max_chars=6000, max_json_bytes=24000)
-    assert src and len(json.dumps(src).encode("utf-8")) <= 24000
-
-
-def test_build_source_drops_a_private_key_body():
-    # Prism c0cb628bb94d: the body lines of a PEM block match no pattern on their own
-    body = "MIIEowIBAAKCAQEAs3cr3tK3yB0dyL1n3\nQwErTyUiOpAsDfGhJkLzXcVbNm1234567"
-    pem = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----"
-    src = cs.build_source("key?", f"here it is\n{pem}\ndone", max_chars=6000, max_json_bytes=24000)
-    assert "MIIEow" not in src and "Nm1234567" not in src and "PRIVATE KEY" not in src
-    assert src.endswith("[redacted: pem_private_key]\ndone")
-    # no END line: everything after BEGIN goes
-    src = cs.build_source("key?", f"-----BEGIN PRIVATE KEY-----\n{body}", max_chars=6000, max_json_bytes=24000)
-    assert "MIIEow" not in src
-
-
-def test_build_source_scrubs_before_the_cap_cuts_a_label_away():
-    # Prism f946e9805f4d: clipping first kept the token and dropped "Bearer"
-    reply = "x" * 3700 + "\nAuthorization: Bearer " + "A" * 24 + " " + "y" * 2370
-    src = cs.build_source("q", reply, max_chars=6000, max_json_bytes=24000)
-    assert "A" * 24 not in src
-
-
-def test_source_bytes_are_clamped_below_the_server_metadata_limit():
-    # Prism d08f47823802 / 64551dd68588: configured caps above the 64 KiB limit cannot make a 413
-    st = cs.resolve({"write": True, "max_chars": 100000, "max_json_bytes": 100000})
-    assert st["max_json_bytes"] == cs.MAX_JSON_BYTES
-    src = cs.build_source("q", "word " * 14000, max_chars=100000, max_json_bytes=100000)
-    assert len(json.dumps(src).encode("utf-8")) <= cs.MAX_JSON_BYTES
+    src = cs.build_source("😀" * 5000, "ok")
+    assert src and len(json.dumps(src).encode("utf-8")) <= cs.MAX_JSON_BYTES
 
 
 def test_excerpt_matches_identifiers_on_boundaries():
@@ -244,6 +269,13 @@ def test_excerpt_matches_identifiers_on_boundaries():
     text = "PR 736" + " x" * 500 + " PR 73 merged"
     ex = cs.excerpt(text, "PR 73", 800)
     assert "PR 73 merged" in ex
+
+
+def test_excerpt_covers_every_query_term_that_fits():
+    # Prism 2e710416aa79: both terms fit in one 800-char window
+    text = "x " * 200 + "alpha " + "x " * 300 + "bravo " + "x " * 200
+    ex = cs.excerpt(text, "alpha bravo", 800)
+    assert "alpha" in ex and "bravo" in ex and len(ex) <= 800
 
 
 def test_excerpt_centres_on_the_query_terms():

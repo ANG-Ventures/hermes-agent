@@ -105,13 +105,17 @@ with no identifier: the reply is byte-identical to before. Keys: `enabled`, `max
 
 The capture gate drops PR numbers, SHAs and work narration from the facts it keeps. With
 `"capture_source": {"write": true}` the drain also stores the turn itself on each fact it adds, as
-metadata `source_text`: `user: ...\nassistant: ...`, at most `max_chars` (6000; head and tail kept)
-and `max_json_bytes` (24000) encoded, every line that trips `capture_scrub.scan` replaced by
-`[redacted: <pattern>]`. It is stored on the server, so recall on any host can read it, and it is
-deleted with its fact. With `"recall": true`, prefetch shows an excerpt of it under each auto fact
-(`source turn: ...`) and `mem0_search` adds `source_turn`: the window of `excerpt_chars` (800) with
-the most query terms, one per source turn, at most `recall_budget_chars` (2400) per query. `true`
-turns both on. Rows written while `write` was off carry no source.
+metadata `source_text`: `user: ...\nassistant: ...`, verbatim, cut to 6000 characters (head and tail
+kept) and 24000 JSON bytes. Secrets are gated, never redacted: before the turn is queued, the
+`capture_scrub` detectors and a private-key armour check run over the original user text, the
+original assistant text and the two joined; any hit and that turn stores no source (the fact is
+written as without the switch, and the drain counts `source_omitted_secret`). The decision rides on
+the queue row, so the profile that produced the turn decides, whichever profile drains it. The
+source is stored on the server, so recall on any host can read it, and it is deleted with its fact.
+With `"recall": true`, prefetch shows an excerpt of it under each auto fact (`source turn: ...`) and
+`mem0_search` adds `source_turn`: the 800-character window covering the most query terms, one per
+source turn, at most 2400 characters per query. `true` turns both on. Rows written while `write` was
+off carry no source.
 
 ## OSS (Self-Hosted) Mode
 
