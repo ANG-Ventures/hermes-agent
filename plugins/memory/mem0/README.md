@@ -91,6 +91,16 @@ A lane whose dirs overlap the world lane's is refused. An event is kept only if 
 turn as a whole token; `outcome` outside the prompt's list becomes `other`; an event carrying a secret or an
 http(s) `user:password@` URL is dropped. See `capture_experience.py`.
 
+## Identifier hint (`mem0_history_hint`, default off)
+
+The capture gate drops PR numbers, SHAs and card ids on purpose, so mem0 cannot answer "what happened on PR 1320".
+With `mem0_history_hint.enabled: true`, a `mem0_search` query that carries an identifier (the rerank gate's
+exact-token shapes plus `PR 1320` / `#1320` with 3+ digits, `owner/repo#1320` kept whole, `t_<8 hex>`, 7-char short
+SHAs; dates, clock times, `run 10`, `build 2026` do not count) gets one additive key, `history_hint`, naming those
+identifiers and telling the model to call `lcm_grep` with them (`session_scope='all'`). The plugin reads no session
+text itself: `lcm_grep` searches the session store under the normal tool-result path and its masking. Off, or a query
+with no identifier: the reply is byte-identical to before. Keys: `enabled`, `max_terms` 6. Design: card t_1d8d5081.
+
 ## OSS (Self-Hosted) Mode
 
 Run Mem0 locally with your own LLM, embedder, and vector store. This is the in-process SDK mode. To instead connect to a Mem0 server you run via Docker, see [Self-Hosted Dashboard (Server) Mode](#self-hosted-dashboard-server-mode) above.

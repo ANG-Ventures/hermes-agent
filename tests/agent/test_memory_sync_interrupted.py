@@ -65,3 +65,20 @@ class TestSyncExternalMemoryForTurn:
         kwargs = agent._memory_manager.sync_all.call_args.kwargs
         assert kwargs["turn_author"] == {"id": "bot:alpha", "name": "Alpha", "is_bot": True}
         assert kwargs["session_id"] == "test_session_001"
+
+    # --- Arrival time of the turn's own user message (mem0 capture_provenance) ----------
+
+    def test_turn_user_at_reaches_sync_all(self):
+        agent = _bare_agent()
+        agent._turn_user_at = 1796637600.0
+        agent._sync_external_memory_for_turn(
+            original_user_message="What changed?", final_response="Nothing.", interrupted=False,
+        )
+        assert agent._memory_manager.sync_all.call_args.kwargs["turn_user_at"] == 1796637600.0
+
+    def test_no_turn_user_at_sends_no_kwarg(self):
+        agent = _bare_agent()
+        agent._sync_external_memory_for_turn(
+            original_user_message="What changed?", final_response="Nothing.", interrupted=False,
+        )
+        assert "turn_user_at" not in agent._memory_manager.sync_all.call_args.kwargs

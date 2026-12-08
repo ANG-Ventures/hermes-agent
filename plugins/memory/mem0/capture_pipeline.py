@@ -190,9 +190,13 @@ class CapturePipeline:
                 self._started = False
 
     def enqueue_turn(self, user_content: str, assistant_content: str, *,
-                     session_id: str = "", turn_ordinal: int = 0) -> bool:
+                     session_id: str = "", turn_ordinal: int = 0,
+                     provenance: Optional[Dict[str, Any]] = None) -> bool:
         """The ONLY synchronous step (INV-3): a tiny durable INSERT. Returns True if enqueued.
-        Degrade-safe: any failure is swallowed (never breaks the turn)."""
+        Degrade-safe: any failure is swallowed (never breaks the turn).
+
+        provenance: the source_* metadata the drain stamps on every fact this turn yields
+        (capture_provenance switch). None (switch off) leaves the payload byte-identical."""
         if not self.active:
             return False
         try:
@@ -207,11 +211,12 @@ class CapturePipeline:
             # Stamp the originating profile and home HERE, on the turn thread: the drain thread does
             # not inherit the per-request home ContextVar, so it cannot resolve them later. The
             # home (not the label) is what the experience lane reads its config from.
-            enq = self._queue.enqueue(key, {"user": user_content, "assistant": assistant_content,
-                                            "session_id": session_id,
-                                            "profile": active_profile_name(),
-                                            "home": active_home()},
-                                       target=self._target)
+            payload = {"user": user_content, "assistant": assistant_content,
+                       "session_id": session_id, "profile": active_profile_name(),
+                       "home": active_home()}
+            if provenance:
+                payload["provenance"] = dict(provenance)
+            enq = self._queue.enqueue(key, payload, target=self._target)
             # Start/restart the worker after every active enqueue. The worker
             # retires itself when the durable queue becomes empty; start() is
             # idempotent while it is still accepting work.

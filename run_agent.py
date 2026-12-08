@@ -1063,6 +1063,10 @@ class AIAgent(
             turn_author = getattr(self, "_turn_author", None)
             if turn_author is not None:
                 sync_kwargs["turn_author"] = turn_author
+            # When this turn's user message arrived (its own timestamp, staged by build_turn_context()).
+            turn_user_at = getattr(self, "_turn_user_at", None)
+            if turn_user_at is not None:
+                sync_kwargs["turn_user_at"] = turn_user_at
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
             if not is_trivial_prompt(user_text):

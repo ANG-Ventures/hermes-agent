@@ -56,6 +56,7 @@ EXPECTED = {
     "review_deadman": AUTO,   # t_1e0ffee4: the deadman's tier-1 event -> the attended-read child
     "mechanical_wake": AUTO,   # t_6a70430e: a producer's mechanical wake -> the acknowledge/surface child
     "scheduled": SURFACE,   # t_83fe8bf2: a worker's parked handback -> the owner's own turn, no child
+    "schedule_elapsed": SURFACE,   # t_a3fdba7e: a timed wake on a non-spawnable card -> the owner's own turn
 }
 
 
