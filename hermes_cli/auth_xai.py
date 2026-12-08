@@ -106,10 +106,11 @@ def _xai_oauth_state_has_usable_tokens(state: Optional[Dict[str, Any]]) -> bool:
 def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
     from hermes_cli.auth import _load_global_auth_store
     state = _xai_oauth_state_from_store(_load_auth_store_maybe_locked(_lock))
+    from_global_root = False
     if not _xai_oauth_state_has_usable_tokens(state):
         global_state = _xai_oauth_state_from_store(_load_global_auth_store())
         if _xai_oauth_state_has_usable_tokens(global_state):
-            state = global_state
+            state, from_global_root = global_state, True
     if not state:
         raise _xai_err(
             "No xAI OAuth credentials stored. Select xAI Grok OAuth (SuperGrok / Premium+) in `hermes model`.",
@@ -129,6 +130,8 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
         "tokens": tokens, "last_refresh": state.get("last_refresh"),
         "discovery": state.get("discovery") or {}, "redirect_uri": state.get("redirect_uri"),
         _XAI_MIRROR_MARK: mirrored,
+        # A refresh of a grant read from root must rotate it in root, even when the profile has its own slot.
+        "from_global_root": from_global_root,
     }
 
 
@@ -162,7 +165,7 @@ def _write_through_xai_oauth_to_global_root(state: Dict[str, Any]) -> None:
 def _save_xai_oauth_tokens(
     tokens: Dict[str, Any], *, discovery: Optional[Dict[str, Any]] = None, redirect_uri: str = "",
     last_refresh: Optional[str] = None, auth_mode: str = "oauth_device_code",
-    set_active: bool = True,
+    set_active: bool = True, to_global_root: bool = False,
 ) -> None:
     """Persist xAI OAuth tokens; *set_active* also promotes ``xai-oauth`` to ``active_provider``.
 
@@ -178,6 +181,11 @@ def _save_xai_oauth_tokens(
         # must write the rotated chain back to root or root keeps a revoked refresh token. Decide by
         # where the grant was resolved FROM (key presence lies: _store_provider_state creates it).
         state, source_path = _load_provider_state_with_source(auth_store, "xai-oauth")
+        global_root = _global_auth_file_path()
+        if to_global_root and global_root is not None:
+            # The grant came from root past an unusable profile slot (an expired role mirror): rotate root's state.
+            from hermes_cli.auth import _load_global_auth_store, _provider_state_in
+            state, source_path = _provider_state_in(_load_global_auth_store(), "xai-oauth"), global_root
         state = state if state is not None else {}
         state.update(tokens=tokens, last_refresh=last_refresh, auth_mode=auth_mode)
         if discovery:
@@ -187,7 +195,6 @@ def _save_xai_oauth_tokens(
         # Persisting good tokens resolves any prior refresh/login failure; a stale revoked-token
         # error left behind after a successful re-login looks like a live outage (fork #326).
         state.pop("last_auth_error", None)
-        global_root = _global_auth_file_path()
         if source_path is not None and global_root is not None and _same_path(source_path, global_root):
             # Root-only write-back: a profile copy would shadow root and disable write-through.
             _write_through_xai_oauth_to_global_root(state)
@@ -390,7 +397,8 @@ def refresh_xai_oauth_pure(
 
 
 def _refresh_xai_oauth_tokens(
-    tokens: Dict[str, Any], *, token_endpoint: str, redirect_uri: str = "", timeout_seconds: float
+    tokens: Dict[str, Any], *, token_endpoint: str, redirect_uri: str = "", timeout_seconds: float,
+    to_global_root: bool = False,
 ) -> Dict[str, Any]:
     # Keep the stored auth_mode (legacy logins may carry ``oauth_pkce``): refresh must not relabel it.
     from hermes_cli.auth import _load_auth_store, _load_provider_state, refresh_xai_oauth_pure
@@ -416,6 +424,7 @@ def _refresh_xai_oauth_tokens(
     _save_xai_oauth_tokens(
         updated_tokens, discovery={"token_endpoint": token_endpoint}, redirect_uri=redirect_uri,
         last_refresh=refreshed["last_refresh"], auth_mode=auth_mode, set_active=False,
+        to_global_root=to_global_root,
     )
     return updated_tokens
 
@@ -492,7 +501,7 @@ def resolve_xai_oauth_runtime_credentials(
                 try:
                     tokens = _refresh_xai_oauth_tokens(
                         tokens, token_endpoint=token_endpoint, redirect_uri=_clean(data.get("redirect_uri")),
-                        timeout_seconds=refresh_timeout_seconds,
+                        timeout_seconds=refresh_timeout_seconds, to_global_root=bool(data.get("from_global_root")),
                     )
                 except AuthError as exc:
                     if _is_terminal_xai_oauth_refresh_error(exc):

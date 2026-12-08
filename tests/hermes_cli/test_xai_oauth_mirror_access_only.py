@@ -130,3 +130,38 @@ def test_expired_mirror_pool_row_alone_reports_mirror_expired(home):
     with pytest.raises(AuthError) as e:
         resolve_xai_oauth_runtime_credentials()
     assert e.value.code == "xai_mirror_access_expired" and posts == []
+
+
+def test_root_grant_reached_past_an_expired_profile_mirror_rotates_in_root(tmp_path, monkeypatch):
+    """Prism a92c9cbcdcfa: a profile whose own mirror expired falls back to root's grant; refreshing that grant must
+    write the rotated pair back to ROOT, not over the profile's mirror (root would keep a spent refresh token)."""
+    from hermes_cli import auth
+
+    profile_path = tmp_path / "profiles" / "work" / "auth.json"
+    root_path = tmp_path / "root" / "auth.json"
+    monkeypatch.setattr(auth, "_auth_file_path", lambda: profile_path)
+    monkeypatch.setattr(auth, "_global_auth_file_path", lambda: root_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "not-the-root"))
+    profile_path.parent.mkdir(parents=True)
+    root_path.parent.mkdir(parents=True)
+    endpoint = {"token_endpoint": "https://auth.x.ai/oauth2/token"}
+    profile_path.write_text(json.dumps({"version": 1, "providers": {"xai-oauth": {
+        "auth_mode": "oauth_device_code", "mirror_from_role": True, "discovery": endpoint,
+        "tokens": {"access_token": _jwt(-30), "refresh_token": ""}}}}))
+    root_path.write_text(json.dumps({"version": 1, "providers": {"xai-oauth": {
+        "auth_mode": "oauth_device_code", "discovery": endpoint,
+        "tokens": {"access_token": _jwt(3600), "refresh_token": "root-rt-1"}}}}))
+    new_access = _jwt(7200)
+    spent = []
+
+    def _pure(access_token, refresh_token, **kw):
+        spent.append(refresh_token)
+        return {"access_token": new_access, "refresh_token": "root-rt-2", "last_refresh": "2026-12-08T00:00:00Z"}
+
+    monkeypatch.setattr(auth, "refresh_xai_oauth_pure", _pure)
+    assert resolve_xai_oauth_runtime_credentials(force_refresh=True)["api_key"] == new_access
+    assert spent == ["root-rt-1"]
+    root = json.loads(root_path.read_text())["providers"]["xai-oauth"]["tokens"]
+    assert (root["access_token"], root["refresh_token"]) == (new_access, "root-rt-2")
+    prof = json.loads(profile_path.read_text())["providers"]["xai-oauth"]
+    assert prof["tokens"]["refresh_token"] == "" and prof["mirror_from_role"] is True

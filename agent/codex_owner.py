@@ -383,9 +383,11 @@ def refresh(pool, entry, force):
         if not (current.refresh_token or "").strip():
             # Nothing to spend, so nothing to fence: a receipt keyed on the empty token would quarantine EVERY
             # refresh-less row of this owner for good (role-mirror hosts keep access-only rows; hermes-home
-            # t_998ff11a). refresh_codex_oauth_pure would refuse before any POST anyway.
-            raise _error("Codex credential has no refresh token; authenticate at its owner.",
-                         "codex_auth_missing_refresh_token")
+            # t_998ff11a). refresh_codex_oauth_pure would refuse before any POST anyway. Only the singleton row keeps
+            # codex_auth_missing_refresh_token (the #68004 CLI-import recovery); a pool row's verdict must not send the
+            # resolver to the raw pool fallback, which would hand out a row the owner just fenced.
+            code = "codex_auth_missing_refresh_token" if current.source == "device_code" else "codex_access_only_expired"
+            raise _error("Codex credential has no refresh token; authenticate at its owner.", code)
         receipt = _reserve(pool._auth_owner, current)  # durable BEFORE any POST
         try:
             refreshed = auth.refresh_codex_oauth_pure(
