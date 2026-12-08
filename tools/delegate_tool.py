@@ -63,6 +63,7 @@ import copy
 import enum
 import functools
 import json
+import math
 import os
 import re
 import threading
@@ -684,6 +685,13 @@ def _get_child_max_wall_seconds(child_timeout: Optional[float]) -> Optional[floa
         )
         return default
     if parsed == 0:
+        return default
+    if not math.isfinite(parsed):
+        logger.warning(
+            "delegation.child_max_wall_seconds=%r is not finite; using %sx child_timeout",
+            val,
+            DEFAULT_CHILD_MAX_WALL_MULTIPLIER,
+        )
         return default
     return max(floor, parsed)
 
@@ -1811,6 +1819,7 @@ def _start_late_completion(
         try:
             # Lease, registry and parent link go at the stop decision (#1535);
             # they hold no transcript data. Persistence teardown is below.
+            handles_released[0] = True
             _release_child_handles(
                 child, parent_agent, subagent_id, child_pool, leased_cred_id
             )
@@ -1900,6 +1909,8 @@ def _start_late_completion(
             # that is already entered.
             live.add_done_callback(lambda f: exit_ctx.copy().run(_settle, f))
 
+    handles_released = [False]  # set by _late_body once it releases the handles
+
     def _late() -> None:
         # Always publish: a joining unit waits on handle.done.
         try:
@@ -1907,28 +1918,43 @@ def _start_late_completion(
         except BaseException as exc:
             if handle.done.is_set():
                 logger.warning("delegate_task late thread failed after publish", exc_info=True)
-                return
-            logger.error("delegate_task late thread failed before publish: %s", late_id, exc_info=True)
-            entry = {
-                "task_index": task_index,
-                "subagent_id": subagent_id,
-                "status": "error",
-                "summary": None,
-                "exit_reason": "error",
-                "after": TIMED_OUT_RUNNING,
-                "late_result_id": late_id,
-                "error": f"late-completion thread failed: {type(exc).__name__}: {exc}",
-            }
+            else:
+                logger.error("delegate_task late thread failed before publish: %s", late_id, exc_info=True)
+                entry = {
+                    "task_index": task_index,
+                    "subagent_id": subagent_id,
+                    "status": "error",
+                    "summary": None,
+                    "exit_reason": "error",
+                    "after": TIMED_OUT_RUNNING,
+                    "late_result_id": late_id,
+                    "error": f"late-completion thread failed: {type(exc).__name__}: {exc}",
+                }
+                try:
+                    _record_late_result(handle, entry, child=child, parent_agent=parent_agent)
+                except BaseException:
+                    logger.warning("late result record failed", exc_info=True)
+                handle.entry = entry
+                handle.done.set()
+                if not handle.absorbed:
+                    with _late_results_lock:
+                        _late_handles.pop(late_id, None)
+            # The runner handed this child to us: close steering, release its
+            # handles once, and end the run through the one door (idempotent).
             try:
-                _record_late_result(handle, entry, child=child, parent_agent=parent_agent)
+                if subagent_id:
+                    _close_subagent_steering(subagent_id, child)
+                if not handles_released[0]:
+                    handles_released[0] = True
+                    _release_child_handles(
+                        child, parent_agent, subagent_id, child_pool, leased_cred_id
+                    )
             except BaseException:
-                logger.warning("late result record failed", exc_info=True)
-            handle.entry = entry
-            handle.done.set()
-            if not handle.absorbed:
-                with _late_results_lock:
-                    _late_handles.pop(late_id, None)
-
+                logger.warning("late fallback handle release failed", exc_info=True)
+            try:
+                _teardown(child, "late_failed", owner=True)
+            except BaseException:
+                logger.warning("late fallback teardown failed", exc_info=True)
 
     # A bare Thread starts with an EMPTY context: run _late in a copy of the
     # spawning thread's context so profile-scoped state (the context-local
@@ -1963,10 +1989,17 @@ def _join_late_result(entry: Dict[str, Any]) -> Dict[str, Any]:
             "timed_out_running", entry.get("subagent_id"),
         )
         return entry
-    remaining = None
-    if handle.join_deadline is not None:
-        remaining = max(0.0, handle.join_deadline - time.monotonic())
-    published = handle.done.wait(remaining)
+    if handle.join_deadline is None:
+        published = handle.done.wait()
+    else:
+        # In chunks: Event.wait raises OverflowError above threading.TIMEOUT_MAX.
+        published = handle.done.is_set()
+        while not published:
+            remaining = handle.join_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            published = handle.done.wait(min(remaining, threading.TIMEOUT_MAX))
+        published = published or handle.done.is_set()
     with _late_results_lock:
         _late_handles.pop(handle.late_result_id, None)
     if not published:
