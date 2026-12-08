@@ -3661,11 +3661,14 @@ def _durable_intent_expected(cfg: Dict[str, Any]) -> bool:
     return source_name != "tui" and bool(platform)
 
 
-def _background_not_started(dispatch: Dict[str, Any], goals: List[str], children=()) -> str:
+def _background_not_started(dispatch: Dict[str, Any], goals: List[str], children=(), *,
+                            foreground_ok: bool = False) -> str:
     """The tool result for a background delegation that was REFUSED: nothing ran, nothing will.
 
     Built children (a refusal after construction) are closed unrun. The parent's turn returns now;
-    it never joins the work synchronously in place of the refused background unit."""
+    it never joins the work synchronously in place of the refused background unit. ``foreground_ok``: the caller can
+    rerun it in this turn with background=false, which the model dispatch honours only on a call carrying a sign_grant
+    (``_model_background_value``); any other caller is not told to (t_cf8d3646)."""
     for _c in children:
         with _quiet("background refusal: child close failed", exc_info=True):
             _teardown(_c, "background_rejected")
@@ -3681,8 +3684,9 @@ def _background_not_started(dispatch: Dict[str, Any], goals: List[str], children
         "goals": goals,
         "error": dispatch.get("error") or "background delegation was not admitted",
         "note": (
-            "No subagent was started and none will run for this call. Retry later, pass "
-            "background=false to run it in this turn, or do the work yourself."
+            "No subagent was started and none will run for this call. Retry later, "
+            + ("pass background=false to run it in this turn, " if foreground_ok else "")
+            + "or do the work yourself."
         ),
     }, ensure_ascii=False)
 
@@ -4460,7 +4464,10 @@ def _delegate_task_impl(
             _refusal = preflight_admission(
                 max_async_children=_get_max_async_children(), durable=_durable_intent_expected(cfg))
             if _refusal is not None:
-                return _background_not_started(_refusal, [t["goal"] for t in task_list])
+                from tools.delegate_tool_sign_grant import carries_sign_grant
+
+                return _background_not_started(_refusal, [t["goal"] for t in task_list],
+                                               foreground_ok=carries_sign_grant({"tasks": task_list}))
 
     overall_start = time.monotonic()
     results = []
@@ -5581,9 +5588,10 @@ def _parent_receives_later_result(parent_agent=None) -> bool:
     bound), a TUI prompt turn (UI session id bound) or the interactive CLI (agent platform ``cli``), each with async
     delivery not declared off and not a finite -Q/--oneshot chat. An unbound async-delivery flag means "unknown", not
     "has a consumer": ACP and any other surface answer False and keep the foreground (t_34bddd1c round 1). A one-turn
-    side agent (CLI/TUI /bg) answers False: it ends before a later result could reach it. Any read error answers
-    False."""
-    if getattr(parent_agent, "side_agent", False) is True:
+    side agent (CLI/TUI /bg) answers False: it ends before a later result could reach it. So does a gateway
+    ``/background`` task agent (``background_task_agent``): it is one turn whose reply is its own message, and a later
+    result would arrive as a new turn of the main chat instead (t_cf8d3646). Any read error answers False."""
+    if getattr(parent_agent, "side_agent", False) is True or getattr(parent_agent, "background_task_agent", False) is True:
         return False
     try:
         from gateway.session_context import async_delivery_supported, get_session_env

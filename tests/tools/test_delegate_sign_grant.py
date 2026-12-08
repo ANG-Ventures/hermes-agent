@@ -328,6 +328,7 @@ def _session_ctx():
     for var in sc._VAR_MAP.values():
         var.set(sc._UNSET)
     sc._SESSION_ASYNC_DELIVERY.set(sc._UNSET)
+    sc._SESSION_DELEGATION_ASYNC.set(True)  # 757's flag: a direct declare_stateless_for_delegation() must not leak
 
 
 def _dispatched_background(board, calls, depth=0):

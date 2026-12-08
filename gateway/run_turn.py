@@ -3019,6 +3019,9 @@ class GatewayTurnMixin:
                     # See #60955.
                     fallback_model=self._refresh_fallback_model(),
                 )
+                # One turn, replied to as its own message: a defaulted delegate_task keeps its result in this reply
+                # instead of a later main-chat turn (tools.delegate_tool._parent_receives_later_result, t_cf8d3646).
+                agent.background_task_agent = True
                 try:
                     return agent.run_conversation(user_message=enriched_prompt, task_id=task_id)
                 finally:

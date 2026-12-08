@@ -38,6 +38,7 @@ def _clean_queue_and_context(monkeypatch):
     for var in sc._VAR_MAP.values():
         var.set(sc._UNSET)
     sc._SESSION_ASYNC_DELIVERY.set(sc._UNSET)
+    sc._SESSION_DELEGATION_ASYNC.set(True)  # 757's flag: a direct declare_stateless_for_delegation() must not leak
     os.environ.pop("HERMES_SESSION_ID", None)
     _drain_all()
 
@@ -435,3 +436,33 @@ def test_a_granted_call_with_background_omitted_in_a_side_agent_stays_in_the_for
         set_session_vars(session_key="k", session_id="s", source="tui", ui_session_id="ui-1", cron_session="")
     assert _model_background_value({"tasks": [_task(board)]}, parent) is False
     assert _model_background_value({"tasks": [_task(board)], "background": True}, parent) is True
+
+
+def test_a_gateway_background_task_agent_keeps_a_defaulted_granted_call_in_the_foreground(board):
+    """t_cf8d3646 S4: a gateway /background task agent has the chat's platform bound but is one turn replied to as its
+    own message; a later completion would land as a new main-chat turn. Omitted `background` keeps the foreground; an
+    explicit value still wins."""
+    from tools.delegate_tool import _model_background_value
+
+    parent = _parent()
+    parent.platform = "discord"
+    set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s", async_delivery=True)
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is True  # the main chat agent: background
+    parent.background_task_agent = True
+    assert _model_background_value({"tasks": [_task(board)]}, parent) is False
+    assert _model_background_value({"tasks": [_task(board)], "background": True}, parent) is True
+
+
+def test_a_direct_delegation_stateless_declaration_is_declared_here():
+    """Hygiene (t_cf8d3646): set #757's delegation-async flag off WITHOUT the adapter's reset. The next test fails if
+    this module's fixture does not restore it."""
+    from gateway.session_context import declare_stateless_for_delegation, delegation_async_supported
+
+    declare_stateless_for_delegation()
+    assert delegation_async_supported() is False
+
+
+def test_the_delegation_stateless_declaration_does_not_leak_into_the_next_test():
+    from gateway.session_context import delegation_async_supported
+
+    assert delegation_async_supported() is True
