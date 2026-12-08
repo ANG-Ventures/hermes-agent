@@ -350,3 +350,11 @@ def test_scrubber_catches_quoted_json_value_on_next_line():
 def test_scrubber_quoted_passphrase_after_quoted_op_ref_is_caught():
     text = 'The password is stored at "op://Example/studio/sudo" and "blue orchid" is its current value.'
     assert "nl_credential_quoted" in scrub.scan(text)
+
+
+# A hit of main's label pattern is unchanged by the widened one (operator, t_c704bd3b): an unquoted
+# value on the line after its label (YAML block style) was caught on main and still is.
+def test_scrubber_main_label_hits_are_kept():
+    for f in ("password:\n  " + "a1B2" * 6, "api_key =\n" + "Zx9_" * 6):
+        assert "labeled_secret_assignment" in scrub.scan(f), f"lost a main hit on: {f!r}"
+

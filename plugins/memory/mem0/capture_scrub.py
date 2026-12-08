@@ -45,13 +45,15 @@ _SECRET_PATTERNS = [
     (re.compile(r"\bBearer\s+[A-Za-z0-9._-]{20,}\b"), "bearer_token"),
     # Common connection strings with an inline password
     (re.compile(r"\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^\s:@/]+:[^\s:@/]+@"), "conn_string_with_password"),
-    # AWS secret-access-key-shaped assignment (40 char base64) next to a secret-y label.
-    # The label may end an underscore-joined name (MEM0_ADMIN_API_KEY=, "admin_api_key": in a
-    # JSON dump) and may be followed by a closing quote: the mem0 admin key has no vendor prefix,
-    # so its label is the only thing that flags it (Prism 774d138fee4a, t_c704bd3b).
-    # Horizontal whitespace only around the separator: a `KEY=` with no value must not take the
-    # next .env line as its value (Prism ec42bc4c719b). A quoted JSON key may still reach a QUOTED
-    # value across lines (pretty-printed mem0.json), so that form allows any whitespace.
+    # AWS secret-access-key-shaped assignment (40 char base64) next to a secret-y label
+    (re.compile(r"(?i)\b(?:secret|token|passwd|password|api[_-]?key)\b\s*[:=]\s*['\"]?[A-Za-z0-9/+=_-]{20,}"), "labeled_secret_assignment"),
+    # The same, for a label that ends an underscore-joined name (MEM0_ADMIN_API_KEY=, "admin_api_key":
+    # in a JSON dump) or is followed by a closing quote: the mem0 admin key has no vendor prefix, so
+    # its label is the only thing that flags it (Prism 774d138fee4a, t_c704bd3b). Kept as a second
+    # pattern so every hit of the one above is unchanged. Horizontal whitespace only around the
+    # separator here: with scan() deleting op:// refs, `X_API_KEY=op://...` leaves `X_API_KEY=` and
+    # must not take the next .env line as its value (Prism ec42bc4c719b). A quoted JSON key may
+    # reach a QUOTED value across lines (pretty-printed mem0.json).
     (re.compile(r"(?i)(?<![A-Za-z0-9])(?:secret|token|passwd|password|api[_-]?key)\b"
                 r"(?:['\"]?[ \t]*[:=][ \t]*['\"]?|['\"]\s*:\s*['\"])[A-Za-z0-9/+=_-]{20,}"), "labeled_secret_assignment"),
 ]
