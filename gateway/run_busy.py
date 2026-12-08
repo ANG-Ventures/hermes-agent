@@ -142,7 +142,12 @@ def digest_released_wakes(events: List[Any]) -> List[Any]:
     item (a goal continuation) and a wake that absorbed a person's input keep their own turn."""
     foldable = [e for e in events if getattr(e, "internal", False) and not _is_plugin_wake(e)
                 and not getattr(e, "_absorbed_person_input", False)]
-    if len(foldable) < 2:
+    # Prism d78990f79b5a: only a destination with 2+ wakes saves a turn; a lone wake keeps its full text.
+    per_binding: Dict[tuple, int] = {}
+    for e in foldable:
+        per_binding[_wake_binding(e)] = per_binding.get(_wake_binding(e), 0) + 1
+    foldable = [e for e in foldable if per_binding[_wake_binding(e)] >= 2]
+    if not foldable:
         return list(events)
     out: List[Any] = []
     digests: Dict[tuple, Any] = {}
@@ -1147,18 +1152,25 @@ class GatewayBusySessionMixin:
                     if queue_mgmt.is_person_item(self, item) == person)
         return depth, (self._BUSY_QUEUE_MAX_PENDING if person else self._BUSY_QUEUE_MAX_SYSTEM)
 
-    def _wake_digest(self, session_key: str, adapter: Any, event: MessageEvent) -> Optional[MessageEvent]:
+    def _wake_digest(self, session_key: str, adapter: Any, event: MessageEvent,
+                     card: Optional[str] = None) -> Optional[MessageEvent]:
         """The queued digest for *event*'s destination binding (Prism 77c8e2481627: a digest is one turn
-        under ONE binding, so wakes pinned to different sessions/topics never share one)."""
+        under ONE binding, so wakes pinned to different sessions/topics never share one). With *card*,
+        a deadman page matches the digest naming that card under ANY binding of this session: its text
+        is dropped, never combined (Prism 7011d7f92e51: the control page carries no pinned binding)."""
         from gateway import queue_mgmt
         binding = _wake_binding(event)
+        any_binding = card is not None and _is_deadman_wake(event)
         return next((e for e in queue_mgmt.active_items(self, session_key, adapter)
-                     if getattr(e, "_wake_digest", None) is not None and e._wake_digest["binding"] == binding
+                     if getattr(e, "_wake_digest", None) is not None
+                     and (e._wake_digest["binding"] == binding
+                          or (any_binding and card in e._wake_digest["cards"]))
+                     and (card is None or any_binding or card in e._wake_digest["cards"])
                      and not getattr(e, "_absorbed_person_input", False)), None)   # never rewrite a person's text
 
     def _fold_card_into_digest_line(self, session_key: str, event: MessageEvent, adapter: Any, card: str) -> bool:
         """A wake for a card already named in the queued digest updates that card's line in place."""
-        digest = self._wake_digest(session_key, adapter, event)
+        digest = self._wake_digest(session_key, adapter, event, card)
         if digest is None or card not in digest._wake_digest["cards"]:
             return False
         line = digest._wake_digest["cards"][card]

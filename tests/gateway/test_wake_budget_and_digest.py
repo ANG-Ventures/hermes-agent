@@ -292,3 +292,43 @@ async def test_superseded_read_reaches_logs_whole_in_bounded_parts(monkeypatch):
                                        "state moved", read)
     assert len(posted) == 2 and all(len(p) < 1800 for p in posted)
     assert "- finding: CI failed" in posted[1] and "part 2/2" in posted[1]
+
+
+# --- Prism round 2 on #745 --------------------------------------------------------------------------------------
+
+
+def test_release_keeps_a_lone_wake_per_destination_whole():
+    """Prism d78990f79b5a: two wakes for two destinations save no turn; neither becomes a digest."""
+    from gateway.run_busy import digest_released_wakes
+    src = SessionSource(platform=Platform.DISCORD, chat_id="c", user_id="u", chat_type="group")
+    a = MessageEvent(text="line 1\nline 2", source=src, internal=True, wake_kind=KANBAN,
+                     metadata={"card_id": "t_0000000a", "gateway_session_id": "sess-A"})
+    b = MessageEvent(text="other", source=src, internal=True, wake_kind=KANBAN,
+                     metadata={"card_id": "t_0000000b", "gateway_session_id": "sess-B"})
+    assert digest_released_wakes([a, b]) == [a, b]
+    c = MessageEvent(text="third", source=src, internal=True, wake_kind=KANBAN,
+                     metadata={"card_id": "t_0000000c", "gateway_session_id": "sess-A"})
+    out = digest_released_wakes([a, b, c])
+    assert len(out) == 2 and out[0].text.startswith("[wake digest] 2 more cards") and out[1] is b
+
+
+@pytest.mark.asyncio
+async def test_unpinned_deadman_page_finds_its_card_in_a_pinned_digest(tmp_path, monkeypatch):
+    """Prism 7011d7f92e51: the control page has no gateway_session_* binding; the owner wake in the digest has."""
+    home = _fake_fleet_root(tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        runner._BUSY_QUEUE_MAX_SYSTEM = 1
+        await _kanban(adapter, source, "t_00000001", "handback", "[kanban] t_00000001")
+        await deliver_wake(adapter, text="[kanban] t_00000009 owner wake", source=source, wake_kind=KANBAN,
+                           metadata={**wake_meta(sub="review", card_id="t_00000009"),
+                                     "gateway_session_key": key, "gateway_session_id": "sess-1"})
+        await _deadman(adapter, source, "t_00000009")
+        digests = [e for e in _queued(runner, adapter, key) if e.text.startswith("[wake digest]")]
+        assert len(digests) == 1 and "review deadman" in digests[0].text
+        assert len(_inbox_calls(home)) == 1
+    finally:
+        release.set()
+        await adapter.disconnect()
