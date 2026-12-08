@@ -75,12 +75,11 @@ def test_without_psutil_falls_back_to_the_list_output(monkeypatch):
 
 @pytest.mark.platforms("any")
 def test_listing_survives_a_concurrent_scan_with_other_attrs(monkeypatch):
-    """Control for Prism 34dc87963f5c. psutil caches Process objects across ``process_iter`` calls
-    and each iterator rewrites ``.info`` with its own attrs, so a scan for ``["name", "cmdline"]``
-    (hermes_cli/browser_connect.py) could in principle swap ``.info`` between this listing's
-    assignment and its ``info["pid"]`` read. The table is narrowed to this process so both iterators
-    hit the same cached object on every step. It has not gone red: 0 KeyError in 61,824 calls
-    (CPython 3.14.7) and 79,822 calls against 4 overlapping threads (free-threaded 3.14.8)."""
+    """Prism 34dc87963f5c. psutil caches Process objects across ``process_iter`` calls and each
+    iterator with ``attrs`` rewrites ``.info``, so a concurrent scan for ``["name", "cmdline"]``
+    (hermes_cli/browser_connect.py) swapped ``.info`` under the listing: ``KeyError: 'pid'`` on
+    hosted Windows (job 147391744098). It never went red on Linux (0 in 61,824 calls, CPython
+    3.14.7). The table is narrowed to this process so both iterators hit one cached object."""
     psutil = pytest.importorskip("psutil")
     monkeypatch.setattr(gw, "_windows_process_listing", _no_spawn)
     monkeypatch.setattr(psutil, "pids", lambda: [os.getpid()])
@@ -94,7 +93,7 @@ def test_listing_survives_a_concurrent_scan_with_other_attrs(monkeypatch):
     thread = threading.Thread(target=other_scan, daemon=True)
     thread.start()
     try:
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             assert [pid for pid, _cmd in gw._windows_process_commands()] == [os.getpid()]
     finally:

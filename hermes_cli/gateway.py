@@ -710,11 +710,16 @@ def _windows_process_commands() -> list[tuple[int, str]] | None:
         listing = _windows_process_listing()
         return None if listing is None else list(_iter_windows_list_processes(listing))
     rows: list[tuple[int, str]] = []
-    # An AccessDenied cmdline (elevated or other-user process) comes back as None, the same
-    # empty CommandLine the CIM listing reports for it.
-    for proc in psutil.process_iter(["pid", "cmdline"]):
-        cmdline = proc.info.get("cmdline")
-        rows.append((proc.info["pid"], subprocess.list2cmdline(cmdline) if cmdline else ""))
+    # No ``attrs``/``.info``: psutil caches Process objects across iterators, and a concurrent
+    # ``process_iter`` with other attrs (browser_connect's profile scan) rewrites ``.info`` under
+    # this loop -> KeyError 'pid', reproduced on hosted Windows (Prism 34dc87963f5c, t_af5129b8).
+    # A process that exits or denies its cmdline (elevated, other user) has no command to match.
+    for proc in psutil.process_iter():
+        try:
+            cmdline = proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        rows.append((proc.pid, subprocess.list2cmdline(cmdline) if cmdline else ""))
     return rows
 
 
