@@ -47,3 +47,20 @@ def test_model_switch_is_not_a_reasoning_change(live, monkeypatch):
     server._mirror_slash_side_effects("sid-eff", session, "/m opus")
     assert calls == ["opus"]
     assert session["agent"].reasoning_config == {"enabled": True, "effort": "medium"}
+
+
+# Red if: the mirror stops following the CLI's scope-flag rule (independent read on #760).
+@pytest.mark.parametrize("command, writes_expected", [
+    ("/reasoning high --session", []), ("/reasoning HIGH --GLOBAL", [("agent.reasoning_effort", "high")]),
+])
+def test_scope_flags_match_the_cli(live, command, writes_expected):
+    session, writes = live
+    assert server._mirror_slash_side_effects("sid-eff", session, command) == ""
+    assert session["agent"].reasoning_config == {"enabled": True, "effort": "high"}
+    assert writes == writes_expected
+
+
+def test_unknown_value_is_reported_once_by_the_worker_not_again_here(live):
+    session, _ = live
+    assert server._mirror_slash_side_effects("sid-eff", session, "/reasoning foo") == ""
+    assert session["agent"].reasoning_config == {"enabled": True, "effort": "medium"}

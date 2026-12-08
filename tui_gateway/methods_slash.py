@@ -333,15 +333,20 @@ def _mirror_reasoning(sid: str, session: dict, agent, arg: str) -> str:
     """``/reasoning <level> [--global]`` (and ``/m <effort>``, rewritten above) through slash.exec: apply it
     to the live session with the same setter ``config.set reasoning`` uses. Without this the slash worker
     answered "reasoning set" while the live agent kept its old effort (Prism P1 on #746)."""
-    words = (arg or "").split()
+    # Same scope-flag rule as the CLI's ``_split_scope_flags`` (the slash worker runs that one): lowercase,
+    # ``--global`` persists, ``--session`` is an explicit no-op. Missing it made ``/reasoning high --session``
+    # look unknown here while the worker reported it applied.
+    words = (arg or "").strip().lower().split()
     is_global = "--global" in words
-    value = " ".join(w for w in words if w != "--global")
+    value = " ".join(w for w in words if w not in ("--global", "--session"))
     if not value:
         return ""
     params = {"session_id": sid, "scope": "global" if is_global else ""}
     reply = _set_reasoning(None, params, "reasoning", value, session) or {}
     error = reply.get("error") if isinstance(reply, dict) else None
-    return f"reasoning not applied to the live session: {error.get('message', error)}" if error else ""
+    if not error or error.get("code") == 4002:  # 4002 = unknown value: the worker already said so, once
+        return ""
+    return f"reasoning not applied to the live session: {error.get('message', error)}"
 
 
 _SLASH_MIRRORS = {
