@@ -1829,11 +1829,14 @@
     ],
     "paths": [
       "hermes_constants.py",
+      "hermes_constants_*.py",
       "gateway/run_inbound.py",
+      "gateway/run_inbound_*.py",
       "cli.py",
       "tui_gateway/methods_tools.py",
       "tui_gateway/methods_slash.py",
-      "tui_gateway/server.py"
+      "tui_gateway/server.py",
+      "tui_gateway/server_*.py"
     ],
     "why": "Ace types /m high meaning /r high (2026-12-07). A bare effort word or synonym (med, mid, min, x-high) as the whole /model argument is rewritten to /reasoning <level> at the gateway's shared entry, CLI process_command and TUI slash.exec + live mirror. Real model ids are never captured.",
     "lifecycle": "fork-only",

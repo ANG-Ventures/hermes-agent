@@ -1025,7 +1025,7 @@ class GatewayInboundMixin:
         Runs once at the shared entry, so the idle path, the busy path and Discord interaction
         passthrough all see the rewritten command.
         """
-        if not event.is_command():
+        if not event.get_command():
             return
         from hermes_constants import rewrite_model_effort_command
         rewritten = rewrite_model_effort_command(event.text or "")
