@@ -280,3 +280,114 @@ def test_expand_query_raw_match_snippet_does_not_show_a_key_body(engine):
     row = {"store_id": 1, "role": "tool", "content": content, "snippet": "deploy >>>ghp<<<_" + _BODY + " done"}
     _block, matches = lcm_tools._collect_raw_match_context_block(engine, [row], 10_000, query="ghp")
     assert matches and _BODY not in json.dumps(matches), matches
+
+
+# --- operator send-back on #773 (outside read deleg_fe1e1031): cuts left that ran before the mask -----------------
+
+def _longest_body_run(text: str, body: str = _MIXED_BODY) -> int:
+    return max((n for n in range(1, len(body) + 1) for i in range(len(body) - n + 1) if body[i:i + n] in text),
+               default=0)
+
+
+def test_grep_externalized_snippet_does_not_show_a_key_body(tmp_path):
+    """The read's payload: the snippet window (match - 120) starts 4 chars into the key, so it began with the body."""
+    from plugins.context_engine.lcm.externalize import maybe_externalize_tool_output
+    eng = LCMEngine(
+        config=LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True),
+        hermes_home=str(tmp_path),
+    )
+    eng._session_id = "s2"
+    try:
+        pre = "a" * 50 + " "
+        content = pre + _MIXED + " " + "b" * (120 + 4 - len(_MIXED) - 1) + "NEEDLEWORD" + " end"
+        assert content.index("NEEDLEWORD") - 120 == len(pre) + 4
+        assert maybe_externalize_tool_output(content, tool_call_id="call_x", session_id="s2", config=eng._config,
+                                             hermes_home=str(tmp_path), force=True)
+        out = eng.handle_tool_call("lcm_grep", {"query": "NEEDLEWORD", "content_scope": "externalized"})
+        results = [r for r in json.loads(out).get("results", []) if r.get("type") == "externalized"]
+        assert results, out
+        assert _longest_body_run(out) <= 4, out  # at most the mask's tail
+    finally:
+        eng.shutdown()
+
+
+@pytest.mark.parametrize("max_content_chars", [105, 110, 114, 120, 125, 135, 140])
+def test_load_session_truncation_does_not_return_a_key_fragment(engine, max_content_chars):
+    """The read's case: 114 chars returned ``ghp_`` + 9 body chars raw (the pattern needs 10)."""
+    _seed_raw(engine, "sA", [("tool", "x" * 100 + " " + _MIXED + " tail")])
+    data = json.loads(engine.handle_tool_call(
+        "lcm_load_session", {"session_id": "sA", "max_content_chars": max_content_chars}))
+    msg = data["messages"][0]
+    assert _longest_body_run(msg["content"]) <= 4, msg["content"]
+    # source chars: the cut stops before the key or takes it whole; the budget counts the masked view
+    if msg["content_truncated"]:
+        assert msg["next_content_offset"] == msg["content_returned_chars"] in (101, 101 + len(_MIXED))
+    else:
+        assert msg["content_returned_chars"] == msg["content_chars"] and msg["next_content_offset"] == 0
+
+
+def test_load_session_row_without_a_key_is_cut_as_before(engine):
+    _seed_raw(engine, "sA", [("tool", "x" * 300)])
+    msg = json.loads(engine.handle_tool_call(
+        "lcm_load_session", {"session_id": "sA", "max_content_chars": 114}))["messages"][0]
+    assert msg["content"] == "x" * 114 and msg["next_content_offset"] == 114
+
+
+def test_summary_node_budget_cut_does_not_return_a_key_fragment(engine):
+    import time
+    from plugins.context_engine.lcm.dag import SummaryNode
+    (sid,) = _seed_raw(engine, "s2", [("tool", "p")])
+    lead = " ".join(f"w{i}" for i in range(80))
+    node = SummaryNode(session_id="s2", depth=0, summary=lead + " " + _MIXED + " closing words", token_count=200,
+                       source_ids=[sid], source_type="messages", created_at=time.time())
+    nid = engine._dag.add_node(node)
+    for max_tokens in range(40, 160, 2):
+        out = engine.handle_tool_call("lcm_expand", {"node_id": nid, "max_tokens": max_tokens})
+        assert _longest_body_run(out) <= 4, (max_tokens, out)
+
+
+@pytest.mark.parametrize("cut", range(284, 306, 3))
+def test_summary_and_semantic_snippets_are_cut_after_masking(cut):
+    """retrieval_core._shape_summary_hit and every node.summary[:N] snippet: a key straddling N."""
+    from types import SimpleNamespace
+    from plugins.context_engine.lcm.retrieval_core import _shape_summary_hit
+    from plugins.context_engine.lcm.secret_mask import masked_head
+    summary = "s" * (cut - 6) + " " + _MIXED + " tail"
+    assert _longest_body_run(masked_head(summary, 300)) <= 4
+    node = SimpleNamespace(depth=0, node_id=1, session_id="s", summary=summary, token_count=1, expand_hint="",
+                           earliest_at=0, latest_at=0, created_at=0, search_rank=0, search_directness=0)
+    assert _longest_body_run(_shape_summary_hit(node)["snippet"]) <= 4
+    assert masked_head("plain " * 100, 300) == ("plain " * 100)[:300]
+
+
+@pytest.mark.parametrize("start", [95, 101, 105, 110])
+def test_recall_content_window_is_cut_after_masking(start):
+    from plugins.context_engine.lcm import tools as lcm_tools
+    text = "x" * 100 + " " + _MIXED + " " + "y" * 400
+    win = lcm_tools._lcm_recall_content_window(text, match_start=start + 60, match_end=start + 60, char_cap=120)
+    assert _longest_body_run(win["content"]) <= 4, win
+    off, n = win["content_offset"], win["content_returned_chars"]
+    assert 0 <= off and off + n <= len(text) and win["content_truncated"]  # source coordinates
+
+
+def test_recall_delivered_snippet_is_cut_after_masking():
+    from types import SimpleNamespace
+    from plugins.context_engine.lcm import tools as lcm_tools
+    content = "x" * 100 + " " + _MIXED + " " + "y" * 400
+    eng = SimpleNamespace(_store=SimpleNamespace(get=lambda _sid: {"content": content}))
+    raw = content[:114]  # the recall prefix snippet, cut 9 chars into the key body
+    hit = {"kind": "message_excerpt", "store_id": 7, "content_offset": 0}
+    out = lcm_tools._masked_recall_snippet(eng, hit, raw, "xxx")
+    assert _longest_body_run(out) <= 4 and out.startswith("x" * 100), out
+    plain = "x" * 300
+    eng2 = SimpleNamespace(_store=SimpleNamespace(get=lambda _sid: {"content": plain + " more"}))
+    assert lcm_tools._masked_recall_snippet(eng2, hit, plain, "xxx") == plain
+
+
+def test_recent_section_cut_is_masked():
+    from plugins.context_engine.lcm import tools as lcm_tools
+    content = "z" * 3000 + " " + _MIXED + " " + "q" * (lcm_tools._LCM_RECENT_MAX_RESPONSE_CHARS * 2)
+    out = lcm_tools._bounded_recent_json({}, [{"kind": "rollup", "rollup_id": 1, "status": "ready", "content": content}])
+    assert _longest_body_run(out) <= 4
+    data = json.loads(out)
+    assert data["truncated"] and data["sections"][0]["content_truncated"]

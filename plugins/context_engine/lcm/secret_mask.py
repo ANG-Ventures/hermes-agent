@@ -207,3 +207,25 @@ def masked_page(
         if take < len(txt):
             break
     return MaskedPage(offset, end, "".join(out), spans)
+
+
+def masked_window(content: str, start: int, chars: int) -> MaskedPage | None:
+    """``chars`` chars of ``content`` from ``start``, keys masked before the cut; None when the row has nothing to mask.
+
+    The cut never lands inside a masked span (``masked_page``), so a window edge cannot leave a key fragment that is
+    too short for the dispatcher's patterns.
+    """
+    segments = masked_segments(content)
+    if segments is None:
+        return None
+    return masked_page(content, segments, start, lambda _view: chars)
+
+
+def masked_head(content: str, chars: int) -> str:
+    """``content[:chars]`` with keys masked before the cut. Masks only when the cut removes something."""
+    if chars <= 0:
+        return ""
+    if len(content) <= chars:
+        return content
+    page = masked_window(content, 0, chars)
+    return content[:chars] if page is None else page.text

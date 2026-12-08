@@ -8,10 +8,19 @@ Default is a DRY RUN: the store is opened read-only (mode=ro, query_only) and th
 key, a match or any message text.
 
 --apply rewrites only the matched spans, in place, in the columns content, search_content and tool_calls, and
-writes the changed store_ids (one per line) to --changed-ids. Each match is replaced by the redactor's non-reusable
+appends the changed store_ids (one per line) to --changed-ids after each committed batch, so a crash mid-run still
+leaves the list of every row already rewritten. Each match is replaced by the redactor's non-reusable
 label (``«redacted:ghp_…»``, agent.redact._mask_token_nonreusable) padded with ``*`` to the match's length, so source
 offsets and saved ``lcm:<id>:a-b`` references stay valid. An UPDATE of search_content fires the store's
 msg_fts_update trigger, so the full-text index follows. Stop the gateway (or take a backup) before --apply.
+
+--apply refuses while any other process has the store open (the gateway's LCM engine keeps its connection open for its
+whole life, so an open handle is how a running writer shows): it lists the pids holding the db, -wal or -shm file
+with ``lsof -t`` (or, without lsof, by reading /proc/*/fd), and refuses when that list is non-empty or when neither
+probe can run. --force skips the check.
+
+The dry run also counts summary_nodes.summary values and externalized payload files (--externalized-dir, default
+``lcm-large-outputs`` next to the store) that hold a key shape. Neither is rewritten, not even by --apply.
 
 What counts as a key shape: agent.redact's prefix patterns (_PREFIX_RE, the same definition the 56 count used), plus
 the same prefixes right after a JSON escape (``\\n``, ``\\t``, ``\\r``, ``\\"``, ``\\\\``, ``\\/``): in a JSON-encoded
@@ -26,7 +35,8 @@ free pages, and in older FTS5 index segments. To purge them, stop every reader, 
 ``INSERT INTO messages_fts(messages_fts) VALUES('optimize')`` and ``VACUUM`` (and check the -wal file is gone). Rotate
 any key that was stored either way; a scrub does not replace rotation.
 
-usage: lcm_scrub_stored_keys.py [--db PATH] [--since YYYY-MM-DD] [--apply --changed-ids FILE]
+usage: lcm_scrub_stored_keys.py [--db PATH] [--since YYYY-MM-DD] [--externalized-dir DIR]
+                                [--apply --changed-ids FILE [--force]]
 """
 from __future__ import annotations
 
@@ -34,7 +44,9 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -84,11 +96,78 @@ def scrub_text(text: str, rx: re.Pattern[str]) -> tuple[str, list[str]]:
     return rx.sub(repl, text), labels
 
 
+def open_holders(db: str) -> list[int] | None:
+    """Pids (other than ours) that have the store's db, -wal or -shm file open; None when no probe can tell."""
+    paths = [p for p in (db, db + "-wal", db + "-shm") if os.path.exists(p)]
+    me = os.getpid()
+    lsof = shutil.which("lsof")
+    if lsof:
+        try:
+            out = subprocess.run([lsof, "-t", "--", *paths], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            out = None
+        if out is not None and out.returncode in (0, 1):  # lsof exits 1 when no process has the files open
+            return sorted({int(x) for x in out.stdout.split() if x.isdigit()} - {me})
+    if os.path.isdir("/proc/self/fd"):
+        targets = {os.path.realpath(p) for p in paths}
+        pids: set[int] = set()
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit() or int(entry) == me:
+                continue
+            try:
+                fds = os.listdir(f"/proc/{entry}/fd")
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    if os.readlink(f"/proc/{entry}/fd/{fd}") in targets:
+                        pids.add(int(entry))
+                        break
+                except OSError:
+                    continue
+        return sorted(pids)
+    return None
+
+
+def count_unscrubbed(conn: sqlite3.Connection, externalized_dir: str | None, rx: re.Pattern[str]) -> dict:
+    """Counts only: summary nodes and externalized payload files holding a key shape (never rewritten)."""
+    gates = tuple(redact._PREFIX_SUBSTRINGS)
+    out = {"summary_nodes_scanned": 0, "summary_nodes_with_key_shape": 0}
+    try:
+        rows = conn.execute("SELECT summary FROM summary_nodes")
+    except sqlite3.OperationalError:
+        out["summary_nodes_scanned"] = None
+        rows = []
+    for (summary,) in rows:
+        out["summary_nodes_scanned"] += 1
+        if isinstance(summary, str) and any(g in summary for g in gates) and not summary.startswith(AEAD_PREFIX):
+            if scrub_text(summary, rx)[1]:
+                out["summary_nodes_with_key_shape"] += 1
+    out["externalized_dir_exists"] = bool(externalized_dir and os.path.isdir(externalized_dir))
+    out["externalized_files_scanned"] = 0
+    out["externalized_files_with_key_shape"] = 0
+    if out["externalized_dir_exists"]:
+        for name in sorted(os.listdir(externalized_dir)):
+            path = os.path.join(externalized_dir, name)
+            if not name.endswith(".json") or os.path.islink(path) or not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            out["externalized_files_scanned"] += 1
+            if any(g in text for g in gates) and scrub_text(text, rx)[1]:
+                out["externalized_files_with_key_shape"] += 1
+    return out
+
+
 def _since_epoch(day: str) -> float:
     return datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
 
 
-def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None, limit: int = 0) -> dict:
+def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None, limit: int = 0,
+        externalized_dir: str | None = None) -> dict:
     rx = key_regex()
     gates = tuple(redact._PREFIX_SUBSTRINGS)
     since_ts = _since_epoch(since) if since else None
@@ -106,6 +185,7 @@ def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None
         report["since"] = since
         report["rows_with_key_shape_since"] = 0
     changed: list[int] = []
+    ids_fh = open(changed_ids_path, "x", encoding="utf-8") if apply and changed_ids_path else None
     t0 = time.time()
     last = 0
     while True:
@@ -156,16 +236,22 @@ def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None
                         [new_values[c] for c in cols] + [store_id],
                     )
                     changed.append(store_id)
+            if ids_fh is not None:  # after the commit: every id listed is a row already rewritten
+                ids_fh.writelines(f"{sid}\n" for sid, _ in updates)
+                ids_fh.flush()
+                os.fsync(ids_fh.fileno())
         if limit and report["rows_scanned"] >= limit:
             break
+    if not apply:
+        report.update(count_unscrubbed(conn, externalized_dir, rx))
     conn.close()
+    if ids_fh is not None:
+        ids_fh.close()
     report["by_prefix"] = dict(sorted(report["by_prefix"].items(), key=lambda kv: -kv[1]))
     report["secs"] = round(time.time() - t0, 1)
     if apply:
         report["rows_changed"] = len(changed)
         if changed_ids_path:
-            with open(changed_ids_path, "x", encoding="utf-8") as fh:
-                fh.writelines(f"{sid}\n" for sid in changed)
             report["changed_ids"] = changed_ids_path
     return report
 
@@ -176,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--since", help="also count rows ingested on/after this date (America/Los_Angeles)")
     ap.add_argument("--apply", action="store_true", help="rewrite the matched spans (default: dry run, counts only)")
     ap.add_argument("--changed-ids", help="with --apply: file to write the changed store_ids to (required)")
+    ap.add_argument("--force", action="store_true", help="with --apply: skip the check that no process has the store open")
+    ap.add_argument("--externalized-dir", help="externalized payload dir to count (default: lcm-large-outputs by the store)")
     ap.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.apply and not args.changed_ids:
@@ -184,8 +272,15 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--changed-ids {args.changed_ids} exists; name a new file (it is never overwritten)")
     if not os.path.exists(args.db):
         ap.error(f"no store at {args.db}")
+    if args.apply and not args.force:
+        holders = open_holders(args.db)
+        if holders is None:
+            ap.error("cannot tell whether the store is open (no lsof, no /proc); stop the gateway and pass --force")
+        if holders:
+            ap.error(f"the store is open by pid(s) {', '.join(map(str, holders))}; stop the gateway, or pass --force")
+    externalized_dir = args.externalized_dir or os.path.join(os.path.dirname(os.path.abspath(args.db)), "lcm-large-outputs")
     print(json.dumps(run(args.db, apply=args.apply, changed_ids_path=args.changed_ids, since=args.since,
-                         limit=args.limit), sort_keys=True))
+                         limit=args.limit, externalized_dir=externalized_dir), sort_keys=True))
     return 0
 
 

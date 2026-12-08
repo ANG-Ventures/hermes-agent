@@ -158,3 +158,72 @@ def test_fixed_width_mask_keeps_length(token):
     masked = scrub.fixed_width_mask(token)
     assert len(masked) == len(token) and token[4:] not in masked
     assert scrub.scrub_text(masked, scrub.key_regex()) == (masked, [])
+
+
+# --- operator send-back on #773: per-batch id list, refuse while the store is open, count the rest -------------
+
+def test_changed_ids_are_appended_after_each_committed_batch(store, tmp_path, monkeypatch):
+    db, ids, _ = store
+    ids_file = tmp_path / "changed.txt"
+    monkeypatch.setattr(scrub, "BATCH", 1)
+    real = scrub.scrub_text
+    calls = {"n": 0}
+
+    def crash_on_second_row(text, rx):
+        if "ready" in text:  # row 2 (batch 2): the run dies before that batch commits
+            raise RuntimeError("simulated crash")
+        calls["n"] += 1
+        return real(text, rx)
+
+    monkeypatch.setattr(scrub, "scrub_text", crash_on_second_row)
+    with pytest.raises(RuntimeError):
+        scrub.run(str(db), apply=True, changed_ids_path=str(ids_file), since=None)
+    assert ids_file.read_text().split() == [str(ids[0])]  # batch 1 committed, so its id is already listed
+    conn = sqlite3.connect(db)
+    assert _GHP not in conn.execute("SELECT content FROM messages WHERE store_id = ?", (ids[0],)).fetchone()[0]
+
+
+def test_apply_refuses_while_another_process_has_the_store_open(store, tmp_path, capsys):
+    import subprocess
+    import sys
+    db, ids, _ = store
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1]); c.execute('select 1 from messages').fetchone();"
+         " print('open', flush=True); time.sleep(60)", str(db)],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "open"
+        assert holder.pid in scrub.open_holders(str(db))
+        with pytest.raises(SystemExit) as exc:
+            scrub.main(["--db", str(db), "--apply", "--changed-ids", str(tmp_path / "a.txt")])
+        assert exc.value.code == 2 and str(holder.pid) in capsys.readouterr().err
+        assert not (tmp_path / "a.txt").exists()
+        assert scrub.main(["--db", str(db), "--apply", "--changed-ids", str(tmp_path / "b.txt"), "--force"]) == 0
+        assert json.loads(capsys.readouterr().out)["rows_changed"] == 2
+    finally:
+        holder.kill()
+        holder.wait()
+    assert scrub.open_holders(str(db)) == []
+
+
+def test_dry_run_counts_summary_nodes_and_externalized_files(store, tmp_path, capsys):
+    import time
+    db, ids, _ = store
+    conn = sqlite3.connect(db)
+    for text in (f"summary with {_GHP} inside", "plain summary"):
+        conn.execute("INSERT INTO summary_nodes (session_id, depth, summary, created_at) VALUES ('s1', 0, ?, ?)",
+                     (text, time.time()))
+    conn.commit()
+    conn.close()
+    ext = tmp_path / "lcm-large-outputs"
+    ext.mkdir()
+    (ext / "a.json").write_text(json.dumps({"content": "out\n" + _AIZA}))
+    (ext / "b.json").write_text(json.dumps({"content": "nothing"}))
+    before = _digest(db)
+    assert scrub.main(["--db", str(db)]) == 0
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert report["summary_nodes_scanned"] == 2 and report["summary_nodes_with_key_shape"] == 1
+    assert report["externalized_files_scanned"] == 2 and report["externalized_files_with_key_shape"] == 1
+    assert _GHP not in out and _AIZA not in out and _digest(db) == before
