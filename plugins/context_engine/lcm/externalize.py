@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, BinaryIO, Dict
 from .secret_mask import mask_for_storage_safe
@@ -941,6 +942,54 @@ def _masked_for_storage(content: str, config) -> str:
     return mask_for_storage_safe(content)
 
 
+# Refs of payloads this process saved with something masked. The store keeps a row's raw replay digest when its
+# placeholder points at one (the row text itself holds no key). Bounded; a row is written right after its payload.
+_MASKED_PAYLOAD_REFS: "OrderedDict[str, None]" = OrderedDict()
+_MASKED_PAYLOAD_REFS_MAX = 4096
+
+
+def _note_masked_payload(payload: Dict[str, Any], raw: str, path: Path) -> None:
+    """Record the raw text's sha256 on a payload saved masked, so a raw replay still proves it."""
+    if payload.get("content") == raw:
+        return
+    payload["raw_content_sha256"] = hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+    _MASKED_PAYLOAD_REFS[path.name] = None
+    while len(_MASKED_PAYLOAD_REFS) > _MASKED_PAYLOAD_REFS_MAX:
+        _MASKED_PAYLOAD_REFS.popitem(last=False)
+
+
+def has_masked_payload_ref(*texts: str | None) -> bool:
+    """True when a text points at a payload this process saved masked (quarantined output excluded: its replay
+    identity is the placeholder, not the payload)."""
+    if not _MASKED_PAYLOAD_REFS:
+        return False
+    for text in texts:
+        if not text or "ref=" not in text or "quarantined_assistant_output" in text:
+            continue
+        if any(ref in _MASKED_PAYLOAD_REFS for ref in extract_externalized_refs(text)):
+            return True
+    return False
+
+
+class _MaskedPayloadText(str):
+    """Durable payload text saved masked, carrying the sha256 of the raw text it was saved from."""
+
+    raw_content_sha256: str
+
+    def __new__(cls, text: str, raw_sha256: str):
+        obj = super().__new__(cls, text)
+        obj.raw_content_sha256 = raw_sha256
+        return obj
+
+
+def payload_raw_content_matches(durable_content: Any, raw: Any) -> bool:
+    """True when ``durable_content`` was saved masked from exactly ``raw`` (by sha256; nothing is masked here)."""
+    raw_sha256 = getattr(durable_content, "raw_content_sha256", None)
+    if not raw_sha256 or not isinstance(raw, str):
+        return False
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest() == raw_sha256
+
+
 def find_externalized_payload_for_message(
     content: str,
     *,
@@ -957,14 +1006,10 @@ def find_externalized_payload_for_message(
     if not storage_dir.exists() or not storage_dir.is_dir():
         return None
 
-    # A payload is saved masked (t_1481197e); one saved before that, or with the mask off, holds the raw text.
-    # Look up both forms whatever the setting is now (Prism 73c3cc131ae3).
-    forms = [mask_for_storage_safe(content)]
-    if forms[0] != content:
-        forms.append(content)
-    candidates = sorted({
-        path for form in forms for path in storage_dir.glob(f"*_{_content_digest_prefix(form)}_*.json")
-    })
+    # A payload saved masked (t_1481197e) is named by the digest of the raw text and records its sha256.
+    digest_prefix = _content_digest_prefix(content)
+    candidates = sorted(storage_dir.glob(f"*_{digest_prefix}_*.json"))
+    raw_sha256 = None
     fallback_match = None
     for path in candidates:
         try:
@@ -978,8 +1023,13 @@ def find_externalized_payload_for_message(
         payload_role = payload.get("role") or ""
         if role and payload_role and payload_role != role:
             continue
-        if payload.get("content") not in forms:
-            continue
+        if payload.get("content") != content:
+            if not payload.get("raw_content_sha256"):
+                continue
+            if raw_sha256 is None:
+                raw_sha256 = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
+            if payload.get("raw_content_sha256") != raw_sha256:
+                continue
         summary = _externalized_summary(path, payload)
         payload_session_id = (payload.get("session_id") or "")
         if session_id:
@@ -1079,7 +1129,8 @@ def find_externalized_tool_result_content_for_call(
                 break
             if not marker_matches:
                 continue
-        return content
+        raw_sha256 = payload.get("raw_content_sha256")
+        return _MaskedPayloadText(content, raw_sha256) if isinstance(raw_sha256, str) and raw_sha256 else content
     return None
 
 
@@ -1095,6 +1146,7 @@ def externalize_ingest_payload(
 ) -> Dict[str, Any] | None:
     if not content:
         return None
+    raw = content
     content = _masked_for_storage(content, config)
     try:
         storage_dir = resolve_large_output_storage_dir(config, hermes_home=hermes_home)
@@ -1102,7 +1154,7 @@ def externalize_ingest_payload(
         logger.warning("LCM ingest payload externalization skipped (non-blocking): %s", exc)
         return None
 
-    digest_prefix = _content_digest_prefix(content)
+    digest_prefix = _content_digest_prefix(raw)
     timestamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
     unique_suffix = f"{time.time_ns():x}"
     kind_stub = _safe_stub(kind, "ingest_payload")
@@ -1119,6 +1171,7 @@ def externalize_ingest_payload(
         "content_bytes": len(content.encode("utf-8")),
         "created_at": time.time(),
     }
+    _note_masked_payload(payload, raw, path)
     try:
         _write_externalized_payload(path, payload)
     except OSError as exc:
@@ -1184,7 +1237,7 @@ def maybe_externalize_payload(
     threshold = max(1, int(getattr(config, "large_output_externalization_threshold_chars", 0) or 0))
     if not content or (len(content) <= threshold and not force):
         return None
-    content = _masked_for_storage(content, config)
+    raw = content
 
     try:
         storage_dir = resolve_large_output_storage_dir(config, hermes_home=hermes_home)
@@ -1193,7 +1246,7 @@ def maybe_externalize_payload(
         return None
 
     existing = find_externalized_payload_for_message(
-        content,
+        raw,
         tool_call_id=tool_call_id,
         session_id=session_id,
         kind=kind,
@@ -1221,7 +1274,8 @@ def maybe_externalize_payload(
             "payload": existing,
         }
 
-    digest_prefix = _content_digest_prefix(content)
+    content = _masked_for_storage(raw, config)
+    digest_prefix = _content_digest_prefix(raw)
     timestamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
     unique_suffix = f"{time.time_ns():x}"
     if kind == "tool_result":
@@ -1248,6 +1302,7 @@ def maybe_externalize_payload(
     if metadata:
         payload.update(_safe_persisted_output_metadata(metadata))
         _merge_persisted_output_marker_metadata(payload, metadata)
+    _note_masked_payload(payload, raw, path)
     try:
         _write_externalized_payload(path, payload)
     except OSError as exc:

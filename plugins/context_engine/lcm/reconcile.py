@@ -45,7 +45,7 @@ from .ingest_protection import (
 )
 from .message_content import normalize_content_value, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
-from .secret_mask import mask_for_storage_safe, mask_tool_calls_for_storage
+from .replay_digest import ReplayDigestIndex, digest_identity, replay_digest_value
 
 import logging
 
@@ -158,6 +158,7 @@ class ReconcileMixin:
         if getattr(self, "_replay_identity_memo", None) is not None:
             yield
             return
+        self._refresh_replay_digest_index()
         self._replay_identity_memo = {}
         try:
             yield
@@ -177,7 +178,55 @@ class ReconcileMixin:
         memo[key] = (msg, identity)
         return identity
 
+    def _replay_digest_index(self) -> ReplayDigestIndex | None:
+        """Stored replay digests (t_1481197e); None with the ingest key mask off, so reconcile is main's."""
+        if not bool(getattr(self._config, "ingest_key_mask_enabled", True)):
+            return None
+        index = getattr(self, "_replay_digests", None)
+        if index is None:
+            index = self._replay_digests = ReplayDigestIndex()
+        if not index.loaded:
+            index.refresh(getattr(self, "_store", None))
+        return index
+
+    def _refresh_replay_digest_index(self) -> None:
+        index = self._replay_digest_index()
+        if index is not None and index.loaded:
+            index.refresh(getattr(self, "_store", None))
+
+    def _replay_digest_for_write(self, msg: Dict[str, Any]) -> str | None:
+        """Digest of ``msg``'s raw replay identity, handed to the store with the row (kept only if the row is masked).
+
+        None for a persisted-output marker: its identity is the durable payload (saved masked on both sides), and for
+        rows with the mask off."""
+        if not bool(getattr(self._config, "ingest_key_mask_enabled", True)):
+            return None
+        content = normalize_content_value(msg.get("content")) or ""
+        if str(msg.get("role") or "") == "tool" and _is_hermes_persisted_output_marker(content):
+            return None
+        _role, identity_content, _tool_call_id, tool_calls_identity = self._compute_raw_message_replay_identity(msg)
+        if not isinstance(identity_content, str):
+            return None
+        return replay_digest_value(identity_content, tool_calls_identity)
+
     def _compute_message_replay_identity(self, msg: Dict[str, Any], *, stored_row: bool = False) -> tuple[str, str, str, str]:
+        """Replay identity. A row saved with keys masked carries a digest of its raw identity; it and the replayed
+        message it came from both take the digest form, so they match without masking anything (t_1481197e)."""
+        index = self._replay_digest_index()
+        if index is not None and index.values and stored_row:
+            digest = index.by_store_id.get(msg.get("store_id"))
+            if digest is not None:
+                return digest_identity(str(msg.get("role") or "unknown"), digest, str(msg.get("tool_call_id") or ""))
+        identity = self._compute_raw_message_replay_identity(msg, stored_row=stored_row)
+        if index is not None and index.values and not stored_row:
+            digest = index.digest_for_identity(identity[1], identity[3])
+            if digest is not None:
+                return digest_identity(identity[0], digest, identity[2])
+        return identity
+
+    def _compute_raw_message_replay_identity(
+        self, msg: Dict[str, Any], *, stored_row: bool = False
+    ) -> tuple[str, str, str, str]:
         role = str(msg.get("role") or "unknown")
         content = normalize_content_value(msg.get("content")) or ""
         if (
@@ -287,11 +336,6 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"]
-        # The store masks keys before saving (t_1481197e): mask the replayed message the same way, so it still
-        # matches its own row. Idempotent on a stored row, and done whatever the write setting is now, so a row saved
-        # masked still matches after the setting is turned off (Prism 94400a873a9b).
-        content = mask_for_storage_safe(content) if isinstance(content, str) else content
-        tool_calls = mask_tool_calls_for_storage(tool_calls)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         return (
             role,

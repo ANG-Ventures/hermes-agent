@@ -14,6 +14,11 @@ label (``«redacted:ghp_…»``, agent.redact._mask_token_nonreusable) padded wi
 offsets and saved ``lcm:<id>:a-b`` references stay valid. An UPDATE of search_content fires the store's
 msg_fts_update trigger, so the full-text index follows. Stop the gateway (or take a backup) before --apply.
 
+--apply also sets ``replay_digest`` on each rewritten row (t_1481197e): the sha256 of the row's raw replay identity
+before the rewrite, so a host that replays the raw transcript after a restart still matches the row instead of
+saving it again. A row whose replay identity reads an externalized payload (its text holds a ``ref=`` placeholder)
+gets none; those are counted as rows_without_replay_digest.
+
 --apply refuses while any other process has the store open (the gateway's LCM engine keeps its connection open for its
 whole life, so an open handle is how a running writer shows): it lists the pids holding the db, -wal or -shm file
 with ``lsof -t`` (or, without lsof, by reading /proc/*/fd), and refuses when that list is non-empty or when neither
@@ -55,6 +60,9 @@ from zoneinfo import ZoneInfo
 _REPO = os.environ.get("LCM_SCRUB_AGENT_REPO") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _REPO)
 from agent import redact  # noqa: E402
+from plugins.context_engine.lcm.message_content import normalize_content_value  # noqa: E402
+from plugins.context_engine.lcm.reconcile import ReconcileMixin  # noqa: E402
+from plugins.context_engine.lcm.replay_digest import replay_digest_value  # noqa: E402
 
 COLUMNS = ("content", "search_content", "tool_calls")
 AEAD_PREFIX = "lcm-aead-v1:"  # plugins/context_engine/lcm/storage_security.AEAD_PREFIX (the test pins they match)
@@ -94,6 +102,29 @@ def scrub_text(text: str, rx: re.Pattern[str]) -> tuple[str, list[str]]:
         return fixed_width_mask(m.group(1))
 
     return rx.sub(repl, text), labels
+
+
+def raw_replay_digest(content: str | None, tool_calls: str | None) -> str | None:
+    """Digest of a raw stored row's replay identity (reconcile's stored-row identity of a plain row: the content,
+    and the canonical tool_calls). None when that identity reads an externalized payload or tool_calls is not JSON."""
+    if any(isinstance(v, str) and "ref=" in v and "xternalized" in v for v in (content, tool_calls)):
+        return None
+    try:
+        decoded = json.loads(tool_calls) if tool_calls else None
+    except ValueError:
+        return None
+    identity_content = normalize_content_value(content) or ""
+    return replay_digest_value(identity_content, ReconcileMixin._stable_tool_calls_identity(decoded))
+
+
+def _ensure_replay_digest_column(conn: sqlite3.Connection) -> None:
+    """Same additive column and partial index MessageStore creates (no-op once the store has opened it)."""
+    if "replay_digest" not in {row[1] for row in conn.execute("PRAGMA table_info(messages)")}:
+        conn.execute("ALTER TABLE messages ADD COLUMN replay_digest TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_msg_replay_digest ON messages(store_id, replay_digest) "
+        "WHERE replay_digest IS NOT NULL"
+    )
 
 
 def open_holders(db: str) -> list[int] | None:
@@ -173,6 +204,8 @@ def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None
     since_ts = _since_epoch(since) if since else None
     if apply:
         conn = sqlite3.connect(db, timeout=60)
+        with conn:
+            _ensure_replay_digest_column(conn)
     else:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         conn.execute("PRAGMA query_only=ON")
@@ -180,6 +213,7 @@ def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None
         "db": db, "mode": "apply" if apply else "dry-run", "rows_scanned": 0, "rows_with_key_shape": 0,
         "rows_by_column": {c: 0 for c in COLUMNS}, "spans": 0, "spans_after_json_escape": 0,
         "by_role": {}, "by_prefix": {}, "superseded_rows": 0, "encrypted_values_skipped": 0,
+        "rows_without_replay_digest": 0,
     }
     if since_ts is not None:
         report["since"] = since
@@ -226,18 +260,22 @@ def run(db: str, *, apply: bool, changed_ids_path: str | None, since: str | None
             for label in set(row_labels):
                 report["by_prefix"][label] = report["by_prefix"].get(label, 0) + 1
             if apply:
-                updates.append((store_id, new_values))
+                digest = raw_replay_digest(values[0], values[2])
+                if digest is None:
+                    report["rows_without_replay_digest"] += 1
+                updates.append((store_id, new_values, digest))
         if apply and updates:
             with conn:
-                for store_id, new_values in updates:
+                for store_id, new_values, digest in updates:
                     cols = sorted(new_values)
                     conn.execute(
-                        "UPDATE messages SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE store_id = ?",
-                        [new_values[c] for c in cols] + [store_id],
+                        "UPDATE messages SET " + ", ".join(f"{c} = ?" for c in cols)
+                        + ", replay_digest = COALESCE(replay_digest, ?) WHERE store_id = ?",
+                        [new_values[c] for c in cols] + [digest, store_id],
                     )
                     changed.append(store_id)
             if ids_fh is not None:  # after the commit: every id listed is a row already rewritten
-                ids_fh.writelines(f"{sid}\n" for sid, _ in updates)
+                ids_fh.writelines(f"{sid}\n" for sid, _, _ in updates)
                 ids_fh.flush()
                 os.fsync(ids_fh.fileno())
         if limit and report["rows_scanned"] >= limit:

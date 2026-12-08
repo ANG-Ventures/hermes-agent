@@ -46,6 +46,7 @@ from .externalize import (
     extract_externalized_ref,
     find_externalized_payload_for_message,
     find_externalized_tool_result_content_for_call,
+    payload_raw_content_matches,
     is_externalized_placeholder,
     load_externalized_payload,
     maybe_externalize_tool_output,
@@ -137,7 +138,7 @@ from .compaction import CompactionMixin
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .lifecycle_state import LifecycleStateStore
-from .secret_mask import mask_for_storage_safe, mask_tool_calls_for_storage
+from .secret_mask import mask_for_storage_safe
 from .message_content import (
     normalize_content_value,
     stored_text_content_for_pattern_matching,
@@ -4172,12 +4173,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._config,
             parse_json_strings=False,
         )
-        content = normalize_content_value(content)
-        if content:
-            # Both sides masked whatever the write setting: a row saved masked still matches its message after the
-            # setting is turned off, and a raw row matches too (masking is idempotent; Prism 94400a873a9b).
-            content = mask_for_storage_safe(content)
-        return content
+        return normalize_content_value(content)
 
     def _session_end_prefix_compare_tool_calls(
         self,
@@ -4196,8 +4192,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         if tool_calls is None or tool_calls == [] or tool_calls == {}:
             tool_calls = None
-        else:
-            tool_calls = mask_tool_calls_for_storage(tool_calls)  # both sides, whatever the write setting
         return json.dumps(
             tool_calls,
             ensure_ascii=False,
@@ -4240,8 +4234,19 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return 0
         if len(messages) < len(stored_messages):
             return None
+        digest_index = self._replay_digest_index()
+        if digest_index is not None:
+            digest_index.refresh(self._store)
         for idx, stored_msg in enumerate(stored_messages):
             msg = messages[idx]
+            stored_digest = (
+                digest_index.by_store_id.get(stored_msg.get("store_id")) if digest_index is not None else None
+            )
+            if stored_digest is not None:
+                # Saved with keys masked: compare the message's raw replay identity by digest (t_1481197e).
+                if self._replay_digest_for_write(msg) != stored_digest:
+                    return None
+                continue
             try:
                 message_identity = self._session_end_prefix_compare_identity(
                     msg,
@@ -4433,19 +4438,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             kept.append(msg)
         if not kept:
             return []
+        replay_digests = [self._replay_digest_for_write(msg) for msg in kept]
         protected_messages = protect_messages_for_ingest(
             kept,
             session_id=session_id,
             config=self._config,
             hermes_home=self._hermes_home,
         )
-        return self._store._append_protected_batch(
+        ids = self._store._append_protected_batch(
             session_id,
             protected_messages,
             [count_message_tokens(msg) for msg in protected_messages],
             source=source,
             conversation_id=conversation_id,
+            replay_digests=replay_digests,
         )
+        self._refresh_replay_digest_index()
+        return ids
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
         ended_generation = self._in_process_auxiliary_caller_generation(session_id)
@@ -5661,11 +5670,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         if recovered_identity_content == durable_content:
             return True
-        # The payload was saved with keys masked (t_1481197e): a raw live spill matches it once masked the same way,
-        # whatever the write setting is now (Prism 2970968d9fd5, d68ea7e8a689).
-        if isinstance(recovered_identity_content, str) and recovered_identity_content:
-            if mask_for_storage_safe(recovered_identity_content) == durable_content:
-                return True
+        # A payload saved with keys masked records the sha256 of the raw text it came from (t_1481197e).
+        if payload_raw_content_matches(durable_content, recovered_identity_content):
+            return True
         redaction_names = sorted(set(re.findall(r"\[LCM sensitive redaction: name=([^;\]]+)", durable_content)))
         if not redaction_names or bool(getattr(self._config, "sensitive_patterns_enabled", False)):
             return False
@@ -5679,11 +5686,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 parse_json_strings=False,
             )
         )
-        if compat_identity_content == durable_content:
-            return True
-        if not isinstance(compat_identity_content, str):
-            return False
-        return mask_for_storage_safe(compat_identity_content) == durable_content
+        return compat_identity_content == durable_content
 
     @staticmethod
     def _persisted_output_marker_replay_proof(content: str) -> tuple[str | None, bool]:
@@ -6523,6 +6526,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
             return self._remember_active_replay_messages(messages, active_replay_messages)
 
+        replay_digests = [self._replay_digest_for_write(msg) for _idx, msg in messages_to_store_with_index]
         protected_messages = protect_messages_for_ingest(
             [msg for _idx, msg in messages_to_store_with_index],
             session_id=self._session_id,
@@ -6565,7 +6569,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             estimates,
             source=self._session_platform,
             conversation_id=self._conversation_id,
+            replay_digests=replay_digests,
         )
+        self._refresh_replay_digest_index()
         # Rollup staleness is driven by summary-node PUBLICATION
         # (_invalidate_rollups_for_published_node at every add_node site), not by
         # raw ingest: marking a period stale before its covering summary exists

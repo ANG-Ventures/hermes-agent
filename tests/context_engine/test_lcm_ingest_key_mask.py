@@ -478,44 +478,58 @@ def test_placeholder_shaped_text_is_not_exempt_from_masking():
     assert secret_mask.mask_for_storage(f"k {real} v") == f"k {real} v"
 
 
-def test_restart_with_mask_turned_off_still_matches_masked_rows(tmp_path):
-    # Rows saved masked, then the gateway restarts with ingest_key_mask_enabled false (Prism 94400a873a9b).
+def test_mask_off_reconcile_never_reads_the_digest_column(tmp_path, monkeypatch):
+    # Switch off is main: nothing masked, no digest written, the replay_digest column never read (operator ruling
+    # on PR 781, item 3).
+    from plugins.context_engine.lcm.store import MessageStore
+
+    reads = []
+    real = MessageStore.replay_digests_after
+    monkeypatch.setattr(MessageStore, "replay_digests_after", lambda self, sid: reads.append(sid) or real(self, sid))
     db = tmp_path / "lcm.db"
     msgs = _tool_messages(KEYS["ghp_"]) + [{"role": "assistant", "content": "done"}]
-    first = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(tmp_path))
-    first.on_session_start("s1", conversation_id="c1")
-    first.ingest(list(msgs))
     off = LCMConfig(database_path=str(db), ingest_key_mask_enabled=False)
-    second = LCMEngine(config=off, hermes_home=str(tmp_path))
-    second.on_session_start("s1", conversation_id="c1")
-    second.ingest(list(msgs) + [{"role": "user", "content": "next"}])
-    assert second._session_end_store_prefix_count("s1", list(msgs), conversation_id="c1") == len(msgs)
+    for extra in ([], [{"role": "user", "content": "next"}]):
+        engine = LCMEngine(config=off, hermes_home=str(tmp_path))
+        engine.on_session_start("s1", conversation_id="c1")
+        engine.ingest(list(msgs) + extra)
+        assert engine._session_end_store_prefix_count("s1", list(msgs), conversation_id="c1") == len(msgs)
     conn = sqlite3.connect(str(db))
     try:
-        roles = [r[0] for r in conn.execute("SELECT role FROM messages ORDER BY store_id")]
+        rows = conn.execute("SELECT role, content, replay_digest FROM messages ORDER BY store_id").fetchall()
     finally:
         conn.close()
-    assert roles == ["user", "assistant", "tool", "assistant", "user"]
+    assert [r[0] for r in rows] == ["user", "assistant", "tool", "assistant", "user"]
+    assert any(KEYS["ghp_"] in (r[1] or "") for r in rows)  # stored raw, as on main
+    assert [r[2] for r in rows] == [None] * 5
+    assert reads == []
 
 
-@pytest.mark.parametrize("mask_on", [True, False])
-def test_raw_spill_matches_its_masked_durable_payload(tmp_path, mask_on):
-    # The payload file is saved masked; the live Hermes spill read back on restart holds the raw key
-    # (Prism 2970968d9fd5, d68ea7e8a689). The comparison masks the recovered side, whatever the setting now.
-    from plugins.context_engine.lcm.externalize import maybe_externalize_payload, load_externalized_payload
+def test_raw_spill_matches_its_masked_durable_payload(tmp_path):
+    # The payload file is saved masked with the sha256 of its raw text; the live Hermes spill read back on restart
+    # holds the raw key and matches by that digest (Prism 2970968d9fd5, d68ea7e8a689). Nothing is masked to compare.
+    from plugins.context_engine.lcm.externalize import (
+        find_externalized_tool_result_content_for_call,
+        load_externalized_payload,
+        maybe_externalize_payload,
+    )
 
     write_cfg = LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True,
                           large_output_externalization_threshold_chars=10)
     raw = "preview line\n" + "x" * 300 + "\n" + KEYS["ghp_"] + "\nend"
-    res = maybe_externalize_payload(raw, kind="tool_result", config=write_cfg, hermes_home=str(tmp_path))
-    durable = load_externalized_payload(Path(res["path"]).name, config=write_cfg, hermes_home=str(tmp_path))["content"]
-    assert KEYS["ghp_"] not in durable
-    engine = LCMEngine(
-        config=LCMConfig(database_path=str(tmp_path / "lcm.db"), ingest_key_mask_enabled=mask_on),
-        hermes_home=str(tmp_path),
+    res = maybe_externalize_payload(raw, kind="tool_result", tool_call_id="c7", session_id="s1", config=write_cfg,
+                                    hermes_home=str(tmp_path))
+    payload = load_externalized_payload(Path(res["path"]).name, config=write_cfg, hermes_home=str(tmp_path))
+    assert KEYS["ghp_"] not in payload["content"]
+    durable = find_externalized_tool_result_content_for_call(
+        tool_call_id="c7", session_id="s1", config=write_cfg, hermes_home=str(tmp_path)
     )
+    assert durable == payload["content"]
+    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
     assert engine._recovered_content_matches_durable_identity(raw, durable) is True
     assert engine._recovered_content_matches_durable_identity(raw + "changed", durable) is False
+    other_key = raw.replace(KEYS["ghp_"], "ghp_" + "Z" * 36)  # same vendor, same length, different key
+    assert engine._recovered_content_matches_durable_identity(other_key, durable) is False
 
 
 def test_legacy_raw_payload_is_still_found(tmp_path):
@@ -630,3 +644,159 @@ def test_restart_replay_of_spilled_tool_result_with_key_appends_only_new_row(tmp
     finally:
         conn.close()
     assert n1 == n0 + 1
+
+
+# --- Operator send-back on PR 781 (independent read deleg_7e7eb0fb): replay identity never masks. ---
+
+
+def _engine(db, home, **cfg) -> LCMEngine:
+    engine = LCMEngine(config=LCMConfig(database_path=str(db), **cfg), hermes_home=str(home))
+    engine.on_session_start("s1", conversation_id="c1")
+    return engine
+
+
+def _rows(db) -> list[tuple]:
+    conn = sqlite3.connect(str(db))
+    try:
+        return conn.execute("SELECT role, content, replay_digest FROM messages ORDER BY store_id").fetchall()
+    finally:
+        conn.close()
+
+
+def _deploy_turn(key: str) -> list[dict]:
+    return [{"role": "user", "content": f"set the deploy token to {key} please"}, {"role": "assistant", "content": "Saved."}]
+
+
+KEY_B = J(["ghp_", "y" * 36])  # same vendor and length as KEYS["ghp_"], a different key
+
+
+def test_rotated_same_shape_key_after_restart_is_not_lost(tmp_path):
+    # The read's case E: the host replays only the new turn, which differs from the stored one only by a rotated key
+    # of the same vendor and length. Masked equality took it for a replay and dropped both rows; main stores 4.
+    db = tmp_path / "lcm.db"
+    _engine(db, tmp_path).ingest(_deploy_turn(KEYS["ghp_"]))
+    _engine(db, tmp_path).ingest(_deploy_turn(KEY_B))
+    rows = _rows(db)
+    assert [r[0] for r in rows] == ["user", "assistant", "user", "assistant"]
+    assert _leaks(*(r[1] for r in rows)) == [] and KEY_B not in str(rows)
+    assert rows[0][2] and rows[2][2] and rows[0][2] != rows[2][2]  # masked rows carry their raw digest
+    assert rows[1][2] is None and rows[3][2] is None  # nothing masked: no digest, compares raw
+
+
+def test_identical_retype_after_restart_matches_its_row_as_on_main(tmp_path):
+    # Control H of the read: the same key retyped is the same message; base drops it too.
+    db = tmp_path / "lcm.db"
+    _engine(db, tmp_path).ingest(_deploy_turn(KEYS["ghp_"]))
+    _engine(db, tmp_path).ingest(_deploy_turn(KEYS["ghp_"]))
+    assert [r[0] for r in _rows(db)] == ["user", "assistant"]
+
+
+def test_restart_replay_masks_nothing(tmp_path, monkeypatch):
+    # No masking call in reconcile, dedup, spill-match or the session-end compare: a restart that replays the stored
+    # transcript plus one plain message masks only the one new row.
+    db = tmp_path / "lcm.db"
+    msgs = _tool_messages(KEYS["sk-"]) + [{"role": "assistant", "content": "done"}]
+    _engine(db, tmp_path).ingest(list(msgs))
+    calls = []
+    real = secret_mask.mask_for_storage
+    monkeypatch.setattr(secret_mask, "mask_for_storage", lambda text, mask=None: calls.append(text) or real(text, mask))
+    second = _engine(db, tmp_path)
+    second.ingest(list(msgs) + [{"role": "user", "content": "next"}])
+    assert second._session_end_store_prefix_count("s1", list(msgs), conversation_id="c1") == len(msgs)
+    assert [r[0] for r in _rows(db)] == ["user", "assistant", "tool", "assistant", "user"]
+    assert calls == ["next"]  # the one new row (search_content is its content), nothing replayed
+
+
+def test_session_end_compare_tells_two_same_shape_keys_apart(tmp_path):
+    db = tmp_path / "lcm.db"
+    engine = _engine(db, tmp_path)
+    engine.ingest(_deploy_turn(KEYS["ghp_"]))
+    assert engine._session_end_store_prefix_count("s1", _deploy_turn(KEYS["ghp_"]), conversation_id="c1") == 2
+    assert engine._session_end_store_prefix_count("s1", _deploy_turn(KEY_B), conversation_id="c1") is None
+
+
+def test_masked_payload_lookup_tells_two_same_shape_keys_apart(tmp_path):
+    # Prism 8902edcce8e4: a spill holding a different same-length key is not the saved payload.
+    from plugins.context_engine.lcm.externalize import find_externalized_payload_for_message, maybe_externalize_payload
+
+    cfg = LCMConfig(database_path=str(tmp_path / "lcm.db"), large_output_externalization_enabled=True,
+                    large_output_externalization_threshold_chars=10)
+    raw = "out " + KEYS["ghp_"] + " " + "q" * 50
+    res = maybe_externalize_payload(raw, kind="tool_result", tool_call_id="c9", session_id="s1", config=cfg,
+                                    hermes_home=str(tmp_path))
+    kw = dict(tool_call_id="c9", session_id="s1", kind="tool_result", config=cfg, hermes_home=str(tmp_path))
+    assert find_externalized_payload_for_message(raw, **kw)["ref"] == Path(res["path"]).name
+    assert find_externalized_payload_for_message(raw.replace(KEYS["ghp_"], KEY_B), **kw) is None
+
+
+def test_externalized_row_with_masked_payload_replays_without_duplicate(tmp_path):
+    # The row is a placeholder (no key in it) for a payload saved masked: it still carries the raw digest.
+    db = tmp_path / "lcm.db"
+    cfg = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=200)
+    msgs = [
+        {"role": "user", "content": "run it"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_9", "type": "function",
+                                                             "function": {"name": "terminal", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_9", "content": "head\n" + "z" * 400 + "\n" + KEYS["hf_"] + "\ntail"},
+        {"role": "assistant", "content": "done"},
+    ]
+    _engine(db, tmp_path, **cfg).ingest(list(msgs))
+    _engine(db, tmp_path, **cfg).ingest(list(msgs) + [{"role": "user", "content": "next"}])
+    rows = _rows(db)
+    assert [r[0] for r in rows] == ["user", "assistant", "tool", "assistant", "user"]
+    assert "ref=" in rows[2][1] and rows[2][2]
+    assert _leaks(*(r[1] for r in rows)) == []
+
+
+def _fuzz_rows(n: int, seed: int) -> list[str]:
+    import random
+
+    rnd = random.Random(seed)
+    alphabet = "abcXYZ019_-./:{}[],'\"=*\\ "
+    names = ["API_TOKEN", "password", "CLOUDFLARE_API_TOKEN", "secret", "DB_PASSWORD", "session_key"]
+    out = []
+    for i in range(n):
+        value = J(rnd.choice(alphabet) for _ in range(rnd.randint(1, 24)))
+        key = rnd.choice(ALL_KEYS + [""])
+        text = f"{rnd.choice(names)}={value} {key} tail{i}"
+        out.append(text)
+        out.append(json.dumps({"command": text, "password": value, "n": i}))
+        out.append(f'login.password={value},{{let e=a}} op:{value}' + "{" + value + "}")
+    return out
+
+
+def test_masking_is_idempotent_on_fuzzed_rows():
+    # mask(mask(x)) == mask(x). The read found 5 of 3,000 real rows where a second pass ate the ``{ } [ ] , '`` left
+    # between ``*`` padding (shapes rebuilt here: ``password=«redacted-secret»,***,***}``, ``op:…{***}***``).
+    bad = []
+    for text in _fuzz_rows(400, seed=781):
+        once = secret_mask.mask_for_storage(text)
+        if secret_mask.mask_for_storage(once) != once:
+            bad.append(text)
+    assert bad == []
+
+
+def test_masking_is_idempotent_on_the_read_shapes():
+    for text in (
+        'l(l().login.password="a,b,c},{x",{let e=a})',
+        'env CLOUDFLARE_API_TOKEN=\\"op://v1/item{field}tail\\" npx',
+        '.execute(\\"select id from sessions where session_key=?,s[1],k}\\n',
+    ):
+        once = secret_mask.mask_for_storage(text)
+        assert secret_mask.mask_for_storage(once) == once
+
+
+def test_scrubbed_old_row_replays_without_duplicates(tmp_path):
+    # A row saved raw before this change, then masked by scripts/lcm_scrub_stored_keys.py --apply, must still match
+    # the raw transcript the host replays after a restart: the scrub writes the digest of the pre-scrub row.
+    db = tmp_path / "lcm.db"
+    msgs = _tool_messages(KEYS["ghp_"]) + [{"role": "assistant", "content": "done"}]
+    _engine(db, tmp_path, ingest_key_mask_enabled=False).ingest(list(msgs))
+    report = _scrub_module().run(str(db), apply=True, changed_ids_path=str(tmp_path / "ids.txt"), since=None)
+    assert report["rows_changed"] == 3
+    rows = _rows(db)
+    assert _leaks(*(r[1] for r in rows)) == [] and all(r[2] for r in rows[:3])
+    second = _engine(db, tmp_path)
+    second.ingest(list(msgs) + [{"role": "user", "content": "next"}])
+    assert [r[0] for r in _rows(db)] == ["user", "assistant", "tool", "assistant", "user"]
+    assert second._session_end_store_prefix_count("s1", list(msgs), conversation_id="c1") == len(msgs)

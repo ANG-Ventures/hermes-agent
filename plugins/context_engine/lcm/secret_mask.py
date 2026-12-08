@@ -12,7 +12,6 @@ span start, and an end inside one stops before it (or takes it whole when the pa
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 from typing import Callable, NamedTuple
@@ -363,17 +362,42 @@ _LABEL = (
     r"(?:; sha256=[0-9a-f]{16})?\])"
 )
 _STORED_LABEL_RE = re.compile(_LABEL + r"\**")
-_STORED_KEEP_RE = re.compile(r"(?:" + _LABEL + r"|\*)*")
+# Past the kept text a stored span holds labels, ``*`` padding and the structure ``_mask_runs`` left in place
+# (``***,***}``). Without the structure chars a second pass re-masked that structure, so mask(mask(x)) != mask(x)
+# on real rows (independent read of PR 781: 5 of 3,000 Studio rows).
+_STORED_KEEP_RE = re.compile(r"(?:" + _LABEL + r"|[*\"',:{}\[\]\s])*")
+
+
+def _already_masked(rest: str) -> bool:
+    """``rest`` (a span past its kept text) is what a mask wrote: labels, padding, structure, and some mask."""
+    return not rest or (("*" in rest or "«redacted" in rest or "[LCM sensitive" in rest)
+                        and _STORED_KEEP_RE.fullmatch(rest) is not None)
+
+
+_MASK_PASSES = 4
 
 
 def mask_for_storage(text: str, mask: Callable[[str], str] | None = None) -> str:
     """``text`` with every span the read-path masker (``mask_text``) masks replaced by a same-length label (t_1481197e).
 
     Used at ingest so keys are not saved; the result is as long as ``text`` and every unmasked char sits at its
-    source offset. Idempotent: a label already in ``text`` is hidden from the masker (as ``*``) and kept.
+    source offset. Idempotent: mask_for_storage(mask_for_storage(x)) == mask_for_storage(x). A label already in
+    ``text`` is hidden from the masker (as ``*``) and kept, and a row the pass changed is passed again until it holds
+    still: the masker can see more of a value once part of it is masked (punctuation-heavy passwords). A row with
+    nothing to mask costs one pass.
     """
     if not isinstance(text, str) or not text:
         return text
+    out = _mask_once(text, mask)
+    prev = text
+    for _ in range(_MASK_PASSES - 1):
+        if out == prev:
+            break
+        prev, out = out, _mask_once(out, mask)
+    return out
+
+
+def _mask_once(text: str, mask: Callable[[str], str] | None) -> str:
     work = (
         _STORED_LABEL_RE.sub(lambda m: "*" * len(m.group(0)), text)
         if "«redacted" in text or "[LCM sensitive redaction:" in text
@@ -390,7 +414,7 @@ def mask_for_storage(text: str, mask: Callable[[str], str] | None = None) -> str
             out.append(orig)
             continue
         cut = _span_cut(src, seg.text, _after_escape(work, seg.src_start))
-        if _STORED_KEEP_RE.fullmatch(orig, cut):
+        if _already_masked(orig[cut:]):
             out.append(orig)  # nothing but labels (or padding) past the kept text: already masked
         else:
             out.append(orig[:cut] + _mask_runs(orig[cut:], text, seg.src_start + cut))
@@ -443,24 +467,3 @@ def mask_for_storage_safe(text: str) -> str:
     except Exception:
         logger.warning("LCM ingest plain text mask failed; using the prefix patterns", exc_info=True)
     return _prefix_pass(text)
-
-
-def mask_tool_calls_for_storage(tool_calls):
-    """``tool_calls`` as the store saves them (``json.dumps`` then ``mask_for_storage_safe``), decoded again.
-
-    Reconcile and the session-end prefix check compare a live message with its stored row; the live side has to go
-    through the same mask or a message holding a key never matches its own row.
-    """
-    if not tool_calls:
-        return tool_calls
-    try:
-        encoded = json.dumps(tool_calls)
-    except (TypeError, ValueError):
-        return tool_calls
-    masked = mask_for_storage_safe(encoded)
-    if masked == encoded:
-        return tool_calls
-    try:
-        return json.loads(masked)
-    except ValueError:
-        return masked

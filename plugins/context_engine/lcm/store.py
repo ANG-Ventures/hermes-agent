@@ -58,6 +58,7 @@ from .search_query import (
 )
 from .message_content import normalize_content_value as _normalize_content_value
 from .secret_mask import mask_for_storage_safe
+from .externalize import has_masked_payload_ref
 from .storage_security import RowCipher, ensure_lcm_file_permissions
 from .tokens import count_message_tokens
 from .sqlite_util import StoreClosed, guard_connection  # noqa: F401  (StoreClosed re-exported)
@@ -150,7 +151,7 @@ def _mask_row_values(config: LCMConfig, content: str | None, search_content: str
     Same masker as the read path (secret_mask.mask_text: agent.redact, JSON-aware), written as same-length
     non-reusable labels so every offset into the row stays valid. ``ingest_key_mask_enabled: false`` turns it off.
     """
-    if not getattr(config, "ingest_key_mask_enabled", True):
+    if not _ingest_mask_on(config):
         return content, search_content, tool_calls
     masked_content = mask_for_storage_safe(content) if content else content
     if search_content == content:
@@ -159,6 +160,20 @@ def _mask_row_values(config: LCMConfig, content: str | None, search_content: str
         masked_search = mask_for_storage_safe(search_content) if search_content else search_content
     masked_tool_calls = mask_for_storage_safe(tool_calls) if tool_calls else tool_calls
     return masked_content, masked_search, masked_tool_calls
+
+
+def _ingest_mask_on(config: LCMConfig | None) -> bool:
+    return bool(getattr(config, "ingest_key_mask_enabled", True))
+
+
+def _kept_replay_digest(config: LCMConfig | None, digest: str | None, before: tuple, after: tuple) -> str | None:
+    """The raw replay digest to save with a row: only when the mask is on and the row (or a payload its placeholder
+    points at) was saved with something masked. NULL otherwise, so an unmasked row compares raw as before."""
+    if not digest or not _ingest_mask_on(config):
+        return None
+    if before != after or has_masked_payload_ref(after[0], after[2]):
+        return digest
+    return None
 
 
 def _encrypted_or_plain(cipher: RowCipher, value: str | None, *, field: str) -> str | None:
@@ -478,6 +493,7 @@ class MessageStore:
         self._ensure_source_column()
         self._ensure_conversation_id_column()
         self._ensure_time_contract_columns()
+        self._ensure_replay_digest_column()
         self._conn.commit()
         ensure_lcm_file_permissions(self.db_path)
 
@@ -642,6 +658,32 @@ class MessageStore:
             "CREATE INDEX IF NOT EXISTS idx_msg_conversation_session ON messages(conversation_id, session_id, store_id)"
         )
 
+    def _ensure_replay_digest_column(self) -> None:
+        """Additive, nullable ``replay_digest`` (t_1481197e): sha256 of a row's RAW replay identity, kept only on
+        rows saved with keys masked. No backfill: older rows are NULL and still compare raw."""
+        columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        add_column_if_missing(
+            self._conn,
+            columns,
+            "replay_digest",
+            "ALTER TABLE messages ADD COLUMN replay_digest TEXT",
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_replay_digest ON messages(store_id, replay_digest) "
+            "WHERE replay_digest IS NOT NULL"
+        )
+
+    @_open_conn
+    def replay_digests_after(self, store_id: int) -> List[tuple]:
+        """(store_id, replay_digest) of every row past ``store_id`` that has one (partial index; few rows)."""
+        return self._conn.execute(
+            "SELECT store_id, replay_digest FROM messages WHERE replay_digest IS NOT NULL AND store_id > ? "
+            "ORDER BY store_id",
+            (int(store_id or 0),),
+        ).fetchall()
+
     def _ensure_time_contract_columns(self) -> None:
         """Add the backward-compatible V4.2 source-time sidecar columns.
 
@@ -762,7 +804,8 @@ class MessageStore:
                                 messages: List[Dict[str, Any]],
                                 token_estimates: List[int] | None = None,
                                 source: str = "",
-                                conversation_id: str = "") -> List[int]:
+                                conversation_id: str = "",
+                                replay_digests: List[str | None] | None = None) -> List[int]:
         """Persist messages that already passed ingest protection.
 
         This is an internal fast path for callers that need the protected form
@@ -772,16 +815,22 @@ class MessageStore:
         """
         if token_estimates is None:
             token_estimates = [0] * len(messages)
+        if replay_digests is None:
+            replay_digests = [None] * len(messages)
 
         ids = []
         with self._write_lock, self._conn:
-            for msg, est in zip(messages, token_estimates):
+            for msg, est, raw_digest in zip(messages, token_estimates, replay_digests):
                 tc = msg.get("tool_calls")
                 tc_json = json.dumps(tc) if tc else None
                 content_plain = _normalize_content_value(msg.get("content"))
                 search_content = _index_safe_text(msg.get("content"), self._ingest_protection_config)
+                raw_values = (content_plain, search_content, tc_json)
                 content_plain, search_content, tc_json = _mask_row_values(
                     self._ingest_protection_config, content_plain, search_content, tc_json
+                )
+                replay_digest = _kept_replay_digest(
+                    self._ingest_protection_config, raw_digest, raw_values, (content_plain, search_content, tc_json)
                 )
                 content_stored = _encrypted_or_plain(self._cipher, content_plain, field="content")
                 tool_calls_stored = _encrypted_or_plain(self._cipher, tc_json, field="tool_calls")
@@ -827,6 +876,10 @@ class MessageStore:
                         "host_message_timestamp" if observed_at is not None else None,
                     ),
                 )
+                if replay_digest is not None:
+                    self._conn.execute(
+                        "UPDATE messages SET replay_digest = ? WHERE store_id = ?", (replay_digest, cur.lastrowid)
+                    )
                 ids.append(cur.lastrowid)
         ensure_lcm_file_permissions(self.db_path)
         return ids

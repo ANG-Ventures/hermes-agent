@@ -827,6 +827,9 @@ def _mask_control_split_tokens(text: str, mask_fn) -> str:
     stripped = _CONTROL_CHARS_RE.sub("", text)
     if stripped == text:
         return text
+    if not _PREFIX_RE.search(stripped):
+        # Nothing to join: skip the per-char index walk (half the cost of masking a large row; t_1481197e).
+        return text
     orig_idx = [i for i, c in enumerate(text) if not _CONTROL_CHARS_RE.match(c)]
     out, matches = list(text), []
     for m in _PREFIX_RE.finditer(stripped):
