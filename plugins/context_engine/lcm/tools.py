@@ -2387,6 +2387,9 @@ def _message_hit_window(engine: "LCMEngine", hit: Dict[str, Any], query: str, ch
     of a message before it and on the start of a message after it. Nearest messages are filled first, later
     messages before earlier ones at the same distance; the text is returned in session order.
     """
+    from agent.redact import redact_sensitive_text
+    from agent.tool_dispatch_helpers import mask_cards_for_tool
+
     anchor = int(hit["store_id"])
     rows = engine._store.load_session_window(str(hit.get("session_id") or ""), anchor_store_id=anchor)
     at = next((i for i, row in enumerate(rows) if int(row["store_id"]) == anchor), None)
@@ -2398,7 +2401,9 @@ def _message_hit_window(engine: "LCMEngine", hit: Dict[str, Any], query: str, ch
         prefix = f"{rows[i].get('role') or '?'}: "
         if remaining <= len(prefix):
             break
-        content = str(rows[i].get("content") or "")
+        # Mask the WHOLE row before any offset or slice (Prism 3b95e777fdc4): a cut between a credential's label
+        # and its value would leave a bare value the result-level redactor no longer recognises.
+        content = mask_cards_for_tool("lcm_grep", redact_sensitive_text(str(rows[i].get("content") or ""), force=True))
         if i == at:
             start = _content_offset_for_query_match(content, query)
         else:

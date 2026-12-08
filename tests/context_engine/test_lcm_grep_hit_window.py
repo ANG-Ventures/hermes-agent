@@ -147,3 +147,65 @@ def test_switch_reads_the_config_keys(monkeypatch):
     monkeypatch.setenv("LCM_GREP_AGENT_RESULT_CHARS", "9000")
     cfg = LCMConfig.from_env()
     assert cfg.grep_agent_window_chars == 6000 and cfg.grep_agent_result_chars == 9000
+
+
+def test_window_masks_the_whole_row_before_slicing(tmp_path):
+    """Prism 3b95e777fdc4: a window edge between a credential's label and its value must not leak the value."""
+    token = "abC123" * 5 + "defG"  # synthetic; built at runtime
+    eng = _engine(tmp_path, grep_agent_window_chars=60)
+    try:
+        eng._store.append_batch("leg", [
+            {"role": "assistant", "content": "placeholder header row"},
+            {"role": "user", "content": "marmoset"},
+        ])
+        [(sid,)] = eng._store._conn.execute(
+            "SELECT store_id FROM messages WHERE content = 'placeholder header row'").fetchall()
+        raw = "Authorization: Bearer " + token  # raw SQL: a legacy row stored before ingest redaction covered it
+        eng._store._conn.execute("UPDATE messages SET content = ?, search_content = ? WHERE store_id = ?",
+                                 (raw, raw, sid))
+        eng._store._conn.commit()
+        out = eng.handle_tool_call("lcm_grep", {"query": "marmoset", "session_scope": "all", "match": "any"})
+        hit = next(r for r in json.loads(out)["results"] if r["session_id"] == "leg")
+        assert "marmoset" in hit["window"]
+        assert token not in out and token[:12] not in out and token[-12:] not in out
+    finally:
+        eng.shutdown()
+
+
+def test_cap_keeps_the_top_hit_when_it_alone_is_over_budget(tmp_path):
+    """Prism 8dccb4de52ae: a successful search never comes back empty; the top hit's window shrinks to fit."""
+    eng = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"), grep_agent_window_chars=6000),
+                    hermes_home=str(tmp_path))
+    eng._session_id = "cur"
+    try:
+        eng._store.append_batch("cjk", [{"role": "user", "content": "marmoset " + "\u5b57 " * 2300}])
+        [(sid,)] = eng._store._conn.execute(
+            "SELECT store_id FROM messages WHERE session_id = 'cjk'").fetchall()
+        out = eng.handle_tool_call("lcm_grep", {"query": "marmoset", "session_scope": "all", "match": "any",
+                                                "limit": 1})
+        assert len(out) <= 12_000  # measured on the serialized result, escaping included
+        decoded = json.loads(out)
+        assert len(decoded["results"]) == 1
+        top = decoded["results"][0]
+        assert top["store_id"] is not None
+        assert "results_dropped_for_size" not in decoded
+        assert top["session_id"] == "cjk" and top["store_id"] == sid
+        assert "marmoset" in top["window"] and len(top["window"]) < 6000
+    finally:
+        eng.shutdown()
+
+
+def test_cap_falls_back_to_snippet_and_id_then_drops():
+    hit = {"type": "message", "store_id": 7, "session_id": "s", "snippet": "the marmoset", "window": "w" * 5000,
+           "role": "user"}
+    base = {"query": "marmoset", "results": [hit]}
+    # window shrunk to fit
+    out = json.loads(engine_mod._cap_lcm_grep_result(json.dumps(base), 1000))
+    assert out["results"][0]["store_id"] == 7 and 0 < len(out["results"][0]["window"]) < 5000
+    # no room for any window: snippet and id survive
+    tight = len(json.dumps({**base, "results": [{k: v for k, v in hit.items() if k != "window"}]})) + 2
+    out = json.loads(engine_mod._cap_lcm_grep_result(json.dumps(base), tight))
+    assert out["results"][0]["store_id"] == 7 and out["results"][0]["snippet"] == "the marmoset"
+    # no room even for that: dropped and counted
+    out = json.loads(engine_mod._cap_lcm_grep_result(json.dumps(base), 60))
+    assert out["results"] == [] and out["results_dropped_for_size"] == 1

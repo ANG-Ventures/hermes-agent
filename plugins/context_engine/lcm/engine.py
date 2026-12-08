@@ -536,8 +536,11 @@ def _redact_lcm_tool_result(result: str) -> str:
 def _cap_lcm_grep_result(result: str, cap: int) -> str:
     """At most ``cap`` characters of an lcm_grep JSON result (t_0bfb2615; only with lcm.grep_agent_window_chars > 0).
 
-    Whole hits are cut from the end of ``results`` until the encoded result fits; ``results_dropped_for_size``
-    says how many. A result that already fits, or is not lcm_grep's JSON object, is returned unchanged.
+    The cap is measured on the serialized result, escaping included. Whole hits are cut from the end of
+    ``results`` until it fits; ``results_dropped_for_size`` says how many. The top hit is never cut while it can be
+    kept (Prism 8dccb4de52ae): its ``window`` is shrunk around the query match, then removed (the snippet and
+    store id stay), and only then is the hit dropped. A result that already fits, or is not lcm_grep's JSON
+    object, is returned unchanged.
     """
     if cap <= 0 or not isinstance(result, str) or len(result) <= cap:
         return result
@@ -549,14 +552,43 @@ def _cap_lcm_grep_result(result: str, cap: int) -> str:
     if not isinstance(hits, list) or not hits:
         return result
     ascii_only = result.isascii()
+
+    def encode(kept: list) -> str:
+        out = {**decoded, "results": kept}
+        if len(kept) < len(hits):
+            out["results_dropped_for_size"] = len(hits) - len(kept)
+        return json.dumps(out, ensure_ascii=ascii_only)
+
     kept = list(hits)
-    while kept:
+    while len(kept) > 1:
         kept.pop()
-        out = {**decoded, "results": kept, "results_dropped_for_size": len(hits) - len(kept)}
-        encoded = json.dumps(out, ensure_ascii=ascii_only)
+        encoded = encode(kept)
         if len(encoded) <= cap:
             return encoded
-    return encoded
+    top = kept[0]
+    window = top.get("window") if isinstance(top, dict) else None
+    if isinstance(window, str) and window:
+        # Largest window, centred on the query match, whose serialized result fits. The window text was masked
+        # whole before it was cut (tools._message_hit_window), so a shorter cut exposes nothing new.
+        centre = lcm_tools._content_offset_for_query_match(window, str(decoded.get("query") or ""))
+        lo, hi, best = 1, len(window) - 1, None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            text = lcm_tools._lcm_recall_content_window(window, match_start=centre, match_end=centre,
+                                                       char_cap=mid)["content"]
+            encoded = encode([{**top, "window": text}])
+            if len(encoded) <= cap:
+                best, lo = encoded, mid + 1
+            else:
+                hi = mid - 1
+        if best is not None:
+            return best
+    if isinstance(top, dict):
+        bare = {k: v for k, v in top.items() if k != "window"}
+        encoded = encode([bare])
+        if len(encoded) <= cap:
+            return encoded
+    return encode([])
 
 
 class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
