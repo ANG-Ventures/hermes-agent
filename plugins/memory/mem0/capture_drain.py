@@ -113,6 +113,25 @@ def _classify_add_error(exc: Exception) -> str:
     return "possibly_written"  # unknown/opaque -> fail closed
 
 
+def _own_home() -> str:
+    """This process context's HERMES_HOME (same resolver as the enqueue stamp), or ""."""
+    try:
+        try:
+            from .capture_router import active_home
+        except ImportError:
+            from capture_router import active_home  # type: ignore
+        return active_home()
+    except Exception:
+        return ""
+
+
+def _realpath_or_empty(path) -> str:
+    try:
+        return os.path.realpath(os.path.expanduser(str(path))) if path else ""
+    except Exception:
+        return ""
+
+
 class CaptureDrainWorker:
     def __init__(
         self,
@@ -139,8 +158,12 @@ class CaptureDrainWorker:
         target: Optional[str] = None,            # mem0 host this worker writes to (None = any)
         # home -> (experience lane | None, unresolved); None = capture_router.experience_lane_for_home
         experience_lane_fn: Optional[Callable[[Optional[str]], Any]] = None,
+        # This worker's own HERMES_HOME, for the foreign_home_seen detector only (rows are processed
+        # the same either way). None = resolve it here, in the constructing provider's context.
+        home: Optional[str] = None,
     ):
         self._q = queue
+        self._home_real = _realpath_or_empty(home if home is not None else _own_home())
         # Every profile on the machine shares one queue file, but a worker can only land rows in
         # its own mem0 host. So leasing, the outstanding count and drain ownership are all scoped
         # to (queue file, target host): a worker never holds another host's rows, and one host's
@@ -186,7 +209,9 @@ class CaptureDrainWorker:
         # observability counters (read by the digest). scrub_dead = a secret MAY be live in the store.
         self.stats = {"drained": 0, "dead": 0, "retried": 0, "reaped": 0, "scrubbed": 0, "scrub_dead": 0,
                       # rows whose queuing home's config could not be read: experience lane skipped
-                      "experience_unresolved": 0}
+                      "experience_unresolved": 0,
+                      # turn rows stamped with another home (counted only; processed as any row)
+                      "foreign_home_seen": 0}
 
     def _leasable_kinds(self) -> Optional[tuple]:
         """Row kinds this worker may claim now (None = every kind)."""
@@ -339,6 +364,7 @@ class CaptureDrainWorker:
             return self._drain_conclude(row)
         key = row["idem_key"]
         payload = row["payload"]
+        self._note_foreign_home(key, payload)
         messages = [
             {"role": "user", "content": payload.get("user", "")},
             {"role": "assistant", "content": payload.get("assistant", "")},
@@ -547,6 +573,21 @@ class CaptureDrainWorker:
             logger.warning("capture-router: routing failed for turn %s (mem0 write unaffected): %s",
                            key[:16], e)
 
+
+    def _note_foreign_home(self, key, payload) -> None:
+        """Detector only: count (and debug-log by key) a turn row stamped with a home other than
+        this worker's, compared by realpath. Unstamped rows are not counted. Never raises."""
+        try:
+            row_home = payload.get("home") if isinstance(payload, dict) else None
+            if not row_home or not self._home_real:
+                return
+            row_real = _realpath_or_empty(row_home)
+            if row_real and row_real != self._home_real:
+                self.stats["foreign_home_seen"] += 1
+                logger.debug("capture turn %s foreign_home_seen: row home %s, drain home %s",
+                             key, row_real, self._home_real)
+        except Exception:
+            pass
 
     def _experience_lane(self, home):
         """This row's experience lane from its queuing home's own config (the home stamped on the
