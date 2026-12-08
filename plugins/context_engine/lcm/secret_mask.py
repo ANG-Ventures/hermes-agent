@@ -13,6 +13,8 @@ span start, and an end inside one stops before it (or takes it whole when the pa
 """
 from __future__ import annotations
 
+import bisect
+import functools
 import json
 import re
 from typing import Callable, NamedTuple
@@ -166,6 +168,8 @@ def _piece_segments(content: str, lo: int, hi: int, masked: str) -> list[Segment
 # - Quoted fields (``"cookie": "a=b; c=d"``, ``{'cookie': '...'}``) may hold spaces and have no length bound, so a
 #   region inside a long one sees neither its label nor its closing quote. A text row or JSON leaf holding such a
 #   field longer than the margin is masked whole (Prism f19c3f63db6f); shorter ones fit the margin.
+# - Region edges never split a quoted-field or Authorization-header match of the whole row (or leaf): an edge inside
+#   one is widened to its whole span, so the region pairs quotes as the whole row does (t_77d20a58, _field_spans).
 REGION_MARGIN = 4096
 _CONTEXT = 256  # non-whitespace chars kept past a token that touches the region edge (label + separator)
 _STEP = 256  # least chars read per step of the walk, so a long whitespace run is crossed in few steps
@@ -264,14 +268,71 @@ def _snap(content: str, lo_bound: int, hi_bound: int, a: int, b: int) -> tuple[i
     return a, b
 
 
+_ESCAPE_RE = re.compile(r"\\(?:u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)", re.S)
+
+
+@functools.lru_cache(maxsize=8)
+def _field_spans(content: str, lo: int, hi: int, encoded: bool) -> tuple[tuple[int, int], ...]:
+    """Spans (source coordinates) of the quoted-field and Authorization-header matches over all of ``[lo, hi)``.
+
+    Those passes pair quotes / take a scheme word left to right, so a region edge inside one of these matches can
+    pair differently from the whole row: a short field's closing quote then opens a spurious match that swallows a
+    later ``"password"`` field's opening quote (the read of PR 782), or a long scheme word pushes the header label
+    out of the region (Prism 6b82a7d8c421). ``_region`` widens its edges to these spans (t_77d20a58). ``encoded``:
+    ``[lo, hi)`` is a JSON string leaf body, matched DECODED and mapped back. Static patterns only, so cacheable.
+    """
+    from agent.redact import _AUTH_HEADER_RE, _JSON_FIELD_RE, _PYTHON_REPR_FIELD_RE
+
+    raw = content[lo:hi]
+    if ":" not in raw:
+        return ()
+    text = json.loads('"' + raw + '"') if encoded else raw
+    spans: list[tuple[int, int]] = []
+    if '"' in text:
+        spans += [m.span() for m in _JSON_FIELD_RE.finditer(text)]
+    if "'" in text:
+        spans += [m.span() for m in _PYTHON_REPR_FIELD_RE.finditer(text)]
+    if "uthorization" in text or "UTHORIZATION" in text:  # the redactor's own gate
+        spans += [m.span() for m in _AUTH_HEADER_RE.finditer(text)]
+    if not spans:
+        return ()
+    if not encoded:
+        return tuple((lo + s, lo + e) for s, e in spans)
+    # decoded -> encoded offsets: every escape is one decoded char (a surrogate pair too)
+    dec_at: list[int] = []  # decoded index of each escape
+    enc_end: list[int] = []  # encoded offset just past it
+    shift = 0
+    for m in _ESCAPE_RE.finditer(raw):
+        dec_at.append(m.start() - shift)
+        enc_end.append(m.end())
+        shift += len(m.group(0)) - 1
+
+    def enc(d: int) -> int:
+        i = bisect.bisect_left(dec_at, d) - 1  # last escape that decodes before ``d``
+        return lo + (d if i < 0 else enc_end[i] + d - dec_at[i] - 1)
+
+    return tuple((enc(s), enc(e)) for s, e in spans)
+
+
 def _region(content: str, lo: int, hi: int, start: int, end: int, margin: int,
             encoded: bool = False) -> tuple[int, int]:
-    """The region masked for the cut ``[start, end)`` inside ``[lo, hi)`` (see REGION_MARGIN)."""
+    """The region masked for the cut ``[start, end)`` inside ``[lo, hi)`` (see REGION_MARGIN), each edge widened to
+    the whole of any quoted-field / Authorization match that straddles it (``_field_spans``)."""
     start, end = min(max(lo, start), hi), max(min(hi, end), lo)
     a, b = _snap(content, lo, hi, _walk(content, lo, hi, start, margin, -1, encoded),
                  _walk(content, lo, hi, end, margin, 1, encoded))
-    return _snap(content, lo, hi, _walk(content, lo, hi, a, _CONTEXT, -1, encoded),
+    a, b = _snap(content, lo, hi, _walk(content, lo, hi, a, _CONTEXT, -1, encoded),
                  _walk(content, lo, hi, b, _CONTEXT, 1, encoded))
+    spans = _field_spans(content, lo, hi, encoded) if (a > lo or b < hi) else ()
+    moved = True
+    while moved:  # a widened edge may land inside another (overlapping) span
+        moved = False
+        for s, e in spans:
+            if s < a < e:
+                a, moved = s, True
+            if s < b < e:
+                b, moved = e, True
+    return a, b
 
 
 def _no_dup_keys(pairs):

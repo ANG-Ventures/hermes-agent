@@ -8,6 +8,7 @@ These tests pin that the region cut shows what the whole-row cut shows, and that
 from __future__ import annotations
 
 import json
+import random
 
 import pytest
 
@@ -311,3 +312,90 @@ def test_quoted_field_closed_only_after_an_assignment_pass_is_masked(row):  # 24
 def test_short_quoted_fields_still_take_the_region_path():  # cost bound: no whole-row mask for ordinary fields
     row = 'x "password": "hunter2" y DB_PASSWORD=abc z ' + "alpha beta " * 3000
     assert not sm._long_quoted_field(row, sm._margin())
+
+
+# --- Region edges snap to whole-row field / header matches (t_77d20a58) ---------------------------------------------
+
+_SYNTH = "Zq7Synthetic" + "Pw9Kx2Lm"  # 20 chars, synthetic
+
+
+_RND = random.Random(7)
+
+
+def _prose(n: int) -> str:  # never repeats, so the mask alignment cannot sync on a copy of the same text
+    rnd = _RND
+    words = "alpha beta gamma delta lorem ipsum river stone cloud maple".split()
+    out: list[str] = []
+    while sum(map(len, out)) + len(out) < n:
+        out.append(rnd.choice(words))
+    return " ".join(out)[:n]
+
+
+def _shift_row(repr_shape: bool = False) -> str:
+    """A short quoted field opens before the region; its closing quote pairs with a later one inside the region and
+    swallows the opening quote of the "password" field (the read of PR 782, case_parity.py)."""
+    if repr_shape:
+        return (_prose(300) + " 'note': '" + _prose(3000) + "'msg': '" + _prose(3000) + "'password': '" + _SYNTH
+                + "' " + _prose(7200))
+    return (_prose(300) + ' "secret": "' + _prose(3000) + '"token": "' + _prose(3000) + '"password": "' + _SYNTH
+            + '" ' + _prose(7200))
+
+
+def _no_synth(text: str) -> bool:
+    from agent.redact import redact_sensitive_json
+
+    text = redact_sensitive_json(text, force=True, json_strings=True)  # the dispatcher's final pass
+    return not any(_SYNTH[i:i + 8] in text for i in range(len(_SYNTH) - 7))
+
+
+@pytest.mark.parametrize("row", [
+    _shift_row(),
+    _shift_row(repr_shape=True),
+    json.dumps({"role": "tool", "messages": [{"type": "text", "text": _shift_row()}]}),
+    json.dumps({"role": "tool", "messages": [{"type": "text", "text": _shift_row(repr_shape=True)}]}),
+    json.dumps({"output": "caf\u00e9 \U0001f600\n" * 40 + _shift_row()}),  # escapes shift leaf offsets
+], ids=["json-field-text", "repr-text", "json-field-in-leaf", "repr-in-leaf", "json-field-in-escaped-leaf"])
+@pytest.mark.parametrize("site", ["masked_window", "masked_page", "_masked_slice"])
+def test_region_starting_inside_a_short_quoted_field_pairs_quotes_like_the_whole_row(row, site):
+    from plugins.context_engine.lcm import tools as lcm_tools
+
+    label = "password" + ('\\"' if row.startswith("{") else '"')
+    at = row.index(label if "'password'" not in row else "password'")  # just after the label's opening quote
+    assert _no_synth(_whole_row_window(row, at, 200))
+    if site == "masked_window":
+        text = _region_window(row, at, 200)
+    elif site == "masked_page":
+        page = sm.region_page(row, at, lambda _v: 200, 200)
+        text = row[at:at + 200] if page is None else page.text
+    else:
+        out = lcm_tools._masked_slice(row, at, lambda _v: 200, 200)
+        text = row[at:at + 200] if out is None else out["content"]
+    assert _no_synth(text), text[:80]
+
+
+def test_lcm_expand_on_the_quote_shift_row_returns_the_password_masked(tmp_path):
+    """The read's end-to-end repro: lcm_expand through LCMEngine.handle_tool_call."""
+    from plugins.context_engine.lcm.config import LCMConfig
+    from plugins.context_engine.lcm.engine import LCMEngine
+
+    row = _shift_row()
+    eng = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
+    try:
+        eng._session_id = "s2"
+        (sid,) = eng._store.append_batch("s1", [{"role": "tool", "content": "placeholder"}])
+        eng._store._conn.execute("UPDATE messages SET content=?, search_content=? WHERE store_id=?", (row, row, sid))
+        eng._store._conn.commit()
+        off = row.index('"password"') + 1
+        out = eng.handle_tool_call("lcm_expand", {"store_id": sid, "content_offset": off, "max_tokens": 100})
+    finally:
+        eng.shutdown()
+    assert "password" in out and _no_synth(out)
+
+
+def test_authorization_scheme_longer_than_one_snap_keeps_the_header_label():  # Prism 6b82a7d8c421
+    row = "Authorization: " + "S" * 600 + " " + "v" * 10000 + " tail"
+    at = row.index("vvvv") + 4500
+    whole = _whole_row_window(row, at, 32)
+    assert "vvvvvvvv" not in whole
+    region = _region_window(row, at, 32)
+    assert region == whole
