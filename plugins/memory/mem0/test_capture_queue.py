@@ -264,3 +264,97 @@ def test_scrubber_nl_credentials_no_false_positives():
     ]
     for f in clean:
         assert scrub.is_secret(f) is False, f"false positive on: {f}"
+
+
+# ---- Unprefixed credential labels (Prism 774d138fee4a, t_c704bd3b) -----------------------------
+# The mem0 admin key has no vendor prefix (see __init__.initialize), so only its LABEL can flag it.
+# The label pattern used to need a word boundary on both sides of `api_key`, so an underscore
+# before it (`MEM0_ADMIN_API_KEY=`, `"admin_api_key"`) or a closing JSON quote after it hid the
+# value. Values are synthetic and assembled from fragments (gitleaks-clean source bytes).
+_FX_ADMIN = "m0Q7rT2x" + "Lp9KzW4vN8bC" + "3dF6hJ1"
+
+UNPREFIXED_LABEL_CORPUS = [
+    ("env line MEM0_ADMIN_API_KEY", f"MEM0_ADMIN_API_KEY={_FX_ADMIN}"),
+    ("json admin_api_key", '{"host": "https://mem0.ace", "admin_api_key": "' + _FX_ADMIN + '"}'),
+    # Other labels the provider documents for the same unprefixed admin key (README self-hosted).
+    ("env line MEM0_API_KEY", f'echo "MEM0_API_KEY={_FX_ADMIN}" >> ~/.hermes/.env'),
+    ("server env ADMIN_API_KEY", f"export ADMIN_API_KEY='{_FX_ADMIN}'"),
+    ("json api_key", '{"host": "http://localhost:8888", "api_key": "' + _FX_ADMIN + '"}'),
+]
+
+
+@pytest.mark.parametrize("label,text", UNPREFIXED_LABEL_CORPUS)
+def test_scrubber_catches_unprefixed_credential_labels(label, text):
+    assert "labeled_secret_assignment" in scrub.scan(text), f"{label}: admin key leaked through"
+
+
+def test_scrubber_unprefixed_label_near_misses_stay_clean():
+    clean = [
+        # the label named in prose, no value assigned
+        "Set admin_api_key in mem0.json to the server's ADMIN_API_KEY before restarting.",
+        # a 1Password reference is a pointer, not the secret
+        "MEM0_ADMIN_API_KEY=op://Fleet/mem0-selfhost/admin_api_key",
+        # the README placeholder is too short to be a key
+        '{"api_key": "your-admin-api-key"}',
+        # a longer identifier that only contains the label is not the label
+        "the api_key_rotation_schedule: monthly_on_the_first_sunday",
+    ]
+    for f in clean:
+        assert scrub.is_secret(f) is False, f"false positive on: {f}"
+
+
+# ---- An assignment never borrows its value from the next line (Prism ec42bc4c719b, t_c704bd3b) --
+# scan() strips op:// refs; the stripped label used to be left as `KEY=` and `\s*` crossed the
+# newline, so the next .env setting read as the credential and the fact was dropped.
+def test_scrubber_label_does_not_borrow_value_across_lines():
+    clean = [
+        "MEM0_ADMIN_API_KEY=op://Fleet/mem0-selfhost/admin_api_key\nMEM0_PREFETCH_JOIN_TIMEOUT_S=10",
+        "MEM0_ADMIN_API_KEY=\nMEM0_PREFETCH_JOIN_TIMEOUT_S=10",
+    ]
+    for f in clean:
+        assert scrub.is_secret(f) is False, f"false positive on: {f!r}"
+    # a real value on the label's own line is still caught when the next line is a setting
+    assert "labeled_secret_assignment" in scrub.scan(
+        f"MEM0_ADMIN_API_KEY={_FX_ADMIN}\nMEM0_PREFETCH_JOIN_TIMEOUT_S=10"
+    )
+
+
+# Expected gap (operator decides, t_c704bd3b): scan() deletes an op:// ref (main's behaviour), so a
+# ref followed by another token on the SAME line leaves `KEY= <token>`, and a 20+ char token reads as
+# the value. Main returns [] here only because its label pattern never matched MEM0_ADMIN_API_KEY.
+@pytest.mark.xfail(strict=True, reason="op:// ref is deleted, so the next same-line token reads as the value")
+def test_scrubber_op_ref_then_same_line_token_stays_clean():
+    assert scrub.is_secret(
+        "MEM0_ADMIN_API_KEY=op://Fleet/mem0-selfhost/admin_api_key MEM0_PREFETCH_JOIN_TIMEOUT_S"
+    ) is False
+
+
+# ---- A JSON key and its value may sit on different lines (Prism ec42bc4c719b round 2) ----------
+# Pretty-printed mem0.json puts whitespace (a newline) between `"api_key":` and the quoted value;
+# the same-line rule for .env must not hide that value.
+def test_scrubber_catches_quoted_json_value_on_next_line():
+    for text in (
+        '{"api_key":\n  "' + _FX_ADMIN + '"}',
+        '{\n  "admin_api_key"\n    :\n  "' + _FX_ADMIN + '"\n}',
+    ):
+        assert "labeled_secret_assignment" in scrub.scan(text), f"leaked: {text!r}"
+    # a quoted JSON key whose value is a 1Password ref stays clean, even before another setting
+    assert scrub.is_secret('{"api_key":\n  "op://Fleet/mem0-selfhost/admin_api_key",\n  "timeout": 10}') is False
+
+
+# ---- A quoted ref before a quoted passphrase still flags the passphrase (Prism d0333413010c) ----
+# scan() deletes the op:// ref (main's behaviour); the passphrase that follows should still be found.
+# Expected gap (operator decides, t_c704bd3b): main 3ace13ef45 also returns [] for this text; the hit
+# Prism compared against existed only at 790058ee (the <op-ref> placeholder). Not a regression vs main.
+@pytest.mark.xfail(strict=True, reason="returns [] on main too; only the reverted <op-ref> placeholder caught it")
+def test_scrubber_quoted_passphrase_after_quoted_op_ref_is_caught():
+    text = 'The password is stored at "op://Example/studio/sudo" and "blue orchid" is its current value.'
+    assert "nl_credential_quoted" in scrub.scan(text)
+
+
+# A hit of main's label pattern is unchanged by the widened one (operator, t_c704bd3b): an unquoted
+# value on the line after its label (YAML block style) was caught on main and still is.
+def test_scrubber_main_label_hits_are_kept():
+    for f in ("password:\n  " + "a1B2" * 6, "api_key =\n" + "Zx9_" * 6):
+        assert "labeled_secret_assignment" in scrub.scan(f), f"lost a main hit on: {f!r}"
+
