@@ -766,14 +766,23 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             # session, not the reused thread. ``cwd`` pins what the system prompt reports as the
             # working directory — otherwise it advertises the Hermes workspace while tools are
             # rooted at the client's project and edits land outside it. ``cron_session=""`` masks
-            # any leaked process-global HERMES_CRON_SESSION.
+            # any leaked process-global HERMES_CRON_SESSION. Nothing here drains the completion queue, so
+            # a background delegate_task joins inline and its result returns in this turn (t_09a0e73f).
             def _session_context() -> Callable[[], None]:
-                from gateway.session_context import clear_session_vars, set_session_vars
+                from gateway.session_context import (
+                    _SESSION_DELEGATION_ASYNC, clear_session_vars, declare_stateless_for_delegation, set_session_vars,
+                )
 
                 tokens = set_session_vars(
                     session_key=session_id, session_id=session_id, cwd=state.cwd, cron_session="",
                 )
-                return lambda: clear_session_vars(tokens)
+                delegation_token = declare_stateless_for_delegation()
+
+                def _clear() -> None:
+                    _SESSION_DELEGATION_ASYNC.reset(delegation_token)
+                    clear_session_vars(tokens)
+
+                return _clear
 
             def _approval() -> Callable[[], None]:
                 from tools import terminal_tool

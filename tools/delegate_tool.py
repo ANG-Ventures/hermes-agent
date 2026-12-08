@@ -4418,9 +4418,9 @@ def _delegate_task_impl(
         # wake-capable session id is bound (upstream 49ef015ca3).
         _finite = False
         try:
-            from gateway.session_context import async_delivery_supported, get_session_env
+            from gateway.session_context import delegation_async_supported, get_session_env
             _finite = get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1"
-            _async_ok = (not _finite) and async_delivery_supported()
+            _async_ok = (not _finite) and delegation_async_supported()
         except Exception:
             _async_ok = True
 
@@ -4910,7 +4910,7 @@ def _delegate_task_impl(
                     "background=true is not available in this session — it cannot "
                     "receive a detached subagent result after the turn ends (a "
                     "finite chat using -Q, --oneshot, or non-TTY stdio, `hermes -z`, a cron job, a Kanban "
-                    "worker, or a stateless HTTP endpoint). The subagent(s) ran "
+                    "worker, an ACP editor session, or a stateless HTTP endpoint). The subagent(s) ran "
                     "SYNCHRONOUSLY and the result is included above."
                 )
             return json.dumps(_sync_result, ensure_ascii=False)

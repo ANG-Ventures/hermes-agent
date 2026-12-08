@@ -7,7 +7,7 @@ other's routing ids.  ``get_session_env`` is a drop-in for ``os.getenv``.
 
 import os
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from typing import Any, Iterator
 
 import logging
@@ -483,6 +483,21 @@ def async_delivery_supported() -> bool:
         return False
     value = _SESSION_ASYNC_DELIVERY.get()
     return True if value is _UNSET else bool(value)
+
+
+# ACP has no consumer for detached delegate_task results (nothing under acp_adapter drains the
+# completion queue), so it opts out for delegation only; terminal notify keeps async delivery.
+_SESSION_DELEGATION_ASYNC = ContextVar("HERMES_SESSION_DELEGATION_ASYNC", default=True)
+
+
+def declare_stateless_for_delegation() -> Token:
+    """Make background delegate_task join inline in this context; reset with ``_SESSION_DELEGATION_ASYNC.reset``."""
+    return _SESSION_DELEGATION_ASYNC.set(False)
+
+
+def delegation_async_supported() -> bool:
+    """Whether a detached delegate_task result can reach this session after the turn ends."""
+    return _SESSION_DELEGATION_ASYNC.get() and async_delivery_supported()
 
 
 def session_history_delivery_supported() -> bool:
