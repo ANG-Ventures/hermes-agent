@@ -33,13 +33,20 @@ DEFAULTS: Dict[str, Any] = {
     # server refuses metadata over MEM0_MAX_METADATA_BYTES (64 KiB) with a 413, which the drain
     # dead-letters, so the byte cap keeps a non-ASCII turn from costing its whole capture.
     "max_chars": 6000,
-    "max_json_bytes": 24000,
+    "max_json_bytes": 24000,  # clamped to MAX_JSON_BYTES
     # recall: total excerpt characters per query, and at most this many per fact
     "recall_budget_chars": 2400,
     "excerpt_chars": 800,
 }
 
+# Hard ceiling on the stored source's JSON size, whatever mem0.json says: half the server's 64 KiB
+# metadata limit, leaving the rest for the other metadata keys, so the source can never be what
+# turns an add into a 413.
+MAX_JSON_BYTES = 32768
+
 _ELLIPSIS = "…"
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _STOP = frozenset(
     "the and for are was were what which who whom whose when where why how did does done has have had "
     "that this with from into about our your you his her its their they them there then than not but "
@@ -67,6 +74,7 @@ def resolve(raw: Any) -> Dict[str, Any]:
                 out[k] = v
         except (TypeError, ValueError):
             pass
+    out["max_json_bytes"] = min(out["max_json_bytes"], MAX_JSON_BYTES)
     return out
 
 
@@ -75,7 +83,15 @@ def _scrub(text: str) -> Optional[str]:
     one the drain runs on facts (no entropy check: bare SHAs are what we are keeping). If the
     redacted text as a whole still trips it (a pattern spanning lines), store nothing."""
     out = []
+    in_pem = False
     for line in text.split("\n"):
+        # a private key's body lines match no pattern: drop everything from BEGIN to END
+        # (or to the end of the text when the END line is missing)
+        if in_pem or _PEM_BEGIN.search(line):
+            if not in_pem:
+                out.append("[redacted: pem_private_key]")
+            in_pem = not _PEM_END.search(line)
+            continue
         hits = capture_scrub.scan(line)
         out.append(f"[redacted: {','.join(sorted(set(hits)))}]" if hits else line)
     res = "\n".join(out)
@@ -96,10 +112,14 @@ def _cap(text: str, max_chars: int) -> str:
 def build_source(user: str, assistant: str, *, max_chars: int, max_json_bytes: int) -> Optional[str]:
     """The text stored as metadata `source_text` for one captured turn, or None (nothing to store,
     or the scrub refused it). The user side is kept whole when it fits in half the cap."""
-    user = (user or "").strip()
-    assistant = (assistant or "").strip()
+    # scrub BEFORE clipping, so a cap can never cut a label away from the value it marks
+    user = _scrub((user or "").strip())
+    assistant = _scrub((assistant or "").strip())
+    if user is None or assistant is None:
+        return None
     if not user and not assistant:
         return None
+    max_json_bytes = min(max_json_bytes, MAX_JSON_BYTES)
     u_part = f"user: {user}" if user else ""
     a_part = f"assistant: {assistant}" if assistant else ""
     if u_part and a_part:
@@ -132,6 +152,11 @@ def _terms(query: str) -> List[str]:
     return seen[:24]
 
 
+def _term_re(t: str):
+    # identifier boundaries: "73" must not match inside "736" or "pr73x"
+    return re.compile(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])")
+
+
 def excerpt(text: str, query: str, width: int) -> str:
     """At most `width` characters of `text`: the window holding the most distinct query terms
     (ties: the earliest), or the head when no term occurs. Cut points carry an ellipsis."""
@@ -141,20 +166,18 @@ def excerpt(text: str, query: str, width: int) -> str:
         return text
     low = text.lower()
     terms = _terms(query)
+    pats = [_term_re(t) for t in terms]
     positions: List[int] = []
-    for t in terms:
-        start = 0
-        while len(positions) < 400:
-            p = low.find(t, start)
-            if p < 0:
+    for pat in pats:
+        for m in pat.finditer(low):
+            positions.append(m.start())
+            if len(positions) >= 400:
                 break
-            positions.append(p)
-            start = p + 1
     best_start, best_score = 0, 0
     for p in sorted(set(positions)):
         s = min(max(0, p - width // 3), len(text) - width)
         window = low[s:s + width]
-        score = sum(1 for t in terms if t in window)
+        score = sum(1 for pat in pats if pat.search(window))
         if score > best_score:
             best_start, best_score = s, score
     s, e = best_start, best_start + width

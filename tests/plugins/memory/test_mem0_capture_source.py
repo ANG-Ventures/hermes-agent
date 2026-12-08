@@ -212,11 +212,38 @@ def test_build_source_fits_the_metadata_byte_cap_for_non_ascii_text():
     assert src and len(json.dumps(src).encode("utf-8")) <= 24000
 
 
-def test_build_source_refuses_a_secret_spanning_lines():
-    # a PEM block: the marker line is redacted, and nothing secret-shaped is left
-    src = cs.build_source("key?", "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n", max_chars=6000,
-                          max_json_bytes=24000)
-    assert "BEGIN RSA PRIVATE KEY" not in src
+def test_build_source_drops_a_private_key_body():
+    # Prism c0cb628bb94d: the body lines of a PEM block match no pattern on their own
+    body = "MIIEowIBAAKCAQEAs3cr3tK3yB0dyL1n3\nQwErTyUiOpAsDfGhJkLzXcVbNm1234567"
+    pem = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----"
+    src = cs.build_source("key?", f"here it is\n{pem}\ndone", max_chars=6000, max_json_bytes=24000)
+    assert "MIIEow" not in src and "Nm1234567" not in src and "PRIVATE KEY" not in src
+    assert src.endswith("[redacted: pem_private_key]\ndone")
+    # no END line: everything after BEGIN goes
+    src = cs.build_source("key?", f"-----BEGIN PRIVATE KEY-----\n{body}", max_chars=6000, max_json_bytes=24000)
+    assert "MIIEow" not in src
+
+
+def test_build_source_scrubs_before_the_cap_cuts_a_label_away():
+    # Prism f946e9805f4d: clipping first kept the token and dropped "Bearer"
+    reply = "x" * 3700 + "\nAuthorization: Bearer " + "A" * 24 + " " + "y" * 2370
+    src = cs.build_source("q", reply, max_chars=6000, max_json_bytes=24000)
+    assert "A" * 24 not in src
+
+
+def test_source_bytes_are_clamped_below_the_server_metadata_limit():
+    # Prism d08f47823802 / 64551dd68588: configured caps above the 64 KiB limit cannot make a 413
+    st = cs.resolve({"write": True, "max_chars": 100000, "max_json_bytes": 100000})
+    assert st["max_json_bytes"] == cs.MAX_JSON_BYTES
+    src = cs.build_source("q", "word " * 14000, max_chars=100000, max_json_bytes=100000)
+    assert len(json.dumps(src).encode("utf-8")) <= cs.MAX_JSON_BYTES
+
+
+def test_excerpt_matches_identifiers_on_boundaries():
+    # Prism b53815cfe1e1: "PR 73" must not be found inside "PR 736"
+    text = "PR 736" + " x" * 500 + " PR 73 merged"
+    ex = cs.excerpt(text, "PR 73", 800)
+    assert "PR 73 merged" in ex
 
 
 def test_excerpt_centres_on_the_query_terms():
