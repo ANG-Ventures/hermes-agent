@@ -138,6 +138,43 @@ def test_policy_default_off_and_floor(tmp_path):
     assert pol["max_rows"] == 5000 and pol["archive_keep_days"] == 365
 
 
+@pytest.mark.parametrize("bad", [0, 0.5, -30, "x", None, True, float("nan"), float("inf"),
+                                 "nan", "-1", [365]])
+def test_bad_archive_keep_days_refuses_retention_and_keeps_archives(tmp_path, bad):
+    # Prism cb1bcde1ea05: a bad archive_keep_days was clamped to 1 day; it must refuse instead.
+    q = CaptureQueue(str(tmp_path / "cq.db"))
+    arch = tmp_path / "arch"
+    arch.mkdir()
+    old = arch / f"{cr.ARCHIVE_PREFIX}{cr._target_key(T)}-20260101T000000Z-x{cr.ARCHIVE_SUFFIX}"
+    old.write_bytes(b"x")
+    two_days_ago = time.time() - 2 * DAY
+    os.utime(old, (two_days_ago, two_days_ago))
+    before = cr.POLICY_REFUSALS
+    pol = cr.resolve_policy({"enabled": True, "archive_dir": str(arch),
+                             "archive_keep_days": bad}, q.db_path)
+    assert pol is None
+    assert cr.POLICY_REFUSALS == before + 1
+    assert old.exists()
+    for days in (float("nan"), float("inf"), 0.5):
+        with pytest.raises(ValueError):
+            cr.prune_archives(str(arch), days, target=T)
+        with pytest.raises(ValueError):
+            cr.run_retention(q.db_path, str(arch), keep_days=14, target=T,
+                             archive_keep_days=days)
+    assert old.exists()
+
+
+def test_bad_archive_keep_days_pipeline_never_starts_retention(tmp_path):
+    arch = tmp_path / "arch"
+    p = make_pipeline(tmp_path, FakeStore(),
+                      retention={"enabled": True, "archive_dir": str(arch),
+                                 "archive_keep_days": -5})
+    _old_done(p._queue)
+    assert p._maybe_retention() is None
+    assert p._queue.counts()["done"] == 1
+    assert not arch.exists()
+
+
 def test_config_schema_accepts_block():
     import config_schema as cs
     def mine(cfg):

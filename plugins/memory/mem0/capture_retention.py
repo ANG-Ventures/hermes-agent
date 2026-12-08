@@ -41,6 +41,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import secrets
 import socket
@@ -78,30 +79,59 @@ def _truthy(v: Any) -> bool:
     return v is True or str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
+# Policies refused for an invalid or out-of-range value since process start (each also logged).
+POLICY_REFUSALS = 0
+
+
+def _days_ok(v: float) -> bool:
+    """A day count retention may act on: finite and at least MIN_KEEP_DAYS (NaN fails both)."""
+    return math.isfinite(v) and v >= MIN_KEEP_DAYS
+
+
+def _refuse(why: str) -> None:
+    global POLICY_REFUSALS
+    POLICY_REFUSALS += 1
+    logger.warning("mem0 capture retention: %s; retention off, archives untouched (refusal %d)",
+                   why, POLICY_REFUSALS)
+
+
 def resolve_policy(cfg: Any, queue_path: str) -> Optional[Dict[str, Any]]:
     """mem0.json ``capture_retention`` block -> policy dict, or None when retention is off.
-    keep_days below MIN_KEEP_DAYS is refused (None): the liveness check reads recent done rows.
+    An invalid or out-of-range keep_days / archive_keep_days (non-numeric, bool, NaN, inf, below
+    MIN_KEEP_DAYS) refuses the whole policy (counted in POLICY_REFUSALS, logged): it is never
+    clamped, so a typo can not become a 1-day archive expiry.
     Pure: touches no filesystem (it runs while the pipeline is built)."""
     if not isinstance(cfg, dict) or not _truthy(cfg.get("enabled", False)):
         return None
+    days = {}
+    for key, default in (("keep_days", DEFAULT_KEEP_DAYS),
+                         ("archive_keep_days", DEFAULT_ARCHIVE_KEEP_DAYS)):
+        raw = cfg.get(key, default)
+        try:
+            if isinstance(raw, bool):
+                raise ValueError("bool")
+            days[key] = float(raw)
+        except (TypeError, ValueError):
+            _refuse(f"{key}={raw!r} is not a number")
+            return None
+        if not _days_ok(days[key]):
+            _refuse(f"{key}={raw!r} is out of range (finite, >= {MIN_KEEP_DAYS})")
+            return None
     try:
-        keep_days = float(cfg.get("keep_days", DEFAULT_KEEP_DAYS))
         interval_h = float(cfg.get("interval_h", DEFAULT_INTERVAL_H))
         max_rows = int(cfg.get("max_rows_per_run", DEFAULT_MAX_ROWS))
-        archive_keep_days = float(cfg.get("archive_keep_days", DEFAULT_ARCHIVE_KEEP_DAYS))
-    except (TypeError, ValueError):
-        logger.warning("mem0 capture retention: a numeric setting is not numeric; retention off")
+    except (TypeError, ValueError, OverflowError):
+        _refuse("interval_h or max_rows_per_run is not a number")
         return None
-    if keep_days < MIN_KEEP_DAYS:
-        logger.warning("mem0 capture retention: keep_days=%s < %s; retention off",
-                       keep_days, MIN_KEEP_DAYS)
+    if not math.isfinite(interval_h):
+        _refuse(f"interval_h={interval_h!r} is not finite")
         return None
     # The default archive is a local folder next to the queue file, never a network mount.
     archive_dir = cfg.get("archive_dir") or os.path.join(
         os.path.dirname(os.path.abspath(queue_path)), "archive")
-    return {"keep_days": keep_days, "interval_s": max(1.0, interval_h) * 3600.0,
+    return {"keep_days": days["keep_days"], "interval_s": max(1.0, interval_h) * 3600.0,
             "archive_dir": os.path.expanduser(str(archive_dir)), "max_rows": max(1, max_rows),
-            "archive_keep_days": max(MIN_KEEP_DAYS, archive_keep_days)}
+            "archive_keep_days": days["archive_keep_days"]}
 
 
 def _target_key(target: str) -> str:
@@ -198,8 +228,8 @@ def prune_archives(archive_dir: str, keep_days: float, now: Optional[float] = No
                    target: str) -> int:
     """Delete ``target``'s archive files older than keep_days (by mtime). Returns the count.
     Other targets' archives in the same directory are never touched."""
-    if keep_days < MIN_KEEP_DAYS:
-        raise ValueError(f"archive_keep_days must be >= {MIN_KEEP_DAYS}")
+    if not _days_ok(keep_days):
+        raise ValueError(f"archive_keep_days must be finite and >= {MIN_KEEP_DAYS}")
     now = time.time() if now is None else now
     cutoff = now - keep_days * 86400.0
     prefix = f"{ARCHIVE_PREFIX}{_target_key(target)}-"
@@ -226,12 +256,12 @@ def run_retention(db_path: str, archive_dir: str, *, keep_days: float, target: s
     profile writes to; rows of other targets are never selected). Returns a summary dict (also
     logged to retention-log.jsonl unless dry_run). Raises on an I/O error before any delete;
     never deletes an unverified row."""
-    if keep_days < MIN_KEEP_DAYS:
-        raise ValueError(f"keep_days must be >= {MIN_KEEP_DAYS}")
+    if not _days_ok(keep_days):
+        raise ValueError(f"keep_days must be finite and >= {MIN_KEEP_DAYS}")
     if target is None:
         raise ValueError("target is required (retention never sweeps the whole shared queue)")
-    if archive_keep_days < MIN_KEEP_DAYS:  # checked before any write: a negative value would
-        raise ValueError(f"archive_keep_days must be >= {MIN_KEEP_DAYS}")  # expire the new archive
+    if not _days_ok(archive_keep_days):  # checked before any write: a bad value would
+        raise ValueError(f"archive_keep_days must be finite and >= {MIN_KEEP_DAYS}")  # expire it
     now = time.time() if now is None else now
     cutoff = now - keep_days * 86400.0
     os.makedirs(archive_dir, mode=0o700, exist_ok=True)

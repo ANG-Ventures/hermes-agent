@@ -246,7 +246,10 @@ password disclosure is replaced whole), writes them to `archive_dir/capture-done
 (0600), reads the file back row by row, and only then deletes them. A run that hits the cap
 leaves the target due, so the next hourly check continues. Pending, inflight and dead rows are
 never touched. Archive files older than `archive_keep_days` are deleted. Each run appends its
-before/after counts to `archive_dir/retention-log.jsonl`.
+before/after counts to `archive_dir/retention-log.jsonl`. A `keep_days` or `archive_keep_days`
+that is not a finite number of at least 1 turns retention off for that process (logged as a
+warning, counted in `capture_retention.POLICY_REFUSALS`); it is never clamped, and no archive is
+touched.
 
 `archive_dir` defaults to `<queue dir>/archive`, a local folder on the host. Do not point it at a
 network mount: the archive still holds (scrubbed) turn text, and a hung mount stalls the retention
