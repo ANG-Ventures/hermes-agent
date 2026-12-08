@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,10 @@ KNOWN: dict[str, tuple[str, str]] = {
 }
 
 _JOB_ID = re.compile(r"Created job: (\S+)")
+# Hosted 4-vCPU Windows after t_e48a44b2, #763 probe jobs 147391744005 / 147404645579: `cron create`
+# 13.6 / 9.9 s. Pre-fix it was 42.8-43.5 s (two 16.6 s Get-CimInstance scans); 25 s still trips if
+# even one CIM scan comes back on top of the slower sample (13.6 + 16.6 s).
+_CREATE_BUDGET_S = 25
 
 
 def _native_process_path() -> str:
@@ -53,40 +58,45 @@ def _native_process_path() -> str:
     return os.pathsep.join(kept)
 
 
-def _run_script_job(home: WinHome, script: str, env_extra: dict[str, str] | None = None) -> tuple[dict, str]:
-    import time as _probe_t; _t0 = _probe_t.monotonic()  # PROBE t_e48a44b2 (removed before handback)
+def _run_script_job(home: WinHome, script: str, env_extra: dict[str, str] | None = None) -> tuple[dict, str, float, float]:
+    """Create + run a script job; returns (job, delivered output, `cron create` seconds, `cron run` seconds)."""
+    started = time.monotonic()
     created = hermes(home, "cron", "create", "1d", "--name", "win-script", "--script", script,
                      "--no-agent", "--deliver", "local", cwd=home.profile, env_extra=env_extra)
+    create_s = time.monotonic() - started
     match = _JOB_ID.search(created.stdout)
     assert created.returncode == 0 and match, created.tail()
     job_id = match.group(1)
-    _t1 = _probe_t.monotonic()
+    started = time.monotonic()
     ran = hermes(home, "cron", "run", job_id, cwd=home.profile, env_extra=env_extra)
-    print(f"PROBE t_e48a44b2 create={_t1 - _t0:.1f}s run={_probe_t.monotonic() - _t1:.1f}s")
+    run_s = time.monotonic() - started
     assert ran.returncode == 0 and "Ran now:" in ran.stdout, f"job did not run synchronously:\n{ran.tail()}"
     # Runtime fields (last_status, last_error) live in cron/runtime_state.db since t_94e91559;
     # jobs.json is a coalesced mirror a short-lived `cron run` exits before flushing.
     job = next(j for j in merged_jobs(home.hermes_home / "cron" / "jobs.json") if j["id"] == job_id)
     outputs = sorted((home.hermes_home / "cron" / "output" / job_id).glob("*.md"))
-    return job, outputs[-1].read_text(encoding="utf-8") if outputs else ""
+    return job, outputs[-1].read_text(encoding="utf-8") if outputs else "", create_s, run_s
 
 
 @pytest.mark.slow_test(
-    120,
-    reason="Hosted 4-vCPU Windows: measured body 46.6-47.7s; `cron create` is 43s of it (two 15s "
-    "Get-CimInstance gateway-scan timeouts, no wmic), `cron run` 4s",
+    40,
+    reason="Hosted 4-vCPU Windows: measured body 20.5 / 12.9s (create 13.6 / 9.9s, run 6.9 / 3.0s; "
+    "#763 jobs 147391744005, 147404645579); 40s stays below the 46.6-47.7s pre-t_e48a44b2 body",
 )
 def test_python_script_job_delivers_stdout(tmp_path: Path) -> None:
-    import time as _probe_t; _tb = _probe_t.monotonic()  # PROBE t_e48a44b2
+    started = time.monotonic()
     marker = nonce("PYJOB")
     home = make_home(tmp_path, "http://127.0.0.1:9/v1")  # no-agent: the model is never called
     scripts = home.hermes_home / "scripts"
     scripts.mkdir(parents=True)
     (scripts / "report.py").write_text(f"import sys\nprint('{marker}', sys.platform)\n", encoding="utf-8")
-    job, output = _run_script_job(home, "report.py")
+    job, output, create_s, run_s = _run_script_job(home, "report.py")
     assert job["last_status"] == "ok", f"python script job failed: {job.get('last_error')}\n{output}"
     assert f"{marker} win32" in output, f"script stdout not delivered:\n{output}"
-    print(f"PROBE t_e48a44b2 body={_probe_t.monotonic() - _tb:.1f}s")
+    body_s = time.monotonic() - started
+    assert create_s < _CREATE_BUDGET_S, (
+        f"`hermes cron create` took {create_s:.1f}s (budget {_CREATE_BUDGET_S}s; run {run_s:.1f}s, body {body_s:.1f}s): "
+        "the gateway-liveness scan is slow again (t_e48a44b2: two 15s Get-CimInstance timeouts = 43s)")
 
 
 def test_sh_script_job_runs_under_git_bash(tmp_path: Path) -> None:
@@ -98,7 +108,7 @@ def test_sh_script_job_runs_under_git_bash(tmp_path: Path) -> None:
     scripts.mkdir(parents=True)
     (scripts / "report.sh").write_bytes(f'#!/usr/bin/env bash\necho "{marker}" "$(uname -s)"\n'.encode())
     native_path = _native_process_path()
-    job, output = _run_script_job(home, "report.sh", env_extra={"PATH": native_path})
+    job, output, _, _ = _run_script_job(home, "report.sh", env_extra={"PATH": native_path})
     bare = shutil.which("bash", path=native_path)
     with known_gate(KNOWN, "sh_script", raises=KnownBugSymptom):
         expect(job["last_status"] == "ok" and marker in output,
