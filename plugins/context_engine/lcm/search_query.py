@@ -396,3 +396,44 @@ def build_snippet(text: str, terms: List[str], width: int = 80) -> str:
                 snippet = snippet + "..."
             return snippet
     return content[:width] + ("..." if len(content) > width else "")
+
+
+# -- Any-term relevance search (lcm_grep match="any", t_f73a3e8d) ---------------------------------------------
+# A whole natural-language message as an AND query matches almost nothing, and bm25 over it walks one doclist
+# per term (FTS5 counts each term's documents to score). The any-term mode keeps the few RAREST tokens, counting
+# each token's documents only up to ANY_TERM_DF_CAP rows, and ORs them. Measured on the Studio's 24.9 GB store
+# (card t_f73a3e8d DESIGN.md): rare 5 / cap 10k answered 50 real turns at p95 140 ms; exact counts cost 2 s.
+ANY_TERM_DF_CAP = 10_000
+ANY_TERM_MAX = 5
+ANY_TERM_PROBE_MAX = 64
+# The bake-off's content-word stop list (bench/session-qa vault arm); these would all sit at the cap anyway,
+# dropping them up front saves their capped count.
+ANY_TERM_STOP = frozenset(
+    """a an and are as at be been but by can could did do does for from had has have how i if in into is it its
+of on or our over should so than that the their them then there these they this to under up was we were what
+when where which who whom why will with would you your about after before give gave get got use used using via
+done any all also exactly""".split()
+)
+_ANY_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def normalize_match_mode(match: object) -> str:
+    """``"any"`` only for an explicit any (case-insensitive); everything else is today's AND matching."""
+    return "any" if isinstance(match, str) and match.strip().lower() == "any" else "all"
+
+
+def any_term_tokens(query: str) -> List[str]:
+    """Query tokens as unicode61 indexes them (lowercase alphanumeric runs, >= 2 chars), minus stop words,
+    deduplicated, in first-seen order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in _ANY_TOKEN_RE.findall(unicodedata.normalize("NFC", query or "").lower()):
+        if len(token) < 2 or token in ANY_TERM_STOP or token in seen:
+            continue
+        seen.add(token)
+        out.append(token)
+    return out
+
+
+def fts5_quote_token(token: str) -> str:
+    return '"' + token.replace('"', '""') + '"'

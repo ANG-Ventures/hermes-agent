@@ -1601,6 +1601,107 @@ class MessageStore:
             fetch_limit = min(fetch_limit * 2, remaining)
 
     @_open_conn
+    def search_any(self, query: str, session_id: str | None = None,
+                   limit: int = 20,
+                   source: str | None = None,
+                   conversation_id: str | None = None,
+                   role: str | None = None,
+                   time_from: float | None = None,
+                   time_to: float | None = None) -> List[Dict[str, Any]]:
+        """Any-term, bm25-ranked, bounded FTS5 search for natural-language text (lcm_grep ``match="any"``).
+
+        Same filters and result shape as :meth:`search`. The query's rarest tokens (document frequency counted
+        only up to ``ANY_TERM_DF_CAP``; at most ``ANY_TERM_PROBE_MAX`` tokens probed, longest first) are OR-ed and
+        ranked by bm25; tokens at the cap are dropped. When every token is at the cap, the rows holding all of
+        them are returned newest first, without bm25. ``snippet()`` runs only for the returned rows.
+        Characters the index cannot spell (emoji) are dropped rather than sent to the unbounded LIKE scan; only a
+        flagged index takes :meth:`_search_like`, the fail-closed rule :meth:`search` follows (C6).
+        """
+        from . import search_query as _sq
+
+        tokens = _sq.any_term_tokens(query)
+        if not tokens:
+            return []
+        if self._message_fts_flagged():
+            return self._search_like(
+                query, session_id=session_id, limit=limit, sort="relevance", source=source,
+                conversation_id=conversation_id, role=role, time_from=time_from, time_to=time_to,
+            )
+        cap = int(_sq.ANY_TERM_DF_CAP)
+        probe = sorted(tokens, key=lambda t: (-len(t), tokens.index(t)))[: int(_sq.ANY_TERM_PROBE_MAX)]
+        df: dict[str, int] = {}
+        for token in probe:
+            df[token] = self._conn.execute(
+                "SELECT count(*) FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?)",
+                (_sq.fts5_quote_token(token), cap),
+            ).fetchone()[0]
+        rare = sorted((t for t in probe if 0 < df[t] < cap), key=lambda t: (df[t], probe.index(t)))
+        rare = rare[: int(_sq.ANY_TERM_MAX)]
+        common: list[str] = []
+        if rare:
+            match_expr = " OR ".join(_sq.fts5_quote_token(t) for t in rare)
+            order_by = f"rank ASC, {_MESSAGE_ROLE_BIAS_SQL} ASC, m.timestamp DESC"
+            rank_sql = "rank"
+        else:
+            common = [t for t in probe if df[t] >= cap]
+            if not common:
+                return []
+            match_expr = " AND ".join(_sq.fts5_quote_token(t) for t in common)
+            order_by = "fts.rowid DESC"  # FTS5 walks the doclist newest-first and stops at LIMIT
+            rank_sql = "NULL"
+        where = ["messages_fts MATCH ?", "m.superseded_by IS NULL"]
+        args: list[Any] = [match_expr]
+        if session_id is not None:
+            where.append("m.session_id = ?")
+            args.append(session_id)
+        source_clause, source_args = _source_filter_clause("m.source", source)
+        if source_clause:
+            where.append(source_clause)
+            args.extend(source_args)
+        conversation_clause, conversation_args = _conversation_filter_clause("m.conversation_id", conversation_id)
+        if conversation_clause:
+            where.append(conversation_clause)
+            args.extend(conversation_args)
+        if role is not None:
+            where.append("m.role = ?")
+            args.append(role)
+        if time_from is not None:
+            where.append("m.timestamp >= ?")
+            args.append(time_from)
+        if time_to is not None:
+            where.append("m.timestamp <= ?")
+            args.append(time_to)
+        args.append(max(1, int(limit)))
+        rows = self._conn.execute(
+            f"""SELECT m.store_id, m.session_id, m.source, m.role, m.content, m.tool_call_id,
+                      m.tool_calls, m.tool_name, m.timestamp, m.token_estimate, m.pinned, m.conversation_id,
+                      m.ingested_at, m.observed_at, m.observed_at_source,
+                      {rank_sql} as search_rank
+               FROM messages_fts fts
+               JOIN messages m ON m.store_id = fts.rowid
+               WHERE {' AND '.join(where)}
+               ORDER BY {order_by} LIMIT ?""",
+            args,
+        ).fetchall()
+        if not rows:
+            return []
+        ids = [r[0] for r in rows]
+        snippets = dict(self._conn.execute(
+            f"""SELECT rowid, snippet(messages_fts, 0, '>>>', '<<<', '...', 40) FROM messages_fts
+                WHERE messages_fts MATCH ? AND rowid IN ({','.join('?' * len(ids))})""",
+            [match_expr, *ids],
+        ).fetchall())
+        terms = rare or common
+        results: list[Dict[str, Any]] = []
+        for r in rows:
+            d = self._row_to_dict(r)
+            d["search_rank"] = r[_MESSAGE_SELECT_COLUMN_COUNT]
+            d["snippet"] = snippets.get(d["store_id"], "")
+            d["_directness_score"] = _message_directness_score(d.get("role"), d.get("content"), terms)
+            results.append(d)
+        return results
+
+    @_open_conn
     def _search_like(self, query: str, session_id: str | None = None,
                      limit: int = 20, sort: str | None = None,
                      source: str | None = None,
