@@ -99,6 +99,10 @@ def test_forced_sync_note_names_timed_out_running_child_and_action_list(monkeypa
         assert "result is included above" not in note
         assert "sa-0-slow" in note
         assert "action='list'" in note
+        # Nothing delivers a late result in a finite session, so the note must not promise one this turn.
+        assert "before this turn ends" not in note
+        assert "Nothing delivers their results automatically" in note
+        assert "A finite session (cron, one-shot) may end before they finish." in note
     finally:
         child.release.set()
         child.finished.wait(10)
