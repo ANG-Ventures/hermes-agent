@@ -4250,6 +4250,17 @@ def _push_target(repo):
     return None, None
 
 
+_PUSH_REMOTE = "kanban-survivor-push"
+
+
+def _url_git(repo, url, verb, *args, **kwargs):
+    """``git <verb> <url> ...`` with the URL in the environment, never in argv: a push URL can embed a
+    token, and argv is readable by every local user (Prism 4a6b4c68639b)."""
+    env = dict(os.environ, KANBAN_PUSH_URL=url)
+    return _git(repo, f"--config-env=remote.{_PUSH_REMOTE}.url=KANBAN_PUSH_URL",
+                verb, *args[:-1], _PUSH_REMOTE, args[-1], env=env, **kwargs)
+
+
 def _worktree_commit(repo, task_id):
     """A commit of the whole working tree (tracked + untracked, not ignored) on HEAD."""
     with tempfile.TemporaryDirectory(prefix="kanban-push-index-") as tmp:
@@ -4293,11 +4304,11 @@ def _push_oversize(repo, key, task_id, workspace):
     branch = _oversize_branch(task_id, key)
     try:
         sha = _worktree_commit(repo, task_id)
-        pushed = _git(repo, "push", "--force", "--no-verify", url, f"{sha}:refs/heads/{branch}",
-                      check=False, timeout=_PUSH_TIMEOUT)
+        pushed = _url_git(repo, url, "push", "--force", "--no-verify", f"{sha}:refs/heads/{branch}",
+                          check=False, timeout=_PUSH_TIMEOUT)
         if pushed.returncode:
             return None, f"git push rc={pushed.returncode}"
-        seen = _git(repo, "ls-remote", url, f"refs/heads/{branch}", check=False, timeout=_PUSH_TIMEOUT)
+        seen = _url_git(repo, url, "ls-remote", f"refs/heads/{branch}", check=False, timeout=_PUSH_TIMEOUT)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return None, _ext.redact(str(exc))[:200]
     if seen.returncode or seen.stdout.decode().split()[:1] != [sha]:
@@ -4330,8 +4341,8 @@ def push_unpushed_survivor(conn, task_id, workspace):
                     results.append({"repository": key, "error": "no push remote configured"})
                     continue
                 sha = _worktree_commit(repo, task_id)
-                _git(repo, "push", "--force", "--no-verify", url, f"{sha}:refs/heads/{branch}",
-                     timeout=_PUSH_TIMEOUT)
+                _url_git(repo, url, "push", "--force", "--no-verify", f"{sha}:refs/heads/{branch}",
+                         timeout=_PUSH_TIMEOUT)
                 results.append({"repository": key, "remote": name, "url": _ext.redact(url),
                                 "branch": branch, "sha": sha})
             except (OSError, ValueError, subprocess.SubprocessError) as exc:

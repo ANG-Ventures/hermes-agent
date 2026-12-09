@@ -113,3 +113,44 @@ def test_push_failure_is_commented_and_never_blocks(board, monkeypatch):
     assert kb.archive_task(board, tid)
     assert not ws.exists()
     assert any("survivor push FAILED" in c.body for c in kb.list_comments(board, tid))
+
+
+def _record_git_argv(monkeypatch):
+    """Record every survivor git argv; the remote URL (which may carry a token) must not be in one."""
+    import hermes_cli.kanban_survivor as survivor
+    real_git, calls = survivor._git, []
+
+    def recording_git(repo, *args, **kwargs):
+        calls.append(args)
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(survivor, "_git", recording_git)
+    return calls
+
+
+def _assert_url_off_argv(calls, url):
+    network = [args for args in calls if {"push", "ls-remote"} & set(args)]
+    assert network, calls
+    assert all(url not in str(arg) for args in network for arg in args), network
+
+
+def test_archive_push_keeps_remote_url_out_of_argv(board, monkeypatch):
+    """Prism 4a6b4c68639b class: a credential-bearing push URL in argv is readable in process listings."""
+    tid, ws, repo = fixture_repo(board)
+    url = str(Path.home() / f"{tid}.git")
+    (repo / "code.py").write_text("value = 2\n")
+    calls = _record_git_argv(monkeypatch)
+    assert kb.archive_task(board, tid)
+    assert _remote_branch(tid), "survivor push did not land"
+    _assert_url_off_argv(calls, url)
+
+
+def test_oversize_push_keeps_remote_url_out_of_argv(board, monkeypatch):
+    import hermes_cli.kanban_survivor as survivor
+    tid, ws, repo = fixture_repo(board)
+    url = str(Path.home() / f"{tid}.git")
+    (repo / "code.py").write_text("value = 2\n")
+    calls = _record_git_argv(monkeypatch)
+    ref, why = survivor._push_oversize(repo, ".", tid, ws)
+    assert why is None and ref["sha"] == _remote_branch(tid)
+    _assert_url_off_argv(calls, url)
