@@ -212,6 +212,8 @@ _PROPERTY_DOCS = [
     ({"list": [f"secret={SEED}"]}, SEED),
     ({"ssn": 111223333, "dependent": {"ssn": "123456789"}}, "123456789"),
     ({"ssn": 111223333, "dependents": [{"ssn": "123-45-6789"}]}, "123-45-6789"),
+    ({"ssn": "123456789 (primary)", "dependent": {"ssn": 111223333}}, "123456789"),
+    ({"ssn": "123-45-6789 x", "b": {"ssn": 111223333}}, "123-45-6789"),
 ]
 
 
@@ -264,7 +266,8 @@ def test_numeric_ssn_does_not_unmask_quoted_ssn_elsewhere():
     import json
     for nested in ('"987654321"', '"987-65-4321"'):
         out = redact_sensitive_text('{"ssn":123456789,"dependent":{"ssn":%s}}' % nested, force=True)
-        assert json.loads(out) == {"ssn": "*********", "dependent": {"ssn": "*********"}}, out
+        doc = json.loads(out)
+        assert doc["ssn"] == "*********" and doc["dependent"]["ssn"] in ("*********", "***-**-****"), out
     raw = '{"ssn":null,"id":\n  123456789}'
     assert redact_terminal_output(raw, "cat report.json") == raw
 
@@ -283,3 +286,14 @@ def test_large_json_without_secret_is_unchanged_and_cheap():
         best = min(best, time.perf_counter() - t0)
     assert out == raw
     assert best < 0.005, f"guard cost {best * 1000:.2f} ms"
+
+
+def test_numeric_ssn_does_not_unmask_annotated_ssn_string():
+    # Prism 041192829ba4: a bare number triggers the rebuild; a string under an ssn key with more than the SSN
+    # in it must stay masked (main masks it), and every SSN run inside it is masked.
+    import json
+    for raw, first in (('{"ssn":"123456789 (primary)","dependent":{"ssn":111223333}}', "123456789"),
+                       ('{"ssn":"123-45-6789 x","b":{"ssn":111223333}}', "123-45-6789")):
+        for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+            assert first not in out and "111223333" not in out, out
+            json.loads(out)
