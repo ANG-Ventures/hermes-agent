@@ -425,3 +425,35 @@ def test_do_question_reaches_gbrain(monkeypatch):
     p = _provider(gbrain_enabled=True, mem0_rows=[{"memory": "fact one"}])
     _run_prefetch(p, "Do you remember where we documented the DNS split?")
     assert called["n"] == 1
+
+
+# ---- one gbrain block selection for lint and runtime (Prism b5bcbb13c0fb, 32caec554ed7) ----
+_LEGACY = {"enabled": True, "creds_path": "/tmp/rail.env"}   # legacy block, url unset
+
+
+@pytest.mark.parametrize("cfg,block,missing", [
+    ({"gbrain": _LEGACY}, "gbrain", ["gbrain.url"]),
+    ({"mem0_gbrain": None, "gbrain": _LEGACY}, "gbrain", ["gbrain.url"]),
+    ({"mem0_gbrain": "", "gbrain": _LEGACY}, "gbrain", ["gbrain.url"]),
+    ({"mem0_gbrain": {"enabled": True, "url": "http://127.0.0.1:8199"}, "gbrain": _LEGACY},
+     "mem0_gbrain", ["mem0_gbrain.creds_path"]),
+])
+def test_lint_and_runtime_pick_one_gbrain_block_and_name_it(monkeypatch, tmp_path, caplog,
+                                                            cfg, block, missing):
+    from plugins.memory.mem0 import config_schema
+    lint = [k for lvl, k, _ in config_schema.validate(cfg, env_keys={"MEM0_HOST"}) if lvl == "error"]
+    assert lint == missing
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MEM0_HOST", "http://mem0.test")
+    monkeypatch.setenv("MEM0_ADMIN_API_KEY", "admin-key")
+    monkeypatch.setenv("MEM0_USER_ID", "ace")
+    monkeypatch.delenv("MEM0_API_KEY", raising=False)
+    (tmp_path / "mem0.json").write_text(json.dumps(cfg), encoding="utf-8")
+    p = Mem0MemoryProvider()
+    p.initialize("test-session")
+    assert p._gbrain_block == block and p._gbrain_enabled is True
+    monkeypatch.setattr(gbrain_recall, "gbrain_search", lambda *a, **k: pytest.fail("no endpoint"))
+    with caplog.at_level("ERROR"):
+        assert p._gbrain_pointers("q", limit=3, deadline_s=1.0) == []
+    errs = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errs) == 1 and f": {missing[0]} is not set" in errs[0], errs

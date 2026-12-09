@@ -780,3 +780,66 @@ def test_default_reader_goes_through_op_cached_read_when_present(op_env, tmp_pat
     assert BridgeExtractor._op_read("op://V/p/secret") == "cached-tok"
     assert cached_log.read_text(encoding="utf-8-sig").split()[-1] == "op://V/p/secret"
     assert op_log.read_text(encoding="utf-8-sig") == ""
+
+
+# ---------------------------------------------------------------------------
+# A missing required key turns the router off for THAT profile, completely (t_14e4c827 send-back)
+# ---------------------------------------------------------------------------
+def test_profile_missing_router_key_queues_nothing_on_a_shared_drain(tmp_path, caplog):
+    """Two profiles share one capture queue. A has the router enabled but no brain_inbox_dir; B is
+    complete. A queues zero rows (so B's drain never routes A's turns with B's router and inbox),
+    logs one ERROR naming block and key; B's turn routes and stages as on main."""
+    import time
+    import capture_pipeline as cp
+    from plugins.memory.mem0 import Mem0MemoryProvider
+
+    qpath = str(tmp_path / "shared-cq.db")
+
+    def provider(cfg, router):
+        p = Mem0MemoryProvider()
+        p._config = cfg
+        p._live_capture = lambda: "auto"
+        p._capture_pipeline = cp.CapturePipeline(
+            capture_on_fn=lambda: True, add_fn=lambda m, kw: 0, recall_idem_fn=lambda k: 1,
+            scrub_fn=lambda f: (f, []), forget_fn=lambda mid: None, get_written_fn=lambda k: [],
+            write_filters={"user_id": "t"}, model="m", queue_path=qpath, router=router)
+        return p
+
+    a_block = {**RK, "enabled": True}
+    del a_block["brain_inbox_dir"]
+    a = provider({"mem0_capture_router": a_block}, router=None)
+    http = FakeHTTP(world_cands=[{"content": "gbrain uses PGLite by default",
+                                  "class": "world_entity", "confidence": 0.7}])
+    b = provider({"mem0_capture_router": {**RK, "enabled": True}},
+                 router=make_router(tmp_path / "b", http))
+    try:
+        with caplog.at_level("ERROR"):
+            assert a._build_capture_router() is None
+            for i in range(3):
+                a.sync_turn(f"profile A user turn {i}", "assistant reply", session_id="sa")
+        assert sum(a._capture_pipeline._queue.counts().values()) == 0   # zero rows queued by A
+        errs = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errs) == 1 and "mem0_capture_router.brain_inbox_dir is not set" in errs[0], errs
+
+        assert b._capture_router_config_error() is None
+        b.sync_turn("profile B user turn", "assistant reply", session_id="sb")
+        q = b._capture_pipeline._queue
+        deadline = time.time() + 10
+        while time.time() < deadline and q.counts().get("done", 0) < 1:
+            time.sleep(0.05)
+        assert {k: v for k, v in q.counts().items() if v} == {"done": 1}
+        staged = list((tmp_path / "b" / "staged").rglob("*.md"))
+        assert len(staged) == 1 and "gbrain uses PGLite" in staged[0].read_text(encoding="utf-8")
+        assert len(http.calls) == 2                                # B's one turn, two passes
+    finally:
+        a._capture_pipeline.stop()
+        b._capture_pipeline.stop()
+
+
+def test_router_config_error_names_first_missing_key_only_when_enabled():
+    assert cr.router_config_error({}) is None
+    assert cr.router_config_error({"mem0_capture_router": {"enabled": False}}) is None
+    assert cr.router_config_error({"mem0_capture_router": {**RK, "enabled": True}}) is None
+    for key in RK:
+        block = {**RK, "enabled": True, key: ""}
+        assert cr.router_config_error({"mem0_capture_router": block}).key == f"mem0_capture_router.{key}"

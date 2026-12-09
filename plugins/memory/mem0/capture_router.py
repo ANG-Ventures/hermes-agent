@@ -50,9 +50,9 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
-    from .config_schema import MissingConfigKey, require
+    from .config_schema import REQUIRED, MissingConfigKey, require
 except ImportError:  # loaded as a top-level module (tests / live_e2e harness)
-    from config_schema import MissingConfigKey, require  # type: ignore
+    from config_schema import REQUIRED, MissingConfigKey, require  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -903,6 +903,22 @@ class CaptureRouter:
         path = os.path.join(dest_dir, date, f"{turn_id}.md")
         self._write(path, content)
         return path
+
+
+def router_config_error(cfg: Any) -> Optional[MissingConfigKey]:
+    """The MissingConfigKey for the first unset required key of an ENABLED `mem0_capture_router`
+    block, or None (block off/absent, or complete). The provider checks this before it queues a
+    turn: a profile whose router is enabled but unconfigured queues nothing, so a shared drain
+    whose own router is healthy never routes that profile's turns by its own config."""
+    router_cfg = cfg.get("mem0_capture_router") if isinstance(cfg, dict) else None
+    if not isinstance(router_cfg, dict) or not router_cfg.get("enabled"):
+        return None
+    for key in REQUIRED["mem0_capture_router"]:
+        try:
+            require(router_cfg, "mem0_capture_router", key)
+        except MissingConfigKey as e:
+            return e
+    return None
 
 
 def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:

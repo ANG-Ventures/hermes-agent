@@ -34,9 +34,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urlparse
 
 try:
-    from .config_schema import MissingConfigKey, require  # noqa: F401  (MissingConfigKey re-exported)
+    from .config_schema import MissingConfigKey, gbrain_block, require  # noqa: F401  (re-exported)
 except ImportError:  # loaded as a top-level module (tests)
-    from config_schema import MissingConfigKey, require  # type: ignore  # noqa: F401
+    from config_schema import MissingConfigKey, gbrain_block, require  # type: ignore  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -96,9 +96,10 @@ def load_gbrain_config(raw: Optional[dict]) -> Dict[str, Any]:
     return cfg
 
 
-def endpoint(cfg: Dict[str, Any]) -> Tuple[str, str]:
-    """(url, creds_path) from a loaded config, or MissingConfigKey naming the unset key."""
-    return require(cfg, "mem0_gbrain", "url"), require(cfg, "mem0_gbrain", "creds_path")
+def endpoint(cfg: Dict[str, Any], block: str = "mem0_gbrain") -> Tuple[str, str]:
+    """(url, creds_path) from a loaded config, or MissingConfigKey naming the unset key under
+    `block`, the name gbrain_block() picked."""
+    return require(cfg, block, "url"), require(cfg, block, "creds_path")
 
 
 _ENDPOINT_KEYS = ("url", "creds_path")

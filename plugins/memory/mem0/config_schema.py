@@ -133,6 +133,18 @@ def require(block_cfg: Any, block: str, key: str) -> str:
         raise MissingConfigKey(block, key)
     return str(v)
 
+def gbrain_block(cfg: Any) -> Tuple[str, Any]:
+    """(name, block) of the gbrain block the plugin reads: `mem0_gbrain`, else `gbrain`. The one
+    selection rule for the lint and the provider. A top-level None or "" counts as absent, because
+    the provider's loader drops those values before it picks. Neither set -> ("mem0_gbrain", None)."""
+    if isinstance(cfg, dict):
+        for name in ("mem0_gbrain", "gbrain"):
+            v = cfg.get(name)
+            if v is not None and v != "":
+                return name, v
+    return "mem0_gbrain", None
+
+
 RETIRED = {"mem0_qmd", "qmd", "qmd_total_deadline_s"}
 CAPTURE_VALUES = {"auto", "on", "true", "1", "off", "manual", "false", "0"}
 RERANK_VALUES = {"off", "builtin"}
@@ -180,14 +192,12 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
                 elif sv is not None and not _type_ok(sv, BLOCKS[k][sk]):
                     out.append(("error", f"{k}.{sk}",
                                 f"wrong type {type(sv).__name__}, want {_tname(BLOCKS[k][sk])}"))
-    for block, keys in REQUIRED.items():
-        b = cfg.get(block)
-        if block == "gbrain" and "mem0_gbrain" in cfg:
-            continue  # the plugin reads `gbrain` only when `mem0_gbrain` is absent
+    # Only the gbrain block the provider reads (gbrain_block) is checked, under its own name.
+    for block, b in (("mem0_capture_router", cfg.get("mem0_capture_router")), gbrain_block(cfg)):
         # the plugin's own enable tests: the router checks plain truthiness, gbrain _truthy
         on = isinstance(b, dict) and (bool(b.get("enabled")) if block == "mem0_capture_router"
                                       else _truthy(b.get("enabled", False)))
-        for sk in keys if on else ():
+        for sk in REQUIRED[block] if on else ():
             try:
                 require(b, block, sk)
             except MissingConfigKey as e:
