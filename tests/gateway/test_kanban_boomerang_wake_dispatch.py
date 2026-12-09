@@ -1409,7 +1409,8 @@ _BOUND = "live parent not forkable after 300 s (mid-turn with no complete turn, 
 
 @pytest.mark.parametrize("path", ["fork_enabled", "warm", "same_request_params:tools", "bound"])
 def test_refused_live_parent_fork_takes_the_bound_path(env, path):
-    """t_8e5ac5a5 r2 #1 (F54 #2/#3): a refused live-parent fork takes EXACTLY the never-cuttable bound's
+    """t_f53b9671: the refused fork's wake is delivered without a failure line (RED at 2471cc88ca).
+    t_8e5ac5a5 r2 #1 (F54 #2/#3): a refused live-parent fork takes EXACTLY the never-cuttable bound's
     path: no child, the claim closes ``failed`` (which answers no deadman episode), and _fail re-delivers
     the ORIGINAL wake as one home turn. RED at 25f3aa9db867 (closed ``surfaced`` via _notice)."""
     from tools.delegate_tool_fork import LiveParentForkRefused
@@ -1431,7 +1432,11 @@ def test_refused_live_parent_fork_takes_the_bound_path(env, path):
     asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
     assert children == ([] if path == "bound" else ["fork"])
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
-    assert sum(s.startswith(f"⚠️ boomerang-wake failed {tid}: child failed: dispatch failed") for s in env["adapter"].sent) == 1
+    # t_f53b9671: a refused fork (any eligibility reason, incl. the switch off) delivers the wake with no
+    # failure line; only the bound (no parent to fork) still posts one.
+    failed = [s for s in env["adapter"].sent if s.startswith(f"⚠️ boomerang-wake failed {tid}")]
+    assert len(failed) == (1 if path == "bound" else 0), failed
+    assert not any("boomerang.live_parent_no_fork" in s for s in env["adapter"].sent)
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "failed"
     assert "failed" not in ah._EPISODE_ANSWERED   # a failed record does not silence the cycle-0 deadman page

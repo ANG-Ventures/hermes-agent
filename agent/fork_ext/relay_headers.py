@@ -645,10 +645,13 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
 
     ``agent.last_served_by`` / ``agent.last_served_at`` feed a fork child's
     first-request pin. Non-pool lanes and absent/invalid seats leave both
-    fields untouched (the last known seat stays the parent's truth). Pooled names only:
-    the seat feeds a fork's one-shot pin, which a pinned relay face never sends (t_f2d7a918).
+    fields untouched (the last known seat stays the parent's truth). A pinned relay face
+    (t_f2d7a918) records its seat too: fork_eligible's seat_known/warm read it (t_f53b9671),
+    while the one-shot pin itself stays pooled-only (consume_first_request_headers).
     """
-    if provider not in _POOL_AFFINITY_PROVIDERS or not isinstance(headers, dict):
+    if not isinstance(headers, dict):
+        return
+    if provider not in _POOL_AFFINITY_PROVIDERS and not (provider == _provider_of(agent) and _on_affinity_relay(agent)):
         return
     served_by = headers.get(_POOL_SERVED_BY_HEADER)
     from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
