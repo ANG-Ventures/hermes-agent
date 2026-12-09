@@ -140,7 +140,7 @@ def fork_eligible(
     from types import SimpleNamespace
 
     from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
-    from agent.fork_ext.relay_headers import _on_affinity_relay
+    from agent.fork_ext.relay_headers import _active_origin, _on_affinity_relay
 
     if not fork_enabled(delegation_cfg):
         return False, "fork_enabled"
@@ -150,9 +150,12 @@ def fork_eligible(
     provider = (getattr(parent, "provider", "") or "").strip().lower()
     # t_f53b9671: lane membership is the relay ORIGIN, the same predicate as the relay headers (t_f2d7a918):
     # a pinned face (claude-alx-N, claude-alxf-N) dials its pooled relay with a standing seat pin, so its
-    # fork runs on the parent's own seat and model.
+    # fork runs on the parent's own seat and model. Parent and child must dial the SAME relay origin;
+    # a missing or unparsable base_url on either side fails closed, pooled names included.
     rt_view = SimpleNamespace(provider=rt.get("provider"), base_url=rt.get("base_url"), api_mode=rt.get("api_mode"))
+    origin = _active_origin(parent)
     if ((rt.get("provider") or "").strip().lower() != provider
+            or not origin or origin != _active_origin(rt_view)
             or not (_on_affinity_relay(parent) and _on_affinity_relay(rt_view))):
         return False, "same_lane"
     # An assertion, not a choice: build_fork_runtime forced the parent's model.

@@ -220,10 +220,13 @@ def test_fork_forces_parent_model_over_delegation_model():
 
 # ── one test per eligibility reason ────────────────────────────────────────
 
+_ALR_URL = "http://127.0.0.1:18818/anthropic"  # fork_eligible fails closed without a relay origin
+
 
 def _eligible_parent(**overrides):
     parent = SimpleNamespace(
         provider="claude-alr", model="claude-fable-5-1", _delegate_depth=0, side_agent=False,
+        base_url=_ALR_URL, api_mode="anthropic_messages",
         last_served_by=_SEAT, last_served_at=1_000_000.0, _cache_ttl="1h",
         _last_cache_creation_split={"1h": 10, "5m": 0}, _cached_system_prompt="SYS",
         ephemeral_system_prompt=None, tools=[], session_id="s",
@@ -234,7 +237,7 @@ def _eligible_parent(**overrides):
     return parent
 
 
-_RT = {"provider": "claude-alr", "model": "claude-fable-5-1"}
+_RT = {"provider": "claude-alr", "model": "claude-fable-5-1", "base_url": _ALR_URL, "api_mode": "anthropic_messages"}
 _NOW = 1_000_000.0 + 60
 
 

@@ -63,12 +63,27 @@ def test_non_relay_or_mismatched_lane_is_still_same_lane(parent, rt):
     assert fork.fork_eligible(_parent(*parent), _rt(*rt), {}, now=_NOW) == (False, "same_lane")
 
 
-def test_pooled_parent_without_registry_still_eligible(monkeypatch):
-    """Switch-off parity for the pooled names: membership by name holds with no registry origin at all."""
-    monkeypatch.setattr(rh, "_provider_base_url", lambda name: None)
-    rh.reset_affinity_relay_origins()
-    parent = _parent("claude-alr", None, _anthropic_base_url=None)
-    assert fork.fork_eligible(parent, {"provider": "claude-alr", "model": _MODEL}, {}, now=_NOW) == (True, "")
+@pytest.mark.parametrize("parent,rt", [
+    (("claude-alr", _LIVE_URLS["claude-alr"]), ("claude-alr", _LIVE_URLS["claude-apr"])),  # pooled name, two relays
+    (_ALX, (_ALX[0], _LIVE_URLS["claude-apr"])),                                        # pinned face, two relays
+])
+def test_same_provider_on_two_registered_origins_is_same_lane(parent, rt):
+    """Both sides on SOME affinity relay is not enough: the child must dial the parent's relay origin."""
+    assert fork.fork_eligible(_parent(*parent), _rt(*rt), {}, now=_NOW) == (False, "same_lane")
+
+
+@pytest.mark.parametrize("provider", ["claude-alr", "claude-apr", _ALX[0]])
+@pytest.mark.parametrize("parent_url,rt_url", [
+    (None, "http://127.0.0.1:18818/anthropic"),
+    ("http://127.0.0.1:18818/anthropic", None),
+    (None, None),
+    ("not a url", "not a url"),
+    ("http://127.0.0.1:notaport/anthropic", "http://127.0.0.1:notaport/anthropic"),
+])
+def test_missing_or_unparsable_base_url_fails_closed(provider, parent_url, rt_url):
+    """Fail closed for every provider, pooled names included: no origin, no fork."""
+    parent = _parent(provider, parent_url)
+    assert fork.fork_eligible(parent, _rt(provider, rt_url), {}, now=_NOW) == (False, "same_lane")
 
 
 @pytest.mark.parametrize("face,recorded", [(_ALX, True), (_ALXF, True), (_APX, False)])
