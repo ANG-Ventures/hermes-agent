@@ -2763,6 +2763,8 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None) -> boo
 #: The RC-3 freshness refusals (``_moved`` and the write path wrapping it): the card moved under
 #: the claim, a normal supersede, not a fault (t_ce8bd439).
 _SUPERSEDE_REASONS = frozenset({"state moved", "write refused: state moved"})
+# t_f53b9671: the live parent's fork was refused (LiveParentForkRefused) and no child ran.
+_NO_FORK = "no_fork"
 
 
 def _card_status(entry: dict) -> str:
@@ -2805,7 +2807,8 @@ async def _complete_wakes_home(runner: Any, entry: dict) -> bool:
 
 
 async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState,
-                text: Optional[str] = None, *, fork_died: bool = False, tried: Optional[str] = None) -> None:
+                text: Optional[str] = None, *, fork_died: bool = False, tried: Optional[str] = None,
+                no_fork: bool = False) -> None:
     """Commit the original wake obligation before any best-effort delivery. A freshness refusal
     (the card moved under the claim) is a supersede, not a fault (t_ce8bd439): the handback keeps
     only the re-delivered wake, the origin chat gets no line, and one #logs line records it.
@@ -2851,6 +2854,8 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
                                f"the wake ran; no live home session, so the original wake was NOT re-delivered")
     elif stopped:
         handback[1]["line"] = f"boomerang-wake stopped {entry['task_id']}: stopped by /stop"
+    elif no_fork:
+        pass   # t_f53b9671: a refused fork delivers the original wake; its line is the handled receipt, not a failure
     else:
         handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
@@ -3377,6 +3382,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
     route, extra = None, {}
+    from tools.delegate_tool_fork import LiveParentForkRefused
+
     try:
         parent, mode = await parent_resolver(runner, entry)
         route = await asyncio.to_thread(_wake_route, entry, parent, getattr(runner, "_provider_routing", None))
@@ -3420,9 +3427,9 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                     status, final = await _run_child_watched(runner, entry, state, parent, mode)
     except ParentWaitStopped as exc:
         status, final = "interrupted", str(exc)   # _gateway_stopping holds: the claim is left open below
+    except LiveParentForkRefused as exc:
+        status, final = _NO_FORK, exc.reason   # t_f53b9671: no child; the original wake goes to the parent
     except Exception as exc:
-        # A refused live-parent fork (LiveParentForkRefused, t_8e5ac5a5 r2) lands here too: no child ran, so
-        # _fail below re-delivers the ORIGINAL wake (fork_died), recorded failed, as the never-cuttable bound does.
         status, final = "failed", f"dispatch failed: {exc}"
     live = await asyncio.to_thread(state.get_claim, key) or entry
     if route and route.get("fell_back") and not live.get("wake_model_fallback_ran"):
@@ -3449,9 +3456,11 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     if status != "completed":
         if status == "refused":
             reason = _refused_reason(live, await asyncio.to_thread(_card_status, live))
+        elif status == _NO_FORK:
+            reason = f"no fork ({_first_line(final, 80)}); the original wake went to the parent"
         else:
             reason = "stopped by /stop" if status == "stopped" else f"child {status}: {_first_line(final, 200)}"
-        await _fail(runner, live, reason, state, fork_died=status != "stopped")
+        await _fail(runner, live, reason, state, fork_died=status != "stopped", no_fork=status == _NO_FORK)
         return
     if await asyncio.to_thread(deadman_owner_acted, live):
         logger.info("kanban boomerang-wake: stale surface refused task=%s stage=run_entry "
