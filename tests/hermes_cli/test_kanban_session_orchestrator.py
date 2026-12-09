@@ -359,12 +359,13 @@ def _numeric_chats(monkeypatch, foreign_home: str = ORCH_SID) -> None:
     monkeypatch.setenv("HERMES_SESSION_CHAT_NAME", "caller-chat")
 
 
-def _page_target(tid: str):
+def _page_target(tid: str, block: bool = True):
     """The (channel) the needs-input pager would post to for ``tid``."""
     from gateway.kanban_watchers_home import session_home_target
 
     with kb.connect_closing() as conn:
-        assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
+        if block:
+            assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
         [item] = [c for c in kb.needs_input_page_candidates(conn) if c["task_id"] == tid]
     if item["channel"] is not None:
         return item["channel"]
@@ -383,7 +384,8 @@ def test_explicit_foreign_home_pages_the_home_chat_not_the_caller(kanban_home, m
     with kb.connect_closing() as conn:
         body = kb.get_task(conn, tid).body
     assert CHAN_A not in body, body
-    assert body.startswith(f"origin: discord ({CHAN_B}) · session {home_b} · set by session {CALLER_SID}"), body
+    assert body.startswith(f"origin: home session · session {home_b} · set by session {CALLER_SID}"), body
+    assert CHAN_B not in body, body
     assert _page_target(tid) == CHAN_B
 
 
@@ -491,7 +493,7 @@ def test_foreign_home_page_sends_as_the_homes_bot(kanban_home, monkeypatch, caps
     with kb.connect_closing() as conn:
         assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
         [item] = [c for c in kb.needs_input_page_candidates(conn) if c["task_id"] == tid]
-    assert item["channel"] == CHAN_B
+    assert item["channel"] is None
     assert kw._send_needs_input_page("default", item)
     assert sent == [(["--target", CHAN_B], "receiving_bot")], sent
 
@@ -507,10 +509,11 @@ def test_slash_create_below_floor_pages_the_foreign_home(kanban_home, monkeypatc
                        session_id=CALLER_SID, chat_admin=False)
     tid = _tid(out)
     with kb.connect_closing() as conn:
-        assert kb.get_task(conn, tid).body.startswith(f"origin: discord ({CHAN_B}) · session {home_b}"), out
+        assert kb.get_task(conn, tid).body.startswith(f"origin: home session · session {home_b}"), out
         assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
         [item] = [c for c in kb.needs_input_page_candidates(conn) if c["task_id"] == tid]
-    assert item["channel"] == CHAN_B
+    assert item["channel"] is None
+    assert _page_target(tid, block=False) == CHAN_B
 
 
 # --- t_043d310e Prism round 2 ------------------------------------------------
@@ -537,3 +540,37 @@ def test_cli_idempotent_hit_says_so_after_the_created_line(kanban_home, capsys):
     rc, out = _cli(argv, capsys)
     assert rc == 0 and _tid(out) == first, out
     assert f"{kc.IDEMPOTENT_HIT_PREFIX} {first}:" in out, out
+
+
+# --- t_043d310e operator ruling r1 (Prism f7c28a41d409) ----------------------
+
+def test_rehomed_foreign_home_card_pages_its_new_home(kanban_home, monkeypatch, capsys):
+    # The origin line must not carry the home's chat as a literal: after a rehome the
+    # page goes to the NEW home's chat, never the old one.
+    from gateway import kanban_watchers as kw
+    from hermes_state import SessionDB
+
+    home_b, home_c, chan_c = ORCH_SID + "_b", ORCH_SID + "_c", "333333333333333333"
+    _numeric_chats(monkeypatch)
+    db = SessionDB()
+    try:
+        db.create_session(session_id=home_c, source="discord", origin_json=json.dumps({
+            "platform": "discord", "chat_id": chan_c, "chat_type": "group",
+            "user_id": "u1", "scope_id": "g1"}))
+    finally:
+        db.close()
+    monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_CHAT_NAME", raising=False)
+    rc, out = _cli(f"--board default create card --assignee w --session {home_b}", capsys)
+    assert rc == 0, out
+    tid = _tid(out)
+    with kb.connect_closing() as conn:
+        assert kb.set_task_session(conn, tid, home_c)
+        assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
+        [item] = [c for c in kb.needs_input_page_candidates(conn) if c["task_id"] == tid]
+    sent = []
+    monkeypatch.setattr(kw, "_alert_notify_script", lambda: Path("/nonexistent/notify.py"))
+    monkeypatch.setattr(kw, "_notify_send", lambda script, msg, extra, profile="default", producer=None:
+                        sent.append(extra) or True)
+    assert kw._send_needs_input_page("default", item)
+    assert sent == [["--target", chan_c]], sent

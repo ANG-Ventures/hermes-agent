@@ -1406,13 +1406,12 @@ def _send_needs_input_page(board: str, item: dict, still_waiting: bool = False) 
     if channel is not None and not str(channel).isdigit():
         channel = None  # numeric channel ids only
     profile = "default"
-    from gateway.kanban_watchers_home import session_home_target
+    if channel is None:
+        from gateway.kanban_watchers_home import session_home_target
 
-    target = session_home_target(item.get("session_id"))
-    if target is not None and (channel is None or str(channel) == target[0]):
-        # The home session's own chat sends as the bot that serves it, also when the
-        # origin line named that chat (t_043d310e, Prism 177b7e7d7798).
-        channel, profile = target
+        target = session_home_target(item.get("session_id"))
+        if target is not None:
+            channel, profile = target
     alerts_ch, logs_ch = _needs_input_channels()
     if channel and str(channel) != alerts_ch:
         if _notify_send(script, message, ["--target", str(channel)], profile=profile,

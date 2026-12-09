@@ -4169,21 +4169,13 @@ def format_origin_line(
             else not _ambient_session_env("HERMES_SESSION_CHAT_ID")):
         # The ambient chat is the CALLER's, not the home's (t_043d310e, Prism
         # d3a9607b409c): pairing them pages the caller for a card it does not
-        # own. Use the home session's own Discord chat, else none (the pager
-        # then resolves the home session itself). No ambient caller (a gateway
-        # slash create binds only the slash session, Prism 4f7110f039a6) is the
-        # same case when no ambient chat is bound either: the home's chat is then
-        # the only chat known to be the card's.
+        # own. Stamp no chat at all: the pager resolves the card's CURRENT home
+        # session each time, so a rehomed card follows its new home (Prism
+        # f7c28a41d409). No ambient caller and no ambient chat (a gateway slash
+        # create, Prism 4f7110f039a6) is the same case.
         home = str(session_id).strip()
-        try:
-            from gateway.kanban_watchers_home import session_home_target
-
-            target = session_home_target(home)
-        except Exception:
-            target = None
-        where = f"discord ({target[0]})" if target else "home session"
         by = f" · set by session {caller}" if caller else ""
-        return f"origin: {where} · session {home}{by} · {date}"
+        return f"origin: home session · session {home}{by} · {date}"
     platform = _ambient_session_env("HERMES_SESSION_PLATFORM") or "cli"
     chat_name = _ambient_session_env("HERMES_SESSION_CHAT_NAME")
     chat_id = _ambient_session_env("HERMES_SESSION_CHAT_ID")
@@ -5743,6 +5735,13 @@ def origin_discord_channel(body: Optional[str]) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def _origin_is_home_session(body: Optional[str]) -> bool:
+    """True for an ``origin: home session`` line: the card pages its current home
+    session's chat (resolved by the pager), whatever its priority (t_043d310e)."""
+    line = _origin_line(body)
+    return bool(line) and line.lower().startswith("origin: home session \u00b7 ")
+
+
 def needs_input_page_enabled(conn: sqlite3.Connection, task_id: str) -> bool:
     """False once ``edit --no-page`` opted the card out (latest toggle wins)."""
     row = conn.execute(
@@ -5889,7 +5888,8 @@ def needs_input_page_candidates(
     itself ``blocked``), was not opted out, has no operator ``APOLLO … RULED``
     comment newer than its latest block (answered, waiting on an unblock; see
     ``_ruled_since_block``), and has ``priority >= min_priority``
-    OR an ``origin:`` line naming a numeric Discord channel. Each item carries
+    OR an ``origin:`` line naming a numeric Discord channel or the home session
+    (``origin: home session``). Each item carries
     ``channel`` (origin channel id or None), ``session_id`` (the card's home
     session, which the pager resolves to a chat when ``channel`` is None).
     """
@@ -5910,7 +5910,7 @@ def needs_input_page_candidates(
     for row in rows:
         priority = int(row["priority"] or 0)
         channel = origin_discord_channel(row["body"])
-        if priority < int(min_priority) and channel is None:
+        if priority < int(min_priority) and channel is None and not _origin_is_home_session(row["body"]):
             continue
         if not needs_input_page_enabled(conn, row["id"]):
             continue
