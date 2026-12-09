@@ -1053,9 +1053,13 @@ class GatewayBusySessionMixin:
                     or self._queued_watch_notification_count(session_key, adapter) >= self._BUSY_QUEUE_MAX_WATCH):
                 logger.info("Deferring watch notification for busy session %s — queue depth %d.", session_key, depth)
                 return
-        elif depth >= cap and not getattr(event, "_control_wake", False) and not (
+        elif getattr(event, "_control_wake", False):
+            # t_e47ee113: a parent's control wake is never refused. Past its own budget it joins the
+            # one parent wake digest (a media wake keeps its own slot: the digest carries text only).
+            if depth >= cap and self._fold_into_control_digest(session_key, event, adapter):
+                return
+        elif depth >= cap and not (
                 getattr(event, "internal", False) and self._evict_oldest_watch_notification(session_key, adapter)):
-            # t_e47ee113: a control wake from the session's parent is never refused by the cap.
             if getattr(event, "internal", False) and self._fold_into_wake_digest(session_key, event, adapter):
                 return   # t_fae510f4: past the wake budget a wake joins the one digest item, accepted
             suffix = _refusal_log_suffix(self, "busy_cap", session_key)
@@ -1170,19 +1174,54 @@ class GatewayBusySessionMixin:
 
     def _queue_budget(self, session_key: str, adapter: Any, event: MessageEvent) -> Tuple[int, int]:
         """``(depth, cap)`` of the budget *event* draws on (t_fae510f4): a person's messages against
-        ``_BUSY_QUEUE_MAX_PENDING``, internal wakes against ``_BUSY_QUEUE_MAX_SYSTEM``. Each side
-        counts only its own queued items, so neither can fill the other's slots. A parent's control
-        wake is on neither budget (Prism 78e1c5b747a6): the cap never refuses it, so it takes no slot."""
+        ``_BUSY_QUEUE_MAX_PENDING``, internal wakes against ``_BUSY_QUEUE_MAX_SYSTEM``, a parent's
+        control wake against ``_BUSY_QUEUE_MAX_CONTROL`` (Prism 78e1c5b747a6, ruling t_e47ee113-r3).
+        Each side counts only its own queued items, so none can fill another's slots; a control wake
+        that absorbed a person's text counts as the person's."""
         from gateway import queue_mgmt
 
-        def side(item: Any) -> Optional[bool]:
-            if getattr(item, "_control_wake", False) and not getattr(item, "_absorbed_person_input", False):
-                return None
-            return queue_mgmt.is_person_item(self, item)
+        def side(item: Any) -> str:
+            if queue_mgmt.is_control_only(item):
+                return "control"
+            return "person" if queue_mgmt.is_person_item(self, item) else "system"
 
-        person = bool(side(event))
-        depth = sum(1 for item in queue_mgmt.active_items(self, session_key, adapter) if side(item) is person)
-        return depth, (self._BUSY_QUEUE_MAX_PENDING if person else self._BUSY_QUEUE_MAX_SYSTEM)
+        own = side(event)
+        depth = sum(1 for item in queue_mgmt.active_items(self, session_key, adapter) if side(item) == own)
+        return depth, {"person": self._BUSY_QUEUE_MAX_PENDING, "system": self._BUSY_QUEUE_MAX_SYSTEM,
+                       "control": self._BUSY_QUEUE_MAX_CONTROL}[own]
+
+    def _fold_into_control_digest(self, session_key: str, event: MessageEvent, adapter: Any) -> bool:
+        """t_e47ee113 r3: past the control budget a parent's wake joins ONE ``[parent wake digest]``
+        item per destination binding, itself a control wake, which keeps every folded text whole and in
+        arrival order. False (the wake then takes its own slot) for a wake carrying media."""
+        from gateway import queue_mgmt
+        if getattr(event, "media_urls", None):
+            return False
+        binding = _wake_binding(event)
+        digest = next((e for e in queue_mgmt.active_items(self, session_key, adapter)
+                       if getattr(e, "_control_digest", None) is not None
+                       and e._control_digest["binding"] == binding
+                       and not getattr(e, "_absorbed_person_input", False)), None)
+        if digest is None:
+            meta = getattr(event, "metadata", None) or {}
+            digest = MessageEvent(text="", message_type=MessageType.TEXT, source=event.source, internal=True,
+                                  allow_gateway_control=False, wake_kind=getattr(event, "wake_kind", None),
+                                  metadata={"notification_category": meta.get("notification_category") or "result",
+                                            **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
+            digest._control_wake = True
+            digest._control_digest = {"texts": [], "binding": binding}
+            self._enqueue_fifo(session_key, digest, adapter)
+        digest._control_digest["texts"].append(getattr(event, "text", None) or "")
+        texts = digest._control_digest["texts"]
+        digest.text = "\n".join([
+            f"[parent wake digest] {len(texts)} more wake{'s' if len(texts) != 1 else ''} from this session's "
+            f"parent arrived past its budget of {self._BUSY_QUEUE_MAX_CONTROL}; each is below, oldest first."]
+            + [f"--- {n}\n{text}" for n, text in enumerate(texts, 1)])
+        event._gateway_accepted = True
+        inbox_log.log_disposition("merged-into-head", session_key, event, path="control_digest")
+        logger.info("Folded a parent control wake into the parent wake digest of session %s (%d folded)",
+                    session_key, len(texts))
+        return True
 
     def _wake_digest(self, session_key: str, adapter: Any, event: MessageEvent,
                      card: Optional[str] = None) -> Optional[MessageEvent]:

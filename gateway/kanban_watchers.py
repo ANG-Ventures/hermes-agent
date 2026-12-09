@@ -234,23 +234,29 @@ def _resolve_home_line(session_id: Optional[str]) -> str:
     return format_home_line(sid, row)
 
 
-def _control_parent_wake(runner: Any, params: dict, source: Any) -> bool:
-    """t_e47ee113: record a hand-up (``hand_up``: the woken session becomes the sender's control
-    parent), then whether this wake comes from the woken session's own control parent. A wake that
-    names no sender is an ordinary wake, and so is any failure here."""
+def _control_parent_wake(runner: Any, params: dict, source: Any) -> tuple:
+    """t_e47ee113: ``(sender_key, target_key, control)``: who sent this wake, the woken session, and
+    whether the sender is the woken session's own control parent. A wake that names no sender is an
+    ordinary wake, and so is any failure here. Read-only: a hand-up is recorded only after delivery
+    (``_record_control_hand_up``)."""
     from gateway import control_parent
     store = getattr(runner, "session_store", None)
     sender = control_parent.sender_session_key(store, params)
     if not sender:
-        return False
+        return "", "", False
     try:
         target_key = runner._session_key_for_source(source)
     except Exception:
         logger.warning("control parent: no session key for the woken source", exc_info=True)
-        return False
-    if params.get("hand_up") is True:
-        control_parent.record_hand_up(store, sender, target_key)
-    return control_parent.is_parent_wake(store, sender, target_key)
+        return sender, "", False
+    return sender, target_key, control_parent.is_parent_wake(store, sender, target_key)
+
+
+def _record_control_hand_up(runner: Any, sender_key: str, target_key: str) -> bool:
+    """A ``hand_up`` wake the adapter ACCEPTED makes the woken session the sender's control parent
+    (Prism d0aba65c5583: a refused hand-up never changes who the parent is). True when stored."""
+    from gateway import control_parent
+    return control_parent.record_hand_up(getattr(runner, "session_store", None), sender_key, target_key)
 
 
 class _SessionOriginReader:
@@ -1812,7 +1818,9 @@ class GatewayKanbanWatchersMixin:
         user_id, user_id_alt, scope_id, profile, sender_session_key or
         sender_session_id, hand_up (optional; the last three:
         ``gateway.control_parent``, a wake from the woken session's control
-        parent queues as a control wake). Routing is the
+        parent queues as a control wake; an accepted ``hand_up`` records the
+        parent, reported apart from delivery as ``hand_up_recorded``: true,
+        false, or null when not asked). Routing is the
         notifier's (``_build_wake_source``: live-routing identity fill,
         phantom refusal), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
@@ -1889,7 +1897,8 @@ class GatewayKanbanWatchersMixin:
             # ``watcher``), ``wake_sub`` and ``card_id`` (t_17ba87a6).
             from gateway.wake_kind import control_wake_identity
             _wake_kind, _wake_detail = control_wake_identity(params, text)
-            control = await _to_thread_process_service(_control_parent_wake, self, params, source)
+            sender_key, target_key, control = await _to_thread_process_service(
+                _control_parent_wake, self, params, source)
             await deliver_wake(adapter, text=text, source=source, wake_kind=_wake_kind,
                                metadata={**(wake_metadata or {}), **_wake_detail}, control=control)
         except Exception as exc:
@@ -1897,7 +1906,16 @@ class GatewayKanbanWatchersMixin:
                 "control wake failed on %s/%s: %s", platform_str, chat_id, exc,
                 exc_info=True,
             )
-            return {"delivered": False, "error": f"{type(exc).__name__}: {exc}"}
+            return {"delivered": False, "error": f"{type(exc).__name__}: {exc}",
+                    **({"hand_up_recorded": False} if params.get("hand_up") is True else {})}
+        hand_up_recorded = None
+        if params.get("hand_up") is True:
+            try:
+                hand_up_recorded = bool(sender_key and target_key and await _to_thread_process_service(
+                    _record_control_hand_up, self, sender_key, target_key))
+            except Exception:
+                logger.warning("control parent: hand-up not recorded for %s", sender_key, exc_info=True)
+                hand_up_recorded = False
         logger.info(
             "control wake: woke %s/%s thread=%s profile=%s participant=%s control=%s",
             platform_str, chat_id, sub["thread_id"] or "-",
@@ -1907,6 +1925,7 @@ class GatewayKanbanWatchersMixin:
             "delivered": True,
             "error": "",
             "control": control,
+            "hand_up_recorded": hand_up_recorded,
             "chat_type": source.chat_type,
             "user_id": source.user_id or "",
         }

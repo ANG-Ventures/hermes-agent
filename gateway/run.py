@@ -5060,6 +5060,10 @@ class GatewayRunner(
     # cards and bursts of 27-33 wakes (17:28, 19:50 holds); one slot per card would still be 22 turns.
     # With 8, any burst is at most 8 wake turns + 1 digest turn, and the queue stays mostly free.
     _BUSY_QUEUE_MAX_SYSTEM = 8
+    # t_e47ee113: a parent's control wakes (gateway.control_parent) have a budget of their own, on neither
+    # side above. Past it, further parent wakes fold into ONE [parent wake digest] item that keeps every
+    # text in arrival order; none is refused, none is dropped.
+    _BUSY_QUEUE_MAX_CONTROL = 16
 
     @dataclasses.dataclass
     class _BusySteerOutcome:

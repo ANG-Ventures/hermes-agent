@@ -246,12 +246,12 @@ def hold_user_items(runner: Any, key: str, adapter: Any) -> int:
     try:
         active = active_items(runner, key, adapter)
         paused = runner._session_state(key).conversation.automatic_turns_paused is True
-        users = [e for e in active if paused or not is_system_event(runner, e)]
+        users = [e for e in active if paused or rides_with_people(runner, e)]
         if users:
             held_store = runner._session_state(key).conversation.held_queue
             before = len(held_store)
             held_store.extend(users)
-            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and is_system_event(runner, e)]):
+            if not rewrite_active(runner, key, adapter, [e for e in active if not paused and not rides_with_people(runner, e)]):
                 del held_store[before:]
                 return before
             logger.info("queue_mgmt op=hold session=%s moved=%d held=%d", key, len(users), len(held_store))
@@ -337,10 +337,12 @@ async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) ->
     if not _unpark(runner, key, event):
         return True  # a /queue verb removed or rewrote it meanwhile; that verb owns it now
     state = runner._session_state(key).conversation
-    wakes = [e for e in state.held_queue if is_system_event(runner, e)]
+    # A parent's control wake stays held with the people (``rides_with_people``): the human turn's
+    # release restages them in arrival order (Prism 019f87bdebc3).
+    wakes = [e for e in state.held_queue if not rides_with_people(runner, e)]
     if wakes and not rewrite_active(runner, key, adapter, active_items(runner, key, adapter) + wakes):
         raise RuntimeError("Cannot resume held notifications: adapter queue unavailable")
-    state.held_queue[:] = [e for e in state.held_queue if not is_system_event(runner, e)]
+    state.held_queue[:] = [e for e in state.held_queue if rides_with_people(runner, e)]
     log_items(runner, "resume_wake", key, wakes, with_preview=False)
     state.automatic_turns_paused = False
     return False
@@ -361,9 +363,12 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
 # Meanwhile the event is in no store, so it is marked here; any generation invalidation (/stop, /new,
 # /queue run busy, lease reject), a scope clear or a cancelled task puts it back at the FRONT of held.
 
-def _tracks_inflight(runner: Any, event: Any) -> bool:
-    """A user follow-up, or a control wake from the session's parent (Prism 77db3921f227: the drain
-    pops it ahead of later person items, so a /stop in the pop-to-claim span must hold it, not lose it)."""
+def rides_with_people(runner: Any, event: Any) -> bool:
+    """THE one rule for which items move with the person's own messages: a person's message, or a
+    control wake from the session's parent (t_e47ee113). Every step that splits the queue reads it:
+    the in-flight mark (Prism 77db3921f227), the hold (busy ``/queue run``, lease reject, /stop), the
+    resume of a stopped session, the turn-end release and the automatic-reset carry. So a parent wake
+    is never split from the people it arrived between, and ``restage_held`` sees the arrival order."""
     return not is_system_event(runner, event) or bool(getattr(event, "_control_wake", False))
 
 
@@ -377,7 +382,7 @@ def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) 
         if generation is not None and not runner._is_session_run_current(key, generation):
             return False
         state = runner._session_state(key).conversation
-        new = event if event is not None and _tracks_inflight(runner, event) else None
+        new = event if event is not None and rides_with_people(runner, event) else None
         old = getattr(state, "inflight_followup", None)
         if new is not None and old is not None and old is not new and is_person_item(runner, old):
             logger.error("queue_mgmt op=invariant_violation session=%s: the in-flight mark held another "
@@ -397,7 +402,7 @@ def claim_inflight(runner: Any, key: str, event: Any) -> bool:
     """The follow-up turn takes ``event``: True only when the mark IS this event (then cleared). A
     reclaim cleared the mark, so a reclaimed event is refused and never runs twice. System events
     are never marked and always pass; a parent's control wake is marked like a person's message."""
-    if not _tracks_inflight(runner, event):
+    if not rides_with_people(runner, event):
         return True
     state = runner._peek_session_state(key)
     if state is None or getattr(state.conversation, "inflight_followup", None) is not event:
@@ -706,7 +711,7 @@ def release_on_turn_end(runner: Any, key: str, adapter: Any) -> int:
         state = runner._peek_session_state(key)
         if state is None or state.conversation.automatic_turns_paused is True:
             return 0
-        if not any(not is_system_event(runner, e) for e in state.conversation.held_queue):
+        if not any(rides_with_people(runner, e) for e in state.conversation.held_queue):
             return 0
         return restage_held(runner, key, adapter, trigger="turn_end") or 0
     except Exception:
@@ -837,7 +842,8 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]
         held = list(held_raw) if isinstance(held_raw, list) else []
         overflow_raw = getattr(state.conversation, "queued_events", None)
         overflow = list(overflow_raw) if isinstance(overflow_raw, list) else []
-        users_overflow = [e for e in overflow if not is_system_event(runner, e)]
+        # A parent's control wake is carried (and counted) like a person's message (Prism 91c72f6baf1e).
+        users_overflow = [e for e in overflow if rides_with_people(runner, e)]
         if reason in USER_RESET_REASONS:
             note_reset_drop(runner, key, len(held) + len(users_overflow))
             log_items(runner, "reset_drop", key, held + users_overflow)

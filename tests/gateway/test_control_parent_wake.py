@@ -310,3 +310,130 @@ def test_sender_key_and_session_id_must_name_the_same_session(store):  # noqa: F
     assert r["control"] is False
     r = _wake(runner, ORCH_CHAT, sender_session_key=main.session_key, sender_session_id=main.session_id)
     assert r["control"] is True and adapter.handled[-1]._control_wake is True
+
+
+# -- ruling t_e47ee113-r3: a parent wake never costs a person anything -----------------------------
+
+@pytest.mark.asyncio
+async def test_a_person_at_the_human_cap_is_accepted_while_16_plus_parent_wakes_are_queued():
+    """r3 item 1 (Prism 78e1c5b747a6): parent wakes are on their own budget of 16; past it they fold
+    into ONE digest that keeps every text in order; the person's 32 slots stay the person's."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        assert runner._BUSY_QUEUE_MAX_PENDING == 32
+        for i in range(31):
+            _user(runner, key, source, f"owner {i}")
+        for n in range(20):
+            await _parent(adapter, source, f"[main] ruling {n}")
+        _user(runner, key, source, "owner 31")                     # the 32nd: at the human cap
+        queued = _queued(runner, adapter, key)
+        texts = [e.text for e in queued]
+        assert [t for t in texts if t.startswith("owner")] == [f"owner {i}" for i in range(32)]
+        control = [e for e in queued if e._control_wake]
+        assert len(control) == 17                                   # 16 own slots + one digest
+        assert [e.text for e in control[:16]] == [f"[main] ruling {n}" for n in range(16)]
+        digest = control[16]
+        assert digest.text.startswith("[parent wake digest] 4 more wakes")
+        body = digest.text
+        assert [body.index(f"[main] ruling {n}") for n in range(16, 20)] == sorted(
+            body.index(f"[main] ruling {n}") for n in range(16, 20))   # in arrival order
+        _user(runner, key, source, "owner 32")                      # the person's own cap still applies
+        assert "owner 32" not in [e.text for e in _queued(runner, adapter, key)]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.parametrize("reason", ["auto_reset", "compression_exhausted_reset"])
+def test_an_automatic_reset_carries_queued_parent_wakes_like_a_persons_messages(reason):
+    """r3 item 2 (Prism 91c72f6baf1e): the ruling in overflow survives the reset, held with the people,
+    and the next human turn's release puts it back in the drain."""
+    runner, adapter, source, key = _route()
+    runner._session_states = {}
+    machine = _ev(source, "[kanban] t_0000000d review", control=False)
+    machine.internal = True
+    adapter._pending_messages[key] = machine
+    runner._session_state(key).conversation.queued_events.extend(
+        [_ev(source, "owner 0"), _ev(source, "[main] ruling", control=True)])
+    runner._clear_conversation_scope(key, reason=reason)
+    held = [e.text for e in runner._session_state(key).conversation.held_queue]
+    assert held == ["owner 0", "[main] ruling"]
+    runner._session_state(key).conversation.held_queue[:] = [
+        e for e in runner._session_state(key).conversation.held_queue if e._control_wake]
+    assert qm.release_on_turn_end(runner, key, adapter) == 2        # the ruling alone is still released
+    assert "[main] ruling" in [e.text for e in _queued(runner, adapter, key)]
+
+
+def _three(source):
+    return [_ev(source, "first"), _ev(source, "[main] ruling", control=True), _ev(source, "second")]
+
+
+@pytest.mark.parametrize("mode", ["per_item", "merged"])
+def test_the_three_release_paths_give_the_same_order(mode):
+    """r3 item 3 (Prism 019f87bdebc3): restage_held, the busy /queue run with automatic turns not
+    paused, and resuming /stop with a fresh human message all keep [first, ruling, second]."""
+    want = ["first", "[main] ruling", "second"]      # merged mode merges no prompt across the ruling
+    # 1. restage_held straight from held
+    assert _released(mode, ["first", "[main] ruling", "second"]) == want
+
+    # 2. busy /queue run, automatic turns NOT paused: the interrupt's hold, then the restage
+    runner, adapter, source, key = _route()
+    runner._session_states = {}
+    runner._queue_release_mode = mode
+    assert qm.rewrite_active(runner, key, adapter, _three(source), arm=True)
+    runner._session_state(key).conversation.automatic_turns_paused = False
+    qm.hold_user_items(runner, key, adapter)
+    qm.restage_held(runner, key, adapter)
+    assert [e.text for e in _queued(runner, adapter, key)] == want
+
+    # 3. resuming /stop with a fresh human message, then that turn's release
+    runner, adapter, source, key = _route()
+    runner._session_states = {}
+    runner._queue_release_mode = mode
+
+    class _Store:
+        async def clear_user_stopped(self, key, generation=None):
+            return None
+
+    runner.session_store = object()
+    runner._async_session_store = _Store()
+    runner._async_session_store._store = runner.session_store
+    conv = runner._session_state(key).conversation
+    conv.automatic_turns_paused = True
+    conv.held_queue.extend(_three(source))
+    fresh = _ev(source, "fresh")
+    assert asyncio.run(qm.gate_stopped_event(runner, key, fresh, adapter)) is False
+    assert [e.text for e in conv.held_queue] == ["first", "[main] ruling", "second"]
+    qm.restage_held(runner, key, adapter, trigger="turn_end")
+    assert [e.text for e in _queued(runner, adapter, key)] == want
+
+
+class _RefusingAdapter(RecordingAdapter):
+    async def handle_message(self, event):
+        self.handled.append(event)          # never marks _gateway_accepted: not accepted
+
+
+def test_a_refused_hand_up_records_no_parent_and_registration_is_reported_apart(store, monkeypatch):  # noqa: F811
+    """r3 item 4 (Prism d0aba65c5583, b6c85038ddbd)."""
+    main, orch, other = (_session(store, c) for c in (MAIN_CHAT, ORCH_CHAT, OTHER_CHAT))
+    runner = _runner(store, RecordingAdapter())
+    r = _wake(runner, MAIN_CHAT, sender_session_key=orch.session_key, hand_up=True)
+    assert r["delivered"] and r.get("hand_up_recorded") is True
+    assert store.get_session_metadata(orch.session_key, CONTROL_PARENT_KEY) == main.session_key
+
+    # a hand-up to another session that the adapter does not accept leaves the parent as it was
+    runner = _runner(store, _RefusingAdapter())
+    r = _wake(runner, OTHER_CHAT, sender_session_key=orch.session_key, hand_up=True)
+    assert store.get_session_metadata(orch.session_key, CONTROL_PARENT_KEY) == main.session_key
+    assert r["delivered"] is False and r.get("hand_up_recorded") is False
+
+    # delivered, but the write failed: reported as delivered with hand_up_recorded False
+    runner = _runner(store, RecordingAdapter())
+    monkeypatch.setattr(store, "set_session_metadata", lambda *a, **k: False)
+    r = _wake(runner, OTHER_CHAT, sender_session_key=orch.session_key, hand_up=True)
+    assert r["delivered"] is True and r["hand_up_recorded"] is False
+    assert store.get_session_metadata(orch.session_key, CONTROL_PARENT_KEY) == main.session_key
+    # no hand-up asked: null
+    r = _wake(runner, OTHER_CHAT, sender_session_key=orch.session_key)
+    assert r["delivered"] is True and r["hand_up_recorded"] is None
