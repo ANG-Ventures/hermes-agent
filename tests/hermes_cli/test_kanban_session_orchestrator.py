@@ -48,6 +48,14 @@ def test_create_from_a_session_with_the_setting_homes_to_the_orchestrator(kanban
         assert _home(conn, tid) == ORCH
 
 
+def test_a_setting_file_with_a_bom_still_homes_to_the_orchestrator(kanban_home):
+    # Windows editors (Notepad) write a UTF-8 BOM; the read must strip it.
+    _set(MAIN, ORCH).write_bytes(b"\xef\xbb\xbf" + ORCH.encode("utf-8") + b"\r\n")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", assignee="w", session_id=MAIN)
+        assert _home(conn, tid) == ORCH
+
+
 def test_explicit_session_still_wins(kanban_home):
     _set(MAIN, ORCH)
     with kb.connect_closing() as conn:

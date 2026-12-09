@@ -4211,7 +4211,7 @@ def session_orchestrator(session_id: Optional[str]) -> Optional[str]:
     lineage = home_ids(sid)
     for name in ([sid] if sid in names else []) + sorted((lineage - {sid}) & names):
         try:
-            tokens = (d / name).read_text(encoding="utf-8").split()
+            tokens = (d / name).read_text(encoding="utf-8-sig").split()
         except (OSError, UnicodeDecodeError):
             return None
         if len(tokens) != 1 or tokens[0] in lineage or tokens[0] == sid:
