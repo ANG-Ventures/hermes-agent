@@ -68,6 +68,15 @@ DEFAULT_CHECKIN_MINUTES = 30
 DEFAULT_MAX_IDLE_CHECKINS = 3
 _CHECKIN_BACKOFF_CAP = 4
 _IDLE_WAKE_HORIZON_S = 6 * 3600
+# The gateway idle scan polls every 15 s (gateway/run_goals.py _goal_idle_wake_watcher): a check-in
+# due later than the horizon minus this slack may meet no poll before the stale gate drops the goal.
+_IDLE_WAKE_POLL_SLACK_S = 60
+
+
+def _within_idle_horizon(at: float, since: float) -> bool:
+    """The idle scan's stale gate: a goal quiet since ``since`` may still be woken at ``at``. One
+    predicate for ``idle_wake_prompt`` (the gate) and ``_idle_checkin_can_follow`` (the prediction)."""
+    return at - since <= _IDLE_WAKE_HORIZON_S
 # No-progress stop: this many judged-``continue`` turns in a row with no tool call (the agent is only
 # answering the judge) pauses the goal. 0 disables.
 DEFAULT_NO_PROGRESS_TURNS = 4
@@ -2394,7 +2403,8 @@ class GoalManager:
     def _idle_checkin_can_follow(self, last_turn_at: float, checkin_minutes: float, max_checkins: int) -> bool:
         """Whether ``idle_wake_prompt`` will ever wake this goal after a held turn. Mirrors its gates:
         the gateway poller runs only with a positive config interval, the goal's own interval wins,
-        the check-in budget, and the stale horizon."""
+        the check-in budget, and the stale horizon: the check-in plus one poll slack must come due
+        while ``_within_idle_horizon`` still holds, or no poll ever fires it."""
         s = self._state
         if s is None or not checkin_minutes or checkin_minutes <= 0:
             return False
@@ -2403,7 +2413,7 @@ class GoalManager:
             return False
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
         base = max(last_turn_at, s.last_idle_wake_at, s.created_at)
-        return interval <= _IDLE_WAKE_HORIZON_S and time.time() - base <= _IDLE_WAKE_HORIZON_S
+        return _within_idle_horizon(max(time.time(), base + interval) + _IDLE_WAKE_POLL_SLACK_S, base)
 
     def idle_wake_prompt(
         self, now: Optional[float] = None, *, checkin_minutes: float = DEFAULT_CHECKIN_MINUTES,
@@ -2431,7 +2441,7 @@ class GoalManager:
             return None
         retry_wake = s.incomplete_retry_wait or orphan
         now = time.time() if now is None else now
-        if now - max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.created_at) > _IDLE_WAKE_HORIZON_S:
+        if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.created_at)):
             return None  # stale/abandoned goal: never wake it out of the blue
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
         capped = s.idle_wakes >= max(0, int(max_checkins))

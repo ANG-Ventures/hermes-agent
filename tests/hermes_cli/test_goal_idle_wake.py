@@ -111,6 +111,35 @@ def test_checkins_off_and_stale_goals_never_wake(hermes_home):
     assert mgr.idle_wake_prompt(now) is None
 
 
+def test_held_turn_at_the_stale_horizon_still_gets_a_wake(hermes_home):
+    checkin_minutes = 360
+    """t_bcc4c92c: a check-in due at (or within one poll of) the 6 h stale horizon is never seen by
+    the 15 s idle scan (not due at 21599 s, stale at 21614 s), so the read-only hold must not rely
+    on it: either the hold is overridden or a poll fires the check-in."""
+    from unittest.mock import patch
+    mgr = _goal("horizon")
+    mgr.state.last_turn_at = time.time()
+    mgr._save()
+    with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)):
+        d = mgr.evaluate_after_turn("read", turn_effect="read", checkin_minutes=checkin_minutes, max_checkins=3)
+    assert mgr.state.idle_wakes == 0 and mgr.state.turns_used < mgr.state.max_turns
+    base = mgr.state.last_turn_at
+    fired = [mgr.idle_wake_prompt(base + t, checkin_minutes=checkin_minutes) for t in (21599, 21614)]
+    assert d["should_continue"] or any(fired), (d, fired)
+    if d["should_continue"]:
+        assert d["hold_overridden"]
+
+
+def test_held_turn_well_inside_the_horizon_stays_held(hermes_home):
+    from unittest.mock import patch
+    mgr = _goal("inside")
+    mgr.state.last_turn_at = time.time()
+    mgr._save()
+    with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)):
+        d = mgr.evaluate_after_turn("read", turn_effect="read", checkin_minutes=300, max_checkins=3)
+    assert not d["should_continue"] and d["held"] == "read"
+
+
 def test_no_progress_stop_pauses_after_n_toolless_continue_turns(hermes_home):
     from unittest.mock import patch
     mgr = _goal("np")
