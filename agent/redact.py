@@ -1256,6 +1256,54 @@ def _redact_url_credentials(text: str, code_file: bool) -> str:
     return _URL_BARE_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_mask_token(m.group(2))}{m.group(3)}", text)
 
 
+# US SSNs and authenticator (TOTP/HOTP) seeds (t_c71c1d43): accidental disclosure in tool output.
+# Dashed SSN anywhere (not part of a longer dash/digit run: order numbers, dates, UUIDs, phones stay);
+# nine bare digits only right after an "ssn" / "social security" label.
+_SSN_DASHED_RE = re.compile(r"(?<![\w-])\d{3}-\d{2}-\d{4}(?![\w-])")
+_SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])[^\d\n]{0,20}?)(?<!\d)\d{9}(?!\d)",
+                             re.IGNORECASE)
+# The secret inside an otpauth:// URI (and the seed payload of an otpauth-migration:// export).
+_OTPAUTH_SECRET_RE = re.compile(r"(otpauth(?:-migration)?://[^\s?#]*\?(?:[^\s#]*?&)?(?:secret|data)=)([^&\s#\"'<>]+)",
+                                re.IGNORECASE)
+# A base32 run (16+ chars, contiguous or in space-separated groups of four) only after a seed label.
+_OTP_SEED_LABELED_RE = re.compile(
+    r"((?i:secret\s*=|(?:setup|secret|authenticator)[\s_-]?(?:key|code)|manual[\s_-]?entry)"
+    r"(?:[^A-Za-z0-9\n]{0,12}(?:is[^A-Za-z0-9\n]{1,4})?))"
+    r"([A-Za-z2-7]{16,}=*|[A-Za-z2-7]{4}(?: [A-Za-z2-7]{4}){3,})(?![A-Za-z0-9])"
+)
+
+
+def _ssn_otp_enabled() -> bool:
+    """``security.redact_ssn_and_otp_seeds`` (default true); read only when a candidate matched."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        value = (load_config_readonly().get("security") or {}).get("redact_ssn_and_otp_seeds")
+    except Exception:
+        return True
+    if value is None or isinstance(value, bool):
+        return value is not False
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _redact_ssn_and_otp_seeds(text: str) -> str:
+    has_dash = "-" in text
+    ssn_dashed = has_dash and _SSN_DASHED_RE.search(text)
+    ssn_labeled = _SSN_LABELED_RE.search(text)
+    otp_uri = "://" in text and _OTPAUTH_SECRET_RE.search(text)
+    otp_labeled = _OTP_SEED_LABELED_RE.search(text)
+    if not (ssn_dashed or ssn_labeled or otp_uri or otp_labeled) or not _ssn_otp_enabled():
+        return text
+    if otp_uri:
+        text = _OTPAUTH_SECRET_RE.sub(lambda m: m.group(1) + "***", text)
+    if otp_labeled:
+        text = _OTP_SEED_LABELED_RE.sub(lambda m: m.group(1) + "***", text)
+    if ssn_dashed:
+        text = _SSN_DASHED_RE.sub("***-**-****", text)
+    if ssn_labeled:
+        text = _SSN_LABELED_RE.sub(lambda m: m.group(1) + "*********", text)
+    return text
+
+
 def _redact_phone(m):
     phone = m.group(1)
     keep = 2 if len(phone) <= 8 else 4
@@ -1372,6 +1420,10 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
 
     if "+" in text:
         text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)
+
+    # File content stays byte-identical to the disk (an edit built from it would write the mask back).
+    if not file_read:
+        text = _redact_ssn_and_otp_seeds(text)
 
     return text
 

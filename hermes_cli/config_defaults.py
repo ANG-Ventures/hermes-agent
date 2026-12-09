@@ -2081,6 +2081,9 @@ DEFAULT_CONFIG = {
         # dials them instead of rejecting them as private. Empty = normal private-address verdict.
         "fake_ip_ranges": [],
         "redact_secrets": True,
+        # US SSNs and authenticator seeds (otpauth:// secrets, labelled setup keys) in redacted output
+        # (t_c71c1d43, agent/redact.py). Set false to turn only these two patterns off.
+        "redact_ssn_and_otp_seeds": True,
         # Payment card numbers (t_90c8b36c, agent/redact_cards.py). Tool results: mask all but the last four
         # before the result is stored or sent. User messages: the same mask on inbound text; off by default
         # (it changes what the owner typed). browser_vision: OCR the screenshot locally and refuse one that

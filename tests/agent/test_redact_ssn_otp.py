@@ -1,0 +1,90 @@
+"""SSN and authenticator-seed masking in the output redactor (t_c71c1d43).
+
+Every SSN and seed here is a made-up or documentation sample (JBSWY3DPEHPK3PXP is the RFC/Google
+Authenticator example key; 123-45-6789 is the canonical placeholder SSN).
+"""
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import pytest
+
+from agent import redact
+from agent.redact import redact_sensitive_text, redact_terminal_output
+
+SEED = "JBSWY3DPEHPK3PXPJBSWY3DP"
+
+
+@pytest.fixture(autouse=True)
+def _redaction_on(monkeypatch):
+    monkeypatch.setattr(redact, "_REDACT_ENABLED", True)
+    monkeypatch.setattr(redact, "_redact_enabled", lambda: True)
+
+
+def _cfg(**security):
+    return patch("hermes_cli.config.load_config_readonly", return_value={"security": security})
+
+
+@pytest.mark.parametrize("raw, secret", [
+    ("SSN on file: 123-45-6789.", "123-45-6789"),
+    ("SSN 123456789", "123456789"),
+    ("social security number: 123456789", "123456789"),
+    (f"otpauth://totp/Example:alice@example.com?secret={SEED}&issuer=Example", SEED),
+    (f"Setup key: {SEED}", SEED),
+    (f"setup code {SEED}", SEED),
+    (f"Your secret key is {SEED}", SEED),
+    (f"authenticator key = {SEED}", SEED),
+    (f"Manual entry: {SEED}", SEED),
+    (f"secret={SEED}", SEED),
+    ("Setup key: jbsw y3dp ehpk 3pxp", "jbsw y3dp ehpk 3pxp"),
+])
+def test_masked(raw, secret):
+    out = redact_sensitive_text(raw)
+    assert secret not in out, out
+
+
+def test_otpauth_keeps_uri_shape():
+    raw = f"otpauth://totp/Example:alice@example.com?secret={SEED}&issuer=Example"
+    out = redact_sensitive_text(raw)
+    assert out.startswith("otpauth://totp/Example:alice@example.com?secret=")
+    assert out.endswith("&issuer=Example")
+
+
+@pytest.mark.parametrize("raw", [
+    "call 805-555-0142 tomorrow",
+    "commit 2471cc88ca1f0e3b2d6a9c8b7e5f4d3c2b1a0f9e merged",
+    "id 3f2b8c1e-4d5a-4b6c-9e7f-0a1b2c3d4e5f",
+    "released 2026-12-09",
+    "row 123456789 of the export",
+    "model CLAUDEOPUSFIVEFIVEXX and constant MAX_RETRY_BUDGETSXX",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+    "order 10-15541-56134 shipped",
+    "Manual entry is described in the documentation below",
+])
+def test_not_masked(raw):
+    assert redact_sensitive_text(raw) == raw
+
+
+def test_terminal_and_execute_code_surfaces():
+    raw = f"name: A\nssn: 123-45-6789\nSetup key: {SEED}\n"
+    for out in (redact_terminal_output(raw, "cat notes.txt"), redact_sensitive_text(raw, code_file=True)):
+        assert "123-45-6789" not in out and SEED not in out
+
+
+def test_file_read_left_byte_identical():
+    raw = "FIXTURE_SSN = '123-45-6789'\n"
+    assert redact_sensitive_text(raw, file_read=True) == raw
+
+
+def test_knob_turns_only_these_patterns_off():
+    raw = f"SSN 123-45-6789 Setup key: {SEED} key ghp_abcdefghijklmnopqrstuvwxyz0123"
+    with _cfg(redact_ssn_and_otp_seeds=False):
+        out = redact_sensitive_text(raw)
+    assert "123-45-6789" in out and SEED in out
+    assert "ghp_abcdefghijklmnopqrstuvwxyz0123" not in out
+
+
+def test_redact_secrets_off_disables(monkeypatch):
+    monkeypatch.setattr(redact, "_redact_enabled", lambda: False)
+    raw = f"SSN 123-45-6789 Setup key: {SEED}"
+    assert redact_sensitive_text(raw) == raw
