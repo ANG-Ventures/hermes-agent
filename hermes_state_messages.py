@@ -761,8 +761,7 @@ class SessionMessagesMixin:
     def _carry_parent_timestamps(self, conn, parent_session_id: str, messages: List[Dict[str, Any]]) -> None:
         """Adopt the durable parent row's timestamp onto carried handoff rows so the re-inserted child row keeps
         the original's display identity (see _display_dedupe_key). Idempotent; never overwrites a timestamp the
-        dict already carries; a row with no content match takes the oldest stored time of the rows it names
-        (``_row_id`` / ``_absorbed_row_ids``), else keeps its caller-supplied/now_ts value.
+        dict already carries; rows with no match keep their caller-supplied/now_ts value.
 
         Content identity per _display_dedupe_key minus the timestamp: (role, encoded content, tool_call_id,
         encoded tool_calls, tool_name). Donors are the parent's ACTIVE rows, consumed first-match-wins in id
@@ -775,7 +774,6 @@ class SessionMessagesMixin:
             if not candidates:
                 return
             donors: Dict[Tuple[Any, ...], List[Any]] = {}
-            matched = set()
             for row in conn.execute(
                     "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
                     "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
@@ -790,22 +788,6 @@ class SessionMessagesMixin:
                 queue = donors.get(key)
                 if queue:
                     msg["timestamp"] = queue.pop(0)
-                    matched.add(i)
-            # A carried row no single donor matches (a loader merge rewrote its text) keeps the OLDEST stored
-            # time of the rows it names, never the publish time: an old approval inside it stays old.
-            named = {i: [r for r in (messages[i].get("_row_id"), *(messages[i].get("_absorbed_row_ids") or ()))
-                         if isinstance(r, int) and not isinstance(r, bool) and r > 0]
-                     for i in candidates if i not in matched}
-            wanted = sorted({r for ids in named.values() for r in ids})
-            if wanted:
-                stored = {row[0]: row[1] for start in range(0, len(wanted), 900) for row in conn.execute(
-                    f"SELECT id, timestamp FROM messages WHERE session_id = ? "
-                    f"AND id IN ({_placeholders(wanted[start:start + 900])})",
-                    [parent_session_id, *wanted[start:start + 900]]).fetchall()}
-                for i, ids in named.items():
-                    times = [t for r in ids if (t := coerce_epoch(stored.get(r), field="message timestamp")) is not None]
-                    if times:
-                        messages[i]["timestamp"] = min(times)
         except Exception:
             return  # Best-effort: a failed carry falls back to the publish-time stamp, never breaks publish.
 
@@ -1735,7 +1717,8 @@ class SessionMessagesMixin:
             preserve_unparseable_tool_calls=preserve_unparseable_tool_calls) for row in rows]
 
     def get_messages_by_ids(self, session_id: str, row_ids: List[int]) -> List[Dict[str, Any]]:
-        """The ACTIVE rows of *session_id* among *row_ids*, in id order: one bounded read per 900 ids."""
+        """The ACTIVE rows of *session_id* among *row_ids*, in id order (the same rows ``get_messages`` returns
+        for those ids): one bounded read per 900 ids."""
         ids = sorted({int(i) for i in row_ids})
         rows = [row for start in range(0, len(ids), 900) for row in self._read_all(
             f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND id IN ({_placeholders(ids[start:start + 900])}) "
