@@ -377,10 +377,16 @@ def test_refused_non_admin_clear_leaves_a_seeded_setting_intact(kanban_home):
     assert kb.session_orchestrator(other) == ORCH_SID
 
 
-def test_set_refuses_a_target_in_the_same_lineage(kanban_home, capsys, monkeypatch):
-    a, b = "20261208_000000_aaaa", "20261208_000001_bbbb"
-    monkeypatch.setattr(kb, "home_ids", lambda sid, **kw: frozenset({a, b}) if sid in (a, b)
-                        else frozenset({sid}))
+def test_set_refuses_a_target_in_the_same_lineage(kanban_home, capsys):
+    from hermes_state import SessionDB
+
+    a, b, key = "20261208_000000_aaaa", "20261208_000001_bbbb", "agent:main:discord:group:k"
+    db = SessionDB()
+    try:
+        db.create_session(a, "discord", session_key=key)
+        db.create_session(b, "discord", session_key=key, parent_session_id=a)
+    finally:
+        db.close()
     rc, out = _cli(f"session-orchestrator set {b} --session {a}", capsys)
     assert rc == 2, out
     assert not (kb.session_orchestrator_dir() / a).exists()
@@ -414,6 +420,32 @@ def test_set_reads_a_fresh_lineage_not_a_cached_one(kanban_home, capsys):
     finally:
         db.close()
     _set(a, ORCH_SID)
+    rc, out = _cli(f"session-orchestrator set {b} --session {a}", capsys)
+    assert rc == 2, out
+    assert kb.session_orchestrator(a) == ORCH_SID
+
+
+def test_set_refuses_when_the_lineage_read_fails(kanban_home, capsys, monkeypatch):
+    # Prism P1 6693304bd9e9 (round 2): a failed lineage read must not count as "no lineage"
+    # and let `set` replace a valid setting; refuse and leave the seeded setting intact.
+    import sqlite3
+
+    from hermes_state import SessionDB
+
+    a, b, key = "20261208_000000_aaaa", "20261208_000001_bbbb", "agent:main:discord:group:k"
+    db = SessionDB()
+    try:
+        db.create_session(a, "discord", session_key=key)
+        db.create_session(b, "discord", session_key=key, parent_session_id=a)
+    finally:
+        db.close()
+    _set(a, ORCH_SID)
+
+    def _locked(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(kb, "_home_lineage_query", _locked)
+    kb.clear_home_ids_cache()
     rc, out = _cli(f"session-orchestrator set {b} --session {a}", capsys)
     assert rc == 2, out
     assert kb.session_orchestrator(a) == ORCH_SID

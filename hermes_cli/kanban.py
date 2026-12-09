@@ -4724,9 +4724,18 @@ def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
     if action == "set":
         orch = (args.orchestrator or "").strip()
         # Any id of this session's own home is "this session" (t_043d310e, Prism 0044d30d059e).
-        # Read it fresh: a lineage cached before a rotation misses the new id (Prism 6693304bd9e9).
-        kb.clear_home_ids_cache()
-        if not orch or len(orch.split()) != 1 or orch == sid or orch in kb.home_ids(sid):
+        # Read it fresh and uncached: a cached lineage misses a rotation, and the fail-open
+        # home_ids() answers {sid} on a read failure; refuse then (Prism 6693304bd9e9).
+        try:
+            from hermes_state import _default_db_path
+
+            db = Path(_default_db_path())
+            found = kb._home_lineage_query(db, sid) if db.is_file() else None
+        except Exception as exc:
+            return _err(f"kanban session-orchestrator set: cannot read this session's lineage "
+                        f"({exc}); setting unchanged", 2)
+        lineage = found[0] if found else frozenset({sid})
+        if not orch or len(orch.split()) != 1 or orch == sid or orch in lineage:
             return _err("kanban session-orchestrator set: expected one orchestrator session id "
                         "other than this session", 2)
         path.parent.mkdir(parents=True, exist_ok=True)
