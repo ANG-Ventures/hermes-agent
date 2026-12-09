@@ -1361,7 +1361,8 @@ def _needs_input_channels() -> "tuple[str, str]":
 
 def _send_needs_input_page(board: str, item: dict, still_waiting: bool = False) -> bool:
     """Post to the card's home chat: the numeric channel in its ``origin:``
-    line, else the Discord chat of its home session. A card with neither pages
+    line, else the Discord chat of its home session; when both are ordinary
+    chats (not #alerts/#logs) and differ, the home session's (t_de0c88fe). A card with neither pages
     #alerts instead, so a priority >= 100 card is never silent. True when the
     post landed.
 
@@ -1406,13 +1407,24 @@ def _send_needs_input_page(board: str, item: dict, still_waiting: bool = False) 
     if channel is not None and not str(channel).isdigit():
         channel = None  # numeric channel ids only
     profile = "default"
-    if channel is None:
-        from gateway.kanban_watchers_home import session_home_target
+    alerts_ch, logs_ch = _needs_input_channels()
+    from gateway.kanban_watchers_home import session_home_target
 
+    if channel is None:
         target = session_home_target(item.get("session_id"))
         if target is not None:
             channel, profile = target
-    alerts_ch, logs_ch = _needs_input_channels()
+    elif str(channel) not in (alerts_ch, logs_ch):
+        # t_de0c88fe: between ordinary chats the CURRENT home session's chat
+        # goes first (a rehomed or explicit-home card's origin line names the
+        # old chat). A failed lookup is an unresolved home, never a lost page.
+        try:
+            target = session_home_target(item.get("session_id"))
+        except Exception as exc:
+            logger.warning("kanban needs-input: home lookup failed for %s: %s", tid, exc)
+            target = None
+        if target is not None and str(target[0]) not in (str(channel), alerts_ch, logs_ch):
+            channel, profile = target
     if channel and str(channel) != alerts_ch:
         if _notify_send(script, message, ["--target", str(channel)], profile=profile,
                         producer=_NEEDS_INPUT_PRODUCER):
