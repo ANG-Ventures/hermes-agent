@@ -116,7 +116,7 @@ def bounded_alarm():
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("scenario", ["summary", "downgrade", "busy", "cold", "detached", "active-fallback", "disabled", "auto-wake"])
+@pytest.mark.parametrize("scenario", ["summary", "downgrade", "busy", "cold", "detached", "active-fallback", "disabled", "auto-wake", "refused"])
 def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scenario):
     import model_tools
     import agent.auxiliary_client as auxiliary
@@ -160,8 +160,14 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
             "api_key": "synthetic-key", "base_url": base + "/primary/v1"}
         monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda *a, **kw: "wrong-global-default")
         monkeypatch.setattr(wake, "_live_agent", lambda *a: (None, False) if scenario == "cold" else (parent, scenario == "busy"))
+        # t_8e5ac5a5: a child of a LIVE parent is always a fork (never a fold); the synthetic openrouter
+        # lane is not a pool-affinity lane, so admit it here to keep the wire contract on the fork path.
+        # ``refused`` keeps the real predicate: same_lane refuses, no child is built, nothing hits the wire.
+        if scenario not in ("cold", "refused"):
+            from tools import delegate_tool_fork as fork
+            monkeypatch.setattr(fork, "fork_eligible", lambda *a, **kw: (True, ""))
         try:
-            selected, mode = asyncio.run(wake.resolve_parent(runner, {"home_sid": parent.session_id, "mode": "fork" if scenario == "downgrade" else "summary"}, wait_s=0))
+            selected, mode = asyncio.run(wake.resolve_parent(runner, {"home_sid": parent.session_id, "mode": "fork" if scenario == "downgrade" else "summary"}, wait_s=30 if scenario == "busy" else 0))
             if scenario == "auto-wake":
                 state = wake.BoomerangWakeState(tmp_path / "wake-state.json")
                 entry = {"key": "synthetic|nonce|1", "task_id": "synthetic-nonce", "home_sid": home.session_id,
@@ -221,6 +227,12 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
                     status, final = item["status"], item["summary"]
                 finally:
                     rebuilt.close()
+            elif scenario == "refused":
+                from tools.delegate_tool_fork import LiveParentForkRefused
+                with pytest.raises(LiveParentForkRefused, match="same_lane"):
+                    wake.run_child(selected, "Return the provider's response verbatim.", mode)
+                assert mode == "fork" and trace == [], "a refused live-parent fork builds no child"
+                return
             else:
                 status, final = wake.run_child(selected, "Return the provider's response verbatim.", mode)
             (tmp_path / "wire-trace.json").write_text(json.dumps({"scenario": scenario, "trace": trace, "status": status, "final": final}, indent=2))

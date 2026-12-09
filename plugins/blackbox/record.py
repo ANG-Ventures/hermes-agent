@@ -130,6 +130,10 @@ class TurnRecord:
     # resolved to and is what the turn is priced by. ``''`` when a literal id was asked for; None
     # on rows written before the column existed.
     model_slot: Optional[str] = None
+    # How an inheriting subagent got its parent's context (t_8e5ac5a5): ``fork`` (the parent's exact
+    # request prefix), ``fold`` (the v1 summary fold), ``fold_live_parent`` (a fold of a boomerang
+    # wake child whose parent was a live agent: a counted fault). None for a turn that inherited nothing.
+    inherit_route: Optional[str] = None
     # Not persisted on the main row — written to the side table:
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)  # {name,args_preview,result_preview}
 

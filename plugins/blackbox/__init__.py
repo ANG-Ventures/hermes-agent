@@ -814,6 +814,7 @@ def _build_record(
         tool_calls=tool_calls if store_text else [],
         cli_invocation_id=kwargs.get("cli_invocation_id"),
         model_slot=model_slot,
+        inherit_route=kwargs.get("inherit_route"),
         # A caller writing on another process's behalf (orphan repair) passes
         # the key explicitly so this process's placement is never stamped.
         placement_host=(

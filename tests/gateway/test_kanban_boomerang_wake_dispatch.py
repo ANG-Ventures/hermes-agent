@@ -1404,6 +1404,96 @@ def test_child_crash_posts_warning_and_resurfaces_the_wake(env):
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "failed"
 
 
+_BOUND = "live parent not forkable after 300 s (mid-turn with no complete turn, or still starting); no fold of a live parent"
+
+
+@pytest.mark.parametrize("path", ["fork_enabled", "warm", "same_request_params:tools", "bound"])
+def test_refused_live_parent_fork_takes_the_bound_path(env, path):
+    """t_8e5ac5a5 r2 #1 (F54 #2/#3): a refused live-parent fork takes EXACTLY the never-cuttable bound's
+    path: no child, the claim closes ``failed`` (which answers no deadman episode), and _fail re-delivers
+    the ORIGINAL wake as one home turn. RED at 25f3aa9db867 (closed ``surfaced`` via _notice)."""
+    from tools.delegate_tool_fork import LiveParentForkRefused
+
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    children: list = []
+
+    def refused(parent, goal, mode):
+        children.append(mode)   # the seam is reached; the builder refuses before any child exists
+        raise LiveParentForkRefused(path)
+
+    async def bound(*_a, **_k):
+        raise RuntimeError(_BOUND)
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", bound if path == "bound" else (lambda *_a, **_k: _resolved()))
+    env["monkeypatch"].setattr(ah, "run_child", refused)
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    assert children == ([] if path == "bound" else ["fork"])
+    assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
+    assert sum(s.startswith(f"⚠️ boomerang-wake failed {tid}: child failed: dispatch failed") for s in env["adapter"].sent) == 1
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "failed"
+    assert "failed" not in ah._EPISODE_ANSWERED   # a failed record does not silence the cycle-0 deadman page
+    assert not hasattr(ah, "_notice") and not hasattr(ah, "NOTICE_STATUS")
+
+
+@pytest.mark.parametrize("case", ["owner_comment", "pr_merged"])
+def test_refused_fork_wake_survives_a_newer_owner_comment(env, case):
+    """t_8e5ac5a5 r2: the refused-fork wake goes through _fail with fork_died (no child read it), so it
+    skips only the "owner comment newer than handback" rule (t_525de3f0); the merged-PR rule still
+    refuses it, as for every dead-fork wake on main."""
+    from tools.delegate_tool_fork import LiveParentForkRefused
+
+    tid = _card(env)
+    _worker_close(tid, summary=f"PR {REPO}#72 ready")
+    entry = _claimed_entry(env, tid)
+    env["adapter"].fail_turns = 1   # the first admission is refused; reconcile retries it
+    env["health"][(REPO, 72)] = {"state": "open"}
+
+    def refused(parent, goal, mode):
+        raise LiveParentForkRefused("fork_enabled")
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", lambda *_a, **_k: _resolved())
+    env["monkeypatch"].setattr(ah, "run_child", refused)
+    state = ah.BoomerangWakeState()
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, state))
+    assert ah.PART_TURN in state.handbacks()[entry["delegation_id"]]["parts"]
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        handback_at = conn.execute("SELECT MAX(created_at) FROM task_events WHERE task_id = ? "
+                                   "AND kind = 'completed'", (tid,)).fetchone()[0]
+        conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+                     (tid, "worker", "owner note", handback_at + 60))
+    if case == "pr_merged":
+        env["health"][(REPO, 72)] = {"state": "merged"}
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert state.handbacks() == {}
+    if case == "owner_comment":
+        assert [t.text for t in env["adapter"].handled] == [entry["wake_text"]]
+        assert state.get_claim(entry["key"])["resurface_delivered"] is True
+    else:
+        assert env["adapter"].handled == []
+    assert state.get_claim(entry["key"])["outcome"] == "failed"
+
+
+def test_wake_runner_turns_a_builder_refusal_into_no_child(monkeypatch):
+    """``_run_child_once``: delegate_task reports the builder's refusal as an error result; the runner
+    tells it from any other error by the recorded reason and raises, so no fallback child runs."""
+    import tools.delegate_tool as dt
+    from tools import delegate_tool_fork as fork
+
+    def fake_delegate_task(**kw):
+        try:
+            fork.refuse_live_parent_fork(kw["parent_agent"], "fork_enabled")
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+
+    monkeypatch.setattr(dt, "delegate_task", fake_delegate_task)
+    with pytest.raises(fork.LiveParentForkRefused) as exc:
+        ah._run_child_once(SimpleNamespace(session_id="s"), "goal", "fork", None)
+    assert exc.value.reason == "fork_enabled"
+
+
 def test_context_overflow_child_requeues_wake_across_failed_home_admission(env, monkeypatch):
     tid = _card(env)
     _worker_close(tid)
@@ -2419,16 +2509,122 @@ def _resolve(monkeypatch, runner, *, mode="fork", wait_s=0.0):
     return asyncio.run(ah.resolve_parent(runner, {"home_sid": home.session_id, "mode": mode}, wait_s=wait_s))
 
 
-def test_busy_parent_fold_logs_parent_busy(monkeypatch, caplog):
-    parent = SimpleNamespace(model="active", provider="active", base_url="http://active",
-                             api_key="synthetic", client=None, _client_kwargs={}, _fallback_chain=[])
+_DONE_TURN = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+_IN_FLIGHT = [{"role": "user", "content": "IN_FLIGHT"},
+              {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "t"}}]}]
+
+
+def _busy(history):
+    return SimpleNamespace(model="active", provider="active", base_url="http://active", api_key="synthetic",
+                           client=None, _client_kwargs={}, _fallback_chain=[], _session_messages=history)
+
+
+def test_busy_parent_forks_from_its_last_completed_request(monkeypatch, caplog):
+    """t_8e5ac5a5: a mid-turn parent is cut at its last complete turn and forked, never folded."""
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
     runner = _Runner(running={"k1": parent})
-    runner.session_store = SimpleNamespace(load_transcript=lambda sid: [])
+    runner.session_store = SimpleNamespace(load_transcript=lambda sid: pytest.fail("a fork never reads the DB"))
     with caplog.at_level("INFO", logger="tools.delegate_tool"):
-        out = _resolve(monkeypatch, runner)
-    assert out[1] == "summary" and out[0].model == parent.model
-    assert out[0] is not parent
-    assert "boomerang.fork_ineligible reason=parent_busy parent_session=20261020_000000_parent" in caplog.text
+        out = _resolve(monkeypatch, runner, wait_s=30.0)
+    assert out[1] == "fork" and out[0] is not parent and out[0].model == parent.model
+    assert out[0]._session_messages == _DONE_TURN
+    assert "fork_ineligible" not in caplog.text
+
+
+def test_busy_parent_with_no_completed_turn_fails_and_never_folds(monkeypatch):
+    runner = _Runner(running={"k1": _busy(list(_IN_FLIGHT))})
+    with pytest.raises(RuntimeError, match="no fold of a live parent"):
+        _resolve(monkeypatch, runner)
+
+
+def test_busy_cut_is_not_started_past_the_bound(monkeypatch):
+    """t_8e5ac5a5 r2 #3 (F54 #5): with no time left no cut is submitted; the wake takes the bound path."""
+    monkeypatch.setattr(ah, "_busy_fork_parent", lambda _a: pytest.fail("cut submitted past the bound"))
+    with pytest.raises(RuntimeError, match="no fold of a live parent"):
+        _resolve(monkeypatch, _Runner(running={"k1": _busy(_DONE_TURN + _IN_FLIGHT)}), wait_s=0.0)
+
+
+def test_busy_cut_returning_past_the_bound_is_discarded(monkeypatch):
+    """F54 #5 probe: a cut that started in time but returned after the bound is discarded (RED at
+    25f3aa9db867: the late view was returned as the fork parent)."""
+    import time as _t
+
+    def slow(_agent):
+        _t.sleep(0.07)
+        return "late-view"
+
+    monkeypatch.setattr(ah, "_busy_fork_parent", slow)
+    with pytest.raises(RuntimeError, match="no fold of a live parent"):
+        _resolve(monkeypatch, _Runner(running={"k1": _busy(_DONE_TURN + _IN_FLIGHT)}), wait_s=0.025)
+
+
+@pytest.mark.parametrize("how", ["draining", "shutdown_event"])
+def test_parent_wait_stops_on_gateway_shutdown(monkeypatch, how):
+    """F54 #5 probe: a wake waiting for an uncuttable parent stops when the gateway starts shutting down
+    (RED at 25f3aa9db867: it polled until the bound)."""
+    runner = _Runner(running={"k1": _busy(list(_IN_FLIGHT))})
+    polls = []
+
+    async def sleep(*_a):
+        polls.append(1)
+        if len(polls) == 2:
+            if how == "draining":
+                runner._draining = True
+            else:
+                runner._shutdown_event = SimpleNamespace(is_set=lambda: True)
+
+    monkeypatch.setattr(ah.asyncio, "sleep", sleep)
+    with pytest.raises(ah.ParentWaitStopped):
+        _resolve(monkeypatch, runner, wait_s=300.0)
+    assert len(polls) == 2
+
+
+def test_shutdown_during_parent_wait_leaves_the_claim_open(env):
+    """r2 #3: on shutdown the wait stops and the claim stays open for the boot reconcile (the same path
+    as a child interrupted by the shutdown): no line, no turn, no terminal claim."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    runner = env["runner"]
+
+    async def stopped(*_a, **_k):
+        runner._draining = True
+        raise ah.ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", stopped)
+    env["monkeypatch"].setattr(ah, "run_child", lambda *_a: pytest.fail("no child after a stopped wait"))
+    asyncio.run(_REAL_RUN_ENTRY(runner, entry, ah.BoomerangWakeState()))
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["state"] in ah.OPEN_STATES and not claim["resurfaced"] and claim["interrupted_by_shutdown"]
+    assert env["adapter"].sent == [] and env["adapter"].handled == []
+    runner._draining = False
+
+
+def test_uncuttable_busy_parent_queues_until_idle_then_forks(monkeypatch):
+    idle = _busy(list(_IN_FLIGHT))
+    runner = _Runner(running={"k1": idle})
+    calls = []
+    real = ah._live_agent
+
+    def live(r, key):
+        calls.append(key)
+        if len(calls) == 3:   # the turn completes while the child queues
+            r._running_agents.clear()
+            r._agent_cache["k1"] = (idle, 0)
+        return real(r, key)
+
+    monkeypatch.setattr(ah, "_live_agent", live)
+    monkeypatch.setattr(ah.asyncio, "sleep", lambda *_a: _noop())
+    assert _resolve(monkeypatch, runner, wait_s=30.0) == (idle, "fork")
+
+
+async def _noop():
+    return None
+
+
+def test_live_parent_is_a_fork_whatever_the_entry_mode(monkeypatch):
+    idle = object()
+    assert _resolve(monkeypatch, _Runner(cache={"k1": (idle, 0)}), mode="summary") == (idle, "fork")
 
 
 def test_no_live_parent_fold_logs_no_live_parent(monkeypatch, caplog):
