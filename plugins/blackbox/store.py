@@ -559,8 +559,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # rows written before the column existed.
     # `model_slot` (t_5c87d313): the slot the turn asked for (`sol`), `''` for a
     # literal id; `model` holds the id it resolved to. NULL on older rows.
-    # `inherit_route` (t_8e5ac5a5): fork | fold | fold_live_parent for an inheriting subagent's
-    # turn; NULL otherwise and on older rows. Its first call is turn_api_calls seq 0.
+    # `inherit_route` (t_8e5ac5a5): fork | none for a delegated subagent's turn (older rows may hold
+    # the removed fold routes, t_cbd87e59); NULL otherwise and on older rows. Its first call is turn_api_calls seq 0.
     for _col in ("served_subs_json", "attribution", "terminal_error", "reasoning_effort",
                  "placement_host", "model_slot", "inherit_route"):
         if _col not in _existing:

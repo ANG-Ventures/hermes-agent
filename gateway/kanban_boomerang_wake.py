@@ -721,6 +721,13 @@ GOAL = ("Handle this kanban card event per the disposition table: verify, then r
         "<<<BOOMERANG-VERDICT>>> block per spec §5.8; you cannot write the board (D-19). "
         "Report the structured handoff.")
 
+#: t_cbd87e59: a wake child that cannot be a fork of a live parent (no live parent, or a model/effort
+#: override the fork cannot carry) runs FRESH: the parent's route, none of its history, this brief.
+MODE_FRESH = "fresh"
+FRESH_BRIEF = ("You are a fresh subagent: you do not have the home session's conversation. Everything you "
+               "need is in this task and on the card; read the card, its comments and the linked PR yourself "
+               "before you decide.")
+
 _VERDICT_OPEN = "<<<BOOMERANG-VERDICT"
 _VERDICT_RE = re.compile(
     r"<<<BOOMERANG-VERDICT\s+nonce=(?P<nonce>[0-9a-f]+)>>>\s*(?P<body>.*?)\s*<<<END-VERDICT>>>", re.S)
@@ -2936,8 +2943,9 @@ def _live_agent(runner: Any, session_key: str) -> tuple:
 
 
 def _db_parent(runner: Any, home: Any) -> Any:
-    """Summary-mode parent when no idle live agent exists: an AIAgent on the gateway's runtime
-    whose transcript is the session DB's (the v1 fold reads ``_session_messages``)."""
+    """Route-only parent when no live agent exists (``no_live_parent``): an AIAgent on the gateway's
+    runtime for the home session. It carries no transcript: its child runs fresh on the written
+    brief (t_cbd87e59, the history fold is deleted); only the lane, model, chain and filters ride."""
     from run_agent import AIAgent
     from gateway.run_config_loaders import provider_routing_agent_kwargs
 
@@ -2962,7 +2970,6 @@ def _db_parent(runner: Any, home: Any) -> Any:
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,
                     skip_memory=True, skip_context_files=True)
     agent._boomerang_route_source = "session-rehydrated"
-    agent._session_messages = runner.session_store.load_transcript(home.session_id)
     return agent
 
 
@@ -3001,11 +3008,13 @@ class ParentWaitStopped(RuntimeError):
 
 
 async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUSY_WAIT_S) -> tuple:
-    """``(parent_agent, inherit_mode)`` per §5.5. A LIVE parent is always a fork (t_8e5ac5a5, owner
+    """``(parent_agent, mode)`` per §5.5. A LIVE parent is always a fork (t_8e5ac5a5, owner
     ruling 2026-12-08): idle → the agent itself; mid-turn → a view cut at its last completed
     request (``_busy_fork_parent``); not cuttable yet → queue until it is (never a fold). No live
-    agent → summary from the session DB (``no_live_parent``; t_cbd87e59 owns that path). An
-    ``operator:`` home uses the route chat's live session as the parent (t_1637dd3e)."""
+    agent → :data:`MODE_FRESH` on a route-only parent (``no_live_parent``, t_cbd87e59): the child
+    reads the written brief, never the session's history. A live agent that appears while that
+    parent is built wins (F71). An ``operator:`` home uses the route chat's live session as the
+    parent (t_1637dd3e)."""
     home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
                                    entry.get("home_sid") or "", entry.get("route"))
     if home is None:
@@ -3013,6 +3022,7 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
     deadline = _time.monotonic() + wait_s
     bound = (f"live parent not forkable after {wait_s:.0f} s (mid-turn with no complete turn, or still "
              "starting); no fold of a live parent")
+    rechecked = False
     while True:
         if _gateway_stopping(runner):
             raise ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
@@ -3030,20 +3040,24 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
             if view is not None:
                 return view, "fork"
         elif not busy:
-            break   # no live agent at all
+            if rechecked:
+                break   # no live agent at all, before and after the route-only parent was built
+            # t_cbd87e59 / F71: build the route-only parent, then look again. A live agent that
+            # appeared meanwhile (e.g. the same wake's notice starting a home turn) is the parent.
+            fresh_parent = await asyncio.to_thread(_db_parent, runner, home)
+            rechecked = True
+            continue
         if _time.monotonic() >= deadline:
             # A live parent is never folded (t_8e5ac5a5): the dispatch fails, one line to the home.
             raise RuntimeError(bound)
         await asyncio.sleep(1.0)
-    # The silent summary fold (t_a6d74b90): no live agent at all (e.g. the first child after a
-    # gateway boot). Same line shape as every other fork downgrade so `grep fork_ineligible`
-    # explains every summary child.
-    if entry.get("mode", "fork") == "fork":
-        from tools.delegate_tool_fork import log_ineligible
+    # No live agent at all (e.g. the first child after a gateway boot): a fresh child on the brief.
+    # Same line shape as every other fork refusal so `grep fork_ineligible` explains every fresh child.
+    from tools.delegate_tool_fork import log_ineligible
 
-        log_ineligible("no_live_parent",
-                       SimpleNamespace(session_id=getattr(home, "session_id", None) or entry.get("home_sid")))
-    return await asyncio.to_thread(_db_parent, runner, home), "summary"
+    log_ineligible("no_live_parent",
+                   SimpleNamespace(session_id=getattr(home, "session_id", None) or entry.get("home_sid")))
+    return fresh_parent, MODE_FRESH
 
 
 def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
@@ -3109,8 +3123,9 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     token = DETACHED_FROM_PARENT_TURN.set(parent)
     refusal: list = []
     refusal_token = FORK_REFUSAL.set(refusal)
+    fresh = {"context": FRESH_BRIEF} if mode != "fork" else {}
     try:
-        raw = delegate_task(goal=goal, inherit_context=True, parent_agent=parent, **delegate_kwargs(route, mode))
+        raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode))
     finally:
         FORK_REFUSAL.reset(refusal_token)
         DETACHED_FROM_PARENT_TURN.reset(token)
@@ -3392,16 +3407,15 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             route = route if (route.get("model") or route.get("effort")) else None
         if route:
             route["parent_mode"] = mode
-        # The two override folds below (wake-effort, wake-model) fold a live parent as on main; card t_cbd87e59
-        # deletes them with the fold route (ruling t_8e5ac5a5-r2 #5).
+        # t_cbd87e59: an override the fork cannot carry runs a FRESH child on the brief, never a fold of
+        # the parent (live or not).
         if route and route.get("effort"):   # t_54bbaca0: an effort override keeps the parent's model and lane
             extra["wake_effort_applied"] = route["effort"]   # t_d3b04ec1: not the card's raw ``wake_effort``
             if mode == "fork" and not _same_effort(route["effort"], parent):
-                # A changed effort changes the request fingerprint: the fork would be rebuilt as a summary
-                # fold (tools/delegate_tool.py same_request_params), so run and report what actually runs.
-                mode = "summary"
-        if route and route.get("model"):   # t_54bbaca0: a model override runs as a summary fold on its own model
-            mode = "summary"
+                # A changed effort changes the request fingerprint, so it cannot be a fork.
+                mode = MODE_FRESH
+        if route and route.get("model"):   # t_54bbaca0: a model override runs fresh on its own model
+            mode = MODE_FRESH
             extra["wake_model_override"] = f"{route['provider']}/{route['model']}"
         # Compare-and-set: a claim cancelled (budget, /stop) while the route was read starts no child.
         entry = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),

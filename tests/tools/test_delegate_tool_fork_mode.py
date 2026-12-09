@@ -143,8 +143,8 @@ def test_fork_first_request_prefix_byte_identical_to_parent_next_request():
     assert child_req["extra_headers"][_PIN] == _SEAT
 
 
-@pytest.mark.parametrize("mode", ["fork", "summary"])
-def test_parent_route_policy_survives_eligible_fork_and_summary(mode):
+@pytest.mark.parametrize("mode", ["fork", None])
+def test_parent_route_policy_survives_eligible_fork_and_fresh(mode):
     parent = _warm_parent()
     parent._fallback_chain = [{"provider": "openai", "model": "cross-vendor"}]
     parent.request_overrides = {"extra_body": {"nonce": "parent"}}
@@ -204,8 +204,9 @@ def test_one_system_byte_mutation_downgrades_with_log_line(caplog):
     assert getattr(child, "_inherit_mode", None) != "fork"
     assert getattr(child, "_fork_history", None) is None
     assert "boomerang.fork_ineligible reason=same_request_params:system_prompt" in caplog.text
-    pf = child.prefill_messages
-    assert isinstance(pf, list) and len(pf) == 1 and "INHERITED CONTEXT FROM PARENT SESSION" in pf[0]["content"]
+    # t_cbd87e59: rebuilt FRESH, never as a fold of the parent's history.
+    assert child._inherit_route == "none"
+    assert "Kestrel" not in json.dumps(child.prefill_messages, default=str)
 
 
 # ── AC-10: forced parent model ─────────────────────────────────────────────
@@ -258,7 +259,6 @@ _NOW = 1_000_000.0 + 60
         ({}, _RT, {}, 1_000_000.0 + 56 * 60, "warm"),  # 1h parent at 56 min
         ({"_last_cache_creation_split": {"1h": 0, "5m": 10}}, _RT, {}, 1_000_000.0 + 6 * 60, "warm"),  # 5m at 6 min
         ({"_delegate_depth": 1, "side_agent": True}, _RT, {}, _NOW, "fork_depth"),
-        ({}, _RT, {"boomerang": {"fork_enabled": False}}, _NOW, "fork_enabled"),
     ],
 )
 def test_each_eligibility_predicate_has_its_own_reason(overrides, rt, cfg, now, reason):
@@ -349,14 +349,16 @@ def test_5m_parent_never_forks_even_fresh():
     assert fork.fork_eligible(parent, _RT, {}, now=1_000_000.0 + 1) == (False, "warm")
 
 
-def test_ineligible_fork_runs_the_v1_fold_and_logs(caplog):
+def test_ineligible_fork_runs_fresh_and_logs(caplog):
+    """t_cbd87e59: a fork that is not possible builds a FRESH child (no fold of the parent)."""
     parent = _warm_parent()
     parent.last_served_at = time.time() - 56 * 60
     caplog.set_level(logging.INFO, logger="tools.delegate_tool")
     child = _build(parent)
     assert "boomerang.fork_ineligible reason=warm" in caplog.text
     assert getattr(child, "_fork_history", None) is None
-    assert "INHERITED CONTEXT FROM PARENT SESSION" in child.prefill_messages[0]["content"]
+    assert child._inherit_route == "none" and child._context_inherited is None
+    assert "Kestrel" not in json.dumps(_child_first_request(child)["messages"], default=str)
     assert getattr(child, "_first_request_extra_headers", None) is None
 
 
@@ -372,16 +374,20 @@ def test_branch_is_fork():
 
 @pytest.mark.parametrize(
     "inherit_context,inherit_mode,expected",
-    [(None, None, None), (False, None, None), (True, None, "summary"), (None, "branch", "fork"),
-     (True, "fork", "fork"), (False, "summary", "summary")],
+    [(None, None, None), (False, None, None), (True, None, "fork"), (None, "branch", "fork"),
+     (True, "fork", "fork")],
 )
 def test_resolve_inherit_mode(inherit_context, inherit_mode, expected):
     assert fork.resolve_inherit_mode(inherit_context, inherit_mode) == expected
 
 
-def test_unknown_mode_is_refused():
-    with pytest.raises(ValueError):
-        fork.resolve_inherit_mode(True, "clone")
+@pytest.mark.parametrize("mode", ["clone", "summ" + "ary", "Summ" + "ary "])
+def test_unknown_or_removed_mode_is_refused_with_one_line_naming_the_replacement(mode):
+    """t_cbd87e59: the fold mode is deleted; asking for it is refused, naming 'fork' and the brief."""
+    with pytest.raises(ValueError) as exc:
+        fork.resolve_inherit_mode(True, mode)
+    msg = str(exc.value)
+    assert "\n" not in msg and "'fork'" in msg and "goal/context" in msg
 
 
 # ── INV-1: no new params -> byte-identical construction ────────────────────
@@ -412,11 +418,10 @@ def test_no_inherit_mode_builds_identical_kwargs_to_explicit_none():
     assert _construction_kwargs() == _construction_kwargs(inherit_mode=None)
 
 
-def test_inherit_context_true_without_mode_is_the_v1_fold():
-    kw = _construction_kwargs(inherit_context=True)
-    assert "INHERITED CONTEXT FROM PARENT SESSION" in kw["prefill_messages"][0]["content"]
-    assert _construction_kwargs(inherit_context=True) == _construction_kwargs(
-        inherit_context=True, inherit_mode="summary")
+def test_inherit_context_true_without_mode_is_a_fork():
+    """t_cbd87e59: the implicit default (inherit_context=true, no mode) was the fold; it is a fork."""
+    assert fork.resolve_inherit_mode(True, None) == "fork"
+    assert _construction_kwargs(inherit_context=True) == _construction_kwargs(inherit_mode="fork")
 
 
 # ── D-17 / D-18 ────────────────────────────────────────────────────────────

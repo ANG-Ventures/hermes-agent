@@ -30,8 +30,8 @@ process-group cancel (`os.killpg`), so `/stop` could not reach the child. A unit
 also stays a thread: the fork's live transcript, cache snapshot and served seat cannot cross the process
 boundary. So does a unit under a session-isolated terminal sandbox (`terminal.env: docker` +
 `container_persistent: false`): children alias the parent's per-session container by its live task id, and
-that container is never reused across processes. An explicit `inherit_mode="summary"` persists the built
-child's fold (`materialized_prefill_messages`).
+that container is never reused across processes. An inheriting task persists the built child's prefill
+(`materialized_prefill_messages`); the summary fold that used to fill it is deleted (t_cbd87e59).
 
 Process identity is `(pid, kernel start time)`; a pid without a start time is never signalled (only adopted
 when its argv carries the exact `--job <dir>` pair). A start time unknown at spawn is re-read from the job dir

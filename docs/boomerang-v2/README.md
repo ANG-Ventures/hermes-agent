@@ -1,5 +1,10 @@
 # Boomerang v2 — operator guide
 
+> **Superseded in part (t_cbd87e59, owner ruling 2026-12-08):** the `summary` mode below is DELETED.
+> `inherit_context=true` is a fork; a child that cannot fork runs fresh on its brief (no history);
+> a wake child of a live parent that cannot fork is not built. `inherit_mode="summary"`,
+> `/boomerang --summary` and `delegation.boomerang.fork_enabled` are gone.
+
 Read this when you dispatch a boomerang, read a `boomerang.fork_ineligible` log line, see an
 `[boomerang-wake]` or `⚠️ boomerang-wake` line in a chat, or decide whether to put a kanban card
 at the `boomerang wake` level. You do not need the spec to act on anything here.

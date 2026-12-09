@@ -3,9 +3,11 @@
 A fork child's request prefix is byte-identical to the parent's (same system prompt,
 tools[], thinking config, cache ttl, message array through the parent's last complete
 assistant turn) so its first request, pinned to the parent's seat (P1), reads the
-parent's warm cache. Anything that would make the prefix diverge downgrades to the v1
-fold with ``boomerang.fork_ineligible reason=<...>`` (INV-2): a near-fork writes cold
-and still claims a saving, so it is never shipped.
+parent's warm cache. Anything that would make the prefix diverge is logged as
+``boomerang.fork_ineligible reason=<...>`` (INV-2): a near-fork writes cold and still
+claims a saving, so it is never shipped. There is no other inheritance route (t_cbd87e59,
+owner ruling 2026-12-08): the summary fold is deleted. A child of a live wake parent that
+cannot fork is not built; any other child that cannot fork runs fresh on its written brief.
 """
 from __future__ import annotations
 
@@ -19,9 +21,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("tools.delegate_tool")
 
-# D-16: fork and branch are one mode.
-_MODE_ALIASES = {"fork": "fork", "branch": "fork", "summary": "summary"}
-INHERIT_MODES = ("fork", "branch", "summary")
+# D-16: fork and branch are one mode. The only inheritance route (t_cbd87e59).
+_MODE_ALIASES = {"fork": "fork", "branch": "fork"}
+INHERIT_MODES = ("fork", "branch")
+#: One line naming the replacement for any other value (the removed fold included).
+MODE_REFUSAL = ("inherit_mode must be 'fork' (or 'branch'); the history-fold mode was removed (t_cbd87e59): "
+                "use 'fork' to continue this conversation, or omit inherit_context and write the whole brief "
+                "in goal/context")
 
 _WARM_MARGIN_S = 300
 _TTL_SECONDS = {"1h": 3600, "5m": 300}
@@ -36,7 +42,7 @@ class ForkPinRefused(RuntimeError):
 
 
 def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
-    """Only a relay's explicit 503 refusal can authorize a summary rebuild."""
+    """Only a relay's explicit 503 refusal ends a fork child as ``pin_refused`` (no rebuild)."""
     if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_rebuild_args", None)
             or not getattr(agent, "_fork_pin_sent", False)):
         return
@@ -49,37 +55,25 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
 
 
 def normalize_inherit_mode(value: Any) -> Optional[str]:
-    """``"fork"|"branch"`` -> ``"fork"``, ``"summary"`` -> ``"summary"``, None/"" -> None.
+    """``"fork"|"branch"`` -> ``"fork"``, None/"" -> None.
 
-    Raises ValueError on anything else so a typo never silently runs a fold."""
+    Raises ValueError (:data:`MODE_REFUSAL`) on anything else, the removed fold mode included."""
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     mode = _MODE_ALIASES.get(str(value).strip().lower())
     if mode is None:
-        raise ValueError(f"inherit_mode must be one of {', '.join(INHERIT_MODES)}; got {value!r}")
+        raise ValueError(f"{MODE_REFUSAL}; got {value!r}")
     return mode
 
 
 def resolve_inherit_mode(inherit_context: Any, inherit_mode: Any) -> Optional[str]:
-    """Effective mode for one task: None = no inheritance (v1 default, INV-1).
+    """Effective mode for one task: None = no inheritance (INV-1), else ``"fork"``.
 
-    ``inherit_context=true`` with no mode is ``"summary"`` (D-2/INV-1); an explicit
-    mode implies inheritance."""
+    ``inherit_context=true`` with no mode is a fork (t_cbd87e59); an explicit mode implies inheritance."""
     mode = normalize_inherit_mode(inherit_mode)
     if mode is not None:
         return mode
-    return "summary" if inherit_context else None
-
-
-def _boomerang_cfg(delegation_cfg: Any) -> Dict[str, Any]:
-    boom = delegation_cfg.get("boomerang") if isinstance(delegation_cfg, dict) else None
-    return boom if isinstance(boom, dict) else {}
-
-
-def fork_enabled(delegation_cfg: Any) -> bool:
-    from utils import is_truthy_value
-
-    return is_truthy_value(_boomerang_cfg(delegation_cfg).get("fork_enabled"), default=True)
+    return "fork" if inherit_context else None
 
 
 def parent_cache_ttl_seconds(parent: Any) -> int:
@@ -142,8 +136,6 @@ def fork_eligible(
     from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
     from agent.fork_ext.relay_headers import _active_origin, _on_affinity_relay
 
-    if not fork_enabled(delegation_cfg):
-        return False, "fork_enabled"
     # D-17: a fork (any delegated child) may not fork again; it holds the parent's full schema.
     if (getattr(parent, "_delegate_depth", 0) or 0) > 0 or getattr(parent, "side_agent", False) is True:
         return False, "fork_depth"
@@ -167,7 +159,7 @@ def fork_eligible(
     served_at = getattr(parent, "last_served_at", None)
     # warm: now - last_served_at < ttl - 300. A 5m parent gets a negative window and NEVER
     # forks. INTENTIONAL (spec pass-2 RC-2): forks are for human-paced 1h sessions;
-    # machine-paced 5m sources fold. Do not "fix" the margin.
+    # a machine-paced 5m source's child runs fresh on its brief. Do not "fix" the margin.
     ttl_s = parent_cache_ttl_seconds(parent)
     now = time.time() if now is None else now
     if not isinstance(served_at, (int, float)) or now - served_at >= ttl_s - _WARM_MARGIN_S:
@@ -286,19 +278,15 @@ def revert_fork_overlay(child: Any, undo: Dict[str, Any]) -> None:
     child._cached_system_prompt = None
     child._cached_system_prompt_static = None
     child._fork_history = None
-    child._inherit_mode = "summary"
+    child._inherit_mode = None   # a fresh child (t_cbd87e59: never a fold)
 
 
-# t_8e5ac5a5 (owner 2026-12-08): a wake child of a LIVE parent is always a fork. A fold of one is a
-# counted fault: this fixed token at WARNING, plus the process counter below.
-LIVE_PARENT_FOLD_TOKEN = "boomerang.live_parent_fold"
-# t_8e5ac5a5 r1: a live wake parent whose fork is refused (fork_enabled false, a cold seat, a request
-# fingerprint that moved) gets NO child: the original wake is re-delivered to the parent (the wake
-# runner's _fail, as for a child that died). Counted too.
+# t_8e5ac5a5 (owner 2026-12-08): a wake child of a LIVE parent is always a fork. One whose fork is
+# refused (a cold seat, another lane, a request fingerprint that moved) gets NO child: the original
+# wake is re-delivered to the parent (the wake runner's _fail, as for a child that died). Counted.
 LIVE_PARENT_NO_FORK_TOKEN = "boomerang.live_parent_no_fork"
-_live_parent_folds = 0
 _live_parent_no_forks = 0
-_live_parent_folds_lock = threading.Lock()
+_live_parent_no_forks_lock = threading.Lock()
 
 
 class LiveParentForkRefused(ValueError):
@@ -315,11 +303,6 @@ class LiveParentForkRefused(ValueError):
 FORK_REFUSAL: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("boomerang_fork_refusal", default=None)
 
 
-def live_parent_fold_count() -> int:
-    """Folds of a live wake parent since this process started."""
-    return _live_parent_folds
-
-
 def live_parent_no_fork_count() -> int:
     """Live wake parents whose fork was refused (original wake re-delivered, no child) since this process started."""
     return _live_parent_no_forks
@@ -327,7 +310,7 @@ def live_parent_no_fork_count() -> int:
 
 def is_live_wake_parent(parent: Any) -> bool:
     """True when *parent* is the live agent (or a view cut from it) a boomerang WAKE child is built
-    from, i.e. not the session-DB rehydration of ``no_live_parent``."""
+    from, i.e. not the route-only parent of ``no_live_parent``."""
     from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
 
     return (DETACHED_FROM_PARENT_TURN.get() is parent
@@ -337,7 +320,7 @@ def is_live_wake_parent(parent: Any) -> bool:
 def refuse_live_parent_fork(parent: Any, reason: str, *, delegation_id: Any = None, task_index: Any = None) -> None:
     """Count + WARN one refused live-parent fork, record it for the wake runner, and raise."""
     global _live_parent_no_forks
-    with _live_parent_folds_lock:
+    with _live_parent_no_forks_lock:
         _live_parent_no_forks += 1
         count = _live_parent_no_forks
     logger.warning(
@@ -352,32 +335,16 @@ def refuse_live_parent_fork(parent: Any, reason: str, *, delegation_id: Any = No
     raise LiveParentForkRefused(reason)
 
 
-def note_child_route(child: Any, parent: Any, mode: Any, *, reason: str = "", delegation_id: Any = None,
-                     task_index: Any = None) -> None:
+def note_child_route(child: Any, mode: Any) -> None:
     """Stamp the route the child actually GOT (``child._inherit_route``, blackbox ``turns.inherit_route``):
-    ``fork``; ``fold`` (a summary of the parent's history was inherited); ``none`` (nothing inherited,
-    e.g. an empty parent transcript); or ``fold_live_parent`` when a boomerang WAKE child folds although
-    its parent is a live agent. That last one is the counted fault."""
-    global _live_parent_folds
-    route = {"fork": "fork", "summary": "fold"}.get(mode, "none")
-    if route == "fold" and is_live_wake_parent(parent):
-        route = "fold_live_parent"
-        with _live_parent_folds_lock:
-            _live_parent_folds += 1
-            count = _live_parent_folds
-        logger.warning(
-            "%s count=%d parent_session=%s delegation=%s task=%s reason=%s", LIVE_PARENT_FOLD_TOKEN, count,
-            str(getattr(parent, "session_id", "") or "-").replace(" ", "_"),
-            str(delegation_id or "-").replace(" ", "_"), "-" if task_index is None else task_index,
-            str(reason or "requested_summary").replace(" ", "_"),
-        )
-    child._inherit_route = route
+    ``fork``, or ``none`` (a fresh child on its written brief; nothing of the parent's history)."""
+    child._inherit_route = "fork" if mode == "fork" else "none"
 
 
 def log_ineligible(reason: str, parent: Any, *, delegation_id: Any = None, task_index: Any = None) -> None:
     """One ``boomerang.fork_ineligible`` line. ``delegation=<id> task=<i>`` ride after the
     original fields (existing greps still match) when the caller knows them, so a mixed
-    fork/fold batch maps per child."""
+    fork/fresh batch maps per child."""
     extra = ""
     if delegation_id:
         extra += " delegation=" + str(delegation_id).replace(" ", "_")

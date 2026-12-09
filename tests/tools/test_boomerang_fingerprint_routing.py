@@ -14,7 +14,7 @@ import pytest
 
 @pytest.mark.parametrize("mode,status,header,sent", [
     ("fork", 503, "drain", True), ("fork", 429, "quota", True),
-    ("summary", 503, "drain", True), ("fork", 503, "", True),
+    (None, 503, "drain", True), ("fork", 503, "", True),
     ("fork", 503, "drain", False)])
 def test_pin_refusal_rebuild_requires_explicit_first_request_refusal(mode, status, header, sent):
     from types import SimpleNamespace
@@ -63,7 +63,7 @@ def test_fingerprint_downgrade_does_not_resnapshot_switched_parent(monkeypatch):
             assert len(captured) == 2
             assert captured[0] == captured[1], "fingerprint downgrade recaptured the changed live route"
             assert (child.model, child.provider, child.base_url, child.api_key) == before
-            assert child._context_inherited == "summary"
+            assert child._context_inherited is None and child._inherit_route == "none"   # fresh, never a fold
             assert not getattr(child, "_first_request_extra_headers", None)
             assert child._fallback_chain == [{"provider": "openai", "model": "old-backup"}]
         finally:

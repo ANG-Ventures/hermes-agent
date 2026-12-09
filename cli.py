@@ -1492,7 +1492,7 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
         return True
 
     def _handle_boomerang_command(self, cmd_original: str) -> bool:
-        """/boomerang [--summary|--fork|--branch] <task>: queue a boomerang skill invocation as the
+        """/boomerang [--fork|--branch] <task>: queue a boomerang skill invocation as the
         next agent turn. Default inherit_mode is fork (D-1); the child's summary re-enters the
         session when it finishes."""
         from hermes_cli.boomerang_command import USAGE, build_boomerang_seed, parse_boomerang_args

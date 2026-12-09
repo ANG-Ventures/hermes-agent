@@ -34,8 +34,12 @@ class TestBoomerangModeFlags:
     def test_default_is_fork(self):
         assert parse_boomerang_args("fix the flaky test") == ("fork", "fix the flaky test")
 
-    def test_summary_flag_selects_fold(self):
-        assert parse_boomerang_args("--summary fix it") == ("summary", "fix it")
+    def test_summary_flag_is_refused_with_one_line_naming_the_replacement(self):
+        """t_cbd87e59 (ruled 2026-12-09 07:33): the history fold is deleted; --summary is refused."""
+        with pytest.raises(ValueError) as exc:
+            parse_boomerang_args("--summary fix it")
+        msg = str(exc.value)
+        assert "\n" not in msg and "removed" in msg and "/boomerang <task>" in msg
 
     def test_branch_is_fork_alias(self):
         assert parse_boomerang_args("--branch fix it") == parse_boomerang_args("--fork fix it") == ("fork", "fix it")
@@ -43,9 +47,9 @@ class TestBoomerangModeFlags:
     def test_flag_only_after_leading_position_is_task_text(self):
         assert parse_boomerang_args("explain --summary flags") == ("fork", "explain --summary flags")
 
-    def test_conflicting_flags_refused(self):
+    def test_summary_flag_refused_anywhere_in_the_leading_flags(self):
         with pytest.raises(ValueError):
-            parse_boomerang_args("--summary --fork x")
+            parse_boomerang_args("--fork --summary x")
 
     def test_description_fits_platform_menu_cap(self):
         assert len(resolve_command("boomerang").description) <= 100
@@ -72,7 +76,7 @@ def _gateway_rewrite(args, monkeypatch):
 
 class TestGatewayBoomerangSeed:
     @pytest.mark.parametrize("args,mode", [
-        ("do x", "fork"), ("--fork do x", "fork"), ("--branch do x", "fork"), ("--summary do x", "summary"),
+        ("do x", "fork"), ("--fork do x", "fork"), ("--branch do x", "fork"),
     ])
     def test_seed_carries_inherit_mode(self, args, mode, monkeypatch):
         handled, reply, text = _gateway_rewrite(args, monkeypatch)
@@ -81,5 +85,9 @@ class TestGatewayBoomerangSeed:
         assert "do x" in text and "--" not in text.split("do x")[0]
 
     def test_flag_without_task_shows_usage(self, monkeypatch):
-        handled, reply, _ = _gateway_rewrite("--summary", monkeypatch)
-        assert handled and "--summary" in reply
+        handled, reply, _ = _gateway_rewrite("--fork", monkeypatch)
+        assert handled and "--fork" in reply
+
+    def test_gateway_refuses_summary_flag(self, monkeypatch):
+        handled, reply, _ = _gateway_rewrite("--summary do x", monkeypatch)
+        assert handled and "--summary was removed" in reply

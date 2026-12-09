@@ -116,7 +116,7 @@ def bounded_alarm():
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("scenario", ["summary", "downgrade", "busy", "cold", "detached", "active-fallback", "disabled", "auto-wake", "refused"])
+@pytest.mark.parametrize("scenario", ["idle", "downgrade", "busy", "cold", "detached", "active-fallback", "disabled", "auto-wake", "refused"])
 def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scenario):
     import model_tools
     import agent.auxiliary_client as auxiliary
@@ -167,11 +167,11 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
             from tools import delegate_tool_fork as fork
             monkeypatch.setattr(fork, "fork_eligible", lambda *a, **kw: (True, ""))
         try:
-            selected, mode = asyncio.run(wake.resolve_parent(runner, {"home_sid": parent.session_id, "mode": "fork" if scenario == "downgrade" else "summary"}, wait_s=30 if scenario == "busy" else 0))
+            selected, mode = asyncio.run(wake.resolve_parent(runner, {"home_sid": parent.session_id, "mode": "fork"}, wait_s=30 if scenario == "busy" else 0))
             if scenario == "auto-wake":
                 state = wake.BoomerangWakeState(tmp_path / "wake-state.json")
                 entry = {"key": "synthetic|nonce|1", "task_id": "synthetic-nonce", "home_sid": home.session_id,
-                         "delegation_id": "synthetic-auto-wake", "mode": "summary", "row": "completed",
+                         "delegation_id": "synthetic-auto-wake", "mode": "fork", "row": "completed",
                          "wake_text": "synthetic nonce", "verdict_nonce": "abc123", "state": "claimed"}
                 state.claim(entry["key"], entry)
                 completed = []
@@ -201,7 +201,7 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
                 tokens = set_session_vars(platform="discord", source="gateway", chat_id="synthetic", session_key=home.session_key, session_id=parent.session_id)
                 try:
                     record, _ = dt._build_durable_background_spec(
-                        task_list=[{"goal": "Return the provider's response verbatim.", "inherit_mode": "summary"}],
+                        task_list=[{"goal": "Return the provider's response verbatim.", "inherit_mode": "fork"}],
                         shared_context=None, top_role="leaf", inherit_context=True,
                         cfg={"model": "wrong-worker-default", "fallback_providers": []},
                         creds={"model": None, "provider": None, "base_url": None, "api_mode": None},
@@ -263,7 +263,7 @@ def test_http_setup_exception_restores_alarm(monkeypatch, tmp_path):
         yield
     monkeypatch.setattr(__name__ + ".endpoints", broken_endpoints)
     with pytest.raises(RuntimeError, match="endpoint setup failed"):
-        test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, "summary")
+        test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, "idle")
     assert signal.getsignal(signal.SIGALRM) == previous_handler
     restored = signal.getitimer(signal.ITIMER_REAL)
     assert restored[1] == previous_timer[1]

@@ -67,7 +67,7 @@ def test_idle_fork_keeps_parent_schemas_but_leaf_permissions():
         parent.close()
 
 
-def test_retried_fork_and_its_summary_rebuild_keep_leaf_permissions():
+def test_retried_fork_and_its_fresh_rebuild_keep_leaf_permissions():
     parent = _parent_with_denied_tools()
     first = _build(parent)
     retry = _build(parent)   # a second build of the same fork (delegate retry)
@@ -75,7 +75,7 @@ def test_retried_fork_and_its_summary_rebuild_keep_leaf_permissions():
         for child in (first, retry):
             assert child._inherit_mode == "fork"
             _assert_leaf_permissions(child)
-        # The pin-refused rebuild path builds a fresh summary child from ``_fork_rebuild_args``.
+        # The pin-refused rebuild args build a fresh child (t_cbd87e59: never a fold).
         with ExitStack() as stack:
             _patches(stack)
             stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
@@ -94,7 +94,7 @@ def test_retried_fork_and_its_summary_rebuild_keep_leaf_permissions():
 
 def test_overlay_reverted_and_reapplied_never_widens_permissions():
     parent = _parent_with_denied_tools()
-    child = _build(parent, mode="summary")
+    child = _build(parent, mode=None)
     try:
         own_names = set(child.valid_tool_names)
         own_tools = child.tools
@@ -372,7 +372,7 @@ def test_prism_repro_fork_with_no_sandbox_tool_in_its_leaf_gets_an_empty_rpc_gra
 
 def test_plain_child_with_the_same_leaf_gets_an_empty_grant_too():
     parent = _code_parent()
-    child = _code_child(parent, "summary", ["code_execution"])
+    child = _code_child(parent, None, ["code_execution"])
     try:
         assert getattr(child, "_inherit_mode", None) != "fork"
         assert _execute_code_grant(child) == frozenset()   # t_99efff1b: no fallback for anyone

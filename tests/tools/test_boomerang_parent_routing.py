@@ -13,7 +13,7 @@ import run_agent
 from tools import delegate_tool as dt
 
 
-@pytest.mark.parametrize("mode", ["summary", "fork", "branch", None])
+@pytest.mark.parametrize("mode", ["fork", "branch", None])
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("disabled", [False, True, "auto"])
 def test_context_mode_does_not_select_route(monkeypatch, mode, explicit, disabled):
@@ -185,7 +185,7 @@ def test_recovery_replays_each_selected_task_route(monkeypatch, sources):
         route = {"source": "parent", "provider": "openrouter", "model": source,
                  "api_mode": "chat_completions", "fallback_chain": [] if source != "live-parent" else parent._fallback_chain,
                  "request_overrides": {}}
-        tasks.append({"goal": "restore selected route " + str(index), "inherit_mode": "summary",
+        tasks.append({"goal": "restore selected route " + str(index), "inherit_mode": "fork",
                       "route_source": source, "parent_route": route, "materialized_prefill_messages": []})
     record = {"execution": {"model": "parent", "provider": "openrouter", "fallback_chain": parent._fallback_chain,
               "credential_ref": {"source": "provider", "provider": "openrouter", "inherited_route": True}},
@@ -250,7 +250,7 @@ def test_direct_recovery_uses_endpoint_bound_delegation_key(monkeypatch, source,
     if source.startswith("mixed"):
         task["route_source"] = "delegation-default"
         inherited = {"goal": "restore inherited child", "route_source": "live-parent",
-            "inherit_mode": "summary", "parent_route": inherited_route,
+            "inherit_mode": "fork", "parent_route": inherited_route,
             "credential_ref": {"source": "provider", "provider": "openrouter"},
             "materialized_prefill_messages": []}
         tasks = [inherited, task] if source == "mixed-parent-first" else [task, inherited]

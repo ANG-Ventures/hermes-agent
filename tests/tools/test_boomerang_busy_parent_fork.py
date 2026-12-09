@@ -2,8 +2,8 @@
 
 The wake resolver cuts the live parent at its last completed request (``_busy_fork_parent``); the
 child built from that view is an eligible fork: the parent's exact request prefix, the first-request
-seat pin, and the ``fork`` route stamped for blackbox. A fold of a live wake parent is a counted
-fault (``boomerang.live_parent_fold`` at WARNING plus a counter).
+seat pin, and the ``fork`` route stamped for blackbox. There is no fold (t_cbd87e59): a live wake
+parent that cannot fork gets no child; any other child that cannot fork runs fresh (``none``).
 """
 from __future__ import annotations
 
@@ -75,18 +75,15 @@ def test_busy_parent_without_a_completed_turn_is_not_cut():
         parent.close()
 
 
-@pytest.mark.parametrize("why", ["warm", "fork_enabled"])
+@pytest.mark.parametrize("why", ["warm"])
 def test_refused_fork_of_a_live_wake_parent_builds_no_child(why, caplog):
     """r1 (P1 11bc4f1260ca): a refused fork of a live wake parent is never a fold. No child is built;
     the refusal is a counted WARNING and is recorded for the wake runner (which sends a notice)."""
     parent, _ = _busy_parent()
     view = ah._busy_fork_parent(parent)
     cfg = None
-    if why == "warm":
-        view.last_served_at = time.time() - 7200   # a cold seat: a fork would rewrite the whole context
-    else:
-        cfg = {"boomerang": {"fork_enabled": False}}
-    before, folds = fork.live_parent_no_fork_count(), fork.live_parent_fold_count()
+    view.last_served_at = time.time() - 7200   # a cold seat: a fork would rewrite the whole context
+    before = fork.live_parent_no_fork_count()
     holder: list = []
     token = fork.FORK_REFUSAL.set(holder)
     try:
@@ -98,19 +95,18 @@ def test_refused_fork_of_a_live_wake_parent_builds_no_child(why, caplog):
         parent.close()
     assert exc.value.reason == why and holder == [why]
     assert fork.live_parent_no_fork_count() == before + 1
-    assert fork.live_parent_fold_count() == folds          # no fold happened
     lines = [r for r in caplog.records if fork.LIVE_PARENT_NO_FORK_TOKEN in r.getMessage()]
     assert [r.levelname for r in lines] == ["WARNING"]
     assert lines[0].getMessage().startswith(f"{fork.LIVE_PARENT_NO_FORK_TOKEN} count={before + 1} ")
     assert f"reason={why}" in lines[0].getMessage()
 
 
-def test_empty_transcript_child_records_no_fold():
-    """r1 (P2 db1e0af6127a): the recorded route is what the child got. A summary child whose parent
-    transcript is empty inherited nothing: ``none``, not ``fold``."""
+def test_empty_transcript_child_records_none():
+    """r1 (P2 db1e0af6127a): the recorded route is what the child got. A child whose parent
+    transcript is empty cannot fork and inherited nothing: ``none``."""
     parent = _warm_parent()
     parent._session_messages = []
-    child = _build(parent, mode="summary")
+    child = _build(parent)
     try:
         assert child._context_inherited is None
         assert child._inherit_route == "none"
@@ -136,18 +132,18 @@ def test_route_lock_timeout_waits_instead_of_failing(monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["no_live_parent", "not_a_wake_child"])
-def test_fold_without_a_live_wake_parent_is_not_a_fault(case, caplog):
+def test_cold_fork_without_a_live_wake_parent_runs_fresh(case, caplog):
+    """t_cbd87e59: no fold. A child that cannot fork and has no live wake parent runs fresh."""
     parent = _warm_parent()
     parent.last_served_at = time.time() - 7200
     if case == "no_live_parent":
         parent._boomerang_route_source = "session-rehydrated"   # _db_parent's mark
-    before = fork.live_parent_fold_count()
     with caplog.at_level("WARNING", logger="tools.delegate_tool"):
         child = _wake_build(parent) if case == "no_live_parent" else _build(parent)
     try:
-        assert child._inherit_route == "fold"
-        assert fork.live_parent_fold_count() == before
-        assert fork.LIVE_PARENT_FOLD_TOKEN not in caplog.text
+        assert child._inherit_route == "none" and child._context_inherited is None
+        assert "Kestrel" not in json.dumps(_child_first_request(child)["messages"], default=str)
+        assert fork.LIVE_PARENT_NO_FORK_TOKEN not in caplog.text
     finally:
         child.close()
         parent.close()
@@ -190,10 +186,14 @@ _SHAPES = {
     "str": _CONFIRM,
     "text_block": [{"type": "text", "text": _CONFIRM}],
     "input_text": [{"type": "input_text", "text": _CONFIRM}],
+    "mixed": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+              {"type": "text", "text": "Confirm Shutdown."}],
 }
 
 
-@pytest.mark.parametrize("parent_state", ["idle", "busy"])
+# t_cbd87e59: the fold (no expiry) is deleted; ``override`` is the wake-model / wake-effort child of a
+# live parent, which now runs fresh (no parent history at all) instead of folding it.
+@pytest.mark.parametrize("parent_state", ["idle", "busy", "override"])
 @pytest.mark.parametrize("shape", sorted(_SHAPES))
 def test_child_of_a_live_parent_never_receives_a_stale_confirmation(shape, parent_state):
     parent = _warm_parent()
@@ -206,14 +206,18 @@ def test_child_of_a_live_parent_never_receives_a_stale_confirmation(shape, paren
         rows.append({"role": "user", "content": "next thing", "timestamp": time.time()})
         view = ah._busy_fork_parent(parent)
         child = _wake_build(view)
+    elif parent_state == "override":
+        child = _wake_build(parent, mode=None)
     else:
         child = _wake_build(parent)
     try:
-        assert child._inherit_route == "fork"
         req = _child_first_request(child)
         body = json.dumps(req["messages"], default=str)
         assert _CONFIRM not in body.lower()
-        assert "has EXPIRED" in body
+        if parent_state == "override":
+            assert child._inherit_route == "none" and "Kestrel" not in body
+        else:
+            assert child._inherit_route == "fork" and "has EXPIRED" in body
     finally:
         child.close()
         parent.close()

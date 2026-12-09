@@ -497,15 +497,16 @@ def test_only_the_sessions_own_identity_may_be_granted(board, monkeypatch, profi
         assert conn.execute("SELECT count(*) FROM sign_grants").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("inherit_max_tokens, extra, minted", [
-    (50000, {}, True), ("not-an-int", {}, False),
+@pytest.mark.parametrize("extra, minted", [
+    # t_cbd87e59: a parent that cannot fork (this mock is on no pool lane) builds a FRESH child.
+    ({}, False),
     # Prism b0adf0220303: an empty materialized prefix skips inheritance (delegate_tool.py mode=None)
     # while the request still says inherit_context=true; the built child decides.
-    (50000, {"materialized_prefill_messages": []}, False),
+    ({"materialized_prefill_messages": []}, False),
 ])
-def test_a_child_whose_context_fold_failed_gets_no_grant(board, inherit_max_tokens, extra, minted):
-    """Prism 8283ee6dbefe: inherit_context=true is only the REQUEST. When the summary fold fails
-    at construction the child carries none of the parent's rulings, so the mint is refused."""
+def test_a_child_built_without_the_transcript_gets_no_grant(board, extra, minted):
+    """Prism 8283ee6dbefe: inherit_context=true is only the REQUEST. When the child is built
+    without the parent's transcript it carries none of the parent's rulings, so the mint is refused."""
     import json
     from unittest.mock import MagicMock, patch
 
@@ -516,6 +517,7 @@ def test_a_child_whose_context_fold_failed_gets_no_grant(board, inherit_max_toke
     parent.model = parent._dispatched_model = MODEL
     parent.session_id = "parent-sid"
     parent.prefill_messages = None
+    parent.reasoning_config = None   # a fork attempt copies it (t_cbd87e59: inherit_context asks for a fork)
     parent._session_messages = [{"role": "user", "content": "RULING: ship only on green CI"}]
 
     def _fake_aiagent(**kw):
@@ -527,7 +529,7 @@ def test_a_child_whose_context_fold_failed_gets_no_grant(board, inherit_max_toke
         child.run_conversation.return_value = {"final_response": "done", "completed": True, "api_calls": 1}
         return child
 
-    cfg = {"boomerang": {"inherit_max_tokens": inherit_max_tokens}}
+    cfg = {}
     with patch("run_agent.AIAgent", side_effect=_fake_aiagent), \
             patch("tools.delegate_tool._load_config", return_value=cfg):
         out = json.loads(delegate_task(
