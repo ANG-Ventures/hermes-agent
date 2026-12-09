@@ -600,7 +600,15 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
     # The recorded composition stays the bare prompt: the seed must not make the next turn retire the thread.
     agent._codex_session_prompt = developer_instructions
     from agent.codex_runtime_history_seed import render_history_seed
-    history_seed = render_history_seed(messages) or None
+    # The seed is a request: resumed high-risk confirmations are aged and stale ones expired here too.
+    from agent.replay_cleanup import strip_stale_dangerous_confirmations
+    from agent.turn_context import age_resumed_confirmations
+    seed_now = getattr(agent, "_current_turn_timestamp", None)
+    if not isinstance(seed_now, (int, float)) or isinstance(seed_now, bool):
+        seed_now = time.time()
+    seed_rows = strip_stale_dangerous_confirmations(
+        age_resumed_confirmations(agent, list(messages or []), now=seed_now), now=seed_now)
+    history_seed = render_history_seed(seed_rows) or None
     # A named custom provider (``providers.<name>``) maps onto codex's own ``[model_providers.<name>]``
     # table: send the stable id plus the active model and let codex resolve base_url/env_key itself, so
     # Hermes' credential never enters the JSON-RPC payload (#75186). openai/openai-codex keep codex's defaults.

@@ -690,6 +690,14 @@ _PER_TURN_RESET_STATE: Tuple[Tuple[str, Any], ...] = (
 )
 
 
+def take_turn_replay_row_timestamps(agent: Any) -> None:
+    """Install the resumed-confirmation stored times staged for THIS turn (``_invoke_agent`` sets
+    ``_pending_replay_row_timestamps``) and clear the stage, so a run that did not stage one never ages
+    rows with another turn's map."""
+    agent._replay_row_timestamps = getattr(agent, "_pending_replay_row_timestamps", None) or {}
+    agent._pending_replay_row_timestamps = None
+
+
 def _reset_per_turn_agent_state(agent: Any) -> None:
     """Reset retry counters, guardrails, iteration and run budgets at turn start."""
     for name, value in _PER_TURN_RESET_STATE:
@@ -705,6 +713,7 @@ def _reset_per_turn_agent_state(agent: Any) -> None:
     # sends identical bytes. Distinct from note_turn_start's _inflight_turn_started, a
     # tripwire slot cleared at persist.
     agent._current_turn_timestamp = time.time()
+    take_turn_replay_row_timestamps(agent)
 
     # Pre-turn connection health check: clean up dead TCP connections.
     if agent.api_mode != "anthropic_messages":
@@ -1464,6 +1473,49 @@ def _relabel_replay_row(msg: Dict[str, Any], api_msg: Dict[str, Any], call_names
         api_msg["content"] = relabel_route_note_content(api_msg.get("content"))
 
 
+def age_resumed_confirmations(agent: Any, messages: List[Dict[str, Any]], *, now: float) -> List[Dict[str, Any]]:
+    """Request copy of ``messages`` (same length) with each resumed high-risk confirmation aged.
+
+    Resume loaders build rows without their arrival time; the TUI hands the stored time of each
+    resumed confirmation row as ``agent._replay_row_timestamps`` ({row id: epoch}). A plain row gets
+    that ``timestamp`` so replay expiry can age it. A row whose confirmation was merged IN FRONT of
+    newer text (``MERGED_TURN_PREFIX``: an unanswered confirmation absorbing the next prompt) has
+    only that prefix replaced by the expiry sentinel when stale, ALWAYS, so the newer text survives
+    as typed (even when it is itself, or quotes, a confirmation). Rows
+    are copied, never mutated."""
+    from agent.message_metadata import MERGED_TURN_PREFIX
+    from agent.replay_cleanup import (
+        _DANGEROUS_CONFIRMATION_EXPIRY_SECONDS, _EXPIRED_CONFIRMATION_SENTINEL, is_dangerous_confirmation,
+    )
+
+    stamps = getattr(agent, "_replay_row_timestamps", None)
+    if not isinstance(stamps, dict) or not stamps:
+        return messages
+    out = []
+    for msg in messages:
+        stamp = stamps.get(msg.get("_row_id")) if isinstance(msg, dict) and "timestamp" not in msg else None
+        if stamp is None:
+            out.append(msg)
+            continue
+        head, content = msg.get(MERGED_TURN_PREFIX), msg.get("content")
+        rest = content[len(head) + 2:] if (isinstance(head, str) and head and isinstance(content, str)
+                                            and content.startswith(head + "\n\n")) else None
+        if rest is None or not is_dangerous_confirmation(head):
+            out.append({**msg, "timestamp": stamp})
+            continue
+        if 0 <= now - stamp <= _DANGEROUS_CONFIRMATION_EXPIRY_SECONDS:
+            out.append(msg)
+            continue
+        aged = {**msg, "content": _EXPIRED_CONFIRMATION_SENTINEL + "\n\n" + rest}
+        if is_dangerous_confirmation(rest):
+            # Two stored confirmations merged by the loader still collapse on replay (the rest of a
+            # prefix row is aged too); on this turn's own row the stamp is inert (never canonicalized).
+            aged["timestamp"] = stamp
+        drop_stale_api_content(aged)
+        out.append(aged)
+    return out
+
+
 def build_api_messages(
     agent: Any, messages: List[Dict[str, Any]], *, current_turn_user_idx: Any,
     ext_prefetch_cache: Any, plugin_user_context: Any, moa_config: Any, active_system_prompt: Any,
@@ -1496,6 +1548,11 @@ def build_api_messages(
     # rather than silently un-freezing it.
     turn_now = agent._current_turn_timestamp
     split = current_turn_user_idx if has_current else 0
+    # Resumed high-risk confirmations are aged on this request copy only (the history stays as
+    # loaded); a resumed confirmation that repair merged into this turn's row is covered too.
+    messages = age_resumed_confirmations(agent, messages, now=turn_now)
+    if has_current:
+        current_turn_message = messages[current_turn_user_idx]
     canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
 
     api_messages = []
