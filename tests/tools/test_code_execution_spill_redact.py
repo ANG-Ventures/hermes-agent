@@ -137,9 +137,9 @@ def test_capped_single_line_spill_keeps_the_capped_head(monkeypatch):
     assert head == "x" * 60_000
 
 
-def test_cell_spill_reads_crlf_with_universal_newlines(tmp_path, monkeypatch):
-    """Prism 5cec4fe075de: a Windows (CRLF) runner spill reaches the redactor as LF text, so the
-    text-mode rewrite does not double the CRs and LF-joined multiline secrets still match."""
+def test_cell_spill_keeps_line_endings_byte_for_byte(tmp_path, monkeypatch):
+    """Prism 5cec4fe075de: no newline translation at the runner-to-host boundary. The redactor sees
+    the cell's CRLF as printed (so a registered CRLF value matches) and the rewrite keeps it."""
     from tools.code_kernel import _redact_cell_spill
     seen = []
     real = code_execution_tool._redact_spill_text
@@ -150,7 +150,34 @@ def test_cell_spill_reads_crlf_with_universal_newlines(tmp_path, monkeypatch):
         execution_count = 1
 
     spill = tmp_path / "cell_000001_stdout.txt"
-    spill.write_bytes(b"first\r\nsecond\r\n")
+    spill.write_bytes(b"first\r\nsecond\nthird\r\n")
     assert _redact_cell_spill(str(spill), _K()) == str(spill)
-    assert seen == ["first\nsecond\n"]
-    assert b"\r\r" not in spill.read_bytes()
+    assert seen == ["first\r\nsecond\nthird\r\n"]
+    assert spill.read_bytes() == b"first\r\nsecond\nthird\r\n"
+
+
+def test_session_kernel_spill_masks_a_registered_crlf_vault_value(_local_kernel):
+    """Prism 5cec4fe075de repro: a CRLF vault value printed past the runner's capture cap."""
+    from agent.redact import clear_vault_redaction_values, register_vault_redaction_value
+    register_vault_redaction_value("opaque-first\r\nopaque-second")
+    try:
+        code = "import sys\nsys.stdout.write('f' * 1_100_000 + 'opaque-first\\r\\nopaque-second\\n')"
+        result = json.loads(code_execution_tool.execute_code(code, task_id="spill-redact-crlf"))
+        assert result["status"] == "success", result.get("error")
+        with open(result["stdout_spill_path"], "rb") as f:
+            body = f.read()
+        assert b"f" * 1000 in body
+        assert b"opaque-first" not in body and b"opaque-second" not in body
+    finally:
+        clear_vault_redaction_values()
+
+
+def test_single_line_longer_than_the_redaction_window_is_withheld(monkeypatch):
+    """Prism 78b992e035d6 (round 3): the PAN that masks a labelled CVC sits past the redactor's
+    window on the same line, so the line's head is not written."""
+    monkeypatch.setattr(code_execution_tool, "MAX_SPILLED_STDOUT_BYTES", 60_000)
+    window = 60_000 + code_execution_tool._SPILL_REDACT_LOOKAHEAD
+    text = "x" * 1000 + " cvv=321 " + "y" * window + " " + _CARD
+    body = _spill(_clean_output(text)[1])
+    assert "cvv=321" not in body and _CARD not in body
+    assert "spill capped at 60,000 bytes" in body

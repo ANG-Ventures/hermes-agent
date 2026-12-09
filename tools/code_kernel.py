@@ -197,7 +197,8 @@ def _spill(text, spill_name):
         return ""
     try:
         spill_path = os.path.join(_SPILL_DIR, spill_name)
-        with open(spill_path, "w", encoding="utf-8", errors="replace") as f:
+        # newline="": the host must see the cell's stdout byte for byte (a CRLF vault value).
+        with open(spill_path, "w", encoding="utf-8", errors="replace", newline="") as f:
             f.write(text[:_SPILL_CAP])  # host redacts, then caps at a line boundary
         return spill_path
     except Exception:
@@ -845,14 +846,15 @@ def _redact_cell_spill(reported: str, kernel: SessionKernel) -> str:
         from tools.code_execution_tool import _redact_spill_text
         from tools.spill_safety import write_text_exclusive
         fd = os.open(expected, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        # Text mode with universal newlines, as the runner wrote it: the rewrite is text mode too, so
-        # a Windows CRLF read raw would come back CR-CR-LF (Prism 5cec4fe075de).
-        with os.fdopen(fd, "r", encoding="utf-8-sig", errors="replace") as fh:
+        # No newline translation on either side (runner writes newline="" too): the redactor sees the
+        # cell's original stdout, so a registered CRLF value still matches, and the rewrite keeps
+        # every line ending as printed (Prism 5cec4fe075de).
+        with os.fdopen(fd, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                 return ""
             text = fh.read()
         write_text_exclusive(Path(expected), _redact_spill_text(text), private=True, overwrite=True,
-                             errors="replace")
+                             errors="replace", newline="")
         return expected
     except Exception:  # noqa: BLE001
         logger.debug("cell spill redaction failed; dropping spill handle", exc_info=True)

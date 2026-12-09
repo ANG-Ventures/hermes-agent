@@ -104,8 +104,12 @@ def _redact_spill_text(text: str, cap: Optional[int] = None) -> str:
         return clean
     head = clean[:cap]
     cut = head.rfind("\n")
-    if cut >= 0:  # drop the incomplete trailing line; one unbroken line keeps the capped head (Prism 78b992e035d6)
+    if cut >= 0:  # drop the incomplete trailing line (Prism 78b992e035d6)
         head = head[:cut + 1]
+    elif "\n" not in clean[cap:] and len(text) > cap + _SPILL_REDACT_LOOKAHEAD:
+        # One line longer than the redactor's window: its unscanned tail may hold the context
+        # (a PAN) that masks its head (a labelled CVC), so withhold it (Prism 78b992e035d6).
+        head = ""
     return head + f"\n\n[... spill capped at {cap:,} bytes ...]"
 
 
