@@ -113,7 +113,7 @@ def test_legacy_fold_replay_keeps_the_parent_route(monkeypatch, old_shape):
         "provider": "openrouter", "api_key": "k", "base_url": "http://pinned", "api_mode": "chat_completions"})
     monkeypatch.setattr(dt, "_load_config", lambda: {"model": "parent"})
     parent = _parent()
-    parent.providers_allowed = ["only-this-one"]
+    parent.providers_allowed = ["anthropic"]
     parent.provider_data_collection = "deny"
     record = {"source": {"kind": "single", "tasks": [{**old_shape, "goal": "finish the note", "context": "brief",
                                                      "materialized_prefill_messages": [MAIN_FOLD]}]},
@@ -124,6 +124,49 @@ def test_legacy_fold_replay_keeps_the_parent_route(monkeypatch, old_shape):
     assert not result.get("error"), result
     assert len(captured) == 1
     kw = captured[0]
-    assert kw.get("providers_allowed") == ["only-this-one"]
+    assert kw.get("providers_allowed") == ["anthropic"]
+    assert kw.get("provider_data_collection") == "deny"
+    assert PARENT_SECRET not in json.dumps(kw.get("prefill_messages"), default=str)
+
+
+
+@pytest.mark.parametrize("old_shape", [
+    {"inherit_mode": "summary", "inherit_context": True},
+    {"inherit_context": True},
+])
+def test_legacy_fold_replay_with_parent_route_snapshot_runs_on_the_snapshot(monkeypatch, old_shape):
+    """r2 invariant: a legacy record with a task ``parent_route`` snapshot replays on that snapshot
+    (provider, model, routing filters), exactly as main's replay did; only the fold is not sent."""
+    captured = []
+
+    def construct(**kw):
+        captured.append(kw)
+        child = MagicMock()
+        child.run_conversation.return_value = {"final_response": "done", "completed": True, "api_calls": 1}
+        child.get_activity_summary.return_value = {"api_call_count": 1}
+        return child
+
+    monkeypatch.setattr("run_agent.AIAgent", construct)
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", lambda **kw: {
+        "provider": "openrouter", "api_key": "k", "base_url": "http://pinned", "api_mode": "chat_completions"})
+    monkeypatch.setattr(dt, "_load_config", lambda: {"model": "parent"})
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **kw: {
+        "provider": provider, "api_key": "k", "base_url": "http://" + provider, "api_mode": "chat_completions"})
+    snapshot = {"source": "parent", "provider": "snapprov", "model": "snap-model", "api_mode": "chat_completions",
+                "fallback_chain": [], "request_overrides": {},
+                "routing_filters": {"providers_allowed": ["anthropic"], "provider_data_collection": "deny"}}
+    record = {"source": {"kind": "single", "tasks": [{**old_shape, "goal": "finish the note", "context": "brief",
+                                                     "materialized_prefill_messages": [MAIN_FOLD],
+                                                     "route_source": "live-parent", "parent_route": snapshot}]},
+              "execution": {"model": "parent", "provider": "openrouter", "fallback_chain": [],
+                            "credential_ref": {"source": "provider", "provider": "openrouter"}},
+              "route": {}}
+    result = dt.build_recovered_delegation_runner(record, None, _parent())()
+    assert not result.get("error"), result
+    assert len(captured) == 1
+    kw = captured[0]
+    assert kw.get("model") == "snap-model"
+    assert kw.get("base_url") == "http://snapprov"
+    assert kw.get("providers_allowed") == ["anthropic"]
     assert kw.get("provider_data_collection") == "deny"
     assert PARENT_SECRET not in json.dumps(kw.get("prefill_messages"), default=str)
