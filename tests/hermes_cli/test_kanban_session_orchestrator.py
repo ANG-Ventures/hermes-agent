@@ -449,3 +449,34 @@ def test_set_refuses_when_the_lineage_read_fails(kanban_home, capsys, monkeypatc
     rc, out = _cli(f"session-orchestrator set {b} --session {a}", capsys)
     assert rc == 2, out
     assert kb.session_orchestrator(a) == ORCH_SID
+
+
+def test_set_refuses_when_the_store_cannot_be_stat_ed(kanban_home, capsys, monkeypatch):
+    # Prism P1 6693304bd9e9 (round 3): Path.is_file() answers False on EACCES, which read
+    # as "no store" and let `set` replace a valid setting. Only a missing file is absent.
+    from hermes_state import SessionDB, _default_db_path
+
+    a, b, key = "20261208_000000_aaaa", "20261208_000001_bbbb", "agent:main:discord:group:k"
+    db = SessionDB()
+    try:
+        db.create_session(a, "discord", session_key=key)
+        db.create_session(b, "discord", session_key=key, parent_session_id=a)
+    finally:
+        db.close()
+    _set(a, ORCH_SID)
+
+    store = str(Path(_default_db_path()))
+    real_stat = os.stat
+
+    def _denied(path, *args, **kwargs):
+        # os.stat backs both Path.stat and Path.is_file / os.path.isfile.
+        if os.fspath(path) == store:
+            raise PermissionError(13, "Permission denied", store)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", _denied)
+    kb.clear_home_ids_cache()
+    rc, out = _cli(f"session-orchestrator set {b} --session {a}", capsys)
+    assert rc == 2, out
+    monkeypatch.setattr(os, "stat", real_stat)
+    assert kb.session_orchestrator(a) == ORCH_SID

@@ -4727,10 +4727,18 @@ def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
         # Read it fresh and uncached: a cached lineage misses a rotation, and the fail-open
         # home_ids() answers {sid} on a read failure; refuse then (Prism 6693304bd9e9).
         try:
+            import stat
+
             from hermes_state import _default_db_path
 
             db = Path(_default_db_path())
-            found = kb._home_lineage_query(db, sid) if db.is_file() else None
+            # Not db.is_file(): it answers False on a stat error (EACCES), which would
+            # read as "no store". Only a missing file is absent (Prism 6693304bd9e9 r3).
+            try:
+                present = stat.S_ISREG(db.stat().st_mode)
+            except (FileNotFoundError, NotADirectoryError):
+                present = False
+            found = kb._home_lineage_query(db, sid) if present else None
         except Exception as exc:
             return _err(f"kanban session-orchestrator set: cannot read this session's lineage "
                         f"({exc}); setting unchanged", 2)
