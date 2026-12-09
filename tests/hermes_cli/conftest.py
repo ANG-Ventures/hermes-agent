@@ -53,10 +53,18 @@ def _quiet_host_loadavg(monkeypatch):
     CPU-line registry at import, so on a pool host the gate pauses on a real
     ``psutil.cpu_times()`` sample (cpu_busy 0.91 >= cpu_pause 0.90) with load1
     pinned to 0. The fake advances idle ticks only, so every delta reads 0.0
-    busy. Gate tests override this with their own sample_* or psutil patch."""
+    busy. PSI too (t_b22b5e96): the gate admits on /proc/pressure, so a runner at
+    psi_cpu_some10 45 refused the spawn with load and CPU pinned; the host read
+    (no ``root``) reads idle, an explicit ``root`` still parses that dir. Gate
+    tests override this with their own sample_* or psutil patch."""
     import itertools
     import os
+
+    from hermes_cli import kanban_load_gate as klg
     monkeypatch.setattr(os, "getloadavg", lambda: (0.0, 0.0, 0.0), raising=False)
+    real_psi = klg.sample_psi
+    monkeypatch.setattr(klg, "sample_psi", lambda root=None: real_psi(root) if root is not None else {
+        "psi_cpu_some10": 0.0, "psi_mem_some10": 0.0, "psi_io_some10": 0.0})
     try:
         import psutil
     except ImportError:
