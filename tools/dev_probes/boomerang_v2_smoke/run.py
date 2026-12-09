@@ -17,7 +17,6 @@ override so the test path runs on fakes:
   BV2_AGENT_LOG_DIR  fleet agent log dir, <UTC day>.jsonl  (default: <fleet root>/state/agent-logs, the writer's lookup)
   BV2_GATEWAY_LOG    gateway log                          (default: <root>/logs/gateway.log)
   BV2_GATEWAY_ENV    .env holding DISCORD_BOT_TOKEN       (default: <root>/.env)
-  BV2_CONFIG         config.yaml, or a dir of stage<N>.yaml snapshots (fake)
   BV2_STOP_FILE      boomerang-wake stop file, or a dir of stage<N>.disabled markers (fake)
   BV2_WIRELOG_DIR    relay wire capture root              (default: ~/.claude-wirelog)
   BV2_ACK_FILE       ack file Apollo appends to           (default: <scratch>/bv2-smoke.ack)
@@ -111,7 +110,6 @@ def re_notifier_line(card: str) -> re.Pattern:
 BLOCKED_ASSESS_ROW = "blocked_assess"
 
 
-RE_FORK_INELIGIBLE = re.compile(r"boomerang\.fork_ineligible reason=(?P<reason>[A-Za-z0-9_]+)")
 RE_FORK_SERVED = re.compile(r"boomerang\.fork served_by=(?P<seat>\S+)")
 RE_LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:,(\d{3}))?")
 HERMES_HEADER_PREFIX = "x-hermes-"
@@ -824,74 +822,8 @@ def _check_live_resurface(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, card
 
 # --- step 2: AC-8 / INV-7 ------------------------------------------------------------------------
 
-def _read_config(ctx: Ctx, stage: int) -> dict:
-    spec = os.environ.get("BV2_CONFIG", "").strip()
-    if spec:
-        path = Path(spec).expanduser()
-    else:
-        path = hermes_root() / "config.yaml" if ctx.live else FIXTURES / "fake_config"
-    if path.is_dir():  # fake: one snapshot per stage
-        path = path / f"stage{stage}.yaml"
-    elif ctx.live:
-        # The switches are asserted against the GATEWAY's view: its loader (managed overlay,
-        # ${VAR} expansion), not a raw parse that can disagree with it.
-        try:
-            from hermes_cli.config_effective import load_user_config_effective  # noqa: PLC0415
-        except ImportError:
-            pass
-        else:
-            return load_user_config_effective(path)
-    return _parse_snapshot(path)
-
-
-def _parse_snapshot(path: Path) -> dict:
-    text = path.read_text(encoding="utf-8-sig")
-    try:
-        import yaml  # noqa: PLC0415 - optional, the venv carries it
-        return yaml.safe_load(text) or {}
-    except ImportError:
-        return _mini_yaml(text)
-
-
-def _mini_yaml(text: str) -> dict:
-    """Indentation-nested `key: scalar` reader; enough for the two booleans step 2 reads."""
-    root: dict = {}
-    stack: list[tuple[int, dict]] = [(-1, root)]
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#") or ":" not in raw:
-            continue
-        indent = len(raw) - len(raw.lstrip())
-        key, _, val = raw.strip().partition(":")
-        while stack[-1][0] >= indent:
-            stack.pop()
-        val = val.split(" #", 1)[0].strip()
-        if not val:
-            node: dict = {}
-            stack[-1][1][key] = node
-            stack.append((indent, node))
-        else:
-            low = val.lower()
-            stack[-1][1][key] = True if low == "true" else False if low == "false" else val
-    return root
-
-
-def _get(cfg: dict, dotted: str):
-    cur: object = cfg
-    for part in dotted.split("."):
-        if not isinstance(cur, dict) or part not in cur:
-            return None
-        cur = cur[part]
-    return cur
-
-
-def _effective(raw, default: bool) -> bool:
-    return default if raw is None else bool(raw)
-
-
-SWITCH_FORK = "delegation.boomerang.fork_enabled"
-# INV-7: fork_enabled is the opt-out (unset = forks allowed). Boomerang wake has no config knob:
-# its emergency stop is the file <root>/state/boomerang-wake.disabled (absent = on).
-SWITCH_DEFAULTS = {SWITCH_FORK: True}
+# The fork kill switch (delegation.boomerang.fork_enabled) was removed with the fold route (t_cbd87e59):
+# boomerang wake's only emergency stop is the file <root>/state/boomerang-wake.disabled (absent = on).
 STOP_FILE = "boomerang-wake.disabled"
 
 
@@ -909,37 +841,20 @@ def _stop_present(ctx: Ctx, stage: int) -> bool:
 
 
 def step2(ctx: Ctx) -> StepReport:
-    rep = StepReport(2, "kill switches take effect on the next tick (AC-8, INV-7)", ctx.mode)
+    rep = StepReport(2, "kill switch takes effect on the next tick (AC-8, INV-7)", ctx.mode)
     log = GatewayLog(gateway_log_path(ctx.live), ctx.live)
     chat = make_chat(ctx.live, rep.started)
     rep.notes.append(f"origin chat `{chat.label}`")
-    rep.notes.append("the harness never edits config or the stop file: it prints each one-line "
+    rep.notes.append("the harness never edits the stop file: it prints each one-line "
                      "change for Apollo and waits on the ack file")
 
     stage = 0
-    cfg = _read_config(ctx, stage)
-    fork_on = _effective(_get(cfg, SWITCH_FORK), SWITCH_DEFAULTS[SWITCH_FORK])
     bw_on = not _stop_present(ctx, stage)
-    rep.raw.append(f"--- config stage {stage}\nboomerang_wake={'enabled' if bw_on else 'disabled'} "
-                   f"{SWITCH_FORK}={fork_on}")
-    ok_pre = bw_on and fork_on
-    rep.check("precondition: boomerang_wake=enabled (no stop file) and fork_enabled=true",
-              PASS if ok_pre else FAIL,
-              f"boomerang_wake={'enabled' if bw_on else 'disabled'} fork_enabled={fork_on}")
-    if not ok_pre:
+    rep.raw.append(f"--- stage {stage}\nboomerang_wake={'enabled' if bw_on else 'disabled'}")
+    rep.check("precondition: boomerang_wake=enabled (no stop file)", PASS if bw_on else FAIL,
+              f"boomerang_wake={'enabled' if bw_on else 'disabled'}")
+    if not bw_on:
         return rep
-
-    def flip(key: str, value: bool, token: str) -> bool:
-        nonlocal stage
-        diff = f"config.yaml: {key}: {str(not value).lower()} -> {str(value).lower()}"
-        rep.commands.append(f"# APOLLO (manual): {diff}   ack: {token}")
-        if not ctx.wait_ack(rep, token, diff):
-            return False
-        stage += 1
-        got = _effective(_get(_read_config(ctx, stage), key), SWITCH_DEFAULTS[key])
-        rep.check(f"config reads {key}={str(value).lower()} after ack", PASS if got == value else FAIL,
-                  f"read {str(got).lower()} (stage {stage})")
-        return got == value
 
     def stop(token: str) -> bool:
         nonlocal stage
@@ -953,26 +868,7 @@ def step2(ctx: Ctx) -> StepReport:
                   f"present={present} (stage {stage})")
         return present
 
-    # (a) fork_enabled=false with boomerang wake on: the next fork request must downgrade (INV-7 P2 kill).
-    if flip(SWITCH_FORK, False, "fork_enabled=false"):
-        t = now()
-        card = ctx.make_card(rep, "s2_fork_off", "bv2 smoke s2: fork_enabled=false -> summary")
-        ctx.force(rep, "complete", card=card)
-        line = ctx.poll(lambda: find_log(log, RE_FORK_INELIGIBLE, after_ts=t if ctx.live else None,
-                                         pred=lambda m: m.group("reason") == "fork_enabled"), ctx.timeout)
-        rep.check("gateway log: `boomerang.fork_ineligible reason=fork_enabled` after the flip",
-                  PASS if line else FAIL, line or f"absent after {ctx.timeout:.0f}s")
-        if line:
-            rep.raw.append(f"--- log match\n{line}")
-            ts = log_line_ts(line)
-            if ctx.live and ts is not None:
-                rep.notes.append(f"fork_enabled: event forced {iso(t)}, downgrade logged {iso(ts)} "
-                                 f"({ts - t:.1f}s; tick {ctx.tick:.0f}s)")
-        hit = ctx.poll(lambda: find_chat(chat, re_boomerang_wake_line(card)), ctx.timeout)
-        rep.check(f"handled receipt: `boomerang handled {card}` still written (summary-mode child)",
-                  PASS if hit else FAIL, hit.shown if hit else "absent")
-
-    # (b) the stop file: the next wake on a boomerang-wake card is NOT handled by a child.
+    # the stop file: the next wake on a boomerang-wake card is NOT handled by a child.
     if stop("boomerang_wake=disabled"):
         card = ctx.make_card(rep, "s2_auto_off", "bv2 smoke s2: boomerang_wake=disabled -> surface")
         ctx.force(rep, "complete", card=card)
@@ -982,16 +878,12 @@ def step2(ctx: Ctx) -> StepReport:
         rep.check(f"card {card}: not boomerang-woken within one tick of the stop file", FAIL if neg else PASS,
                   str(detail))
 
-    # restore both (Apollo), verify config + stop file read the pre-run values again
-    rep.commands.append(f"# APOLLO (manual): restore {SWITCH_FORK}: true and rm <root>/state/{STOP_FILE}"
-                        "   ack: restore")
-    if ctx.wait_ack(rep, "restore", f"config.yaml: restore {SWITCH_FORK}: false -> true and "
-                    f"rm <root>/state/{STOP_FILE}"):
+    # restore (Apollo), verify the stop file is gone again
+    rep.commands.append(f"# APOLLO (manual): rm <root>/state/{STOP_FILE}   ack: restore")
+    if ctx.wait_ack(rep, "restore", f"rm <root>/state/{STOP_FILE}"):
         stage += 1
-        cfg = _read_config(ctx, stage)
-        back = (_effective(_get(cfg, SWITCH_FORK), SWITCH_DEFAULTS[SWITCH_FORK])
-                and not _stop_present(ctx, stage))
-        rep.check("restored: fork_enabled=true and no stop file", PASS if back else FAIL, f"stage {stage}")
+        back = not _stop_present(ctx, stage)
+        rep.check("restored: no stop file", PASS if back else FAIL, f"stage {stage}")
     return rep
 
 

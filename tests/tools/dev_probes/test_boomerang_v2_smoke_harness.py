@@ -128,18 +128,10 @@ def test_step1_fails_without_the_boomerang_wake_line(env, monkeypatch):
     assert run.main(["--step", "1", "--dry-run"]) == 1
 
 
-def test_step2_fails_when_switch_flip_is_not_visible(env, monkeypatch):
-    fx = _copy_fixtures(env["tmp"])
-    # stage1 still says fork_enabled: true -> the flip Apollo acked never reached config
-    (fx / "fake_config" / "stage1.yaml").write_text((fx / "fake_config" / "stage0.yaml").read_text())
-    monkeypatch.setenv("BV2_CONFIG", str(fx / "fake_config"))
-    assert run.main(["--step", "2", "--dry-run"]) == 1
-
-
 def test_step2_fails_when_the_stop_file_is_not_visible(env, monkeypatch):
     fx = _copy_fixtures(env["tmp"])
     # Apollo acked `boomerang_wake=disabled` but the stop file never appeared
-    (fx / "fake_stop" / "stage2.disabled").unlink()
+    (fx / "fake_stop" / "stage1.disabled").unlink()
     monkeypatch.setenv("BV2_STOP_FILE", str(fx / "fake_stop"))
     assert run.main(["--step", "2", "--dry-run"]) == 1
     assert "stop file boomerang-wake.disabled present after ack | FAIL" in env["evidence"].read_text()
@@ -811,9 +803,9 @@ def test_ack_cmd_runs_the_action_and_appends_the_token(env, monkeypatch):
     monkeypatch.setenv("BV2_ACK_CMD", str(acker))
     ctx = _ack_ctx(tmp)
     rep = run.StepReport(2, "t", "live")
-    assert run.Ctx.wait_ack(ctx, rep, "fork_enabled=false", "flip it")
-    assert (tmp / "acted").read_text().strip() == "fork_enabled=false"      # the action ran
-    assert ctx.ack.read_text().splitlines() == ["fork_enabled=false"]       # the token was appended
+    assert run.Ctx.wait_ack(ctx, rep, "boomerang_wake=disabled", "flip it")
+    assert (tmp / "acted").read_text().strip() == "boomerang_wake=disabled"      # the action ran
+    assert ctx.ack.read_text().splitlines() == ["boomerang_wake=disabled"]       # the token was appended
     assert [c.result for c in rep.checks] == [run.PASS]
     assert any("scripted ack, exit 0" in c for c in rep.commands)
 
@@ -963,7 +955,7 @@ def test_handled_knob_name_is_the_gateways_own():
     assert run.AGENT_LOG_PRODUCER == bw.AGENT_LOG_PRODUCER
 
 
-@pytest.mark.parametrize("step", ["1", "2", "4"])
+@pytest.mark.parametrize("step", ["1", "4"])   # step 2 has no handled receipt since the fork switch went (t_cbd87e59)
 def test_knob_absent_agent_log_row_passes_with_no_chat_line(env, monkeypatch, step):
     fx = _copy_fixtures(env["tmp"])
     _drop_handled_chat_lines(fx)

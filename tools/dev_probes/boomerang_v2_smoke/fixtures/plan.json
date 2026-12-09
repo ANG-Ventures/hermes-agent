@@ -46,7 +46,6 @@
     "s1_completed": "t_5m0ce001",
     "s1_needs_input": "t_5m0ce002",
     "s1_failure": "t_5m0ce003",
-    "s2_fork_off": "t_5m0ce004",
     "s2_auto_off": "t_5m0ce005",
     "s3_fork": "t_5m0ce006",
     "s4_restart": "t_5m0ce007",

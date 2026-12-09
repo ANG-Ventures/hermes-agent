@@ -3940,6 +3940,15 @@ def _terminal_session_isolated() -> bool:
         return True
 
 
+# Header of the one user message the removed history fold wrote (pre-t_cbd87e59 records only).
+_LEGACY_FOLD_HEADER = "=== INHERITED CONTEXT FROM PARENT SESSION"
+
+
+def _is_legacy_fold(message: Any) -> bool:
+    content = message.get("content") if isinstance(message, dict) else None
+    return isinstance(content, str) and content.lstrip().startswith(_LEGACY_FOLD_HEADER)
+
+
 def build_recovered_delegation_runner(
     record: Dict[str, Any],
     continuation: Optional[str],
@@ -3954,11 +3963,19 @@ def build_recovered_delegation_runner(
     from tools.delegate_tool_fork import _MODE_ALIASES
 
     for task in tasks:
-        # A record written before t_cbd87e59 may name the removed fold mode: it asked for inheritance,
-        # and its prefill is already materialized, so it is replayed as the one inheriting mode.
-        if isinstance(task, dict) and isinstance(task.get("inherit_mode"), str) and task["inherit_mode"].strip() \
-                and task["inherit_mode"].strip().lower() not in _MODE_ALIASES:
-            task["inherit_mode"] = "fork"
+        if not isinstance(task, dict):
+            continue
+        # A record written before t_cbd87e59 may carry a fold of the parent's history in its stored
+        # prefill (the removed mode, or inherit_context alone): the fold is dropped and the child runs
+        # fresh on its goal/context, never as a fork. A stored fork prefill (no fold) replays as is.
+        prefill = task.get("materialized_prefill_messages")
+        folded = isinstance(prefill, list) and any(_is_legacy_fold(m) for m in prefill)
+        if folded:
+            task["materialized_prefill_messages"] = [m for m in prefill if not _is_legacy_fold(m)]
+        mode = task.get("inherit_mode")
+        if folded or (isinstance(mode, str) and mode.strip() and mode.strip().lower() not in _MODE_ALIASES):
+            task.pop("inherit_mode", None)
+            task["inherit_context"] = False
     for task in tasks:
         if continuation is None:
             break
@@ -4305,7 +4322,8 @@ def _delegate_task_impl(
     # (upstream c47bf78d68): ``routing_cfg`` rides into _build_child_agent.
     routing_cfg = credentials_cfg if credentials_cfg is not None else cfg
     try:
-        from tools.delegate_tool_fork import resolve_inherit_mode
+        from tools.delegate_tool_fork import normalize_inherit_mode, resolve_inherit_mode
+        normalize_inherit_mode(inherit_mode)   # a removed top-level mode is refused even if every task overrides it
         _routing_tasks = tasks if isinstance(tasks, list) and tasks else [
             {"inherit_context": inherit_context, "inherit_mode": inherit_mode}]
         _only_parent_routes = not (model or provider or credentials_cfg is not None) and all(

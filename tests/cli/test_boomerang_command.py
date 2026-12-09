@@ -47,6 +47,12 @@ class TestBoomerangModeFlags:
     def test_flag_only_after_leading_position_is_task_text(self):
         assert parse_boomerang_args("explain --summary flags") == ("fork", "explain --summary flags")
 
+    @pytest.mark.parametrize("sep", ["\t", "\n", " \t"])
+    def test_summary_flag_followed_by_any_whitespace_is_refused(self, sep):
+        """r1 C (F85 finding 3): a tab or newline after --summary is refused like the space form."""
+        with pytest.raises(ValueError):
+            parse_boomerang_args(f"--summary{sep}fix it")
+
     def test_summary_flag_refused_anywhere_in_the_leading_flags(self):
         with pytest.raises(ValueError):
             parse_boomerang_args("--fork --summary x")

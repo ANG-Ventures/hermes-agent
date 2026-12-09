@@ -30,7 +30,7 @@ def parse_boomerang_args(raw: str) -> Tuple[str, str]:
     """
     rest = (raw or "").strip()
     while rest:
-        head, _, tail = rest.partition(" ")
+        head, tail = (rest.split(None, 1) + [""])[:2]   # any whitespace ends the flag, like the space form
         if head.lower() in _REMOVED_FLAGS:
             raise ValueError(_REMOVED_FLAGS[head.lower()])
         if head.lower() not in _MODE_FLAGS:
