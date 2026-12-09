@@ -1496,7 +1496,17 @@ def build_api_messages(
     # rather than silently un-freezing it.
     turn_now = agent._current_turn_timestamp
     split = current_turn_user_idx if has_current else 0
-    canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
+    prefix = messages[:split]
+    # A resumed row is loaded without its arrival time; the TUI hands the stored time of each
+    # resumed high-risk confirmation here ({row id: epoch}) so expiry can age it. Stamped on
+    # this request copy only: the history itself stays as loaded.
+    replay_stamps = getattr(agent, "_replay_row_timestamps", None)
+    if isinstance(replay_stamps, dict) and replay_stamps:
+        prefix = [
+            {**msg, "timestamp": replay_stamps[msg["_row_id"]]}
+            if isinstance(msg, dict) and "timestamp" not in msg and msg.get("_row_id") in replay_stamps else msg
+            for msg in prefix]
+    canonical_messages = canonicalize_replay_history(prefix, now=turn_now) + messages[split:]
 
     api_messages = []
     # t_f40dc54a: a provider that keeps its own transcript (bridge relay over a resident CLI

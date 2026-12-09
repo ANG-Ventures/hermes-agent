@@ -731,6 +731,38 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     return prompt, _prepend_note(run_message, _hud_surface_note(session)), cols, streamer
 
 
+def _replay_row_timestamps(session: dict, history: list) -> dict:
+    """``{row id: stored epoch}`` for each resumed user row in ``history`` that carries a high-risk confirmation
+    but no timestamp (resume loaders do not stamp rows), so the request copy can expire it
+    (build_api_messages). A row the loader merged is aged by its OWN confirmation parts' stored times, the
+    oldest winning, never by the first part's. A row with no stored time is left out (kept, as before)."""
+    from agent.replay_cleanup import is_dangerous_confirmation
+    wanted = {}
+    for msg in history:
+        if (isinstance(msg, dict) and msg.get("role") == "user" and "timestamp" not in msg
+                and isinstance(row_id := msg.get("_row_id"), int) and is_dangerous_confirmation(msg.get("content"))):
+            wanted[row_id] = [row_id, *(i for i in msg.get("_absorbed_row_ids") or () if isinstance(i, int))]
+    key = session.get("session_key")
+    if not wanted or not key:
+        return {}
+    try:
+        with _session_db(session) as db:
+            if db is None:
+                return {}
+            first = min(i for ids in wanted.values() for i in ids)
+            rows = {r.get("id"): r for r in db.get_messages(key, after_id=first - 1)}
+    except Exception:
+        logger.warning("resumed confirmation timestamps unavailable for %s", key, exc_info=True)
+        return {}
+    stamps = {}
+    for row_id, ids in wanted.items():
+        times = [rows[i]["timestamp"] for i in ids if i in rows and rows[i].get("timestamp") is not None
+                 and is_dangerous_confirmation(rows[i].get("content"))]
+        if times:
+            stamps[row_id] = min(times)
+    return stamps
+
+
 def _invoke_agent(
     sid: str, session: dict, st: _TurnRun, prompt: Any, run_message: Any, streamer,
     images: list[str], display_kind: str | None, display_metadata: dict | None,
@@ -791,6 +823,7 @@ def _invoke_agent(
     if turn_author and "turn_author" in run_params:
         run_kwargs["turn_author"] = turn_author
     _adopt_submit_user_row(session, agent, run_kwargs["persist_user_message"], text)
+    agent._replay_row_timestamps = _replay_row_timestamps(session, run_kwargs["conversation_history"])
     # Live-rename hook: auto-titling fires inside the turn prologue.
     _title_key = session.get("session_key") or sid
     agent._on_session_title = lambda t, _src, _k=_title_key: _emit(

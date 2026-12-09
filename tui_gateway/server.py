@@ -2978,23 +2978,14 @@ def _schedule_agent_build(sid: str, delay: float = 0.05) -> None:
     timer.start()
 
 
-def _resume_model_history(db, stored_id: str, *, lineage: bool) -> tuple[list, list | None]:
-    """Every TUI/Desktop resume read of model-fed history: ``(model, display)``. Model rows keep their stored
-    ``timestamp`` (stale high-risk confirmations expire by it in canonicalize_replay_history; transports drop
-    the key before the wire). ``lineage``: one SELECT, display = full lineage; else the tip's active rows and
-    display ``None``."""
-    if lineage:
-        return db.get_resume_conversations(stored_id, include_timestamp=True)
-    return db.get_messages_as_conversation(
-        stored_id, repair_alternation=True, include_row_ids=True, include_timestamp=True), None
-
-
 def _load_resume_transcript(db, stored_id: str, *, model_history_only: bool = False) -> tuple[list, list, list]:
     """(raw_history, display_history, ancestor_prefix) for a cold resume. The full lineage is materialized
     only while it fits sessions.max_resume_messages (the transcript is REST-paginated), else the tip alone."""
     from hermes_state import SessionResumeTooLargeError
     if model_history_only:
-        return _resume_model_history(db, stored_id, lineage=False)[0], [], []
+        raw_history = db.get_messages_as_conversation(
+            stored_id, repair_alternation=True, include_row_ids=True)
+        return raw_history, [], []
     prefix_fits = True
     guard = getattr(db, "assert_resume_safe", None)
     if callable(guard):
@@ -3007,9 +2998,9 @@ def _load_resume_transcript(db, stored_id: str, *, model_history_only: bool = Fa
         except Exception:
             logger.debug("resume lineage guard failed; loading full lineage", exc_info=True)
     if prefix_fits:
-        raw_history, display_history = _resume_model_history(db, stored_id, lineage=True)
+        raw_history, display_history = db.get_resume_conversations(stored_id)
         return raw_history, display_history, db.get_ancestor_display_prefix(stored_id)
-    raw_history = _resume_model_history(db, stored_id, lineage=False)[0]
+    raw_history = db.get_messages_as_conversation(stored_id, repair_alternation=True, include_row_ids=True)
     return raw_history, raw_history, []
 
 

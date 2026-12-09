@@ -46,7 +46,7 @@ class _EmptyDB:
     def reopen_session(self, _target):
         return None
 
-    def get_resume_conversations(self, _target, **_kwargs):
+    def get_resume_conversations(self, _target):
         return ([], [])
 
     def get_ancestor_display_prefix(self, _target):

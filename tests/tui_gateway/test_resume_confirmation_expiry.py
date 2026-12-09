@@ -1,13 +1,17 @@
-"""A cold TUI/Desktop resume keeps each model row's stored timestamp, so a stale high-risk confirmation is
-expired in the first request after the resume (F55 finding 2 on hermes-agent#794).
+"""A stale high-risk confirmation is expired in the first request after a cold TUI/Desktop resume, and the
+resume changes nothing but that request (F55 finding 2 on hermes-agent#794; F61 on hermes-agent#807).
 
-Covers every model-history load path: ``_Resume.restore`` (regular, omit-messages) and the deferred hydration
-worker over ``_load_resume_transcript`` (regular, model-only, size-limit fallback).
+Resume loaders keep each row as stored (no timestamp, original text). The turn hands the stored time of each
+resumed confirmation to the request builder (``_replay_row_timestamps`` -> ``build_api_messages``), which
+stamps and expires a COPY. Covers every model-history load path: ``_Resume.restore`` (regular, omit-messages),
+the deferred hydration worker (regular, model-only, size-limit fallback) and the lazy child-watch resume.
 """
 
+import contextlib
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,17 +22,19 @@ from tui_gateway import methods_session, server
 from hermes_state import SessionDB, SessionResumeTooLargeError
 
 CONFIRMATION = "confirm shutdown"
-PATHS = ["restore", "restore-omit", "hydrate", "hydrate-model-only", "hydrate-size-fallback"]
+PATHS = ["restore", "restore-omit", "hydrate", "hydrate-model-only", "hydrate-size-fallback", "lazy"]
 
 
 class _SendAgent:
+    """Just enough agent for ``_invoke_agent``: ``run_conversation`` builds the real first request."""
     api_mode = "chat_completions"
     provider = "custom"
     ephemeral_system_prompt = None
     _compression_warning = None
 
-    def __init__(self, now):
-        self._current_turn_timestamp = now
+    def __init__(self):
+        self.wire = None
+        self._current_turn_timestamp = None
 
     @staticmethod
     def _copy_reasoning_content_for_api(_source, _target):
@@ -38,10 +44,19 @@ class _SendAgent:
     def _should_sanitize_tool_calls():
         return False
 
+    def run_conversation(self, message, **kwargs):
+        self._current_turn_timestamp = time.time()
+        messages = list(kwargs["conversation_history"]) + [{"role": "user", "content": message}]
+        request, _ = build_api_messages(
+            self, messages, current_turn_user_idx=len(messages) - 1,
+            ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="")
+        self.wire = json.dumps(ChatCompletionsTransport().convert_messages(request))
+        return {"final_response": "ok", "messages": messages}
+
 
 class _NoTimestampDB:
     """A store whose rows carry no timestamp (the column is NOT NULL today, so this stands in for a legacy or
-    foreign row): the loaders must not fabricate one, and expiry must leave the row alone."""
+    foreign row): expiry must leave the row alone."""
 
     def __init__(self, db):
         self._db = db
@@ -49,16 +64,8 @@ class _NoTimestampDB:
     def __getattr__(self, name):
         return getattr(self._db, name)
 
-    @staticmethod
-    def _strip(rows):
-        return [{k: v for k, v in m.items() if k != "timestamp"} for m in rows]
-
-    def get_messages_as_conversation(self, *args, **kwargs):
-        return self._strip(self._db.get_messages_as_conversation(*args, **kwargs))
-
-    def get_resume_conversations(self, *args, **kwargs):
-        model, display = self._db.get_resume_conversations(*args, **kwargs)
-        return self._strip(model), display
+    def get_messages(self, *args, **kwargs):
+        return [{**m, "timestamp": None} for m in self._db.get_messages(*args, **kwargs)]
 
 
 def _persist(tmp_path, age):
@@ -66,56 +73,80 @@ def _persist(tmp_path, age):
     db.create_session("s1", source="tui")
     now = time.time()
     db.append_message("s1", "user", "please shut the host down", timestamp=now - 7200)
-    db.append_message("s1", "assistant", "That is destructive. Reply with the confirmation phrase to proceed.", timestamp=now - 7199)
+    db.append_message("s1", "assistant", "That is destructive. Reply with the confirmation phrase to proceed.",
+                      timestamp=now - 7199)
     db.append_message("s1", "user", CONFIRMATION, timestamp=now - age)
     db.append_message("s1", "assistant", "Acknowledged.", timestamp=now - age + 1)
     return db
 
 
-def _resume_history(db, path, monkeypatch):
-    """The model-fed history the session record holds after a cold resume via ``path``."""
+def _resume_session(db, path, monkeypatch):
+    """The live session record a cold resume via ``path`` leaves behind (history as the turn will read it)."""
+    monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(server, "_session_db", lambda _session: contextlib.nullcontext(db))
+    session = {"session_key": "s1", "history": [], "history_lock": threading.RLock()}
     if path.startswith("restore"):
         ctx = methods_session._Resume.__new__(methods_session._Resume)
         ctx.db, ctx.target, ctx.omit_messages = db, "s1", path == "restore-omit"
-        model, _display, _raw = ctx.restore()
-        return model
+        session["history"], _display, _raw = ctx.restore()
+        return session
+    if path == "lazy":
+        record = {}
+        ctx = methods_session._Resume.__new__(methods_session._Resume)
+        ctx.db, ctx.target, ctx.profile_home, ctx.profile = db, "s1", None, None
+        ctx.mint = lambda **_: ("sid", "desktop", "/")
+        ctx.record = lambda _source, _cwd, history, **_: record.update(history=history) or record
+        ctx.claim = lambda *_: None
+        monkeypatch.setattr(server, "_resume_response", lambda *_a, **_k: {})
+        monkeypatch.setattr(server, "_child_run_active", lambda *_: False)
+        monkeypatch.setattr(server, "_lazy_resume_info", lambda *_a, **_k: {})
+        server._resume_lazy(ctx)
+        session["history"] = record["history"]
+        return session
     if path == "hydrate-size-fallback":
         def too_large(_sid):
             raise SessionResumeTooLargeError("forced")
         monkeypatch.setattr(db, "assert_resume_safe", too_large, raising=False)
-    monkeypatch.setattr(server, "_emit", lambda *args: None)
     monkeypatch.setattr(server, "_start_agent_build", lambda *args: None)
     monkeypatch.setattr(server, "_maybe_schedule_auto_continue", lambda *args: None)
-    session = {"history": [], "history_lock": threading.RLock(), "resume_hydrating": True,
-               "resume_history_ready": threading.Event(), "agent_ready": threading.Event(),
-               "resume_message_count": 0}
+    session.update(resume_hydrating=True, resume_history_ready=threading.Event(), agent_ready=threading.Event(),
+                   resume_message_count=0)
     monkeypatch.setitem(server._sessions, "hydrating", session)
     server._schedule_resume_hydration("hydrating", "s1", db, model_history_only=path == "hydrate-model-only")
     assert session["resume_history_ready"].wait(5)
     assert "resume_history_error" not in session, session.get("resume_history_error")
-    return session["history"]
+    return session
 
 
-def _first_request_wire(history):
-    """Wire bytes of the first request after the resume: a casual follow-up on the restored history."""
-    messages = list(history) + [{"role": "user", "content": "are you there?"}]
-    request, _ = build_api_messages(
-        _SendAgent(time.time()), messages, current_turn_user_idx=len(messages) - 1,
-        ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="")
-    return json.dumps(ChatCompletionsTransport().convert_messages(request))
+def _first_request_wire(session, monkeypatch):
+    """Wire bytes of the first request after the resume, through the real turn wiring (``_invoke_agent``)."""
+    monkeypatch.setattr(server, "_load_interim_assistant_messages", lambda: False)
+    monkeypatch.setattr(server, "_start_usage_ticker", lambda _sid, _agent: (
+        SimpleNamespace(set=lambda: None), SimpleNamespace(join=lambda: None)))
+    agent = _SendAgent()
+    session["agent"] = agent
+    st = server._TurnRun(agent=agent, one_turn_restore=None, terminal_callback=None, receipt_committed=True,
+                         history=list(session["history"]))
+    server._invoke_agent("sid", session, st, "are you there?", "are you there?", None, [], None, None)
+    return agent.wire
+
+
+def _users(history):
+    return [m["content"] for m in history if m["role"] == "user"]
 
 
 @pytest.mark.parametrize("path", PATHS)
 def test_stale_confirmation_expires_in_first_request_after_resume(tmp_path, monkeypatch, path):
     db = _persist(tmp_path, age=3600)
     try:
-        history = _resume_history(db, path, monkeypatch)
-        users = [m for m in history if m["role"] == "user"]
-        assert users[-1]["content"] == SENTINEL
-        assert all("timestamp" in m for m in history)
-        wire = _first_request_wire(history)
+        session = _resume_session(db, path, monkeypatch)
+        # The session's own history is untouched: original text, no row timestamps.
+        assert _users(session["history"])[-1] == CONFIRMATION
+        assert not any("timestamp" in m for m in session["history"])
+        wire = _first_request_wire(session, monkeypatch)
         assert CONFIRMATION not in wire and SENTINEL in wire
         assert '"timestamp"' not in wire
+        assert _users(session["history"])[-1] == CONFIRMATION
     finally:
         db.close()
 
@@ -124,10 +155,9 @@ def test_stale_confirmation_expires_in_first_request_after_resume(tmp_path, monk
 def test_fresh_confirmation_is_kept_after_resume(tmp_path, monkeypatch, path):
     db = _persist(tmp_path, age=5)
     try:
-        history = _resume_history(db, path, monkeypatch)
-        assert [m for m in history if m["role"] == "user"][-1]["content"] == CONFIRMATION
-        wire = _first_request_wire(history)
+        wire = _first_request_wire(_resume_session(db, path, monkeypatch), monkeypatch)
         assert CONFIRMATION in wire and SENTINEL not in wire
+        assert '"timestamp"' not in wire
     finally:
         db.close()
 
@@ -135,11 +165,98 @@ def test_fresh_confirmation_is_kept_after_resume(tmp_path, monkeypatch, path):
 @pytest.mark.parametrize("path", PATHS)
 def test_confirmation_without_stored_timestamp_is_kept_after_resume(tmp_path, monkeypatch, path):
     real = _persist(tmp_path, age=3600)
-    db = _NoTimestampDB(real)
     try:
-        history = _resume_history(db, path, monkeypatch)
-        assert [m for m in history if m["role"] == "user"][-1]["content"] == CONFIRMATION
-        assert not any("timestamp" in m for m in history)
-        assert CONFIRMATION in _first_request_wire(history)
+        session = _resume_session(real, path, monkeypatch)
+        monkeypatch.setattr(server, "_session_db", lambda _session: contextlib.nullcontext(_NoTimestampDB(real)))
+        wire = _first_request_wire(session, monkeypatch)
+        assert CONFIRMATION in wire and SENTINEL not in wire
     finally:
         real.close()
+
+
+# --- Each stored user row is aged by its OWN timestamp, before the loader merges adjacent user rows ---
+
+@pytest.mark.parametrize(("first", "second", "expired"), [
+    (("model switched", 3), (CONFIRMATION, 300), True),    # F61 #6: stale confirmation under a fresh first row
+    (("model switched", 120), (CONFIRMATION, 5), False),   # Prism f2787445b3a5: fresh confirmation, old first row
+    ((CONFIRMATION, 300), ("ordinary text", 3), True),
+])
+def test_merged_user_rows_age_by_the_confirmations_own_timestamp(tmp_path, monkeypatch, first, second, expired):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("s1", source="tui")
+    now = time.time()
+    db.append_message("s1", "user", "hello", timestamp=now - 7200)
+    db.append_message("s1", "assistant", "hi", timestamp=now - 7199)
+    for text, age in (first, second):
+        db.append_message("s1", "user", text, timestamp=now - age)
+    db.append_message("s1", "assistant", "ack", timestamp=now - 1)
+    try:
+        session = _resume_session(db, "restore", monkeypatch)
+        assert len(_users(session["history"])) == 2, "the loader merges the two adjacent user rows"
+        wire = _first_request_wire(session, monkeypatch)
+        assert (SENTINEL in wire, CONFIRMATION in wire) == (expired, not expired)
+    finally:
+        db.close()
+
+
+# --- A resume changes the REQUEST and nothing else (F61 #3, #4, #5): same as before this fix ---
+
+def _stored(db, rows):
+    db.create_session("s1", source="desktop")
+    for role, text, ts in rows:
+        db.append_message("s1", role, text, timestamp=ts)
+
+
+_STALE_ROWS = [("user", "start", 1000), ("assistant", "verification requested", 1001),
+               ("user", CONFIRMATION, 1002), ("assistant", "ack", 1003)]
+
+
+def test_session_save_after_resume_writes_stored_text_without_row_timestamps(tmp_path, monkeypatch):
+    db = SessionDB(tmp_path / "state.db")
+    _stored(db, _STALE_ROWS)
+    try:
+        session = _resume_session(db, "restore", monkeypatch)
+        _first_request_wire(session, monkeypatch)
+        session.update(profile_home=tmp_path, agent=SimpleNamespace(model="fake"))
+        monkeypatch.setattr(server, "_sess", lambda *_: (session, None))
+        monkeypatch.setattr(server, "_session_uses_compute_host", lambda _: False)
+        rpc = server.handle_request({"id": "r", "method": "session.save", "params": {"session_id": "live"}})
+        saved = json.loads(open(rpc["result"]["file"], encoding="utf-8").read())["messages"]
+        assert sum("timestamp" in m for m in saved[:4]) == 0
+        assert _users(saved)[:2] == ["start", CONFIRMATION]
+        assert SENTINEL not in json.dumps(saved)
+    finally:
+        db.close()
+
+
+def test_in_memory_display_fallback_after_resume_shows_stored_text(tmp_path, monkeypatch):
+    db = SessionDB(tmp_path / "state.db")
+    _stored(db, _STALE_ROWS)
+    try:
+        session = _resume_session(db, "restore", monkeypatch)
+        _first_request_wire(session, monkeypatch)
+        shown = server._history_to_messages(server._live_visible_history({"session_key": "s1"}, None,
+                                                                         session["history"][:4]))
+        assert CONFIRMATION in json.dumps(shown) and SENTINEL not in json.dumps(shown)
+        assert not any("timestamp" in m for m in session["history"][:4])
+    finally:
+        db.close()
+
+
+def test_editing_a_later_turn_after_resume_archives_only_the_cut_rows(tmp_path, monkeypatch):
+    db = SessionDB(tmp_path / "state.db")
+    _stored(db, _STALE_ROWS + [("user", "target later turn", 1004), ("assistant", "target reply", 1005)])
+    try:
+        session = _resume_session(db, "restore", monkeypatch)
+        before = db.get_messages("s1", include_inactive=True)
+        err, _rebind = server._truncate_history_for_submit(
+            "req", "live", session, {"truncate_before_row_id": before[4]["id"], "confirm_truncate": True}, None)
+        assert err is None, err
+        after = db.get_messages("s1", include_inactive=True)
+        snap = lambda rows: [(m["id"], m["content"], m["active"]) for m in rows]  # noqa: E731
+        # Rows 1-4 untouched (same ids, text, active); only the cut turn is archived; nothing new written.
+        assert snap(after[:4]) == snap(before[:4])
+        assert [m["active"] for m in after[4:]] == [0, 0] and len(after) == len(before)
+        assert SENTINEL not in json.dumps([m["content"] for m in after])
+    finally:
+        db.close()
