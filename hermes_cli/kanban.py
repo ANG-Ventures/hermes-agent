@@ -4724,6 +4724,8 @@ def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
     if action == "set":
         orch = (args.orchestrator or "").strip()
         # Any id of this session's own home is "this session" (t_043d310e, Prism 0044d30d059e).
+        # Read it fresh: a lineage cached before a rotation misses the new id (Prism 6693304bd9e9).
+        kb.clear_home_ids_cache()
         if not orch or len(orch.split()) != 1 or orch == sid or orch in kb.home_ids(sid):
             return _err("kanban session-orchestrator set: expected one orchestrator session id "
                         "other than this session", 2)

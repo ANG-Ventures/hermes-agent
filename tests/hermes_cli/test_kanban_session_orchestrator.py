@@ -393,3 +393,27 @@ def test_reader_skips_an_invalid_file_and_keeps_looking_through_the_lineage(kanb
     _set(a, "two tokens")
     _set(b, ORCH_SID)
     assert kb.session_orchestrator(a) == ORCH_SID
+
+
+def test_set_reads_a_fresh_lineage_not_a_cached_one(kanban_home, capsys):
+    # Prism P1 6693304bd9e9: a lineage cached before the session rotated must not let
+    # `set <its new descendant>` overwrite a valid setting with a self-pointing one.
+    from hermes_state import SessionDB
+
+    a, b, key = "20261208_000000_aaaa", "20261208_000001_bbbb", "agent:main:discord:group:k"
+    db = SessionDB()
+    try:
+        db.create_session(a, "discord", session_key=key)
+    finally:
+        db.close()
+    kb.clear_home_ids_cache()
+    assert kb.home_ids(a) == frozenset({a})  # cached before the rotation
+    db = SessionDB()
+    try:
+        db.create_session(b, "discord", session_key=key, parent_session_id=a)
+    finally:
+        db.close()
+    _set(a, ORCH_SID)
+    rc, out = _cli(f"session-orchestrator set {b} --session {a}", capsys)
+    assert rc == 2, out
+    assert kb.session_orchestrator(a) == ORCH_SID
