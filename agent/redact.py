@@ -1359,6 +1359,14 @@ def _json_has_bare_ssn(value) -> bool:
     return False
 
 
+def _is_ssn_value(v) -> bool:
+    """A value the SSN-key rule masks, whatever its JSON type: a nine-digit number, or a string of nine digits
+    with or without the 3-2-4 dashes (Prism 3dd9d9f53ba3)."""
+    if isinstance(v, _JsonNumberLiteral):
+        return re.fullmatch(r"\d{9}", v.literal) is not None
+    return isinstance(v, str) and re.fullmatch(r"\d{9}|\d{3}-\d{2}-\d{4}", v.strip()) is not None
+
+
 def _json_walk_redact(value, leaf, field_mask, ssn_on: bool):
     if isinstance(value, str):
         return leaf(value)
@@ -1375,10 +1383,10 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool):
                 n += 1
             new_k = f"{new_k}#{n}"
         masked = field_mask(k, v) if field_mask and isinstance(v, str) else None
-        if masked is not None:
-            out[new_k] = masked
-        elif ssn_on and isinstance(v, _JsonNumberLiteral) and _SSN_KEY_RE.search(k) and re.fullmatch(r"\d{9}", v.literal):
+        if ssn_on and _SSN_KEY_RE.search(k) and _is_ssn_value(v):
             out[new_k] = "*********"
+        elif masked is not None:
+            out[new_k] = masked
         else:
             out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on)
     return out
@@ -1400,6 +1408,7 @@ def _json_layout(doc, body: str) -> dict:
 
 
 def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
+    """Masked beats parseable: the rebuild may never return less masked than the pattern pass (``out``)."""
     if not isinstance(raw, str) or not isinstance(out, str):
         return out
     body = raw.strip()
@@ -1409,13 +1418,16 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
         low = raw.lower()
         if "ssn" not in low and "social" not in low:  # unchanged and no SSN label: nothing to check
             return out
+    # Parse what the exact-value scrub left, never the raw input: a registered value spanning JSON syntax makes
+    # that text unparseable, and then the pattern output stands, parseable or not (Prism 21ae4e934ebc).
+    body = redact_registered_vault_values(body)
     try:
         doc = json.loads(body, object_pairs_hook=_json_dup_keys_hook,
                          parse_float=_JsonNumberLiteral, parse_int=_JsonNumberLiteral)
     except (ValueError, RecursionError):
         return out  # not JSON: no structure to preserve
-    ssn_on = _json_has_bare_ssn(doc) and _ssn_otp_enabled()
-    if not ssn_on:
+    ssn_on = _ssn_otp_enabled()
+    if not (ssn_on and _json_has_bare_ssn(doc)):
         if out == raw:
             return out
         try:
@@ -1426,7 +1438,10 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
     redacted = _json_walk_redact(doc, leaf, field_mask, ssn_on)
     lead = raw[:len(raw) - len(raw.lstrip())]
     tail = raw[len(raw.rstrip()):]
-    return lead + _json_dumps_literals(redacted, ensure_ascii=False, **_json_layout(doc, body)) + tail
+    rebuilt = lead + _json_dumps_literals(redacted, ensure_ascii=False, **_json_layout(doc, body)) + tail
+    if redact_registered_vault_values(rebuilt) != rebuilt:  # a registered value is back: discard the rebuild
+        return out
+    return rebuilt
 
 
 def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = False,

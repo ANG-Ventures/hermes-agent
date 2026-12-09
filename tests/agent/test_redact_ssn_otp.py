@@ -207,8 +207,11 @@ _PROPERTY_DOCS = [
     ({"msg": f'Open "otpauth://totp/Example?secret={SEED}"'}, SEED),
     ({"uris": [f"otpauth://totp/A?secret={SEED}", "otpauth://totp/B?issuer=B"]}, SEED),
     ({"stdout": "SECRET=JBSW Y3DP EHPK 3PXP", "id": 1}, "Y3DP"),
+    ({"stdout": "mfa.SECRET=JBSW Y3DP EHPK 3PXP", "id": 1}, "Y3DP"),
     ({"stdout": f"Setup key: {SEED}", "id": 2}, SEED),
     ({"list": [f"secret={SEED}"]}, SEED),
+    ({"ssn": 111223333, "dependent": {"ssn": "123456789"}}, "123456789"),
+    ({"ssn": 111223333, "dependents": [{"ssn": "123-45-6789"}]}, "123-45-6789"),
 ]
 
 
@@ -222,6 +225,48 @@ def test_redacted_json_parses_and_holds_no_secret(doc, secret, indent):
         parsed = json.loads(out)
         if isinstance(doc, dict) and "id" in doc:
             assert parsed["id"] == doc["id"], out
+
+
+_DIFF_SECRETS = ("123456789", "111223333", "123-45-6789", SEED, "JBSW", "Y3DP", "EHPK", "3PXP")
+
+
+@pytest.mark.parametrize("indent", [None, 2, 4])
+@pytest.mark.parametrize("doc, secret", _PROPERTY_DOCS)
+def test_guard_never_unmasks_what_the_patterns_masked(doc, secret, indent, monkeypatch):
+    # Masked beats parseable: a secret the pattern-only output masked stays masked in the guard's output.
+    import json
+    raw = json.dumps(doc, indent=indent)
+    guarded = (redact_sensitive_text(raw), redact_terminal_output(raw, "cat report.json"),
+               redact_terminal_output(raw, "printenv PAYLOAD"))
+    monkeypatch.setattr(redact, "_json_structural_guard", lambda raw, out, *a: out)
+    plain = (redact_sensitive_text(raw), redact_terminal_output(raw, "cat report.json"),
+             redact_terminal_output(raw, "printenv PAYLOAD"))
+    for p, g in zip(plain, guarded):
+        for s in _DIFF_SECRETS:
+            if s in raw and s not in p:
+                assert s not in g, (s, p, g)
+
+
+def test_rebuild_never_restores_a_registered_vault_value():
+    # Prism 21ae4e934ebc: a registered value spanning JSON syntax; the rebuild must not undo the scrub.
+    redact.register_vault_redaction_value('{"kind":"demo"}')
+    try:
+        for raw in ('{"payload":{"kind":"demo"}}', '{"payload":{"kind":"demo"},"ssn":123456789}'):
+            out = redact_sensitive_text(raw, force=True)
+            assert '{"kind":"demo"}' not in out, out
+            assert '"demo"' not in out, out
+    finally:
+        redact.clear_vault_redaction_values()
+
+
+def test_numeric_ssn_does_not_unmask_quoted_ssn_elsewhere():
+    # Prism 3dd9d9f53ba3.
+    import json
+    for nested in ('"987654321"', '"987-65-4321"'):
+        out = redact_sensitive_text('{"ssn":123456789,"dependent":{"ssn":%s}}' % nested, force=True)
+        assert json.loads(out) == {"ssn": "*********", "dependent": {"ssn": "*********"}}, out
+    raw = '{"ssn":null,"id":\n  123456789}'
+    assert redact_terminal_output(raw, "cat report.json") == raw
 
 
 def test_large_json_without_secret_is_unchanged_and_cheap():
