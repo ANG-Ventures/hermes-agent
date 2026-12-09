@@ -832,8 +832,10 @@ def _redact_cell_spill(path: str, clean) -> str:
     """Rewrite the cell-side spill through *clean*; return its path, or "" (file dropped) on failure."""
     try:
         from tools.spill_safety import write_text_exclusive
+        from agent.redact_cards import mask_tool_result_content
         text = Path(path).read_text(encoding="utf-8", errors="replace")
-        write_text_exclusive(Path(path), clean(text), private=True, overwrite=True, errors="replace")
+        write_text_exclusive(Path(path), mask_tool_result_content(clean(text)),
+                             private=True, overwrite=True, errors="replace")
         return path
     except Exception:  # noqa: BLE001
         logger.debug("cell spill redaction failed; dropping spill handle", exc_info=True)

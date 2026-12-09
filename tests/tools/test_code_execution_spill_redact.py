@@ -13,6 +13,7 @@ from tools import code_execution_tool
 from tools.code_execution_tool import _clean_output
 
 _SECRET = "sk-" + "a" * 40
+_CARD = "4532" + "0151" + "1283" + "0366"  # Luhn-valid, not a published sample number
 _TEXT = "x" * 30000 + "\nAPI_KEY=" + _SECRET + "\n" + "x" * 30000
 
 
@@ -46,11 +47,14 @@ def test_spill_without_secret_is_byte_identical():
 
 
 def test_secret_straddling_the_spill_cap_is_redacted(monkeypatch):
+    """A PEM key cut by the spill cap is still masked in the capped file."""
     monkeypatch.setattr(code_execution_tool, "MAX_SPILLED_STDOUT_BYTES", 60_000)
-    text = "x" * 59_970 + "\nAPI_KEY=" + _SECRET + "\n" + "x" * 1000  # cap cuts the key after 21 chars
+    body_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "Q" * 12
+    pem = ("-----BEGIN PRIVATE KEY-----\n" + (body_line + "\n") * 8 + "-----END PRIVATE KEY-----\n")
+    text = "x" * 59_800 + "\n" + pem + "x" * 1000  # the cap falls inside the key body
     _, meta = _clean_output(text)
     body = _spill(meta)
-    assert "sk-aa" not in body and "spill capped at 60,000 bytes" in body
+    assert "MIIEvQIBADAN" not in body and "spill capped at 60,000 bytes" in body
 
 
 @pytest.fixture
@@ -71,3 +75,9 @@ def test_session_kernel_spill_is_redacted(_local_kernel):
     with open(path, encoding="utf-8") as f:
         body = f.read()
     assert "x" * 1000 in body and "sk-aaaa" not in body
+
+
+def test_card_number_in_omitted_middle_is_masked_in_spill():
+    """The inline result gets the card mask at transcript entry; read_file of the spill is exempt from it."""
+    _, meta = _clean_output("x" * 30000 + "\nvisa " + _CARD + "\n" + "x" * 30000)
+    assert _CARD not in _spill(meta)
