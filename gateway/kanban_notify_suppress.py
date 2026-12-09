@@ -382,8 +382,9 @@ def parse_approve(body: str) -> Optional[dict]:
 
 
 def latest_approve(conn: sqlite3.Connection, task_id: str, before_ts: Optional[int] = None) -> Optional[dict]:
-    """Newest ``review_coverage`` APPROVE on the card: ``{"by": <operator label>, "ts": <epoch>}``.
-    ``by`` is the record's ``reviewer`` field, else the comment author."""
+    """Newest ``review_coverage`` APPROVE on the card: ``{"by", "author", "ts"}``.
+    ``by`` is the record's ``reviewer`` field, else the comment author; ``author``
+    is the stored comment author (who wrote it, not who it names)."""
     rows = conn.execute(
         "SELECT author, body, created_at FROM task_comments WHERE task_id = ? "
         "AND body LIKE '%review_coverage%' ORDER BY id DESC LIMIT 20", (task_id,),
@@ -394,7 +395,7 @@ def latest_approve(conn: sqlite3.Connection, task_id: str, before_ts: Optional[i
         rec = parse_approve(str(body or ""))
         if rec is None:
             continue
-        return {"by": _s(rec.get("reviewer")) or _s(author), "ts": int(ts)}
+        return {"by": _s(rec.get("reviewer")) or _s(author), "author": _s(author), "ts": int(ts)}
     return None
 
 
@@ -466,12 +467,14 @@ def is_redundant(event: Any, card: Optional[dict], subscription: Optional[dict],
     if ident and is_closer(ident, cfg.closers):
         # A trusted closer acting on a card the receiver OWNS (its home session
         # is one of the receiver's sessions) is redundant only when the
-        # receiving operator APPROVED the card: the lander also merges on a
-        # derived approval the operator never gave (t_42330664, t_b82f8f40
-        # 2026-12-08: owner never woken, learned of the merge hours later), so
-        # with no operator approve the notice is delivered. No window on an
-        # owned card. The APPROVE-in-window test below gates closers on cards
-        # the receiver does NOT own.
+        # receiving operator ITSELF approved the card. On t_42330664 and
+        # t_b82f8f40 (2026-12-08) a review fork (reviewer boomerang) approved
+        # and landed; the root session was never told. So the approve must name
+        # the operator AND be written by an operator profile (an argus-authored
+        # stamp naming apollo is not the operator's; Prism 0dcff031beed);
+        # otherwise the notice is delivered. No window on an owned card. The
+        # APPROVE-in-window test below gates closers on cards the receiver does
+        # NOT own.
         #
         # The shortcut has no window, so it trusts ONLY a STAMPED
         # ``actor_profile`` that is EXACTLY a configured closer: never the
@@ -485,7 +488,8 @@ def is_redundant(event: Any, card: Optional[dict], subscription: Optional[dict],
         )
         approve = card.get("latest_approve") or None
         if owned and actor_profile.lower() in {_s(c).lower() for c in cfg.closers}:
-            if approve and same_operator(approve.get("by"), operator):
+            if (approve and same_operator(approve.get("by"), operator)
+                    and same_operator(approve.get("author"), operator)):
                 return True, "closer-on-owned-card"
             return False, "closer-on-owned-card-unapproved"
         if not approve or not same_operator(approve.get("by"), operator):

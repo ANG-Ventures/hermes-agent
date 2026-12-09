@@ -139,6 +139,6 @@ def test_latest_approve_reads_newest_approve_before_event(fx, tmp_path):
                      ("t_dbb4cdd9", c["author"], c["body"], c["created_at"]))
     conn.commit()
     got = ns.latest_approve(conn, "t_dbb4cdd9")
-    assert got == {"by": "apollo", "ts": 1791762296}
+    assert got == {"by": "apollo", "author": "default", "ts": 1791762296}
     # before the APPROVE only CHANGES_REQUESTED records exist -> None
     assert ns.latest_approve(conn, "t_dbb4cdd9", before_ts=1791762000) is None

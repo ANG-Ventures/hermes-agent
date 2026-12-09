@@ -10,13 +10,15 @@ no review_coverage APPROVE (the PR landed under the lander before the attended r
 closer-without-operator-approve -> delivered. That fix made a trusted closer on an OWNED card
 suppress with no APPROVE at all.
 
-t_54facc25 (2026-12-08, t_42330664 / t_b82f8f40): the lander also merges on a derived approval
-the operator never gave, and the owner was never woken. The owned-card shortcut now needs an
-APPROVE by the receiving operator (no window); without one the close is delivered as
-``closer-on-owned-card-unapproved``.
+t_54facc25 (2026-12-08, t_42330664 / t_b82f8f40): a review fork (reviewer boomerang) approved
+and landed; the root session was never told. The owned-card shortcut now needs an APPROVE that
+names the receiving operator AND was written by an operator profile (no window); without one
+the close is delivered as ``closer-on-owned-card-unapproved``.
 """
 from __future__ import annotations
 
+import json
+import sqlite3
 from types import SimpleNamespace
 
 from gateway import kanban_notify_suppress as ns
@@ -60,7 +62,7 @@ def test_unstamped_merge_pass_close_of_owned_card_is_redundant():
     receiver owns the card -- but only once the closer is recognisable. Unstamped + unowned
     stays delivered (fail open), which is why the stamp is the mechanism."""
     cfg = ns.parse_config({})
-    approve = {"by": "apollo", "ts": 1791837897 - 5 * 60}
+    approve = {"by": "apollo", "author": "apollo", "ts": 1791837897 - 5 * 60}
     owned = {"session_id": HOME_SID, "operator_profile": "default", "latest_approve": approve}
     stamped = _ev(actor_profile="kanban-review-merge-pass")
     assert ns.is_redundant(stamped, owned, {"session_ids": {HOME_SID}}, cfg) == (True, "closer-on-owned-card")
@@ -74,7 +76,7 @@ def test_trusted_closer_on_owned_card_with_operator_approve_is_redundant():
     ev = _ev(id=1, task_id="t_fb95da9b", created_at=1791839400, actor_profile="review-card closer",
              payload={"summary": "Apollo merge pass (review-card closer, board default): vh#3852 landed"})
     card = {"session_id": HOME_SID, "operator_profile": "default",
-            "latest_approve": {"by": "apollo", "ts": 1791839400 - 3 * 86400}}
+            "latest_approve": {"by": "apollo", "author": "default", "ts": 1791839400 - 3 * 86400}}
     # owner-wake shape: the receiver's own session ids
     assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (True, "closer-on-owned-card")
     # notifier shape: the subscription is the home chat
@@ -108,7 +110,7 @@ def test_owned_card_shortcut_requires_a_stamped_exact_closer():
     prefix = _ev(id=5, task_id="t_fb95da9b", created_at=1791839400, actor_profile="merge-pass follow-up", payload={})
     assert ns.is_redundant(prefix, owned, sub, cfg) == (False, "closer-without-operator-approve")
     exact = _ev(id=6, task_id="t_fb95da9b", created_at=1791839400, actor_profile="Merge-Pass", payload={})
-    owned["latest_approve"] = {"by": "default", "ts": 1791839400 - 60}
+    owned["latest_approve"] = {"by": "default", "author": "default", "ts": 1791839400 - 60}
     assert ns.is_redundant(exact, owned, sub, cfg) == (True, "closer-on-owned-card")
 
 
@@ -127,7 +129,7 @@ def _owned_merge_close():
 
 
 def test_stamped_closer_on_owned_card_without_approve_wakes_owner():
-    """t_54facc25: derived-approval merge, no operator approve -> delivered, both receiver shapes."""
+    """t_54facc25: no approve at all -> delivered, both receiver shapes."""
     cfg = ns.parse_config({})
     ev, card = _owned_merge_close()
     assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (False, "closer-on-owned-card-unapproved")
@@ -145,5 +147,44 @@ def test_stamped_closer_on_owned_card_approved_by_other_operator_wakes_owner():
 def test_stamped_closer_on_owned_card_approved_by_receiving_operator_is_redundant():
     cfg = ns.parse_config({})
     ev, card = _owned_merge_close()
-    card["latest_approve"] = {"by": "human:apollo", "ts": 1796786280 - 60}
+    card["latest_approve"] = {"by": "human:apollo", "author": "apollo", "ts": 1796786280 - 60}
+    assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (True, "closer-on-owned-card")
+
+
+# t_b82f8f40's stored APPROVE (author ``default``, written by this session's review fork),
+# copied from the card so a change to latest_approve (e.g. preferring the author over the
+# claimed reviewer) cannot silently turn this case back into a suppression.
+FORK_APPROVE = ("apollo manual: APPROVE @ 0123456789abcdef0123456789abcdef01234567 review_coverage: "
+                + json.dumps({"verdict": "APPROVE", "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                              "reviewer": "boomerang", "by": "boomerang/operator", "findings": 0}))
+# tests/hermes_cli/test_kanban_close_on_guard.py STAMP: names apollo; argus may post it.
+APOLLO_STAMP = "review_coverage: " + json.dumps({"verdict": "APPROVE", "head_sha": "0" * 40, "reviewer": "apollo",
+                                                 "by": "apollo/operator", "findings": 0})
+
+
+def _card_with_comment(author, body, ts=1796786280 - 60):
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, "
+                 "body TEXT, created_at INTEGER)")
+    conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+                 ("t_b82f8f40", author, body, ts))
+    return ns.card_context(conn, "t_b82f8f40", HOME_SID, "default", 1796786280)
+
+
+def test_review_fork_approve_on_owned_card_wakes_owner():
+    """The real t_b82f8f40 shape: reviewer boomerang, author default -> delivered."""
+    cfg = ns.parse_config({})
+    ev, _ = _owned_merge_close()
+    card = _card_with_comment("default", FORK_APPROVE)
+    assert card["latest_approve"]["by"] == "boomerang"
+    assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (False, "closer-on-owned-card-unapproved")
+
+
+def test_non_operator_authored_stamp_naming_apollo_wakes_owner():
+    """Prism 0dcff031beed: argus posts a stamp naming apollo -> not the operator's approve."""
+    cfg = ns.parse_config({})
+    ev, _ = _owned_merge_close()
+    card = _card_with_comment("argus", APOLLO_STAMP)
+    assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (False, "closer-on-owned-card-unapproved")
+    card = _card_with_comment("apollo", APOLLO_STAMP)
     assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (True, "closer-on-owned-card")
