@@ -187,6 +187,8 @@ A goal can carry its own interval (`GoalManager.set_checkin_minutes(n)`; `0` = o
 
 After a turn the user did not author (a kanban wake, a page, a worker result), the gateway queues the next continuation only if that turn had a side effect: at least one write-class tool call (a kanban create/comment/complete/block, a file write, a `git commit`/`push`, a `gh` mutation, a cron change, an unknown tool or shell command). A turn whose tool calls were all reads (`kanban_show`, `read_file`, `git status`, `gh pr view`, a `gh api` GET) or that made none (a NO_REPLY) still gets the judge's done/blocked/wait/budget verdicts, but no continuation; the idle check-in above is the next nudge, and the turn does not count against `max_turns`. A message from you always continues, and so does the goal's own continuation or check-in turn (the hold is for wakes and pages, not the loop's heartbeat). A held turn is never the last word: when no idle check-in can follow it (`checkin_minutes` 0 in config or on the goal, or the check-in budget spent), the continuation is queued anyway and the gateway log says `held: read-only turn, no check-in configured`. A turn during which the session was compacted counts as unknown and always continues, because the compacted transcript no longer shows where the turn began. The table lives in `hermes_cli/goal_turn_effects.py::TOOL_EFFECTS`; `goals.nudge_on_read_only_turns: true` restores a continuation after every judged-continue turn.
 
+A continuation the goal queued itself does not queue the next one: the next goal turn comes from your message, a completion event (a delegation batch, a background job, a kanban handback) or the idle check-in, and the gateway log says `goal continuation held for <session> (self_chain)`. When no idle check-in can follow (check-ins off, or the check-in budget spent) the continuation is queued anyway, as above. `goals.self_chain: true` restores the old chaining.
+
 ### Failed turns pause the goal (gateway)
 
 When a gateway turn raises before the agent can answer (for example the model client cannot be built because a provider SDK is missing), the judge never sees the error notice. The goal pauses with reason `turn failed (<ErrorType>); fix the error, then /goal resume` and a `⏸ Goal paused — this turn failed …` notice follows the usual error reply. No synthetic continuation is queued, so a deterministic failure cannot turn into a stream of error messages. The pause is durable: fix the error, then `/goal resume` (or just send a message to retry the turn by hand).
@@ -268,6 +270,8 @@ goals:
   max_incomplete_turns: 3
   # true = queue a continuation even after a read-only / no-tool turn nobody asked for.
   nudge_on_read_only_turns: false
+  # true = a continuation the goal queued itself may queue the next one (old behaviour).
+  self_chain: false
 ```
 
 ### Choosing the judge model

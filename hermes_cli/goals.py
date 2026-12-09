@@ -2192,7 +2192,7 @@ class GoalManager:
         user_spoke: bool = False, nudge_on_read_only_turns: bool = False,
         checkin_minutes: float = DEFAULT_CHECKIN_MINUTES, max_checkins: int = DEFAULT_MAX_IDLE_CHECKINS,
         turn_completed: bool = True, max_incomplete_turns: int = DEFAULT_MAX_INCOMPLETE_TURNS,
-        human_message: bool = False,
+        human_message: bool = False, goal_self_turn: bool = False,
     ) -> Dict[str, Any]:
         """Run gates + judge and update state. Return a decision dict (``status``, ``should_continue``,
         ``continuation_prompt``, ``verdict``, ``reason``, ``message``). Both real user prompts and our
@@ -2369,6 +2369,13 @@ class GoalManager:
                 self._save()
                 return {**_decision("active", False, None, "continue", reason, ""), "held": turn_effect}
             hold_overridden = f"held: {turn_effect}-only turn, no check-in configured"
+        # t_1e82dd00: a continuation the loop queued itself queues no successor; the next goal turn is a
+        # person, a completion event or the idle check-in. Held only while a check-in can follow.
+        if goal_self_turn and not hold_overridden:
+            if self._idle_checkin_can_follow(state.last_turn_at, checkin_minutes, max_checkins):
+                self._save()
+                return {**_decision("active", False, None, "continue", reason, ""), "held": "self_chain"}
+            hold_overridden = "held: goal-started turn, no check-in left"
 
         if made_tool_calls is not None:
             state.toolless_turns = 0 if made_tool_calls else state.toolless_turns + 1

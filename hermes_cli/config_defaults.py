@@ -1681,6 +1681,9 @@ DEFAULT_CONFIG = {
         # chat) and that the user did not author queues no continuation; the idle check-in is the
         # next nudge. True restores a continuation after every judged-continue turn.
         "nudge_on_read_only_turns": False,
+        # Gateway: true lets a continuation the goal queued itself queue the next one (old behaviour).
+        # False: the next goal turn is a message, a completion event or the idle check-in.
+        "self_chain": False,
         # Gateway: once an hour, an ACTIVE goal/loop whose session no routed key holds and that
         # was idle this many days is retired as ``orphaned`` (/goal resume restores). 0 = off.
         "orphan_gc_days": 7,
