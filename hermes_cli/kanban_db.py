@@ -4165,13 +4165,15 @@ def format_origin_line(
             f"{who} · {date}"
         )
     caller = _ambient_session_env("HERMES_SESSION_ID")
-    if not caller or str(session_id).strip() not in home_ids(caller):
+    if (str(session_id).strip() not in home_ids(caller) if caller
+            else not _ambient_session_env("HERMES_SESSION_CHAT_ID")):
         # The ambient chat is the CALLER's, not the home's (t_043d310e, Prism
         # d3a9607b409c): pairing them pages the caller for a card it does not
         # own. Use the home session's own Discord chat, else none (the pager
         # then resolves the home session itself). No ambient caller (a gateway
         # slash create binds only the slash session, Prism 4f7110f039a6) is the
-        # same case: the home's chat is the only chat known to be the card's.
+        # same case when no ambient chat is bound either: the home's chat is then
+        # the only chat known to be the card's.
         home = str(session_id).strip()
         try:
             from gateway.kanban_watchers_home import session_home_target
