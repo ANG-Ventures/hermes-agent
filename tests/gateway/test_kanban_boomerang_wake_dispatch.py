@@ -2584,7 +2584,6 @@ def _clocked(monkeypatch, runner, parent, *, end_at_s):
 def test_busy_parent_waits_50_minutes_then_forks_the_whole_idle_parent(monkeypatch, caplog):
     """t_62570874: a mid-turn parent is never cut: the wake waits for the turn to end and forks the idle
     agent itself (whole history). 50 simulated minutes: exactly one fault line, at 45, warning level."""
-    monkeypatch.setattr(ah, "_PARENT_WAIT", set())
     parent = _busy(_DONE_TURN + _IN_FLIGHT)
     runner = _Runner(running={"k1": parent})
     _clocked(monkeypatch, runner, parent, end_at_s=50 * 60)
@@ -2596,7 +2595,25 @@ def test_busy_parent_waits_50_minutes_then_forks_the_whole_idle_parent(monkeypat
     assert faults[0].getMessage() == f"{ah.PARENT_WAIT_FAULT} task=t_x parent_session=20261020_000000_parent minutes=45"
     waits = [r.getMessage() for r in caplog.records if "parent wait task=" in r.getMessage()]
     assert waits == ["kanban boomerang-wake: parent wait task=t_x outcome=waited-then-idle waited_s=3000"]
-    assert ah._PARENT_WAIT == {"k|t_x|1"}   # run_entry clears it once the child has run
+
+
+def test_cancelled_parent_wait_logs_cancelled(monkeypatch, caplog):
+    """r1 invariant C: a wake task cancelled while it waits says so (was outcome=error)."""
+    runner = _Runner(running={"k1": _busy(_DONE_TURN + _IN_FLIGHT)})
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: ah.BUSY_WAIT)
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+
+    async def go():
+        task = asyncio.ensure_future(ah.resolve_parent(runner, {"home_sid": home.session_id, "task_id": "t_c"}))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level("INFO", logger=ah.logger.name):
+        asyncio.run(go())
+    assert "parent wait task=t_c outcome=cancelled" in caplog.text
 
 
 def test_parent_gone_during_the_wait_takes_mains_no_live_parent_path(monkeypatch, caplog):
@@ -2625,6 +2642,33 @@ def test_unknown_busy_parent_mode_is_the_default_logged_once(monkeypatch, caplog
     with caplog.at_level("WARNING", logger=ah.logger.name):
         assert [ah.busy_parent_mode({"row": "completed"}) for _ in range(3)] == [ah.BUSY_WAIT] * 3
     assert caplog.text.count("busy-parent mode") == 1
+
+
+def test_rows_not_a_mapping_or_a_failed_config_read_is_wait(monkeypatch, caplog, tmp_path):
+    """r1 invariant B: only the two exact strings select a mode. A rows value that is not a mapping, and a
+    config read that failed (a FailedConfigRead fallback carrying old values), both give wait with a warning."""
+    import hermes_cli.config as cfg
+    from hermes_cli.config_read_errors import FailedConfigRead
+
+    monkeypatch.setattr(ah, "_BUSY_MODE_WARNED", set())
+    monkeypatch.setattr(cfg, "load_config_readonly", lambda: {"kanban": {
+        "boomerang_busy_parent": "wait", "boomerang_busy_parent_rows": "instant"}})
+    with caplog.at_level("WARNING", logger=ah.logger.name):
+        assert ah.busy_parent_mode({"row": "completed"}) == ah.BUSY_WAIT
+        monkeypatch.setattr(cfg, "load_config_readonly", lambda: FailedConfigRead(
+            {"kanban": {"boomerang_busy_parent": "instant"}}, error=ValueError("bad yaml")))
+        assert ah.busy_parent_mode({"row": "completed"}) == ah.BUSY_WAIT
+    assert "rows not a mapping (str)" in caplog.text and "unreadable config (ValueError)" in caplog.text
+    # the real loader on a malformed file after a good ``instant`` one (the reader's case)
+    monkeypatch.undo()
+    monkeypatch.setattr(ah, "_BUSY_MODE_WARNED", set())
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    f = cfg.get_config_path()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("kanban:\n  boomerang_busy_parent: instant\n")
+    assert ah.busy_parent_mode({"row": "completed"}) == ah.BUSY_INSTANT
+    f.write_text("kanban: [broken YAML\n")
+    assert ah.busy_parent_mode({"row": "completed"}) == ah.BUSY_WAIT
 
 
 @pytest.mark.parametrize("kanban,row,want", [
@@ -2663,7 +2707,7 @@ def test_parent_wait_stops_on_gateway_shutdown(monkeypatch, how, busy_mode):
     assert len(polls) == 2
 
 
-def test_shutdown_during_parent_wait_leaves_the_claim_open(env):
+def test_shutdown_during_parent_wait_leaves_the_claim_open(env, caplog):
     """r2 #3: on shutdown the wait stops and the claim stays open for the boot reconcile (the same path
     as a child interrupted by the shutdown): no line, no turn, no terminal claim."""
     tid = _card(env)
@@ -2677,10 +2721,14 @@ def test_shutdown_during_parent_wait_leaves_the_claim_open(env):
 
     env["monkeypatch"].setattr(ah, "parent_resolver", stopped)
     env["monkeypatch"].setattr(ah, "run_child", lambda *_a: pytest.fail("no child after a stopped wait"))
-    asyncio.run(_REAL_RUN_ENTRY(runner, entry, ah.BoomerangWakeState()))
+    with caplog.at_level("INFO", logger=ah.logger.name):
+        asyncio.run(_REAL_RUN_ENTRY(runner, entry, ah.BoomerangWakeState()))
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] in ah.OPEN_STATES and not claim["resurfaced"] and claim["interrupted_by_shutdown"]
     assert env["adapter"].sent == [] and env["adapter"].handled == []
+    # r1 invariant C: no child existed, so the line does not say one was interrupted
+    assert "wait for the live parent stopped (no child) by gateway shutdown" in caplog.text
+    assert "child interrupted" not in caplog.text
     runner._draining = False
 
 
@@ -2726,7 +2774,6 @@ def test_waiting_claim_is_left_alone_by_the_reconciler_then_bounded_from_the_end
     parent = _busy(_DONE_TURN + _IN_FLIGHT)
     runner, skey = _live_runner(env, parent, busy=True)
     mp = env["monkeypatch"]
-    mp.setattr(ah, "_PARENT_WAIT", set())
     mp.setattr(ah, "busy_parent_mode", lambda _e: ah.BUSY_WAIT)
     mp.setattr(ah, "_alive", _REAL_ALIVE)
     children, release = [], threading.Event()
@@ -2748,7 +2795,7 @@ def test_waiting_claim_is_left_alone_by_the_reconciler_then_bounded_from_the_end
     async def scenario():
         ah._INFLIGHT[key] = asyncio.ensure_future(_REAL_RUN_ENTRY(runner, entry, st))
         await real_sleep(0.2)
-        assert key in ah._PARENT_WAIT and children == []
+        assert st.get_claim(key)["parent_wait_since"] and children == []   # the wait is on the disk claim
         assert await ah.reconcile(runner) == 0
         assert st.get_claim(key)["state"] == ah.STATE_CLAIMED
         runner._running_agents.clear()
@@ -2759,6 +2806,7 @@ def test_waiting_claim_is_left_alone_by_the_reconciler_then_bounded_from_the_end
             await real_sleep(0.02)
         claim = st.get_claim(key)
         assert claim["state"] == ah.STATE_RUNNING and claim["max_minutes"] > ah.MAX_MINUTES + 179
+        assert claim["parent_wait_since"] is None
         assert await ah.reconcile(runner) == 0   # inside its own MAX_MINUTES
         assert await ah.reconcile(runner, now=time.time() + 50 * 60, cancel_wait_s=5) == 1   # bounded after
         await ah._INFLIGHT[key + "#cancel"]
@@ -2766,7 +2814,93 @@ def test_waiting_claim_is_left_alone_by_the_reconciler_then_bounded_from_the_end
 
     asyncio.run(scenario())
     assert len(children) == 1 and children[0] == (parent, "fork", {})
-    assert ah._PARENT_WAIT == set()
+
+
+def test_wake_killed_at_minute_60_of_a_parent_wait_is_redispatched_once_after_boot(env, caplog):
+    """r1 invariant A (the reader's interleave case): the process dies at minute 60 of a wait, so the claim
+    is 60 min old with max_minutes 45 and ``parent_wait_since`` still set. The boot reconcile redispatches it
+    once, as main does a young interrupted claim; without the field the same claim is lost on age."""
+    tid = _card(env)
+    _worker_close(tid)
+    now = time.time()
+    entry = _claimed_entry(env, tid, state=ah.STATE_CLAIMED, claimed_at=now - 3600, parent_wait_since=now - 3590)
+    _kill(env, entry)
+    with caplog.at_level("INFO", logger=ah.logger.name):
+        assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    state = ah.BoomerangWakeState()
+    old = state.get_claim(entry["key"])
+    assert old["state"] == ah.STATE_TERMINAL and old["outcome"] == "redispatched_after_restart"
+    [new] = env["dispatched"][1:]
+    assert new["key"] == f"{entry['key']}#restart1" and state.get_claim(new["key"])["state"] == ah.STATE_CLAIMED
+    assert [s for s in env["adapter"].sent if "boomerang-wake lost" in s] == []
+    _kill(env, new)
+    assert asyncio.run(ah.reconcile(env["runner"])) == 1   # the young successor: no second redispatch
+    assert len(env["dispatched"]) == 2
+
+
+def test_waited_child_budget_is_fixed_once_when_the_wait_ends(env, caplog):
+    """r1 invariant A: a 10-minute wait, then a 40-minute child, then a shutdown: max_minutes stays the
+    value written when the wait ended (45 + 10); the shutdown write does not re-credit the child's time."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    key, st = entry["key"], ah.BoomerangWakeState()
+    entry = st.update_claim(key, claimed_at=time.time() - 10 * 60)
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    runner, skey = _live_runner(env, parent, busy=True)
+    mp = env["monkeypatch"]
+    mp.setattr(ah, "busy_parent_mode", lambda _e: ah.BUSY_WAIT)
+    real_sleep, at_start = asyncio.sleep, []
+
+    async def fast(_s):
+        runner._running_agents.clear()
+        runner._agent_cache[skey] = (parent, 0)   # the turn ends
+        await real_sleep(0)
+
+    mp.setattr(ah.asyncio, "sleep", fast)
+
+    def child(p, goal, mode):
+        at_start.append(st.get_claim(key)["max_minutes"])
+        mp.setattr(ah, "_time", SimpleNamespace(time=lambda: time.time() + 40 * 60, monotonic=time.monotonic))
+        runner._draining = True
+        return "interrupted", "gateway restart"
+
+    mp.setattr(ah, "run_child", child)
+    with caplog.at_level("INFO", logger=ah.logger.name):
+        asyncio.run(_REAL_RUN_ENTRY(runner, entry, st))
+    runner._draining = False
+    claim = st.get_claim(key)
+    assert 54.9 < at_start[0] < 55.2 and claim["max_minutes"] == at_start[0]
+    assert claim["interrupted_by_shutdown"] and claim["parent_wait_since"] is None
+    assert "child interrupted by gateway shutdown" in caplog.text
+
+
+def test_shutdown_during_a_real_parent_wait_keeps_the_wait_on_the_claim(env, caplog):
+    """r1 invariants A + C: shutdown mid-wait leaves the claim open with ``parent_wait_since`` set (the
+    next boot redispatches it), no child, and the lines say the wait stopped, not that a child did."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    key, st = entry["key"], ah.BoomerangWakeState()
+    runner, _ = _live_runner(env, _busy(_DONE_TURN + _IN_FLIGHT), busy=True)
+    mp = env["monkeypatch"]
+    mp.setattr(ah, "busy_parent_mode", lambda _e: ah.BUSY_WAIT)
+    mp.setattr(ah, "run_child", lambda *_a: pytest.fail("no child before the turn ends"))
+    real_sleep = asyncio.sleep
+
+    async def stop(_s):
+        runner._draining = True
+        await real_sleep(0)
+
+    mp.setattr(ah.asyncio, "sleep", stop)
+    with caplog.at_level("INFO", logger=ah.logger.name):
+        asyncio.run(_REAL_RUN_ENTRY(runner, entry, st))
+    runner._draining = False
+    claim = st.get_claim(key)
+    assert claim["state"] in ah.OPEN_STATES and claim["interrupted_by_shutdown"] and claim["parent_wait_since"]
+    assert claim["max_minutes"] == ah.MAX_MINUTES
+    assert f"parent wait task={tid} outcome=shutdown" in caplog.text
+    assert "(no child)" in caplog.text and "child interrupted" not in caplog.text
 
 
 def test_idle_parent_wake_is_mains_path(env, caplog):

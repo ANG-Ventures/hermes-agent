@@ -733,8 +733,6 @@ _VERDICT_RE = re.compile(
 # claim key -> asyncio.Task of the running child. A restart empties it: that is how the
 # reconciler knows a claimed child is dead.
 _INFLIGHT: dict = {}
-#: t_62570874: claim keys whose wake is waiting for its live parent's turn to end (no budget runs yet).
-_PARENT_WAIT: set = set()
 
 
 def stop_file_path() -> Path:
@@ -3018,12 +3016,17 @@ def busy_parent_mode(entry: dict) -> str:
     try:
         from hermes_cli.config import load_config_readonly
 
-        kanban = (load_config_readonly() or {}).get("kanban") or {}
+        from hermes_cli.config_read_errors import FailedConfigRead
+
+        cfg = load_config_readonly()
+        if isinstance(cfg, FailedConfigRead):   # a fallback (last-known-good) never selects a mode
+            raise cfg.read_error
+        kanban = (cfg or {}).get("kanban") or {}
         value, rows = kanban.get("boomerang_busy_parent", BUSY_WAIT), kanban.get("boomerang_busy_parent_rows")
         if isinstance(rows, dict) and entry.get("row") in rows:
             value = rows[entry.get("row")]
         elif rows is not None and not isinstance(rows, dict):
-            value = rows
+            value = f"rows not a mapping ({type(rows).__name__})"
     except Exception as exc:
         value = f"unreadable config ({type(exc).__name__})"
     if value in (BUSY_WAIT, BUSY_INSTANT):
@@ -3034,10 +3037,19 @@ def busy_parent_mode(entry: dict) -> str:
     return BUSY_WAIT
 
 
+#: the claim state the running wake writes ``parent_wait_since`` to (set per wake task by _run_entry_scoped)
+_WAKE_STATE: "contextvars.ContextVar[Any]" = contextvars.ContextVar("boomerang_wake_state", default=None)
+
+
 async def _wait_for_turn_end(runner: Any, entry: dict, home: Any, fault_s: float = PARENT_WAIT_FAULT_S) -> Any:
     """``wait`` mode: the idle live agent once its turn has ended, or None when no live agent is left (the
     caller then takes main's no-live-parent path). Never times out: at ``fault_s`` one PARENT_WAIT_FAULT
-    warning; a shutdown raises ParentWaitStopped. A wake that waited logs one line with its outcome."""
+    warning; a shutdown raises ParentWaitStopped. A wake that waited logs one line with its outcome.
+    The wait lives on the disk claim: ``parent_wait_since`` is set when it starts (the reconciler and the
+    restart check never expire such a claim by age) and cleared when it ends, in the same write that fixes
+    the child's budget once: ``max_minutes`` = MAX_MINUTES counted from the end of the wait. A shutdown
+    leaves the field set, so the next boot redispatches the wake as a young interrupted claim."""
+    state = _WAKE_STATE.get() or BoomerangWakeState()
     waited, faulted, outcome = None, False, "error"
     try:
         while True:
@@ -3050,14 +3062,21 @@ async def _wait_for_turn_end(runner: Any, entry: dict, home: Any, fault_s: float
                 return agent
             if waited is None:
                 waited = _time.monotonic()
-                _PARENT_WAIT.add(entry.get("key"))
+                await asyncio.to_thread(state.update_claim, entry.get("key"), parent_wait_since=_time.time())
             elif not faulted and _time.monotonic() - waited >= fault_s:
                 faulted = True
                 logger.warning("%s task=%s parent_session=%s minutes=%.0f", PARENT_WAIT_FAULT, entry.get("task_id"),
                                getattr(home, "session_id", None), (_time.monotonic() - waited) / 60)
             await asyncio.sleep(1.0)
+    except asyncio.CancelledError:
+        outcome = "shutdown" if _gateway_stopping(runner) else "cancelled"   # loop teardown keeps the wait
+        raise
     finally:
         if waited is not None:
+            if outcome != "shutdown":
+                await asyncio.to_thread(
+                    state.update_claim, entry.get("key"), unless_state=(STATE_CANCELLED, STATE_TERMINAL),
+                    parent_wait_since=None, max_minutes=MAX_MINUTES + max(0.0, _time.time() - _claimed_at(entry)) / 60)
             logger.info("kanban boomerang-wake: parent wait task=%s outcome=%s waited_s=%.0f",
                         entry.get("task_id"), outcome, _time.monotonic() - waited)
 
@@ -3356,10 +3375,7 @@ async def run_entry(runner: Any, entry: dict, state: BoomerangWakeState) -> None
         if home is None:
             raise RuntimeError("home session not live here")
         async with runner._async_profile_scope_for_source(home.origin):
-            try:
-                await _run_entry_scoped(runner, entry, state)
-            finally:
-                _PARENT_WAIT.discard(entry.get("key"))
+            await _run_entry_scoped(runner, entry, state)
     except Exception as exc:
         live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
         if live.get("state") not in (STATE_CANCELLED, STATE_TERMINAL):
@@ -3445,14 +3461,6 @@ class _FallBackGate:
         return not (live and live.get("state") in (STATE_CANCELLED, STATE_TERMINAL))
 
 
-def _waited_budget(key: str, entry: dict) -> dict:
-    """t_62570874: a wake that waited for its parent's turn gets its own MAX_MINUTES from the end of the wait
-    (the reconciler and the restart check count ``max_minutes`` from ``claimed_at``)."""
-    if key not in _PARENT_WAIT:
-        return {}
-    return {"max_minutes": MAX_MINUTES + max(0.0, _time.time() - _claimed_at(entry)) / 60.0}
-
-
 async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState) -> None:
     """The dispatched task: parent → child → verdict executor → one origin line."""
     key = entry["key"]
@@ -3464,9 +3472,10 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     route, extra = None, {}
     from tools.delegate_tool_fork import LiveParentForkRefused
 
+    _WAKE_STATE.set(state)   # this wake's own task context (t_62570874: the parent-wait claim field)
+    no_child = False
     try:
         parent, mode = await parent_resolver(runner, entry)
-        extra.update(_waited_budget(key, entry))
         route = await asyncio.to_thread(_wake_route, entry, parent, getattr(runner, "_provider_routing", None))
         if route and route.get("unusable"):   # t_54bbaca0: the parent runs it; the home is told why
             extra["wake_model_fallback"] = route.pop("unusable")
@@ -3507,7 +3516,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                                    entry.get("task_id"), _first_line(final, 200), entry.get("delegation_id"))
                     status, final = await _run_child_watched(runner, entry, state, parent, mode)
     except ParentWaitStopped as exc:
-        status, final = "interrupted", str(exc)   # _gateway_stopping holds: the claim is left open below
+        status, final, no_child = "interrupted", str(exc), True   # _gateway_stopping holds: the claim is left open below
     except LiveParentForkRefused as exc:
         status, final = _NO_FORK, exc.reason   # t_f53b9671: no child; the original wake goes to the parent
     except Exception as exc:
@@ -3530,9 +3539,11 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     if status == "interrupted" and _gateway_stopping(runner):
         # The shutdown cut the child (t_abf5cae7): leave the claim OPEN so the next boot's
         # reconcile takes _restart_redispatch_or_lost (one retry, one INFO line), as for a kill.
-        await asyncio.to_thread(state.update_claim, key, interrupted_by_shutdown=True, **_waited_budget(key, live))
-        logger.info("kanban boomerang-wake: %s child interrupted by gateway shutdown; claim left open for "
-                    "the next boot delegation=%s", live["task_id"], live.get("delegation_id"))
+        await asyncio.to_thread(state.update_claim, key, interrupted_by_shutdown=True)
+        logger.info("kanban boomerang-wake: %s %s by gateway shutdown; claim left open for "
+                    "the next boot delegation=%s", live["task_id"],
+                    "wait for the live parent stopped (no child)" if no_child else "child interrupted",
+                    live.get("delegation_id"))
         return
     if status != "completed":
         if status == "refused":
@@ -3921,7 +3932,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
                         entry.get("task_id"), key, successor)
             continue
         if _alive(key):
-            if st == STATE_CANCELLED or (st == STATE_CLAIMED and key in _PARENT_WAIT):
+            if st == STATE_CANCELLED or (st == STATE_CLAIMED and entry.get("parent_wait_since")):
                 continue   # a cancel is already in flight, or the wake still waits for its parent's turn to end
             budget = float(entry.get("max_minutes") or MAX_MINUTES) * 60
             if now - float(entry.get("claimed_at") or now) <= budget:
@@ -4068,8 +4079,9 @@ def _restart_refusal(entry: dict, state: BoomerangWakeState, now: float) -> Opti
     from gateway.kanban_wake_disposition import MAX_AUTO_RETRIES
 
     budget = float(entry.get("max_minutes") or MAX_MINUTES) * 60
-    if entry.get("state") == STATE_CANCELLED or now - float(entry.get("claimed_at") or 0) > budget:
-        return "budget expired"
+    if entry.get("state") == STATE_CANCELLED or (
+            now - float(entry.get("claimed_at") or 0) > budget and not entry.get("parent_wait_since")):
+        return "budget expired"   # t_62570874: a claim still waiting for its parent's turn has no budget running
     if state.restart_spent(entry["task_id"]) >= MAX_AUTO_RETRIES:
         return "retry spent"
     if not entry.get("status") or card_snapshot(entry.get("board"), entry["task_id"])["status"] != entry["status"]:
