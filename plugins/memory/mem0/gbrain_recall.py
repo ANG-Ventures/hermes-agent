@@ -14,8 +14,8 @@ Design:
   `file` carries the gbrain page slug (the brain's stable identifier — resolvable
   via `rail.sh graph <slug>` / the `get_page` op); `docid` is "gbrain:<page_id>".
 
-OAuth: client credentials are read from a 600-mode env file (default
-~/gbrain/.gbrain/rail-client.env — GBRAIN_RAIL_CLIENT_ID / _SECRET). The bearer is
+OAuth: client credentials are read from a 600-mode env file (`creds_path`, required —
+GBRAIN_RAIL_CLIENT_ID / _SECRET). The bearer is
 cached at module level (process-wide, thread-safe) and refreshed <120s from expiry,
 so steady-state turns pay ZERO auth round-trips (one mint per process per ~hour).
 """
@@ -30,8 +30,13 @@ import os
 import socket
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urlparse
+
+try:
+    from .config_schema import MissingConfigKey, require  # noqa: F401  (MissingConfigKey re-exported)
+except ImportError:  # loaded as a top-level module (tests)
+    from config_schema import MissingConfigKey, require  # type: ignore  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +49,8 @@ GBRAIN_DEFAULTS: Dict[str, Any] = {
     # only `enabled` turns BOTH lanes on in one move.
     "prefetch_enabled": True,
     "search_enabled": True,
-    "url": "http://127.0.0.1:8199",           # warm serve base (launchd ai.gbrain.serve)
-    "creds_path": "~/gbrain/.gbrain/rail-client.env",
+    # `url` (the warm serve base) and `creds_path` (the rail client env file) have NO default:
+    # they name this host's own brain. endpoint() raises MissingConfigKey when one is unset.
     # Whole-operation wall-clock deadline (token mint, when needed, included).
     # gbrain `search` measured warm p50 1.14s / p95 1.58s (2026-07-08) — 4.0s
     # leaves headroom for a cold token mint.
@@ -81,14 +86,22 @@ _mint_locks: Dict[Any, threading.Lock] = {}  # per-key mint serialization (stamp
 
 
 def load_gbrain_config(raw: Optional[dict]) -> Dict[str, Any]:
-    """Merge a `mem0_gbrain` sub-block over the defaults. Missing block -> defaults
-    (enabled False)."""
+    """Merge a `mem0_gbrain` sub-block over the defaults (plus the required endpoint keys,
+    which have no default). Missing block -> defaults (enabled False)."""
     cfg = dict(GBRAIN_DEFAULTS)
     if isinstance(raw, dict):
         for k, v in raw.items():
-            if k in cfg and v is not None:
+            if (k in cfg or k in _ENDPOINT_KEYS) and v is not None:
                 cfg[k] = v
     return cfg
+
+
+def endpoint(cfg: Dict[str, Any]) -> Tuple[str, str]:
+    """(url, creds_path) from a loaded config, or MissingConfigKey naming the unset key."""
+    return require(cfg, "mem0_gbrain", "url"), require(cfg, "mem0_gbrain", "creds_path")
+
+
+_ENDPOINT_KEYS = ("url", "creds_path")
 
 
 def _read_client_creds(creds_path: str) -> Optional[Dict[str, str]]:
@@ -309,8 +322,7 @@ def join_blocks(mem0_block: str, docs_block: str) -> str:
 
 
 def gbrain_search(query: str, *, limit: int, min_score: float, deadline_s: float,
-                  url: str = "http://127.0.0.1:8199",
-                  creds_path: str = "~/gbrain/.gbrain/rail-client.env",
+                  url: str, creds_path: str,
                   ) -> List[Dict[str, Any]]:
     """Hard-cancellable `search` op against the warm gbrain serve. ANY failure -> [].
 

@@ -1729,13 +1729,20 @@ class Mem0MemoryProvider(MemoryProvider):
             return []
         cfg = self._gbrain_cfg
         try:
+            url, creds_path = gbrain_recall.endpoint(cfg)
+        except gbrain_recall.MissingConfigKey as e:  # no default endpoint: leg stays off
+            if not getattr(self, "_gbrain_missing_key_logged", False):
+                self._gbrain_missing_key_logged = True
+                logger.error("gbrain document leg off: %s", e)
+            return []
+        try:
             return gbrain_recall.gbrain_search(
                 query,
                 limit=int(limit),
                 min_score=float(cfg.get("min_score", 0.5)),
                 deadline_s=float(deadline_s),
-                url=str(cfg.get("url") or "http://127.0.0.1:8199"),
-                creds_path=str(cfg.get("creds_path") or "~/gbrain/.gbrain/rail-client.env"),
+                url=url,
+                creds_path=creds_path,
             )
         except Exception as e:  # belt-and-suspenders; gbrain_search already swallows
             logger.debug("gbrain prefetch leg failed: %s", e)

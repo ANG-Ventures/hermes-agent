@@ -105,6 +105,34 @@ BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
 }
 BLOCKS["gbrain"] = BLOCKS["mem0_gbrain"]
 
+# Sub-keys an ENABLED block must set. They name a host's own endpoints, paths and secret refs, so
+# the plugin ships no default for them (a default would point a clone at another fleet's relay,
+# brain or vault). A missing one is a MissingConfigKey where the feature is used; the feature then
+# stays off, exactly as when its block is disabled.
+REQUIRED: Dict[str, Tuple[str, ...]] = {
+    "mem0_capture_router": ("primary_url", "fallback_url", "primary_secret_ref",
+                            "fallback_secret_ref", "brain_inbox_dir"),
+    "mem0_gbrain": ("url", "creds_path"),
+}
+REQUIRED["gbrain"] = REQUIRED["mem0_gbrain"]
+
+
+class MissingConfigKey(ValueError):
+    """A required mem0.json sub-key is not set. ``key`` is the dotted name (``block.sub``)."""
+
+    def __init__(self, block: str, key: str):
+        self.key = f"{block}.{key}"
+        super().__init__(f"mem0.json: {self.key} is not set (required when {block} is enabled; "
+                         f"it has no default)")
+
+
+def require(block_cfg: Any, block: str, key: str) -> str:
+    """The value of a REQUIRED sub-key, or raise MissingConfigKey naming it. None/blank = unset."""
+    v = block_cfg.get(key) if isinstance(block_cfg, dict) else None
+    if v is None or not str(v).strip():
+        raise MissingConfigKey(block, key)
+    return str(v)
+
 RETIRED = {"mem0_qmd", "qmd", "qmd_total_deadline_s"}
 CAPTURE_VALUES = {"auto", "on", "true", "1", "off", "manual", "false", "0"}
 RERANK_VALUES = {"off", "builtin"}
@@ -152,6 +180,18 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
                 elif sv is not None and not _type_ok(sv, BLOCKS[k][sk]):
                     out.append(("error", f"{k}.{sk}",
                                 f"wrong type {type(sv).__name__}, want {_tname(BLOCKS[k][sk])}"))
+    for block, keys in REQUIRED.items():
+        b = cfg.get(block)
+        if block == "gbrain" and "mem0_gbrain" in cfg:
+            continue  # the plugin reads `gbrain` only when `mem0_gbrain` is absent
+        # the plugin's own enable tests: the router checks plain truthiness, gbrain _truthy
+        on = isinstance(b, dict) and (bool(b.get("enabled")) if block == "mem0_capture_router"
+                                      else _truthy(b.get("enabled", False)))
+        for sk in keys if on else ():
+            try:
+                require(b, block, sk)
+            except MissingConfigKey as e:
+                out.append(("error", e.key, "required when the block is enabled: no default"))
     host = str(cfg.get("host") or "").strip()
     if host:
         if not host.startswith(("http://", "https://")):

@@ -313,9 +313,72 @@ def test_schema_covers_every_key_the_shipped_example_config_uses():
                "prefetch_relevance_floor": {"enabled": True, "min_content_tokens": 1, "min_cosine": 0.1},
                "prefetch_rerank_gate": {"enabled": True, "min_rerank": 0.0, "min_rerank_specific": -0.75,
                                         "specific_min_content_tokens": 3},
-               "prefetch_rerank_gap": {"enabled": False, "max_gap": 6.0}, "mem0_gbrain": {"enabled": True},
+               "prefetch_rerank_gap": {"enabled": False, "max_gap": 6.0},
+               "mem0_gbrain": {"enabled": True, "total_deadline_s": 4.0, **_FIVE["mem0_gbrain"]},
                "mem0_capture_router": {"enabled": True, "staging_mode": False, "model": "m",
                                        "fallback_model": "f", "primary_secret_ref": "op://a",
-                                       "fallback_secret_ref": "op://b"},
+                                       "fallback_secret_ref": "op://b",
+                                       **_FIVE["mem0_capture_router"]},
                "rerank": "builtin", "rerank_deadline_ms": 8647.17}
     assert config_schema.validate(example) == []
+
+
+# The five keys the live Studio mem0.json relied on as code defaults before they were removed
+# (t_14e4c827). The live file must carry them; its two blocks already set the secret refs.
+_FIVE = {
+    "mem0_capture_router": {"primary_url": "http://127.0.0.1:18812/v1/chat/completions",
+                            "fallback_url": "http://127.0.0.1:18813/v1/chat/completions",
+                            "brain_inbox_dir": "~/gbrain/brain/inbox"},
+    "mem0_gbrain": {"url": "http://127.0.0.1:8199", "creds_path": "~/gbrain/.gbrain/rail-client.env"},
+}
+
+
+def _live_shaped():
+    """Key shape of the live Studio mem0.json on 2026-12-08 (names read, placeholder values).
+    The user id comes from the profile .env there (MEM0_USER_ID), as _errors() passes."""
+    return {"admin_api_key": "k", "ca_bundle": "/c", "host": "https://mem0.ace", "pin_user_id": True,
+            "capture": "auto", "retrieval_kill_since": 0, "capture_provenance": True,
+            "destructive_tools_enabled": True, "graph": {"ssh_host": "local", "container": "c"},
+            "prefetch_join_timeout_s": 3.0, "rerank": "builtin", "rerank_deadline_ms": 8000,
+            "retrieval_kill": {"rerank": False},
+            "prefetch_relevance_floor": {"enabled": True, "min_content_tokens": 1, "min_cosine": 0.1},
+            "prefetch_rerank_gate": {"enabled": True, "min_rerank": 0.0},
+            "prefetch_rerank_gap": {"enabled": False, "max_gap": 6.0},
+            "mem0_history_hint": {"enabled": True},
+            "mem0_capture_router": {"enabled": True, "fallback_model": "f", "model": "m",
+                                    "primary_secret_ref": "op://a", "fallback_secret_ref": "op://b",
+                                    "staging_mode": True},
+            "mem0_gbrain": {"enabled": True, "total_deadline_s": 4.0}}
+
+
+def _errors(cfg):
+    return [(lvl, k) for lvl, k, _ in config_schema.validate(cfg, env_keys={"MEM0_USER_ID"})
+            if lvl == "error"]
+
+
+def test_live_file_plus_the_five_keys_validates():
+    cfg = _live_shaped()
+    for block, keys in _FIVE.items():
+        cfg[block].update(keys)
+    assert _errors(cfg) == []
+
+
+@pytest.mark.parametrize("block,key", [(b, k) for b, ks in _FIVE.items() for k in ks])
+def test_live_file_missing_one_key_reports_it_by_name(block, key):
+    cfg = _live_shaped()
+    for b, keys in _FIVE.items():
+        cfg[b].update(keys)
+    del cfg[block][key]
+    assert _errors(cfg) == [("error", f"{block}.{key}")]
+
+
+def test_live_file_today_without_the_five_reports_exactly_them():
+    errs = sorted(k for _, k in _errors(_live_shaped()))
+    assert errs == sorted(f"{b}.{k}" for b, ks in _FIVE.items() for k in ks)
+
+
+def test_disabled_blocks_need_no_endpoint_keys():
+    cfg = _live_shaped()
+    cfg["mem0_capture_router"]["enabled"] = False
+    cfg["mem0_gbrain"]["enabled"] = False
+    assert _errors(cfg) == []

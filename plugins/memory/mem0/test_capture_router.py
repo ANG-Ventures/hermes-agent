@@ -25,6 +25,14 @@ from capture_queue import CaptureQueue, idem_key
 from capture_drain import CaptureDrainWorker
 import capture_scrub as scrub
 
+# The bridge endpoints/refs have no default (config_schema.REQUIRED); tests pass loopback values.
+BX = dict(primary_url="http://127.0.0.1:18812/v1/chat/completions",
+          fallback_url="http://127.0.0.1:18813/v1/chat/completions",
+          primary_secret_ref="op://test/codex-bridge/secret",
+          fallback_secret_ref="op://test/gemini-bridge/secret")
+# the keys an enabled mem0_capture_router block must carry (config_schema.REQUIRED)
+RK = dict(BX, brain_inbox_dir="/nonexistent/brain-inbox")
+
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -65,7 +73,7 @@ class FakeHTTP:
 
 
 def make_router(tmp_path, http, *, staging_mode=True, **kw):
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "fake-secret")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "fake-secret")
     return CaptureRouter(
         extractor=ext,
         prefs_prompt="preference|ops_state dedicated extraction prompt",
@@ -205,7 +213,7 @@ def test_confidence_floor_filters_low_confidence(tmp_path):
 
 def test_extractor_uses_codex_primary():
     http = FakeHTTP(prefs_cands=[{"content": "x", "class": "preference"}])
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     out = ext.extract("preference|ops_state prompt", "u", "a")
     assert out["provider"] == "codex-bridge"
     assert "18812" in http.calls[-1]
@@ -214,7 +222,7 @@ def test_extractor_uses_codex_primary():
 
 def test_extractor_falls_back_to_gemini_on_primary_error():
     http = FakeHTTP(prefs_cands=[{"content": "x", "class": "preference"}], fail_primary=True)
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     out = ext.extract("preference|ops_state prompt", "u", "a")
     assert out["provider"] == "gemini-bridge"
     assert out["primary_error"]
@@ -232,7 +240,7 @@ def test_fallback_leg_sends_claim_headers_primary_does_not():
         seen.append((url, dict(headers)))
         return base(url, body, headers, timeout)
 
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     out = ext.extract("preference|ops_state prompt", "u", "a")
     assert out["provider"] == "gemini-bridge"
     primary = [h for u, h in seen if "18812" in u]
@@ -257,7 +265,7 @@ def test_primary_leg_sends_fleet_caller_claim_for_the_turn_profile(monkeypatch):
         seen.append((url, dict(headers)))
         return base(url, body, headers, timeout)
 
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     ext.extract("preference|ops_state prompt", "u", "a", profile="coder/x y")
     primary = [h for u, h in seen if "18812" in u]
     fallback = [h for u, h in seen if "18813" in u]
@@ -310,7 +318,7 @@ def test_fallback_headers_use_turn_profile_not_drain_thread_context(tmp_path, mo
 
 def test_extractor_soft_error_when_both_fail():
     http = FakeHTTP(fail_all=True)
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     out = ext.extract("world prompt", "u", "a")
     assert out["provider"] == "none"
     assert out["candidates"] == [] and out["error"]
@@ -337,7 +345,7 @@ def test_build_router_none_when_flag_absent_or_off():
 
 def test_build_router_constructs_when_enabled(tmp_path):
     cfg = {"mem0_capture_router": {"enabled": True, "staging_dir": str(tmp_path / "s"),
-                                   "staging_mode": True}}
+                                   "staging_mode": True, **RK}}
     # will try to load prompt assets from the plugin dir; that's fine — assets ship with the plugin.
     r = build_router_from_config(cfg)
     assert isinstance(r, CaptureRouter)
@@ -350,7 +358,7 @@ def test_build_router_fallback_model_never_inherits_primary_id(tmp_path):
     'gpt-…'"), so the fallback leg was structurally dead. The default must be a gemini-bridge
     id; an explicit config pin still wins."""
     cfg = {"mem0_capture_router": {"enabled": True, "staging_dir": str(tmp_path / "s"),
-                                   "staging_mode": True}}
+                                   "staging_mode": True, **RK}}
     ex = build_router_from_config(cfg)._extractor
     assert ex._model != ex._fallback_model
     assert ex._fallback_model.startswith("gemini")
@@ -366,6 +374,7 @@ def test_build_router_wires_bridge_knobs(tmp_path):
         "fallback_url": "http://10.0.0.10:2222/v1/chat/completions",
         "primary_secret_ref": "op://V/p/secret",
         "fallback_secret_ref": "op://V/f/secret",
+        "brain_inbox_dir": str(tmp_path / "inbox"),
     }}
     r = build_router_from_config(cfg)
     ex = r._extractor
@@ -375,13 +384,21 @@ def test_build_router_wires_bridge_knobs(tmp_path):
     assert ex._fallback_ref == "op://V/f/secret"
 
 
-def test_default_fallback_is_studio_loopback_bridge(tmp_path):
-    """The gemini fallback defaults to the host's own bridge on loopback, never ACE-AI's
-    192.168.1.216:18813 (retired in provider-relay V3 Phase P step S2, t_a081836e)."""
-    cfg = {"mem0_capture_router": {"enabled": True, "staging_dir": str(tmp_path / "s")}}
-    ex = build_router_from_config(cfg)._extractor
-    assert ex._fallback_url == "http://127.0.0.1:18813/v1/chat/completions"
-    assert BridgeExtractor()._fallback_url == ex._fallback_url
+@pytest.mark.parametrize("missing", sorted(RK))
+def test_enabled_router_missing_a_key_is_off_and_names_it(tmp_path, caplog, missing):
+    """No relay/vault/inbox defaults: an enabled block missing one required key builds no router
+    (capture stays off, nothing raises) and logs ONE error naming that key."""
+    cfg = {"mem0_capture_router": {"enabled": True, "staging_dir": str(tmp_path / "s"), **RK}}
+    del cfg["mem0_capture_router"][missing]
+    with caplog.at_level("ERROR", logger="capture_router"):
+        assert build_router_from_config(cfg) is None
+    errs = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errs) == 1 and f"mem0_capture_router.{missing} is not set" in errs[0], errs
+
+
+def test_bridge_extractor_has_no_endpoint_defaults():
+    with pytest.raises(TypeError):
+        BridgeExtractor()  # type: ignore[call-arg]
 
 
 def test_secret_cache_ttl_and_single_mint():
@@ -394,7 +411,7 @@ def test_secret_cache_ttl_and_single_mint():
         mints.append(ref)
         return f"tok-{len(mints)}"
 
-    ex = BridgeExtractor(auth_fn=fake_auth)
+    ex = BridgeExtractor(**BX, auth_fn=fake_auth)
     # concurrent first use -> exactly one mint
     out = []
     threads = [_t.Thread(target=lambda: out.append(ex._secret("op://x"))) for _ in range(8)]
@@ -434,7 +451,7 @@ def test_auth_shaped_error_refreshes_secret_and_retries():
         return json.dumps({"choices": [{"message": {"content": inner}}], "usage": {}})
 
     import time as _time
-    ex = BridgeExtractor(auth_fn=fake_auth, http_fn=fake_http)
+    ex = BridgeExtractor(**BX, auth_fn=fake_auth, http_fn=fake_http)
     # rotation case: the primary token was read (and cached) longer ago than the retry window
     mints.append(ex._primary_ref)
     ex._secret_cache[ex._primary_ref] = ("tok-1", _time.time() - ex._secret_retry_s - 1)
@@ -460,7 +477,7 @@ def test_n_captures_against_a_rejecting_bridge_read_each_secret_once(readable):
     def always_401(url, body, headers, timeout):
         raise _ue.HTTPError(url, 401, "unauthorized", None, None)
 
-    ex = BridgeExtractor(auth_fn=fake_auth, http_fn=always_401)
+    ex = BridgeExtractor(**BX, auth_fn=fake_auth, http_fn=always_401)
     results = [ex.extract("sys", "u", "a") for _ in range(10)]
     assert all(r["provider"] == "none" and "401" in r["error"] for r in results)
     per_ref = {ref: reads.count(ref) for ref in set(reads)}
@@ -622,7 +639,7 @@ def _primary_calls(http):
 
 def test_primary_429_opens_gate_and_later_passes_skip_primary(_fresh_cooldowns, caplog):
     http = _Cooldown429HTTP(prefs_cands=[{"content": "x", "class": "preference", "confidence": 0.9}])
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     caplog.set_level("DEBUG", logger=cr.logger.name)
     r1 = ext.extract("preference|ops_state p", "u", "a")
     assert r1["provider"] == "gemini-bridge" and _primary_calls(http) == 1
@@ -639,14 +656,14 @@ def test_primary_429_opens_gate_and_later_passes_skip_primary(_fresh_cooldowns, 
 
 def test_gate_is_shared_across_extractor_instances(_fresh_cooldowns):
     http = _Cooldown429HTTP()
-    BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s").extract("p", "u", "a")
-    BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s").extract("p", "u", "a")
+    BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s").extract("p", "u", "a")
+    BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s").extract("p", "u", "a")
     assert _primary_calls(http) == 1
 
 
 def test_primary_is_retried_after_cooldown_lifts(_fresh_cooldowns, monkeypatch):
     http = _Cooldown429HTTP(body_reset=30)
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     t = [1_000_000.0]
     monkeypatch.setattr(cr.time, "time", lambda: t[0])
     assert ext.extract("p", "u", "a")["provider"] == "gemini-bridge"
@@ -663,7 +680,7 @@ def test_primary_is_retried_after_cooldown_lifts(_fresh_cooldowns, monkeypatch):
 
 def test_non_429_primary_errors_do_not_open_the_gate(_fresh_cooldowns):
     http = FakeHTTP(fail_primary=True)
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     ext.extract("p", "u", "a")
     ext.extract("p", "u", "a")
     assert _primary_calls(http) == 2
@@ -678,7 +695,7 @@ def test_429_without_reset_seconds_uses_retry_after_then_default(_fresh_cooldown
                                                                  headers, raw_body, expected):
     monkeypatch.setattr(cr.time, "time", lambda: 5_000.0)
     http = _Cooldown429HTTP(headers=headers, raw_body=raw_body)
-    ext = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s")
+    ext = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s")
     ext.extract("p", "u", "a")
     assert cr.primary_cooldown_remaining(ext._primary_url) == pytest.approx(expected)
 
@@ -738,7 +755,7 @@ def test_twenty_captures_on_fresh_routers_read_each_secret_once(op_env):
     """Every mem0 provider builds its own router, so 20 captures can run on 20 extractors.
     They must cost at most one 1Password read per ref per TTL, not one per extractor."""
     _root, log = op_env
-    cfg = {"mem0_capture_router": {"enabled": True,
+    cfg = {"mem0_capture_router": {**RK, "enabled": True,
                                    "primary_secret_ref": "op://V/p/secret",
                                    "fallback_secret_ref": "op://V/f/secret"}}
     for _ in range(20):

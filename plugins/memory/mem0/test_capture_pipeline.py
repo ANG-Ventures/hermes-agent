@@ -11,6 +11,12 @@ import capture_pipeline as cp
 import capture_scrub as scrub
 from capture_queue import idem_key
 
+# The bridge endpoints/refs have no default (config_schema.REQUIRED); tests pass loopback values.
+BX = dict(primary_url="http://127.0.0.1:18812/v1/chat/completions",
+          fallback_url="http://127.0.0.1:18813/v1/chat/completions",
+          primary_secret_ref="op://test/codex-bridge/secret",
+          fallback_secret_ref="op://test/gemini-bridge/secret")
+
 
 class FakeStore:
     def __init__(self):
@@ -133,7 +139,7 @@ def test_enqueue_stamps_profile_for_drain_thread_fallback_claims(tmp_path, monke
         return '{"choices": [{"message": {"content": "{\\"candidates\\": []}"}}]}'
 
     router = CaptureRouter(
-        extractor=BridgeExtractor(http_fn=http, auth_fn=lambda ref: "s"),
+        extractor=BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "s"),
         prefs_prompt="p", world_prompt="w",
         staging_dir=str(tmp_path / "staged"), brain_inbox_dir=str(tmp_path / "inbox"))
     store = FakeStore()

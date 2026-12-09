@@ -23,7 +23,10 @@ When ON, the router runs ADDITIVELY on top of the unchanged mem0 write path:
 STAGING (the Phase 2.5 gate): while `staging_mode` is true (default), world/event facts are written to
 ~/.hermes/state/capture-router-staged/<date>/<turn_id>.md — NOT to mem0, NOT to the brain repo/inbox.
 Flipping `staging_mode` false (a config flip, not a code change) redirects those same writes to the
-gbrain capture inbox (~/gbrain/brain/inbox) which the nightly sync ingests. Go-live is a knob, not a diff.
+gbrain capture inbox (`brain_inbox_dir`) which the nightly sync ingests. Go-live is a knob, not a diff.
+
+The bridge URLs, their secret refs and `brain_inbox_dir` have NO default (config_schema.REQUIRED):
+an enabled block missing one logs a MissingConfigKey naming it and the router stays off.
 
 The benchmark (benchmark-report.md) chose Arm B: two dedicated passes beat one merged prompt on the
 world domain (+16 F1). Its wiring notes: run the two passes CONCURRENTLY, and dedup the world pass
@@ -46,6 +49,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+try:
+    from .config_schema import MissingConfigKey, require
+except ImportError:  # loaded as a top-level module (tests / live_e2e harness)
+    from config_schema import MissingConfigKey, require  # type: ignore
+
 logger = logging.getLogger(__name__)
 
 # The four capture classes plus the "nothing worth capturing" sentinel.
@@ -54,7 +62,6 @@ WORLD_CLASSES = ("world_entity", "event")
 ALL_CLASSES = PREFS_CLASSES + WORLD_CLASSES + ("none",)
 
 _DEFAULT_STAGING_DIR = "~/.hermes/state/capture-router-staged"
-_DEFAULT_BRAIN_INBOX = "~/gbrain/brain/inbox"
 
 # Prompt assets live alongside the plugin (copied from the benchmark harness so the live wiring does
 # not depend on a path under ~/.hermes/plans, which is not shipped with the plugin).
@@ -294,12 +301,12 @@ class BridgeExtractor:
     def __init__(
         self,
         *,
-        primary_url: str = "http://127.0.0.1:18812/v1/chat/completions",
-        fallback_url: str = "http://127.0.0.1:18813/v1/chat/completions",
+        primary_url: str,
+        fallback_url: str,
+        primary_secret_ref: str,
+        fallback_secret_ref: str,
         model: str = "gpt-6-astra",
         fallback_model: Optional[str] = None,
-        primary_secret_ref: str = "op://p5fyqekdzsdp7rmdk3n4kjecse/codex-bridge/secret",
-        fallback_secret_ref: str = "op://p5fyqekdzsdp7rmdk3n4kjecse/gemini-bridge/secret",
         timeout_s: float = 180.0,
         http_fn: Optional[Callable[[str, bytes, Dict[str, str], float], str]] = None,
         auth_fn: Optional[Callable[[str], str]] = None,
@@ -572,7 +579,8 @@ def build_experience_lane(router_cfg: Dict[str, Any], home: Optional[str] = None
             home=home,
         )
         clash = lane.overlaps(os.path.expanduser(str(router_cfg.get("staging_dir", _DEFAULT_STAGING_DIR))),
-                              os.path.expanduser(str(router_cfg.get("brain_inbox_dir", _DEFAULT_BRAIN_INBOX))))
+                              os.path.expanduser(require(router_cfg, "mem0_capture_router",
+                                                         "brain_inbox_dir")))
         if clash:
             logger.warning("capture-router: experience lane refused (lane off): its roots overlap the "
                            "world lane's %s", clash)
@@ -619,17 +627,17 @@ class CaptureRouter:
     def __init__(
         self,
         *,
-        extractor: Optional[BridgeExtractor] = None,
+        extractor: BridgeExtractor,
+        brain_inbox_dir: str,
         prefs_prompt: Optional[str] = None,
         world_prompt: Optional[str] = None,
         staging_dir: str = _DEFAULT_STAGING_DIR,
-        brain_inbox_dir: str = _DEFAULT_BRAIN_INBOX,
         staging_mode: bool = True,
         confidence_floor: float = 0.0,
         now_fn: Optional[Callable[[], datetime]] = None,
         write_fn: Optional[Callable[[str, str], None]] = None,
     ):
-        self._extractor = extractor or BridgeExtractor()
+        self._extractor = extractor
         self._prefs_prompt = prefs_prompt if prefs_prompt is not None else _load_prompt(_PREFS_PROMPT_FILE)
         self._world_prompt = world_prompt if world_prompt is not None else _load_prompt(_WORLD_PROMPT_FILE)
         self._staging_dir = os.path.expanduser(staging_dir)
@@ -905,15 +913,14 @@ def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
     if not isinstance(router_cfg, dict) or not router_cfg.get("enabled"):
         return None
     try:
+        def req(key: str) -> str:
+            return require(router_cfg, "mem0_capture_router", key)
+
         extractor = BridgeExtractor(
-            primary_url=str(router_cfg.get(
-                "primary_url", "http://127.0.0.1:18812/v1/chat/completions")),
-            fallback_url=str(router_cfg.get(
-                "fallback_url", "http://127.0.0.1:18813/v1/chat/completions")),
-            primary_secret_ref=str(router_cfg.get(
-                "primary_secret_ref", "op://p5fyqekdzsdp7rmdk3n4kjecse/codex-bridge/secret")),
-            fallback_secret_ref=str(router_cfg.get(
-                "fallback_secret_ref", "op://p5fyqekdzsdp7rmdk3n4kjecse/gemini-bridge/secret")),
+            primary_url=req("primary_url"),
+            fallback_url=req("fallback_url"),
+            primary_secret_ref=req("primary_secret_ref"),
+            fallback_secret_ref=req("fallback_secret_ref"),
             model=str(router_cfg.get("model", "gpt-6-astra")),
             fallback_model=router_cfg.get("fallback_model") or None,
             timeout_s=float(router_cfg.get("timeout_s", 180.0)),
@@ -921,12 +928,15 @@ def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
         return CaptureRouter(
             extractor=extractor,
             staging_dir=str(router_cfg.get("staging_dir", _DEFAULT_STAGING_DIR)),
-            brain_inbox_dir=str(router_cfg.get("brain_inbox_dir", _DEFAULT_BRAIN_INBOX)),
+            brain_inbox_dir=req("brain_inbox_dir"),
             staging_mode=bool(router_cfg.get("staging_mode", True)),
             confidence_floor=float(router_cfg.get("confidence_floor", 0.0)),
             # No experience lane here: the drain serves every profile on the queue and resolves
             # each row's lane from the queuing home's own config (experience_lane_for_home).
         )
+    except MissingConfigKey as e:
+        logger.error("capture-router disabled: %s", e)
+        return None
     except Exception as e:
         logger.warning("capture-router: build failed (router disabled): %s", e)
         return None
