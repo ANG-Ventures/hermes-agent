@@ -3965,7 +3965,10 @@ def test_derived_approve_next_to_a_rowless_comment_event_still_refuses(env):
 # --- t_018f1a47: the first read forks only for a code PR Prism did not review; every AUTO row has its switch ------
 
 
-def _classed(env, pr, *, files=("gateway/run.py",), prism="skipped"):
+TITLE = "classed handback card"
+
+
+def _classed(env, pr, *, files=("gateway/run.py",), prism="skipped", sub=True, also=None):
     """A green human-review handback on PR ``pr`` whose changed paths are ``files`` and whose Prism state at the head
     is ``prism`` (the at-head --prism-only read, a seam)."""
     from gateway import kanban_prism_answers as pa
@@ -3974,8 +3977,11 @@ def _classed(env, pr, *, files=("gateway/run.py",), prism="skipped"):
     env["monkeypatch"].setattr(ah, "pr_files_fn", lambda repo, n: list(files))
     env["monkeypatch"].setattr(pa, "review_state_fn", lambda repo, n, head, card: seen.append(head) or prism)
     _green(env, pr)
-    tid = _card(env)
-    _sub(tid)
+    tid = _card(env, title=TITLE)
+    if sub:
+        _sub(tid)
+    if also is not None:
+        also(tid)   # more subscriptions, before the handback (a sub starts at the board's newest event)
     _human_handback(tid, pr)
     return tid, seen
 
@@ -3986,13 +3992,23 @@ def _write_config(text: str) -> None:
     (get_hermes_home() / "config.yaml").write_text(text, encoding="utf-8")
 
 
+def _notice_turns(env, tid) -> list:
+    """The admitted turns that carry ``tid``'s plain notice: (chat, session id, has title, has worker summary)."""
+    return [(t.source.chat_id, (t.metadata or {}).get("gateway_session_id"), f'"{TITLE}"' in t.text,
+             f"PR {REPO}#" in t.text and "Worker summary" in t.text)
+            for t in env["adapter"].handled if tid in t.text and ah.MARKER in t.text]
+
+
 @pytest.mark.parametrize("prism", ["reviewed", "reviewing"])
 def test_prism_reviewed_code_pr_handback_makes_no_fork(env, prism):
-    """RED before: every human-review handback forked. Prism read this head: the owner gets the plain wake."""
+    """RED before: every human-review handback forked. Prism read this head: no child, one plain notice (title and
+    worker summary) to the card's home session."""
     tid, seen = _classed(env, 3301, prism=prism)
     turns = _tick(env)
-    assert env["dispatched"] == [] and _claims() == {}
-    assert _turn_kinds(turns) == ["notifier"] and tid in turns[0].text
+    assert env["dispatched"] == []
+    assert [(c["row"], c["action"], c["outcome"], c["resurface_delivered"]) for c in _claims().values()] == [
+        ("own_repo_review_human", "notice", "surfaced", True)]
+    assert len(turns) == 1 and _notice_turns(env, tid) == [(CHAT, env["group"].session_id, True, True)]
     assert seen == ["c" * 40], "the Prism state is read at the PR's live head"
 
 
@@ -4009,8 +4025,8 @@ def test_code_pr_prism_did_not_review_makes_the_fork(env, prism):
                                    ("tests/test_y.py", "CHANGELOG.md")])
 def test_test_only_or_prose_pr_makes_no_fork(env, files):
     tid, seen = _classed(env, 3303, files=files, prism="skipped")
-    turns = _tick(env)
-    assert env["dispatched"] == [] and _turn_kinds(turns) == ["notifier"]
+    _tick(env)
+    assert env["dispatched"] == [] and _notice_turns(env, tid) == [(CHAT, env["group"].session_id, True, True)]
     assert seen == [], "no Prism read for a PR the path class already settles"
 
 
@@ -4028,12 +4044,25 @@ def test_path_class():
     assert ah.path_class(None) == "code" and ah.path_class([]) == "code"
 
 
+@pytest.mark.parametrize("path", ["docs/conf.py", "docs/Makefile", "requirements.txt", "notes/plan.txt",
+                                  "docs/requirements.txt"])
+def test_only_markup_and_images_are_prose(env, path):
+    """r2 change 4, RED at 22e4241aa16f (each read as prose): only .md/.mdx/.rst and image files are prose. With
+    Prism's skip at the head such a PR is code Prism did not review, so the first read forks."""
+    assert ah.path_class([path]) == "code"
+    assert ah.path_class([path, "README.md"]) == "code"
+    tid, seen = _classed(env, 3320, files=(path,), prism="skipped")
+    _tick(env)
+    assert [(e["row"], e["mode"]) for e in env["dispatched"]] == [("own_repo_review_human", "fork")]
+    assert seen == ["c" * 40]
+
+
 def test_parse_at_head_states():
     from gateway import kanban_prism_answers as pa
 
     line = "VERDICT {} {} lands={} r#1 @ abc: {}"
     assert pa.parse_at_head(line.format("CLEAN", "verdict-clean", "yes", "verified COMPLETED review x")) == "reviewed"
-    assert pa.parse_at_head(line.format("NOT-CLEAN", "open-p0p1", "no", "2 open P0/P1")) == "reviewed"
+    assert pa.parse_at_head(line.format("NOT-CLEAN", "open-p0p1", "no", "2 open P0/P1")) is None
     assert pa.parse_at_head(line.format("NOT-CLEAN", "skipped", "no", "skips")) == "skipped"
     assert pa.parse_at_head(line.format("CLEAN", "round-cap", "yes", "3/3 completed")) == "cap"
     assert pa.parse_at_head(line.format("NOT-CLEAN", "no-verdict", "no", "no verified")) == "none"
@@ -4042,6 +4071,44 @@ def test_parse_at_head_states():
     assert pa.parse_at_head(line.format("NOT-CLEAN", "in-flight", "no", "review in flight 3m")) == "reviewing"
     assert pa.parse_at_head(line.format("NOT-CLEAN", "unknown", "no", "store stale")) is None
     assert pa.parse_at_head("") is None
+
+
+HOLD_LINES = [
+    "VERDICT NOT-CLEAN open-p0p1 lands=no r#1 @ abc: PR-wide unresolved actionable findings",
+    "VERDICT NOT-CLEAN open-p0p1 lands=no r#1 @ abc: 3/3 completed; P0=0; 1 P1 residual(s) need accepted-residual",
+    "VERDICT NOT-CLEAN open-p0p1 lands=no r#1 @ abc: PR-wide unresolved P0 or unreadable local history",
+    "VERDICT NOT-CLEAN open-p0p1 lands=no r#1 @ abc: 2 open P0/P1 on the newest review s.json",
+    # a carry is an older head's review, not one of THIS head
+    "VERDICT CLEAN carried lands=yes r#1 @ abc: verified COMPLETED review s.json (identical patch); E=1",
+    "VERDICT CLEAN verdict-clean lands=yes r#1 @ abc: COMPLETED carried_from 0123456789ab; same patch",
+    "VERDICT CLEAN verdict-clean lands=yes r#1 @ abc: verified COMPLETED review s.json, zero open P0/P1 "
+    "(carried_from 0123456789ab: PR-side patch unchanged)",
+    # a clean line that names no review at all
+    "VERDICT CLEAN verdict-clean lands=yes r#1 @ abc: something else",
+]
+
+
+@pytest.mark.parametrize("line", HOLD_LINES)
+def test_a_merge_gate_hold_or_carry_is_unknown_and_forks(env, line):
+    """r2 change 3, RED at 22e4241aa16f (each parsed as reviewed): only an explicit review of THIS head is
+    ``reviewed``; a HOLD line or a carry is unknown, and a code PR whose Prism state is unknown forks."""
+    from gateway import kanban_prism_answers as pa
+
+    assert pa.parse_at_head(line) is None
+    tid, _ = _classed(env, 3321, prism=pa.parse_at_head(line))
+    _tick(env)
+    assert [(e["row"], e["mode"]) for e in env["dispatched"]] == [("own_repo_review_human", "fork")]
+
+
+def test_skipped_by_policy_clean_line_is_skipped_not_reviewed():
+    """r2 change 3: the SKIPPED-BY-POLICY branch (F46's surviving mutant read this line as reviewed)."""
+    from gateway import kanban_prism_answers as pa
+
+    line = ("VERDICT CLEAN verdict-clean lands=yes r#1 @ abc: SKIPPED-BY-POLICY (merit): no review needed; "
+            "verified COMPLETED review s.json, zero open P0/P1")
+    assert pa.parse_at_head(line) == "skipped"
+    assert pa.parse_at_head("VERDICT CLEAN verdict-clean lands=yes r#1 @ abc: verified COMPLETED review s.json, "
+                            "zero open P0/P1") == "reviewed"
 
 
 def _changes_requested(tid) -> None:
@@ -4101,3 +4168,80 @@ def test_owner_wake_candidates_honour_the_row_switch(env, on):
     cands = ah._owner_candidates(None, tid, [item])   # noqa: SLF001
     cands.pop("task", None)
     assert [d.row for d in cands.values()] == (["own_repo_review_red"] if on else [])
+
+
+# --- t_018f1a47 r2: no fork never means nobody hears ------------------------------------------------------------
+
+FOREIGN = "1553876718639390990"
+
+
+def _foreign_sub(tid, mode="notify+wake"):
+    with kb.connect_closing() as conn:
+        kbn.add_notify_sub(conn, task_id=tid, platform="discord", chat_id=FOREIGN, thread_id="",
+                           chat_type="group", user_id=HUMAN, delivery_mode=mode)
+
+
+def _subs(tid) -> list:
+    with kb.connect_closing() as conn:
+        return [s for s in kbn.list_notify_subs(conn) if s["task_id"] == tid]
+
+
+@pytest.mark.parametrize("subs", [("foreign",), ("home", "foreign")])
+def test_no_fork_notice_goes_to_the_card_home_once_whatever_the_subscriptions(env, subs):
+    """r2 change 1, RED at 22e4241aa16f: with only a foreign subscriber the no-fork handback reached that chat and
+    never the card's home. Now one notice, in the home session, one per event id (both subscriptions, both
+    ticks, and the owner-wake path for the same event)."""
+    tid, _ = _classed(env, 3330, prism="reviewed", sub="home" in subs, also=_foreign_sub)
+    _tick(env)
+    _tick(env)
+    assert env["dispatched"] == []
+    assert _notice_turns(env, tid) == [(CHAT, env["group"].session_id, True, True)]
+    assert not [t for t in env["adapter"].handled if t.source.chat_id == FOREIGN]
+    with kb.connect_closing() as conn:
+        ev = [e for e in kb.list_events(conn, tid) if e.kind == "review_requested"][-1]
+    item = {"event_id": ev.id, "kind": ev.kind, "payload": ev.payload, "event_ts": ev.created_at}
+    card = {"board": None, "task_id": tid, "home_sid": env["group"].session_id}
+    assert asyncio.run(ah.owner_wake_filter(env["runner"], card, [item], None, dispatch_on=True)) == []
+    assert len(_notice_turns(env, tid)) == 1
+
+
+def test_no_fork_notice_retries_a_refused_turn_and_keeps_the_subscription(env):
+    """r2 change 1, RED at 22e4241aa16f: a wake-only subscriber whose turns were refused lost the subscription
+    after 12 tries and nobody heard. Now the notice is the claim's pending turn: retried by the drain until the
+    home admits it; the subscription is never woken for it, so it is never dropped."""
+    tid, _ = _classed(env, 3331, prism="reviewed", sub=False, also=lambda t: _foreign_sub(t, mode="wake"))
+    env["adapter"].fail_turns = 2
+    _tick(env)
+    [claim] = _claims().values()
+    assert claim["resurface_delivered"] is False and _notice_turns(env, tid) == []
+    assert [r["parts"] for r in ah.BoomerangWakeState().handbacks().values()] == [["turn"]], "the turn stays owed"
+    for _ in range(3):
+        _tick(env)
+    assert _notice_turns(env, tid) == [(CHAT, env["group"].session_id, True, True)]
+    assert [c["resurface_delivered"] for c in _claims().values()] == [True]
+    assert len(_subs(tid)) == 1 and not env["runner"]._kanban_sub_fail_counts   # noqa: SLF001
+    assert env["dispatched"] == [] and env["adapter"].handled == [t for t in env["adapter"].handled
+                                                                   if t.source.chat_id == CHAT]
+
+
+def test_delivered_notice_answers_the_review_episode_for_the_deadman(env):
+    """r2 change 2, RED at 22e4241aa16f: the plain notice left no answered-episode claim, so the deadman's
+    cycle-0 page forked a review_deadman child for a handback the owner was already told about."""
+    tid, _ = _classed(env, 3332, prism="reviewed")
+    _tick(env)
+    assert len(_notice_turns(env, tid)) == 1
+    with kb.connect_closing() as conn:
+        eid = [x.id for x in kb.list_events(conn, tid) if x.kind == "review_requested"][-1]
+    page = _deadman_event(tid, eid)
+    _tick(env)
+    assert env["dispatched"] == []
+    assert _claims()[ah.claim_key(None, tid, page)]["outcome"] == "episode_answered"
+
+
+def test_notice_mode_names_match():
+    from gateway import kanban_wake_disposition as wd
+
+    assert ah.NOTICE_MODE == wd.MODE_NOTICE
+    d = wd.classify("review_requested", {"own_repo": True, "pr_state": "green", "human_reviewer": True,
+                                         "first_read_fork": False}, None)
+    assert (d.verdict, d.mode, d.row) == (wd.AUTO, wd.MODE_NOTICE, "own_repo_review_human")

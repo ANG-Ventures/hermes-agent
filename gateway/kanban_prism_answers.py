@@ -106,13 +106,16 @@ def _default_open_keys(repo: str, pr: int, head: str, card: str) -> Optional[lis
 open_keys_fn: Callable[..., Optional[list]] = _default_open_keys
 
 
-#: t_018f1a47: ``at-head --prism-only`` kind -> did Prism review this head. ``reviewed`` (a real review, clean or
-#: not), ``reviewing`` (a review of this head is in flight), ``skipped`` (a policy/budget/docs skip record),
-#: ``cap`` (round cap), ``none`` (no verdict, or no record at all). Anything else is unreadable (None).
-_AT_HEAD_STATE = {"verdict-clean": "reviewed", "carried": "reviewed", "open-p0p1": "reviewed",
-                  "skipped": "skipped", "round-cap": "cap", "no-verdict": "none", "in-flight": "reviewing"}
+#: t_018f1a47: ``at-head --prism-only`` kind -> did Prism review this head. ``reviewed`` only for an explicit review
+#: of THIS head (``verdict-clean`` naming a verified COMPLETED review, not a carry and not a skip); ``reviewing`` (a
+#: review of this head is in flight), ``skipped`` (a policy/budget/docs skip record), ``cap`` (round cap), ``none``
+#: (no verdict, or no record at all). r2: a merge-gate HOLD (``open-p0p1``: PR-wide findings, round-cap residuals,
+#: carried keys) is not a review of this head, and neither is a carry: those and anything else read None (unknown,
+#: which forks).
+_AT_HEAD_STATE = {"skipped": "skipped", "round-cap": "cap", "no-verdict": "none", "in-flight": "reviewing"}
 _VERDICT_RE = re.compile(r"^VERDICT (?:CLEAN|NOT-CLEAN) (\S+) lands=(?:yes|no) (.*)$", re.M)
 _NOT_STARTED = "round not started"
+_EXACT_REVIEW = "verified COMPLETED review"
 
 
 def parse_at_head(out: str) -> Optional[str]:
@@ -123,8 +126,12 @@ def parse_at_head(out: str) -> Optional[str]:
     kind, reason = found[-1]
     if kind == "in-flight" and _NOT_STARTED in reason:
         return "none"
-    if kind == "verdict-clean" and "SKIPPED-BY-POLICY" in reason:
-        return "skipped"
+    if kind == "verdict-clean":
+        if "SKIPPED-BY-POLICY" in reason:
+            return "skipped"
+        if _EXACT_REVIEW in reason and "carried_from" not in reason and "carried from" not in reason:
+            return "reviewed"
+        return None
     return _AT_HEAD_STATE.get(kind)
 
 

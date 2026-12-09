@@ -947,7 +947,9 @@ FIRST_READ_FORK_KEY = "boomerang_first_read_fork"
 FIRST_READ_ALWAYS, FIRST_READ_UNREVIEWED = "always", "unreviewed_code"
 #: Prism states at the head that already gave the PR a read (or will: a review of this head is in flight).
 _PRISM_READ_STATES = frozenset({"reviewed", "reviewing"})
-_PROSE_SUFFIXES = (".md", ".mdx", ".rst", ".txt")
+#: t_018f1a47 r2: prose is ONLY markup docs and images. docs/conf.py, a Makefile, requirements.txt and every other
+#: .txt are code (a path under docs/ is not prose by its directory).
+_PROSE_SUFFIXES = (".md", ".mdx", ".rst", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
 
 
 def first_read_fork_mode() -> str:
@@ -990,8 +992,7 @@ def _is_test_path(path: str) -> bool:
 
 
 def _is_prose_path(path: str) -> bool:
-    low = path.lower()
-    return low.endswith(_PROSE_SUFFIXES) or low.split("/")[0] == "docs"
+    return path.lower().endswith(_PROSE_SUFFIXES)
 
 
 def path_class(files: Optional[list]) -> str:
@@ -3566,6 +3567,74 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     await _fail(runner, live, result["reason"], state, text, tried=result.get("action"))
 
 
+#: t_018f1a47: kanban_wake_disposition.MODE_NOTICE. A no-fork human-review handback: no child, one plain notice
+#: (title + worker summary) to the card's home session through the handback queue. Its claim is the surfaced
+#: first-read claim (outcome ``surfaced``; ``resurface_delivered`` flips on the admitted turn), so the review
+#: deadman's cycle-0 page treats the episode as answered once the owner was told.
+NOTICE_MODE = "notice"
+NOTICE_ACTION = "notice"
+NOTICE_SUMMARY_MAX = 3000
+
+
+def _notice_summary(board: Optional[str], task_id: str, event_id: Any) -> str:
+    """The worker's own handback words: the event's run summary (the event payload is a clip), else the event
+    summary, else the card result. Empty when none is readable."""
+    from hermes_cli import kanban_db as kb
+
+    try:
+        conn = _readonly(kb, board)
+        try:
+            row = conn.execute("SELECT payload, run_id FROM task_events WHERE id = ? AND task_id = ?",
+                               (int(event_id), task_id)).fetchone()
+            payload = json.loads(row[0]) if row and row[0] else {}
+            run = _handback_run(kb, conn, row[1] if row else None)
+            task = kb.get_task(conn, task_id)
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.debug("kanban boomerang-wake: notice summary of %s unread (%s)", task_id, exc)
+        return ""
+    for text in (getattr(run, "summary", None) if run else None, (payload or {}).get("summary"),
+                 _field(task, "result") if task is not None else None):
+        if isinstance(text, str) and text.strip():
+            return text.strip()[:NOTICE_SUMMARY_MAX]
+    return ""
+
+
+def notice_text(entry: dict, summary: str) -> str:
+    title = str(entry.get("title") or "").strip()
+    return (f"{MARKER} review handback {entry['task_id']} \"{title}\": no first-read child (Prism read this head, "
+            f"or the PR is tests/prose only). The review is yours.\n\nWorker summary:\n{summary or '(none recorded)'}")
+
+
+async def _dispatch_notice(runner: Any, state: BoomerangWakeState, key: str, *, board: Optional[str], task: Any,
+                           event_id: int, kind: str, event_ts: Any, row: str, wake_text: str,
+                           home_sid: Optional[str], route: dict, path: str) -> bool:
+    """t_018f1a47: claim the event (one notice per event id, whichever wake path sees it first), turn the claim
+    terminal with its pending turn in one state write, then send it to the card's home (the fork's ``resurface``
+    resolution). A refused turn stays pending for the reconcile drain (backoff, 24 h
+    dead-letter), never with the subscription."""
+    task_id = _field(task, "id")
+    now = _time.time()
+    entry = {"key": key, "board": board, "task_id": task_id, "event_id": int(event_id), "kind": kind,
+             "event_ts": event_ts, "row": row, "mode": NOTICE_MODE, "home_sid": home_sid or "",
+             "route": dict(route or {}), "path": path, "title": str(_field(task, "title") or "")[:160],
+             "wake_text": wake_text, "delegation_id": mint_delegation_id(), "state": STATE_CLAIMED,
+             "claimed_at": now, "resurfaced": False}
+    if not await asyncio.to_thread(state.claim, key, entry):
+        logger.info("kanban boomerang-wake: %s already claimed; %s does nothing", key, path)
+        return False
+    summary = await asyncio.to_thread(_notice_summary, board, task_id, event_id)
+    handback = handback_row(entry, {"action": NOTICE_ACTION, "summary": "plain notice, no first-read child"},
+                            turn_text=notice_text(entry, summary))
+    await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="surfaced", action=NOTICE_ACTION,
+                            resurfaced=True, resurface_delivered=False, finished_at=_time.time(), handback=handback)
+    logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s mode=notice path=%s delegation=%s",
+                task_id, row, path, entry["delegation_id"])
+    await deliver_handbacks(runner, state, delegation_id=entry["delegation_id"])
+    return True
+
+
 async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: int, kind: str, event_ts: Any,
                    disposition: Any, wake_text: str, home_sid: Optional[str], route: dict, path: str,
                    state: Optional[BoomerangWakeState] = None, key: Optional[str] = None) -> bool:
@@ -3611,6 +3680,10 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s path=%s deferred: the review "
                     "first-read child of this episode is still running", task_id, disposition.row, path)
         return True
+    if disposition.mode == NOTICE_MODE:
+        return await _dispatch_notice(runner, state, key, board=board, task=task, event_id=event_id, kind=kind,
+                                      event_ts=event_ts, row=disposition.row, wake_text=wake_text,
+                                      home_sid=home_sid, route=route, path=path)
     from gateway.kanban_wake_child_route import card_wake_effort, card_wake_model
 
     snap = await asyncio.to_thread(card_snapshot, board, task_id)

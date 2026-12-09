@@ -30,7 +30,8 @@ its ``trigger``. The payload is the event payload, plus two keys the caller reso
 - ``human_reviewer``: True only when the handback's reviewer (the event's ``reviewer``, else the
   card's assignee) is the human sentinel and the row's stop file is absent (t_efb6f435).
 - ``first_read_fork``: False when that human-review handback's PR class takes no first-read child
-  (t_018f1a47: Prism reviewed it, or it is test-only / prose). Missing/True leaves the row as it was.
+  (t_018f1a47: Prism reviewed it, or it is test-only / prose): the row then takes MODE_NOTICE.
+  Missing/True leaves the row as it was.
 - ``park_return``: True only when the event is the board's ``lifecycle_entry_repair`` re-entry into
   review, its reviewer is the human sentinel and the row's stop file is absent (t_ff6f4be4).
 
@@ -46,6 +47,8 @@ from typing import Any, Callable, NamedTuple, Optional
 AUTO, SURFACE, NONE = "auto", "surface", "none"
 VERDICTS = frozenset({AUTO, SURFACE, NONE})
 MODE_FORK, MODE_SUMMARY = "fork", "summary"
+#: t_018f1a47: an AUTO row that starts no child: the dispatcher queues a plain notice to the card's home.
+MODE_NOTICE = "notice"
 
 # Tags whose authority is Ace's (spend / egress / irreversible effects, USER.md).
 SURFACE_TAGS = frozenset({"irreversible", "spend", "outbound"})
@@ -142,11 +145,16 @@ _TABLE: tuple = (
     # instead of a bare home-session turn (t_efb6f435). The caller sets ``human_reviewer`` (False
     # while the row's stop file is present). A dirty PR keeps its own row below. t_018f1a47: the caller
     # sets ``first_read_fork`` False when the PR class is not "code that Prism did not review" (reviewed,
-    # in review, test-only or prose): the handback then falls to the plain-wake row below.
+    # in review, test-only or prose): the same row then takes MODE_NOTICE, no child, one plain notice
+    # (title + worker summary) to the card's home session through the handback queue (retried, one per event).
     _Row(3, "own_repo_review_human",
          lambda c: _own_review(c) and c.payload.get("human_reviewer") is True
          and c.payload.get("first_read_fork") is not False
          and _pr_state(c) in ("green", "pending", "red"), AUTO, MODE_FORK),
+    _Row(3, "own_repo_review_human",
+         lambda c: _own_review(c) and c.payload.get("human_reviewer") is True
+         and c.payload.get("first_read_fork") is False
+         and _pr_state(c) in ("green", "pending", "red"), AUTO, MODE_NOTICE),
     # Tier 3 — the merge pass owns a green/pending own-repo handback, and a red one without a
     # conflict too: a red check has not held a merge since 2026-11-09, so no child proves the red
     # is main's (Ace 2026-11-14, t_88864f95).
