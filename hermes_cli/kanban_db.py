@@ -4164,6 +4164,21 @@ def format_origin_line(
             "origin: unhomed (no session identity: cron/script/shell)"
             f"{who} · {date}"
         )
+    caller = _ambient_session_env("HERMES_SESSION_ID")
+    if caller and str(session_id).strip() not in home_ids(caller):
+        # The ambient chat is the CALLER's, not the home's (t_043d310e, Prism
+        # d3a9607b409c): pairing them pages the caller for a card it does not
+        # own. Use the home session's own Discord chat, else none (the pager
+        # then resolves the home session itself).
+        home = str(session_id).strip()
+        try:
+            from gateway.kanban_watchers_home import session_home_target
+
+            target = session_home_target(home)
+        except Exception:
+            target = None
+        where = f"discord ({target[0]})" if target else "home session"
+        return f"origin: {where} · session {home} · set by session {caller} · {date}"
     platform = _ambient_session_env("HERMES_SESSION_PLATFORM") or "cli"
     chat_name = _ambient_session_env("HERMES_SESSION_CHAT_NAME")
     chat_id = _ambient_session_env("HERMES_SESSION_CHAT_ID")
@@ -4202,15 +4217,17 @@ def session_orchestrator(session_id: Optional[str]) -> Optional[str]:
     lineage), or None. A blank, multi-token or self-pointing setting is
     ignored. Fail-open: any read error is None (behaviour unchanged)."""
     files = session_orchestrator_files(session_id)
-    if not files:
-        return None
-    try:
-        tokens = files[0].read_text(encoding="utf-8-sig").split()
-    except (OSError, UnicodeDecodeError):
-        return None
-    if len(tokens) != 1 or tokens[0] in home_ids(str(session_id).strip()):
-        return None
-    return tokens[0]
+    lineage = home_ids(str(session_id).strip()) if files else frozenset()
+    # An invalid file is skipped and the rest of the lineage is read (t_043d310e,
+    # Prism 0044d30d059e): one bad setting must not hide a good one.
+    for f in files:
+        try:
+            tokens = f.read_text(encoding="utf-8-sig").split()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if len(tokens) == 1 and tokens[0] not in lineage:
+            return tokens[0]
+    return None
 
 
 def session_orchestrator_files(session_id: Optional[str]) -> list[Path]:
@@ -6751,7 +6768,11 @@ def create_task(
     # t_eb93a88d: a CLI/tool create from a session with an orchestrator setting must name
     # the home; never remapped. Judged on the EFFECTIVE parents (incl. --continues) and the
     # resolved session; ``home_named`` = the caller's session_id survived resolution.
-    if require_home and not session_explicit and not home_named and (
+    # An idempotent re-create of a live card creates nothing: return it below (t_043d310e).
+    if require_home and not session_explicit and not home_named and not (
+            idempotency_key and conn.execute(
+                "SELECT 1 FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1",
+                (idempotency_key,)).fetchone()) and (
             refusal := orchestrator_create_refusal(
                 conn, session_id, parents, creator_task_id=creator_task_id,
                 caller_over_foreign_parent=not home_with_parent)):

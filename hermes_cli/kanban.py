@@ -4723,7 +4723,8 @@ def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
     action = args.so_action
     if action == "set":
         orch = (args.orchestrator or "").strip()
-        if not orch or len(orch.split()) != 1 or orch == sid:
+        # Any id of this session's own home is "this session" (t_043d310e, Prism 0044d30d059e).
+        if not orch or len(orch.split()) != 1 or orch == sid or orch in kb.home_ids(sid):
             return _err("kanban session-orchestrator set: expected one orchestrator session id "
                         "other than this session", 2)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -5681,6 +5682,15 @@ def _run_slash(rest: str, *, chat_admin: Optional[bool] = None,
     action = getattr(args, "kanban_action", None)
     if chat_admin is False and action in _CHAT_ADMIN_ONLY_ACTIONS:
         return chat_admin_refusal(action, chat_admin_key)
+    # t_043d310e (Prism 34dced7ff3b4): a non-admin chat may set/clear only its OWN
+    # session's setting; the shell CLI keeps --session for any session.
+    if (chat_admin is False and action == "session-orchestrator"
+            and getattr(args, "so_action", None) in ("set", "clear")):
+        target, caller = (getattr(args, "session", None) or "").strip(), _caller_session_id()
+        if target and (not caller or target not in kb.home_ids(caller)):
+            return (f"/kanban session-orchestrator {args.so_action} refused: --session {target} is "
+                    "not this chat's session; from chat only this session's own setting can change "
+                    "(a shell may name any session). Nothing was changed.")
 
     with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
         try:

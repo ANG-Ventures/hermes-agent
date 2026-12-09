@@ -272,7 +272,9 @@ def test_tool_unresolved_session_id_is_not_explicit(kanban_home, monkeypatch):
                         lambda v: None if v == "20261208_000000_ghost" else (v or None))
     res = json.loads(kt._handle_create({"board": "default", "title": "t", "assignee": "peer",
                                         "session_id": "20261208_000000_ghost"}))
-    assert f"this session has an orchestrator ({ORCH_SID})" in json.dumps(res), res
+    # t_043d310e item 4: the unresolvable home is named as exactly that.
+    assert res["error"] == ("kanban_create: home 20261208_000000_ghost is not a session of this "
+                            "profile: create it from the CLI with --session 20261208_000000_ghost"), res
     assert _count() == 0
 
 
@@ -331,3 +333,124 @@ def test_verb_set_never_removes_another_setting_named_like_its_temp_file(kanban_
     assert kb.session_orchestrator(other) == ORCH_SID
     assert kb.session_orchestrator(CALLER_SID) == ORCH_SID
     assert sorted(p.name for p in kb.session_orchestrator_dir().iterdir()) == sorted([other, CALLER_SID])
+
+
+# --- t_043d310e follow-ups ---------------------------------------------------
+
+CHAN_A, CHAN_B = "111111111111111111", "222222222222222222"
+
+
+def _numeric_chats(monkeypatch, foreign_home: str = ORCH_SID) -> None:
+    """Caller A sits in Discord channel CHAN_A; home B's session lives in CHAN_B."""
+    from hermes_state import SessionDB
+
+    db = SessionDB()
+    try:
+        db.create_session(session_id=foreign_home + "_b", source="discord", origin_json=json.dumps({
+            "platform": "discord", "chat_id": CHAN_B, "chat_type": "group",
+            "user_id": "u1", "scope_id": "g1"}))
+        store = Path(db.db_path)
+    finally:
+        db.close()
+    from gateway import kanban_watchers_home as kwh
+
+    monkeypatch.setattr(kwh, "_state_db_paths", lambda root: [store])
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", CHAN_A)
+    monkeypatch.setenv("HERMES_SESSION_CHAT_NAME", "caller-chat")
+
+
+def _page_target(tid: str):
+    """The (channel) the needs-input pager would post to for ``tid``."""
+    from gateway.kanban_watchers_home import session_home_target
+
+    with kb.connect_closing() as conn:
+        assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
+        [item] = [c for c in kb.needs_input_page_candidates(conn) if c["task_id"] == tid]
+    if item["channel"] is not None:
+        return item["channel"]
+    target = session_home_target(item["session_id"])
+    return target[0] if target else None
+
+
+def test_explicit_foreign_home_pages_the_home_chat_not_the_caller(kanban_home, monkeypatch, capsys):
+    # Prism d3a9607b409c (hermes-agent#787): the origin line paired A's chat with B's session.
+    home_b = ORCH_SID + "_b"
+    _numeric_chats(monkeypatch)
+    rc, out = _cli(f"--board default create card --assignee w --priority 100 --session {home_b}",
+                   capsys)
+    assert rc == 0, out
+    tid = _tid(out)
+    with kb.connect_closing() as conn:
+        body = kb.get_task(conn, tid).body
+    assert CHAN_A not in body, body
+    assert body.startswith(f"origin: discord ({CHAN_B}) · session {home_b} · set by session {CALLER_SID}"), body
+    assert _page_target(tid) == CHAN_B
+
+
+def test_own_home_keeps_the_caller_chat_on_the_origin_line(kanban_home, monkeypatch, capsys):
+    _numeric_chats(monkeypatch)
+    rc, out = _cli(f"--board default create card --assignee w --priority 100 --session {CALLER_SID}",
+                   capsys)
+    assert rc == 0, out
+    tid = _tid(out)
+    with kb.connect_closing() as conn:
+        assert f"({CHAN_A}) · session {CALLER_SID}" in kb.get_task(conn, tid).body
+    assert _page_target(tid) == CHAN_A
+
+
+def test_idempotent_recreate_returns_the_existing_card_after_a_setting(kanban_home, capsys):
+    argv = "--board default create card --assignee w --idempotency-key t043-k1"
+    rc, out = _cli(argv, capsys)
+    assert rc == 0, out
+    first = _tid(out)
+    _set()
+    rc, out = _cli(argv, capsys)
+    assert "has an orchestrator" not in out, out
+    assert rc == 0 and first in out, out
+    assert _count() == 1
+
+
+def test_tool_refusal_names_the_session_id_parameter(kanban_home, monkeypatch):
+    _set()
+    res = _tool(monkeypatch)
+    assert (f"pass session_id={ORCH_SID}, or session_id={CALLER_SID} to keep it here"
+            in res["error"]), res
+    assert "--session" not in res["error"], res
+
+
+def _slash(rest: str, *, chat_admin) -> str:
+    return kc.run_slash(rest, session_id=CALLER_SID, chat_admin=chat_admin)
+
+
+def test_non_admin_chat_may_not_set_or_clear_another_sessions_setting(kanban_home):
+    other = "20261208_000000_other"
+    for verb in (f"set {ORCH_SID}", "clear"):
+        out = _slash(f"session-orchestrator {verb} --session {other}", chat_admin=False)
+        assert "refused" in out and "Nothing was changed" in out, out
+    assert kb.session_orchestrator(other) is None
+    # Its own session (by --session or by default) is allowed from the same chat.
+    out = _slash(f"session-orchestrator set {ORCH_SID} --session {CALLER_SID}", chat_admin=False)
+    assert kb.session_orchestrator(CALLER_SID) == ORCH_SID, out
+    out = _slash("session-orchestrator clear", chat_admin=False)
+    assert kb.session_orchestrator(CALLER_SID) is None, out
+    # An admin chat may still name another session.
+    out = _slash(f"session-orchestrator set {ORCH_SID} --session {other}", chat_admin=True)
+    assert kb.session_orchestrator(other) == ORCH_SID, out
+
+
+def test_set_refuses_a_target_in_the_same_lineage(kanban_home, capsys, monkeypatch):
+    a, b = "20261208_000000_aaaa", "20261208_000001_bbbb"
+    monkeypatch.setattr(kb, "home_ids", lambda sid, **kw: frozenset({a, b}) if sid in (a, b)
+                        else frozenset({sid}))
+    rc, out = _cli(f"session-orchestrator set {b} --session {a}", capsys)
+    assert rc == 2, out
+    assert not (kb.session_orchestrator_dir() / a).exists()
+
+
+def test_reader_skips_an_invalid_file_and_keeps_looking_through_the_lineage(kanban_home, monkeypatch):
+    a, b = "20261208_000000_aaaa", "20261208_000001_bbbb"
+    monkeypatch.setattr(kb, "home_ids", lambda sid, **kw: frozenset({a, b}) if sid in (a, b)
+                        else frozenset({sid}))
+    _set(a, "two tokens")
+    _set(b, ORCH_SID)
+    assert kb.session_orchestrator(a) == ORCH_SID
