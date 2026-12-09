@@ -230,6 +230,13 @@ def test_default_stamp_parses_the_writer(monkeypatch, tmp_path):
     late = "REFUSED-LATE -- SENDBACK re-read of t_x failed after the post (OSError: x); the APPROVE is on the card"
     seen.update(rc=2, out=f"{late}\nBOARD=default\nRELEASE=REFUSED-LATE\n")
     assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == ("late", late)
+    # t_0cfe710e: an `operator-read: required` card: posted, the hold kept for the operator -> surfaced, never approved
+    kept = ("OPERATOR_READ=kept: operator-read: required on t_x: boomerang/operator is not the operator "
+            "(apollo/operator, aegis/operator); its APPROVE is an advisory read: no hold lifted, no land wake")
+    seen.update(rc=3, out=f"{kept}\nBOARD=default\nRELEASE=held-by-label\n")
+    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == ("late", kept)
+    seen.update(rc=3, out="OPERATOR_READ=kept: label hold by x at y: z\nBOARD=default\nRELEASE=held-by-label\n")
+    assert yes._default_stamp("t_x", HEAD, f"{REPO}#1", [], "deleg_1") == (True, "RELEASE=held-by-label")
 
 
 # --- send-back round (Apollo 2026-12-07, outside read P1-P6) ---------------------------------------------------

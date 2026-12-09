@@ -32,6 +32,9 @@ APPROVE_BY = "boomerang/operator"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 #: the writer's line when its send-back re-read failed AFTER the stamp was posted (operator_approve sendback_recheck)
 LATE_PREFIX = "REFUSED-LATE"
+#: t_0cfe710e: the writer posted the stamp but, on an `operator-read: required` card, kept the hold for the operator
+#: (hermes-home operator_approve.operator_read_fork_refusal): an advisory read, never an approve; the wake surfaces it
+KEPT_PREFIX = "OPERATOR_READ=kept: operator-read"
 
 
 def _stop(name: str) -> bool:
@@ -96,6 +99,9 @@ def _default_stamp(card: str, head: str, pr: str, items: list, batch_id: str) ->
         "RELEASE=REFUSED-LATE" if "RELEASE=REFUSED-LATE" in lines else None)
     if late:
         return "late", late[:300]
+    kept = next((ln for ln in lines if ln.startswith(KEPT_PREFIX)), None)
+    if kept and proc.returncode in (0, 3):   # posted, hold kept for the operator: surface it like a late refusal
+        return "late", kept[:300]
     refused = next((ln for ln in lines if ln.startswith(("REFUSED", "RELEASE=REFUSED"))), None)
     release = next((ln for ln in reversed(lines) if ln.startswith("RELEASE=")), "")
     if proc.returncode in (0, 3):   # 3 = posted, merge held by a label/ledger hold the writer may not lift
