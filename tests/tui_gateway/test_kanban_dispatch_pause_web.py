@@ -7,6 +7,7 @@ TUI (stdio) and the desktop app (``HERMES_DESKTOP=1``) are the machine's user an
 
 from __future__ import annotations
 
+import json
 import threading
 
 import pytest
@@ -205,3 +206,23 @@ def test_browser_shell_exec_child_is_marked(monkeypatch):
         finally:
             reset_transport(token)
     assert [e.get(WEB_CHAT_ENV) for e in seen] == ["1", None]
+
+
+def test_slash_worker_wire_carries_the_web_flag():
+    """Desk K13 mutation survivor: dropping `web` from the JSON line _SlashWorker.run writes to the worker's stdin
+    left every test green, and the worker then runs a browser alias of dispatch-resume as a local shell."""
+    import io
+    import queue
+
+    def _worker():
+        w = object.__new__(server._SlashWorker)
+        w.proc = type("P", (), {"poll": lambda self: None, "stdin": io.StringIO()})()
+        w.stdout_queue, w._lock, w._seq = queue.Queue(), threading.Lock(), 0
+        w.stdout_queue.put({"id": 1, "ok": True, "output": "ok"})
+        return w
+
+    web, local = _worker(), _worker()
+    assert web.run("/kanban dispatch-resume", web=True) == "ok"
+    assert local.run("/kanban dispatch-resume") == "ok"
+    assert json.loads(web.proc.stdin.getvalue()).get("web") is True
+    assert "web" not in json.loads(local.proc.stdin.getvalue())
