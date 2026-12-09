@@ -217,9 +217,10 @@ def _confirmation_text(content: Any) -> str:
             and isinstance(block.get("text"), str)
         ):
             parts.append(block["text"])
-    # Every shape normalises here: whitespace runs and block boundaries read as one space, so a block list and
-    # its persisted form (the session flush joins text blocks with newlines) give the same answer.
-    return re.sub(r"\s+", " ", " ".join(parts))
+    # Every shape normalises here: runs of spaces and line breaks, and block boundaries, read as one space, so a
+    # block list and its persisted form (the session flush joins text blocks with newlines) give the same answer.
+    # A tab, a non-breaking space and any other whitespace stay as written and do not bridge two words.
+    return re.sub(r"[ \r\n]+", " ", " ".join(parts))
 
 
 def is_dangerous_confirmation(content: Any) -> bool:

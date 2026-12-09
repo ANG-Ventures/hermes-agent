@@ -277,3 +277,22 @@ def test_plain_string_with_phrase_over_a_line_break_expires_when_stale(age, expi
         assert out["content"] == _EXPIRED_CONFIRMATION_SENTINEL
     else:
         assert out is history[0]
+
+
+@pytest.mark.parametrize("sep", ["\r\n", " \n ", "  "])
+def test_phrase_over_spaces_and_line_breaks_still_expires(sep):
+    now = time.time()
+    history = [{"role": "user", "content": f"confirm{sep}shutdown", "timestamp": now - 61}]
+    assert _strip_stale_dangerous_confirmations(history, now=now)[0]["content"] == _EXPIRED_CONFIRMATION_SENTINEL
+
+
+@pytest.mark.parametrize("sep", ["\t", " \t ", "\u00a0", "\x0b", "\x0c"])
+def test_tab_or_other_whitespace_does_not_bridge_words_and_stale_row_is_kept(sep):
+    # r3: only spaces and line breaks collapse; a stale TSV row is kept, as on main.
+    now = time.time()
+    content = f"Please convert this TSV: confirm{sep}shutdown"
+    history = [{"role": "user", "content": content, "timestamp": now - 61}]
+    assert not _is_dangerous_confirmation(content)
+    assert not _is_dangerous_confirmation([{"type": "text", "text": content}])
+    out = _strip_stale_dangerous_confirmations(history, now=now)[0]
+    assert out is history[0]
