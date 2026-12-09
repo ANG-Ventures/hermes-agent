@@ -144,6 +144,34 @@ def test_prose_ssn_label_keeps_same_line_rule():
     assert redact_sensitive_text(raw) == raw
 
 
+def test_password_prefix_is_not_proof_of_masking():
+    # Prism 60582a6267de: masks exactly as main does.
+    assert redact_sensitive_text("env DB_PASSWORD=***'demo' app") == "env DB_PASSWORD=*** app"
+
+
+def test_null_ssn_leaves_next_line_id_alone():
+    # Prism 55197848f23b: an unrelated nine-digit id after a null SSN is not an SSN.
+    raw = '{"ssn":null,"id":\n  123456789}'
+    assert redact_sensitive_text(raw) == raw
+
+
+def test_uri_before_literal_backslash_at_string_end_parses():
+    # Prism 5a976f423574: an even backslash run before the closing quote.
+    import json
+    out = redact_terminal_output(r'{"uri":"otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP\\","id":1}', "cat report.json")
+    assert "JBSWY3DPEHPK3PXP" not in out, out
+    assert json.loads(out)["id"] == 1, out
+
+
+def test_dotted_seed_assignment_keeps_rest_of_document():
+    # Prism e9cfd33bd61a.
+    import json
+    out = redact_terminal_output('{"stdout":"mfa.SECRET=JBSW Y3DP EHPK 3PXP","id":1}', "printenv PAYLOAD")
+    for group in ("JBSW", "Y3DP", "EHPK", "3PXP"):
+        assert group not in out, out
+    assert json.loads(out)["id"] == 1, out
+
+
 def test_grouped_seed_inside_json_string_keeps_rest_of_document():
     import json
     out = redact_terminal_output('{"stdout":"SECRET=JBSW Y3DP EHPK 3PXP","id":1}', "printenv PAYLOAD")
@@ -184,11 +212,29 @@ _PROPERTY_DOCS = [
 ]
 
 
-@pytest.mark.parametrize("indent", [None, 2])
+@pytest.mark.parametrize("indent", [None, 2, 4])
 @pytest.mark.parametrize("doc, secret", _PROPERTY_DOCS)
 def test_redacted_json_parses_and_holds_no_secret(doc, secret, indent):
     import json
     raw = json.dumps(doc, indent=indent)
     for out in (redact_sensitive_text(raw), redact_terminal_output(raw, "cat report.json")):
         assert secret not in out, out
-        json.loads(out)
+        parsed = json.loads(out)
+        if isinstance(doc, dict) and "id" in doc:
+            assert parsed["id"] == doc["id"], out
+
+
+def test_large_json_without_secret_is_unchanged_and_cheap():
+    import json
+    import time
+    raw = json.dumps([{"id": i, "name": f"row {i}", "tags": ["a", "b"], "note": "nothing here"} for i in range(2600)],
+                     indent=2)
+    assert len(raw) >= 200_000
+    best = float("inf")
+    for _ in range(5):
+        out = redact_terminal_output(raw, "cat report.json")
+        t0 = time.perf_counter()
+        redact._json_structural_guard(raw, raw, str, None)
+        best = min(best, time.perf_counter() - t0)
+    assert out == raw
+    assert best < 0.005, f"guard cost {best * 1000:.2f} ms"

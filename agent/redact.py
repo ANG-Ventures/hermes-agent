@@ -274,15 +274,13 @@ _SECRET_ENV_NAMES = r"(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW|CREDE
 # negative lookahead so commit-authoring commands aren't mangled in output.
 _GIT_IDENTITY_ALLOWLIST = r"\b(?!GIT_AUTHOR_NAME=)(?!GIT_AUTHOR_EMAIL=)(?!GIT_COMMITTER_NAME=)(?!GIT_COMMITTER_EMAIL=)"
 _ENV_ASSIGN_RE = re.compile(
-    rf"{_GIT_IDENTITY_ALLOWLIST}([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*=\s*(['\"]?)(\*\*\*(?=['\"])|\S+)\2",
+    rf"{_GIT_IDENTITY_ALLOWLIST}([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*=\s*(['\"]?)(\S+)\2",
 )
-# A value the SSN/seed pass already masked (`"SECRET=***","id":1}`) stops at its closing quote:
-# taking `***"` and the rest of the line as the value would eat the JSON after it.
 # Lowercase env names: only underscore-boundary forms (``openai_key=…``,
 # ``FAL_KEY=…``, ``db_pw=…``) — NOT bare ``password=``/``token=``/``secret=``,
 # which appear in prose, URLs, and form bodies (issue #77484).
 _ENV_ASSIGN_LOWER_RE = re.compile(
-    rf"(?<![a-z0-9_])([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))\s*=\s*(['\"]?)(\*\*\*(?=['\"])|\S+)\2",
+    rf"(?<![a-z0-9_])([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))\s*=\s*(['\"]?)(\S+)\2",
     re.IGNORECASE,
 )
 
@@ -1198,8 +1196,6 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             # _CFG_ANCHORED_RE (bare "auth" substring). Public commit metadata, never secrets;
             # redacting them corrupts `git filter-branch --env-filter`. Guarded here so ALL
             # three ENV passes share the exemption (fork). `export NAME=...` is exempted too.
-            if value == "***":  # already masked by the SSN/seed pass
-                return m.group(0)
             _bare = name.split()[-1] if name else name
             if _bare in _GIT_IDENTITY_NAMES:
                 return m.group(0)
@@ -1265,20 +1261,16 @@ def _redact_url_credentials(text: str, code_file: bool) -> str:
 # nine bare digits only right after an "ssn" / "social security" label.
 # The left boundary is checked in _ssn_dashed_hit: a leading lookbehind doubles the scan cost.
 _SSN_DASHED_RE = re.compile(r"\d\d\d-\d\d-\d\d\d\d(?![\d-])")
-# A quoted key followed by a colon (`"ssn":\n  123456789`) may put the number on the next line; prose may not.
-_SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])"
-                             r"(?:[^\d\n]{0,20}?|[^\d\n]{0,20}?(?<!\\)(?:\\\\)*[\"'][ \t]{0,4}:[ \t]{0,4}\r?\n[ \t]{0,40}))"
-                             r"(?<!\d)\d{9}(?!\d)", re.IGNORECASE)
-# An escaped quote (`\"SSN\": 1` inside a JSON string) is text, not the end of a key. A quote is
-# escaped only after an ODD run of backslashes: `"SSN\\":` is a key ending in a literal backslash.
-_QUOTED_KEY_TAIL_RE = re.compile(r"(?<!\\)(?:\\\\)*[\"']\s*:\s*$")
+_SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])[^\d\n]{0,20}?)(?<!\d)\d{9}(?!\d)",
+                             re.IGNORECASE)
+# An escaped quote (`\"SSN\": 1` inside a JSON string) is text, not the end of a key.
+_QUOTED_KEY_TAIL_RE = re.compile(r"(?<!\\)[\"']\s*:\s*$")
 # The secret inside an otpauth:// URI (and the seed payload of an otpauth-migration:// export).
 # One URI at a time: the path and query never cross a quote or bracket (compact JSON lists of URIs);
-# a seed written in space-separated groups of four is masked whole; the backslash of an escaped closing
-# quote (`\"otpauth://...?secret=X\"` inside a JSON string) stays outside the masked value.
+# a seed written in space-separated groups of four is masked whole.
 _OTPAUTH_SECRET_RE = re.compile(
     r"(otpauth(?:-migration)?://[^\s?#\"'<>]*\?(?:[^\s#\"'<>]*?&)?(?:secret|data)=)"
-    r"([A-Za-z2-7]{4}(?: [A-Za-z2-7]{4})+=*(?![A-Za-z0-9])|(?:[^&\s#\"'<>\\]|\\(?![\"']))+)",
+    r"([A-Za-z2-7]{4}(?: [A-Za-z2-7]{4})+=*(?![A-Za-z0-9])|[^&\s#\"'<>]+)",
     re.IGNORECASE)
 # A base32 run (16+ chars, contiguous or in space-separated groups of four) only after a seed label.
 _OTP_SEED_LABELED_RE = re.compile(
@@ -1334,6 +1326,109 @@ def _redact_phone(m):
     return phone[:keep] + "****" + phone[-keep:]
 
 
+# Structural JSON guard (t_35ac71dd). The text patterns are not JSON-aware: a mask can eat a closing quote or an
+# escape, and a labelled SSN on the line after its key is out of the label regex's reach. When the input is a JSON
+# document and the pattern result is not, or the input holds an SSN key with a bare nine-digit number, the result is
+# rebuilt from the parsed document instead: every string leaf (and key) through the same redactor as plain text,
+# already decoded, so no escape handling. Pattern output that parses is returned as is.
+_JSON_GUARD_MAX_BYTES = 2 * 1024 * 1024
+_SSN_KEY_RE = re.compile(r"(?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])", re.IGNORECASE)
+
+
+def _json_key_field_mask(key: str, value: str):
+    """The serialized path's ``"password": "..."`` rule (_JSON_FIELD_RE), applied to a decoded field."""
+    if value and _JSON_KEY_FULL_RE.fullmatch(key) and not _ENV_LOOKUP_VALUE_RE.match(value):
+        return _mask_token(value)
+    return None
+
+
+def _tracker_field_mask(key: str, value: str):
+    """redact_terminal_output's tracker-session rule (_TRACKER_FIELD_RE), applied to a decoded field."""
+    if (_TRACKER_FIELD_KEY_RE.fullmatch(key) and _looks_like_opaque_credential(value)
+            and value != "***" and not value.startswith("«redacted")):
+        return "***"
+    return None
+
+
+def _json_has_bare_ssn(value) -> bool:
+    if isinstance(value, dict):
+        return any((isinstance(v, _JsonNumberLiteral) and _SSN_KEY_RE.search(k)
+                    and re.fullmatch(r"\d{9}", v.literal)) or _json_has_bare_ssn(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_json_has_bare_ssn(v) for v in value)
+    return False
+
+
+def _json_walk_redact(value, leaf, field_mask, ssn_on: bool):
+    if isinstance(value, str):
+        return leaf(value)
+    if isinstance(value, list):
+        return [_json_walk_redact(v, leaf, field_mask, ssn_on) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for k, v in value.items():
+        new_k = leaf(k)
+        if new_k in out:  # two keys masked to the same text: suffix rather than drop one (as redact_sensitive_json)
+            n = 2
+            while f"{new_k}#{n}" in out or f"{new_k}#{n}" in value:
+                n += 1
+            new_k = f"{new_k}#{n}"
+        masked = field_mask(k, v) if field_mask and isinstance(v, str) else None
+        if masked is not None:
+            out[new_k] = masked
+        elif ssn_on and isinstance(v, _JsonNumberLiteral) and _SSN_KEY_RE.search(k) and re.fullmatch(r"\d{9}", v.literal):
+            out[new_k] = "*********"
+        else:
+            out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on)
+    return out
+
+
+def _json_layout(doc, body: str) -> dict:
+    """json.dumps arguments that reproduce the input's layout: an exact match among the common forms, else
+    the indent of its first indented line (2 or 4), else one line with or without spaces."""
+    for fmt in ({}, {"separators": (",", ":")}, {"indent": 2}, {"indent": 4}):
+        try:
+            if _json_dumps_literals(doc, ensure_ascii=False, **fmt) == body:
+                return fmt
+        except (TypeError, ValueError, RecursionError):
+            break
+    nl = body.find("\n")
+    if nl >= 0:
+        return {"indent": 4 if body[nl + 1:].startswith("    ") else 2}
+    return {} if re.search(r'[,:] ["{\[\d\-tfn]', body) else {"separators": (",", ":")}
+
+
+def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
+    if not isinstance(raw, str) or not isinstance(out, str):
+        return out
+    body = raw.strip()
+    if body[:1] not in ("{", "[") or len(body) > _JSON_GUARD_MAX_BYTES:
+        return out
+    if out == raw:
+        low = raw.lower()
+        if "ssn" not in low and "social" not in low:  # unchanged and no SSN label: nothing to check
+            return out
+    try:
+        doc = json.loads(body, object_pairs_hook=_json_dup_keys_hook,
+                         parse_float=_JsonNumberLiteral, parse_int=_JsonNumberLiteral)
+    except (ValueError, RecursionError):
+        return out  # not JSON: no structure to preserve
+    ssn_on = _json_has_bare_ssn(doc) and _ssn_otp_enabled()
+    if not ssn_on:
+        if out == raw:
+            return out
+        try:
+            json.loads(out.strip())
+            return out
+        except (ValueError, RecursionError):
+            pass
+    redacted = _json_walk_redact(doc, leaf, field_mask, ssn_on)
+    lead = raw[:len(raw) - len(raw.lstrip())]
+    tail = raw[len(raw.rstrip()):]
+    return lead + _json_dumps_literals(redacted, ensure_ascii=False, **_json_layout(doc, body)) + tail
+
+
 def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = False,
                           file_read: bool = False, secret_file: bool = False,
                           redact_url_credentials: bool = False) -> str:
@@ -1379,6 +1474,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     text = text if isinstance(text, str) else str(text)
     if not text:
         return text
+    raw = text
     # Vault secrets are a hard model-egress boundary: scrubbed regardless of the redact_secrets preference.
     text = redact_registered_vault_values(text)
     if not (force or _redact_enabled()):
@@ -1450,7 +1546,12 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     if "+" in text:
         text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)
 
-    return text
+    if file_read:  # file content keeps its bytes; a re-serialised document would be written back by an edit
+        return text
+    kwargs = {"force": force, "code_file": code_file, "secret_file": secret_file,
+              "redact_url_credentials": redact_url_credentials}
+    return _json_structural_guard(
+        raw, text, lambda s: redact_sensitive_text(s, **kwargs), None if code_file else _json_key_field_mask)
 
 
 # Commands whose stdout is an env-var dump: terminal redaction runs the
@@ -1630,6 +1731,7 @@ def redact_for_egress(text: str) -> str:
 _TRACKER_FIELD_HINT_RE = re.compile(r"passkey|torrent_pass|cookie|mam_?id|cf_clearance|\"pass\"", re.IGNORECASE)
 _TRACKER_FIELD_RE = re.compile(
     r'("(?:passkey|torrent_pass|cookies?|mam_?id|cf_clearance|pass)")(\s*:\s*)"((?:\\.|[^"\\\n])+)"', re.IGNORECASE)
+_TRACKER_FIELD_KEY_RE = re.compile(r"passkey|torrent_pass|cookies?|mam_?id|cf_clearance|pass", re.IGNORECASE)
 
 
 def _tracker_field_sub(m: re.Match) -> str:
@@ -1688,7 +1790,11 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
         redacted = _redact_python_diagnostic_repr_fields(redacted)
     if (force or _redact_enabled()) and "password" in redacted.lower():
         redacted = _redact_conninfo_passwords(redacted)
-    return redacted
+    if not (force or _redact_enabled()):
+        return redacted
+    return _json_structural_guard(
+        output, redacted, lambda s: redact_terminal_output(s, command, force=force),
+        _tracker_field_mask if code_file else _json_key_field_mask)
 
 
 # Request-signing material: Claude Code billing-header integrity values
