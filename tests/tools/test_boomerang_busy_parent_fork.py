@@ -270,3 +270,22 @@ def test_busy_parent_fork_frame_says_the_turn_in_flight_is_not_visible():
     finally:
         child.close()
         parent.close()
+
+
+def test_turn_tail_busy_parent_fork_frame_is_unchanged():
+    """r1 (F78 2a): in the turn tail the final answer is already the last row while the slot is
+    still held. Nothing is cut, so the child is not told a turn is hidden."""
+    parent = _warm_parent()
+    whole = list(parent._session_messages)
+    assert whole[-1]["role"] == "assistant" and not whole[-1].get("tool_calls")
+    view = ah._busy_fork_parent(parent)
+    child = _wake_build(view)
+    try:
+        assert view._session_messages == whole and view._fork_turn_in_flight is False
+        assert child._inherit_mode == "fork"
+        frame, _ = fork.fork_run_inputs(child, "verify the canary")
+        assert frame == _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
+        assert _IN_FLIGHT_SENTENCE not in frame
+    finally:
+        child.close()
+        parent.close()
