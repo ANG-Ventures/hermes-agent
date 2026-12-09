@@ -1139,7 +1139,11 @@ def _cmd_create(args: argparse.Namespace) -> int:
             auto_added = bool(kb.created_skills_auto_added(
                 conn, task_id, after_event_id=_event_mark))
             dup_warning = kb.near_duplicate_warning(conn, task_id)
-            auto_subscribed = _maybe_cli_auto_subscribe(
+            # An idempotent hit returns an existing card: subscribe nobody to it (t_043d310e,
+            # Prism 82b03cbafc08); its home's subscriptions were set when it was created.
+            auto_subscribed = bool(conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
+                (task_id, _event_mark)).fetchone()) and _maybe_cli_auto_subscribe(
                 conn, task_id, boomerang_wake=bool(boomerang),
                 explicit_home=(task.session_id or "" if getattr(args, "session", None) is not None
                                else None),

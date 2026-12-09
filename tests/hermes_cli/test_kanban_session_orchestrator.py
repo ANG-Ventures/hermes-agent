@@ -454,3 +454,60 @@ def test_reader_skips_an_invalid_file_and_keeps_looking_through_the_lineage(kanb
     _set(a, "two tokens")
     _set(b, ORCH_SID)
     assert kb.session_orchestrator(a) == ORCH_SID
+
+
+# --- t_043d310e Prism round 1 ------------------------------------------------
+
+def test_idempotent_retry_subscribes_nobody_to_the_existing_card(kanban_home, capsys):
+    # Prism 82b03cbafc08: the reused B-owned card must not gain a subscription for A.
+    argv = f"--board default create card --assignee w --idempotency-key t043-k2"
+    rc, out = _cli(argv + f" --session {ORCH_SID}", capsys)
+    assert rc == 0, out
+    first = _tid(out)
+    assert _chats(first) == ["chat-orch"]
+    _set()
+    rc, out = _cli(argv, capsys)
+    assert rc == 0 and first in out, out
+    assert _chats(first) == ["chat-orch"]
+
+
+def test_foreign_home_page_sends_as_the_homes_bot(kanban_home, monkeypatch, capsys):
+    # Prism 177b7e7d7798: a channel from the origin line kept profile "default".
+    from gateway import kanban_watchers as kw
+    from gateway import kanban_watchers_home as kwh
+
+    home_b = ORCH_SID + "_b"
+    _numeric_chats(monkeypatch)
+    rc, out = _cli(f"--board default create card --assignee w --priority 100 --session {home_b}", capsys)
+    assert rc == 0, out
+    tid = _tid(out)
+    real = kwh.session_home_target
+    monkeypatch.setattr(kwh, "session_home_target",
+                        lambda sid, root=None: (real(sid, root)[0], "receiving_bot") if real(sid, root) else None)
+    sent = []
+    monkeypatch.setattr(kw, "_alert_notify_script", lambda: Path("/nonexistent/notify.py"))
+    monkeypatch.setattr(kw, "_notify_send", lambda script, msg, extra, profile="default", producer=None:
+                        sent.append((extra, profile)) or True)
+    with kb.connect_closing() as conn:
+        assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
+        [item] = [c for c in kb.needs_input_page_candidates(conn) if c["task_id"] == tid]
+    assert item["channel"] == CHAN_B
+    assert kw._send_needs_input_page("default", item)
+    assert sent == [(["--target", CHAN_B], "receiving_bot")], sent
+
+
+def test_slash_create_below_floor_pages_the_foreign_home(kanban_home, monkeypatch):
+    # Prism 4f7110f039a6: a slash create binds no ambient session; the card still pages B.
+    home_b = ORCH_SID + "_b"
+    _numeric_chats(monkeypatch)
+    for var in ("HERMES_SESSION_ID", "HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID",
+                "HERMES_SESSION_CHAT_NAME", "HERMES_SESSION_CHAT_TYPE", "HERMES_SESSION_USER_ID"):
+        monkeypatch.delenv(var, raising=False)
+    out = kc.run_slash(f"--board default create card --assignee w --priority 50 --session {home_b}",
+                       session_id=CALLER_SID, chat_admin=False)
+    tid = _tid(out)
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, tid).body.startswith(f"origin: discord ({CHAN_B}) · session {home_b}"), out
+        assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
+        [item] = [c for c in kb.needs_input_page_candidates(conn) if c["task_id"] == tid]
+    assert item["channel"] == CHAN_B
