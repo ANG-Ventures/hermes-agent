@@ -30,8 +30,8 @@ from tools.environments.base_output import (  # noqa: F401 (_BoundedOutputCollec
 )
 from tools.environments.base_session_env import (  # noqa: F401 (snapshot-exclusion names: fork test seam)
     _SHELL_ENV_NAME_RE, _SNAP_TMP_SUFFIX, _SNAPSHOT_EXCLUDED_ENV_REGEX, _cwd_marker,
-    _export_dump_excluding_session_vars, _snapshot_bootstrap_script, _split_cwd_marker, _split_git_env,
-    _split_git_seq,
+    _export_dump_excluding_session_vars, _git_cfg_changed, _snapshot_bootstrap_script, _split_cwd_marker,
+    _split_git_cfg, _split_git_env, _split_git_seq,
     _wrap_command_script,
 )
 from tools.environments.base_wait import _WaitTrace
@@ -428,6 +428,7 @@ class BaseEnvironment(ABC):
         probe shows login bash itself is dead, in which case prefer ``bash -c``."""
         bootstrap = _snapshot_bootstrap_script(
             excluded_names=self._snapshot_excluded_passthrough_names(), **self._snapshot_script_kwargs(self.cwd))
+        self._git_cfg_baseline = None  # session-start config-selecting digests (t_ad553a56); None = UNKNOWN
         try:
             proc = self._run_bash(bootstrap, login=True, timeout=self._snapshot_timeout)
             result = self._wait_for_process(proc, timeout=self._snapshot_timeout)
@@ -435,6 +436,7 @@ class BaseEnvironment(ABC):
                 raise RuntimeError(f"snapshot bootstrap failed with exit code {result.get('returncode')}")
             self._snapshot_ready = True
             self._update_cwd(result)
+            self._git_cfg_baseline = result.pop("git_cfg_digests", None)
             logger.info("Session snapshot created (session=%s, cwd=%s)", self._session_id, self.cwd)
         except Exception as exc:
             self._snapshot_ready = False
@@ -687,6 +689,10 @@ class BaseEnvironment(ABC):
         if git_env is not None:
             result["git_env"] = git_env
             result["git_env_seq"] = _split_git_seq(output, self._cwd_marker)
+            # Config-selecting names (t_ad553a56): only ``{name: changed}`` vs the bootstrap's digests leaves here.
+            result["git_cfg_digests"] = _split_git_cfg(output, self._cwd_marker)
+            result["git_cfg_changed"] = _git_cfg_changed(
+                getattr(self, "_git_cfg_baseline", None), result["git_cfg_digests"])
         cwd_path, cleaned = split
         if cwd_path:
             if _shell_scope.get() is None:  # a delegated child's cd is its own, never the shared field
@@ -823,6 +829,7 @@ class BaseEnvironment(ABC):
         else:
             result = bounded.value
         self._update_cwd(result)
+        result.pop("git_cfg_digests", None)
         result["git_env_started"] = started
         if getattr(self, "_recreated_notice_pending", False):
             self._recreated_notice_pending = False
