@@ -172,17 +172,10 @@ def test_push_ignores_preconfigured_alias_on_the_workspace_repo(board, key):
     assert not leaked, leaked
 
 
-@pytest.mark.parametrize("userinfo, want", [
-    ("reviewer:dummy-token", ["username=reviewer", "password=dummy-token"]),
-    ("dummy-token", ["username=dummy-token"]),
-    ("re%40viewer:p%3Ass", ["username=re@viewer", "password=p:ss"]),
-])
-def test_https_push_keeps_token_out_of_remote_helper_argv(tmp_path, monkeypatch, userinfo, want):
-    """Prism 5845609f8e2a round 2: git hands the resolved URL to ``git-remote-https`` as argv, so the
-    URL given to git must carry no userinfo; the credential reaches the transport through a
-    credential helper that reads it from the environment. A fake helper records its argv and asks
-    ``git credential fill`` what the transport would be given. Nothing leaves the host."""
-    import hermes_cli.kanban_survivor as survivor
+def _fake_remote_https(tmp_path, monkeypatch):
+    """Swap ``git-remote-https`` for a fake that logs its argv and asks ``git credential fill`` what
+    the transport would be given for the host in the URL it was handed. Nothing leaves the host.
+    Global config holds one unscoped helper, standing in for the user's own inherited helpers."""
     real = subprocess.run(["git", "--exec-path"], capture_output=True, check=True).stdout.decode().strip()
     exec_dir, log = tmp_path / "exec", tmp_path / "helper.log"
     exec_dir.mkdir()
@@ -193,14 +186,36 @@ def test_https_push_keeps_token_out_of_remote_helper_argv(tmp_path, monkeypatch,
     helper.write_text(
         "#!/bin/sh\n"
         f"echo \"argv: $*\" >> '{log}'\n"
-        "printf 'protocol=https\\nhost=127.0.0.1:9\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill"
+        "rest=${2#*://}; host=${rest%%/*}\n"
+        "printf 'protocol=https\\nhost=%s\\n\\n' \"$host\" | git credential fill"
         f" >> '{log}' 2>&1\n"
         "exit 1\n")
     helper.chmod(0o755)
+    gitconfig = tmp_path / "global.gitconfig"
+    gitconfig.write_text("[credential]\n\thelper = \"!f() { echo username=inherited; echo password=inherited-pw; }; f\"\n")
     monkeypatch.setenv("GIT_EXEC_PATH", str(exec_dir))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.delenv("GIT_ASKPASS", raising=False)
+    monkeypatch.delenv("SSH_ASKPASS", raising=False)
     repo = tmp_path / "r"
     git(tmp_path, "init", "-q", str(repo))
     git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x")
+    return repo, log
+
+
+@pytest.mark.parametrize("userinfo, want", [
+    ("reviewer:dummy-token", ["username=reviewer", "password=dummy-token"]),
+    ("dummy-token", ["username=dummy-token"]),
+    ("re%40viewer:p%3Ass", ["username=re@viewer", "password=p:ss"]),
+])
+def test_https_push_keeps_token_out_of_remote_helper_argv(tmp_path, monkeypatch, userinfo, want):
+    """Prism 5845609f8e2a round 2: git hands the resolved URL to ``git-remote-https`` as argv, so the
+    URL given to git must carry no userinfo; the credential reaches the transport through a
+    credential helper that reads it from the environment, ahead of any inherited helper."""
+    import hermes_cli.kanban_survivor as survivor
+    repo, log = _fake_remote_https(tmp_path, monkeypatch)
     url = f"https://{userinfo}@127.0.0.1:9/repo.git"
     result = survivor._url_git(repo, url, "push", "--force", "--no-verify", "HEAD:refs/heads/x",
                                check=False, timeout=20)
@@ -212,3 +227,20 @@ def test_https_push_keeps_token_out_of_remote_helper_argv(tmp_path, monkeypatch,
     assert secret not in "\n".join(argv), argv
     filled = text.splitlines()
     assert all(line in filled for line in want), text
+    assert "username=inherited" not in filled, text
+
+
+def test_https_push_token_is_not_offered_to_an_insteadof_host(tmp_path, monkeypatch):
+    """Prism 5dc9df23effa: the helper is scoped to the original scheme://host, so an ``insteadOf``
+    rule that rewrites the stripped URL to another authority never gets the token."""
+    import hermes_cli.kanban_survivor as survivor
+    repo, log = _fake_remote_https(tmp_path, monkeypatch)
+    (tmp_path / "global.gitconfig").write_text("")
+    git(repo, "config", "url.https://127.0.0.1:10/.insteadOf", "https://127.0.0.1:9/")
+    url = "https://reviewer:dummy-token@127.0.0.1:9/repo.git"
+    result = survivor._url_git(repo, url, "push", "--force", "--no-verify", "HEAD:refs/heads/x",
+                               check=False, timeout=20)
+    assert result.returncode != 0
+    text = log.read_text()
+    assert " https://127.0.0.1:10/repo.git" in text, text
+    assert "dummy-token" not in text and "username=" not in text, text

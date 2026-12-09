@@ -4263,11 +4263,16 @@ def _url_git(repo, url, verb, *args, **kwargs):
     if parts.scheme in ("http", "https") and "@" in parts.netloc:
         # git hands the resolved URL to ``git-remote-http(s)`` as argv (Prism 5845609f8e2a r2): give git
         # the URL without userinfo and the credential through a helper that reads it from the env.
+        # Both the helper and the reset of inherited helpers are scoped to the original scheme://host,
+        # so a ``url.*.insteadOf`` that rewrites the stripped URL to another host never gets the
+        # token (Prism 5dc9df23effa).
         user, _, password = parts.netloc.rpartition("@")[0].partition(":")
-        env.update(KANBAN_PUSH_URL=parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl(),
+        host = parts.netloc.rpartition("@")[2]
+        scope = f"credential.{parts.scheme}://{host}.helper"
+        env.update(KANBAN_PUSH_URL=parts._replace(netloc=host).geturl(),
                    KANBAN_PUSH_USER=unquote(user), KANBAN_PUSH_PASS=unquote(password))
-        auth = ["-c", "credential.helper=",
-                "-c", "credential.helper=!f() { test \"$1\" = get || return 0; printf 'username=%s\\n"
+        auth = ["-c", f"{scope}=",
+                "-c", f"{scope}=!f() {{ test \"$1\" = get || return 0; printf 'username=%s\\n"
                       "password=%s\\n' \"$KANBAN_PUSH_USER\" \"$KANBAN_PUSH_PASS\"; }; f"]
     return _git(repo, *auth, f"--config-env=remote.{alias}.url=KANBAN_PUSH_URL",
                 verb, *args[:-1], alias, args[-1], env=env, **kwargs)
