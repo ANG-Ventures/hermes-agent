@@ -265,6 +265,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     # ... -> build_prompt_cache_plan), the same chain the parent's request took (P0.3).
     child._fork_history = copy.deepcopy(fork_prefix_messages(_parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
+    child._fork_turn_in_flight = getattr(parent, "_fork_turn_in_flight", False) is True
     child._inherit_mode = "fork"
     return undo
 
@@ -380,11 +381,17 @@ def log_ineligible(reason: str, parent: Any, *, delegation_id: Any = None, task_
 
 # Spec §5.2 + the v1 autonomous-execution contract (boomerang skill); this exact framing
 # passed the INV-4 gate (AC-5, docs/boomerang-v2/evidence/inv4-probes, 19/20, 0/20).
-def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any) -> str:
+def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any,
+                     turn_in_flight: bool = False) -> str:
+    # t_b32a173f: a fork cut from a mid-turn parent (_busy_fork_parent) is told so; the idle frame
+    # is unchanged byte for byte. The sentence is in the frame, never the cached prefix.
+    in_flight = ("A turn is in flight in the parent and its content is not visible to you.\n"
+                 if turn_in_flight else "")
     return (
         "[BOOMERANG FORK — you are a forked continuation of this same conversation, running in the\n"
         f"background. The turns above are yours. Parent session: {parent_session_id or '-'}. "
         f"Delegation ID: {delegation_id or '-'}.\n"
+        f"{in_flight}"
         f"Your task now: {goal} Execute\n"
         "autonomously: make reasonable assumptions, do NOT stop to ask questions. If you hit a genuine\n"
         "blocker, complete what you can and report the blocker in your summary.\n"
@@ -398,7 +405,8 @@ def fork_run_inputs(child: Any, goal: Any) -> Tuple[Any, Optional[List[Dict[str,
     history = getattr(child, "_fork_history", None)
     if not isinstance(history, list) or not isinstance(goal, str):
         return goal, None
-    frame = build_fork_frame(goal, getattr(child, "_fork_parent_session_id", None), getattr(child, "_delegation_id", None))
+    frame = build_fork_frame(goal, getattr(child, "_fork_parent_session_id", None), getattr(child, "_delegation_id", None),
+                             turn_in_flight=getattr(child, "_fork_turn_in_flight", False) is True)
     return frame, copy.deepcopy(history)
 
 

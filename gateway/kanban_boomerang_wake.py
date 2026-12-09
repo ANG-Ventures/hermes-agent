@@ -2983,6 +2983,7 @@ def _busy_fork_parent(live_parent: Any) -> Any:
         # (snapshot_parent's timeout): one more reason to wait; resolve_parent polls again.
         return None
     view._session_messages = frozen   # never the live list: the parent keeps appending to it
+    view._fork_turn_in_flight = True   # the fork frame says the cut turn is not visible (t_b32a173f)
     return view
 
 

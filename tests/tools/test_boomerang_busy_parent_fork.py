@@ -217,3 +217,56 @@ def test_child_of_a_live_parent_never_receives_a_stale_confirmation(shape, paren
     finally:
         child.close()
         parent.close()
+
+
+# t_b32a173f: the fork frame of a child cut from a mid-turn parent says the turn in flight is not
+# visible to it; an idle parent's frame is byte-identical to the frame before this change.
+_IN_FLIGHT_SENTENCE = "A turn is in flight in the parent and its content is not visible to you."
+
+
+def _frame_before(goal, parent_session_id, delegation_id):
+    """build_fork_frame as it was on main before t_b32a173f, kept literally as the idle oracle."""
+    return (
+        "[BOOMERANG FORK — you are a forked continuation of this same conversation, running in the\n"
+        f"background. The turns above are yours. Parent session: {parent_session_id or '-'}. "
+        f"Delegation ID: {delegation_id or '-'}.\n"
+        f"Your task now: {goal} Execute\n"
+        "autonomously: make reasonable assumptions, do NOT stop to ask questions. If you hit a genuine\n"
+        "blocker, complete what you can and report the blocker in your summary.\n"
+        "End with the structured handoff: Outcome / Changed / Commands-validation / Blockers.]"
+    )
+
+
+def test_idle_parent_fork_frame_is_unchanged():
+    parent = _warm_parent()
+    child = _build(parent)
+    try:
+        assert child._inherit_mode == "fork"
+        frame, _ = fork.fork_run_inputs(child, "verify the canary")
+        assert frame == _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
+        assert _IN_FLIGHT_SENTENCE not in frame
+    finally:
+        child.close()
+        parent.close()
+
+
+def test_busy_parent_fork_frame_says_the_turn_in_flight_is_not_visible():
+    parent, completed = _busy_parent()
+    view = ah._busy_fork_parent(parent)
+    child = _wake_build(view)
+    try:
+        assert child._inherit_mode == "fork"
+        frame, history = fork.fork_run_inputs(child, "verify the canary")
+        before = _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
+        assert frame.count(_IN_FLIGHT_SENTENCE) == 1
+        assert frame.replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == before   # one sentence, nothing else
+        # The sentence is in the frame (the trailing user row), never in the cached prefix.
+        assert _IN_FLIGHT_SENTENCE not in json.dumps(history, default=str)
+        child_req = _child_first_request(child)
+        assert _IN_FLIGHT_SENTENCE in json.dumps(child_req["messages"][-1], default=str)
+        assert _IN_FLIGHT_SENTENCE not in json.dumps(child_req["messages"][:-1], default=str)
+        _, parent_next = _run(parent, "and the next thing", completed)
+        assert _prefix_digest(child_req) == _prefix_digest(parent_next[0])
+    finally:
+        child.close()
+        parent.close()
