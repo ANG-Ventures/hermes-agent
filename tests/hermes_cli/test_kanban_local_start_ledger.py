@@ -268,7 +268,7 @@ def test_pinned_continuation_with_room_books_its_lease(pool_home):
     assert [(r["host"], r["job_id"]) for r in _pool_rows(pool_home)] == [("ace-ai", "t_pin")]
 
 
-@pytest.mark.parametrize("axis", ["psi_cpu_some10", "psi_mem_some10", "psi_io_some10"])
+@pytest.mark.parametrize("axis", ["psi_mem_some10", "psi_io_some10"])   # PSI cpu is no axis (hermes-home t_0b67f5cd)
 def test_a_null_stall_axis_on_a_linux_host_is_closed(pool_home, axis):
     """Operator addendum (a), 2026-11-06 21:3x: ace-media published psi_* = None. An unmeasured stall axis on a host
     that reports PSI reads CLOSED for a kanban start, on the pool pick and on a pinned take alike. Pinning test: this
@@ -278,9 +278,6 @@ def test_a_null_stall_axis_on_a_linux_host_is_closed(pool_home, axis):
     t0 = time.time()
     f = Fleet(t0)
     f.extra["ace-media"] = {axis: None}
-    # hermes-home #11513 (t_e0fbc8c9): under cpu_busy 0.5 PSI cpu is quota throttling and exempt, measured or not;
-    # at the floor the null cpu stall axis still closes the host
-    f.busy["ace-media"] = ad.PSI_CPU_BUSY_FLOOR
     plan = _plan(pool_home, f)
     keep, held = _kh.unified_filter(plan, ["ace-media"], None)
     assert keep == [] and held["ace-media"].startswith(f"unmeasured:{axis}"), held
