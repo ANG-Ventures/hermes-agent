@@ -46,7 +46,9 @@ class _SendAgent:
 
     def run_conversation(self, message, **kwargs):
         from agent.agent_runtime_helpers import repair_message_sequence
+        from agent.turn_context import take_turn_replay_row_timestamps
         self._current_turn_timestamp = time.time()
+        take_turn_replay_row_timestamps(self)  # the per-turn reset's step
         messages = [dict(m) for m in kwargs["conversation_history"]] + [{"role": "user", "content": message}]
         # The real pre-request alternation repair: an unanswered user row absorbs this turn's prompt.
         repair_message_sequence(self, messages)
@@ -121,7 +123,7 @@ def _resume_session(db, path, monkeypatch):
     return session
 
 
-def _first_request_wire(session, monkeypatch):
+def _first_request_wire(session, monkeypatch, prompt="are you there?"):
     """Wire bytes of the first request after the resume, through the real turn wiring (``_invoke_agent``)."""
     monkeypatch.setattr(server, "_load_interim_assistant_messages", lambda: False)
     monkeypatch.setattr(server, "_start_usage_ticker", lambda _sid, _agent: (
@@ -130,7 +132,7 @@ def _first_request_wire(session, monkeypatch):
     session["agent"] = agent
     st = server._TurnRun(agent=agent, one_turn_restore=None, terminal_callback=None, receipt_committed=True,
                          history=list(session["history"]))
-    server._invoke_agent("sid", session, st, "are you there?", "are you there?", None, [], None, None)
+    server._invoke_agent("sid", session, st, prompt, prompt, None, [], None, None)
     return agent.wire
 
 
@@ -291,6 +293,53 @@ def test_unanswered_confirmation_merged_into_the_new_prompt_is_aged(tmp_path, mo
         assert '"timestamp"' not in wire
     finally:
         db.close()
+
+
+QUOTING_PROMPT = 'What does the phrase "confirm reboot" mean? I am not approving anything.'
+
+
+@pytest.mark.parametrize("path", ["restore", "hydrate", "lazy"])
+@pytest.mark.parametrize("prompt", ["confirm reboot", QUOTING_PROMPT])
+def test_stale_unanswered_prefix_is_replaced_even_when_the_new_prompt_is_a_confirmation(
+        tmp_path, monkeypatch, path, prompt):
+    """F66 #2 / ruling r3: the stale merged prefix is ALWAYS replaced; the new prompt is sent as typed."""
+    db = _persist_unanswered(tmp_path, 3600)
+    try:
+        session = _resume_session(db, path, monkeypatch)
+        wire = _first_request_wire(session, monkeypatch, prompt=prompt)
+        sent = [m["content"] for m in json.loads(wire) if m["role"] == "user"][-1]
+        assert sent == SENTINEL + "\n\n" + prompt
+        assert CONFIRMATION not in wire
+        assert '"timestamp"' not in wire
+        assert _users(session["history"])[-1] == CONFIRMATION
+    finally:
+        db.close()
+
+
+def test_two_stale_stored_confirmations_merged_by_the_loader_both_expire(tmp_path, monkeypatch):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("s1", source="tui")
+    now = time.time()
+    db.append_message("s1", "user", "hello", timestamp=now - 7200)
+    db.append_message("s1", "assistant", "hi", timestamp=now - 7199)
+    db.append_message("s1", "user", CONFIRMATION, timestamp=now - 3600)
+    db.append_message("s1", "user", "confirm reboot", timestamp=now - 1800)
+    db.append_message("s1", "assistant", "ack", timestamp=now - 1)
+    try:
+        wire = _first_request_wire(_resume_session(db, "restore", monkeypatch), monkeypatch)
+        assert SENTINEL in wire and CONFIRMATION not in wire and "confirm reboot" not in wire
+    finally:
+        db.close()
+
+
+def test_per_turn_reset_clears_a_map_the_turn_did_not_stage():
+    """F66 #5: a reused agent run outside ``_invoke_agent`` never ages rows with an earlier turn's map."""
+    from agent.turn_context import take_turn_replay_row_timestamps
+    agent = SimpleNamespace(_pending_replay_row_timestamps={3: 1000.0})
+    take_turn_replay_row_timestamps(agent)
+    assert agent._replay_row_timestamps == {3: 1000.0} and agent._pending_replay_row_timestamps is None
+    take_turn_replay_row_timestamps(agent)
+    assert agent._replay_row_timestamps == {}
 
 
 @pytest.mark.parametrize(("age", "expired"), [(3600, True), (5, False)])

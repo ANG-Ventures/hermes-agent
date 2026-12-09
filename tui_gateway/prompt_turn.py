@@ -823,7 +823,7 @@ def _invoke_agent(
     if turn_author and "turn_author" in run_params:
         run_kwargs["turn_author"] = turn_author
     _adopt_submit_user_row(session, agent, run_kwargs["persist_user_message"], text)
-    agent._replay_row_timestamps = _replay_row_timestamps(session, run_kwargs["conversation_history"])
+    agent._pending_replay_row_timestamps = _replay_row_timestamps(session, run_kwargs["conversation_history"])
     # Live-rename hook: auto-titling fires inside the turn prologue.
     _title_key = session.get("session_key") or sid
     agent._on_session_title = lambda t, _src, _k=_title_key: _emit(

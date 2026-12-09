@@ -690,6 +690,14 @@ _PER_TURN_RESET_STATE: Tuple[Tuple[str, Any], ...] = (
 )
 
 
+def take_turn_replay_row_timestamps(agent: Any) -> None:
+    """Install the resumed-confirmation stored times staged for THIS turn (``_invoke_agent`` sets
+    ``_pending_replay_row_timestamps``) and clear the stage, so a run that did not stage one never ages
+    rows with another turn's map."""
+    agent._replay_row_timestamps = getattr(agent, "_pending_replay_row_timestamps", None) or {}
+    agent._pending_replay_row_timestamps = None
+
+
 def _reset_per_turn_agent_state(agent: Any) -> None:
     """Reset retry counters, guardrails, iteration and run budgets at turn start."""
     for name, value in _PER_TURN_RESET_STATE:
@@ -705,6 +713,7 @@ def _reset_per_turn_agent_state(agent: Any) -> None:
     # sends identical bytes. Distinct from note_turn_start's _inflight_turn_started, a
     # tripwire slot cleared at persist.
     agent._current_turn_timestamp = time.time()
+    take_turn_replay_row_timestamps(agent)
 
     # Pre-turn connection health check: clean up dead TCP connections.
     if agent.api_mode != "anthropic_messages":
@@ -1471,7 +1480,8 @@ def age_resumed_confirmations(agent: Any, messages: List[Dict[str, Any]], *, now
     resumed confirmation row as ``agent._replay_row_timestamps`` ({row id: epoch}). A plain row gets
     that ``timestamp`` so replay expiry can age it. A row whose confirmation was merged IN FRONT of
     newer text (``MERGED_TURN_PREFIX``: an unanswered confirmation absorbing the next prompt) has
-    only that prefix replaced by the expiry sentinel when stale, so the newer text survives. Rows
+    only that prefix replaced by the expiry sentinel when stale, ALWAYS, so the newer text survives
+    as typed (even when it is itself, or quotes, a confirmation). Rows
     are copied, never mutated."""
     from agent.message_metadata import MERGED_TURN_PREFIX
     from agent.replay_cleanup import (
@@ -1490,13 +1500,17 @@ def age_resumed_confirmations(agent: Any, messages: List[Dict[str, Any]], *, now
         head, content = msg.get(MERGED_TURN_PREFIX), msg.get("content")
         rest = content[len(head) + 2:] if (isinstance(head, str) and head and isinstance(content, str)
                                             and content.startswith(head + "\n\n")) else None
-        if rest is None or not is_dangerous_confirmation(head) or is_dangerous_confirmation(rest):
+        if rest is None or not is_dangerous_confirmation(head):
             out.append({**msg, "timestamp": stamp})
             continue
         if 0 <= now - stamp <= _DANGEROUS_CONFIRMATION_EXPIRY_SECONDS:
             out.append(msg)
             continue
         aged = {**msg, "content": _EXPIRED_CONFIRMATION_SENTINEL + "\n\n" + rest}
+        if is_dangerous_confirmation(rest):
+            # Two stored confirmations merged by the loader still collapse on replay (the rest of a
+            # prefix row is aged too); on this turn's own row the stamp is inert (never canonicalized).
+            aged["timestamp"] = stamp
         drop_stale_api_content(aged)
         out.append(aged)
     return out
