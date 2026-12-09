@@ -45,8 +45,11 @@ class _SendAgent:
         return False
 
     def run_conversation(self, message, **kwargs):
+        from agent.agent_runtime_helpers import repair_message_sequence
         self._current_turn_timestamp = time.time()
-        messages = list(kwargs["conversation_history"]) + [{"role": "user", "content": message}]
+        messages = [dict(m) for m in kwargs["conversation_history"]] + [{"role": "user", "content": message}]
+        # The real pre-request alternation repair: an unanswered user row absorbs this turn's prompt.
+        repair_message_sequence(self, messages)
         request, _ = build_api_messages(
             self, messages, current_turn_user_idx=len(messages) - 1,
             ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="")
@@ -258,5 +261,73 @@ def test_editing_a_later_turn_after_resume_archives_only_the_cut_rows(tmp_path, 
         assert snap(after[:4]) == snap(before[:4])
         assert [m["active"] for m in after[4:]] == [0, 0] and len(after) == len(before)
         assert SENTINEL not in json.dumps([m["content"] for m in after])
+    finally:
+        db.close()
+
+
+# --- Prism 1e7a0bfeea17 / bc71a693b0cf: request paths other than the plain replay prefix ---
+
+def _persist_unanswered(tmp_path, age):
+    """The backend stopped after saving the confirmation, before any assistant reply (#59607's shape)."""
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("s1", source="tui")
+    now = time.time()
+    db.append_message("s1", "user", "please shut the host down", timestamp=now - 7200)
+    db.append_message("s1", "assistant", "Reply with the confirmation phrase to proceed.", timestamp=now - 7199)
+    db.append_message("s1", "user", CONFIRMATION, timestamp=now - age)
+    return db
+
+
+@pytest.mark.parametrize("path", ["restore", "hydrate"])
+@pytest.mark.parametrize(("age", "expired"), [(3600, True), (5, False)])
+def test_unanswered_confirmation_merged_into_the_new_prompt_is_aged(tmp_path, monkeypatch, path, age, expired):
+    db = _persist_unanswered(tmp_path, age)
+    try:
+        session = _resume_session(db, path, monkeypatch)
+        assert _users(session["history"])[-1] == CONFIRMATION
+        wire = _first_request_wire(session, monkeypatch)
+        assert "are you there?" in wire, "the new prompt is never dropped"
+        assert (SENTINEL in wire, CONFIRMATION in wire) == (expired, not expired)
+        assert '"timestamp"' not in wire
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(("age", "expired"), [(3600, True), (5, False)])
+def test_fresh_codex_thread_seed_ages_resumed_confirmation(tmp_path, monkeypatch, age, expired):
+    from agent import codex_runtime
+    from agent.transports import codex_app_server_session as sess_mod
+    requests = []
+
+    class _Client:
+        def __init__(self, **_kw):
+            pass
+
+        def close(self):
+            pass
+
+        def initialize(self, **_kw):
+            return {}
+
+        def request(self, method, params=None, timeout=None):
+            requests.append((method, params))
+            return {"thread": {"id": "fresh"}}
+
+    monkeypatch.setattr(sess_mod, "CodexAppServerClient", _Client)
+    db = _persist(tmp_path, age)
+    try:
+        session = _resume_session(db, "restore", monkeypatch)
+        history = list(session["history"])
+        agent = SimpleNamespace(_codex_session=None, session_cwd="/tmp", tool_progress_callback=None,
+                                _cached_system_prompt="SOUL", ephemeral_system_prompt=None,
+                                _current_turn_timestamp=time.time(),
+                                _replay_row_timestamps=server._replay_row_timestamps(session, history))
+        codex_runtime._ensure_codex_session(agent, history + [{"role": "user", "content": "are you there?"}])
+        agent._codex_session.ensure_started()
+        (params,) = [p for (m, p) in requests if m == "thread/start"]
+        seed = params["developerInstructions"]
+        assert "Acknowledged." in seed
+        assert (SENTINEL in seed, CONFIRMATION in seed) == (expired, not expired)
+        assert _users(session["history"])[-1] == CONFIRMATION
     finally:
         db.close()
