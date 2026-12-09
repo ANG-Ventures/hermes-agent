@@ -246,3 +246,74 @@ def test_filename_only_row_tries_routed_profile_cache_dir(fleet, tmp_path, monke
         assert "RoutedSecret-7" not in redact_sensitive_text("code RoutedSecret-7")
     finally:
         reset_secret_scope(tok)
+
+
+def test_ledger_read_failure_logs_once_per_kind(fleet, caplog):
+    # Apollo send-back / Prism acc9ae1677ba: a persistent ledger read failure must not make every redactor
+    # call (including the one formatting the warning) log again. Each kind logs at most once per process.
+    ss = _ss()
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    p.mkdir()
+    before = ss.WARNINGS.get("list_unreadable", 0)
+    with caplog.at_level(logging.DEBUG, logger="agent.secret_served"):
+        for _ in range(1000):
+            assert redact_sensitive_text("still returns") == "still returns"
+    recs = [r for r in caplog.records if r.name == "agent.secret_served"]
+    assert len(recs) == 1, [r.getMessage() for r in recs]
+    assert ss.WARNINGS.get("list_unreadable", 0) >= before + 1000  # the counter keeps counting silently
+
+
+def test_json_escaped_value_masked_in_terminal_output(fleet):
+    # Apollo send-back / Prism 9e534fc8d623, 6f23aee92e80: a value as it appears inside JSON text.
+    _record(fleet, "q.json", 'north"gate')
+    _serve(fleet, "q.json")
+    out = redact_terminal_output(json.dumps({"stdout": 'north"gate'}), "cat result.json")
+    assert "north" not in json.loads(out)["stdout"]
+    _record(fleet, "u.json", "caf\u00e9-kodeword")
+    _serve(fleet, "u.json")
+    out = redact_terminal_output(json.dumps({"stdout": "caf\u00e9-kodeword"}), "cat result.json")
+    assert "kodeword" not in json.loads(out)["stdout"]
+
+
+def test_deeply_nested_row_is_skipped_and_known_values_kept(fleet):
+    # Apollo send-back / Prism 4e4a5be285c5: RecursionError on one row is a bad row, not a lost session.
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    (fleet / "secrets" / "op-cache" / "one.json").unlink()
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    with open(p, "a") as f:
+        f.write("[" * 200000 + "]" * 200000 + "\n")
+    _record(fleet, "two.json", "LaterSecret-2")
+    _serve(fleet, "two.json")
+    out = redact_sensitive_text("x FirstSecret-1 y LaterSecret-2 z")
+    assert "FirstSecret-1" not in out and "LaterSecret-2" not in out
+
+
+def test_sessions_without_a_list_take_no_slot(fleet, monkeypatch):
+    # Apollo send-back / Prism d4ca81a1f4d8: many list-less sessions must not evict the one holding values.
+    ss = _ss()
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    (fleet / "secrets" / "op-cache" / "one.json").unlink()  # memory is all that is left
+    for i in range(ss._MAX_SESSIONS + 50):
+        monkeypatch.setenv("HERMES_SESSION_ID", f"other_{i}")
+        redact_sensitive_text("x FirstSecret-1 y")
+    assert len(ss._SESSIONS) == 1
+    monkeypatch.setenv("HERMES_SESSION_ID", SID)
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+
+
+def test_eviction_never_drops_the_current_session(fleet, monkeypatch):
+    ss = _ss()
+    monkeypatch.setattr(ss, "_MAX_SESSIONS", 2)
+    for i in range(3):
+        sid = f"s{i}"
+        p = fleet / "state" / "secret-served" / f"{sid}.jsonl"
+        _record(fleet, f"{sid}.json", f"SessSecret-{i}")
+        p.write_text(json.dumps({"cache_file": f"{sid}.json", "class": "recovery", "ts": 1}) + "\n")
+        monkeypatch.setenv("HERMES_SESSION_ID", sid)
+        assert f"SessSecret-{i}" not in redact_sensitive_text(f"x SessSecret-{i} y")
+    assert len(ss._SESSIONS) == 2
+    assert any(k.endswith("s2.jsonl") for k in ss._SESSIONS)

@@ -46,13 +46,25 @@ _LOCAL = threading.local()
 _SESSIONS: dict = {}
 # Counted warnings (no values): missing/unreadable list or record, refused class, cap hit.
 WARNINGS: dict = {}
+# Kinds already logged by this process: each logs once, the counter keeps counting silently.
+_LOGGED: set = set()
 
 
 def _count(kind: str, n: int = 1) -> None:
     WARNINGS[kind] = WARNINGS.get(kind, 0) + n
-    # Kind and count only: never a value, a length or a prefix (D4).
-    (logger.debug if kind == "list_missing" else logger.warning)(
-        "secret-served: %s (count %d)", kind, WARNINGS[kind])
+    if kind in _LOGGED:
+        return
+    _LOGGED.add(kind)
+    # Formatting this record may run the redactor; while it is emitted, served_values() uses only
+    # what is cached and never re-reads the ledger (Prism acc9ae1677ba: no log feedback loop).
+    prev = getattr(_LOCAL, "busy", False)
+    _LOCAL.busy = True
+    try:
+        # Kind and count only: never a value, a length or a prefix (D4).
+        (logger.debug if kind == "list_missing" else logger.warning)(
+            "secret-served: %s (count %d, further ones counted silently)", kind, WARNINGS[kind])
+    finally:
+        _LOCAL.busy = prev
 
 
 def _fleet_root() -> Path:
@@ -79,12 +91,16 @@ def _session_ids() -> list:
 
 
 def _forms(value: str):
-    """The whole value, each line, each whitespace token; only those of MIN_LEN or more chars."""
+    """The whole value, each line, each whitespace token; only those of MIN_LEN or more chars. Each
+    also as it reads inside JSON text when that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
     seen = set()
     for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()), *value.split()):
-        if len(cand) >= MIN_LEN and cand not in seen:
-            seen.add(cand)
-            yield cand
+        if len(cand) < MIN_LEN:
+            continue
+        for form in (cand, json.dumps(cand)[1:-1], json.dumps(cand, ensure_ascii=False)[1:-1]):
+            if form not in seen:
+                seen.add(form)
+                yield form
 
 
 def _cache_dirs(root: Path) -> tuple:
@@ -172,7 +188,7 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = ()):
             continue
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError, MemoryError):  # Prism 4e4a5be285c5: a bad row, skipped
             _count("list_bad_line")
             continue
         if not isinstance(row, dict):
@@ -248,9 +264,17 @@ def served_values() -> tuple:
                         # loaded and leave the old signature so the next call retries the read.
                         values, sig = known, (entry["sig"] if entry is not None else None)
                     _SESSIONS.pop(key, None)
-                    _SESSIONS[key] = entry = {"sig": sig, "values": values}
-                    while len(_SESSIONS) > _MAX_SESSIONS:
-                        del _SESSIONS[next(iter(_SESSIONS))]
+                    entry = {"sig": sig, "values": values}
+                    # Prism d4ca81a1f4d8: a session with no list and no values takes no slot; eviction
+                    # drops the oldest value-less entry first and never one of the current session's.
+                    if sig is not None or values:
+                        _SESSIONS[key] = entry
+                        current = {str(root / "state" / "secret-served" / f"{s}.jsonl") for s in sids}
+                        while len(_SESSIONS) > _MAX_SESSIONS:
+                            others = [k for k in _SESSIONS if k not in current]
+                            if not others:
+                                break
+                            del _SESSIONS[next((k for k in others if not _SESSIONS[k]["values"]), others[0])]
                     if sig is not None and values is not known:
                         loaded.append(len(values))
                 out.extend(entry["values"])
@@ -286,3 +310,4 @@ def clear_served_values() -> None:
     """Drop every cached session list (tests / profile teardown)."""
     with _LOCK:
         _SESSIONS.clear()
+        _LOGGED.clear()
