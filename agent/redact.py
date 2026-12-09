@@ -1281,6 +1281,10 @@ _OTP_SEED_LABELED_RE = re.compile(
 )
 
 
+# Off only for the structural guard's backstop over a rebuild of already-masked pattern output (Prism 42f2bb1d2fe4).
+_SSN_LABEL_OFF = contextvars.ContextVar("_redact_ssn_label_off", default=False)
+
+
 def _ssn_otp_enabled() -> bool:
     """``security.redact_ssn_and_otp_seeds`` (default true); read only when a candidate matched."""
     try:
@@ -1302,7 +1306,7 @@ def _redact_ssn_and_otp_seeds(text: str) -> str:
     # Substring gates on one lowered copy (~0.1 ms / 200 KB) keep the label regexes off ordinary output.
     low = text.lower()
     ssn_dashed = "-" in text and any(_ssn_dashed_hit(text, m.start()) for m in _SSN_DASHED_RE.finditer(text))
-    ssn_labeled = ("ssn" in low or "social" in low) and _SSN_LABELED_RE.search(text)
+    ssn_labeled = ("ssn" in low or "social" in low) and not _SSN_LABEL_OFF.get() and _SSN_LABELED_RE.search(text)
     otp_uri = "otpauth" in low and _OTPAUTH_SECRET_RE.search(text)
     otp_labeled = (("secret" in low or "setup" in low or "authenticator" in low or "manual" in low)
                    and _OTP_SEED_LABELED_RE.search(text))
@@ -1412,12 +1416,16 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
 _JSON_GUARD_OFF = contextvars.ContextVar("_redact_json_guard_off", default=False)
 
 
-def _pattern_pass(fn, text: str) -> str:
-    """``fn`` (a redact entry point) with the structural guard switched off: the regex passes only."""
+def _pattern_pass(fn, text: str, ssn_label: bool = True) -> str:
+    """``fn`` (a redact entry point) with the structural guard switched off: the regex passes only.
+    ``ssn_label=False`` also switches off the labelled-SSN pattern."""
     token = _JSON_GUARD_OFF.set(True)
+    label_token = _SSN_LABEL_OFF.set(True) if not ssn_label else None
     try:
         return fn(text)
     finally:
+        if label_token is not None:
+            _SSN_LABEL_OFF.reset(label_token)
         _JSON_GUARD_OFF.reset(token)
 
 
@@ -1507,8 +1515,10 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
     rebuilt = lead + _json_dumps_literals(redacted, ensure_ascii=False, **_json_layout(doc, body)) + tail
     # Backstop: one pattern pass over the rebuild. A change that parses is taken; a change that does not means
     # the rebuild left something the patterns mask, so the pattern output of the input stands (masked beats
-    # parseable).
-    again = _pattern_pass(leaf, rebuilt)
+    # parseable). Rebuilt from the pattern output (no ``pair``), every labelled SSN of the input is masked already;
+    # a new label match can only reach across a digit-free mask into the next field (``"ssn":"*********","id":[9d]``),
+    # so the labelled-SSN pattern stays off there (Prism 42f2bb1d2fe4). The walk masks SSNs under SSN keys.
+    again = _pattern_pass(leaf, rebuilt, ssn_label=pair is not None)
     if again != rebuilt:
         try:
             parse(again.strip())

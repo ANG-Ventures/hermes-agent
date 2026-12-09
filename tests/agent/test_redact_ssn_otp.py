@@ -392,3 +392,17 @@ def test_null_ssn_beside_id_on_its_own_line_unchanged():
     raw = json.dumps({"ssn": None, "id": int(_NESTED_SSN)}, indent=2)
     assert redact_sensitive_text(raw, force=True) == raw
     assert redact_terminal_output(raw, "cat report.json") == raw
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+@pytest.mark.parametrize("id_value", ["list", "scalar"])
+def test_backstop_does_not_reach_across_a_masked_ssn_into_a_sibling(id_value, layout):
+    # Prism 42f2bb1d2fe4: after the direct SSN is masked, the label regex's gap can span the digit-free mask into
+    # the next field. The array id then broke the rebuild (nested SSN exposed); the scalar id was overwritten.
+    import json
+    other, nested = "9876" + "54321", "2345" + "67890"
+    sid = [int(other)] if id_value == "list" else int(other)
+    raw = json.dumps({"ssn": _NESTED_SSN, "id": sid, "person": {"ssn": {"history": {"value": nested}}}}, **layout)
+    for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+        assert _NESTED_SSN not in out and nested not in out, out
+        assert json.loads(out)["id"] == sid, out
