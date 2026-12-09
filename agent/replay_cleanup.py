@@ -194,11 +194,38 @@ _EXPIRED_CONFIRMATION_SENTINEL = (
 )
 
 
+_CONFIRMATION_TEXT_BLOCK_TYPES = frozenset({"text", "input_text"})
+
+
+def _confirmation_text(content: Any) -> str:
+    """The user-visible text of a message's content: a string, or the text/input_text blocks of a list.
+
+    Any other shape (or block) reads as no text, so it is never taken for a confirmation.
+    """
+    if isinstance(content, str):
+        content = [content]
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif (
+            isinstance(block, dict)
+            and isinstance(block.get("type"), str)
+            and block["type"] in _CONFIRMATION_TEXT_BLOCK_TYPES
+            and isinstance(block.get("text"), str)
+        ):
+            parts.append(block["text"])
+    # Every shape normalises here: runs of spaces and line breaks, and block boundaries, read as one space, so a
+    # block list and its persisted form (the session flush joins text blocks with newlines) give the same answer.
+    # A tab, a non-breaking space and any other whitespace stay as written and do not bridge two words.
+    return re.sub(r"[ \r\n]+", " ", " ".join(parts))
+
+
 def is_dangerous_confirmation(content: Any) -> bool:
-    """True if user-message text contains a known dangerous confirmation phrase."""
-    if not isinstance(content, str):
-        return False
-    lowered = content.strip().lower()
+    """True if user-message text (string or text/input_text blocks) contains a known dangerous confirmation phrase."""
+    lowered = _confirmation_text(content).strip().lower()
     return any(pattern in lowered for pattern in _DANGEROUS_CONFIRMATION_PATTERNS)
 
 
@@ -235,7 +262,7 @@ def strip_stale_dangerous_confirmations(
             continue
         logger.debug(
             "Redacting stale dangerous-confirmation text in user message (age=%.1fs, expiry=%.1fs): %r",
-            age, expiry_seconds, (msg.get("content") or "")[:80],
+            age, expiry_seconds, _confirmation_text(msg.get("content"))[:80],
         )
         redacted = dict(msg)
         redacted["content"] = _EXPIRED_CONFIRMATION_SENTINEL
