@@ -63,6 +63,7 @@ import copy
 import enum
 import functools
 import json
+import math
 import os
 import re
 import threading
@@ -685,6 +686,13 @@ def _get_child_max_wall_seconds(child_timeout: Optional[float]) -> Optional[floa
         return default
     if parsed == 0:
         return default
+    if not math.isfinite(parsed):
+        logger.warning(
+            "delegation.child_max_wall_seconds=%r is not finite; using %sx child_timeout",
+            val,
+            DEFAULT_CHILD_MAX_WALL_MULTIPLIER,
+        )
+        return default
     return max(floor, parsed)
 
 
@@ -930,6 +938,9 @@ class _LateCompletion:
         self.done = threading.Event()
         self.entry: Optional[Dict[str, Any]] = None
         self.result_path: Optional[str] = None
+        # Monotonic time after which a joining unit stops waiting for this
+        # thread to publish (wall ceiling + _LATE_JOIN_MARGIN_SECONDS).
+        self.join_deadline: Optional[float] = None
 
 
 # Bounded wait for the live turn after a stop decision, before the result is
@@ -937,6 +948,10 @@ class _LateCompletion:
 # (floor _CHILD_TIMEOUT_FLOOR_S). Only delivery is bounded by it: persistence teardown waits
 # for the turn to exit (docs/dev/delegate-child-lifecycle.md, I2).
 _LATE_STOP_DRAIN_SECONDS = 5.0
+# How long past the child's wall ceiling a joining unit (gateway /background,
+# async recovery) waits for the late thread to publish before it reports the
+# result as not published. Covers the stop drain plus persistence.
+_LATE_JOIN_MARGIN_SECONDS = 60.0
 
 #: How long delegate_task waits for a kanban unit's card to spawn (or fall back) before it reports
 #: the runtime as pending. A refusal is immediate; a failed spawn's fence wait is up to ~12 s.
@@ -1560,6 +1575,8 @@ def _start_late_completion(
     if ceiling and _hung_s:
         ceiling = min(ceiling, _hung_s)
     wall_deadline = child_start + max_wall if max_wall else None
+    if wall_deadline is not None:
+        handle.join_deadline = wall_deadline + _LATE_JOIN_MARGIN_SECONDS
     approval_cb = _get_subagent_approval_callback()
     # The explicit lifecycle (docs/dev/delegate-child-lifecycle.md). The
     # owner fires the entry edge; the first turn is the live turn.
@@ -1612,7 +1629,7 @@ def _start_late_completion(
                 stream_callback=stream_callback,
             )
 
-    def _late() -> None:
+    def _late_body() -> None:
         error: Optional[str] = None
         result: Dict[str, Any] = {}
         stop: Optional[str] = None  # "hung" | "wall" | "retry_hung" | "retry_wall"
@@ -1627,7 +1644,7 @@ def _start_late_completion(
                 if outcome != "done":
                     stop = outcome
             result = raw if isinstance(raw, dict) else {}
-        except Exception as exc:
+        except BaseException as exc:  # SystemExit from a child turn too: always publish
             error = f"{type(exc).__name__}: {exc}"
 
         schema_valid: Optional[bool] = None
@@ -1647,6 +1664,14 @@ def _start_late_completion(
                 stop = f"retry_{stalled.reason}"
             except Exception:
                 logger.warning("late schema validation failed", exc_info=True)
+            except BaseException as exc:
+                # SystemExit in the correction turn: report it on the normal
+                # path, keeping the first answer (Prism 9c8dcc5d6723).
+                error = (
+                    f"Subagent schema-correction turn raised {type(exc).__name__}: "
+                    f"{exc} after it was reported {TIMED_OUT_RUNNING}. "
+                    "The first answer is kept."
+                )
         # I3: the attempt count is the machine's, not a local's.
         schema_retries = lc.corrections
         hung = stop is not None
@@ -1802,6 +1827,7 @@ def _start_late_completion(
         try:
             # Lease, registry and parent link go at the stop decision (#1535);
             # they hold no transcript data. Persistence teardown is below.
+            handles_released[0] = True
             _release_child_handles(
                 child, parent_agent, subagent_id, child_pool, leased_cred_id
             )
@@ -1891,6 +1917,65 @@ def _start_late_completion(
             # that is already entered.
             live.add_done_callback(lambda f: exit_ctx.copy().run(_settle, f))
 
+    handles_released = [False]  # set by _late_body once it releases the handles
+
+    def _late() -> None:
+        # Always publish: a joining unit waits on handle.done.
+        try:
+            _late_body()
+        except BaseException as exc:
+            if handle.done.is_set():
+                logger.warning("delegate_task late thread failed after publish", exc_info=True)
+            else:
+                logger.error("delegate_task late thread failed before publish: %s", late_id, exc_info=True)
+                entry = {
+                    "task_index": task_index,
+                    "subagent_id": subagent_id,
+                    "status": "error",
+                    "summary": None,
+                    "exit_reason": "error",
+                    "after": TIMED_OUT_RUNNING,
+                    "late_result_id": late_id,
+                    "error": f"late-completion thread failed: {type(exc).__name__}: {exc}",
+                }
+                # Close steering first, then report what was accepted and never
+                # delivered, as the normal completion path does (Prism 2138d65fa1cf).
+                try:
+                    pending = _close_and_read_missed(subagent_id, child)
+                except BaseException:
+                    pending = None
+                    logger.warning("late fallback steer read failed", exc_info=True)
+                if isinstance(pending, str) and pending.strip():
+                    entry["missed_steer"] = pending
+                    entry["error"] += (
+                        " [steer did not land before the subagent stopped: "
+                        f"{pending}]"
+                    )
+                try:
+                    _record_late_result(handle, entry, child=child, parent_agent=parent_agent)
+                except BaseException:
+                    logger.warning("late result record failed", exc_info=True)
+                handle.entry = entry
+                handle.done.set()
+                if not handle.absorbed:
+                    with _late_results_lock:
+                        _late_handles.pop(late_id, None)
+            # The runner handed this child to us: close steering, release its
+            # handles once, and end the run through the one door (idempotent).
+            try:
+                if subagent_id:
+                    _close_subagent_steering(subagent_id, child)
+                if not handles_released[0]:
+                    handles_released[0] = True
+                    _release_child_handles(
+                        child, parent_agent, subagent_id, child_pool, leased_cred_id
+                    )
+            except BaseException:
+                logger.warning("late fallback handle release failed", exc_info=True)
+            try:
+                _teardown(child, "late_failed", owner=True)
+            except BaseException:
+                logger.warning("late fallback teardown failed", exc_info=True)
 
     # A bare Thread starts with an EMPTY context: run _late in a copy of the
     # spawning thread's context so profile-scoped state (the context-local
@@ -1911,7 +1996,9 @@ def _join_late_result(entry: Dict[str, Any]) -> Dict[str, Any]:
     """Replace a TIMED_OUT_RUNNING entry with the child's real late result.
 
     Used by async/recovery units, which must not finalize while a child is
-    still live. Bounded: the late thread's hang ceiling ends a stuck child.
+    still live. Bounded: the late thread's hang ceiling ends a stuck child,
+    and the wait itself stops at the handle's join_deadline (wall ceiling +
+    margin) with an honest "not published" entry.
     """
     if entry.get("status") != TIMED_OUT_RUNNING:
         return entry
@@ -1923,9 +2010,38 @@ def _join_late_result(entry: Dict[str, Any]) -> Dict[str, Any]:
             "timed_out_running", entry.get("subagent_id"),
         )
         return entry
-    handle.done.wait()
+    if handle.join_deadline is None:
+        published = handle.done.wait()
+    else:
+        # In chunks: Event.wait raises OverflowError above threading.TIMEOUT_MAX.
+        published = handle.done.is_set()
+        while not published:
+            remaining = handle.join_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            published = handle.done.wait(min(remaining, threading.TIMEOUT_MAX))
+        published = published or handle.done.is_set()
     with _late_results_lock:
         _late_handles.pop(handle.late_result_id, None)
+    if not published:
+        logger.error(
+            "delegate_task: late result %s not published by its join deadline",
+            handle.late_result_id,
+        )
+        late = {k: v for k, v in entry.items() if k not in ("note", "control")}
+        late.update(
+            status="error",
+            exit_reason="late_result_unpublished",
+            summary=None,
+            error=(
+                "Subagent result not published: the late-completion thread did not "
+                "report by the child's wall ceiling plus "
+                f"{_LATE_JOIN_MARGIN_SECONDS:g}s. If it records later, it is in "
+                "delegate_task(action='list') late_results as "
+                f"{handle.late_result_id}."
+            ),
+        )
+        return late
     late = dict(handle.entry or {})
     late["task_index"] = entry.get("task_index", late.get("task_index"))
     return late
