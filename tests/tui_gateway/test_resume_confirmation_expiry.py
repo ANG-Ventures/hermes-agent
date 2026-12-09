@@ -387,7 +387,7 @@ def test_fresh_codex_thread_seed_ages_resumed_confirmation(tmp_path, monkeypatch
 
 # --- t_e92b8f61 (B): a compaction that carries a loader-merged row keeps the oldest stored time it names ---
 
-def _persist_merged(tmp_path, age):
+def _persist_merged(tmp_path, age, answered=True):
     """A notice row and the confirmation stored as two adjacent user rows: a cold resume merges them."""
     db = SessionDB(tmp_path / "state.db")
     db.create_session("s1", source="tui")
@@ -396,14 +396,15 @@ def _persist_merged(tmp_path, age):
     db.append_message("s1", "assistant", "Reply with the confirmation phrase to proceed.", timestamp=now - 7199)
     db.append_message("s1", "user", "old notice", timestamp=now - age - 1)
     db.append_message("s1", "user", CONFIRMATION, timestamp=now - age)
-    db.append_message("s1", "assistant", "Acknowledged.", timestamp=now - age + 1)
+    if answered:
+        db.append_message("s1", "assistant", "Acknowledged.", timestamp=now - age + 1)
     return db
 
 
-def _compact_merged(db, session, form):
+def _compact_merged(db, session, form, answered=True):
     """Compact with the resumed (merged) confirmation row carried in the tail, in place or by rotation.
     Returns the session id of the tip."""
-    tail = [dict(m) for m in session["history"][-2:]]
+    tail = [dict(m) for m in session["history"][-2 if answered else -1:]]
     assert tail[0]["content"] == "old notice\n\n" + CONFIRMATION and tail[0].get("_absorbed_row_ids")
     compacted = [{"role": "user", "content": "[summary] the host shutdown was discussed"},
                  {"role": "assistant", "content": "Noted."}, *tail]
@@ -457,5 +458,41 @@ def test_replay_lookup_reads_only_the_named_rows_in_one_query(tmp_path, monkeypa
         assert len(reads) == 1
         sql, params = reads[0]
         assert "id IN" in sql and params == ["s1", *sorted(named)]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("form", ["in-place", "rotated"])
+@pytest.mark.parametrize(("age", "expired"), [(3600, True), (5, False)])
+def test_compaction_carrying_an_unanswered_merged_confirmation_keeps_its_stored_age(
+        tmp_path, monkeypatch, form, age, expired):
+    """Prism 54a7e9d51614: the carried merged confirmation is the LAST row (no reply yet), so the next prompt is
+    merged into it and it is this turn's own row, which replay canonicalization never reads."""
+    db = _persist_merged(tmp_path, age, answered=False)
+    try:
+        session = _resume_session(db, "restore", monkeypatch)
+        tip = _compact_merged(db, session, form, answered=False)
+        for live in (session, _resume_session(db, "restore", monkeypatch, target=tip)):
+            wire = _first_request_wire(live, monkeypatch)
+            assert (SENTINEL in wire, CONFIRMATION in wire) == (expired, not expired)
+            assert "are you there?" in wire and '"timestamp"' not in wire
+    finally:
+        db.close()
+
+
+def test_carry_fallback_reads_named_rows_under_a_999_variable_limit(tmp_path):
+    """Prism ed81f0de7956: a carried row naming more rows than SQLite binds in one statement still gets its time."""
+    import sqlite3
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        db.create_session("s1", source="tui")
+        now = time.time()
+        db.append_messages_batch("s1", [{"role": "user", "content": f"n{i}", "timestamp": now - 5000 + i}
+                                        for i in range(1000)])
+        ids = [m["id"] for m in db.get_messages("s1")]
+        db._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        carried = [{"role": "user", "content": "merged text", "_row_id": ids[-1], "_absorbed_row_ids": ids[:-1]}]
+        db._carry_parent_timestamps(db._conn, "s1", carried)
+        assert carried[0].get("timestamp") == pytest.approx(now - 5000)
     finally:
         db.close()

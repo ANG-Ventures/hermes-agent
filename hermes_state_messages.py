@@ -798,9 +798,10 @@ class SessionMessagesMixin:
                      for i in candidates if i not in matched}
             wanted = sorted({r for ids in named.values() for r in ids})
             if wanted:
-                stored = {row[0]: row[1] for row in conn.execute(
-                    f"SELECT id, timestamp FROM messages WHERE session_id = ? AND id IN ({_placeholders(wanted)})",
-                    [parent_session_id, *wanted]).fetchall()}
+                stored = {row[0]: row[1] for start in range(0, len(wanted), 900) for row in conn.execute(
+                    f"SELECT id, timestamp FROM messages WHERE session_id = ? "
+                    f"AND id IN ({_placeholders(wanted[start:start + 900])})",
+                    [parent_session_id, *wanted[start:start + 900]]).fetchall()}
                 for i, ids in named.items():
                     times = [t for r in ids if (t := coerce_epoch(stored.get(r), field="message timestamp")) is not None]
                     if times:

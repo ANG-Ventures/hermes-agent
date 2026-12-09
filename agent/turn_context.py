@@ -1487,13 +1487,19 @@ def age_resumed_confirmations(agent: Any, messages: List[Dict[str, Any]], *, now
     from agent.replay_cleanup import (
         _DANGEROUS_CONFIRMATION_EXPIRY_SECONDS, _EXPIRED_CONFIRMATION_SENTINEL, is_dangerous_confirmation,
     )
+    from hermes_cli.timefmt import coerce_epoch
 
     stamps = getattr(agent, "_replay_row_timestamps", None)
-    if not isinstance(stamps, dict) or not stamps:
+    stamps = stamps if isinstance(stamps, dict) else {}
+    if not stamps and not any(isinstance(m, dict) and MERGED_TURN_PREFIX in m and "timestamp" in m for m in messages):
         return messages
     out = []
     for msg in messages:
-        stamp = stamps.get(msg.get("_row_id")) if isinstance(msg, dict) and "timestamp" not in msg else None
+        own = isinstance(msg, dict) and "timestamp" in msg
+        # A row that already carries its stored time (a compaction carried it) is aged by that time, but only when
+        # a confirmation was merged in front of newer text: replay expiry never reads this turn's own row.
+        stamp = (coerce_epoch(msg.get("timestamp"), field="message timestamp") if own and MERGED_TURN_PREFIX in msg
+                 else None if own else stamps.get(msg.get("_row_id")) if isinstance(msg, dict) else None)
         if stamp is None:
             out.append(msg)
             continue
@@ -1501,7 +1507,7 @@ def age_resumed_confirmations(agent: Any, messages: List[Dict[str, Any]], *, now
         rest = content[len(head) + 2:] if (isinstance(head, str) and head and isinstance(content, str)
                                             and content.startswith(head + "\n\n")) else None
         if rest is None or not is_dangerous_confirmation(head):
-            out.append({**msg, "timestamp": stamp})
+            out.append(msg if own else {**msg, "timestamp": stamp})
             continue
         if 0 <= now - stamp <= _DANGEROUS_CONFIRMATION_EXPIRY_SECONDS:
             out.append(msg)
