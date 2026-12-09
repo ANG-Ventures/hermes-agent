@@ -1263,13 +1263,18 @@ def _redact_url_credentials(text: str, code_file: bool) -> str:
 _SSN_DASHED_RE = re.compile(r"\d\d\d-\d\d-\d\d\d\d(?![\w-])")
 _SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])[^\d\n]{0,20}?)(?<!\d)\d{9}(?!\d)",
                              re.IGNORECASE)
+_QUOTED_KEY_TAIL_RE = re.compile(r"[\"']\s*:\s*$")
 # The secret inside an otpauth:// URI (and the seed payload of an otpauth-migration:// export).
-_OTPAUTH_SECRET_RE = re.compile(r"(otpauth(?:-migration)?://[^\s?#]*\?(?:[^\s#]*?&)?(?:secret|data)=)([^&\s#\"'<>]+)",
-                                re.IGNORECASE)
+# One URI at a time: the path and query never cross a quote or bracket (compact JSON lists of URIs);
+# a seed written in space-separated groups of four is masked whole.
+_OTPAUTH_SECRET_RE = re.compile(
+    r"(otpauth(?:-migration)?://[^\s?#\"'<>]*\?(?:[^\s#\"'<>]*?&)?(?:secret|data)=)"
+    r"([A-Za-z2-7]{4}(?: [A-Za-z2-7]{4})+=*(?![A-Za-z0-9])|[^&\s#\"'<>]+)",
+    re.IGNORECASE)
 # A base32 run (16+ chars, contiguous or in space-separated groups of four) only after a seed label.
 _OTP_SEED_LABELED_RE = re.compile(
     r"((?i:secret\s*=|(?:setup|secret|authenticator)[\s_-]?(?:key|code)|manual[\s_-]?entry)"
-    r"(?:[^A-Za-z0-9\n]{0,12}(?:is[^A-Za-z0-9\n]{1,4})?))"
+    r"(?:[^A-Za-z0-9\n]{0,12}(?:is[^A-Za-z0-9\n]{1,4})?)(?:\n[ \t]{0,8})?)"
     r"([A-Za-z2-7]{16,}=*|[A-Za-z2-7]{4}(?: [A-Za-z2-7]{4}){3,})(?![A-Za-z0-9])"
 )
 
@@ -1307,7 +1312,9 @@ def _redact_ssn_and_otp_seeds(text: str) -> str:
     if ssn_dashed:
         text = _SSN_DASHED_RE.sub(lambda m: "***-**-****" if _ssn_dashed_hit(m.string, m.start()) else m.group(0), text)
     if ssn_labeled:
-        text = _SSN_LABELED_RE.sub(lambda m: m.group(1) + "*********", text)
+        # A JSON/dict value (`"ssn": 123456789`) gets a quoted mask so the document still parses.
+        text = _SSN_LABELED_RE.sub(
+            lambda m: m.group(1) + ('"*********"' if _QUOTED_KEY_TAIL_RE.search(m.group(1)) else "*********"), text)
     return text
 
 

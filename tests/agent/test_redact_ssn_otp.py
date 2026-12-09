@@ -88,3 +88,28 @@ def test_redact_secrets_off_disables(monkeypatch):
     monkeypatch.setattr(redact, "_redact_enabled", lambda: False)
     raw = f"SSN 123-45-6789 Setup key: {SEED}"
     assert redact_sensitive_text(raw) == raw
+
+
+def test_uri_match_stays_inside_one_json_string():
+    raw = ('["otpauth-migration://offline?data=ZXhhbXBsZQ%3D%3D",'
+           '"otpauth://totp/Example?issuer=Example&secret=JBSWY3DPEHPK3PXP"]')
+    out = redact_sensitive_text(raw)
+    assert "ZXhhbXBsZQ" not in out and "JBSWY3DPEHPK3PXP" not in out, out
+    assert out.count('"') == raw.count('"')
+
+
+def test_setup_key_on_next_line():
+    out = redact_terminal_output("Setup key:\n  JBSW Y3DP EHPK 3PXP", "cat enrollment.txt")
+    assert "Y3DP" not in out and "JBSW" not in out, out
+
+
+def test_grouped_otpauth_secret_fully_masked():
+    out = redact_terminal_output("otpauth://totp/Example?secret=jbsw y3dp ehpk 3pxp&issuer=Example",
+                                 "cat enrollment.txt")
+    assert out == "otpauth://totp/Example?secret=***&issuer=Example", out
+
+
+def test_numeric_json_ssn_stays_valid_json():
+    import json
+    out = redact_terminal_output('{"ssn":123456789,"status":"ok"}', "cat report.json")
+    assert json.loads(out) == {"ssn": "*********", "status": "ok"}, out
