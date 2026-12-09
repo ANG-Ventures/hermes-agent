@@ -194,11 +194,34 @@ _EXPIRED_CONFIRMATION_SENTINEL = (
 )
 
 
+_CONFIRMATION_TEXT_BLOCK_TYPES = frozenset({"text", "input_text"})
+
+
+def _confirmation_text(content: Any) -> str:
+    """The user-visible text of a message's content: a string, or the text/input_text blocks of a list.
+
+    Any other shape (or block) reads as no text, so it is never taken for a confirmation.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif (
+            isinstance(block, dict)
+            and block.get("type") in _CONFIRMATION_TEXT_BLOCK_TYPES
+            and isinstance(block.get("text"), str)
+        ):
+            parts.append(block["text"])
+    return "\n".join(parts)
+
+
 def is_dangerous_confirmation(content: Any) -> bool:
-    """True if user-message text contains a known dangerous confirmation phrase."""
-    if not isinstance(content, str):
-        return False
-    lowered = content.strip().lower()
+    """True if user-message text (string or text/input_text blocks) contains a known dangerous confirmation phrase."""
+    lowered = _confirmation_text(content).strip().lower()
     return any(pattern in lowered for pattern in _DANGEROUS_CONFIRMATION_PATTERNS)
 
 

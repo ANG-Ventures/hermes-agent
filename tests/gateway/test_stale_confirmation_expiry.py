@@ -22,6 +22,7 @@ from typing import Dict, List
 from agent.replay_cleanup import (
     is_dangerous_confirmation as _is_dangerous_confirmation,
     strip_stale_dangerous_confirmations as _strip_stale_dangerous_confirmations,
+    _EXPIRED_CONFIRMATION_SENTINEL,
 )
 from gateway.run import _build_gateway_agent_history
 
@@ -135,3 +136,61 @@ def test_redaction_preserves_role_alternation():
     assert all(a != b for a, b in zip(roles, roles[1:])), roles
     # Original history object is not mutated.
     assert history[2]["content"] == "confirm forced restart"
+
+
+# A confirmation can arrive as a content-block list (a text block, or an input_text block from the
+# Responses-API shape) instead of a string; it must expire exactly as the string form does (t_616a4742).
+_CONFIRM_SHAPES = {
+    "str": "confirm shutdown",
+    "text_block": [{"type": "text", "text": "confirm shutdown"}],
+    "input_text_block": [{"type": "input_text", "text": "confirm shutdown"}],
+    "mixed": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+              {"type": "text", "text": "Confirm Shutdown."}],
+}
+
+
+@pytest.mark.parametrize("shape", list(_CONFIRM_SHAPES))
+def test_stale_confirmation_expires_in_every_text_shape(shape):
+    now = time.time()
+    history = [
+        {"role": "user", "content": _CONFIRM_SHAPES[shape], "timestamp": now - 61},
+        {"role": "assistant", "content": "Shutting down."},
+    ]
+    assert _is_dangerous_confirmation(_CONFIRM_SHAPES[shape])
+    cleaned = _strip_stale_dangerous_confirmations(history, now=now)
+    assert cleaned[0]["content"] == _EXPIRED_CONFIRMATION_SENTINEL
+    assert history[0]["content"] == _CONFIRM_SHAPES[shape]  # input not mutated
+
+
+@pytest.mark.parametrize("content", [
+    [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
+    [{"type": "tool_result", "content": "confirm shutdown"}],
+    [{"type": "text", "text": None}],
+    {"type": "text", "text": "confirm shutdown"},
+    None,
+    42,
+])
+def test_unreadable_or_non_text_content_is_left_alone(content):
+    now = time.time()
+    history = [{"role": "user", "content": content, "timestamp": now - 61}]
+    assert not _is_dangerous_confirmation(content)
+    assert _strip_stale_dangerous_confirmations(history, now=now)[0] is history[0]
+
+
+@pytest.mark.parametrize("shape", ["str", "text_block", "input_text_block"])
+def test_parent_next_request_drops_stale_confirmation_in_every_shape(shape):
+    """Through the real request path: the parent's next request no longer carries the phrase."""
+    import json
+    from tests.tools.test_delegate_tool_fork_mode import _make_parent, _run
+
+    parent = _make_parent()
+    result, _ = _run(parent, "placeholder")
+    msgs = result["messages"]
+    user = next(m for m in msgs if m.get("role") == "user")
+    user["content"] = _CONFIRM_SHAPES[shape]
+    user["timestamp"] = time.time() - 61
+    user.pop("api_content", None)
+    _, captured = _run(parent, "are you there?", msgs)
+    sent = json.dumps(captured[0]["messages"])
+    assert "confirm shutdown" not in sent
+    assert "EXPIRED" in sent
