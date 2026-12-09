@@ -103,7 +103,9 @@ def _redact_spill_text(text: str, cap: Optional[int] = None) -> str:
     if len(text) <= cap and len(clean) <= cap:
         return clean
     head = clean[:cap]
-    head = head[:head.rfind("\n") + 1]  # drop the incomplete trailing line ("" when there is none)
+    cut = head.rfind("\n")
+    if cut >= 0:  # drop the incomplete trailing line; one unbroken line keeps the capped head (Prism 78b992e035d6)
+        head = head[:cut + 1]
     return head + f"\n\n[... spill capped at {cap:,} bytes ...]"
 
 

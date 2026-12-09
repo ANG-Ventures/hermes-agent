@@ -18,7 +18,7 @@ _TEXT = "x" * 30000 + "\nAPI_KEY=" + _SECRET + "\n" + "x" * 30000
 
 
 def _spill(meta):
-    with open(meta["stdout_spill_path"], encoding="utf-8") as f:
+    with open(meta["stdout_spill_path"], encoding="utf-8-sig") as f:
         return f.read()
 
 
@@ -72,7 +72,7 @@ def test_session_kernel_spill_is_redacted(_local_kernel):
     result = json.loads(code_execution_tool.execute_code(code, task_id="spill-redact-test"))
     assert result["status"] == "success", result.get("error")
     path = result["stdout_spill_path"]
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         body = f.read()
     assert "x" * 1000 in body and "sk-aaaa" not in body
 
@@ -126,4 +126,31 @@ def test_cell_spill_ignores_a_path_that_is_not_this_cells_spill(tmp_path):
     link.unlink()
     link.write_text("API_KEY=" + _SECRET + "\n", encoding="utf-8")
     assert _redact_cell_spill(str(link), _K()) == str(link)
-    assert "sk-aaaa" not in link.read_text(encoding="utf-8")
+    assert "sk-aaaa" not in link.read_text(encoding="utf-8-sig")
+
+
+def test_capped_single_line_spill_keeps_the_capped_head(monkeypatch):
+    """Prism 78b992e035d6 (round 2): one line longer than the cap must not spill an empty body."""
+    monkeypatch.setattr(code_execution_tool, "MAX_SPILLED_STDOUT_BYTES", 60_000)
+    body = _spill(_clean_output("x" * 100_000)[1])
+    head, _ = body.split("\n\n[... spill capped", 1)
+    assert head == "x" * 60_000
+
+
+def test_cell_spill_reads_crlf_with_universal_newlines(tmp_path, monkeypatch):
+    """Prism 5cec4fe075de: a Windows (CRLF) runner spill reaches the redactor as LF text, so the
+    text-mode rewrite does not double the CRs and LF-joined multiline secrets still match."""
+    from tools.code_kernel import _redact_cell_spill
+    seen = []
+    real = code_execution_tool._redact_spill_text
+    monkeypatch.setattr(code_execution_tool, "_redact_spill_text", lambda t: seen.append(t) or real(t))
+
+    class _K:
+        tmpdir = str(tmp_path)
+        execution_count = 1
+
+    spill = tmp_path / "cell_000001_stdout.txt"
+    spill.write_bytes(b"first\r\nsecond\r\n")
+    assert _redact_cell_spill(str(spill), _K()) == str(spill)
+    assert seen == ["first\nsecond\n"]
+    assert b"\r\r" not in spill.read_bytes()

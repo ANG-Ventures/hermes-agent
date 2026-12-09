@@ -845,10 +845,12 @@ def _redact_cell_spill(reported: str, kernel: SessionKernel) -> str:
         from tools.code_execution_tool import _redact_spill_text
         from tools.spill_safety import write_text_exclusive
         fd = os.open(expected, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd, "rb") as fh:
+        # Text mode with universal newlines, as the runner wrote it: the rewrite is text mode too, so
+        # a Windows CRLF read raw would come back CR-CR-LF (Prism 5cec4fe075de).
+        with os.fdopen(fd, "r", encoding="utf-8-sig", errors="replace") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                 return ""
-            text = fh.read().decode("utf-8", errors="replace")
+            text = fh.read()
         write_text_exclusive(Path(expected), _redact_spill_text(text), private=True, overwrite=True,
                              errors="replace")
         return expected
