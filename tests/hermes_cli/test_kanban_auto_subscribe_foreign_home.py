@@ -268,3 +268,45 @@ def test_create_from_another_profiles_turn_subscribes_the_owning_profile(kanban_
     with kb.connect_closing() as conn:
         subs = kbn.list_notify_subs(conn, tid)
     assert [(s["chat_id"], s["notifier_profile"]) for s in subs] == [("571820863", "aegis")]
+
+
+# t_f71bd3fc / Prism d3a9607b409c: a home chosen by the session-orchestrator setting
+# takes the same foreign-home path; the quieted caller chat is never subscribed.
+def _set_orchestrator(sid: str, orch: str) -> None:
+    d = kb.session_orchestrator_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / sid).write_text(orch + "\n", encoding="utf-8")
+
+
+def test_cli_create_moved_by_orchestrator_setting_subscribes_home(kanban_home):
+    _set_orchestrator(CALLER_SID, HOME_SID)
+    out = kc.run_slash('--board default create "card" --assignee worker1')
+    tid = re.search(r"Created\s+(t_[0-9a-f]+)\b", out).group(1)
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, tid).session_id == HOME_SID
+    assert _chats(tid) == ["chat-home"]
+
+
+def test_tool_create_moved_by_orchestrator_setting_subscribes_home(kanban_home, monkeypatch):
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(kt, "_is_dispatcher_owned_worker", lambda: False)
+    monkeypatch.setattr(kt, "_persisted_session_id", lambda v: v or None)
+    _set_orchestrator(CALLER_SID, HOME_SID)
+    created = json.loads(kt._handle_create(
+        {"board": "default", "title": "tool card 3", "assignee": "peer", "boomerang_wake": False}))
+    assert created["ok"], created
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, created["task_id"]).session_id == HOME_SID
+    assert _chats(created["task_id"]) == ["chat-home"]
+
+
+def test_child_moved_by_orchestrator_setting_does_not_inherit_caller_chat(kanban_home):
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="p", assignee="w", session_id=CALLER_SID)
+        kbn.add_notify_sub(conn, task_id=parent, platform="discord", chat_id="chat-caller")
+        _set_orchestrator(CALLER_SID, HOME_SID)
+        child = kb.create_task(conn, title="c", assignee="w", session_id=CALLER_SID,
+                               parents=(parent,), home_with_parent=False)
+        assert kb.get_task(conn, child).session_id == HOME_SID
+    assert "chat-caller" not in _chats(child)

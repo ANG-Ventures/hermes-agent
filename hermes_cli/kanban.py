@@ -1142,6 +1142,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
             auto_subscribed = _maybe_cli_auto_subscribe(
                 conn, task_id, boomerang_wake=bool(boomerang),
                 explicit_home=(task.session_id or "" if getattr(args, "session", None) is not None
+                               # t_f71bd3fc: a home the orchestrator setting chose
+                               # subscribes the home, never the quieted caller chat.
+                               else task.session_id if kb.orchestrator_moved_home(
+                                   _resolve_session_flag(None), task.session_id)
                                else None),
                 home_fallback=bool(boomerang) and not is_dispatcher_owned_worker_context())
             from hermes_cli.kanban_boomerang_default import wake_route

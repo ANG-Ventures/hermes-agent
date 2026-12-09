@@ -4220,6 +4220,17 @@ def session_orchestrator(session_id: Optional[str]) -> Optional[str]:
     return None
 
 
+def orchestrator_moved_home(caller_sid: Optional[str], home_sid: Optional[str]) -> bool:
+    """True when the orchestrator setting moved a card out of the caller's home:
+    ``home_sid`` is the caller's orchestrator (any id of its lineage) and not the
+    caller's own. Its wake subscriptions then route to the home, never to the
+    caller's chat (Prism d3a9607b409c)."""
+    orch = session_orchestrator(caller_sid)
+    home = (home_sid or "").strip()
+    return bool(orch and home and home in home_ids(orch)
+                and home not in home_ids(str(caller_sid).strip()))
+
+
 def _resolve_birth_session(
     conn: sqlite3.Connection,
     session_id: Optional[str],
@@ -7300,7 +7311,17 @@ def create_task(
                             "dependency_wait",
                             {"reason": "parent_not_done", "parent": gating[0]},
                         )
-                _inherit_notify_subs(conn, task_id, parents, created_at=now)
+                _sub_parents = parents
+                if not session_explicit and orchestrator_moved_home(requested_session_id, session_id):
+                    # Moved to the orchestrator: a parent homed elsewhere would hand
+                    # the child the quieted session's chat (Prism d3a9607b409c).
+                    _lineage = home_ids(session_id)
+                    _sub_parents = tuple(
+                        p for p in parents
+                        if ((r := conn.execute("SELECT session_id FROM tasks WHERE id = ?",
+                                               (p,)).fetchone()) is not None
+                            and (r["session_id"] or "").strip() in _lineage))
+                _inherit_notify_subs(conn, task_id, _sub_parents, created_at=now)
                 inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
             report_notices(conn, task_id, pin_notices)
             _kri.report_not_inherited(conn, task_id, _not_inherited)

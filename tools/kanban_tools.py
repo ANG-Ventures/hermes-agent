@@ -1789,10 +1789,15 @@ def _handle_create(args: dict, **kw) -> str:
             # t_ea40ff83: an explicit foreign home subscribes the home, not this chat.
             # Prism 8efbb3c7ece2: the PERSISTED home (an idempotency hit or an
             # inherited home can differ from the session_id argument).
+            # t_f71bd3fc / Prism d3a9607b409c: a home the orchestrator setting chose
+            # takes the same foreign-home path, so the quieted chat is not subscribed.
             explicit_home=((kb.get_task(conn, new_tid).session_id or "",
                             _current_session_id()
                             or get_session_env("HERMES_SESSION_ID", "") or None)
-                           if args.get("session_id") and session_id else None),
+                           if (args.get("session_id") and session_id) or (
+                               not unhomed and kb.orchestrator_moved_home(
+                                   session_id, kb.get_task(conn, new_tid).session_id))
+                           else None),
             # Ace 2026-11-06: the env-less home row is the boomerang default's
             # half; an opt-out (or worker) create keeps today's no-row behaviour.
             home_fallback=bool(boomerang) and not _is_dispatcher_owned_worker())
