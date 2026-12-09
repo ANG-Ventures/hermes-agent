@@ -186,6 +186,7 @@ def test_systemexit_in_the_correction_turn_tears_the_child_down(fleet_home, monk
     late, _ = _join_in_thread(entry, timeout=30.0)
     assert late is not None, "join never returned"
     assert late["status"] == "error" and "SystemExit" in late["error"]
+    assert late["summary"] == "not json", "the first answer must survive (Prism 9c8dcc5d6723)"
     assert len(child.calls) == 2
     assert _wait_until(lambda: pool.released == ["cred-1"], timeout=10.0), (
         f"credential lease not released after SystemExit: {pool.released}"
@@ -230,7 +231,8 @@ def test_systemexit_in_the_correction_turn_keeps_the_accepted_steer(fleet_home, 
     assert late is not None, "join never returned"
     assert late["status"] == "error" and "SystemExit" in late["error"]
     assert late["missed_steer"] == "use the alternate input"
-    assert "use the alternate input" in late["error"]
+    assert late["summary"].startswith("not json")
+    assert "use the alternate input" in late["summary"]
     assert _wait_until(lambda: _late_results(parent))
     (listed,) = _late_results(parent)
     assert listed["missed_steer"] == "use the alternate input"

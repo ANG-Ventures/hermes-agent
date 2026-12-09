@@ -1664,6 +1664,14 @@ def _start_late_completion(
                 stop = f"retry_{stalled.reason}"
             except Exception:
                 logger.warning("late schema validation failed", exc_info=True)
+            except BaseException as exc:
+                # SystemExit in the correction turn: report it on the normal
+                # path, keeping the first answer (Prism 9c8dcc5d6723).
+                error = (
+                    f"Subagent schema-correction turn raised {type(exc).__name__}: "
+                    f"{exc} after it was reported {TIMED_OUT_RUNNING}. "
+                    "The first answer is kept."
+                )
         # I3: the attempt count is the machine's, not a local's.
         schema_retries = lc.corrections
         hung = stop is not None
