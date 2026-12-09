@@ -735,13 +735,17 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
     """``{row id: stored epoch}`` for each resumed user row in ``history`` that carries a high-risk confirmation
     but no timestamp (resume loaders do not stamp rows), so the request copy can expire it
     (build_api_messages). A row the loader merged is aged by its OWN confirmation parts' stored times, the
-    oldest winning, never by the first part's. A row with no stored time is left out (kept, as before)."""
+    oldest winning, never by the first part's. A row with no stored time is left out (kept, as before).
+    A confirmation a branch COPIED from its parent maps to 0.0 (never fresh), with or without a timestamp:
+    an approval does not carry across a branch; the copies keep the time they were stamped with."""
+    import json
     from agent.replay_cleanup import is_dangerous_confirmation
     wanted = {}
     for msg in history:
-        if (isinstance(msg, dict) and msg.get("role") == "user" and "timestamp" not in msg
+        if (isinstance(msg, dict) and msg.get("role") == "user"
                 and isinstance(row_id := msg.get("_row_id"), int) and is_dangerous_confirmation(msg.get("content"))):
-            wanted[row_id] = [row_id, *(i for i in msg.get("_absorbed_row_ids") or () if isinstance(i, int))]
+            ids = [row_id, *(i for i in msg.get("_absorbed_row_ids") or () if isinstance(i, int))]
+            wanted[row_id] = (ids, "timestamp" in msg)
     key = session.get("session_key")
     if not wanted or not key:
         return {}
@@ -749,15 +753,29 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
         with _session_db(session) as db:
             if db is None:
                 return {}
-            rows = {r.get("id"): r for r in db.get_messages_by_ids(key, [i for ids in wanted.values() for i in ids])}
+            untimed = [i for ids, has_time in wanted.values() if not has_time for i in ids]
+            rows = {r.get("id"): r for r in db.get_messages_by_ids(key, untimed)} if untimed else {}
+            # The branch-creation call wrote the child's first N rows (_persist_branch / _persist_branch_seed).
+            # _branched_from must name this row's own parent: a compaction child inherits model_config verbatim.
+            meta = db.get_session(key) or {}
+            cfg = meta.get("model_config") or {}
+            cfg = json.loads(cfg) if isinstance(cfg, str) else cfg
+            n = cfg.get("_branch_copied_rows") if isinstance(cfg, dict) else None
+            copied = (db.get_messages(key, include_inactive=True, limit=n) if isinstance(n, int) and n > 0
+                      and cfg.get("_branched_from") == meta.get("parent_session_id") else [])
     except Exception:
         logger.warning("resumed confirmation timestamps unavailable for %s", key, exc_info=True)
         return {}
+    copied_through = copied[-1].get("id") if copied else None
     stamps = {}
-    for row_id, ids in wanted.items():
-        times = [rows[i]["timestamp"] for i in ids if i in rows and rows[i].get("timestamp") is not None
-                 and is_dangerous_confirmation(rows[i].get("content"))]
-        if times:
+    for row_id, (ids, has_time) in wanted.items():
+        parts = [rows[i] for i in ids if i in rows and is_dangerous_confirmation(rows[i].get("content"))]
+        if copied_through is not None and any(i <= copied_through for i in ([row_id] if has_time else
+                                                                             [r["id"] for r in parts])):
+            stamps[row_id] = 0.0
+            continue
+        times = [r["timestamp"] for r in parts if r.get("timestamp") is not None]
+        if times and not has_time:
             stamps[row_id] = min(times)
     return stamps
 
