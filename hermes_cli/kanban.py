@@ -1037,13 +1037,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
             from hermes_cli.config import cfg_get as _cfg_get, load_config as _load_config
             from tools.kanban_tools import (_auto_boomerang, _auto_wake, _resolve_notify_target,
                                             routable_home_target)
-            if getattr(args, "session", None) is None and (refusal := kb.orchestrator_create_refusal(
-                    conn, _resolve_session_flag(None), tuple(args.parent or ()),
-                    creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
-                                     if is_dispatcher_owned_worker_context() else None),
-                    caller_over_foreign_parent=not getattr(args, "home_with_parent", False))):
-                # t_eb93a88d: a session with an orchestrator names the home; never remapped.
-                return _err(f"kanban create: {refusal}", 2)
             # Scripts and cron drive the CLI: the boomerang default only follows a CLI create
             # that kanban.cli_auto_subscribe (default False) would subscribe (Prism 1aec29b63c57),
             # OR one that names an explicit --session whose home has a routable chat (Ace
@@ -4722,7 +4715,9 @@ def _cmd_session_closeout(args: argparse.Namespace) -> int:
 def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
     """set / show / clear ``<kanban_home>/state/session-orchestrator/<sid>`` (t_eb93a88d)."""
     sid = (getattr(args, "session", None) or _caller_session_id() or "").strip()
-    if not sid or "/" in sid or sid in (".", ".."):
+    if (not sid or os.path.basename(sid) != sid or re.search(r"[/\\:\x00]", sid)
+            or sid in (".", "..")):
+        # One plain file name on every host: no separator of any platform (Prism c66081cc0e09).
         return _err("kanban session-orchestrator: no session (pass --session <sid>)", 2)
     path = kb.session_orchestrator_dir() / sid
     action = args.so_action
@@ -4732,12 +4727,20 @@ def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
             return _err("kanban session-orchestrator set: expected one orchestrator session id "
                         "other than this session", 2)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(orch + "\n", encoding="utf-8")
+        # Temp file + rename: an existing symlink at the path is replaced, never written
+        # through (Prism b6ac9a269121).
+        tmp = path.with_name(f".{sid}.{os.getpid()}.tmp")
+        tmp.unlink(missing_ok=True)
+        with open(tmp, "x", encoding="utf-8") as fh:
+            fh.write(orch + "\n")
+        os.replace(tmp, path)
         print(f"{sid}: orchestrator {orch} (a create naming no home is refused)")
     elif action == "clear":
-        existed = path.is_file()
-        path.unlink(missing_ok=True)
-        print(f"{sid}: orchestrator cleared" if existed else f"{sid}: no orchestrator set")
+        # Every file `show`/`create` would read: any id of this home (Prism 11b38a6f4f46).
+        found = kb.session_orchestrator_files(sid)
+        for f in found:
+            f.unlink(missing_ok=True)
+        print(f"{sid}: orchestrator cleared" if found else f"{sid}: no orchestrator set")
     else:
         orch = kb.session_orchestrator(sid)
         print(f"{sid}: orchestrator {orch}" if orch else f"{sid}: no orchestrator set")

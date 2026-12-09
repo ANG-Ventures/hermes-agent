@@ -231,3 +231,89 @@ def test_verb_set_for_a_named_session_and_self_refused(kanban_home, capsys):
     assert rc == 0 and kb.session_orchestrator("20261208_000000_other") == ORCH_SID
     rc, out = _cli(f"session-orchestrator set {CALLER_SID}", capsys)
     assert rc == 2
+
+
+# --- Prism round 1 at c154ee8e9e99 (ruling t_eb93a88d-r2) ----------------------
+
+def test_cli_continues_inherits_the_source_home_and_is_not_refused(kanban_home, capsys):
+    # Prism 3314292d2202: create_task turns --continues into the parent; the check sees it.
+    with kb.connect_closing() as conn:
+        src = kb.create_task(conn, title="src", assignee="w", session_id=CALLER_SID,
+                             session_explicit=True)
+        conn.execute("UPDATE tasks SET workspace_path=? WHERE id=?",
+                     (str(kanban_home / "ws-src"), src))
+    _set()
+    rc, out = _cli(f"--board default create succ --assignee w --continues {src}", capsys)
+    assert "has an orchestrator" not in out, out
+    assert rc == 0 and _home(_tid(out)) == CALLER_SID, out
+
+
+def test_tool_continues_is_judged_on_the_source(kanban_home, monkeypatch):
+    with kb.connect_closing() as conn:
+        src = kb.create_task(conn, title="src", assignee="w", session_id=ORCH_SID,
+                             session_explicit=True)
+        conn.execute("UPDATE tasks SET workspace_path=? WHERE id=?",
+                     (str(kanban_home / "ws-src"), src))
+        assert kb.orchestrator_create_refusal(conn, CALLER_SID, (src,)) is None
+    _set()
+    res = _tool(monkeypatch, continues=src)
+    assert "has an orchestrator" not in json.dumps(res), res
+    assert res["ok"] and _home(res["task_id"]) == ORCH_SID, res
+
+
+def test_tool_unresolved_session_id_is_not_explicit(kanban_home, monkeypatch):
+    # Prism e4bda5926881: a raw session_id the tool discarded is not a named home.
+    from tools import kanban_tools as kt
+
+    _set()
+    monkeypatch.setattr(kt, "_is_dispatcher_owned_worker", lambda: False)
+    monkeypatch.setattr(kt, "_persisted_session_id",
+                        lambda v: None if v == "20261208_000000_ghost" else (v or None))
+    res = json.loads(kt._handle_create({"board": "default", "title": "t", "assignee": "peer",
+                                        "session_id": "20261208_000000_ghost"}))
+    assert f"this session has an orchestrator ({ORCH_SID})" in json.dumps(res), res
+    assert _count() == 0
+
+
+@pytest.mark.parametrize("bad", ["..\\example.txt", "a\\b", "c:x", "../x", ".", ".."])
+def test_verb_refuses_a_session_that_is_not_one_file_name(kanban_home, capsys, bad):
+    # Prism c66081cc0e09: no separator of any platform, no drive colon.
+    victim = kanban_home / "state" / "example.txt"
+    victim.parent.mkdir(parents=True, exist_ok=True)
+    victim.write_text("keep")
+    kb.session_orchestrator_dir().mkdir(parents=True, exist_ok=True)
+    for action in ("clear", f"set {ORCH_SID}"):
+        rc, out = _cli(f"session-orchestrator {action} --session {bad}", capsys)
+        assert rc == 2, (action, out)
+    assert victim.read_text() == "keep"
+    assert [p.name for p in kb.session_orchestrator_dir().iterdir()] == []
+
+
+def test_verb_set_replaces_a_symlink_and_never_writes_through_it(kanban_home, capsys):
+    # Prism b6ac9a269121.
+    target = kanban_home / "victim.txt"
+    target.write_text("keep")
+    d = kb.session_orchestrator_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / CALLER_SID).symlink_to(target)
+    rc, out = _cli(f"session-orchestrator set {ORCH_SID} --session {CALLER_SID}", capsys)
+    assert rc == 0, out
+    assert target.read_text() == "keep"
+    assert not (d / CALLER_SID).is_symlink()
+    assert kb.session_orchestrator(CALLER_SID) == ORCH_SID
+    assert sorted(p.name for p in d.iterdir()) == [CALLER_SID]
+
+
+def test_verb_clear_removes_the_setting_wherever_show_finds_it(kanban_home, capsys, monkeypatch):
+    # Prism 11b38a6f4f46: A and B share a home lineage.
+    a, b = "20261208_000000_aaaa", "20261208_000001_bbbb"
+    monkeypatch.setattr(kb, "home_ids", lambda sid, **kw: frozenset({a, b}) if sid in (a, b)
+                        else frozenset({sid}))
+    rc, out = _cli(f"session-orchestrator set {ORCH_SID} --session {a}", capsys)
+    assert rc == 0, out
+    rc, out = _cli(f"session-orchestrator show --session {b}", capsys)
+    assert f"orchestrator {ORCH_SID}" in out
+    rc, out = _cli(f"session-orchestrator clear --session {b}", capsys)
+    assert rc == 0 and "cleared" in out, out
+    rc, out = _cli(f"session-orchestrator show --session {b}", capsys)
+    assert "no orchestrator set" in out, out

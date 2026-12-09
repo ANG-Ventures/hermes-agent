@@ -1720,10 +1720,6 @@ def _handle_create(args: dict, **kw) -> str:
                       or _persisted_session_id(_current_origin_session_id())
                       or _persisted_session_id(_current_session_id())
                       or _persisted_session_id(get_session_env("HERMES_SESSION_ID", "")))
-        if not unhomed and not args.get("session_id") and (refusal := kb.orchestrator_create_refusal(
-                conn, session_id, tuple(parents), creator_task_id=self_tid)):
-            # t_eb93a88d: a session with an orchestrator names the home; never remapped.
-            raise _Reject(refusal)
         if (project_id is None and workspace_kind is None and workspace_path is None
                 and not args.get("workspace_of")):
             if self_task is not None and self_task.project_id:
@@ -1771,6 +1767,9 @@ def _handle_create(args: dict, **kw) -> str:
                 initial_status=str(args.get("initial_status") or "running"), triage=bool(triage)),
             created_by=_persisted_identity(), session_id=None if unhomed else session_id,
             session_explicit=unhomed, require_home=True,
+            # Named only if it SURVIVED resolution: a discarded raw session_id fell back
+            # to the caller above (Prism e4bda5926881).
+            home_named=bool(_persisted_session_id(args.get("session_id"))),
             duplicate_guard=True, force_reason=force_reason,
             until=until, time_gate_guard=True, i_mean_blocks=i_mean_blocks)
         dup_warning = kb.near_duplicate_warning(conn, new_tid)
