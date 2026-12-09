@@ -688,13 +688,36 @@ def _terminal_session_git_env(kwargs: Dict[str, Any]) -> Optional[Dict[str, bool
     return terminal_tool.get_session_git_env(terminal_tool.current_env_git_id(kwargs.get("task_id")))
 
 
+def _terminal_session_git_config_env(kwargs: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``session_git_config_env`` (card t_ad553a56): whether each config-selecting git variable of the
+    environment this terminal call would run in NOW changed since that environment's session started.
+    ``{"status": "ok", "covered": [...], "changed": {name: bool}}``, or ``{"status": "unknown", "covered":
+    [...]}`` when there is no trustworthy report (none yet, UNKNOWN, no baseline, malformed). None (field
+    absent, like ``session_git_env``) when the terminal tool is not loaded or the call has no environment yet:
+    it would start a fresh shell. Values never appear, only booleans."""
+    terminal_tool = sys.modules.get("tools.terminal_tool")
+    if terminal_tool is None or not hasattr(terminal_tool, "get_session_git_cfg"):
+        return None
+    env_id = terminal_tool.current_env_git_id(kwargs.get("task_id"))
+    if env_id is None:
+        return None
+    from tools.environments.base_session_env import SESSION_GIT_CONFIG_COVERAGE
+    out: Dict[str, Any] = {"status": "unknown", "covered": list(SESSION_GIT_CONFIG_COVERAGE)}
+    cfg = terminal_tool.get_session_git_cfg(env_id)
+    if not isinstance(cfg, dict) or not cfg or not all(
+            isinstance(name, str) and isinstance(value, bool) for name, value in cfg.items()):
+        return out
+    return {**out, "status": "ok", "changed": dict(sorted(cfg.items()))}
+
+
 def _serialize_payload(event: str, kwargs: Dict[str, Any]) -> str:
     """Render the stdin JSON payload; unserialisable values are stringified.
 
     ``pre_tool_call`` for ``terminal`` carries a top-level ``session_cwd`` when the session has a
     recorded cwd, and ``session_git_env`` (``{"GIT_DIR": true, ...}``, set names only; ``{}`` = none
     set) once a command in the session has reported its shell's GIT_* state; each key is absent
-    otherwise (card t_20695198)."""
+    otherwise (card t_20695198). Once the call has an environment it also carries ``session_git_config_env``
+    (``_terminal_session_git_config_env``, card t_ad553a56)."""
     fields = _payload_fields(kwargs)
     if event == "pre_tool_call" and kwargs.get("tool_name") == "terminal":
         session_cwd = _terminal_session_cwd(kwargs)
@@ -703,6 +726,9 @@ def _serialize_payload(event: str, kwargs: Dict[str, Any]) -> str:
         git_env = _terminal_session_git_env(kwargs)
         if git_env is not None:
             fields["session_git_env"] = {name: True for name, value in git_env.items() if value}
+        git_config_env = _terminal_session_git_config_env(kwargs)
+        if git_config_env is not None:
+            fields["session_git_config_env"] = git_config_env
     return json.dumps({"hook_event_name": event, **fields}, ensure_ascii=False, default=str)
 
 

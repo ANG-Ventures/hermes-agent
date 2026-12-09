@@ -52,6 +52,52 @@ def _cwd_marker(session_id: str) -> str:
 SESSION_GIT_ENV_NAMES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
 _GIT_ENV_TAG = "git:"
 
+# Config-selecting git variables (card t_ad553a56). Unlike the repository names above, a pool-host login
+# legitimately exports some of them (GIT_CONFIG_COUNT=5 + KEY/VALUE pairs), so "set" says nothing: the
+# marker line carries a per-name DIGEST (``<bytes>.<fnv1a32>``, ``u`` = unset) of each value, the environment
+# keeps its bootstrap's digests as the session-start baseline (``BaseEnvironment.init_session``), and every
+# later report is reduced to ``{name: changed}`` (``_git_cfg_changed``). Values never leave the shell.
+# GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n are covered for n < GIT_CONFIG_COUNT (what git reads).
+SESSION_GIT_CONFIG_ENV_NAMES = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL",
+                                "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "HOME", "XDG_CONFIG_HOME")
+SESSION_GIT_CONFIG_COVERAGE = (*SESSION_GIT_CONFIG_ENV_NAMES, "GIT_CONFIG_KEY_<n>", "GIT_CONFIG_VALUE_<n>")
+_GIT_CFG_TAG = "cfg:"
+_GIT_CFG_UNCOUNTED = "GIT_CONFIG_KEY_*"   # GIT_CONFIG_COUNT not 0..99 decimal: pairs not enumerated
+_GIT_CFG_MAX_LEN = 8192                   # longer value: digest ``!`` (unknown), bounds the epilogue's time
+_GIT_CFG_PAIR_RE = re.compile(r"GIT_CONFIG_(KEY|VALUE)_([0-9]{1,2})")
+_GIT_CFG_DIGEST_RE = re.compile(r"u|!|\?|[0-9]+\.[0-9a-f]{8}")
+_GIT_CFG_VARS = ("__hermes_n", "__hermes_v", "__hermes_d", "__hermes_h", "__hermes_j", "__hermes_b",
+                 "__hermes_c", "__hermes_i", "__hermes_cfg")
+
+
+def _git_cfg_digest_script() -> str:
+    """Bash computing ``__hermes_cfg`` (`` NAME=<digest>`` words) and setting ``__hermes_cm=1`` on success.
+    Runs after ``set +eufvx`` (a command's own ``set -x`` would otherwise trace the values into the output,
+    ``set -u``/``-e`` would abort the line) and in the C locale (byte-wise, so a command's LC_ALL cannot move
+    a digest). Every helper variable is unset first so an inherited nameref/integer attribute cannot steer it;
+    a readonly one aborts the POSIX-mode shell, which suppresses the line (UNKNOWN)."""
+    body = (
+        'if [[ ${!__hermes_n+x} ]]; then __hermes_v=${!__hermes_n}; '
+        f'if (( ${{#__hermes_v}} > {_GIT_CFG_MAX_LEN} )); then __hermes_d=!; '
+        'else __hermes_h=2166136261 __hermes_j=0; '
+        'while (( __hermes_j < ${#__hermes_v} )); do '
+        "\\builtin printf -v __hermes_b %d \"'${__hermes_v:__hermes_j:1}\"; "
+        '__hermes_h=$(( ((__hermes_h ^ (__hermes_b & 255)) * 16777619) & 4294967295 )) '
+        '__hermes_j=$((__hermes_j + 1)); done; '
+        '\\builtin printf -v __hermes_d %s.%08x "${#__hermes_v}" "$__hermes_h"; fi; '
+        'else __hermes_d=u; fi; __hermes_cfg="$__hermes_cfg $__hermes_n=$__hermes_d"')
+    return (
+        "__hermes_cm=0\n"
+        "[[ $__hermes_mk == 1 ]] && set +eufvx && trap - DEBUG RETURN ERR && { "
+        f"\\unset -n {' '.join(_GIT_CFG_VARS)}; LC_ALL=C; __hermes_cfg=; "
+        f"for __hermes_n in {' '.join(SESSION_GIT_CONFIG_ENV_NAMES)}; do {body}; done; "
+        "case ${GIT_CONFIG_COUNT-} in '') __hermes_c=0 ;; *[!0-9]*|???*) __hermes_c=-1 ;; "
+        "*) __hermes_c=$((10#$GIT_CONFIG_COUNT)) ;; esac; "
+        f'if (( __hermes_c < 0 )); then __hermes_cfg="$__hermes_cfg {_GIT_CFG_UNCOUNTED}=?"; '
+        "else __hermes_i=0; while (( __hermes_i < __hermes_c )); do "
+        'for __hermes_n in "GIT_CONFIG_KEY_$__hermes_i" "GIT_CONFIG_VALUE_$__hermes_i"; '
+        f"do {body}; done; __hermes_i=$((__hermes_i + 1)); done; fi; __hermes_cm=1; }}")
+
 
 def _cwd_marker_printf(marker: str) -> str:
     """Emit the CWD marker on its own line (leading ``\\n`` guards against a
@@ -72,15 +118,19 @@ def _cwd_marker_printf(marker: str) -> str:
     suppresses the line, and a missing line from a command nobody killed makes the record UNKNOWN
     (``BaseEnvironment._extract_cwd_from_output``). Residual, not closable from inside the shell: a command
     that disables the ``unset`` builtin (``enable -n unset``) AND defines ``unset``/``builtin`` functions, or
-    that prints its own line and exits before this epilogue, can still forge one well-formed line."""
+    that prints its own line and exits before this epilogue, can still forge one well-formed line.
+
+    After the ``git:`` flags, `` cfg:`` carries the config-selecting digests (``_git_cfg_digest_script``,
+    card t_ad553a56); the line is printed only when they were computed (``__hermes_cm``)."""
     flags = "".join(f"${{{name}+ {name}=1}}" for name in SESSION_GIT_ENV_NAMES)
     return "\n".join([
         "POSIXLY_CORRECT=y 2>/dev/null",
         "\\unset -f builtin printf pwd unalias 2>/dev/null && \\unalias -a 2>/dev/null && __hermes_mk=1 "
         "|| __hermes_mk=0",
-        f"[[ $__hermes_mk == 1 && :$SHELLOPTS: == *:posix:* ]] && "
-        f"\\builtin printf '\\n{marker}%s{marker}{_GIT_ENV_TAG} seq=%s%s\\n' \"$(\\builtin pwd -P)\" "
-        f"\"${{{_SEQ_NOW}-0}}\" \"{flags}\""])
+        _git_cfg_digest_script(),
+        f"[[ $__hermes_mk == 1 && $__hermes_cm == 1 && :$SHELLOPTS: == *:posix:* ]] && "
+        f"\\builtin printf '\\n{marker}%s{marker}{_GIT_ENV_TAG} seq=%s%s {_GIT_CFG_TAG}%s\\n' "
+        f"\"$(\\builtin pwd -P)\" \"${{{_SEQ_NOW}-0}}\" \"{flags}\" \"$__hermes_cfg\""])
 
 
 # The environment's command counter (card t_20695198): persisted in the snapshot as _SEQ_VAR, bumped into
@@ -258,6 +308,51 @@ def _split_git_env(output: str, marker: str) -> dict[str, bool] | None:
         return None
     present = {word.partition("=")[0] for word in tail[len(_GIT_ENV_TAG):].split() if word.endswith("=1")}
     return {name: name in present for name in SESSION_GIT_ENV_NAMES}
+
+
+def _split_git_cfg(output: str, marker: str) -> dict[str, str] | None:
+    """The `` cfg:`` digests of the last complete marker line: ``{name: digest}``, or None when there is no
+    such section or it is not well formed (an unknown name or digest, a duplicate, a missing fixed name, or
+    KEY/VALUE pairs that are not complete and numbered 0..n-1). None reads as UNKNOWN downstream."""
+    last = output.rfind(marker)
+    if last == -1 or output.rfind(marker, max(0, last - 4096), last) == -1:
+        return None
+    tail = output[last + len(marker):].split("\n", 1)[0].rstrip("\r")
+    if not tail.startswith(_GIT_ENV_TAG):
+        return None
+    words = tail[len(_GIT_ENV_TAG):].split()
+    if words.count(_GIT_CFG_TAG) != 1:
+        return None
+    digests: dict[str, str] = {}
+    pairs: dict[int, set[str]] = {}
+    for word in words[words.index(_GIT_CFG_TAG) + 1:]:
+        name, sep, digest = word.partition("=")
+        pair = _GIT_CFG_PAIR_RE.fullmatch(name)
+        known = name in SESSION_GIT_CONFIG_ENV_NAMES or name == _GIT_CFG_UNCOUNTED or pair
+        if not sep or not known or name in digests or not _GIT_CFG_DIGEST_RE.fullmatch(digest):
+            return None
+        if pair:
+            pairs.setdefault(int(pair.group(2)), set()).add(pair.group(1))
+        digests[name] = digest
+    if any(name not in digests for name in SESSION_GIT_CONFIG_ENV_NAMES):
+        return None
+    if sorted(pairs) != list(range(len(pairs))) or any(kinds != {"KEY", "VALUE"} for kinds in pairs.values()):
+        return None
+    if pairs and _GIT_CFG_UNCOUNTED in digests:
+        return None
+    return digests
+
+
+def _git_cfg_changed(baseline: dict[str, str] | None, current: dict[str, str] | None) -> dict[str, bool]:
+    """``{name: changed}`` of *current* digests against the session-start *baseline*, over the names either
+    side reports (a name one side lacks is unset there). ``{"?": True}`` = UNKNOWN: no baseline, no
+    well-formed report, or a digest that could not be computed (``!`` too long, ``?`` count not enumerable)."""
+    if not isinstance(baseline, dict) or not isinstance(current, dict):
+        return {"?": True}
+    names = {*baseline, *current}
+    if any(side.get(name) in ("!", "?") for side in (baseline, current) for name in names):
+        return {"?": True}
+    return {name: baseline.get(name, "u") != current.get(name, "u") for name in sorted(names)}
 
 
 def _split_git_seq(output: str, marker: str) -> int | None:

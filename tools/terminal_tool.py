@@ -391,16 +391,25 @@ def env_git_id(env: Any, shell: Optional[str] = None) -> Optional[str]:
     return f"{base}|shell:{shell}" if shell else base
 
 
+# The config-selecting names' ``{name: changed since session start}`` (card t_ad553a56) ride in the same record
+# under this key prefix, so they share its ordering, OR-merge (a change can only be added by an unordered
+# report) and UNKNOWN handling. ``cfg:?`` = the report could not say (no baseline, malformed, uncomputable).
+_GIT_CFG_KEY = "cfg:"
+
+
 def record_session_git_env(env_id: Optional[str], git_env: Optional[Dict[str, bool]],
                            seq: Optional[int] = None, *, unknown: bool = False,
-                           started: Optional[float] = None) -> None:
+                           started: Optional[float] = None, cfg_changed: Optional[Dict[str, bool]] = None) -> None:
     """Record *git_env* (``{name: set}``) reported at command *seq* as environment *env_id*'s state.
     A report with ``seq`` above the stored one replaces it; any other report (equal, older, or without a
     seq) is OR-merged, so it can mark a name set but never clear one. A non-dict (a killed command emitted
     no marker) or a missing env id changes nothing.
 
     ``unknown=True`` (the command's report could not be trusted) makes the environment's state UNKNOWN
-    until a valid report from a command whose ``started`` (``time.monotonic()``) is after this call."""
+    until a valid report from a command whose ``started`` (``time.monotonic()``) is after this call.
+
+    *cfg_changed* (``{name: changed}`` of the config-selecting names) is recorded with it; a report without
+    one records ``{"?": True}`` (UNKNOWN for those names)."""
     if not env_id:
         return
     if unknown:
@@ -409,7 +418,9 @@ def record_session_git_env(env_id: Optional[str], git_env: Optional[Dict[str, bo
         return
     if not isinstance(git_env, dict):
         return
-    snapshot = {str(name): bool(value) for name, value in git_env.items()}
+    snapshot = {str(name): bool(value) for name, value in git_env.items() if not str(name).startswith(_GIT_CFG_KEY)}
+    cfg = cfg_changed if isinstance(cfg_changed, dict) and cfg_changed else {"?": True}
+    snapshot.update({f"{_GIT_CFG_KEY}{name}": bool(value) for name, value in cfg.items()})
     order = seq if isinstance(seq, int) and not isinstance(seq, bool) else -1
     with _session_cwd_lock:
         unknown_at = _env_git_unknown.get(env_id)
@@ -436,7 +447,22 @@ def get_session_git_env(env_id: Optional[str]) -> Optional[Dict[str, bool]]:
         if env_id in _env_git_unknown:
             return None
         recorded = _env_git_env.get(env_id)
-        return dict(recorded[1]) if recorded is not None else None
+        if recorded is None:
+            return None
+        return {name: value for name, value in recorded[1].items() if not name.startswith(_GIT_CFG_KEY)}
+
+
+def get_session_git_cfg(env_id: Optional[str]) -> Optional[Dict[str, bool]]:
+    """``{name: changed since session start}`` of environment *env_id*'s config-selecting git names (card
+    t_ad553a56), or None when nothing is recorded, the state is UNKNOWN, or the last report could not say."""
+    if not env_id:
+        return None
+    with _session_cwd_lock:
+        if env_id in _env_git_unknown or env_id not in _env_git_env:
+            return None
+        cfg = {name[len(_GIT_CFG_KEY):]: value for name, value in _env_git_env[env_id][1].items()
+               if name.startswith(_GIT_CFG_KEY)}
+    return None if not cfg or cfg.get("?") else cfg
 
 
 def current_env_git_id(task_id: Optional[str]) -> Optional[str]:

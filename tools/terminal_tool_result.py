@@ -234,7 +234,8 @@ def finalize_foreground_result(
     # suppressed report makes the state UNKNOWN (``git_env_unknown``).
     res = result or {}
     record_session_git_env(env_git_id(env), res.get("git_env"), res.get("git_env_seq"),
-                           unknown=bool(res.get("git_env_unknown")), started=res.get("git_env_started"))
+                           unknown=bool(res.get("git_env_unknown")), started=res.get("git_env_started"),
+                           cfg_changed=res.get("git_cfg_changed"))
 
     output = result.get("output", "")
     returncode = result.get("returncode", 0)
