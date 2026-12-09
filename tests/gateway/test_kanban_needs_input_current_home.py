@@ -21,7 +21,8 @@ LOGS = kw._NEEDS_INPUT_LOGS_CHANNEL
 CHAT = {"A": "1553876718639390760", "B": "1566803268141588561",
         "C": "1567000000000000001", "X": "1568000000000000002"}
 SID = {"A": "20261209_000000_aaaa", "B": "20261209_000000_bbbb", "C": "20261209_000000_cccc",
-       "N": "20261209_000000_nnnn", "X": "20261209_000000_xxxx", "AL": "20261209_000000_alrt"}
+       "N": "20261209_000000_nnnn", "X": "20261209_000000_xxxx", "AL": "20261209_000000_alrt",
+       "LG": "20261209_000000_logs", "BAD": "20261209_000000_badd"}
 E = ["--sev", "error"]  # main's fleet fallback (#alerts) for a card with no chat
 
 
@@ -53,6 +54,7 @@ def board(tmp_path, monkeypatch):
         SID["C"]: {"platform": "discord", "chat_id": CHAT["C"]},
         SID["N"]: {"platform": "cli", "chat_id": None},
         SID["AL"]: {"platform": "discord", "chat_id": ALERTS},
+        SID["LG"]: {"platform": "discord", "chat_id": LOGS},
     })
     _state_db(home / "profiles" / "other" / "state.db",
               {SID["X"]: {"platform": "discord", "chat_id": CHAT["X"]}})
@@ -202,3 +204,60 @@ def test_f62_q1_rows(board, surface, explicit, kind, stored, p120, p50, priority
     # After rehome every candidate pages C; a p50 card with no origin chat
     # stays below the floor and silent, as on main.
     assert _page(board) == (_C if want is not None else None)
+
+
+# r1 (1): the home lookup cannot drop a page. A store whose sessions table has
+# no origin_json raises IndexError inside session_home_target; the card pages
+# its origin chat (main's route) and the next group of the tick still sends.
+def test_failed_home_lookup_keeps_mains_route_and_the_rest_of_the_tick(board, tmp_path):
+    bad = tmp_path / ".hermes" / "profiles" / "bad" / "state.db"
+    bad.parent.mkdir(parents=True)
+    con = sqlite3.connect(bad)
+    con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+    con.execute("INSERT INTO sessions VALUES (?)", (SID["BAD"],))
+    con.commit()
+    con.close()
+    _blocked(_origin("D", "BAD"), "BAD", 120)  # origin chat A, home in the bad store
+    _blocked(_origin("L", "B"), "B", 120)      # healthy: no origin chat, home B
+    with kb.connect_closing() as conn:
+        cards = [("default", item) for item in kb.needs_input_page_candidates(conn)]
+    assert len(cards) == 2
+    board.clear()
+    pager = kw._NeedsInputPager(tmp_path / "ledger.json")
+    assert pager.observe(cards, kw._send_needs_input_page, {"default"}, now=1000.0) == 2
+    assert sorted(extra[1] for extra, _ in board) == sorted([CHAT["A"], CHAT["B"]])
+
+
+def _origin_chat(name: str, chat: str, home: str) -> str:
+    return f"origin: discord {name} ({chat}) · session {SID[home]} · 2026-12-09"
+
+
+# r1 (2): an origin of #alerts keeps main's routing whole, first page and
+# still-waiting, above and below the floor (main never sends --target ALERTS
+# as a "home" send; it routes by floor and first_due).
+@pytest.mark.parametrize("priority, first_due, want", [
+    (150, True, ["--target", ALERTS]),
+    (150, False, ["--target", LOGS]),
+    (50, True, ["--target", LOGS]),
+    (50, False, ["--target", LOGS]),
+])
+def test_alerts_origin_with_home_b_is_routed_as_main(board, priority, first_due, want):
+    _blocked(_origin_chat("alerts", ALERTS, "B"), "B", priority)
+    with kb.connect_closing() as conn:
+        (item,) = kb.needs_input_page_candidates(conn)
+    board.clear()
+    assert kw._send_needs_input_page("default", dict(item, alerts_first_due=first_due),
+                                     not first_due)
+    assert board == [(want, "default")]
+
+
+# r1 (2): an origin of #logs keeps main's routing (a direct #logs send).
+def test_logs_origin_with_home_b_is_routed_as_main(board):
+    _blocked(_origin_chat("logs", LOGS, "B"), "B", 120)
+    assert _page(board) == (LOGS, "default")
+
+
+# r1 (2): a home that resolves to #logs is never paged directly: origin A, as main.
+def test_logs_home_keeps_the_origin_chat(board):
+    _blocked(_origin("D", "LG"), "LG", 120)
+    assert _page(board) == (CHAT["A"], "default")
