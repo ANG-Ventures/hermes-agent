@@ -2903,9 +2903,25 @@ def _cmd_placement(args: argparse.Namespace) -> int:
     return 0 if not rep["errors"] else 1
 
 
+# Set by tui_gateway in the env of a CLI/shell child it runs for a browser web chat request (cli.exec,
+# shell.exec; operator ruling (a), t_81d42ebf). The CLI handlers then refuse dispatch-pause/resume as the web chat
+# does, on the parsed verb, so no argv spelling gets past it. It only ever narrows: the marker refuses, never allows.
+WEB_CHAT_ENV = "HERMES_KANBAN_WEB_CHAT"
+
+
+def _web_chat_child_refusal(action: str) -> Optional[str]:
+    """The web chat refusal when this CLI process was started for a browser request, else None."""
+    if (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0"):
+        return chat_admin_refusal(action, None)
+    return None
+
+
 def _cmd_dispatch_pause(args: argparse.Namespace) -> int:
     """``dispatch-pause --reason R [--by WHO]`` (t_86945556): hold every new placement on the next dispatcher tick."""
     from hermes_cli import kanban_dispatch_pause as kdp
+    refusal = _web_chat_child_refusal("dispatch-pause")
+    if refusal:
+        return _err(refusal)
     reason = (getattr(args, "reason", None) or "").strip()
     if not reason:
         return _err("dispatch-pause: --reason is required (who reads the board next needs the why)", 2)
@@ -2917,9 +2933,32 @@ def _cmd_dispatch_pause(args: argparse.Namespace) -> int:
     return 0
 
 
+def _agent_resume_refusal() -> Optional[str]:
+    """Why an agent session may not lift the pause, or None (operator ruling, t_81d42ebf).
+
+    The pause is a containment step and lifting it is the operator's act: a shell command run from an agent
+    session (a chat turn's terminal, a kanban worker) needs the operator token. Checked in the handler, not on
+    the command text, so no spelling of the command (alias, ``python -m``, a script) gets past it. A hand-typed
+    ``/kanban`` (run_slash) is gated by its surface instead, and ``dispatch-pause`` stays open: a stop is safe."""
+    if kb.HAND_TYPED_SLASH.get():
+        return None
+    session = any((os.environ.get(k) or "").strip() for k in ("HERMES_SESSION_ID", "HERMES_KANBAN_TASK"))
+    if not session:
+        return None
+    state = kb._operator_token_state()
+    if state == "ok":
+        return None
+    return (f"dispatch-resume refused: an agent session lifts the dispatch pause only with the operator's "
+            f"{kb.OPERATOR_TOKEN_ENV} ({state.replace('_', ' ')}). Lifting it is the operator's act; "
+            "dispatch is STILL PAUSED.")
+
+
 def _cmd_dispatch_resume(args: argparse.Namespace) -> int:
     """``dispatch-resume`` (t_86945556): remove the dispatch-pause marker; placement resumes on the next tick."""
     from hermes_cli import kanban_dispatch_pause as kdp
+    refusal = _web_chat_child_refusal("dispatch-resume") or _agent_resume_refusal()
+    if refusal:
+        return _err(refusal)
     try:
         lifted = kdp.disengage()
     except OSError as exc:   # e.g. a non-empty directory of the marker's name: it still holds
@@ -5462,7 +5501,24 @@ Read-only commands are safe while an agent is running.\
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume"})
 
 
-def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None) -> str:
+def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:
+    """The refusal for a ``_CHAT_ADMIN_ONLY_ACTIONS`` verb from chat. ``admin_key`` names the list that would
+    authorise the sender in its scope (``allow_admin_from`` for a DM, ``group_allow_admin_from`` for a group);
+    None for a surface with no admin list at all (the browser web chat), which nobody can pass."""
+    who = (f"or from chat only by a sender listed in this platform's {admin_key}" if admin_key
+           else "never from this web chat (it names no admin)")
+    return (f"/kanban {action} refused: the dispatch pause is set and lifted from a shell "
+            f"(`hermes kanban {action}`), {who}. Nothing was changed.")
+
+
+# Set by tui_gateway's slash worker for a request that came from the browser web chat (operator ruling,
+# t_81d42ebf): run_slash then treats it as a chat with no admin list. Checked on the parsed verb, so a profile
+# quick_commands alias the worker expands cannot reach dispatch-pause/resume from the browser.
+WEB_CHAT_SURFACE: "contextvars.ContextVar[bool]" = contextvars.ContextVar("kanban_web_chat_surface", default=False)
+
+
+def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
+              chat_admin_key: Optional[str] = "allow_admin_from") -> str:
     """Execute a ``/kanban …`` string and return captured stdout/stderr.
 
     ``rest`` is everything after ``/kanban`` (may be empty).  Used from
@@ -5477,21 +5533,23 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     scope's admin list (``allow_admin_from``), False otherwise, including
     when no admin list is configured. False refuses
     ``_CHAT_ADMIN_ONLY_ACTIONS``. ``None`` (the interactive CLI) is a shell.
+    ``chat_admin_key`` is the admin-list key for the sender's scope, named in
+    the refusal (``group_allow_admin_from`` for a group chat).
     """
+    if chat_admin is None and WEB_CHAT_SURFACE.get():
+        chat_admin, chat_admin_key = False, None
     token = _SLASH_SESSION_ID.set((session_id or "").strip() or None)
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.
     hand = kb.HAND_TYPED_SLASH.set(True)
     try:
-        return _run_slash(rest, chat_admin=chat_admin)
+        return _run_slash(rest, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
     finally:
         kb.HAND_TYPED_SLASH.reset(hand)
         _SLASH_SESSION_ID.reset(token)
 
 
-def _run_slash(rest: str, *, chat_admin: Optional[bool] = None) -> str:
-    import io
-
+def _slash_tokens(rest: str) -> list:
     # Non-posix split (Windows) keeps backslashes as path separators but
     # leaves quote characters in the tokens — strip a fully wrapping pair
     # so `"my task"` reaches argparse as `my task`, not `"my task"`.
@@ -5501,13 +5559,11 @@ def _run_slash(rest: str, *, chat_admin: Optional[bool] = None) -> str:
             if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
                 tok = tok[1:-1]
             tokens.append(tok)
+    return tokens
 
-    # Bare ``/kanban`` or ``/kanban help`` / ``--help`` / ``-h`` / ``?``:
-    # show the curated short-help block instead of dumping argparse's full
-    # usage tree (which is enormous and reads as garbage in a chat
-    # bubble).  Per-subcommand help still works via ``/kanban foo -h``.
-    if not tokens or tokens[0] in {"help", "--help", "-h", "?"}:
-        return _SLASH_KANBAN_HELP
+
+def _slash_parser():
+    """``(kanban_parser, subparsers)`` with usage/error text reading ``/kanban``."""
     # build_parser() needs a subparsers action to attach to: build a throwaway one and drive
     # kanban_parser directly so usage/error text reads ``/kanban``.
     _wrap = argparse.ArgumentParser(prog="/kanban-wrap", add_help=False)
@@ -5520,6 +5576,35 @@ def _run_slash(rest: str, *, chat_admin: Optional[bool] = None) -> str:
         for _name, _choice in _action.choices.items():
             _choice.prog = f"/kanban {_name}"
             _choice.exit_on_error = False  # type: ignore[attr-defined]
+    return kanban_parser, subparsers
+
+
+def slash_action(rest: str) -> Optional[str]:
+    """The verb ``/kanban <rest>`` parses to (the same parse run_slash makes), or None when it does not parse.
+    For a caller that gates a verb before handing the text to another process (tui_gateway's slash worker)."""
+    import io
+
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            args = _slash_parser()[0].parse_args(_slash_tokens(rest))
+    except (SystemExit, argparse.ArgumentError, ValueError):
+        return None
+    return getattr(args, "kanban_action", None)
+
+
+def _run_slash(rest: str, *, chat_admin: Optional[bool] = None,
+               chat_admin_key: Optional[str] = "allow_admin_from") -> str:
+    import io
+
+    tokens = _slash_tokens(rest)
+
+    # Bare ``/kanban`` or ``/kanban help`` / ``--help`` / ``-h`` / ``?``:
+    # show the curated short-help block instead of dumping argparse's full
+    # usage tree (which is enormous and reads as garbage in a chat
+    # bubble).  Per-subcommand help still works via ``/kanban foo -h``.
+    if not tokens or tokens[0] in {"help", "--help", "-h", "?"}:
+        return _SLASH_KANBAN_HELP
+    kanban_parser, subparsers = _slash_parser()
 
     def _usage_for_error() -> str:
         if tokens:
@@ -5552,9 +5637,7 @@ def _run_slash(rest: str, *, chat_admin: Optional[bool] = None) -> str:
     # Checked on the PARSED verb, so no spelling of it reaches the handler from chat.
     action = getattr(args, "kanban_action", None)
     if chat_admin is False and action in _CHAT_ADMIN_ONLY_ACTIONS:
-        return (f"/kanban {action} refused: the dispatch pause is set and lifted from a shell "
-                f"(`hermes kanban {action}`), or from chat only by a sender listed in this platform's "
-                "allow_admin_from. Nothing was changed.")
+        return chat_admin_refusal(action, chat_admin_key)
 
     with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
         try:

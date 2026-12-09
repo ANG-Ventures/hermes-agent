@@ -134,7 +134,9 @@ def get_state() -> Optional[dict]:
                 return state
         by, reason = raw.get("by") or None, raw.get("reason") or None
         for field in (by, reason):
-            if field is not None and not _utf8_ok(str(field)):   # a lone surrogate: no banner, no page body
+            # A non-string (a list, a number) or a lone surrogate: no banner, no page body, and nothing that
+            # `kanban stats --json` (ensure_ascii=False) could fail to encode.
+            if field is not None and not (isinstance(field, str) and _utf8_ok(field)):
                 return state
         state["unreadable"] = False
         state["by"] = by
@@ -148,7 +150,7 @@ def engage(reason: str, by: str, now: Optional[float] = None) -> Path:
     """Write the marker (tmp + rename). Re-engaging replaces who/why/when.
 
     The body always reads back readable: a lone surrogate (an undecodable argv byte) is written escaped, and a
-    reason (then a by) too long for READ_CAP is cut, ending in TRUNCATED_MARK."""
+    reason or by too long for READ_CAP is cut (the longer one first), ending in TRUNCATED_MARK."""
     path = marker_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     body = {"by": _utf8_safe(by), "reason": _utf8_safe(reason),
@@ -157,7 +159,8 @@ def engage(reason: str, by: str, now: Optional[float] = None) -> Path:
     def _text() -> str:
         return json.dumps(body, indent=2) + "\n"
 
-    for field in ("reason", "by"):
+    # The longer field first, so an over-long `by` never costs a short reason its text.
+    for field in sorted(("reason", "by"), key=lambda f: -len(body[f])):
         if len(_text().encode("utf-8")) <= READ_CAP:
             break
         # The longest prefix that fits (a char serializes to 1..12 bytes, so search, do not estimate).
@@ -170,9 +173,11 @@ def engage(reason: str, by: str, now: Optional[float] = None) -> Path:
             else:
                 hi = mid - 1
         body[field] = full[:lo] + TRUNCATED_MARK
-    text = _text()
+    # Write the very bytes that were sized: write_text would turn each LF into CRLF on Windows and push a body
+    # cut to READ_CAP past it (unreadable on read-back).
+    data = _text().encode("utf-8")
     tmp = path.with_name(f".{MARKER_NAME}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_bytes(data)
     os.replace(tmp, path)
     return path
 

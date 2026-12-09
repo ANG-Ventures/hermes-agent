@@ -162,11 +162,12 @@ def test_stale_page_never_blocks_the_gate(home, monkeypatch):
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _cli(home, *argv):
+def _cli(home, *argv, extra_env=None):
     env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home), HOME=str(home.parent))
     for name in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE",
-                 "HERMES_KANBAN_WORKSPACES_ROOT"):
+                 "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_SESSION_ID", "KANBAN_OPERATOR_TOKEN"):
         env.pop(name, None)
+    env.update(extra_env or {})
     return subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", *argv],
                           cwd=ROOT, capture_output=True, text=True, env=env, timeout=120)
 
@@ -463,3 +464,97 @@ def test_resume_refuses_a_non_empty_directory_marker_without_a_traceback(home):
     assert str(kdp.marker_path()) in out and "STILL PAUSED" in out, out
     assert "Traceback" not in out, out
     assert kdp.is_paused() is True
+
+
+# ---- t_81d42ebf: the #774 Prism P2s, mutation survivors and the agent-resume ruling ----
+
+def test_engage_writes_the_sized_bytes_even_where_write_text_would_add_cr(home, monkeypatch):
+    """Prism 47ed099384ab: on Windows Path.write_text turns each LF into CRLF, pushing a body cut to READ_CAP
+    over it. Simulated here by a write_text that translates as Windows does; the marker must not use it."""
+    real = Path.write_text
+    monkeypatch.setattr(Path, "write_text", lambda self, data, *a, **k: real(self, data, *a, **{**k, "newline": "\r\n"}))
+    path = kdp.engage("r" * 70000, "apollo", now=100.0)
+    data = path.read_bytes()
+    assert b"\r" not in data and len(data) <= kdp.READ_CAP, len(data)
+    assert data == (json.dumps(json.loads(data), indent=2) + "\n").encode("utf-8"), "not the text that was sized"
+    state = kdp.get_state()
+    assert state["unreadable"] is False and state["by"] == "apollo", state
+
+
+def test_non_string_reason_reads_unreadable_and_stats_json_encodes(home):
+    """Prism 94d039ee143a: a list reason holding a lone surrogate read as readable, then broke stats --json."""
+    assert _cli(home, "--board", "default", "init").returncode == 0
+    _write_marker(home, b'{"by": "apollo", "reason": ["\\ud800"], "engaged_at": 1000}')
+    state = kdp.get_state()
+    assert state["unreadable"] is True and state["reason"] is None and state["by"] is None, state
+    r = subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "--board", "default", "stats", "--json"],
+                       cwd=ROOT, capture_output=True, env={**os.environ, "HERMES_HOME": str(home),
+                       "HERMES_KANBAN_HOME": str(home), "HOME": str(home.parent), "PYTHONIOENCODING": "utf-8"},
+                       timeout=120)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    assert json.loads(r.stdout.decode("utf-8"))["dispatch_pause"]["unreadable"] is True
+
+
+@pytest.mark.parametrize("body", [b'{"by": 7, "reason": "r", "engaged_at": 1000}',
+                                  b'{"by": "x", "reason": {"a": 1}, "engaged_at": 1000}'], ids=["int-by", "dict-reason"])
+def test_non_string_by_or_reason_reads_unreadable(home, body):
+    _write_marker(home, body)
+    assert kdp.get_state()["unreadable"] is True
+
+
+def test_overlong_by_is_cut_and_reads_back_readable(home):
+    """Mutation survivor: cutting only `reason` left an over-long `by` over READ_CAP."""
+    path = kdp.engage("x", "b" * 80000, now=100.0)
+    assert path.stat().st_size <= kdp.READ_CAP
+    state = kdp.get_state()
+    assert state["unreadable"] is False and state["reason"] == "x", state
+    assert state["by"].endswith(kdp.TRUNCATED_MARK) and state["by"].startswith("b" * 1000)
+
+
+def test_agent_session_resume_needs_the_operator_token(home, tmp_path):
+    """Operator ruling (t_81d42ebf): lifting the pause is the operator's act. A `hermes kanban dispatch-resume`
+    run from an agent session is refused without the operator token; pausing from one stays allowed."""
+    agent = {"HERMES_SESSION_ID": "s-agent"}
+    r = _cli(home, "dispatch-pause", "--reason", "agent stop", "--by", "apollo", extra_env=agent)
+    assert r.returncode == 0, r.stderr
+    r = _cli(home, "dispatch-resume", extra_env=agent)
+    assert r.returncode != 0 and "operator" in r.stderr and "STILL PAUSED" in r.stderr, (r.stdout, r.stderr)
+    assert kdp.is_paused() is True
+    r = _cli(home, "dispatch-resume", extra_env={"HERMES_KANBAN_TASK": "t_deadbeef"})
+    assert r.returncode != 0 and kdp.is_paused() is True, (r.stdout, r.stderr)
+    token_file = _operator_token_path(home)
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text("op-secret\n")
+    r = _cli(home, "dispatch-resume", extra_env={**agent, "KANBAN_OPERATOR_TOKEN": "not-it"})
+    assert r.returncode != 0 and kdp.is_paused() is True, (r.stdout, r.stderr)
+    r = _cli(home, "dispatch-resume", extra_env={**agent, "KANBAN_OPERATOR_TOKEN": "op-secret"})
+    assert r.returncode == 0 and "resumed" in r.stdout, (r.stdout, r.stderr)
+    assert kdp.is_paused() is False
+
+
+def _operator_token_path(home):
+    from hermes_cli import kanban_db as kb
+    return kb.operator_token_path()
+
+
+def test_hand_typed_slash_resume_is_not_the_agent_gate(home, monkeypatch):
+    """The interactive CLI/TUI `/kanban dispatch-resume` is the machine's user: the agent-session gate is for the
+    shell command an agent runs, not for a hand-typed slash in a session that has a session id."""
+    from hermes_cli.kanban import run_slash
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "s-cli")
+    monkeypatch.delenv("KANBAN_OPERATOR_TOKEN", raising=False)
+    kdp.engage("containment", "apollo")
+    assert "resumed" in run_slash("dispatch-resume")
+    assert kdp.is_paused() is False
+
+
+@pytest.mark.parametrize("argv", [("dispatch-resume",), ("--board", "default", "dispatch-resume"),
+                                  ("dispatch-pause", "--reason", "web", "--by", "web")])
+def test_web_chat_child_is_refused_on_the_parsed_verb(home, argv):
+    """A CLI child tui_gateway starts for a browser request (cli.exec, shell.exec) carries HERMES_KANBAN_WEB_CHAT
+    (operator ruling (a), Prism 0f283be681df): pause and resume are refused, whatever the argv spelling."""
+    kdp.engage("containment", "apollo", now=100.0)
+    r = _cli(home, *argv, extra_env={"HERMES_KANBAN_WEB_CHAT": "1"})
+    assert r.returncode != 0 and "refused" in r.stderr and "web chat" in r.stderr, (r.stdout, r.stderr)
+    assert kdp.is_paused() is True and kdp.get_state()["by"] == "apollo"

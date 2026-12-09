@@ -661,13 +661,15 @@ class GatewaySlashCommandsMixin(
             _policy = policy_for_runner_source(self, event.source)
             _uid = getattr(event.source, "user_id", None)
             chat_admin = bool(_policy.enabled and _uid and str(_uid) in _policy.admin_user_ids)
+            admin_key = _policy.admin_key  # the refusal names the list for the sender's scope (DM vs group)
         except Exception as exc:
             logger.warning("/kanban: slash policy unresolved (%s); treating sender as non-admin", exc)
-            chat_admin = False
+            chat_admin, admin_key = False, "allow_admin_from"
 
         try:
             output = await asyncio.to_thread(
-                run_slash, text, session_id=invoking_session_id, chat_admin=chat_admin
+                run_slash, text, session_id=invoking_session_id, chat_admin=chat_admin,
+                chat_admin_key=admin_key,
             )
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)

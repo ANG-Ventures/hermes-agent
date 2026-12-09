@@ -554,7 +554,7 @@ def _(rid, params: dict) -> dict:
         on_result=lambda r: _ok(rid, {
             "blocked": False, "code": r.returncode, "output": (_joined_output(r) or "(no output)")[:48_000]}),
         timeout_err=(5016, "cli.exec: timeout"), fail_code=5017,
-        env=_compat.restore_ambient_pythonpath(hermes_subprocess_env(inherit_credentials=True)))
+        env=_web_chat_child_env(_compat.restore_ambient_pythonpath(hermes_subprocess_env(inherit_credentials=True))))
 
 
 @_rpc("command.resolve", 5012)
@@ -1134,6 +1134,43 @@ def _(rid, params: dict) -> dict:
     return _err(rid, 4018, f"not a quick/plugin/bundle/skill command: {name}")
 
 
+def _web_chat_surface() -> bool:
+    """True when this request came from a browser web chat (operator ruling, t_81d42ebf). A browser web chat is
+    reachable from the house network with no login, so it follows the chat rule with no admin list for the
+    dispatch pause. That covers a WebSocket client and a dashboard chat PTY (``HERMES_TUI_DASHBOARD=1``, which a
+    named-profile chat reaches over stdio). The local TUI (stdio) and the desktop app (``HERMES_DESKTOP=1``) are
+    the machine's user, like the CLI."""
+    import os as _os
+
+    from tui_gateway.transport import current_transport
+    from tui_gateway.ws import WSTransport
+    from utils import is_truthy_value as _truthy
+
+    if _truthy(_os.environ.get("HERMES_DESKTOP")):
+        return False
+    return isinstance(current_transport(), WSTransport) or _truthy(_os.environ.get("HERMES_TUI_DASHBOARD"))
+
+
+def _web_chat_child_env(env: dict) -> dict:
+    """``env`` for a child run for this request; a browser request marks it (hermes_cli.kanban.WEB_CHAT_ENV) so the
+    CLI's dispatch-pause/resume handlers refuse it on the parsed verb (cli.exec, shell.exec; t_81d42ebf)."""
+    if _web_chat_surface():
+        from hermes_cli.kanban import WEB_CHAT_ENV
+        env = {**(env if env is not None else os.environ), WEB_CHAT_ENV: "1"}
+    return env
+
+
+def _web_kanban_refusal(arg: str) -> str | None:
+    """The refusal for ``/kanban dispatch-pause|dispatch-resume`` from a browser, else None. The slash worker
+    enforces the same rule on the final parsed verb (``web`` request flag), which covers quick_commands aliases."""
+    if not _web_chat_surface():
+        return None
+    from hermes_cli.kanban import _CHAT_ADMIN_ONLY_ACTIONS, chat_admin_refusal, slash_action
+
+    action = slash_action(arg)
+    return chat_admin_refusal(action, None) if action in _CHAT_ADMIN_ONLY_ACTIONS else None
+
+
 @method("slash.exec")
 def _(rid, params: dict) -> dict:
     session, err = _sess_nowait(params, rid)
@@ -1152,6 +1189,9 @@ def _(rid, params: dict) -> dict:
     base = _resolve_name((parts[0] if parts else "").lower())
     arg = parts[1] if len(parts) > 1 else ""
     sid = params.get("session_id", "")
+    # A unique prefix (/kanb) reaches /kanban only inside the worker's prefix expansion: gate it here too.
+    if base and "kanban".startswith(base) and (refusal := _web_kanban_refusal(arg)):
+        return _ok(rid, {"output": refusal})
     live_output = _live_slash_command_output(sid, session, base, arg)
     if live_output is not None:
         return _ok(rid, {"output": live_output or "(no output)"})
@@ -1203,7 +1243,8 @@ def _(rid, params: dict) -> dict:
                 except Exception as e:
                     return _err(rid, 5030, f"slash worker start failed: {e}")
     try:
-        output = worker.run(cmd)
+        # A browser request carries its surface into the worker, which gates the verb after alias expansion.
+        output = worker.run(cmd, web=True) if _web_chat_surface() else worker.run(cmd)
         if seed := (worker.pop_seed() if hasattr(worker, "pop_seed") else ""):
             # /prompt//blueprint composed a next-turn prompt in the worker; route it as a
             # send dispatch (both Desktop and TUI clients already handle {type:"send"}).
@@ -2030,7 +2071,7 @@ def _(rid, params: dict) -> dict:
 
     # shell=True preserves the user-facing !cmd grammar (pipes, redirects and interpolation).
     # The child must not inherit credentials held by the long-lived gateway process.
-    env = _tools_mod("tools.environments.local").build_subprocess_env()
+    env = _web_chat_child_env(_tools_mod("tools.environments.local").build_subprocess_env())
     return _captured_exec(
         rid, cmd, 30, shell=True, env=env, fail_code=5003,
         timeout_err=(5002, "command timed out (30s)"), on_result=done)

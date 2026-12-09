@@ -34,6 +34,8 @@ class SlashAccessPolicy:
     enabled: bool  # gating active for this scope?
     admin_user_ids: FrozenSet[str]
     user_allowed_commands: FrozenSet[str]
+    # The config key whose list authorises an admin in this scope, for refusals that name it.
+    admin_key: str = "allow_admin_from"
 
     def is_admin(self, user_id: Optional[str]) -> bool:
         # Gating disabled -> everyone is admin so callers can use is_admin/can_run uniformly.
@@ -94,7 +96,8 @@ def policy_from_extra(extra: dict, scope: str) -> SlashAccessPolicy:
     cmds = _coerce_command_list(extra.get(cmd_key))
     if scope == "dm" and not cmds:
         cmds = _coerce_command_list(extra.get("group_user_allowed_commands"))
-    return SlashAccessPolicy(enabled=bool(admin_ids), admin_user_ids=admin_ids, user_allowed_commands=cmds)
+    return SlashAccessPolicy(enabled=bool(admin_ids), admin_user_ids=admin_ids, user_allowed_commands=cmds,
+                             admin_key=admin_key)
 
 
 def policy_for_source(gateway_config: Any, source: Any) -> SlashAccessPolicy:

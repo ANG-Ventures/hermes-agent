@@ -131,6 +131,19 @@ def _run(cli: HermesCLI, command: str) -> str:
     return output
 
 
+def _run_for_surface(cli: HermesCLI, command: str, *, web: bool = False) -> str:
+    """``_run`` with the request's surface: a browser web chat request (``web``) makes ``/kanban`` refuse the
+    dispatch pause verbs on the final parsed verb, after any quick_commands alias expansion (t_81d42ebf)."""
+    if not web:
+        return _run(cli, command)
+    from hermes_cli.kanban import WEB_CHAT_SURFACE
+    token = WEB_CHAT_SURFACE.set(True)
+    try:
+        return _run(cli, command)
+    finally:
+        WEB_CHAT_SURFACE.reset(token)
+
+
 def _sw_log(reason: str) -> None:
     print(f"[slash-worker] {reason}", file=sys.stderr, flush=True)
 
@@ -177,7 +190,7 @@ def main():
         try:
             req = json.loads(line)
             rid = req.get("id")
-            output = _run(cli, req.get("command", ""))
+            output = _run_for_surface(cli, req.get("command", ""), web=bool(req.get("web")))
             _reply(id=rid, ok=True, output=output, seed=getattr(cli, "_harvested_seed", "") or "")
         except Exception as e:
             _reply(id=rid, ok=False, error=str(e))
