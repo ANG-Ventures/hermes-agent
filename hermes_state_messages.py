@@ -1933,10 +1933,12 @@ class SessionMessagesMixin:
                     "see repair_message_sequence", repaired, session_id)
         return messages
 
-    def get_resume_conversations(self, session_id: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    def get_resume_conversations(self, session_id: str, *, include_timestamp: bool = False
+                                 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """``(model_history, display_history)`` for a resume from ONE SELECT; byte-identical to the separate
         reads. model: the tip's active rows, alternation-repaired, summary marker kept for pre-compress
         checkpointing. display: the full lineage (``/branch`` stands alone), compaction-archived rows deduped.
+        ``include_timestamp`` stamps the MODEL projection only (replay expiry ages rows by it).
 
         The display projection also includes rows preserved by IN-PLACE compaction (``active=0,
         compacted=1``), deduped by :meth:`_dedupe_display_generations`. Without them a compacted
@@ -1949,7 +1951,8 @@ class SessionMessagesMixin:
         # The model projection stays active-only: it is the compressed working context.
         model_history = self._rows_to_conversation(
             [r for r in rows if r["session_id"] == session_id and r["active"]], session_id=session_id,
-            include_ancestors=False, repair_alternation=True, include_row_ids=True, include_summary_markers=True)
+            include_ancestors=False, repair_alternation=True, include_row_ids=True, include_summary_markers=True,
+            include_timestamp=include_timestamp)
         display_history = self._rows_to_conversation(
             self._dedupe_display_generations(rows), session_id=session_id,
             include_ancestors=True, repair_alternation=False, include_row_ids=True)

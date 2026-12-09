@@ -3449,7 +3449,7 @@ def test_session_resume_uses_parent_lineage_for_display(monkeypatch, omit_messag
         def reopen_session(self, target):
             captured["reopened"] = target
 
-        def get_resume_conversations(self, session_id):
+        def get_resume_conversations(self, session_id, **_kwargs):
             return (
                 self.get_messages_as_conversation(session_id, repair_alternation=True),
                 self.get_messages_as_conversation(session_id, include_ancestors=True),
@@ -3790,7 +3790,7 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch):
         def reopen_session(self, target):
             assert target == "large-session"
 
-        def get_resume_conversations(self, target):
+        def get_resume_conversations(self, target, **_kwargs):
             history_calls.append(("resume", target))
             history_started.set()
             assert release_history.wait(timeout=2.0)
@@ -3876,7 +3876,7 @@ def test_session_resume_deferred_history_failure_can_retry(monkeypatch):
         def reopen_session(self, _target):
             pass
 
-        def get_resume_conversations(self, _target):
+        def get_resume_conversations(self, _target, **_kwargs):
             nonlocal attempts
             attempts += 1
             if attempts == 1:
@@ -3945,7 +3945,7 @@ def test_session_resume_deferred_history_close_cancels_build(monkeypatch):
         def reopen_session(self, _target):
             pass
 
-        def get_resume_conversations(self, _target):
+        def get_resume_conversations(self, _target, **_kwargs):
             history_started.set()
             assert release_history.wait(timeout=2.0)
             loaded = [{"role": "user", "content": "late"}]
@@ -4074,7 +4074,7 @@ def test_session_resume_passes_stored_runtime_to_agent(monkeypatch):
         def reopen_session(self, target):
             pass
 
-        def get_resume_conversations(self, session_id):
+        def get_resume_conversations(self, session_id, **_kwargs):
             return (
                 self.get_messages_as_conversation(session_id, repair_alternation=True),
                 self.get_messages_as_conversation(session_id, include_ancestors=True),
@@ -4142,7 +4142,7 @@ def test_session_resume_profile_uses_profile_db_cwd(monkeypatch, tmp_path):
         def reopen_session(self, _target):
             captured["reopened"] = _target
 
-        def get_resume_conversations(self, session_id):
+        def get_resume_conversations(self, session_id, **_kwargs):
             return (
                 self.get_messages_as_conversation(session_id, repair_alternation=True),
                 self.get_messages_as_conversation(session_id, include_ancestors=True),
@@ -12330,7 +12330,7 @@ def test_slash_exec_r7_read_commands_use_metadata_mirror_flag_on(monkeypatch):
                 "pinned": True,
             }
 
-        def get_resume_conversations(self, session_id):
+        def get_resume_conversations(self, session_id, **_kwargs):
             return (
                 self.get_messages_as_conversation(session_id, repair_alternation=True),
                 self.get_messages_as_conversation(session_id, include_ancestors=True),
@@ -17813,7 +17813,7 @@ def test_session_branch_stored_copies_parent_history_without_returning_transcrip
             return False
 
     class _FakeDB:
-        def get_resume_conversations(self, key):
+        def get_resume_conversations(self, key, **_kwargs):
             assert key == "parent"
             return [], [
                 {"role": "user", "content": "first question", "timestamp": 1},
@@ -18206,7 +18206,7 @@ def test_session_branch_uses_persisted_display_history_after_compaction(monkeypa
         def get_next_title_in_lineage(self, current):
             return f"{current} (branch)"
 
-        def get_resume_conversations(self, key):
+        def get_resume_conversations(self, key, **_kwargs):
             assert key == "parent-key"
             # The model projection has already been compacted to a summary + tail;
             # the display projection still contains every visible turn.

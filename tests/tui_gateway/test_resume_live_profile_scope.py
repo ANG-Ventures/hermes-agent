@@ -40,7 +40,7 @@ class _DB:
     def reopen_session(self, _target):
         pass
 
-    def get_resume_conversations(self, _target):
+    def get_resume_conversations(self, _target, **_kwargs):
         return ([], [])
 
     def get_ancestor_display_prefix(self, _target):

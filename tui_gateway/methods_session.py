@@ -678,8 +678,8 @@ class _Resume:
         here instead of every turn's pre-request repair), display copy verbatim."""
         self.db.reopen_session(self.target)
         if self.omit_messages:
-            return self.child_history(repair=True), []
-        return self.db.get_resume_conversations(self.target)
+            return _resume_model_history(self.db, self.target, lineage=False)[0], []
+        return _resume_model_history(self.db, self.target, lineage=True)
 
     def display_prefix(self) -> list:
         """Ancestor display rows (model-fed history drops a dangling tool-call tail — display keeps it)."""

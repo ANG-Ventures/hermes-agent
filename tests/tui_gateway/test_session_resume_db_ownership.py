@@ -64,7 +64,7 @@ class _RecordingDB:
         if self.reopen_error is not None:
             raise self.reopen_error
 
-    def get_resume_conversations(self, _target):
+    def get_resume_conversations(self, _target, **_kwargs):
         return ([], [])
 
     def get_ancestor_display_prefix(self, _target):
@@ -248,7 +248,7 @@ def test_resume_hands_profile_db_to_deferred_history_worker(profile_dbs, monkeyp
             super().close()
             close_completed.set()
 
-        def get_resume_conversations(self, _target):
+        def get_resume_conversations(self, _target, **_kwargs):
             history_started.set()
             assert release_history.wait(timeout=2.0)
             assert self.closed == 0

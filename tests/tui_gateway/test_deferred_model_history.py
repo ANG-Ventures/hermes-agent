@@ -27,7 +27,7 @@ def test_deferred_resume_preserves_model_history_and_db_ownership(tmp_path, monk
             {"id": "dangling", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
     ])
     expected = canonicalize_replay_history(db.get_messages_as_conversation(
-        "tip", repair_alternation=True, include_row_ids=True))
+        "tip", repair_alternation=True, include_row_ids=True, include_timestamp=True))
     stored = db.get_session("tip")
     assert stored is not None
     stored_count = stored["message_count"]
@@ -45,9 +45,9 @@ def test_deferred_resume_preserves_model_history_and_db_ownership(tmp_path, monk
         original_close()
         closed.set()
 
-    def read_display(sid):
+    def read_display(sid, **kwargs):
         display_reads.append("display")
-        return original_display(sid)
+        return original_display(sid, **kwargs)
 
     def read_prefix(sid):
         display_reads.append("prefix")
