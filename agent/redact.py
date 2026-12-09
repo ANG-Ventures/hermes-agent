@@ -274,13 +274,15 @@ _SECRET_ENV_NAMES = r"(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW|CREDE
 # negative lookahead so commit-authoring commands aren't mangled in output.
 _GIT_IDENTITY_ALLOWLIST = r"\b(?!GIT_AUTHOR_NAME=)(?!GIT_AUTHOR_EMAIL=)(?!GIT_COMMITTER_NAME=)(?!GIT_COMMITTER_EMAIL=)"
 _ENV_ASSIGN_RE = re.compile(
-    rf"{_GIT_IDENTITY_ALLOWLIST}([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*=\s*(['\"]?)(\S+)\2",
+    rf"{_GIT_IDENTITY_ALLOWLIST}([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*=\s*(['\"]?)(\*\*\*(?=['\"])|\S+)\2",
 )
+# A value the SSN/seed pass already masked (`"SECRET=***","id":1}`) stops at its closing quote:
+# taking `***"` and the rest of the line as the value would eat the JSON after it.
 # Lowercase env names: only underscore-boundary forms (``openai_key=…``,
 # ``FAL_KEY=…``, ``db_pw=…``) — NOT bare ``password=``/``token=``/``secret=``,
 # which appear in prose, URLs, and form bodies (issue #77484).
 _ENV_ASSIGN_LOWER_RE = re.compile(
-    rf"(?<![a-z0-9_])([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))\s*=\s*(['\"]?)(\S+)\2",
+    rf"(?<![a-z0-9_])([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))\s*=\s*(['\"]?)(\*\*\*(?=['\"])|\S+)\2",
     re.IGNORECASE,
 )
 
@@ -1196,6 +1198,8 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             # _CFG_ANCHORED_RE (bare "auth" substring). Public commit metadata, never secrets;
             # redacting them corrupts `git filter-branch --env-filter`. Guarded here so ALL
             # three ENV passes share the exemption (fork). `export NAME=...` is exempted too.
+            if value == "***":  # already masked by the SSN/seed pass
+                return m.group(0)
             _bare = name.split()[-1] if name else name
             if _bare in _GIT_IDENTITY_NAMES:
                 return m.group(0)
@@ -1261,16 +1265,20 @@ def _redact_url_credentials(text: str, code_file: bool) -> str:
 # nine bare digits only right after an "ssn" / "social security" label.
 # The left boundary is checked in _ssn_dashed_hit: a leading lookbehind doubles the scan cost.
 _SSN_DASHED_RE = re.compile(r"\d\d\d-\d\d-\d\d\d\d(?![\d-])")
-_SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])[^\d\n]{0,20}?)(?<!\d)\d{9}(?!\d)",
-                             re.IGNORECASE)
-# An escaped quote (`\"SSN\": 1` inside a JSON string) is text, not the end of a key.
-_QUOTED_KEY_TAIL_RE = re.compile(r"(?<!\\)[\"']\s*:\s*$")
+# A quoted key followed by a colon (`"ssn":\n  123456789`) may put the number on the next line; prose may not.
+_SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])"
+                             r"(?:[^\d\n]{0,20}?|[^\d\n]{0,20}?(?<!\\)(?:\\\\)*[\"'][ \t]{0,4}:[ \t]{0,4}\r?\n[ \t]{0,40}))"
+                             r"(?<!\d)\d{9}(?!\d)", re.IGNORECASE)
+# An escaped quote (`\"SSN\": 1` inside a JSON string) is text, not the end of a key. A quote is
+# escaped only after an ODD run of backslashes: `"SSN\\":` is a key ending in a literal backslash.
+_QUOTED_KEY_TAIL_RE = re.compile(r"(?<!\\)(?:\\\\)*[\"']\s*:\s*$")
 # The secret inside an otpauth:// URI (and the seed payload of an otpauth-migration:// export).
 # One URI at a time: the path and query never cross a quote or bracket (compact JSON lists of URIs);
-# a seed written in space-separated groups of four is masked whole.
+# a seed written in space-separated groups of four is masked whole; the backslash of an escaped closing
+# quote (`\"otpauth://...?secret=X\"` inside a JSON string) stays outside the masked value.
 _OTPAUTH_SECRET_RE = re.compile(
     r"(otpauth(?:-migration)?://[^\s?#\"'<>]*\?(?:[^\s#\"'<>]*?&)?(?:secret|data)=)"
-    r"([A-Za-z2-7]{4}(?: [A-Za-z2-7]{4})+=*(?![A-Za-z0-9])|[^&\s#\"'<>]+)",
+    r"([A-Za-z2-7]{4}(?: [A-Za-z2-7]{4})+=*(?![A-Za-z0-9])|(?:[^&\s#\"'<>\\]|\\(?![\"']))+)",
     re.IGNORECASE)
 # A base32 run (16+ chars, contiguous or in space-separated groups of four) only after a seed label.
 _OTP_SEED_LABELED_RE = re.compile(

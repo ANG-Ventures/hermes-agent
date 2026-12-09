@@ -130,3 +130,65 @@ def test_grouped_seed_after_secret_assignment_fully_masked(command):
     for group in ("JBSW", "Y3DP", "EHPK", "3PXP"):
         assert group not in out, out
     assert "HOME=/home/x" in out
+
+
+def test_numeric_json_ssn_on_line_after_key():
+    import json
+    out = redact_terminal_output('{"ssn":\n  123456789}', "cat report.json")
+    assert "123456789" not in out, out
+    assert json.loads(out) == {"ssn": "*********"}, out
+
+
+def test_prose_ssn_label_keeps_same_line_rule():
+    raw = "ssn:\n123456789"
+    assert redact_sensitive_text(raw) == raw
+
+
+def test_grouped_seed_inside_json_string_keeps_rest_of_document():
+    import json
+    out = redact_terminal_output('{"stdout":"SECRET=JBSW Y3DP EHPK 3PXP","id":1}', "printenv PAYLOAD")
+    for group in ("JBSW", "Y3DP", "EHPK", "3PXP"):
+        assert group not in out, out
+    assert json.loads(out)["id"] == 1, out
+
+
+def test_json_key_ending_in_backslash_gets_quoted_mask():
+    import json
+    out = redact_sensitive_text(r'{"SSN\\":123456789}')
+    assert "123456789" not in out, out
+    assert json.loads(out) == {"SSN\\": "*********"}, out
+
+
+def test_uri_inside_escaped_quotes_keeps_the_escape():
+    import json
+    raw = r'{"message":"Open \"otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP\""}'
+    out = redact_terminal_output(raw, "cat report.json")
+    assert "JBSWY3DPEHPK3PXP" not in out, out
+    assert json.loads(out) == {"message": 'Open "otpauth://totp/Example?secret=***"'}, out
+
+
+_PROPERTY_DOCS = [
+    # (document, secret) -- one SSN or seed per document, each in a different position.
+    ({"ssn": 123456789}, "123456789"),
+    ({"ssn": "123-45-6789"}, "123-45-6789"),
+    ({"note": "SSN on file: 123-45-6789"}, "123-45-6789"),
+    ({"note": 'Matched "SSN": 123456789'}, "123456789"),
+    ({"SSN\\": 123456789}, "123456789"),
+    ({"rows": ["a", "123-45-6789", "b"]}, "123-45-6789"),
+    ({"uri": f"otpauth://totp/Example?secret={SEED}&issuer=Example"}, SEED),
+    ({"msg": f'Open "otpauth://totp/Example?secret={SEED}"'}, SEED),
+    ({"uris": [f"otpauth://totp/A?secret={SEED}", "otpauth://totp/B?issuer=B"]}, SEED),
+    ({"stdout": "SECRET=JBSW Y3DP EHPK 3PXP", "id": 1}, "Y3DP"),
+    ({"stdout": f"Setup key: {SEED}", "id": 2}, SEED),
+    ({"list": [f"secret={SEED}"]}, SEED),
+]
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+@pytest.mark.parametrize("doc, secret", _PROPERTY_DOCS)
+def test_redacted_json_parses_and_holds_no_secret(doc, secret, indent):
+    import json
+    raw = json.dumps(doc, indent=indent)
+    for out in (redact_sensitive_text(raw), redact_terminal_output(raw, "cat report.json")):
+        assert secret not in out, out
+        json.loads(out)
