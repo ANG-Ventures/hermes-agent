@@ -16,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -4250,15 +4251,15 @@ def _push_target(repo):
     return None, None
 
 
-_PUSH_REMOTE = "kanban-survivor-push"
-
-
 def _url_git(repo, url, verb, *args, **kwargs):
     """``git <verb> <url> ...`` with the URL in the environment, never in argv: a push URL can embed a
-    token, and argv is readable by every local user (Prism 4a6b4c68639b)."""
+    token, and argv is readable by every local user (Prism 4a6b4c68639b). The alias is fresh per call:
+    git merges ``--config-env`` with any ``remote.<alias>.*`` already in the repo config, so a fixed
+    name could pick up a configured ``pushurl``/``url`` and push elsewhere (Prism 5845609f8e2a)."""
+    alias = f"kanban-survivor-push-{secrets.token_hex(8)}"
     env = dict(os.environ, KANBAN_PUSH_URL=url)
-    return _git(repo, f"--config-env=remote.{_PUSH_REMOTE}.url=KANBAN_PUSH_URL",
-                verb, *args[:-1], _PUSH_REMOTE, args[-1], env=env, **kwargs)
+    return _git(repo, f"--config-env=remote.{alias}.url=KANBAN_PUSH_URL",
+                verb, *args[:-1], alias, args[-1], env=env, **kwargs)
 
 
 def _worktree_commit(repo, task_id):

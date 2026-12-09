@@ -154,3 +154,19 @@ def test_oversize_push_keeps_remote_url_out_of_argv(board, monkeypatch):
     ref, why = survivor._push_oversize(repo, ".", tid, ws)
     assert why is None and ref["sha"] == _remote_branch(tid)
     _assert_url_off_argv(calls, url)
+
+
+@pytest.mark.parametrize("key", ["pushurl", "url"])
+def test_push_ignores_preconfigured_alias_on_the_workspace_repo(board, key):
+    """Prism 5845609f8e2a: a ``remote.<alias>.pushurl``/``url`` already in the repo config must not
+    redirect or add a destination to the survivor push."""
+    tid, ws, repo = fixture_repo(board)
+    decoy = Path.home() / f"{tid}-decoy.git"
+    git(repo, "init", "--bare", str(decoy))
+    git(repo, "config", f"remote.kanban-survivor-push.{key}", str(decoy))
+    (repo / "code.py").write_text("value = 2\n")
+    assert kb.archive_task(board, tid)
+    assert _remote_branch(tid), "survivor push did not reach the intended remote"
+    leaked = subprocess.run(["git", "-C", str(decoy), "for-each-ref", "refs/heads/"],
+                            capture_output=True).stdout.decode().strip()
+    assert not leaked, leaked
