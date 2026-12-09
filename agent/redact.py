@@ -1260,10 +1260,11 @@ def _redact_url_credentials(text: str, code_file: bool) -> str:
 # Dashed SSN anywhere (not part of a longer dash/digit run: order numbers, dates, UUIDs, phones stay);
 # nine bare digits only right after an "ssn" / "social security" label.
 # The left boundary is checked in _ssn_dashed_hit: a leading lookbehind doubles the scan cost.
-_SSN_DASHED_RE = re.compile(r"\d\d\d-\d\d-\d\d\d\d(?![\w-])")
+_SSN_DASHED_RE = re.compile(r"\d\d\d-\d\d-\d\d\d\d(?![\d-])")
 _SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])[^\d\n]{0,20}?)(?<!\d)\d{9}(?!\d)",
                              re.IGNORECASE)
-_QUOTED_KEY_TAIL_RE = re.compile(r"[\"']\s*:\s*$")
+# An escaped quote (`\"SSN\": 1` inside a JSON string) is text, not the end of a key.
+_QUOTED_KEY_TAIL_RE = re.compile(r"(?<!\\)[\"']\s*:\s*$")
 # The secret inside an otpauth:// URI (and the seed payload of an otpauth-migration:// export).
 # One URI at a time: the path and query never cross a quote or bracket (compact JSON lists of URIs);
 # a seed written in space-separated groups of four is masked whole.
@@ -1292,7 +1293,8 @@ def _ssn_otp_enabled() -> bool:
 
 
 def _ssn_dashed_hit(text: str, start: int) -> bool:
-    return start == 0 or not (text[start - 1].isalnum() or text[start - 1] in "_-")
+    # Only a digit or a dash extends the number; a letter or underscore (`ssn_123-45-6789.pdf`) does not.
+    return start == 0 or not (text[start - 1].isdigit() or text[start - 1] == "-")
 
 
 def _redact_ssn_and_otp_seeds(text: str) -> str:
@@ -1393,6 +1395,11 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
         _zhipu_sub = _mask_token_nonreusable if file_read else _mask_token
         text = _ZHIPU_API_KEY_RE.sub(lambda m: _zhipu_sub(m.group(1)), text)
 
+    # Before the assignment pass: it would split a grouped seed (`SECRET=JBSW Y3DP ...`) and leave the tail.
+    # File content stays byte-identical to the disk (an edit built from it would write the mask back).
+    if not file_read:
+        text = _redact_ssn_and_otp_seeds(text)
+
     if not code_file:
         text = _redact_assignments(text, mask_nonreusable=file_read)
 
@@ -1434,10 +1441,6 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
 
     if "+" in text:
         text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)
-
-    # File content stays byte-identical to the disk (an edit built from it would write the mask back).
-    if not file_read:
-        text = _redact_ssn_and_otp_seeds(text)
 
     return text
 

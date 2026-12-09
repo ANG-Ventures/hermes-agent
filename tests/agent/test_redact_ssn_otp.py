@@ -27,6 +27,7 @@ def _cfg(**security):
 
 @pytest.mark.parametrize("raw, secret", [
     ("SSN on file: 123-45-6789.", "123-45-6789"),
+    ("exported ssn_123-45-6789.pdf", "123-45-6789"),
     ("SSN 123456789", "123456789"),
     ("social security number: 123456789", "123456789"),
     (f"otpauth://totp/Example:alice@example.com?secret={SEED}&issuer=Example", SEED),
@@ -59,6 +60,7 @@ def test_otpauth_keeps_uri_shape():
     "model CLAUDEOPUSFIVEFIVEXX and constant MAX_RETRY_BUDGETSXX",
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
     "order 10-15541-56134 shipped",
+    "v2123-45-67891",
     "Manual entry is described in the documentation below",
 ])
 def test_not_masked(raw):
@@ -113,3 +115,18 @@ def test_numeric_json_ssn_stays_valid_json():
     import json
     out = redact_terminal_output('{"ssn":123456789,"status":"ok"}', "cat report.json")
     assert json.loads(out) == {"ssn": "*********", "status": "ok"}, out
+
+
+def test_escaped_quote_in_json_string_is_not_a_key():
+    import json
+    out = redact_sensitive_text(r'{"message":"Matched \"SSN\": 123456789"}')
+    assert "123456789" not in out, out
+    assert json.loads(out) == {"message": 'Matched "SSN": *********'}, out
+
+
+@pytest.mark.parametrize("command", ["printenv", "cat notes.txt"])
+def test_grouped_seed_after_secret_assignment_fully_masked(command):
+    out = redact_terminal_output("SECRET=JBSW Y3DP EHPK 3PXP\nHOME=/home/x\n", command)
+    for group in ("JBSW", "Y3DP", "EHPK", "3PXP"):
+        assert group not in out, out
+    assert "HOME=/home/x" in out
