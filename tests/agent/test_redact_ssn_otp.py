@@ -340,3 +340,55 @@ def test_setup_key_beside_escaped_uri_stays_masked():
     out = redact_terminal_output(raw, "cat report.json")
     assert SEED not in out, out
     assert json.loads(out)["setup_key"] != SEED, out
+
+
+# t_f25345a2: an SSN in a list or nested object under an ssn key, pretty-printed so the digits are off the key's
+# line. The guard walks everything UNDER the key; sibling keys and documents with no SSN under such a key stay as is.
+_NESTED_SSN = "1234" + "56789"
+_NESTED_LAYOUTS = [{"separators": (",", ":")}, {}, {"indent": 2}]
+_NESTED_SHAPES = [
+    ("ssn", [_NESTED_SSN]),
+    ("ssn", [int(_NESTED_SSN)]),
+    ("ssn", {"value": _NESTED_SSN}),
+    ("ssn", {"value": int(_NESTED_SSN)}),
+    ("social security", {"number": _NESTED_SSN}),
+]
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+@pytest.mark.parametrize("shape", _NESTED_SHAPES, ids=lambda s: f"{s[0]}:{type(s[1]).__name__}")
+def test_ssn_nested_under_ssn_key_is_masked(shape, layout):
+    import json
+    raw = json.dumps({shape[0]: shape[1], "name": "Ann", "count": 3}, **layout)
+    for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+        assert _NESTED_SSN not in out, out
+        doc = json.loads(out)
+        assert doc["name"] == "Ann" and doc["count"] == 3, out
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+def test_ssn_deep_nesting_and_dashed_form(layout):
+    import json
+    dashed = "123-45-" + "6789"
+    raw = json.dumps({"person": {"ssn": {"history": [{"v": int(_NESTED_SSN)}, {"v": f"old {dashed}"}]}},
+                      "id": 7}, **layout)
+    for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+        assert _NESTED_SSN not in out and dashed not in out, out
+        assert json.loads(out)["id"] == 7, out
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+def test_ssn_count_key_leaves_sibling_ids_unchanged(layout):
+    import json
+    raw = json.dumps({"ssn_count": 3, "ids": [int(_NESTED_SSN)]}, **layout)
+    assert redact_sensitive_text(raw, force=True) == raw
+    assert redact_terminal_output(raw, "cat report.json") == raw
+
+
+def test_null_ssn_beside_id_on_its_own_line_unchanged():
+    # Indented, the id is off the ssn key's line: nothing under the ssn key, so the guard leaves it. (On ONE line
+    # #819's label regex masks the id; that is regex behaviour, outside this guard.)
+    import json
+    raw = json.dumps({"ssn": None, "id": int(_NESTED_SSN)}, indent=2)
+    assert redact_sensitive_text(raw, force=True) == raw
+    assert redact_terminal_output(raw, "cat report.json") == raw

@@ -1351,16 +1351,20 @@ def _tracker_field_mask(key: str, value: str):
     return None
 
 
-def _json_has_bare_ssn(value) -> bool:
-    if isinstance(value, dict):
-        return any((isinstance(v, _JsonNumberLiteral) and _SSN_KEY_RE.search(k)
-                    and re.fullmatch(r"\d{9}", v.literal)) or _json_has_bare_ssn(v) for k, v in value.items())
-    if isinstance(value, list):
-        return any(_json_has_bare_ssn(v) for v in value)
-    return False
-
-
 _SSN_RUN_RE = re.compile(r"(?<!\d)(?:\d{9}|\d{3}-\d{2}-\d{4})(?!\d)")
+
+
+def _json_has_bare_ssn(value, under: bool = False) -> bool:
+    """A nine-digit number, or a string holding a nine-digit / 3-2-4 run, anywhere UNDER an SSN key (lists and
+    nested objects, any depth): pretty-printed, those digits are off the key's line and out of the label regex's
+    reach (t_f25345a2)."""
+    if isinstance(value, dict):
+        return any(_json_has_bare_ssn(v, under or bool(_SSN_KEY_RE.search(k))) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_json_has_bare_ssn(v, under) for v in value)
+    if not under:
+        return False
+    return _is_ssn_number(value) or (isinstance(value, str) and _SSN_RUN_RE.search(value) is not None)
 
 
 def _is_ssn_number(v) -> bool:
@@ -1368,12 +1372,18 @@ def _is_ssn_number(v) -> bool:
     return isinstance(v, _JsonNumberLiteral) and re.fullmatch(r"\d{9}", v.literal) is not None
 
 
-def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None):
+def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None, under_ssn=False):
     """``pair`` (rebuild-from-input only): every scalar is also redacted WITH its nearest enclosing ``key``, so a
-    value the patterns mask only because of the key beside it stays masked."""
+    value the patterns mask only because of the key beside it stays masked. ``under_ssn``: inside the value of an
+    SSN key, every nine-digit number and every nine-digit / 3-2-4 run in a string is masked, at any depth."""
     if isinstance(value, list):
-        return [_json_walk_redact(v, leaf, field_mask, ssn_on, pair, key) for v in value]
+        return [_json_walk_redact(v, leaf, field_mask, ssn_on, pair, key, under_ssn) for v in value]
     if not isinstance(value, dict):
+        if under_ssn:
+            if _is_ssn_number(value):
+                return "*********"
+            if isinstance(value, str):
+                value = _SSN_RUN_RE.sub("*********", value)
         if pair is not None and key is not None:
             return pair(key, value)
         return leaf(value) if isinstance(value, str) else value
@@ -1385,7 +1395,7 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
             while f"{new_k}#{n}" in out or f"{new_k}#{n}" in value:
                 n += 1
             new_k = f"{new_k}#{n}"
-        ssn_key = ssn_on and _SSN_KEY_RE.search(k)
+        ssn_key = under_ssn or (ssn_on and _SSN_KEY_RE.search(k) is not None)
         if ssn_key and isinstance(v, str):
             # every nine-digit / 3-2-4 run inside the string, not only a full match (Prism 041192829ba4)
             v = _SSN_RUN_RE.sub("*********", v)
@@ -1395,7 +1405,7 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
         elif masked is not None:
             out[new_k] = masked
         else:
-            out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on, pair, k)
+            out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on, pair, k, ssn_key)
     return out
 
 
