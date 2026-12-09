@@ -177,3 +177,22 @@ def test_branch_without_approval_rows_sends_the_same_bytes(tmp_path, monkeypatch
         assert json.loads(wire)[-1]["content"] == "are you there?"
     finally:
         db.close()
+
+
+# --- Prism round 1 (#815 @19c83ae899): an approval the agent's alternation repair absorbed is still a copy ---
+
+@pytest.mark.parametrize("writer", WRITERS)
+def test_copied_confirmation_absorbed_by_alternation_repair_is_never_fresh(tmp_path, monkeypatch, writer):
+    """Warm: the agent merges a copied plain user row with the copied approval after the gateway staged the map;
+    the merged row keeps the plain row's id and lists the approval's id as absorbed (Prism 7cb089980d58)."""
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        db.create_session("P", source="tui")
+        now = time.time()
+        for role, text in (("user", "review this"), ("user", CONFIRMATION), ("assistant", "noted")):
+            db.append_message("P", role, text, timestamp=now - 5)
+        history = _branch(db, writer, monkeypatch)
+        wire = _first_request_wire(_warm(history), monkeypatch)
+        assert CONFIRMATION not in wire and SENTINEL in wire
+    finally:
+        db.close()

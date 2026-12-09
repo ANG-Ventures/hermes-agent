@@ -753,8 +753,6 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
         with _session_db(session) as db:
             if db is None:
                 return {}
-            untimed = [i for ids, has_time in wanted.values() if not has_time for i in ids]
-            rows = {r.get("id"): r for r in db.get_messages_by_ids(key, untimed)} if untimed else {}
             # The branch-creation call wrote the child's first N rows (_persist_branch / _persist_branch_seed).
             # _branched_from must name this row's own parent: a compaction child inherits model_config verbatim.
             meta = db.get_session(key) or {}
@@ -763,15 +761,20 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
             n = cfg.get("_branch_copied_rows") if isinstance(cfg, dict) else None
             copied = (db.get_messages(key, include_inactive=True, limit=n) if isinstance(n, int) and n > 0
                       and cfg.get("_branched_from") == meta.get("parent_session_id") else [])
+            untimed = [i for ids, has_time in wanted.values() if not has_time for i in ids]
+            rows = {r.get("id"): r for r in db.get_messages_by_ids(key, untimed)} if untimed else {}
     except Exception:
         logger.warning("resumed confirmation timestamps unavailable for %s", key, exc_info=True)
         return {}
+    # In-place compaction re-inserts a carried copy under a new id, so it misses this cutoff; it keeps the
+    # copy's timestamp (the branch's creation time), so the ordinary 60 s expiry covers it once the branch is
+    # 60 s old: the gap needs an in-place compaction AND a request inside the first 60 s of a branch (ruling r1).
     copied_through = copied[-1].get("id") if copied else None
     stamps = {}
     for row_id, (ids, has_time) in wanted.items():
         parts = [rows[i] for i in ids if i in rows and is_dangerous_confirmation(rows[i].get("content"))]
-        if copied_through is not None and any(i <= copied_through for i in ([row_id] if has_time else
-                                                                             [r["id"] for r in parts])):
+        # A branch copy when ANY of its ids, its own or an absorbed one, is a copied row, timed or not.
+        if copied_through is not None and any(i <= copied_through for i in ids):
             stamps[row_id] = 0.0
             continue
         times = [r["timestamp"] for r in parts if r.get("timestamp") is not None]
