@@ -2243,6 +2243,8 @@ class GatewayTurnMixin:
         with suppress(Exception):
             from hermes_cli.goal_turn_effects import turn_effect_for_result
             event._goal_turn_effect = turn_effect_for_result(agent_result, agent_messages)
+        # A turn drained in-band after this event was not the goal loop's own (t_1e82dd00).
+        event._goal_chain_not_self = bool(agent_result.get("goal_chain_not_self"))
         if diagnostic_wake_muted(event):
             return None
         # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).
@@ -4809,6 +4811,11 @@ class GatewayTurnMixin:
                     (pending_event.metadata or {}).get("notification_category", "result")
                     if pending_event is not None and pending_event.internal else "result"),
             }
+        # The goal judge sees this chain's last reply under the opener: a drained turn the goal loop
+        # did not queue itself makes the chain not the loop's own (t_1e82dd00).
+        if isinstance(merged, dict) and (not getattr(pending_event, "_goal_self_continuation", False)
+                                         or getattr(pending_event, "_absorbed_person_input", False)):
+            merged = {**merged, "goal_chain_not_self": True}
         return merged
 
     async def _run_agent_cleanup_turn_tasks(

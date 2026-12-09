@@ -423,6 +423,15 @@ class GatewayGoalsMixin:
         _goal_turn = event is not None and not _real_event
         _checkin = self._goal_int_setting("checkin_minutes", DEFAULT_CHECKIN_MINUTES)
         _max_checkins = self._goal_int_setting("max_idle_checkins", DEFAULT_MAX_IDLE_CHECKINS)
+        # t_1e82dd00: a continuation the goal loop queued itself (provenance mark set at the enqueue
+        # below, never the text) queues no successor; a person's message merged into it, or a real
+        # event drained in-band after it, makes the turn not the loop's own. goals.self_chain: true = off.
+        _self_turn = bool(
+            event is not None and not self._goals_config().get("self_chain", False)
+            and getattr(event, "_goal_self_continuation", False)
+            and not getattr(event, "_absorbed_person_input", False)
+            and not getattr(event, "_goal_chain_not_self", False)
+        )
         decision = await self._run_in_executor_with_context(
             lambda: mgr.evaluate_after_turn(
                 final_response or "", **({"baseline": goal_pin[0]} if goal_pin else {}), user_initiated=True, background_processes=_bg_procs,
@@ -432,13 +441,14 @@ class GatewayGoalsMixin:
                 nudge_on_read_only_turns=_nudge_read_only, checkin_minutes=_checkin, max_checkins=_max_checkins,
                 turn_completed=turn_completed, human_message=_user_spoke,
                 max_incomplete_turns=self._goal_int_setting("max_incomplete_turns", DEFAULT_MAX_INCOMPLETE_TURNS),
+                goal_self_turn=_self_turn,
             ),
         )
         _sid = getattr(session_entry, "session_id", "?")
         if decision.get("held"):
             logger.info(
-                "goal continuation held for %s: turn effect %s, user_spoke=%s (next nudge: idle check-in)",
-                _sid, _effect, _user_spoke,
+                "goal continuation held for %s%s: turn effect %s, user_spoke=%s (next nudge: idle check-in)",
+                _sid, " (self_chain)" if decision["held"] == "self_chain" else "", _effect, _user_spoke,
             )
         elif decision.get("should_continue"):
             logger.info(
@@ -474,11 +484,9 @@ class GatewayGoalsMixin:
                 # Synthetic continuation from the goal judge — not authored by the human. Without
                 # this flag the shared-multi-user sender prefix would stamp "[<user>] " onto it
                 # (impersonation; same class as the boot-resume ghost message, 2026-07-10).
-                self._enqueue_fifo(
-                    _quick_key,
-                    self._synthetic_prompt_event(source, prompt, internal=True, wake_kind="goal", wake_sub="continue"),
-                    adapter,
-                )
+                _turn = self._synthetic_prompt_event(source, prompt, internal=True, wake_kind="goal", wake_sub="continue")
+                _turn._goal_self_continuation = True  # provenance for the self-chain hold (t_1e82dd00)
+                self._enqueue_fifo(_quick_key, _turn, adapter)
         except Exception as exc:
             logger.debug("goal continuation: enqueue failed: %s", exc)
 
