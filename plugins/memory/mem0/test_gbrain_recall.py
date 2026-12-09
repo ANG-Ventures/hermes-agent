@@ -13,6 +13,9 @@ import pytest
 from plugins.memory.mem0 import gbrain_recall
 from plugins.memory.mem0 import Mem0MemoryProvider
 
+# url/creds_path have no default (config_schema.REQUIRED); the HTTP layer is mocked below.
+EP = dict(url="http://127.0.0.1:8199", creds_path="/nonexistent/rail-client.env")
+
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -130,14 +133,14 @@ def _ok_handler(path, body):
 
 def test_search_happy_path(monkeypatch):
     _mock_http(monkeypatch, _ok_handler)
-    out = gbrain_recall.gbrain_search("doorbell", limit=3, min_score=0.5, deadline_s=4.0)
+    out = gbrain_recall.gbrain_search("doorbell", limit=3, min_score=0.5, deadline_s=4.0, **EP)
     assert out and out[0]["file"] == _ROW["slug"]
 
 
 def test_token_cached_one_auth_per_process(monkeypatch):
     calls = _mock_http(monkeypatch, _ok_handler)
     for _ in range(3):
-        gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0)
+        gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0, **EP)
     assert calls["token"] == 1          # one mint, three searches
     assert calls["mcp"] == 3
 
@@ -154,7 +157,7 @@ def test_401_invalidates_and_retries_once(monkeypatch):
         return 200, json.dumps(_mcp_payload([_ROW]))
 
     calls = _mock_http(monkeypatch, handler)
-    out = gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0)
+    out = gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0, **EP)
     assert out                     # recovered within the same call
     assert calls["token"] == 2     # re-minted exactly once
 
@@ -172,18 +175,18 @@ def test_fail_open_on_any_error(monkeypatch, handler):
             return 200, json.dumps({"access_token": "t", "expires_in": 3600})
         return handler(path, body)
     _mock_http(monkeypatch, wrapped)
-    assert gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0) == []
+    assert gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0, **EP) == []
 
 
 def test_fail_open_no_creds(monkeypatch):
     calls = _mock_http(monkeypatch, _ok_handler, creds_ok=False)
-    assert gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0) == []
+    assert gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0, **EP) == []
     assert calls["mcp"] == 0  # never reached the tool call
 
 
 def test_fail_open_token_mint_fails(monkeypatch):
     _mock_http(monkeypatch, lambda p, b: (403, "denied"))
-    assert gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0) == []
+    assert gbrain_recall.gbrain_search("q", limit=3, min_score=0.5, deadline_s=4.0, **EP) == []
 
 
 def test_deadline_honored_slow_backend():
@@ -285,7 +288,7 @@ def _provider(gbrain_enabled=False, mem0_rows=None):
     p._temporal_search = False
     p._consecutive_failures = 0
     p._breaker_open_until = 0
-    p._gbrain_cfg = gbrain_recall.load_gbrain_config({"enabled": gbrain_enabled})
+    p._gbrain_cfg = gbrain_recall.load_gbrain_config({"enabled": gbrain_enabled, **EP})
     p._gbrain_enabled = gbrain_enabled
     p._gbrain_prefetch_enabled = gbrain_enabled
     p._gbrain_search_enabled = gbrain_enabled
@@ -393,6 +396,28 @@ def test_intent_false_for_non_lookups(q):
     assert gbrain_recall.is_lookup_intent(q, 1) is False
 
 
+@pytest.mark.parametrize("missing", ["url", "creds_path"])
+def test_enabled_leg_missing_endpoint_key_is_off_and_names_it(monkeypatch, caplog, missing):
+    """No default gbrain endpoint: with url or creds_path unset the leg returns [] without a
+    search call, and logs ONE error (per provider) naming the key."""
+    called = {"n": 0}
+    monkeypatch.setattr(gbrain_recall, "gbrain_search",
+                        lambda *a, **k: called.__setitem__("n", called["n"] + 1) or [])
+    p = _provider(gbrain_enabled=True, mem0_rows=[{"memory": "fact one"}])
+    p._gbrain_cfg.pop(missing)
+    with caplog.at_level("ERROR"):
+        assert p._gbrain_pointers("q", limit=3, deadline_s=1.0) == []
+        assert p._gbrain_pointers("q", limit=3, deadline_s=1.0) == []
+    errs = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert called["n"] == 0
+    assert len(errs) == 1 and f"mem0_gbrain.{missing} is not set" in errs[0], errs
+
+
+def test_defaults_name_no_endpoint():
+    assert "url" not in gbrain_recall.GBRAIN_DEFAULTS
+    assert "creds_path" not in gbrain_recall.GBRAIN_DEFAULTS
+
+
 def test_do_question_reaches_gbrain(monkeypatch):
     called = {"n": 0}
     monkeypatch.setattr(gbrain_recall, "gbrain_search",
@@ -400,3 +425,35 @@ def test_do_question_reaches_gbrain(monkeypatch):
     p = _provider(gbrain_enabled=True, mem0_rows=[{"memory": "fact one"}])
     _run_prefetch(p, "Do you remember where we documented the DNS split?")
     assert called["n"] == 1
+
+
+# ---- one gbrain block selection for lint and runtime (Prism b5bcbb13c0fb, 32caec554ed7) ----
+_LEGACY = {"enabled": True, "creds_path": "/tmp/rail.env"}   # legacy block, url unset
+
+
+@pytest.mark.parametrize("cfg,block,missing", [
+    ({"gbrain": _LEGACY}, "gbrain", ["gbrain.url"]),
+    ({"mem0_gbrain": None, "gbrain": _LEGACY}, "gbrain", ["gbrain.url"]),
+    ({"mem0_gbrain": "", "gbrain": _LEGACY}, "gbrain", ["gbrain.url"]),
+    ({"mem0_gbrain": {"enabled": True, "url": "http://127.0.0.1:8199"}, "gbrain": _LEGACY},
+     "mem0_gbrain", ["mem0_gbrain.creds_path"]),
+])
+def test_lint_and_runtime_pick_one_gbrain_block_and_name_it(monkeypatch, tmp_path, caplog,
+                                                            cfg, block, missing):
+    from plugins.memory.mem0 import config_schema
+    lint = [k for lvl, k, _ in config_schema.validate(cfg, env_keys={"MEM0_HOST"}) if lvl == "error"]
+    assert lint == missing
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MEM0_HOST", "http://mem0.test")
+    monkeypatch.setenv("MEM0_ADMIN_API_KEY", "admin-key")
+    monkeypatch.setenv("MEM0_USER_ID", "ace")
+    monkeypatch.delenv("MEM0_API_KEY", raising=False)
+    (tmp_path / "mem0.json").write_text(json.dumps(cfg), encoding="utf-8")
+    p = Mem0MemoryProvider()
+    p.initialize("test-session")
+    assert p._gbrain_block == block and p._gbrain_enabled is True
+    monkeypatch.setattr(gbrain_recall, "gbrain_search", lambda *a, **k: pytest.fail("no endpoint"))
+    with caplog.at_level("ERROR"):
+        assert p._gbrain_pointers("q", limit=3, deadline_s=1.0) == []
+    errs = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errs) == 1 and f": {missing[0]} is not set" in errs[0], errs

@@ -103,7 +103,8 @@ def test_gbrain_leg_still_runs_next_to_stale_qmd_key(monkeypatch, tmp_path):
                  "score": 0.859, "line": 0, "docid": "gbrain:4214"}]
 
     monkeypatch.setattr(gbrain_recall, "gbrain_search", fake_search)
-    p = _init(monkeypatch, tmp_path, dict(STALE_QMD, mem0_gbrain={"enabled": True}))
+    p = _init(monkeypatch, tmp_path, dict(STALE_QMD, mem0_gbrain={"enabled": True, "url": "http://127.0.0.1:8199",
+                                                    "creds_path": "/nonexistent/creds.env"}))
     assert p._gbrain_prefetch_enabled and p._gbrain_search_enabled
     _stub_client(p, [{"memory": "fact one", "score": 0.9}])
     out = _prefetch(p, "where did we decide the local dns split")

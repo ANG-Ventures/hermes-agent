@@ -233,3 +233,21 @@ def test_refresh_reads_the_profile_file_pinned_at_init_not_the_current_home(monk
     assert result["count"] == 1
     assert sent == ["key-A", "key-B"]          # the owning profile's rotated key, not key-OTHER
     assert "key-OTHER" not in sent
+
+
+def test_host_changed_log_prints_origin_never_userinfo(monkeypatch, tmp_path, caplog):
+    """The 401-refresh host-changed warning logs scheme, host and port only (t_14e4c827)."""
+    provider = _provider_with_file_key(monkeypatch, tmp_path, "key-A")
+    _install_key_gated_server(monkeypatch, accepted_key="key-B")
+    cfg_path = tmp_path / "mem0.json"
+    before = cfg_path.stat().st_mtime
+    cfg_path.write_text(json.dumps({"host": "https://svc-user:s3cr3t-pw@other.test:8443/api?k=q",
+                                    "admin_api_key": "key-B"}))
+    os.utime(cfg_path, (before + 5, before + 5))
+    with caplog.at_level("WARNING"):
+        _search(provider)
+    lines = [r.getMessage() for r in caplog.records if "host changed" in r.getMessage()]
+    assert len(lines) == 1
+    assert "(http://mem0.test -> https://other.test:8443)" in lines[0], lines
+    for leak in ("svc-user", "s3cr3t-pw", "/api", "k=q"):
+        assert leak not in caplog.text

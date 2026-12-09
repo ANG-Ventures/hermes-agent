@@ -217,6 +217,23 @@ def _load_config() -> dict:
     return config
 
 
+def _url_origin(url: str) -> str:
+    """scheme://host[:port] of a URL, for logs: userinfo, path and query are dropped (a configured
+    host may carry credentials). Never raises."""
+    try:
+        u = urllib.parse.urlsplit(str(url or ""))
+        host = u.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        try:
+            port = u.port
+        except ValueError:
+            port = None
+        return f"{u.scheme}://{host}" + (f":{port}" if port is not None else "") if host else "<unparsed>"
+    except Exception:
+        return "<unparsed>"
+
+
 class _DirectRestMem0Client:
     """Small stdlib client for the self-hosted OSS Mem0 server."""
 
@@ -613,6 +630,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._prefetch_join_timeout_s = 10.0
         # Phase 2b: gbrain document-leg state (default off).
         self._gbrain_cfg = gbrain_recall.load_gbrain_config(None)
+        self._gbrain_block = "mem0_gbrain"
         self._gbrain_enabled = False
         self._gbrain_prefetch_enabled = False
         self._gbrain_search_enabled = False
@@ -737,7 +755,8 @@ class Mem0MemoryProvider(MemoryProvider):
             # The file now names a different server: its key belongs to THAT host. Never send
             # it to the endpoint this provider is still bound to; the 401 surfaces as-is.
             logger.warning("mem0: mem0.json host changed (%s -> %s); not re-reading the admin key "
-                           "for the live endpoint, restart to switch hosts", self._host, file_host)
+                           "for the live endpoint, restart to switch hosts",
+                           _url_origin(self._host), _url_origin(file_host))
             return None
         self._admin_api_key = new_key
         from agent.redact import register_credential_redaction_value
@@ -1317,9 +1336,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # mem0_search `docs`). Read from the `mem0_gbrain` (fallback `gbrain`) block.
         # Default OFF (deploy is inert); when disabled every gate is False and the
         # reply is byte-identical to a mem0-only reply.
-        self._gbrain_cfg = gbrain_recall.load_gbrain_config(
-            self._config.get("mem0_gbrain", self._config.get("gbrain"))
-        )
+        self._gbrain_block, gb_raw = gbrain_recall.gbrain_block(self._config)
+        self._gbrain_cfg = gbrain_recall.load_gbrain_config(gb_raw)
         self._gbrain_enabled = self._truthy(self._gbrain_cfg.get("enabled", False))
         self._gbrain_prefetch_enabled = self._gbrain_enabled and self._truthy(
             self._gbrain_cfg.get("prefetch_enabled", True)
@@ -1729,13 +1747,21 @@ class Mem0MemoryProvider(MemoryProvider):
             return []
         cfg = self._gbrain_cfg
         try:
+            url, creds_path = gbrain_recall.endpoint(
+                cfg, getattr(self, "_gbrain_block", "mem0_gbrain"))
+        except gbrain_recall.MissingConfigKey as e:  # no default endpoint: leg stays off
+            if not getattr(self, "_gbrain_missing_key_logged", False):
+                self._gbrain_missing_key_logged = True
+                logger.error("gbrain document leg off: %s", e)
+            return []
+        try:
             return gbrain_recall.gbrain_search(
                 query,
                 limit=int(limit),
                 min_score=float(cfg.get("min_score", 0.5)),
                 deadline_s=float(deadline_s),
-                url=str(cfg.get("url") or "http://127.0.0.1:8199"),
-                creds_path=str(cfg.get("creds_path") or "~/gbrain/.gbrain/rail-client.env"),
+                url=url,
+                creds_path=creds_path,
             )
         except Exception as e:  # belt-and-suspenders; gbrain_search already swallows
             logger.debug("gbrain prefetch leg failed: %s", e)
@@ -2024,11 +2050,39 @@ class Mem0MemoryProvider(MemoryProvider):
                 import capture_router  # type: ignore
             except Exception:
                 return None
+        if self._capture_router_config_error() is not None:
+            return None  # already logged once; this profile queues no turns (sync_turn)
         try:
             return capture_router.build_router_from_config(self._config or {})
         except Exception as e:
             logger.warning("mem0 capture-router build failed (router disabled): %s", e)
             return None
+
+    def _capture_router_config_error(self):
+        """The MissingConfigKey of an ENABLED but unconfigured `mem0_capture_router` block, or None.
+        Checked once per loaded config; the one ERROR naming block and key is logged here.
+
+        Such a profile queues NO turns (sync_turn returns first): the capture queue is shared by
+        every profile on the host, and a drain owned by another profile would route this one's
+        turns with that profile's router and inbox. A missing key turns the feature off for the
+        profile that lacks it, completely. Never raises."""
+        cfg = self._config or {}
+        cached = getattr(self, "_router_cfg_err", None)
+        if cached is not None and cached[0] is cfg:
+            return cached[1]
+        err = None
+        try:
+            try:
+                from . import capture_router
+            except ImportError:
+                import capture_router  # type: ignore
+            err = capture_router.router_config_error(cfg)
+        except Exception as e:
+            logger.debug("mem0 capture-router config check failed: %s", e)
+        if err is not None:
+            logger.error("capture-router disabled, this profile queues no turns: %s", err)
+        self._router_cfg_err = (cfg, err)
+        return err
 
     def _get_capture_pipeline(self):
         """Lazy-build the A-lite capture pipeline (queue + drain worker + gate-version guard +
@@ -2184,6 +2238,8 @@ class Mem0MemoryProvider(MemoryProvider):
         """
         if not capture_is_on(self._live_capture()):
             return
+        if self._capture_router_config_error() is not None:
+            return  # router enabled but unconfigured: queue nothing (see the method's docstring)
         # SIZE CAP (Greptile P1: don't drop a user fact just because the ASSISTANT side is large).
         # The poison case the provider rejects (HTTP 502 "provider rejected as malformed") is a giant
         # *input* — a pasted multi-KB review/system/tool-dump prompt with no durable user facts. That

@@ -15,6 +15,12 @@ from capture_router import (BridgeExtractor, CaptureRouter, build_experience_lan
 from capture_queue import CaptureQueue, idem_key
 from capture_drain import CaptureDrainWorker
 
+# The bridge endpoints/refs have no default (config_schema.REQUIRED); tests pass loopback values.
+BX = dict(primary_url="http://127.0.0.1:18812/v1/chat/completions",
+          fallback_url="http://127.0.0.1:18813/v1/chat/completions",
+          primary_secret_ref="op://test/codex-bridge/secret",
+          fallback_secret_ref="op://test/gemini-bridge/secret")
+
 TURN_USER = "did the fix land?"
 TURN_ASSISTANT = ("Yes. PR #1320 in ANG-Ventures/hermes-agent merged as 3f9c2ab7; "
                   "card t_21aeb357 is done.")
@@ -48,7 +54,7 @@ def _lane(tmp_path, **kw):
 
 def _router(tmp_path, http):
     return CaptureRouter(
-        extractor=BridgeExtractor(http_fn=http, auth_fn=lambda ref: "x"),
+        extractor=BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "x"),
         prefs_prompt="preference|ops_state prompt", world_prompt="world_entity|event prompt",
         staging_dir=str(tmp_path / "staged"), brain_inbox_dir=str(tmp_path / "inbox"),
         now_fn=lambda: datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc))
@@ -208,7 +214,8 @@ def test_lane_whose_roots_overlap_the_routers_world_roots_is_skipped(tmp_path):
 # -- config ----------------------------------------------------------------------
 
 def test_build_lane_default_off_explicit_dirs_and_bad_block(tmp_path):
-    base = {"enabled": True, "staging_dir": str(tmp_path / "s")}
+    base = {"enabled": True, "staging_dir": str(tmp_path / "s"), **BX,
+            "brain_inbox_dir": str(tmp_path / "inbox")}
     assert build_experience_lane(base, home=str(tmp_path / "home")) is None
     lane = build_experience_lane(dict(base, experience_lane={
         "enabled": True, "staging_dir": str(tmp_path / "e"), "max_events_per_turn": 2}))
@@ -220,7 +227,7 @@ def test_build_lane_default_off_explicit_dirs_and_bad_block(tmp_path):
     r = build_router_from_config({"mem0_capture_router": dict(base, experience_lane={
         "enabled": True, "staging_dir": str(tmp_path / "e")})})
     http = FakeHTTP([GOOD])
-    r._extractor = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "x")
+    r._extractor = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "x")
     r.route_turn(TURN_USER, TURN_ASSISTANT, turn_id="t6", session="s")
     assert len(http.prompts) == 2
 
@@ -228,8 +235,14 @@ def test_build_lane_default_off_explicit_dirs_and_bad_block(tmp_path):
 def test_default_staging_dir_is_under_the_owning_profiles_home(tmp_path):
     """Prism 6534a3730cd0: never the OS home's ~/.hermes."""
     home = tmp_path / "profiles" / "coder"
-    lane = build_experience_lane({"experience_lane": {"enabled": True}}, home=str(home))
+    lane = build_experience_lane({"brain_inbox_dir": str(tmp_path / "inbox"),
+                                  "experience_lane": {"enabled": True}}, home=str(home))
     assert lane.staging_dir == str(home / "state" / "capture-experience-staged")
+
+
+def test_lane_without_the_world_inbox_key_is_off(tmp_path):
+    """brain_inbox_dir has no default, so the overlap check cannot run: the lane stays off."""
+    assert build_experience_lane({"experience_lane": {"enabled": True}}, home=str(tmp_path)) is None
 
 
 def test_lane_whose_roots_collide_with_the_world_lane_is_refused(tmp_path):
@@ -272,7 +285,7 @@ def test_drain_hands_the_queue_row_time_to_the_lane(tmp_path):
 def _profile_home(root, name, lane_on):
     home = root if name == "default" else root / "profiles" / name
     home.mkdir(parents=True, exist_ok=True)
-    cfg = {"mem0_capture_router": {"enabled": True, "staging_dir": str(home / "world-staged"),
+    cfg = {"mem0_capture_router": {"enabled": True, **BX, "staging_dir": str(home / "world-staged"),
                                    "brain_inbox_dir": str(home / "world-inbox"),
                                    "experience_lane": {"enabled": lane_on}}}
     (home / "mem0.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -292,7 +305,7 @@ def test_drain_applies_each_rows_own_profile_lane_in_both_owner_orders(tmp_path,
         assert experience_lane_for_home(str(homes["beta"][0])) == (None, False)
         # the drain owner's router comes from the OWNER's config (lane on or off there)
         router = build_router_from_config(homes[owner][1])
-        router._extractor = BridgeExtractor(http_fn=FakeHTTP([GOOD]), auth_fn=lambda ref: "x")
+        router._extractor = BridgeExtractor(**BX, http_fn=FakeHTTP([GOOD]), auth_fn=lambda ref: "x")
         q = CaptureQueue(str(tmp_path / owner / "q.db"))
         for i, prof in enumerate(("alpha", "beta", "ghost", None)):
             payload = {"user": TURN_USER, "assistant": TURN_ASSISTANT, "session_id": "s"}
@@ -371,7 +384,7 @@ def test_lane_resolves_from_the_queuing_home_not_the_profile_label(tmp_path, mon
     _, owner_cfg = _profile_home(vroot, "default", False)  # the drain owner: lane off
     # end to end through the real enqueue (turn context = the sandbox home) and drain thread
     router = build_router_from_config(owner_cfg)
-    router._extractor = BridgeExtractor(http_fn=FakeHTTP([GOOD]), auth_fn=lambda ref: "x")
+    router._extractor = BridgeExtractor(**BX, http_fn=FakeHTTP([GOOD]), auth_fn=lambda ref: "x")
     p = cp.CapturePipeline(
         capture_on_fn=lambda: True, add_fn=lambda m, kw: 0, recall_idem_fn=lambda k: 1,
         scrub_fn=lambda f: (f, []), forget_fn=lambda mid: None, get_written_fn=lambda k: [],
@@ -416,7 +429,7 @@ def test_unparseable_reply_text_never_reaches_logs_or_errors(tmp_path, caplog):
     secret = "AKIA" + "7" * 16
     def http(url, body, headers, timeout):
         return json.dumps({"choices": [{"message": {"content": f"sure! key {secret} here"}}]})
-    ex = BridgeExtractor(http_fn=http, auth_fn=lambda ref: "x")
+    ex = BridgeExtractor(**BX, http_fn=http, auth_fn=lambda ref: "x")
     with caplog.at_level("DEBUG"):
         res = ex.extract("work-history prompt", "u", "a")
     assert res["candidates"] == [] and res["error"]
