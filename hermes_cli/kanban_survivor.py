@@ -4258,7 +4258,18 @@ def _url_git(repo, url, verb, *args, **kwargs):
     name could pick up a configured ``pushurl``/``url`` and push elsewhere (Prism 5845609f8e2a)."""
     alias = f"kanban-survivor-push-{secrets.token_hex(8)}"
     env = dict(os.environ, KANBAN_PUSH_URL=url)
-    return _git(repo, f"--config-env=remote.{alias}.url=KANBAN_PUSH_URL",
+    auth = []
+    parts = urlsplit(url)
+    if parts.scheme in ("http", "https") and "@" in parts.netloc:
+        # git hands the resolved URL to ``git-remote-http(s)`` as argv (Prism 5845609f8e2a r2): give git
+        # the URL without userinfo and the credential through a helper that reads it from the env.
+        user, _, password = parts.netloc.rpartition("@")[0].partition(":")
+        env.update(KANBAN_PUSH_URL=parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl(),
+                   KANBAN_PUSH_USER=unquote(user), KANBAN_PUSH_PASS=unquote(password))
+        auth = ["-c", "credential.helper=",
+                "-c", "credential.helper=!f() { test \"$1\" = get || return 0; printf 'username=%s\\n"
+                      "password=%s\\n' \"$KANBAN_PUSH_USER\" \"$KANBAN_PUSH_PASS\"; }; f"]
+    return _git(repo, *auth, f"--config-env=remote.{alias}.url=KANBAN_PUSH_URL",
                 verb, *args[:-1], alias, args[-1], env=env, **kwargs)
 
 

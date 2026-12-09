@@ -170,3 +170,45 @@ def test_push_ignores_preconfigured_alias_on_the_workspace_repo(board, key):
     leaked = subprocess.run(["git", "-C", str(decoy), "for-each-ref", "refs/heads/"],
                             capture_output=True).stdout.decode().strip()
     assert not leaked, leaked
+
+
+@pytest.mark.parametrize("userinfo, want", [
+    ("reviewer:dummy-token", ["username=reviewer", "password=dummy-token"]),
+    ("dummy-token", ["username=dummy-token"]),
+    ("re%40viewer:p%3Ass", ["username=re@viewer", "password=p:ss"]),
+])
+def test_https_push_keeps_token_out_of_remote_helper_argv(tmp_path, monkeypatch, userinfo, want):
+    """Prism 5845609f8e2a round 2: git hands the resolved URL to ``git-remote-https`` as argv, so the
+    URL given to git must carry no userinfo; the credential reaches the transport through a
+    credential helper that reads it from the environment. A fake helper records its argv and asks
+    ``git credential fill`` what the transport would be given. Nothing leaves the host."""
+    import hermes_cli.kanban_survivor as survivor
+    real = subprocess.run(["git", "--exec-path"], capture_output=True, check=True).stdout.decode().strip()
+    exec_dir, log = tmp_path / "exec", tmp_path / "helper.log"
+    exec_dir.mkdir()
+    for name in os.listdir(real):
+        if name != "git-remote-https":
+            os.symlink(os.path.join(real, name), exec_dir / name)
+    helper = exec_dir / "git-remote-https"
+    helper.write_text(
+        "#!/bin/sh\n"
+        f"echo \"argv: $*\" >> '{log}'\n"
+        "printf 'protocol=https\\nhost=127.0.0.1:9\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill"
+        f" >> '{log}' 2>&1\n"
+        "exit 1\n")
+    helper.chmod(0o755)
+    monkeypatch.setenv("GIT_EXEC_PATH", str(exec_dir))
+    repo = tmp_path / "r"
+    git(tmp_path, "init", "-q", str(repo))
+    git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x")
+    url = f"https://{userinfo}@127.0.0.1:9/repo.git"
+    result = survivor._url_git(repo, url, "push", "--force", "--no-verify", "HEAD:refs/heads/x",
+                               check=False, timeout=20)
+    assert result.returncode != 0
+    text = log.read_text()
+    argv = [line for line in text.splitlines() if line.startswith("argv: ")]
+    assert argv and argv[0].endswith(" https://127.0.0.1:9/repo.git"), text
+    secret = userinfo.split(":")[-1]
+    assert secret not in "\n".join(argv), argv
+    filled = text.splitlines()
+    assert all(line in filled for line in want), text
