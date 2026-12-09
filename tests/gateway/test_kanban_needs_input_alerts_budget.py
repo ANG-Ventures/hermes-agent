@@ -216,9 +216,10 @@ def test_unhomed_origin_line_pages_the_session_chat(calls, root, session_id, exp
     assert calls == [expected]
 
 
-def test_origin_line_channel_wins_over_the_session_chat(calls, root):
+def test_session_chat_wins_over_the_origin_line_channel(calls, root):
+    # t_de0c88fe: the current home goes first; on main the origin line won.
     assert kw._send_needs_input_page("default", _item(OTHER, 150, session_id="s_discord"))
-    assert calls == [["--target", OTHER]]
+    assert calls == [["--target", SESSION_CHAT]]
 
 
 def test_foreign_session_uses_its_transport_profile(monkeypatch, tmp_path, root):
