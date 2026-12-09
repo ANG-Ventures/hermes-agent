@@ -27,11 +27,26 @@ _IN_FLIGHT = [
 ]
 
 
-def _busy_parent():
-    """A parent mid-turn: one completed turn, then an in-flight user row and an open tool call."""
+class _StoredRows:
+    """The parent's SessionDB as the busy cut reads it (t_2f738d70: stored rows, not the in-memory list)."""
+
+    def __init__(self, rows):
+        self.rows, self.reads = rows, 0
+
+    def get_messages_as_conversation(self, session_id):
+        self.reads += 1
+        return copy.deepcopy(self.rows)
+
+
+def _busy_parent(stored_tail=None):
+    """A parent mid-turn: one completed turn, then an in-flight user row whose first answer (a tool call)
+    is still running. The stored rows hold the answer; the in-memory list lags one request behind."""
     parent = _warm_parent()
     completed = list(parent._session_messages)
-    parent._session_messages = completed + [dict(m) for m in _IN_FLIGHT]
+    tail = [dict(m) for m in (_IN_FLIGHT if stored_tail is None else stored_tail)]
+    parent._session_messages = completed + tail[:-1]
+    parent._session_db = _StoredRows(completed + tail)
+    parent._turn_cut_key = fork.turn_cut_key(parent)
     return parent, completed
 
 
@@ -44,33 +59,37 @@ def _wake_build(view, **kw):
 
 
 def test_busy_parent_wake_child_is_a_pinned_fork_of_the_last_completed_request():
+    """t_2f738d70: the first answer of the in-flight turn is a running tool call, so the last completed
+    request sent [completed turn, in-flight user row]; the child gets exactly that, plus its frame."""
     parent, completed = _busy_parent()
-    view = ah._busy_fork_parent(parent)
-    assert view is not None and view is not parent
-    assert view._session_messages == completed
-    assert view._session_messages is not parent._session_messages
-    parent._session_messages.append({"role": "tool", "tool_call_id": "c9", "content": "later"})
-    assert view._session_messages == completed   # frozen: the live turn moving on does not reach it
+    view, why = ah._busy_fork_parent(parent)
+    assert why == "ok" and view is not None and view is not parent
+    assert view._session_messages == completed + _IN_FLIGHT[:1]
+    assert view._fork_prefix_cut is True and view._fork_turn_in_flight is True
+    parent._session_db.rows.append({"role": "tool", "tool_call_id": "c9", "content": "later"})
+    assert view._session_messages == completed + _IN_FLIGHT[:1]   # frozen: the live turn moving on does not reach it
     child = _wake_build(view)
     try:
         assert child._inherit_mode == "fork" and child._context_inherited == "fork"
         assert child._inherit_route == "fork"
+        assert child._fork_history == completed + _IN_FLIGHT[:1]   # the overlay did not re-cut it
         assert child._first_request_extra_headers[_PIN] == _SEAT   # first-request seat pin armed
         child_req = _child_first_request(child)
-        assert "IN_FLIGHT_MARKER" not in json.dumps(child_req["messages"], default=str)
-        _, parent_next = _run(parent, "and the next thing", completed)
-        assert _prefix_digest(child_req) == _prefix_digest(parent_next[0])
+        _, parent_sent = _run(parent, _IN_FLIGHT[0]["content"], completed)   # the request the parent sent
+        assert _prefix_digest(child_req) == _prefix_digest(parent_sent[0])
+        assert "IN_FLIGHT_MARKER" in json.dumps(child_req["messages"][-1], default=str)
         assert child_req["extra_headers"][_PIN] == _SEAT
     finally:
         child.close()
         parent.close()
 
 
-def test_busy_parent_without_a_completed_turn_is_not_cut():
-    parent, _ = _busy_parent()
-    parent._session_messages = [dict(m) for m in _IN_FLIGHT]
+def test_busy_parent_whose_first_request_is_unanswered_is_not_cut():
+    """t_2f738d70: no completed request carries the in-flight user row; the earlier finished-turn prefix is
+    no longer an outcome for a busy parent. resolve_parent queues; it never folds."""
+    parent, _ = _busy_parent(stored_tail=_IN_FLIGHT[:1])
     try:
-        assert ah._busy_fork_parent(parent) is None   # resolve_parent queues; it never folds
+        assert ah._busy_fork_parent(parent) == (None, "first_request_unanswered")
     finally:
         parent.close()
 
@@ -80,7 +99,7 @@ def test_refused_fork_of_a_live_wake_parent_builds_no_child(why, caplog):
     """r1 (P1 11bc4f1260ca): a refused fork of a live wake parent is never a fold. No child is built;
     the refusal is a counted WARNING and is recorded for the wake runner (which sends a notice)."""
     parent, _ = _busy_parent()
-    view = ah._busy_fork_parent(parent)
+    view, _why = ah._busy_fork_parent(parent)
     cfg = None
     if why == "warm":
         view.last_served_at = time.time() - 7200   # a cold seat: a fork would rewrite the whole context
@@ -130,7 +149,7 @@ def test_route_lock_timeout_waits_instead_of_failing(monkeypatch):
 
     monkeypatch.setattr(rs, "snapshot_parent", locked)
     try:
-        assert ah._busy_fork_parent(parent) is None   # resolve_parent polls again until its deadline
+        assert ah._busy_fork_parent(parent) == (None, "route_lock_busy")   # resolve_parent polls again
     finally:
         parent.close()
 
@@ -204,7 +223,10 @@ def test_child_of_a_live_parent_never_receives_a_stale_confirmation(shape, paren
     first_user.pop("api_content", None)
     if parent_state == "busy":
         rows.append({"role": "user", "content": "next thing", "timestamp": time.time()})
-        view = ah._busy_fork_parent(parent)
+        rows.append(copy.deepcopy(_IN_FLIGHT[1]))   # its first answer: a tool call still running
+        parent._session_db = _StoredRows(rows)
+        parent._turn_cut_key = fork.turn_cut_key(parent)
+        view, _why = ah._busy_fork_parent(parent)
         child = _wake_build(view)
     else:
         child = _wake_build(parent)
@@ -220,8 +242,10 @@ def test_child_of_a_live_parent_never_receives_a_stale_confirmation(shape, paren
 
 
 # t_b32a173f: the fork frame of a child cut from a mid-turn parent says the turn in flight is not
-# visible to it; an idle parent's frame is byte-identical to the frame before this change.
-_IN_FLIGHT_SENTENCE = "A turn is in flight in the parent and its content is not visible to you."
+# visible to it; an idle parent's frame is byte-identical to the frame before this change. t_2f738d70: the
+# cut is the parent's last completed request, so the sentence says only the newer tool calls are not visible.
+_IN_FLIGHT_SENTENCE = ("The parent's turn is still running; tool calls it started after this point are not "
+                       "visible to you.")
 
 
 def _frame_before(goal, parent_session_id, delegation_id):
@@ -252,7 +276,7 @@ def test_idle_parent_fork_frame_is_unchanged():
 
 def test_busy_parent_fork_frame_says_the_turn_in_flight_is_not_visible():
     parent, completed = _busy_parent()
-    view = ah._busy_fork_parent(parent)
+    view, _why = ah._busy_fork_parent(parent)
     child = _wake_build(view)
     try:
         assert child._inherit_mode == "fork"
@@ -265,8 +289,8 @@ def test_busy_parent_fork_frame_says_the_turn_in_flight_is_not_visible():
         child_req = _child_first_request(child)
         assert _IN_FLIGHT_SENTENCE in json.dumps(child_req["messages"][-1], default=str)
         assert _IN_FLIGHT_SENTENCE not in json.dumps(child_req["messages"][:-1], default=str)
-        _, parent_next = _run(parent, "and the next thing", completed)
-        assert _prefix_digest(child_req) == _prefix_digest(parent_next[0])
+        _, parent_sent = _run(parent, _IN_FLIGHT[0]["content"], completed)
+        assert _prefix_digest(child_req) == _prefix_digest(parent_sent[0])
     finally:
         child.close()
         parent.close()
@@ -274,18 +298,14 @@ def test_busy_parent_fork_frame_says_the_turn_in_flight_is_not_visible():
 
 def test_turn_tail_busy_parent_fork_frame_is_unchanged():
     """r1 (F78 2a): in the turn tail the final answer is already the last row while the slot is
-    still held. Nothing is cut, so the child is not told a turn is hidden."""
+    still held. t_2f738d70: that is no cut at all ("turn_done"); the wake queues for the idle parent,
+    whose frame is main's (test_idle_parent_fork_frame_is_unchanged)."""
     parent = _warm_parent()
     whole = list(parent._session_messages)
     assert whole[-1]["role"] == "assistant" and not whole[-1].get("tool_calls")
-    view = ah._busy_fork_parent(parent)
-    child = _wake_build(view)
+    parent._session_db = _StoredRows(whole)
+    parent._turn_cut_key = fork.turn_cut_key(parent)
     try:
-        assert view._session_messages == whole and view._fork_turn_in_flight is False
-        assert child._inherit_mode == "fork"
-        frame, _ = fork.fork_run_inputs(child, "verify the canary")
-        assert frame == _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
-        assert _IN_FLIGHT_SENTENCE not in frame
+        assert ah._busy_fork_parent(parent) == (None, "turn_done")
     finally:
-        child.close()
         parent.close()

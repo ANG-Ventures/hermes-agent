@@ -1324,6 +1324,9 @@ def build_turn_context(
     agent._persist_user_message_idx = current_turn_user_idx
     # A value, not an index: compaction may move or merge rows before the end-of-turn memory sync reads it.
     agent._turn_user_at = user_msg.get("timestamp")
+    # t_2f738d70: a mid-turn wake fork is cut only while this still holds (tools/delegate_tool_fork.py).
+    from tools.delegate_tool_fork import turn_cut_key
+    agent._turn_cut_key = turn_cut_key(agent)
 
     agent._user_turn_count += 1
     # Copilot x-initiator: the first API call of this user turn is user-initiated;

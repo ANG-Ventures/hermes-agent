@@ -149,6 +149,14 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
                          enabled_toolsets=[], quiet_mode=True, skip_memory=True, skip_context_files=True,
                          session_id=home.session_id)
         parent._session_messages = [{"role": "assistant", "content": "parent context"}]
+        if scenario == "busy":
+            # t_2f738d70: a busy parent is cut from its STORED rows at its last completed request (here the
+            # turn's user row; its first answer is a tool call still running).
+            stored = [{"role": "user", "content": "parent context"},
+                      {"role": "assistant", "content": "", "tool_calls": [
+                          {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]}]
+            parent._session_db = SimpleNamespace(get_messages_as_conversation=lambda _sid: [dict(m) for m in stored])
+            parent._turn_cut_key = (parent.session_id, parent.context_compressor.compression_count)
         if scenario == "active-fallback":
             assert parent._try_activate_fallback()
         runner = GatewayRunner.__new__(GatewayRunner)
@@ -238,7 +246,8 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
             (tmp_path / "wire-trace.json").write_text(json.dumps({"scenario": scenario, "trace": trace, "status": status, "final": final}, indent=2))
             print(json.dumps({"scenario": scenario, "trace": trace, "status": status, "sentinel": sentinel, "final": final}))
             if scenario == "disabled":
-                assert status == "failed"
+                # t_2f738d70: a live parent's fork that got no response goes back to the parent wait.
+                assert status == wake.FIRST_REQUEST_REFUSED
                 assert sentinel not in final
                 assert [row["lane"] for row in trace] == ["primary"]
                 return

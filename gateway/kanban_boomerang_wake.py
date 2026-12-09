@@ -660,10 +660,10 @@ from datetime import datetime  # noqa: E402
 from typing import Any  # noqa: E402
 
 MAX_MINUTES = 45            # ledger max_minutes; the reconciler cancels a live child past it
-# §5.5 / t_8e5ac5a5: how long a wake child queues (off the notifier loop) for a LIVE parent that
-# cannot be cut into a fork yet (mid-turn with no complete turn, or still the pending sentinel).
-# A mid-turn parent with a complete turn forks at once. Past this the dispatch fails; it never folds.
-PARENT_BUSY_WAIT_S = 300.0
+# §5.5 / t_2f738d70: how long a wake child queues (off the notifier loop) for a LIVE parent that cannot be cut
+# at its last completed request yet. Sized on t_01152aea: 5.2 % of mid-turn wakes met a turn with over 30 min
+# left (300 s failed ~30 %). Past this the dispatch fails to the home; it never folds.
+PARENT_BUSY_WAIT_S = MAX_MINUTES * 60.0
 CANCEL_WAIT_S = 60.0        # §5.7: bounded wait for a cancelled child to exit
 RECEIPT_KIND = "boomerang_wake_executed"
 DELIVERED_KIND = "boomerang_handback_delivered"  # chat-line delivered marker (per delegation)
@@ -2961,33 +2961,30 @@ def _db_parent(runner: Any, home: Any) -> Any:
     return agent
 
 
-def _busy_fork_parent(live_parent: Any) -> Any:
-    """A fork parent cut from a MID-TURN agent (t_8e5ac5a5): a route snapshot whose transcript is
-    the live history frozen at its last COMPLETE assistant turn, i.e. the prefix of the request
-    the parent already cached. None when no such prefix can be taken now (no complete turn yet, or
-    the history moved under the copy); the caller then queues until the parent is idle.
-
-    Probe 2026-12-08 (ace-media, claude-apr relay): a child cut this way while the parent sat in a
-    40 s tool call read 16,022 of 16,166 prompt tokens on its first call, same seat as the parent."""
+def _busy_fork_parent(live_parent: Any) -> tuple:
+    """``(view, "ok")``: a fork parent cut from a MID-TURN agent at its LAST COMPLETED REQUEST, read
+    from its stored rows (t_2f738d70, owner ruling 2026-12-09; ``stored_request_prefix``). That prefix
+    was sent once by the parent, so the child's first call reads its cache: probe t_2fdefa74 read
+    3,477 of 3,479 tokens, t_2f738d70 step 0 (thinking parent) 3,940 of 3,942. ``(None, reason)``
+    when no such prefix can be proven now; the caller queues for "cuttable or idle". Never a fold,
+    and never the earlier finished-turn prefix."""
     from agent.route_snapshot import snapshot_parent
-    from tools.delegate_tool_fork import _parent_history, fork_prefix_messages
+    from tools.delegate_tool_fork import stored_request_prefix
 
     try:
-        captured = list(_parent_history(live_parent) or [])
-        prefix = fork_prefix_messages(captured)
-        if not prefix:
-            return None
-        frozen = copy.deepcopy(prefix)
+        prefix, why = stored_request_prefix(live_parent)
+        if prefix is None:
+            return None, why
         view = snapshot_parent(live_parent)
     except RuntimeError:
-        # A row mutated during the copy (the parent thread is live), or the route lock is held
-        # (snapshot_parent's timeout): one more reason to wait; resolve_parent polls again.
-        return None
-    view._session_messages = frozen   # never the live list: the parent keeps appending to it
-    # t_b32a173f: the frame says a turn is hidden only when rows were actually cut. In the turn tail
-    # the final answer is already the last row while the slot is still held: nothing is hidden.
-    view._fork_turn_in_flight = len(prefix) < len(captured)
-    return view
+        # The route lock is held (snapshot_parent's timeout): one more reason to wait.
+        return None, "route_lock_busy"
+    view._session_messages = prefix   # rows freshly read from the DB, never the live list
+    view._fork_prefix_cut = True      # apply_fork_overlay keeps this cut; it never re-cuts it
+    # t_b32a173f: the frame flag is True only when rows were dropped. This cut always drops the newest answer
+    # (rows[a:]); the turn tail (final answer is the last row) is "turn_done" and gets no view.
+    view._fork_turn_in_flight = True
+    return view, "ok"
 
 
 class ParentWaitStopped(RuntimeError):
@@ -2995,40 +2992,74 @@ class ParentWaitStopped(RuntimeError):
     for the next boot's reconcile, as for a child interrupted by the shutdown (t_8e5ac5a5 r2)."""
 
 
+#: t_2f738d70: keys a re-queued wake (its first fork request refused) hands back to resolve_parent: the
+#: original wait's deadline (monotonic) and the queue reason so far. Never written to the claim.
+_WAIT_UNTIL, _QUEUED = "_parent_wait_until", "_parent_wait_queued"
+#: _run_child_once's status for a live-parent fork that got no response (pin refused, first request rejected).
+FIRST_REQUEST_REFUSED = "first_request_refused"
+REQUEUE_BACKOFF_S = 5.0   # first wait before a re-queued wake re-cuts; doubles per refusal, capped at 300 s
+
+
+def _log_wake_parent(entry: dict, outcome: str, started: float, reasons: list) -> None:
+    """The one line per wake that met a busy live parent (t_2f738d70)."""
+    logger.info("kanban boomerang-wake: wake parent outcome=%s task=%s delegation=%s waited=%.0fs queue=%s",
+                outcome, entry.get("task_id"), entry.get("delegation_id"), _time.monotonic() - started,
+                ",".join(reasons) or "-")
+
+
+def _child_budget(entry: dict) -> dict:
+    """``max_minutes`` for a child starting now: its own MAX_MINUTES after the parent wait. The reconciler
+    counts from ``claimed_at``, and that wait can now take 45 min (t_2f738d70)."""
+    waited = max(0.0, _time.time() - float(entry.get("claimed_at") or _time.time()))
+    return {"max_minutes": MAX_MINUTES + waited / 60.0}
+
+
 async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUSY_WAIT_S) -> tuple:
     """``(parent_agent, inherit_mode)`` per §5.5. A LIVE parent is always a fork (t_8e5ac5a5, owner
-    ruling 2026-12-08): idle → the agent itself; mid-turn → a view cut at its last completed
-    request (``_busy_fork_parent``); not cuttable yet → queue until it is (never a fold). No live
-    agent → summary from the session DB (``no_live_parent``; t_cbd87e59 owns that path). An
-    ``operator:`` home uses the route chat's live session as the parent (t_1637dd3e)."""
+    ruling 2026-12-08): idle → the agent itself; mid-turn → a view cut at its last completed request
+    (``_busy_fork_parent``); not cuttable yet → queue until it is cuttable OR idle (never a fold),
+    bounded by ``wait_s``. No live agent → summary from the session DB (``no_live_parent``;
+    t_cbd87e59 owns that path). An ``operator:`` home uses the route chat's live session as the
+    parent (t_1637dd3e)."""
     home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
                                    entry.get("home_sid") or "", entry.get("route"))
     if home is None:
         raise RuntimeError("home session not live here")
-    deadline = _time.monotonic() + wait_s
-    bound = (f"live parent not forkable after {wait_s:.0f} s (mid-turn with no complete turn, or still "
-             "starting); no fold of a live parent")
+    started = _time.monotonic()
+    deadline = min(started + wait_s, entry.get(_WAIT_UNTIL) or float("inf"))
+    reasons: list = list(entry.get(_QUEUED) or [])
+
+    def check_bound() -> None:
+        if _time.monotonic() >= deadline:
+            _log_wake_parent(entry, "failed-bound", started, reasons)
+            # A live parent is never folded (t_8e5ac5a5): the dispatch fails, one line to the home.
+            raise RuntimeError(f"live parent not forkable after {wait_s:.0f} s (not cuttable at a completed "
+                               f"request: {','.join(reasons) or 'starting'}); no fold of a live parent")
+
     while True:
         if _gateway_stopping(runner):
             raise ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
         agent, busy = _live_agent(runner, home.session_key)
         if agent is not None and not busy:
+            if reasons:
+                _log_wake_parent(entry, "queued-then-idle", started, reasons)
             return agent, "fork"
         if agent is not None:
             # The bound is hard (t_8e5ac5a5 r2, F54 #5): no cut is started past it, and a cut that
-            # returns past it is discarded; the wake then fails like any other bound (one line to the home).
-            if _time.monotonic() >= deadline:
-                raise RuntimeError(bound)
-            view = await asyncio.to_thread(_busy_fork_parent, agent)
-            if _time.monotonic() >= deadline:
-                raise RuntimeError(bound)
+            # returns past it is discarded.
+            check_bound()
+            view, why = await asyncio.to_thread(_busy_fork_parent, agent)
+            check_bound()
             if view is not None:
+                _log_wake_parent(entry, "queued-then-forked" if reasons else "forked-at-request", started, reasons)
                 return view, "fork"
         elif not busy:
             break   # no live agent at all
-        if _time.monotonic() >= deadline:
-            # A live parent is never folded (t_8e5ac5a5): the dispatch fails, one line to the home.
-            raise RuntimeError(bound)
+        else:
+            why = "parent_starting"
+        if not reasons or reasons[-1] != why:
+            reasons.append(why)
+        check_bound()
         await asyncio.sleep(1.0)
     # The silent summary fold (t_a6d74b90): no live agent at all (e.g. the first child after a
     # gateway boot). Same line shape as every other fork downgrade so `grep fork_ineligible`
@@ -3061,7 +3092,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
         raise   # no child at all: never a rerun or a fold; _run_entry_scoped re-delivers the original wake via _fail
     except Exception as exc:
         status, final = "error", f"{type(exc).__name__}: {exc}"
-    if status == "stopped" or (status == "completed" and str(final or "").strip()):
+    if status in ("stopped", FIRST_REQUEST_REFUSED) or (status == "completed" and str(final or "").strip()):
         return status, final
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
     from tools.delegate_tool_registry import EXPLICIT_STOP_PREFIX
@@ -3129,6 +3160,12 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
         # t_c4e82186: the provider's safety filter refused the child; a refusal stays a refusal
         # (no reword, no other model), but the owner line must say what was lost.
         return "refused", str(res.get("summary") or res.get("error") or "")
+    if (mode == "fork" and res.get("status") in ("error", "failed") and not res.get("tool_trace")
+            and not any((res.get("tokens") or {}).values())
+            and getattr(parent, "_boomerang_route_source", None) != "session-rehydrated"):
+        # t_2f738d70: a live parent's fork got no response at all (the relay refused the seat pin, or the
+        # first request was rejected); nothing ran, so the wake goes back to the parent wait, never a rebuild.
+        return FIRST_REQUEST_REFUSED, str(res.get("error") or res.get("summary") or "")
     return str(res.get("status") or "failed"), str(res.get("summary") or res.get("error") or "")
 
 
@@ -3377,6 +3414,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
     route, extra = None, {}
+    wait_started = _time.monotonic()
     try:
         parent, mode = await parent_resolver(runner, entry)
         route = await asyncio.to_thread(_wake_route, entry, parent, getattr(runner, "_provider_routing", None))
@@ -3398,7 +3436,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             extra["wake_model_override"] = f"{route['provider']}/{route['model']}"
         # Compare-and-set: a claim cancelled (budget, /stop) while the route was read starts no child.
         entry = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
-                                        state=STATE_RUNNING, inherit_mode=mode, **extra) or entry
+                                        state=STATE_RUNNING, inherit_mode=mode, **extra,
+                                        **_child_budget(entry)) or entry
         if entry.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
             status, final = "interrupted", "claim closed before the child started"
         else:
@@ -3418,6 +3457,26 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                     logger.warning("kanban boomerang-wake: %s child interrupted (%s); re-running it once delegation=%s",
                                    entry.get("task_id"), _first_line(final, 200), entry.get("delegation_id"))
                     status, final = await _run_child_watched(runner, entry, state, parent, mode)
+            delay = REQUEUE_BACKOFF_S
+            while status == FIRST_REQUEST_REFUSED:
+                # t_2f738d70: back to the parent wait (the same bound), re-cut, run again. The backoff keeps a
+                # prefix the provider keeps rejecting to a handful of requests inside the bound.
+                if _time.monotonic() + delay >= wait_started + PARENT_BUSY_WAIT_S:
+                    _log_wake_parent(entry, "failed-bound", wait_started, [FIRST_REQUEST_REFUSED])
+                    status, final = "failed", f"fork first request refused until the parent wait bound: {final}"
+                    break
+                logger.warning("kanban boomerang-wake: %s fork first request refused (%s); back to the parent wait "
+                               "delegation=%s", entry.get("task_id"), _first_line(final, 200), entry.get("delegation_id"))
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300.0)
+                parent, mode = await parent_resolver(runner, {**entry, _QUEUED: [FIRST_REQUEST_REFUSED],
+                                                              _WAIT_UNTIL: wait_started + PARENT_BUSY_WAIT_S})
+                live = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
+                                               inherit_mode=mode, **_child_budget(entry))
+                if live and live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
+                    status, final = "interrupted", "claim closed before the child started"
+                    break
+                status, final = await _run_child_watched(runner, entry, state, parent, mode)
     except ParentWaitStopped as exc:
         status, final = "interrupted", str(exc)   # _gateway_stopping holds: the claim is left open below
     except Exception as exc:
@@ -3834,6 +3893,8 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
             if st == STATE_CANCELLED:
                 continue   # a cancel is already in flight
             budget = float(entry.get("max_minutes") or MAX_MINUTES) * 60
+            if st == STATE_CLAIMED:
+                budget += PARENT_BUSY_WAIT_S   # still waiting for its live parent: resolve_parent bounds that
             if now - float(entry.get("claimed_at") or now) <= budget:
                 continue
             await asyncio.to_thread(state.update_claim, key, state=STATE_CANCELLED)

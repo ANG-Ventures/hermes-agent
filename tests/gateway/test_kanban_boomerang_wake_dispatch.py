@@ -9,6 +9,7 @@ runs the owner-wake tick and the reconciler) against a temp board and a real
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import threading
 import time
@@ -2514,27 +2515,77 @@ _IN_FLIGHT = [{"role": "user", "content": "IN_FLIGHT"},
               {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "t"}}]}]
 
 
+class _StoredRows:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def get_messages_as_conversation(self, _sid):
+        return copy.deepcopy(self.rows)
+
+
 def _busy(history):
-    return SimpleNamespace(model="active", provider="active", base_url="http://active", api_key="synthetic",
-                           client=None, _client_kwargs={}, _fallback_chain=[], _session_messages=history)
+    """A live parent mid-turn whose STORED rows are ``history`` (t_2f738d70: the cut reads those)."""
+    agent = SimpleNamespace(model="active", provider="active", base_url="http://active", api_key="synthetic",
+                            client=None, _client_kwargs={}, _fallback_chain=[], _session_messages=list(history),
+                            session_id="20261020_000000_parent", context_compressor=SimpleNamespace(compression_count=0),
+                            _session_db=_StoredRows(list(history)))
+    agent._turn_cut_key = ("20261020_000000_parent", 0)
+    return agent
 
 
 def test_busy_parent_forks_from_its_last_completed_request(monkeypatch, caplog):
-    """t_8e5ac5a5: a mid-turn parent is cut at its last complete turn and forked, never folded."""
+    """t_2f738d70: a mid-turn parent is cut at its last completed REQUEST (here the in-flight user row,
+    whose first answer is a running tool call) and forked, never folded; one outcome line."""
     parent = _busy(_DONE_TURN + _IN_FLIGHT)
     runner = _Runner(running={"k1": parent})
     runner.session_store = SimpleNamespace(load_transcript=lambda sid: pytest.fail("a fork never reads the DB"))
-    with caplog.at_level("INFO", logger="tools.delegate_tool"):
+    with caplog.at_level("INFO"):
         out = _resolve(monkeypatch, runner, wait_s=30.0)
     assert out[1] == "fork" and out[0] is not parent and out[0].model == parent.model
-    assert out[0]._session_messages == _DONE_TURN
+    assert out[0]._session_messages == _DONE_TURN + _IN_FLIGHT[:1]
     assert "fork_ineligible" not in caplog.text
+    assert [r.getMessage().split(" task=")[0] for r in caplog.records if "wake parent outcome=" in r.getMessage()] == [
+        "kanban boomerang-wake: wake parent outcome=forked-at-request"]
 
 
-def test_busy_parent_with_no_completed_turn_fails_and_never_folds(monkeypatch):
-    runner = _Runner(running={"k1": _busy(list(_IN_FLIGHT))})
-    with pytest.raises(RuntimeError, match="no fold of a live parent"):
+def test_busy_parent_with_no_completed_request_fails_and_never_folds(monkeypatch, caplog):
+    runner = _Runner(running={"k1": _busy(_DONE_TURN + _IN_FLIGHT[:1])})   # its first request is unanswered
+    with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="no fold of a live parent"):
         _resolve(monkeypatch, runner)
+    assert "outcome=failed-bound" in caplog.text and "queue=first_request_unanswered" not in caplog.text
+
+
+def test_parent_wait_bound_is_45_minutes():
+    assert ah.PARENT_BUSY_WAIT_S == 45 * 60 == ah.MAX_MINUTES * 60
+
+
+def test_uncuttable_parent_queues_until_cuttable_then_forks(monkeypatch, caplog):
+    """The wait is for "cuttable OR idle": the first answer lands while the wake queues."""
+    parent = _busy(_DONE_TURN + _IN_FLIGHT[:1])
+    polls = []
+
+    async def sleep(*_a):
+        polls.append(1)
+        parent._session_db.rows.append(copy.deepcopy(_IN_FLIGHT[1]))
+
+    monkeypatch.setattr(ah.asyncio, "sleep", sleep)
+    with caplog.at_level("INFO"):
+        view, mode = _resolve(monkeypatch, _Runner(running={"k1": parent}), wait_s=30.0)
+    assert mode == "fork" and view._session_messages == _DONE_TURN + _IN_FLIGHT[:1] and polls == [1]
+    assert "outcome=queued-then-forked" in caplog.text and "queue=first_request_unanswered" in caplog.text
+
+
+def test_requeued_wake_keeps_the_original_deadline(monkeypatch, caplog):
+    """A wake re-queued after a refused first request waits only for what is left of the first bound."""
+    import time as _t
+
+    entry_extra = {ah._WAIT_UNTIL: _t.monotonic() - 1, ah._QUEUED: [ah.FIRST_REQUEST_REFUSED]}
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+    runner = _Runner(running={"k1": _busy(_DONE_TURN + _IN_FLIGHT[:1])})
+    with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="no fold of a live parent"):
+        asyncio.run(ah.resolve_parent(runner, {"home_sid": home.session_id, **entry_extra}, wait_s=3600))
+    assert "outcome=failed-bound" in caplog.text and f"queue={ah.FIRST_REQUEST_REFUSED}" in caplog.text
 
 
 def test_busy_cut_is_not_started_past_the_bound(monkeypatch):
@@ -2551,7 +2602,7 @@ def test_busy_cut_returning_past_the_bound_is_discarded(monkeypatch):
 
     def slow(_agent):
         _t.sleep(0.07)
-        return "late-view"
+        return "late-view", "ok"
 
     monkeypatch.setattr(ah, "_busy_fork_parent", slow)
     with pytest.raises(RuntimeError, match="no fold of a live parent"):
@@ -2562,7 +2613,7 @@ def test_busy_cut_returning_past_the_bound_is_discarded(monkeypatch):
 def test_parent_wait_stops_on_gateway_shutdown(monkeypatch, how):
     """F54 #5 probe: a wake waiting for an uncuttable parent stops when the gateway starts shutting down
     (RED at 25f3aa9db867: it polled until the bound)."""
-    runner = _Runner(running={"k1": _busy(list(_IN_FLIGHT))})
+    runner = _Runner(running={"k1": _busy(_IN_FLIGHT[:1])})
     polls = []
 
     async def sleep(*_a):
@@ -2600,8 +2651,8 @@ def test_shutdown_during_parent_wait_leaves_the_claim_open(env):
     runner._draining = False
 
 
-def test_uncuttable_busy_parent_queues_until_idle_then_forks(monkeypatch):
-    idle = _busy(list(_IN_FLIGHT))
+def test_uncuttable_busy_parent_queues_until_idle_then_forks(monkeypatch, caplog):
+    idle = _busy(_IN_FLIGHT[:1])
     runner = _Runner(running={"k1": idle})
     calls = []
     real = ah._live_agent
@@ -2615,7 +2666,9 @@ def test_uncuttable_busy_parent_queues_until_idle_then_forks(monkeypatch):
 
     monkeypatch.setattr(ah, "_live_agent", live)
     monkeypatch.setattr(ah.asyncio, "sleep", lambda *_a: _noop())
-    assert _resolve(monkeypatch, runner, wait_s=30.0) == (idle, "fork")
+    with caplog.at_level("INFO"):
+        assert _resolve(monkeypatch, runner, wait_s=30.0) == (idle, "fork")
+    assert "outcome=queued-then-idle" in caplog.text and "queue=first_request_unanswered" in caplog.text
 
 
 async def _noop():
@@ -4156,3 +4209,95 @@ def test_derived_approve_next_to_a_rowless_comment_event_still_refuses(env):
         with kb.write_txn(conn):
             kb._append_event(conn, tid, "commented", {"author": "default", "len": len(DERIVED)})  # noqa: SLF001
     assert _desk_sendbacks(env, tid, entry) == 0
+
+
+# --- t_2f738d70: a refused pin or a rejected first request goes back to the parent wait -----------
+
+
+def _delegate_result(monkeypatch, result):
+    import tools.delegate_tool as dt
+
+    monkeypatch.setattr(dt, "delegate_task", lambda **_k: json.dumps({"results": [result]}))
+
+
+@pytest.mark.parametrize("result,want", [
+    ({"status": "error", "error": "relay refused the first-request seat pin"}, ah.FIRST_REQUEST_REFUSED),
+    ({"status": "failed", "summary": "HTTP 400", "tokens": {"input": 0, "output": 0}}, ah.FIRST_REQUEST_REFUSED),
+    ({"status": "failed", "summary": "died later", "tokens": {"input": 900, "output": 40}}, "failed"),
+    ({"status": "error", "error": "x", "tool_trace": [{"tool": "terminal"}]}, "error"),
+    ({"status": "failed", "failure_reason": "content_policy_blocked", "summary": "no"}, "refused"),
+], ids=["pin_refused", "rejected_400", "answered_then_failed", "a_tool_ran", "safety_refusal"])
+def test_live_fork_with_no_response_is_first_request_refused(monkeypatch, result, want):
+    _delegate_result(monkeypatch, result)
+    assert ah._run_child_once(SimpleNamespace(), "goal", "fork", None)[0] == want
+
+
+def test_rehydrated_or_summary_child_is_never_requeued(monkeypatch):
+    _delegate_result(monkeypatch, {"status": "error", "error": "relay refused the first-request seat pin"})
+    assert ah._run_child_once(SimpleNamespace(), "goal", "summary", None)[0] == "error"
+    cold = SimpleNamespace(_boomerang_route_source="session-rehydrated")
+    assert ah._run_child_once(cold, "goal", "fork", None)[0] == "error"
+
+
+def test_refused_first_request_goes_back_to_the_wait_never_a_rebuild(env, caplog):
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    live, calls, runs = object(), [], []
+
+    async def resolver(_runner, e):
+        calls.append(dict(e))
+        return live, "fork"
+
+    def child(parent, goal, mode):
+        runs.append((parent, mode))
+        if len(runs) == 1:
+            return ah.FIRST_REQUEST_REFUSED, "relay refused the first-request seat pin"
+        return "completed", _verdict(entry, "complete", summary="verified on the second try")
+
+    mp = env["monkeypatch"]
+    mp.setattr(ah, "parent_resolver", resolver)
+    mp.setattr(ah, "run_child", child)
+    mp.setattr(ah, "REQUEUE_BACKOFF_S", 0.0)
+    with caplog.at_level("WARNING"):
+        asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    assert runs == [(live, "fork"), (live, "fork")]
+    assert ah._QUEUED not in calls[0] and calls[1][ah._QUEUED] == [ah.FIRST_REQUEST_REFUSED]
+    assert calls[1][ah._WAIT_UNTIL] > 0
+    assert "back to the parent wait" in caplog.text
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "complete"
+
+
+def test_refused_first_request_until_the_bound_fails_to_the_home(env, caplog):
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    runs = []
+    mp = env["monkeypatch"]
+    mp.setattr(ah, "parent_resolver", lambda *_a, **_k: _resolved())
+    mp.setattr(ah, "run_child", lambda *_a: runs.append(1) or (ah.FIRST_REQUEST_REFUSED, "pin refused"))
+    mp.setattr(ah, "PARENT_BUSY_WAIT_S", 0.0)
+    with caplog.at_level("INFO"):
+        asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    assert runs == [1]
+    assert f"outcome=failed-bound" in caplog.text and f"queue={ah.FIRST_REQUEST_REFUSED}" in caplog.text
+    assert any("refused until the parent wait bound" in s for s in env["adapter"].sent + [
+        t.text for t in env["adapter"].handled]), (env["adapter"].sent, env["adapter"].handled)
+
+
+def test_reconciler_does_not_cancel_a_wake_still_waiting_for_its_parent(env):
+    """The wait is bounded by resolve_parent (45 min); the child's own 45-min budget starts after it."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    state = ah.BoomerangWakeState()
+    claimed_at = state.get_claim(entry["key"])["claimed_at"]
+    env["monkeypatch"].setattr(ah, "_alive", lambda _k: True)
+    assert asyncio.run(ah.reconcile(env["runner"], state=state, now=claimed_at + 50 * 60)) == 0
+    assert state.get_claim(entry["key"])["state"] == ah.STATE_CLAIMED
+    assert ah._child_budget({"claimed_at": _now() - 600})["max_minutes"] == pytest.approx(ah.MAX_MINUTES + 10, abs=0.1)
+
+
+def _now():
+    return time.time()

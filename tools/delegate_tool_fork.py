@@ -115,6 +115,67 @@ def fork_prefix_messages(history: Any) -> Optional[List[Dict[str, Any]]]:
     return None
 
 
+def turn_cut_key(agent: Any) -> Tuple[Any, Any]:
+    """``(session id, compaction count)``. Stamped when a turn's user row is appended; a different value
+    later means the turn's requests went out on a rewritten list, so no stored prefix is provably one
+    of them (t_2f738d70)."""
+    return (getattr(agent, "session_id", None),
+            getattr(getattr(agent, "context_compressor", None), "compression_count", 0))
+
+
+def last_completed_request_cut(rows: Any) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """The message list of the LAST COMPLETED request of the in-flight turn: ``(prefix, "ok")`` or
+    ``(None, reason)`` (t_2f738d70; owner ruling 2026-12-09, probe t_2fdefa74 comment 585482 (3)).
+
+    u = the last user row, a = the last assistant row after it (the newest response received). The
+    request that got that response sent exactly ``rows[:a]``; cutting there drops the answer whose
+    tools still run and every result after it, so no tool call is left without its result."""
+    if not isinstance(rows, list) or not all(isinstance(m, dict) for m in rows):
+        return None, "rows_unreadable"
+    u = max((i for i, m in enumerate(rows) if m.get("role") == "user"), default=None)
+    if u is None:
+        return None, "no_user_row"
+    a = max((i for i in range(u + 1, len(rows)) if rows[i].get("role") == "assistant"), default=None)
+    if a is None:
+        return None, "first_request_unanswered"
+    if not rows[a].get("tool_calls") and rows[a].get("finish_reason") != "incomplete":
+        return None, "turn_done"   # the final answer is in: the parent forks itself once idle
+    prefix = rows[:a]
+    if prefix[-1].get("role") not in ("user", "tool") or _has_orphan_tool_calls(prefix):
+        return None, "prefix_not_closed"
+    return prefix, "ok"
+
+
+def stored_request_prefix(agent: Any) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """``last_completed_request_cut`` over the agent's STORED rows (SessionDB). The in-memory list lags
+    one request while tools run (agent/turn_tool_round.py); the stored assistant row is flushed before
+    its tools start. Any doubt is a reason, never a guess."""
+    key = getattr(agent, "_turn_cut_key", None)
+    if key is None:
+        return None, "turn_key_unknown"
+    if key != turn_cut_key(agent):
+        return None, "compaction_in_turn"
+    db = getattr(agent, "_session_db", None)
+    if db is None or not key[0]:
+        return None, "no_session_db"
+    try:
+        rows = db.get_messages_as_conversation(key[0])
+    except Exception as exc:
+        return None, f"session_db_read_failed:{type(exc).__name__}"
+    if key != turn_cut_key(agent):   # compacted while the rows were read
+        return None, "compaction_in_turn"
+    return last_completed_request_cut(rows)
+
+
+def _fork_prefix(parent: Any) -> Optional[List[Dict[str, Any]]]:
+    """The prefix a fork inherits. A view the busy wake path already cut (``_fork_prefix_cut``) is kept
+    as cut: re-cutting it with the finished-turn rule would undo the request cut (t_2f738d70)."""
+    history = _parent_history(parent)
+    if getattr(parent, "_fork_prefix_cut", False) is True:
+        return history if isinstance(history, list) and history else None
+    return fork_prefix_messages(history)
+
+
 def _has_orphan_tool_calls(messages: List[Dict[str, Any]]) -> bool:
     answered = {m.get("tool_call_id") for m in messages if isinstance(m, dict) and m.get("role") == "tool"}
     for msg in messages:
@@ -162,7 +223,7 @@ def fork_eligible(
     now = time.time() if now is None else now
     if not isinstance(served_at, (int, float)) or now - served_at >= ttl_s - _WARM_MARGIN_S:
         return False, "warm"
-    prefix = fork_prefix_messages(_parent_history(parent))
+    prefix = _fork_prefix(parent)
     if not prefix or _has_orphan_tool_calls(prefix):
         return False, "turn_complete"
     if not isinstance(getattr(parent, "_cached_system_prompt", None), str):
@@ -263,7 +324,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     child._tool_snapshot_generation = _FROZEN_TOOL_SNAPSHOT_GENERATION
     # Runs as conversation_history through the live send path (canonicalize_replay_history ->
     # ... -> build_prompt_cache_plan), the same chain the parent's request took (P0.3).
-    child._fork_history = copy.deepcopy(fork_prefix_messages(_parent_history(parent)))
+    child._fork_history = copy.deepcopy(_fork_prefix(parent))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
     child._fork_turn_in_flight = getattr(parent, "_fork_turn_in_flight", False) is True
     child._inherit_mode = "fork"
@@ -384,8 +445,9 @@ def log_ineligible(reason: str, parent: Any, *, delegation_id: Any = None, task_
 def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any,
                      turn_in_flight: bool = False) -> str:
     # t_b32a173f: a fork cut from a mid-turn parent (_busy_fork_parent) is told so; the idle frame
-    # is unchanged byte for byte. The sentence is in the frame, never the cached prefix.
-    in_flight = ("A turn is in flight in the parent and its content is not visible to you.\n"
+    # is unchanged byte for byte. The sentence is in the frame, never the cached prefix. t_2f738d70: the
+    # cut is the parent's last completed request, so the turn's start is visible and only its newer calls are not.
+    in_flight = ("The parent's turn is still running; tool calls it started after this point are not visible to you.\n"
                  if turn_in_flight else "")
     return (
         "[BOOMERANG FORK — you are a forked continuation of this same conversation, running in the\n"
