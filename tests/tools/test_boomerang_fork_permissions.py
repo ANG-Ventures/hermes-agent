@@ -423,6 +423,24 @@ def test_empty_explicit_grant_refuses_every_rpc_tool_and_ships_no_stubs():
     assert _sandbox_tools_for(None) == SANDBOX_ALLOWED_TOOLS
 
 
+def test_helper_grant_never_carries_a_denied_name_after_the_raw_set_is_widened():
+    """r3 (F65 #2): the code helper grant comes from ``executable_tool_names``, not the raw
+    ``valid_tool_names``. A fork whose own set is {execute_code, read_file}, with write_file denied
+    and then put back into the raw set (as restore_agent_tool_prefix does), grants only read_file."""
+    from tools.code_execution_rpc import _refusal
+    from tools.code_execution_tool import EXPLICIT_SANDBOX_GRANT, _sandbox_tools_for, dispatch_enabled_tools
+    child = SimpleNamespace(valid_tool_names={"execute_code", "read_file"},
+                            _fork_denied_tool_names=frozenset({"write_file", "delegate_task"}),
+                            _fork_explicit_sandbox_grant=True)
+    child.valid_tool_names = set(child.valid_tool_names) | {"write_file", "delegate_task"}   # raw rewrite
+    enabled = dispatch_enabled_tools(child)
+    assert "write_file" not in enabled and "delegate_task" not in enabled
+    assert enabled[-1] == EXPLICIT_SANDBOX_GRANT
+    grant = _sandbox_tools_for(enabled)
+    assert grant == frozenset({"read_file"})
+    assert "is not available in execute_code" in _refusal("write_file", grant, [0], 50)
+
+
 def test_overlay_sets_the_sandbox_marker_and_revert_clears_it():
     child = SimpleNamespace(tools=[_schema("execute_code")], valid_tool_names={"execute_code"})
     parent = SimpleNamespace(tools=[_schema("execute_code"), _schema("read_file")],

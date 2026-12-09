@@ -800,8 +800,11 @@ EXPLICIT_SANDBOX_GRANT = "__explicit_sandbox_grant__"
 
 def dispatch_enabled_tools(agent: Any) -> Optional[List[str]]:
     """``enabled_tools`` for a registry dispatch from *agent*. A fork child (overlay applied)
-    adds ``EXPLICIT_SANDBOX_GRANT`` so execute_code never widens an empty leaf grant."""
-    names = list(agent.valid_tool_names) if agent.valid_tool_names else None
+    adds ``EXPLICIT_SANDBOX_GRANT`` so execute_code never widens an empty leaf grant. Built from
+    ``executable_tool_names`` so a fork's denied name never enters the helper grant (t_91e37407 r3)."""
+    from agent.turn_tool_validation import executable_tool_names
+    allowed = executable_tool_names(agent)
+    names = [n for n in agent.valid_tool_names if n in allowed] if allowed else None
     if getattr(agent, "_fork_explicit_sandbox_grant", False):
         return [*(names or ()), EXPLICIT_SANDBOX_GRANT]
     return names
