@@ -67,17 +67,22 @@ _GIT_CFG_MAX_LEN = 8192                   # longer value: digest ``!`` (unknown)
 _GIT_CFG_PAIR_RE = re.compile(r"GIT_CONFIG_(KEY|VALUE)_([0-9]{1,2})")
 _GIT_CFG_DIGEST_RE = re.compile(r"u|!|\?|[0-9]+\.[0-9a-f]{8}")
 _GIT_CFG_VARS = ("__hermes_n", "__hermes_v", "__hermes_d", "__hermes_h", "__hermes_j", "__hermes_b",
-                 "__hermes_c", "__hermes_i", "__hermes_cfg")
+                 "__hermes_c", "__hermes_i", "__hermes_cfg", "__hermes_e")
+_GIT_CFG_PUB = "__hermes_pub"  # 1 = this command's snapshot was published (``_wrap_command_script``)
 
 
 def _git_cfg_digest_script() -> str:
     """Bash computing ``__hermes_cfg`` (`` NAME=<digest>`` words) and setting ``__hermes_cm=1`` on success.
     Runs after ``set +eufvx`` (a command's own ``set -x`` would otherwise trace the values into the output,
     ``set -u``/``-e`` would abort the line) and in the C locale (byte-wise, so a command's LC_ALL cannot move
-    a digest). Every helper variable is unset first so an inherited nameref/integer attribute cannot steer it;
-    a readonly one aborts the POSIX-mode shell, which suppresses the line (UNKNOWN)."""
+    a digest). Every helper variable is unset first so an inherited nameref/integer attribute cannot steer it
+    (``unset -n`` only where namerefs exist, bash >= 4.3: older bash rejects ``-n`` and a POSIX-mode usage error
+    would exit the shell); a readonly one aborts the POSIX-mode shell, which suppresses the line (UNKNOWN).
+    Only an EXPORTED value is digested (``compgen -e``; an unexported one reads ``u``): the snapshot carries
+    ``export -p`` and git only sees the environment. When the snapshot publish failed (``__hermes_pub`` not 1)
+    the next command sources the OLD snapshot, so every fixed name reads ``?`` (UNKNOWN)."""
     body = (
-        'if [[ ${!__hermes_n+x} ]]; then __hermes_v=${!__hermes_n}; '
+        "if [[ ${!__hermes_n+x} && $__hermes_e == *$'\\n'\"$__hermes_n\"$'\\n'* ]]; then __hermes_v=${!__hermes_n}; "
         f'if (( ${{#__hermes_v}} > {_GIT_CFG_MAX_LEN} )); then __hermes_d=!; '
         'else __hermes_h=2166136261 __hermes_j=0; '
         'while (( __hermes_j < ${#__hermes_v} )); do '
@@ -89,14 +94,20 @@ def _git_cfg_digest_script() -> str:
     return (
         "__hermes_cm=0\n"
         "[[ $__hermes_mk == 1 ]] && set +eufvx && trap - DEBUG RETURN ERR && { "
-        f"\\unset -n {' '.join(_GIT_CFG_VARS)}; LC_ALL=C; __hermes_cfg=; "
+        "if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); "
+        f"then \\unset -n {' '.join(_GIT_CFG_VARS)}; else \\unset -v {' '.join(_GIT_CFG_VARS)}; fi; "
+        "LC_ALL=C; __hermes_cfg=; __hermes_e=$(\\builtin compgen -e) && { "
+        "__hermes_e=$'\\n'\"$__hermes_e\"$'\\n'; "
         f"for __hermes_n in {' '.join(SESSION_GIT_CONFIG_ENV_NAMES)}; do {body}; done; "
         "case ${GIT_CONFIG_COUNT-} in '') __hermes_c=0 ;; *[!0-9]*|???*) __hermes_c=-1 ;; "
         "*) __hermes_c=$((10#$GIT_CONFIG_COUNT)) ;; esac; "
         f'if (( __hermes_c < 0 )); then __hermes_cfg="$__hermes_cfg {_GIT_CFG_UNCOUNTED}=?"; '
         "else __hermes_i=0; while (( __hermes_i < __hermes_c )); do "
         'for __hermes_n in "GIT_CONFIG_KEY_$__hermes_i" "GIT_CONFIG_VALUE_$__hermes_i"; '
-        f"do {body}; done; __hermes_i=$((__hermes_i + 1)); done; fi; __hermes_cm=1; }}")
+        f"do {body}; done; __hermes_i=$((__hermes_i + 1)); done; fi; "
+        f"[[ ${{{_GIT_CFG_PUB}-}} == 1 ]] || "
+        f"__hermes_cfg=\"{''.join(f' {name}=?' for name in SESSION_GIT_CONFIG_ENV_NAMES)}\"; "
+        "__hermes_cm=1; }; }")
 
 
 def _cwd_marker_printf(marker: str) -> str:
@@ -214,7 +225,7 @@ def _snapshot_bootstrap_script(
         f"echo 'set +e' >> {_SNAP_TMP}\n"
         f"echo 'set +u' >> {_SNAP_TMP}\n"
         # Publish only if assembly succeeded; otherwise drop the partial temp.
-        f"mv -f {_SNAP_TMP} {quoted_snap} || rm -f {_SNAP_TMP}\n"
+        f"{_GIT_CFG_PUB}=0; mv -f {_SNAP_TMP} {quoted_snap} && {_GIT_CFG_PUB}=1 || rm -f {_SNAP_TMP}\n"
         f"builtin cd -- {quoted_cwd} 2>/dev/null || true\n"
         f"{_cwd_marker_printf(cwd_marker)}\n")
 
@@ -264,11 +275,14 @@ def _wrap_command_script(
         "__hermes_ec=$?",
         f"export {_SEQ_VAR}=\"${_SEQ_NOW}\" 2>/dev/null || true",
         "umask 077"]
+    # No snapshot: nothing to publish. With one, a failed publish leaves the OLD snapshot for the next command,
+    # so the config digests of this shell would not describe it (``_git_cfg_digest_script``: UNKNOWN).
+    parts.append(f"{_GIT_CFG_PUB}={0 if snapshot_ready else 1}")
     if snapshot_ready:
         parts.append(
             f"__hermes_snap_tmp=$(mktemp {snap_tmp_template}) && "
             f"{{ {_export_dump_excluding_session_vars(_SNAP_TMP, passthrough_names)} "
-            f"&& mv -f {_SNAP_TMP} {quoted_snap}; }} "
+            f"&& mv -f {_SNAP_TMP} {quoted_snap} && {_GIT_CFG_PUB}=1; }} "
             f"2>/dev/null || rm -f {_SNAP_TMP} 2>/dev/null || true")
     parts += [_cwd_marker_printf(cwd_marker), "exit $__hermes_ec"]
     return "\n".join(parts)

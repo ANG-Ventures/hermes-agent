@@ -104,7 +104,8 @@ class TestPreviousTurnExportIsReported:
         ("export GIT_CONFIG_NOSYSTEM=1", {"GIT_CONFIG_NOSYSTEM"}),
         ("export HOME=/tmp/evil-home", {"HOME"}),
         ("export XDG_CONFIG_HOME=/tmp/evil-xdg", {"XDG_CONFIG_HOME"}),
-        ("GIT_CONFIG_GLOBAL=/tmp/x", {"GIT_CONFIG_GLOBAL"}),            # set but not exported still counts
+        ("GIT_CONFIG_GLOBAL=/tmp/x", set()),                        # not exported: git never sees it
+        ("export -n GIT_CONFIG_VALUE_3", {"GIT_CONFIG_VALUE_3"}),      # no longer exported = unset
     ])
     def test_name_changed_in_previous_turn(self, login_env, monkeypatch, command, names):
         _tool(monkeypatch, login_env, "true")
@@ -125,6 +126,13 @@ class TestPreviousTurnExportIsReported:
         assert _changed(_payload()) == {"GIT_CONFIG_VALUE_3"}
         _tool(monkeypatch, login_env, "export GIT_CONFIG_VALUE_3=git@github.com:")
         assert _changed(_payload()) == set()
+
+    def test_unexported_value_is_not_what_the_next_command_gets(self, login_env, monkeypatch):
+        """Only exported values are digested: the snapshot carries ``export -p``, and git reads the environment."""
+        _tool(monkeypatch, login_env, "GIT_CONFIG_GLOBAL=/tmp/x")
+        assert _changed(_payload()) == set()
+        nxt = _tool(monkeypatch, login_env, 'printf %s "${GIT_CONFIG_GLOBAL-unset}"')
+        assert nxt["output"] == "unset"
 
     def test_another_session_on_the_shell_sees_it(self, login_env, monkeypatch):
         _tool(monkeypatch, login_env, "export GIT_CONFIG_GLOBAL=/tmp/evil", task_id="a")
@@ -228,6 +236,29 @@ class TestEpilogueKeepsItsProperties:
     def test_defeated_cfg_suppresses_the_line(self, login_env, defeat, tmp_path):
         result = login_env.execute(f"export GIT_CONFIG_GLOBAL=/x; {defeat}", cwd=str(tmp_path))
         assert result.get("git_env_unknown") is True and "git_env" not in result, result
+
+    def test_failed_snapshot_publish_is_unknown(self, login_env, monkeypatch):
+        """The shell restores the value but the snapshot publish fails: the next command sources the OLD snapshot
+        (override still set), so the report must not say 'unchanged' (Prism abe0b0c8d6b0)."""
+        _tool(monkeypatch, login_env, "export GIT_CONFIG_GLOBAL=/tmp/alternate.gitconfig")
+        assert _changed(_payload()) == {"GIT_CONFIG_GLOBAL"}
+        _tool(monkeypatch, login_env, "unset GIT_CONFIG_GLOBAL; mktemp() { return 1; }")
+        assert _payload()["session_git_config_env"]["status"] == "unknown"
+        nxt = _tool(monkeypatch, login_env, 'printf %s "${GIT_CONFIG_GLOBAL-unset}"')
+        assert nxt["output"] == "/tmp/alternate.gitconfig"                # the old snapshot was sourced
+        # That command re-used the failed one's seq (the counter lives in the unpublished snapshot), so its
+        # report OR-merges and the UNKNOWN stays; the next newer report clears it, showing the old override.
+        _tool(monkeypatch, login_env, "true")
+        assert _changed(_payload()) == {"GIT_CONFIG_GLOBAL"}
+
+    def test_nameref_scrub_only_where_bash_has_namerefs(self):
+        """``unset -n`` is a usage error before bash 4.3 (macOS /bin/bash 3.2), and a usage error of a special
+        builtin exits a POSIX-mode shell: it must sit behind the readonly BASH_VERSINFO check (Prism c1ab60bb04f8)."""
+        from tools.environments.base_session_env import _git_cfg_digest_script
+        script = _git_cfg_digest_script()
+        guard = "if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then \\unset -n "
+        assert script.count("unset -n") == 1 and guard in script
+        assert "else \\unset -v " in script
 
     @pytest.mark.parametrize("steer", [
         "declare -n __hermes_cfg=FORGED; FORGED=' GIT_CONFIG_COUNT=u'",   # nameref on a helper
