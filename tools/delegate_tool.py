@@ -3974,6 +3974,9 @@ def build_recovered_delegation_runner(
             task["materialized_prefill_messages"] = [m for m in prefill if not _is_legacy_fold(m)]
         mode = task.get("inherit_mode")
         if folded or (isinstance(mode, str) and mode.strip() and mode.strip().lower() not in _MODE_ALIASES):
+            # The transcript is dropped, the route is not: the task still replays on the parent's route
+            # (allowlist, data_collection) and its legacy-route validation, as the inheriting task did.
+            task["replay_parent_route"] = True
             task.pop("inherit_mode", None)
             task["inherit_context"] = False
     for task in tasks:
@@ -4327,7 +4330,7 @@ def _delegate_task_impl(
         _routing_tasks = tasks if isinstance(tasks, list) and tasks else [
             {"inherit_context": inherit_context, "inherit_mode": inherit_mode}]
         _only_parent_routes = not (model or provider or credentials_cfg is not None) and all(
-            ((parent_route_only
+            ((parent_route_only or t.get("replay_parent_route")
               or resolve_inherit_mode(t.get("inherit_context", inherit_context), t.get("inherit_mode", inherit_mode)))
              and (not _recovery_spec or t.get("route_source") not in ("explicit-child", "delegation-default")))
             for t in _routing_tasks if isinstance(t, dict))
@@ -4552,7 +4555,7 @@ def _delegate_task_impl(
             _child_context = append_output_contract(_child_context, _task_schema)
         try:
             from tools.delegate_tool_fork import resolve_inherit_mode
-            _task_inherits_route = bool(parent_route_only or resolve_inherit_mode(
+            _task_inherits_route = bool(parent_route_only or t.get("replay_parent_route") or resolve_inherit_mode(
                 t.get("inherit_context", inherit_context), t.get("inherit_mode", inherit_mode),
             )) and not (model or provider or credentials_cfg is not None)
             if _recovery_spec and t.get("route_source") in ("explicit-child", "delegation-default"):

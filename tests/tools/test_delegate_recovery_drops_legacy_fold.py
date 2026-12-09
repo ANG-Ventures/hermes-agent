@@ -88,3 +88,42 @@ def test_top_level_removed_mode_is_refused_even_when_every_task_overrides_it(mon
                                       inherit_mode="summ" + "ary", parent_agent=_parent()))
     assert "'fork'" in out.get("error", "") and "goal/context" in out["error"], out
     assert constructed == []
+
+
+
+@pytest.mark.parametrize("old_shape", [
+    {"inherit_mode": "summary", "inherit_context": True},
+    {"inherit_context": True},
+])
+def test_legacy_fold_replay_keeps_the_parent_route(monkeypatch, old_shape):
+    """Prism 85eb817a48b0: dropping the fold must not drop the route. A record older than per-task
+    ``parent_route`` and ``credential_ref.inherited_route`` still replays on the restored parent's route
+    and routing filters (allowlist, data_collection deny), not as an explicit provider pin."""
+    captured = []
+
+    def construct(**kw):
+        captured.append(kw)
+        child = MagicMock()
+        child.run_conversation.return_value = {"final_response": "done", "completed": True, "api_calls": 1}
+        child.get_activity_summary.return_value = {"api_call_count": 1}
+        return child
+
+    monkeypatch.setattr("run_agent.AIAgent", construct)
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", lambda **kw: {
+        "provider": "openrouter", "api_key": "k", "base_url": "http://pinned", "api_mode": "chat_completions"})
+    monkeypatch.setattr(dt, "_load_config", lambda: {"model": "parent"})
+    parent = _parent()
+    parent.providers_allowed = ["only-this-one"]
+    parent.provider_data_collection = "deny"
+    record = {"source": {"kind": "single", "tasks": [{**old_shape, "goal": "finish the note", "context": "brief",
+                                                     "materialized_prefill_messages": [MAIN_FOLD]}]},
+              "execution": {"model": "parent", "provider": "openrouter", "fallback_chain": [],
+                            "credential_ref": {"source": "provider", "provider": "openrouter"}},
+              "route": {}}
+    result = dt.build_recovered_delegation_runner(record, None, parent)()
+    assert not result.get("error"), result
+    assert len(captured) == 1
+    kw = captured[0]
+    assert kw.get("providers_allowed") == ["only-this-one"]
+    assert kw.get("provider_data_collection") == "deny"
+    assert PARENT_SECRET not in json.dumps(kw.get("prefill_messages"), default=str)
