@@ -100,6 +100,44 @@ async def test_at_the_cap_a_parent_wake_is_accepted_and_a_machine_wake_is_not_gi
 
 
 @pytest.mark.asyncio
+async def test_a_queued_parent_wake_takes_none_of_the_persons_slots():
+    """Prism 78e1c5b747a6: pick order is a person's, but the slot is on neither budget."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        runner._BUSY_QUEUE_MAX_PENDING = 2
+        runner._BUSY_QUEUE_MAX_SYSTEM = 2
+        await _parent(adapter, source)
+        await deliver_wake(adapter, text="watcher 0", source=source, wake_kind=WATCHER)
+        await deliver_wake(adapter, text="watcher 1", source=source, wake_kind=WATCHER)   # wake budget full
+        for i in range(2):
+            _user(runner, key, source, f"owner {i}")
+        texts = [e.text for e in _queued(runner, adapter, key)]
+        assert texts.count("owner 0") == 1 and texts.count("owner 1") == 1
+        assert sum(t.startswith("watcher") for t in texts) == 2
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+def test_a_popped_parent_wake_is_marked_in_flight_and_reclaimed_by_stop():
+    """Prism 77db3921f227: popped ahead of a person item, a /stop before the claim must hold it."""
+    runner, adapter, source, key = _route()
+    runner._session_states = {}
+    ev = MessageEvent(text="[main] ruling", source=source, internal=True)
+    ev._control_wake = True
+    assert qm.mark_inflight(runner, key, ev)
+    assert runner._session_state(key).conversation.inflight_followup is ev
+    assert qm.reclaim_inflight(runner, key) == 1
+    assert runner._session_state(key).conversation.held_queue[0] is ev
+    assert not qm.claim_inflight(runner, key, ev)          # reclaimed: never runs twice
+    assert qm.mark_inflight(runner, key, ev) and qm.claim_inflight(runner, key, ev)
+    plain = MessageEvent(text="[kanban] wake", source=source, internal=True)
+    assert qm.mark_inflight(runner, key, plain)
+    assert runner._session_state(key).conversation.inflight_followup is None   # a machine wake is not marked
+
+
+@pytest.mark.asyncio
 async def test_a_parent_wake_naming_a_card_keeps_its_own_slot():
     """A machine wake for the same card never replaces (and so demotes) a parent's control wake."""
     runner, adapter, source, key = _route()

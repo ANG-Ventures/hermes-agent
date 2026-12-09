@@ -354,6 +354,12 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
 # Meanwhile the event is in no store, so it is marked here; any generation invalidation (/stop, /new,
 # /queue run busy, lease reject), a scope clear or a cancelled task puts it back at the FRONT of held.
 
+def _tracks_inflight(runner: Any, event: Any) -> bool:
+    """A user follow-up, or a control wake from the session's parent (Prism 77db3921f227: the drain
+    pops it ahead of later person items, so a /stop in the pop-to-claim span must hold it, not lose it)."""
+    return not is_system_event(runner, event) or bool(getattr(event, "_control_wake", False))
+
+
 def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) -> bool:
     """The ONE record of a popped, unclaimed user follow-up (Apollo ruling on PR 573): a user event
     sets it, None or a system event clears it. Nothing is written on the event. With *generation* (the
@@ -364,7 +370,7 @@ def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) 
         if generation is not None and not runner._is_session_run_current(key, generation):
             return False
         state = runner._session_state(key).conversation
-        new = event if event is not None and not is_system_event(runner, event) else None
+        new = event if event is not None and _tracks_inflight(runner, event) else None
         old = getattr(state, "inflight_followup", None)
         if new is not None and old is not None and old is not new and is_person_item(runner, old):
             logger.error("queue_mgmt op=invariant_violation session=%s: the in-flight mark held another "
@@ -383,8 +389,8 @@ def mark_inflight(runner: Any, key: str, event: Any, *, generation: Any = None) 
 def claim_inflight(runner: Any, key: str, event: Any) -> bool:
     """The follow-up turn takes ``event``: True only when the mark IS this event (then cleared). A
     reclaim cleared the mark, so a reclaimed event is refused and never runs twice. System events
-    are never marked and always pass."""
-    if is_system_event(runner, event):
+    are never marked and always pass; a parent's control wake is marked like a person's message."""
+    if not _tracks_inflight(runner, event):
         return True
     state = runner._peek_session_state(key)
     if state is None or getattr(state.conversation, "inflight_followup", None) is not event:

@@ -1171,11 +1171,17 @@ class GatewayBusySessionMixin:
     def _queue_budget(self, session_key: str, adapter: Any, event: MessageEvent) -> Tuple[int, int]:
         """``(depth, cap)`` of the budget *event* draws on (t_fae510f4): a person's messages against
         ``_BUSY_QUEUE_MAX_PENDING``, internal wakes against ``_BUSY_QUEUE_MAX_SYSTEM``. Each side
-        counts only its own queued items, so neither can fill the other's slots."""
+        counts only its own queued items, so neither can fill the other's slots. A parent's control
+        wake is on neither budget (Prism 78e1c5b747a6): the cap never refuses it, so it takes no slot."""
         from gateway import queue_mgmt
-        person = queue_mgmt.is_person_item(self, event)
-        depth = sum(1 for item in queue_mgmt.active_items(self, session_key, adapter)
-                    if queue_mgmt.is_person_item(self, item) == person)
+
+        def side(item: Any) -> Optional[bool]:
+            if getattr(item, "_control_wake", False) and not getattr(item, "_absorbed_person_input", False):
+                return None
+            return queue_mgmt.is_person_item(self, item)
+
+        person = bool(side(event))
+        depth = sum(1 for item in queue_mgmt.active_items(self, session_key, adapter) if side(item) is person)
         return depth, (self._BUSY_QUEUE_MAX_PENDING if person else self._BUSY_QUEUE_MAX_SYSTEM)
 
     def _wake_digest(self, session_key: str, adapter: Any, event: MessageEvent,
