@@ -50,7 +50,7 @@ def test_secret_straddling_the_spill_cap_is_redacted(monkeypatch):
     """A PEM key cut by the spill cap is still masked in the capped file."""
     monkeypatch.setattr(code_execution_tool, "MAX_SPILLED_STDOUT_BYTES", 60_000)
     body_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "Q" * 12
-    pem = ("-----BEGIN PRIVATE KEY-----\n" + (body_line + "\n") * 8 + "-----END PRIVATE KEY-----\n")
+    pem = ("-----BEGIN " + "PRIVATE KEY-----\n" + (body_line + "\n") * 8 + "-----END PRIVATE KEY-----\n")
     text = "x" * 59_800 + "\n" + pem + "x" * 1000  # the cap falls inside the key body
     _, meta = _clean_output(text)
     body = _spill(meta)
@@ -81,3 +81,49 @@ def test_card_number_in_omitted_middle_is_masked_in_spill():
     """The inline result gets the card mask at transcript entry; read_file of the spill is exempt from it."""
     _, meta = _clean_output("x" * 30000 + "\nvisa " + _CARD + "\n" + "x" * 30000)
     assert _CARD not in _spill(meta)
+
+
+def test_db_password_whose_delimiter_sits_past_the_spill_cap_is_not_written(monkeypatch):
+    """Prism 78b992e035d6: the cap lands right before the URL's '@', which the DB-URL rule needs."""
+    monkeypatch.setattr(code_execution_tool, "MAX_SPILLED_STDOUT_BYTES", 60_000)
+    url = "postgresql://demo:" + "fixture-password" + "@db.example/test"
+    filler = "".join(f"filler {i:05d}\n" for i in range(6000))[:60_000 - url.index("@")]
+    text = filler + url + "\n" + "z" * 31_000
+    assert text.index("@db.example") == 60_000
+    inline, meta = _clean_output(text)
+    body = _spill(meta)
+    assert "fixture-password" not in body and "fixture-password" not in inline
+    assert "spill capped at 60,000 bytes" in body
+
+
+def test_capped_spill_ends_at_a_full_line(monkeypatch):
+    monkeypatch.setattr(code_execution_tool, "MAX_SPILLED_STDOUT_BYTES", 60_000)
+    text = "".join(f"row {i:06d} value\n" for i in range(10_000))
+    body = _spill(_clean_output(text)[1])
+    head, marker = body.split("\n\n[... spill capped", 1)
+    assert text.startswith(head) and head.endswith("value\n") and len(head) <= 60_000
+
+
+def test_cell_spill_ignores_a_path_that_is_not_this_cells_spill(tmp_path):
+    """Prism d895d9b0ce4a: a reply naming another file must not read, rewrite or remove it."""
+    from tools.code_kernel import _redact_cell_spill
+    kdir = tmp_path / "kernel"
+    kdir.mkdir()
+    other = tmp_path / "unrelated.bin"
+    other.write_bytes(b"\xff")
+
+    class _K:
+        tmpdir = str(kdir)
+        execution_count = 3
+
+    assert _redact_cell_spill(str(other), _K()) == ""
+    assert other.read_bytes() == b"\xff"
+    # A symlink at the expected name is not followed, and its target is left alone.
+    link = kdir / "cell_000003_stdout.txt"
+    link.symlink_to(other)
+    assert _redact_cell_spill(str(link), _K()) == ""
+    assert other.read_bytes() == b"\xff"
+    link.unlink()
+    link.write_text("API_KEY=" + _SECRET + "\n", encoding="utf-8")
+    assert _redact_cell_spill(str(link), _K()) == str(link)
+    assert "sk-aaaa" not in link.read_text(encoding="utf-8")
