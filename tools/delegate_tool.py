@@ -1992,13 +1992,18 @@ def _start_late_completion(
     return handle
 
 
-def _join_late_result(entry: Dict[str, Any]) -> Dict[str, Any]:
+def _join_late_result(
+    entry: Dict[str, Any], transcript: Optional[str] = None
+) -> Dict[str, Any]:
     """Replace a TIMED_OUT_RUNNING entry with the child's real late result.
 
     Used by async/recovery units, which must not finalize while a child is
     still live. Bounded: the late thread's hang ceiling ends a stuck child,
     and the wait itself stops at the handle's join_deadline (wall ceiling +
-    margin) with an honest "not published" entry.
+    margin) with an honest "not published" entry. ``transcript`` is the
+    child's live transcript path, named in that entry: the late record lands
+    in the unit's own session, where action='list' from the caller's chat
+    cannot see it (Prism 7a764483f56b).
     """
     if entry.get("status") != TIMED_OUT_RUNNING:
         return entry
@@ -2029,6 +2034,18 @@ def _join_late_result(entry: Dict[str, Any]) -> Dict[str, Any]:
             handle.late_result_id,
         )
         late = {k: v for k, v in entry.items() if k not in ("note", "control")}
+        if transcript:
+            where = (
+                f"Its live transcript is {transcript}; if the subagent finishes "
+                "later, its result is recorded there (the last 'final' line)."
+            )
+        else:
+            where = (
+                "If the subagent finishes later, its result is recorded as late "
+                f"result {handle.late_result_id} in the session that ran it."
+            )
+        if entry.get("late_result_path"):
+            where += f" Result file: {entry['late_result_path']}."
         late.update(
             status="error",
             exit_reason="late_result_unpublished",
@@ -2036,9 +2053,7 @@ def _join_late_result(entry: Dict[str, Any]) -> Dict[str, Any]:
             error=(
                 "Subagent result not published: the late-completion thread did not "
                 "report by the child's wall ceiling plus "
-                f"{_LATE_JOIN_MARGIN_SECONDS:g}s. If it records later, it is in "
-                "delegate_task(action='list') late_results as "
-                f"{handle.late_result_id}."
+                f"{_LATE_JOIN_MARGIN_SECONDS:g}s. {where}"
             ),
         )
         return late
@@ -4953,7 +4968,18 @@ def _delegate_task_impl(
             results.sort(key=lambda r: r["task_index"])
 
         if join_late:
-            results[:] = [_join_late_result(_e) for _e in results]
+            def _task_transcript(_e):
+                _ti = _e.get("task_index", -1)
+                _tw = (
+                    live_writers[_ti]
+                    if isinstance(_ti, int) and 0 <= _ti < len(live_writers)
+                    else None
+                )
+                return str(_tw.path) if _tw is not None and _tw.path else None
+
+            results[:] = [
+                _join_late_result(_e, transcript=_task_transcript(_e)) for _e in results
+            ]
 
         # Cap subagent summaries against the parent's remaining context
         # headroom (split across the batch) before they enter the parent's
