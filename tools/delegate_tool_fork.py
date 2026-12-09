@@ -226,7 +226,6 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         "tools": getattr(child, "tools", None),
         "valid_tool_names": getattr(child, "valid_tool_names", None),
         "_fork_denied_tool_names": getattr(child, "_fork_denied_tool_names", frozenset()),
-        "_fork_explicit_sandbox_grant": getattr(child, "_fork_explicit_sandbox_grant", False),
         "_tool_snapshot_generation": getattr(child, "_tool_snapshot_generation", 0),
         "_cache_ttl": getattr(child, "_cache_ttl", None),
     }
@@ -240,9 +239,6 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     # own policy-filtered leaf set; a schema name outside it is refused by name and never runs.
     schema_names = {t["function"]["name"] for t in child.tools if isinstance(t, dict) and "function" in t}
     child._fork_denied_tool_names = frozenset(schema_names - set(getattr(child, "valid_tool_names", None) or ()))
-    # execute_code's RPC grant is the leaf set too: an empty one stays empty instead of taking the
-    # every-sandbox-tool fallback (tools/code_execution_tool.py dispatch_enabled_tools).
-    child._fork_explicit_sandbox_grant = True
     child._tool_snapshot_generation = _FROZEN_TOOL_SNAPSHOT_GENERATION
     # Runs as conversation_history through the live send path (canonicalize_replay_history ->
     # ... -> build_prompt_cache_plan), the same chain the parent's request took (P0.3).

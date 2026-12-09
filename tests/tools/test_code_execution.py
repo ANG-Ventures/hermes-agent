@@ -734,11 +734,17 @@ class TestExecuteCodeEdgeCases(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "UDS not available on Windows")
     def test_nonoverlapping_tools_fallback(self):
-        """When enabled_tools has no overlap with SANDBOX_ALLOWED_TOOLS,
-        should fall back to all allowed tools."""
+        """When enabled_tools has no overlap with SANDBOX_ALLOWED_TOOLS the grant is
+        EMPTY (t_99efff1b). Diverges on purpose from upstream 771969f747, which fell
+        back to every sandbox tool."""
+        from tools.code_execution_tool import _sandbox_tools_for
+        self.assertEqual(_sandbox_tools_for(["vision_analyze", "browser_snapshot"]), frozenset())
         code = (
-            "from hermes_tools import terminal\n"
-            "print('fallback ok')\n"
+            "try:\n"
+            "    from hermes_tools import terminal\n"
+            "    print('terminal importable')\n"
+            "except ImportError:\n"
+            "    print('no terminal')\n"
         )
         with patch("model_tools.handle_function_call",
                     return_value=json.dumps({"ok": True})):
@@ -747,7 +753,36 @@ class TestExecuteCodeEdgeCases(unittest.TestCase):
                 enabled_tools=["vision_analyze", "browser_snapshot"],
             ))
         self.assertEqual(result["status"], "success")
-        self.assertIn("fallback ok", result["output"])
+        self.assertIn("no terminal", result["output"])
+
+    @unittest.skipIf(sys.platform == "win32", "UDS not available on Windows")
+    def test_execute_code_only_grant_cannot_call_write_file(self):
+        """t_99efff1b: a cell from an agent granted only execute_code gets no write_file."""
+        code = (
+            "try:\n"
+            "    from hermes_tools import write_file\n"
+            "    write_file(path='/tmp/t_99efff1b-should-not-exist', content='x')\n"
+            "    print('wrote')\n"
+            "except ImportError:\n"
+            "    print('no write_file')\n"
+        )
+        with patch("model_tools.handle_function_call",
+                   return_value=json.dumps({"ok": True})) as dispatched:
+            result = json.loads(execute_code(
+                code, task_id="test-execute-code-only", enabled_tools=["execute_code"],
+            ))
+        self.assertEqual(result["status"], "success")
+        self.assertIn("no write_file", result["output"])
+        self.assertNotIn("write_file", [c.args[0] for c in dispatched.call_args_list if c.args])
+
+    def test_sandbox_grant_none_is_all_and_a_list_is_its_intersection(self):
+        """t_99efff1b: None = no restriction; any list (empty included) = exactly its intersection."""
+        from tools.code_execution_tool import SANDBOX_ALLOWED_TOOLS, _sandbox_tools_for
+        self.assertEqual(_sandbox_tools_for(None), SANDBOX_ALLOWED_TOOLS)
+        self.assertEqual(len(SANDBOX_ALLOWED_TOOLS), 7)
+        self.assertEqual(_sandbox_tools_for(["execute_code", "read_file"]), frozenset({"read_file"}))
+        self.assertEqual(_sandbox_tools_for(["execute_code"]), frozenset())
+        self.assertEqual(_sandbox_tools_for([]), frozenset())
 
 
 # ---------------------------------------------------------------------------

@@ -370,14 +370,12 @@ def test_prism_repro_fork_with_no_sandbox_tool_in_its_leaf_gets_an_empty_rpc_gra
         parent.close()
 
 
-def test_plain_child_with_the_same_leaf_keeps_mains_fallback():
-    from tools.code_execution_tool import SANDBOX_ALLOWED_TOOLS
+def test_plain_child_with_the_same_leaf_gets_an_empty_grant_too():
     parent = _code_parent()
     child = _code_child(parent, "summary", ["code_execution"])
     try:
         assert getattr(child, "_inherit_mode", None) != "fork"
-        assert not getattr(child, "_fork_explicit_sandbox_grant", False)
-        assert _execute_code_grant(child) == SANDBOX_ALLOWED_TOOLS   # unchanged from main (t_d187c49c)
+        assert _execute_code_grant(child) == frozenset()   # t_99efff1b: no fallback for anyone
     finally:
         child.close()
         parent.close()
@@ -411,15 +409,12 @@ def test_concurrent_path_carries_the_fork_marker_too():
 
 def test_empty_explicit_grant_refuses_every_rpc_tool_and_ships_no_stubs():
     from tools.code_execution_rpc import _refusal
-    from tools.code_execution_tool import (EXPLICIT_SANDBOX_GRANT, SANDBOX_ALLOWED_TOOLS, _sandbox_tools_for,
-                                           generate_hermes_tools_module)
-    grant = _sandbox_tools_for(["execute_code", EXPLICIT_SANDBOX_GRANT])
+    from tools.code_execution_tool import SANDBOX_ALLOWED_TOOLS, _sandbox_tools_for, generate_hermes_tools_module
+    grant = _sandbox_tools_for(["execute_code"])
     assert grant == frozenset()
     for name in sorted(SANDBOX_ALLOWED_TOOLS):
         assert "is not available in execute_code" in _refusal(name, grant, [0], 50)
         assert f"def {name}(" not in generate_hermes_tools_module(list(grant))
-    # No marker: main's fallback, byte for byte.
-    assert _sandbox_tools_for(["execute_code"]) == SANDBOX_ALLOWED_TOOLS
     assert _sandbox_tools_for(None) == SANDBOX_ALLOWED_TOOLS
 
 
@@ -428,35 +423,31 @@ def test_helper_grant_never_carries_a_denied_name_after_the_raw_set_is_widened()
     ``valid_tool_names``. A fork whose own set is {execute_code, read_file}, with write_file denied
     and then put back into the raw set (as restore_agent_tool_prefix does), grants only read_file."""
     from tools.code_execution_rpc import _refusal
-    from tools.code_execution_tool import EXPLICIT_SANDBOX_GRANT, _sandbox_tools_for, dispatch_enabled_tools
+    from tools.code_execution_tool import _sandbox_tools_for, dispatch_enabled_tools
     child = SimpleNamespace(valid_tool_names={"execute_code", "read_file"},
-                            _fork_denied_tool_names=frozenset({"write_file", "delegate_task"}),
-                            _fork_explicit_sandbox_grant=True)
+                            _fork_denied_tool_names=frozenset({"write_file", "delegate_task"}))
     child.valid_tool_names = set(child.valid_tool_names) | {"write_file", "delegate_task"}   # raw rewrite
     enabled = dispatch_enabled_tools(child)
     assert "write_file" not in enabled and "delegate_task" not in enabled
-    assert enabled[-1] == EXPLICIT_SANDBOX_GRANT
     grant = _sandbox_tools_for(enabled)
     assert grant == frozenset({"read_file"})
     assert "is not available in execute_code" in _refusal("write_file", grant, [0], 50)
 
 
-def test_overlay_sets_the_sandbox_marker_and_revert_clears_it():
+def test_overlay_and_revert_leave_the_dispatch_grant_the_childs_own():
     child = SimpleNamespace(tools=[_schema("execute_code")], valid_tool_names={"execute_code"})
     parent = SimpleNamespace(tools=[_schema("execute_code"), _schema("read_file")],
                              _cached_system_prompt="sys", _session_messages=[], session_id="p")
-    from tools.code_execution_tool import EXPLICIT_SANDBOX_GRANT, dispatch_enabled_tools
+    from tools.code_execution_tool import dispatch_enabled_tools
     assert dispatch_enabled_tools(child) == ["execute_code"]
     with patch.object(fork, "_parent_history", return_value=[]), \
             patch.object(fork, "fork_prefix_messages", return_value=[]):
         undo = fork.apply_fork_overlay(child, parent)
-        assert child._fork_explicit_sandbox_grant is True
-        assert dispatch_enabled_tools(child) == ["execute_code", EXPLICIT_SANDBOX_GRANT]
+        assert dispatch_enabled_tools(child) == ["execute_code"]   # read_file is schema-only
         fork.revert_fork_overlay(child, undo)
-        assert child._fork_explicit_sandbox_grant is False
         assert dispatch_enabled_tools(child) == ["execute_code"]
         fork.apply_fork_overlay(child, parent)
-        assert dispatch_enabled_tools(child) == ["execute_code", EXPLICIT_SANDBOX_GRANT]
+        assert dispatch_enabled_tools(child) == ["execute_code"]
 
 
 def _calls_named(node, name):
@@ -464,21 +455,15 @@ def _calls_named(node, name):
             and (getattr(n.func, "id", None) == name or getattr(n.func, "attr", None) == name)]
 
 
-def test_source_contract_fork_marker_is_set_by_the_overlay_and_read_by_both_dispatch_sites():
-    """The overlay sets the marker (and snapshots it for revert); both registry dispatch sites
-    build ``enabled_tools`` with ``dispatch_enabled_tools`` (never the bare valid set); and the
-    sandbox grant skips the fallback only when the marker is present."""
+def test_source_contract_both_dispatch_sites_build_the_grant_with_dispatch_enabled_tools():
+    """Both registry dispatch sites build ``enabled_tools`` with ``dispatch_enabled_tools`` (never
+    the bare valid set); the sandbox grant has no fallback to widen (t_99efff1b)."""
     from agent import agent_runtime_helpers, tool_executor
     from tools import code_execution_tool
-    overlay = _func_ast(fork.apply_fork_overlay)
-    sets = [n for n in ast.walk(overlay) if isinstance(n, ast.Assign) and any(
-        isinstance(t, ast.Attribute) and t.attr == "_fork_explicit_sandbox_grant" for t in n.targets)]
-    assert [ast.unparse(n.value) for n in sets] == ["True"]
-    assert "'_fork_explicit_sandbox_grant'" in ast.unparse(overlay)    # in the undo snapshot
     for fn in (agent_runtime_helpers.invoke_tool, tool_executor._resolve_sequential_dispatch):
         tree = _func_ast(fn)
         kws = [kw for n in ast.walk(tree) if isinstance(n, ast.Call) for kw in n.keywords
                if kw.arg == "enabled_tools"]
         assert kws and all(ast.unparse(kw.value) == "dispatch_enabled_tools(agent)" for kw in kws), fn.__name__
-    grant = _func_ast(code_execution_tool._sandbox_tools_for)
-    assert "EXPLICIT_SANDBOX_GRANT in enabled_tools" in ast.unparse(grant)
+    grant = ast.unparse(_func_ast(code_execution_tool._sandbox_tools_for))
+    assert " or SANDBOX_ALLOWED_TOOLS" not in grant and "enabled_tools is None" in grant
