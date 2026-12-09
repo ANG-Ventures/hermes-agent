@@ -749,8 +749,7 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
         with _session_db(session) as db:
             if db is None:
                 return {}
-            first = min(i for ids in wanted.values() for i in ids)
-            rows = {r.get("id"): r for r in db.get_messages(key, after_id=first - 1)}
+            rows = {r.get("id"): r for r in db.get_messages_by_ids(key, [i for ids in wanted.values() for i in ids])}
     except Exception:
         logger.warning("resumed confirmation timestamps unavailable for %s", key, exc_info=True)
         return {}

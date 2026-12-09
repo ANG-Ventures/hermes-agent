@@ -72,6 +72,9 @@ class _NoTimestampDB:
     def get_messages(self, *args, **kwargs):
         return [{**m, "timestamp": None} for m in self._db.get_messages(*args, **kwargs)]
 
+    def get_messages_by_ids(self, *args, **kwargs):
+        return [{**m, "timestamp": None} for m in self._db.get_messages_by_ids(*args, **kwargs)]
+
 
 def _persist(tmp_path, age):
     db = SessionDB(tmp_path / "state.db")
@@ -378,5 +381,50 @@ def test_fresh_codex_thread_seed_ages_resumed_confirmation(tmp_path, monkeypatch
         assert "Acknowledged." in seed
         assert (SENTINEL in seed, CONFIRMATION in seed) == (expired, not expired)
         assert _users(session["history"])[-1] == CONFIRMATION
+    finally:
+        db.close()
+
+
+# --- t_e92b8f61 (C): the per-turn lookup reads only the rows it names, in one bounded query ---
+
+def test_replay_lookup_reads_only_the_named_rows_in_one_query(tmp_path, monkeypatch):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("s1", source="tui")
+    now = time.time()
+    db.append_message("s1", "user", "please shut the host down", timestamp=now - 7200)
+    db.append_message("s1", "assistant", "Reply with the confirmation phrase to proceed.", timestamp=now - 7199)
+    db.append_message("s1", "user", "old notice", timestamp=now - 3601)
+    db.append_message("s1", "user", CONFIRMATION, timestamp=now - 3600)  # a cold resume merges the two user rows
+    db.append_message("s1", "assistant", "Acknowledged.", timestamp=now - 3599)
+    db.append_messages_batch("s1", [{"role": "user" if i % 2 == 0 else "assistant", "content": f"filler {i}",
+                                     "timestamp": now - 3000 + i} for i in range(400)])
+    try:
+        session = _resume_session(db, "restore", monkeypatch)
+        (merged,) = [m for m in session["history"] if CONFIRMATION in str(m.get("content"))]
+        named = [merged["_row_id"], *merged["_absorbed_row_ids"]]
+        reads = []
+        real_read_all = db._read_all
+        monkeypatch.setattr(db, "_read_all", lambda sql, params=(): reads.append((sql, list(params)))
+                            or real_read_all(sql, params))
+        monkeypatch.setattr(db, "get_messages", lambda *a, **k: pytest.fail("full-session read on the turn path"))
+        stamps = server._replay_row_timestamps(session, session["history"])
+        assert list(stamps) == [merged["_row_id"]] and 3599 < now - stamps[merged["_row_id"]] < 3700
+        assert len(reads) == 1
+        sql, params = reads[0]
+        assert "id IN" in sql and params == ["s1", *sorted(named)]
+    finally:
+        db.close()
+
+
+def test_get_messages_by_ids_matches_get_messages_and_binds_under_the_variable_limit(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("s1", source="tui")
+    try:
+        db.append_messages_batch("s1", [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m {i}",
+                                         "timestamp": 1000.0 + i} for i in range(1200)])
+        full = db.get_messages("s1")
+        ids = [m["id"] for m in full][::-1] + [10 ** 9]  # unordered, plus an id that does not exist
+        assert db.get_messages_by_ids("s1", ids) == full
+        assert db.get_messages_by_ids("s2", ids) == []
     finally:
         db.close()

@@ -1716,6 +1716,15 @@ class SessionMessagesMixin:
             row, warn_context="get_messages", summary_flag=True,
             preserve_unparseable_tool_calls=preserve_unparseable_tool_calls) for row in rows]
 
+    def get_messages_by_ids(self, session_id: str, row_ids: List[int]) -> List[Dict[str, Any]]:
+        """The ACTIVE rows of *session_id* among *row_ids*, in id order (the same rows ``get_messages`` returns
+        for those ids): one bounded read per 900 ids."""
+        ids = sorted({int(i) for i in row_ids})
+        rows = [row for start in range(0, len(ids), 900) for row in self._read_all(
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND id IN ({_placeholders(ids[start:start + 900])}) "
+            "ORDER BY id ASC", [session_id, *ids[start:start + 900]])]
+        return [self._row_to_message_dict(row, warn_context="get_messages_by_ids", summary_flag=True) for row in rows]
+
     def find_pr_url_messages(self, session_ids: List[str]) -> List[Dict[str, Any]]:
         """Tool results containing ``/pull/``: a deliberately loose scan, oldest-first so the caller takes the last."""
         ids = [s for s in session_ids if s]
