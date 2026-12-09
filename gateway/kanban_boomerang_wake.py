@@ -665,9 +665,9 @@ MAX_MINUTES = 45            # ledger max_minutes; the reconciler cancels a live 
 # A mid-turn parent with a complete turn forks at once. Past this the dispatch fails; it never folds.
 PARENT_BUSY_WAIT_S = 300.0
 # t_d69c200c: ``wait`` mode (busy_parent_mode) waits for a mid-turn parent's turn to end, then forks the idle
-# parent. Past this bound it logs PARENT_WAIT_BOUND once and takes instant's path unchanged (the cut, its own
-# PARENT_BUSY_WAIT_S, its failure line). Wait + that bound < MAX_MINUTES: a waiting claim is never expired by
-# age, and a restart redispatches it as any young claim, with no reconciler change.
+# parent. The bound is on CLAIM AGE (now - claimed_at, the reconciler's clock): once the claim is this old it
+# logs PARENT_WAIT_BOUND once and takes instant's path unchanged (the cut, its own PARENT_BUSY_WAIT_S, its
+# failure line), so the resolver ends by claim minute 35, before MAX_MINUTES; no reconciler change.
 PARENT_WAIT_BOUND_S = 30 * 60.0
 PARENT_WAIT_BOUND = "boomerang.parent_wait_bound"
 BUSY_WAIT, BUSY_INSTANT = "wait", "instant"
@@ -3033,9 +3033,9 @@ def busy_parent_mode(entry: dict) -> str:
 
 
 async def _wait_for_turn_end(runner: Any, entry: dict, home: Any, bound_s: float = PARENT_WAIT_BOUND_S) -> None:
-    """``wait``: return once the parent is not mid-turn, or at ``bound_s`` after ONE PARENT_WAIT_BOUND line (the
-    caller then runs instant's path unchanged). No claim write: one outcome line, and the seconds waited on
-    ``entry["parent_waited_s"]`` for the RUNNING write's max_minutes."""
+    """``wait``: return once the parent is not mid-turn, or once the claim is ``bound_s`` old (now - claimed_at)
+    after ONE PARENT_WAIT_BOUND line (the caller then runs instant's path unchanged). No claim write: one outcome
+    line, and the seconds waited on ``entry["parent_waited_s"]`` for the RUNNING write's max_minutes."""
     started, outcome = None, "error"
     try:
         while True:
@@ -3047,11 +3047,12 @@ async def _wait_for_turn_end(runner: Any, entry: dict, home: Any, bound_s: float
                 outcome = "waited-then-idle" if agent is not None else "parent-gone"
                 return
             started = _time.monotonic() if started is None else started
-            if _time.monotonic() - started >= bound_s:
+            age = _time.time() - _claimed_at(entry)
+            if age >= bound_s:
                 outcome = "bound-forked-instant"
-                logger.warning("%s task=%s parent_session=%s minutes=%.0f: wait bound reached, the wake forks instant",
-                               PARENT_WAIT_BOUND, entry.get("task_id"), getattr(home, "session_id", None),
-                               (_time.monotonic() - started) / 60)
+                logger.warning("%s task=%s parent_session=%s minutes=%.0f: wait bound reached at claim age %.0f "
+                               "minutes; continuing as instant", PARENT_WAIT_BOUND, entry.get("task_id"),
+                               getattr(home, "session_id", None), (_time.monotonic() - started) / 60, age / 60)
                 return
             await asyncio.sleep(1.0)
     except asyncio.CancelledError:

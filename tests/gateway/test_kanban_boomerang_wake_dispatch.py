@@ -4168,13 +4168,15 @@ def test_derived_approve_next_to_a_rowless_comment_event_still_refuses(env):
 
 
 class _Clock:
-    """A fake monotonic clock for the wake module; every ``asyncio.sleep`` advances it by its delay,
+    """A fake monotonic (and wall) clock for the wake module; every ``asyncio.sleep`` advances it by its delay,
     yields once to the loop, then runs ``on_tick(now)``."""
 
     def __init__(self, monkeypatch, on_tick=None):
         self.now, self.on_tick, real = 0.0, on_tick, asyncio.sleep
         clock = SimpleNamespace(**{n: getattr(time, n) for n in dir(time) if not n.startswith("_")})
         clock.monotonic = lambda: self.now
+        self.t0 = time.time()
+        clock.time = lambda: self.t0 + self.now   # wall clock moves with the fake one (claim age)
         monkeypatch.setattr(ah, "_time", clock)
 
         async def sleep(delay, *_a, **_k):
@@ -4297,7 +4299,8 @@ def test_running_write_lost_to_a_read_error_leaves_mains_45_minutes(env, monkeyp
 
 
 def _bound_entry(**kw):
-    return {"home_sid": "20261020_000000_parent", "mode": "fork", "task_id": "t_bound", **kw}
+    return {"home_sid": "20261020_000000_parent", "mode": "fork", "task_id": "t_bound", "claimed_at": time.time(),
+            **kw}
 
 
 def test_wait_bound_forks_instant_with_the_in_flight_sentence(monkeypatch, caplog):
@@ -4309,7 +4312,7 @@ def test_wait_bound_forks_instant_with_the_in_flight_sentence(monkeypatch, caplo
     monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
     monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: "wait")
     clock = _Clock(monkeypatch)
-    entry = _bound_entry()
+    entry = _bound_entry(claimed_at=clock.t0)
     with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
         view, mode = asyncio.run(ah.resolve_parent(_Runner(running={"k1": parent}), entry))
     assert mode == "fork" and view is not parent and view._session_messages == _DONE_TURN
@@ -4317,11 +4320,42 @@ def test_wait_bound_forks_instant_with_the_in_flight_sentence(monkeypatch, caplo
     bound = [r for r in caplog.records if r.getMessage().startswith(ah.PARENT_WAIT_BOUND)]
     assert [(r.levelname, r.getMessage()) for r in bound] == [(
         "WARNING", "boomerang.parent_wait_bound task=t_bound parent_session=20261020_000000_parent minutes=30: "
-        "wait bound reached, the wake forks instant")]
+        "wait bound reached at claim age 30 minutes; continuing as instant")]
     assert "outcome=bound-forked-instant waited_s=1800" in caplog.text
     assert entry["parent_waited_s"] == 1800.0
     frame = build_fork_frame("goal", "p", "d", turn_in_flight=view._fork_turn_in_flight)
     assert "A turn is in flight in the parent and its content is not visible to you." in frame
+
+
+def test_wait_bound_is_claim_age_a_20_minute_old_claim_waits_at_most_10_more(monkeypatch, caplog):
+    """r1: the bound is now - claimed_at (the reconciler's clock), not time since the wait started."""
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: "wait")
+    clock = _Clock(monkeypatch)
+    entry = _bound_entry(claimed_at=clock.t0 - 20 * 60)
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        _view, mode = asyncio.run(ah.resolve_parent(_Runner(running={"k1": parent}), entry))
+    assert mode == "fork" and clock.now == 10 * 60
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith(ah.PARENT_WAIT_BOUND)] == [
+        "boomerang.parent_wait_bound task=t_bound parent_session=20261020_000000_parent minutes=10: "
+        "wait bound reached at claim age 30 minutes; continuing as instant"]
+    assert entry["parent_waited_s"] == 600.0
+
+
+def test_a_claim_already_past_the_bound_goes_instant_at_once(monkeypatch, caplog):
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: "wait")
+    clock = _Clock(monkeypatch, on_tick=lambda _n: pytest.fail("a claim past the bound never sleeps"))
+    entry = _bound_entry(claimed_at=clock.t0 - 31 * 60)
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        view, mode = asyncio.run(ah.resolve_parent(_Runner(running={"k1": parent}), entry))
+    assert mode == "fork" and view is not parent and view._session_messages == _DONE_TURN and clock.now == 0
+    assert caplog.text.count(ah.PARENT_WAIT_BOUND) == 1
+    assert "wait bound reached at claim age 31 minutes; continuing as instant" in caplog.text
 
 
 def test_wait_bound_on_an_uncuttable_parent_takes_instants_300s_failure(monkeypatch, caplog):
@@ -4331,16 +4365,18 @@ def test_wait_bound_on_an_uncuttable_parent_takes_instants_300s_failure(monkeypa
     clock = _Clock(monkeypatch)
     with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
         with pytest.raises(RuntimeError, match="live parent not forkable after 300 s.*no fold of a live parent"):
-            asyncio.run(ah.resolve_parent(_Runner(running={"k1": _busy(list(_IN_FLIGHT))}), _bound_entry()))
+            asyncio.run(ah.resolve_parent(_Runner(running={"k1": _busy(list(_IN_FLIGHT))}),
+                                          _bound_entry(claimed_at=clock.t0)))
     assert clock.now == ah.PARENT_WAIT_BOUND_S + ah.PARENT_BUSY_WAIT_S
     assert caplog.text.count(ah.PARENT_WAIT_BOUND) == 1
 
 
 def test_wait_parent_gone_takes_mains_no_live_parent_path(monkeypatch, caplog):
     runner = _Runner(running={"k1": _busy(list(_IN_FLIGHT))})
-    _Clock(monkeypatch, on_tick=lambda now: now >= 5 and runner._running_agents.clear())
+    clock = _Clock(monkeypatch, on_tick=lambda now: now >= 5 and runner._running_agents.clear())
     with caplog.at_level("INFO"):
-        assert _resolve(monkeypatch, runner, busy_mode="wait", task_id="t_gone") == ("db-parent", "summary")
+        assert _resolve(monkeypatch, runner, busy_mode="wait", task_id="t_gone",
+                        claimed_at=clock.t0) == ("db-parent", "summary")
     assert "parent wait task=t_gone outcome=parent-gone waited_s=5" in caplog.text
     assert "boomerang.fork_ineligible reason=no_live_parent" in caplog.text
 
