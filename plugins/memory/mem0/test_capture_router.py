@@ -829,7 +829,7 @@ def test_profile_missing_router_key_queues_nothing_on_a_shared_drain(tmp_path, c
             time.sleep(0.05)
         assert {k: v for k, v in q.counts().items() if v} == {"done": 1}
         staged = list((tmp_path / "b" / "staged").rglob("*.md"))
-        assert len(staged) == 1 and "gbrain uses PGLite" in staged[0].read_text(encoding="utf-8")
+        assert len(staged) == 1 and "gbrain uses PGLite" in staged[0].read_text(encoding="utf-8-sig")
         assert len(http.calls) == 2                                # B's one turn, two passes
     finally:
         a._capture_pipeline.stop()
