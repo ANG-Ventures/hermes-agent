@@ -203,7 +203,7 @@ def _confirmation_text(content: Any) -> str:
     Any other shape (or block) reads as no text, so it is never taken for a confirmation.
     """
     if isinstance(content, str):
-        return content
+        content = [content]
     if not isinstance(content, list):
         return ""
     parts = []
@@ -217,7 +217,8 @@ def _confirmation_text(content: Any) -> str:
             and isinstance(block.get("text"), str)
         ):
             parts.append(block["text"])
-    # Block boundaries read as one space, so a phrase split across adjacent blocks still matches.
+    # Every shape normalises here: whitespace runs and block boundaries read as one space, so a block list and
+    # its persisted form (the session flush joins text blocks with newlines) give the same answer.
     return re.sub(r"\s+", " ", " ".join(parts))
 
 

@@ -232,3 +232,48 @@ def test_expiry_debug_log_carries_text_preview_not_raw_blocks(caplog):
     logged = "\n".join(r.getMessage() for r in caplog.records if "stale dangerous-confirmation" in r.getMessage())
     assert "confirm shutdown" in logged
     assert "base64" not in logged and "QQQQ" not in logged
+
+
+@pytest.mark.parametrize("age,expired", [(61, True), (5, False)])
+def test_split_confirmation_expires_after_session_db_round_trip(tmp_path, age, expired):
+    """The flush stores a text-block list joined by newlines; the reloaded row must expire like the live list."""
+    from agent.replay_cleanup import _confirmation_text
+    from tests.agent.test_tool_call_incremental_persistence import (
+        SessionDB, _attach_real_session_db, _make_agent,
+    )
+
+    content = [{"type": "text", "text": "confirm "}, {"type": "text", "text": "shutdown"}]
+    now = time.time()
+    agent = _make_agent()
+    db = _attach_real_session_db(agent, tmp_path / "state.db", "s-split")
+    agent._flush_messages_to_session_db([
+        {"role": "user", "content": content, "timestamp": now - age},
+        {"role": "assistant", "content": "Shutting down."},
+    ])
+    db.close()
+    reloaded = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        rows = reloaded.get_messages_as_conversation("s-split", include_timestamp=True)
+    finally:
+        reloaded.close()
+    user = next(r for r in rows if r.get("role") == "user")
+    assert isinstance(user["content"], str) and "\n" in user["content"]  # the stored projection, not the list
+    assert _confirmation_text(user["content"]) == _confirmation_text(content)
+    out = _strip_stale_dangerous_confirmations([user], now=now)[0]
+    if expired:
+        assert out["content"] == _EXPIRED_CONFIRMATION_SENTINEL
+    else:
+        assert out is user
+
+
+@pytest.mark.parametrize("age,expired", [(61, True), (5, False)])
+def test_plain_string_with_phrase_over_a_line_break_expires_when_stale(age, expired):
+    now = time.time()
+    content = "confirm\nshutdown"
+    history = [{"role": "user", "content": content, "timestamp": now - age}]
+    assert _is_dangerous_confirmation(content)
+    out = _strip_stale_dangerous_confirmations(history, now=now)[0]
+    if expired:
+        assert out["content"] == _EXPIRED_CONFIRMATION_SENTINEL
+    else:
+        assert out is history[0]
