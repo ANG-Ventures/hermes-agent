@@ -4186,6 +4186,40 @@ def stamp_origin_body(body: Optional[str], origin_line: str) -> str:
     return f"{origin_line}\n\n{rest}" if rest.strip() else origin_line
 
 
+def session_orchestrator_dir() -> Path:
+    """``<kanban_home>/state/session-orchestrator/``: one file per session that
+    has an orchestrator, named by any id of that session's home, holding the
+    orchestrator's session id. Undo = delete the file (t_f71bd3fc)."""
+    return kanban_home() / "state" / "session-orchestrator"
+
+
+def session_orchestrator(session_id: Optional[str]) -> Optional[str]:
+    """The orchestrator session a non-explicit create from ``session_id`` is
+    homed to, or None. Matches any id of the caller's home lineage. A blank,
+    multi-token or self-pointing setting is ignored. Fail-open: any read
+    error is None (behaviour unchanged)."""
+    sid = (str(session_id).strip() if session_id else "")
+    if not sid or is_unhomed(sid) or is_operator_home(sid):
+        return None
+    d = session_orchestrator_dir()
+    try:
+        names = {p.name for p in d.iterdir() if p.is_file()}
+    except OSError:
+        return None
+    if not names:
+        return None
+    lineage = home_ids(sid)
+    for name in ([sid] if sid in names else []) + sorted((lineage - {sid}) & names):
+        try:
+            tokens = (d / name).read_text(encoding="utf-8").split()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if len(tokens) != 1 or tokens[0] in lineage or tokens[0] == sid:
+            return None
+        return tokens[0]
+    return None
+
+
 def _resolve_birth_session(
     conn: sqlite3.Connection,
     session_id: Optional[str],
@@ -4220,6 +4254,8 @@ def _resolve_birth_session(
         # the child with a session the caller refused (C6, #1118).
         sid = str(session_id).strip() if session_id else ""
         return (sid or UNHOMED_SESSION), None
+    # A session with an orchestrator (t_f71bd3fc) mints into the orchestrator's home.
+    session_id = session_orchestrator(session_id) or session_id
     worker_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     creator_tid = (str(creator_task_id).strip() if creator_task_id else "")
     caller_sid = (str(session_id).strip() if session_id else "")
