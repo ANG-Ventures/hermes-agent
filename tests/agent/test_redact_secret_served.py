@@ -184,3 +184,65 @@ def test_absolute_cache_path_from_routed_profile(fleet, tmp_path):
         f.write(json.dumps({"cache_file": "rt.json", "cache_path": str(rec), "class": "recovery",
                             "ts": int(time.time())}) + "\n")
     assert "RoutedSecret-7" not in redact_sensitive_text("x RoutedSecret-7 y")
+
+
+def _row(root, row):
+    p = root / "state" / "secret-served" / f"{SID}.jsonl"
+    with open(p, "a") as f:
+        f.write(json.dumps(row) + "\n")
+    _TICK[0] += 1
+    st = os.stat(p)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + _TICK[0] * 1_000_000_000))
+
+
+@pytest.mark.parametrize("fault", ["list_is_directory", "list_read_oserror", "nul_cache_path_row"])
+def test_fail_keep_never_drops_loaded_values(fleet, monkeypatch, fault):
+    # Prism 1b710f846949 / 607fa50290f6 / 60b8c12d6c1d: grow-only AND fail-keep. An error reading the
+    # list or one bad row keeps every value already loaded; the other rows still load.
+    ss = _ss()
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    (fleet / "secrets" / "op-cache" / "one.json").unlink()  # the record is gone: memory is all that is left
+    _record(fleet, "two.json", "LaterSecret-2")
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    if fault == "list_is_directory":
+        p.unlink()
+        p.mkdir()
+    elif fault == "list_read_oserror":
+        _serve(fleet, "two.json")
+        real_open = open
+
+        def flaky(file, *a, **k):
+            if str(file) == str(p):
+                raise OSError("injected read failure")
+            return real_open(file, *a, **k)
+        monkeypatch.setattr("builtins.open", flaky)
+    else:
+        _row(fleet, {"cache_file": "x.json", "cache_path": "/tmp/a\u0000b", "class": "recovery", "ts": 1})
+        _serve(fleet, "two.json")
+    out = redact_sensitive_text("x FirstSecret-1 y LaterSecret-2 z")
+    assert "FirstSecret-1" not in out
+    if fault == "nul_cache_path_row":
+        assert "LaterSecret-2" not in out  # one bad row never stops the others
+    if fault == "list_read_oserror":
+        monkeypatch.setattr("builtins.open", real_open)
+        _record(fleet, "two.json", "LaterSecret-2")
+        out = redact_sensitive_text("x FirstSecret-1 y LaterSecret-2 z")  # retried on the next call
+        assert "FirstSecret-1" not in out and "LaterSecret-2" not in out
+    assert ss.WARNINGS
+
+
+def test_filename_only_row_tries_routed_profile_cache_dir(fleet, tmp_path, monkeypatch):
+    # Prism 8c143e00f8d9 (best effort until the writer carries cache_path): a bound profile scope's
+    # OP_CACHE_DIR is tried before the launch one.
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    routed = tmp_path / "routed-cache"
+    routed.mkdir()
+    (routed / "code.json").write_text(json.dumps({"ref": "op://v/i/f", "value": "RoutedSecret-7"}))
+    _serve(fleet, "code.json")
+    tok = set_secret_scope({"OP_CACHE_DIR": str(routed)})
+    try:
+        assert "RoutedSecret-7" not in redact_sensitive_text("code RoutedSecret-7")
+    finally:
+        reset_secret_scope(tok)

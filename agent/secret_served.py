@@ -5,8 +5,8 @@ Backup codes, security answers and birth dates have no shape a pattern can catch
 process's registry. Instead, for each never-print value it serves inside a session it appends
 ``{"cache_file", "class", "ts"}`` to ``<fleet root>/state/secret-served/<session>.jsonl``; the value
 stays in the op cache record ``<fleet root>/secrets/op-cache/<cache_file>`` (``OP_CACHE_DIR``
-overrides). A row may also carry ``cache_path``, the absolute record path the serving process used
-(a routed profile with its own ``OP_CACHE_DIR``); when present it is opened instead. This module
+overrides; a bound routed-profile scope's ``OP_CACHE_DIR`` is tried first). A row may also carry
+``cache_path``, the absolute record path the serving process used; when present it is opened instead. This module
 reads that list, loads the named values and masks them exactly.
 
 * One ``stat`` per served-list candidate per call; the list is re-read only when its mtime/size moves.
@@ -14,7 +14,8 @@ reads that list, loads the named values and masks them exactly.
   so a block of backup codes is masked code by code. Shorter fragments are never registered.
 * Memory only, per (profile home, list file), bounded at ``_MAX_VALUES_PER_SESSION``. Grow-only: a
   refresh adds what the records hold now and never drops a form already loaded, so a value served
-  earlier stays masked after its cache record is refreshed or removed.
+  earlier stays masked after its cache record is refreshed or removed. Fail-keep: an error reading the
+  list keeps every loaded form and retries; a bad row or record is skipped, the other rows still load.
 * Logs counts only: never a value, a length or a prefix.
 * ``<fleet root>/state/secret-guard-off`` turns it off.
 """
@@ -86,29 +87,49 @@ def _forms(value: str):
             yield cand
 
 
-def _record_path(cache_dir: Path, row: dict):
-    """The record a served row names: its absolute ``cache_path`` if any, else ``cache_dir/cache_file``."""
+def _cache_dirs(root: Path) -> tuple:
+    """Where a filename-only row's record may live: the bound profile scope's ``OP_CACHE_DIR`` (a routed
+    profile) when it has one, then the launch process's (or the fleet default). Best effort until every
+    row carries ``cache_path``."""
+    dirs = []
+    try:
+        from agent.secret_scope import current_secret_scope
+        scope = current_secret_scope()
+        scoped = scope.get("OP_CACHE_DIR") if scope else None
+        if isinstance(scoped, str) and scoped:
+            dirs.append(Path(scoped))
+    except Exception:
+        pass
+    launch = Path(os.environ.get("OP_CACHE_DIR") or (root / "secrets" / "op-cache"))
+    if launch not in dirs:
+        dirs.append(launch)
+    return tuple(dirs)
+
+
+def _record_paths(cache_dirs: tuple, row: dict) -> tuple:
+    """The record(s) a served row names: its absolute ``cache_path`` if any, else ``<dir>/cache_file``
+    for each candidate directory in order. Empty for a malformed row."""
     path = row.get("cache_path")
     if isinstance(path, str) and path:
-        if not os.path.isabs(path):
+        if not os.path.isabs(path) or "\0" in path:
             _count("bad_cache_file")
-            return None
-        return Path(path)
+            return ()
+        return (path,)
     name = row.get("cache_file")
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
+    if (not isinstance(name, str) or not name or "/" in name or "\\" in name or "\0" in name
+            or name in (".", "..")):
         _count("bad_cache_file")
-        return None
-    return cache_dir / name
+        return ()
+    return tuple(str(d / name) for d in cache_dirs)
 
 
-def _read_record_value(path):
-    """The cached value in the record at ``path``, else None."""
-    if path is None:
-        return None
+def _read_record_value(path, *, quiet: bool = False):
+    """The cached value in the record at ``path``, else None. Never raises."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
-        _count("record_unreadable")
+    except (OSError, ValueError, TypeError):
+        if not quiet:
+            _count("record_unreadable")
         return None
     try:
         st = os.fstat(fd)
@@ -131,14 +152,17 @@ def _read_record_value(path):
     return value
 
 
-def _load(list_path: Path, cache_dir: Path, known: tuple = ()) -> tuple:
-    """Parse the served list; return ``known`` plus every registrable form, longest first."""
+def _load(list_path: Path, cache_dirs: tuple, known: tuple = ()):
+    """Parse the served list; return ``known`` plus every registrable form, longest first.
+
+    Fail-keep: None when the list itself cannot be read (the caller keeps ``known`` and retries);
+    a bad row or record is skipped and never stops the other rows loading."""
     try:
         with open(list_path, "rb") as f:
             raw = f.read(_MAX_LIST_BYTES + 1)
-    except OSError:
+    except (OSError, ValueError):
         _count("list_unreadable")
-        return ()
+        return None
     if len(raw) > _MAX_LIST_BYTES:
         _count("list_too_large")
     values: dict = dict.fromkeys(known)
@@ -154,12 +178,24 @@ def _load(list_path: Path, cache_dir: Path, known: tuple = ()) -> tuple:
         if not isinstance(row, dict):
             _count("list_bad_line")
             continue
-        if str(row.get("class") or "") == _PRINTABLE_CLASS:
+        try:
+            if str(row.get("class") or "") == _PRINTABLE_CLASS:
+                continue
+            paths = _record_paths(cache_dirs, row)
+            if not paths:
+                continue
+            if paths not in records:
+                value = None
+                for i, path in enumerate(paths):
+                    # Fallback dirs are tried quietly; only the last miss is counted.
+                    value = _read_record_value(path, quiet=i < len(paths) - 1)
+                    if value is not None:
+                        break
+                records[paths] = value
+            value = records[paths]
+        except Exception:
+            _count("row_failed")
             continue
-        path = _record_path(cache_dir, row)
-        if path not in records:
-            records[path] = _read_record_value(path)
-        value = records[path]
         if value is None:
             continue
         for form in _forms(value):
@@ -187,7 +223,7 @@ def served_values() -> tuple:
         sids = _session_ids()
         if not sids:
             return ()
-        cache_dir = Path(os.environ.get("OP_CACHE_DIR") or (root / "secrets" / "op-cache"))
+        cache_dirs = _cache_dirs(root)
         out: list = []
         for sid in sids:
             path = root / "state" / "secret-served" / f"{sid}.jsonl"
@@ -206,12 +242,16 @@ def served_values() -> tuple:
                     if sig is None and entry is None:
                         _count("list_missing")
                     known = entry["values"] if entry is not None else ()
-                    values = _load(path, cache_dir, known) if sig is not None else known
+                    values = _load(path, cache_dirs, known) if sig is not None else known
+                    if values is None:
+                        # Fail-keep (Prism 607fa50290f6 / 1b710f846949): keep every form already
+                        # loaded and leave the old signature so the next call retries the read.
+                        values, sig = known, (entry["sig"] if entry is not None else None)
                     _SESSIONS.pop(key, None)
                     _SESSIONS[key] = entry = {"sig": sig, "values": values}
                     while len(_SESSIONS) > _MAX_SESSIONS:
                         del _SESSIONS[next(iter(_SESSIONS))]
-                    if sig is not None:
+                    if sig is not None and values is not known:
                         loaded.append(len(values))
                 out.extend(entry["values"])
         return tuple(sorted(set(out), key=len, reverse=True)) if len(sids) > 1 else tuple(out)
