@@ -755,12 +755,20 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
                 return {}
             # The branch-creation call wrote the child's first N rows (_persist_branch / _persist_branch_seed).
             # _branched_from must name this row's own parent: a compaction child inherits model_config verbatim.
-            meta = db.get_session(key) or {}
-            cfg = meta.get("model_config") or {}
-            cfg = json.loads(cfg) if isinstance(cfg, str) else cfg
-            n = cfg.get("_branch_copied_rows") if isinstance(cfg, dict) else None
-            copied = (db.get_messages(key, include_inactive=True, limit=n) if isinstance(n, int) and n > 0
-                      and cfg.get("_branched_from") == meta.get("parent_session_id") else [])
+            # Its own try: any failure or odd value reading the marker means no copied rows, and the
+            # untimed-row lookup below runs exactly as on main (ruling r3).
+            try:
+                meta = db.get_session(key) or {}
+                cfg = meta.get("model_config") or {}
+                cfg = json.loads(cfg) if isinstance(cfg, str) else cfg
+                n = cfg.get("_branch_copied_rows") if isinstance(cfg, dict) else None
+                copied = (db.get_messages(key, include_inactive=True, limit=n) if type(n) is int and n > 0
+                          and cfg.get("_branched_from") == meta.get("parent_session_id") else [])
+                copied_through = copied[-1].get("id") if copied else None
+                copied_through = copied_through if type(copied_through) is int else None
+            except Exception:
+                logger.debug("branch marker unreadable for %s; no copied rows", key, exc_info=True)
+                copied_through = None
             untimed = [i for ids, has_time in wanted.values() if not has_time for i in ids]
             rows = {r.get("id"): r for r in db.get_messages_by_ids(key, untimed)} if untimed else {}
     except Exception:
@@ -769,7 +777,6 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
     # In-place compaction re-inserts a carried copy under a new id, so it misses this cutoff; it keeps the
     # copy's timestamp (the branch's creation time), so the ordinary 60 s expiry covers it once the branch is
     # 60 s old: the gap needs an in-place compaction AND a request inside the first 60 s of a branch (ruling r1).
-    copied_through = copied[-1].get("id") if copied else None
     stamps = {}
     for row_id, (ids, has_time) in wanted.items():
         parts = [rows[i] for i in ids if i in rows and is_dangerous_confirmation(rows[i].get("content"))]

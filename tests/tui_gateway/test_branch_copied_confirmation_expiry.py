@@ -196,3 +196,96 @@ def test_copied_confirmation_absorbed_by_alternation_repair_is_never_fresh(tmp_p
         assert CONFIRMATION not in wire and SENTINEL in wire
     finally:
         db.close()
+
+
+# --- F77 finding 2 (#815 @20818d39de): the branch-marker read cannot change the untimed-row lookup ---
+
+class _RaisingDB:
+    """Delegates to the real store; ``fail`` names the one marker-read method that raises."""
+
+    def __init__(self, db, fail):
+        self._db, self._fail = db, fail
+
+    def __getattr__(self, name):
+        attr = getattr(self._db, name)
+        if name == "get_session" and self._fail == "get_session":
+            def boom(*_a, **_k):
+                raise RuntimeError("forced get_session failure")
+            return boom
+        if name == "get_messages" and self._fail == "first-n":
+            def first_n(*a, **k):
+                if k.get("include_inactive") and k.get("limit"):
+                    raise RuntimeError("forced first-N read failure")
+                return attr(*a, **k)
+            return first_n
+        return attr
+
+
+def _set_raw_model_config(tmp_path, key, raw):
+    import sqlite3
+    conn = sqlite3.connect(tmp_path / "state.db")
+    try:
+        conn.execute("UPDATE sessions SET model_config=? WHERE id=?", (raw, key))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("raw", [
+    "{not json", '"a string"', "[4]", "4",
+    json.dumps({"_branch_copied_rows": "4"}), json.dumps({"_branch_copied_rows": -1}),
+    json.dumps({"_branch_copied_rows": True}), json.dumps({"_branch_copied_rows": 2.5}),
+])
+@pytest.mark.parametrize("path", ["restore", "hydrate"])
+def test_odd_marker_on_a_non_branch_session_still_sends_the_sentinel(tmp_path, monkeypatch, raw, path):
+    from tests.tui_gateway.test_resume_confirmation_expiry import _persist
+    db = _persist(tmp_path, age=3600)
+    try:
+        _set_raw_model_config(tmp_path, "s1", raw)
+        wire = _first_request_wire(_resume_session(db, path, monkeypatch), monkeypatch)
+        assert CONFIRMATION not in wire and SENTINEL in wire
+    finally:
+        db.close()
+
+
+def test_get_session_raising_on_a_non_branch_session_still_sends_the_sentinel(tmp_path, monkeypatch):
+    from tests.tui_gateway.test_resume_confirmation_expiry import _persist
+    db = _persist(tmp_path, age=3600)
+    try:
+        session = _resume_session(db, "restore", monkeypatch)
+        monkeypatch.setattr(server, "_session_db", lambda _s: contextlib.nullcontext(_RaisingDB(db, "get_session")))
+        wire = _first_request_wire(session, monkeypatch)
+        assert CONFIRMATION not in wire and SENTINEL in wire
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("writer", WRITERS)
+def test_first_n_read_raising_on_a_branch_falls_back_to_the_main_lookup(tmp_path, monkeypatch, writer):
+    """The marker read fails: no copied rows, and the untimed lookup ages the hour-old row as on main."""
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        _parent(db, 3600)
+        _branch(db, writer, monkeypatch)
+        session = _resume_session(db, "restore", monkeypatch)
+        monkeypatch.setattr(server, "_session_db", lambda _s: contextlib.nullcontext(_RaisingDB(db, "first-n")))
+        rows = {m["_row_id"]: m for m in session["history"] if m.get("_row_id")}
+        stamps = server._replay_row_timestamps(session, session["history"])
+        assert stamps and all(v > 0 for v in stamps.values()), "main's lookup ran: the stored copy time, not 0.0"
+        assert set(stamps) <= set(rows)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("writer", WRITERS)
+def test_branch_with_a_good_marker_still_expires_its_copies(tmp_path, monkeypatch, writer):
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        _parent(db, 3600)
+        _branch(db, writer, monkeypatch)
+        session = _resume_session(db, "restore", monkeypatch)
+        assert set(server._replay_row_timestamps(session, session["history"]).values()) == {0.0}
+        wire = _first_request_wire(session, monkeypatch)
+        assert CONFIRMATION not in wire and SENTINEL in wire
+    finally:
+        db.close()
