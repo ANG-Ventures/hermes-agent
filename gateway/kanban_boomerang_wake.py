@@ -664,6 +664,11 @@ MAX_MINUTES = 45            # ledger max_minutes; the reconciler cancels a live 
 # cannot be cut into a fork yet (mid-turn with no complete turn, or still the pending sentinel).
 # A mid-turn parent with a complete turn forks at once. Past this the dispatch fails; it never folds.
 PARENT_BUSY_WAIT_S = 300.0
+# t_62570874: ``wait`` mode (busy_parent_mode): the wake waits for a mid-turn parent's turn to end, then forks
+# the idle parent. Past this it writes ONE fault line (PARENT_WAIT_FAULT) and keeps waiting; it never fails.
+PARENT_WAIT_FAULT_S = MAX_MINUTES * 60.0
+PARENT_WAIT_FAULT = "boomerang.parent_wait_fault"
+BUSY_WAIT, BUSY_INSTANT = "wait", "instant"
 CANCEL_WAIT_S = 60.0        # §5.7: bounded wait for a cancelled child to exit
 RECEIPT_KIND = "boomerang_wake_executed"
 DELIVERED_KIND = "boomerang_handback_delivered"  # chat-line delivered marker (per delegation)
@@ -728,6 +733,8 @@ _VERDICT_RE = re.compile(
 # claim key -> asyncio.Task of the running child. A restart empties it: that is how the
 # reconciler knows a claimed child is dead.
 _INFLIGHT: dict = {}
+#: t_62570874: claim keys whose wake is waiting for its live parent's turn to end (no budget runs yet).
+_PARENT_WAIT: set = set()
 
 
 def stop_file_path() -> Path:
@@ -3000,41 +3007,103 @@ class ParentWaitStopped(RuntimeError):
     for the next boot's reconcile, as for a child interrupted by the shutdown (t_8e5ac5a5 r2)."""
 
 
+_BUSY_MODE_WARNED: set = set()
+
+
+def busy_parent_mode(entry: dict) -> str:
+    """t_62570874: what a wake does when its live parent is mid-turn. ``kanban.boomerang_busy_parent``:
+    ``wait`` (default) or ``instant`` (cut at the last finished answer, hermes-agent#793/#816); per wake
+    row (gateway/kanban_wake_disposition.py ``_TABLE``) ``kanban.boomerang_busy_parent_rows.<row>``.
+    Any other value, or an unreadable config, is the default, logged once per value."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        kanban = (load_config_readonly() or {}).get("kanban") or {}
+        value, rows = kanban.get("boomerang_busy_parent", BUSY_WAIT), kanban.get("boomerang_busy_parent_rows")
+        if isinstance(rows, dict) and entry.get("row") in rows:
+            value = rows[entry.get("row")]
+        elif rows is not None and not isinstance(rows, dict):
+            value = rows
+    except Exception as exc:
+        value = f"unreadable config ({type(exc).__name__})"
+    if value in (BUSY_WAIT, BUSY_INSTANT):
+        return value
+    if repr(value) not in _BUSY_MODE_WARNED:
+        _BUSY_MODE_WARNED.add(repr(value))
+        logger.warning("kanban boomerang-wake: busy-parent mode %r is not wait|instant; using wait", value)
+    return BUSY_WAIT
+
+
+async def _wait_for_turn_end(runner: Any, entry: dict, home: Any, fault_s: float = PARENT_WAIT_FAULT_S) -> Any:
+    """``wait`` mode: the idle live agent once its turn has ended, or None when no live agent is left (the
+    caller then takes main's no-live-parent path). Never times out: at ``fault_s`` one PARENT_WAIT_FAULT
+    warning; a shutdown raises ParentWaitStopped. A wake that waited logs one line with its outcome."""
+    waited, faulted, outcome = None, False, "error"
+    try:
+        while True:
+            if _gateway_stopping(runner):
+                outcome = "shutdown"
+                raise ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
+            agent, busy = _live_agent(runner, home.session_key)
+            if not busy:
+                outcome = "waited-then-idle" if agent is not None else "parent-gone"
+                return agent
+            if waited is None:
+                waited = _time.monotonic()
+                _PARENT_WAIT.add(entry.get("key"))
+            elif not faulted and _time.monotonic() - waited >= fault_s:
+                faulted = True
+                logger.warning("%s task=%s parent_session=%s minutes=%.0f", PARENT_WAIT_FAULT, entry.get("task_id"),
+                               getattr(home, "session_id", None), (_time.monotonic() - waited) / 60)
+            await asyncio.sleep(1.0)
+    finally:
+        if waited is not None:
+            logger.info("kanban boomerang-wake: parent wait task=%s outcome=%s waited_s=%.0f",
+                        entry.get("task_id"), outcome, _time.monotonic() - waited)
+
+
 async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUSY_WAIT_S) -> tuple:
     """``(parent_agent, inherit_mode)`` per §5.5. A LIVE parent is always a fork (t_8e5ac5a5, owner
     ruling 2026-12-08): idle → the agent itself; mid-turn → a view cut at its last completed
     request (``_busy_fork_parent``); not cuttable yet → queue until it is (never a fold). No live
     agent → summary from the session DB (``no_live_parent``; t_cbd87e59 owns that path). An
-    ``operator:`` home uses the route chat's live session as the parent (t_1637dd3e)."""
+    ``operator:`` home uses the route chat's live session as the parent (t_1637dd3e). Mid-turn, per
+    ``busy_parent_mode``: ``instant`` is the cut above; ``wait`` (t_62570874) waits for the turn to end
+    and forks the idle parent (``_wait_for_turn_end``), never a cut or a fold."""
     home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
                                    entry.get("home_sid") or "", entry.get("route"))
     if home is None:
         raise RuntimeError("home session not live here")
-    deadline = _time.monotonic() + wait_s
-    bound = (f"live parent not forkable after {wait_s:.0f} s (mid-turn with no complete turn, or still "
-             "starting); no fold of a live parent")
-    while True:
-        if _gateway_stopping(runner):
-            raise ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
-        agent, busy = _live_agent(runner, home.session_key)
-        if agent is not None and not busy:
-            return agent, "fork"
+    if busy_parent_mode(entry) == BUSY_WAIT:
+        agent = await _wait_for_turn_end(runner, entry, home)
         if agent is not None:
-            # The bound is hard (t_8e5ac5a5 r2, F54 #5): no cut is started past it, and a cut that
-            # returns past it is discarded; the wake then fails like any other bound (one line to the home).
+            return agent, "fork"
+    else:
+        deadline = _time.monotonic() + wait_s
+        bound = (f"live parent not forkable after {wait_s:.0f} s (mid-turn with no complete turn, or still "
+                 "starting); no fold of a live parent")
+        while True:
+            if _gateway_stopping(runner):
+                raise ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
+            agent, busy = _live_agent(runner, home.session_key)
+            if agent is not None and not busy:
+                return agent, "fork"
+            if agent is not None:
+                # The bound is hard (t_8e5ac5a5 r2, F54 #5): no cut is started past it, and a cut that
+                # returns past it is discarded; the wake then fails like any other bound (one line to the home).
+                if _time.monotonic() >= deadline:
+                    raise RuntimeError(bound)
+                view = await asyncio.to_thread(_busy_fork_parent, agent)
+                if _time.monotonic() >= deadline:
+                    raise RuntimeError(bound)
+                if view is not None:
+                    return view, "fork"
+            elif not busy:
+                break   # no live agent at all
             if _time.monotonic() >= deadline:
+                # A live parent is never folded (t_8e5ac5a5): the dispatch fails, one line to the home.
                 raise RuntimeError(bound)
-            view = await asyncio.to_thread(_busy_fork_parent, agent)
-            if _time.monotonic() >= deadline:
-                raise RuntimeError(bound)
-            if view is not None:
-                return view, "fork"
-        elif not busy:
-            break   # no live agent at all
-        if _time.monotonic() >= deadline:
-            # A live parent is never folded (t_8e5ac5a5): the dispatch fails, one line to the home.
-            raise RuntimeError(bound)
-        await asyncio.sleep(1.0)
+            await asyncio.sleep(1.0)
     # The silent summary fold (t_a6d74b90): no live agent at all (e.g. the first child after a
     # gateway boot). Same line shape as every other fork downgrade so `grep fork_ineligible`
     # explains every summary child.
@@ -3287,7 +3356,10 @@ async def run_entry(runner: Any, entry: dict, state: BoomerangWakeState) -> None
         if home is None:
             raise RuntimeError("home session not live here")
         async with runner._async_profile_scope_for_source(home.origin):
-            await _run_entry_scoped(runner, entry, state)
+            try:
+                await _run_entry_scoped(runner, entry, state)
+            finally:
+                _PARENT_WAIT.discard(entry.get("key"))
     except Exception as exc:
         live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
         if live.get("state") not in (STATE_CANCELLED, STATE_TERMINAL):
@@ -3373,6 +3445,14 @@ class _FallBackGate:
         return not (live and live.get("state") in (STATE_CANCELLED, STATE_TERMINAL))
 
 
+def _waited_budget(key: str, entry: dict) -> dict:
+    """t_62570874: a wake that waited for its parent's turn gets its own MAX_MINUTES from the end of the wait
+    (the reconciler and the restart check count ``max_minutes`` from ``claimed_at``)."""
+    if key not in _PARENT_WAIT:
+        return {}
+    return {"max_minutes": MAX_MINUTES + max(0.0, _time.time() - _claimed_at(entry)) / 60.0}
+
+
 async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState) -> None:
     """The dispatched task: parent → child → verdict executor → one origin line."""
     key = entry["key"]
@@ -3386,6 +3466,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
 
     try:
         parent, mode = await parent_resolver(runner, entry)
+        extra.update(_waited_budget(key, entry))
         route = await asyncio.to_thread(_wake_route, entry, parent, getattr(runner, "_provider_routing", None))
         if route and route.get("unusable"):   # t_54bbaca0: the parent runs it; the home is told why
             extra["wake_model_fallback"] = route.pop("unusable")
@@ -3449,7 +3530,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     if status == "interrupted" and _gateway_stopping(runner):
         # The shutdown cut the child (t_abf5cae7): leave the claim OPEN so the next boot's
         # reconcile takes _restart_redispatch_or_lost (one retry, one INFO line), as for a kill.
-        await asyncio.to_thread(state.update_claim, key, interrupted_by_shutdown=True)
+        await asyncio.to_thread(state.update_claim, key, interrupted_by_shutdown=True, **_waited_budget(key, live))
         logger.info("kanban boomerang-wake: %s child interrupted by gateway shutdown; claim left open for "
                     "the next boot delegation=%s", live["task_id"], live.get("delegation_id"))
         return
@@ -3840,8 +3921,8 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
                         entry.get("task_id"), key, successor)
             continue
         if _alive(key):
-            if st == STATE_CANCELLED:
-                continue   # a cancel is already in flight
+            if st == STATE_CANCELLED or (st == STATE_CLAIMED and key in _PARENT_WAIT):
+                continue   # a cancel is already in flight, or the wake still waits for its parent's turn to end
             budget = float(entry.get("max_minutes") or MAX_MINUTES) * 60
             if now - float(entry.get("claimed_at") or now) <= budget:
                 continue

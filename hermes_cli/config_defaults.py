@@ -2550,6 +2550,14 @@ DEFAULT_CONFIG = {
         # forks a child for the attended read (why-waits comment or surface);
         # false = the owner-wake delivers it as a plain turn (t_1e0ffee4).
         "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True},
+        # A boomerang wake whose live parent is mid-turn (t_62570874): "wait" = wait for
+        # the turn to end, then fork the idle parent (one boomerang.parent_wait_fault
+        # line at 45 min, never a failure); "instant" = fork at the parent's last
+        # finished answer at once (hermes-agent#793/#816). Any other value = "wait".
+        # Per wake row (gateway/kanban_wake_disposition.py _TABLE):
+        # boomerang_busy_parent_rows: {<row>: "wait"|"instant"}.
+        "boomerang_busy_parent": "wait",
+        "boomerang_busy_parent_rows": {},
         # "platform:chat_id" (e.g. "discord:1480525090331561984"). When set,
         # the notifier posts done / ready-for-review / blocked lines there
         # instead of the subscriber's chat; the wake still goes to the

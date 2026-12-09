@@ -2507,11 +2507,12 @@ class _Runner:
         self.session_store = None
 
 
-def _resolve(monkeypatch, runner, *, mode="fork", wait_s=0.0):
+def _resolve(monkeypatch, runner, *, mode="fork", wait_s=0.0, busy_mode="instant", **entry):
     home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: busy_mode)
     monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
     monkeypatch.setattr(ah, "_db_parent", lambda *_a, **_k: "db-parent")
-    return asyncio.run(ah.resolve_parent(runner, {"home_sid": home.session_id, "mode": mode}, wait_s=wait_s))
+    return asyncio.run(ah.resolve_parent(runner, {"home_sid": home.session_id, "mode": mode, **entry}, wait_s=wait_s))
 
 
 _DONE_TURN = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
@@ -2563,8 +2564,86 @@ def test_busy_cut_returning_past_the_bound_is_discarded(monkeypatch):
         _resolve(monkeypatch, _Runner(running={"k1": _busy(_DONE_TURN + _IN_FLIGHT)}), wait_s=0.025)
 
 
+def _clocked(monkeypatch, runner, parent, *, end_at_s):
+    """t_62570874: simulated time; the parent's turn ends ``end_at_s`` seconds into the wait."""
+    clock = {"t": 0.0}
+    monkeypatch.setattr(ah, "_time", SimpleNamespace(monotonic=lambda: clock["t"], time=time.time))
+
+    async def sleep(_s):
+        clock["t"] += 60.0
+        if end_at_s is not None and clock["t"] >= end_at_s:   # the turn ends: the agent goes back to the cache
+            parent._session_messages.append({"role": "tool", "tool_call_id": "c1", "content": "done"})
+            parent._session_messages.append({"role": "assistant", "content": "final"})
+            runner._running_agents.clear()
+            runner._agent_cache["k1"] = (parent, 0)
+
+    monkeypatch.setattr(ah.asyncio, "sleep", sleep)
+    return clock
+
+
+def test_busy_parent_waits_50_minutes_then_forks_the_whole_idle_parent(monkeypatch, caplog):
+    """t_62570874: a mid-turn parent is never cut: the wake waits for the turn to end and forks the idle
+    agent itself (whole history). 50 simulated minutes: exactly one fault line, at 45, warning level."""
+    monkeypatch.setattr(ah, "_PARENT_WAIT", set())
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    runner = _Runner(running={"k1": parent})
+    _clocked(monkeypatch, runner, parent, end_at_s=50 * 60)
+    with caplog.at_level("INFO", logger=ah.logger.name):
+        out = _resolve(monkeypatch, runner, busy_mode="wait", task_id="t_x", key="k|t_x|1")
+    assert out == (parent, "fork") and out[0]._session_messages[-1] == {"role": "assistant", "content": "final"}
+    faults = [r for r in caplog.records if ah.PARENT_WAIT_FAULT in r.getMessage()]
+    assert [r.levelname for r in faults] == ["WARNING"]
+    assert faults[0].getMessage() == f"{ah.PARENT_WAIT_FAULT} task=t_x parent_session=20261020_000000_parent minutes=45"
+    waits = [r.getMessage() for r in caplog.records if "parent wait task=" in r.getMessage()]
+    assert waits == ["kanban boomerang-wake: parent wait task=t_x outcome=waited-then-idle waited_s=3000"]
+    assert ah._PARENT_WAIT == {"k|t_x|1"}   # run_entry clears it once the child has run
+
+
+def test_parent_gone_during_the_wait_takes_mains_no_live_parent_path(monkeypatch, caplog):
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    runner = _Runner(running={"k1": parent})
+    _clocked(monkeypatch, runner, parent, end_at_s=120)
+    runner._agent_cache = _NoCache()
+    with caplog.at_level("INFO", logger=ah.logger.name):
+        assert _resolve(monkeypatch, runner, busy_mode="wait", task_id="t_y") == ("db-parent", "summary")
+    assert "parent wait task=t_y outcome=parent-gone waited_s=120" in caplog.text
+
+
+class _NoCache(dict):
+    """An agent cache that drops what is put in it: the session ended while the wake waited."""
+
+    def __setitem__(self, _k, _v):
+        return None
+
+
+@pytest.mark.parametrize("value", ["sometimes", 3, None, ["wait"]])
+def test_unknown_busy_parent_mode_is_the_default_logged_once(monkeypatch, caplog, value):
+    import hermes_cli.config as cfg
+
+    monkeypatch.setattr(ah, "_BUSY_MODE_WARNED", set())
+    monkeypatch.setattr(cfg, "load_config_readonly", lambda: {"kanban": {"boomerang_busy_parent": value}})
+    with caplog.at_level("WARNING", logger=ah.logger.name):
+        assert [ah.busy_parent_mode({"row": "completed"}) for _ in range(3)] == [ah.BUSY_WAIT] * 3
+    assert caplog.text.count("busy-parent mode") == 1
+
+
+@pytest.mark.parametrize("kanban,row,want", [
+    ({}, "completed", "wait"),
+    ({"boomerang_busy_parent": "instant"}, "completed", "instant"),
+    ({"boomerang_busy_parent_rows": {"review_deadman": "instant"}}, "review_deadman", "instant"),
+    ({"boomerang_busy_parent_rows": {"review_deadman": "instant"}}, "completed", "wait"),
+    ({"boomerang_busy_parent": "instant", "boomerang_busy_parent_rows": {"completed": "wait"}}, "completed", "wait"),
+])
+def test_busy_parent_mode_key_and_row_override(monkeypatch, kanban, row, want):
+    import hermes_cli.config as cfg
+
+    monkeypatch.setattr(cfg, "load_config_readonly", lambda: {"kanban": kanban})
+    assert ah.busy_parent_mode({"row": row}) == want
+
+
+@pytest.mark.parametrize("busy_mode", ["instant", "wait"])
 @pytest.mark.parametrize("how", ["draining", "shutdown_event"])
-def test_parent_wait_stops_on_gateway_shutdown(monkeypatch, how):
+def test_parent_wait_stops_on_gateway_shutdown(monkeypatch, how, busy_mode):
     """F54 #5 probe: a wake waiting for an uncuttable parent stops when the gateway starts shutting down
     (RED at 25f3aa9db867: it polled until the bound)."""
     runner = _Runner(running={"k1": _busy(list(_IN_FLIGHT))})
@@ -2580,7 +2659,7 @@ def test_parent_wait_stops_on_gateway_shutdown(monkeypatch, how):
 
     monkeypatch.setattr(ah.asyncio, "sleep", sleep)
     with pytest.raises(ah.ParentWaitStopped):
-        _resolve(monkeypatch, runner, wait_s=300.0)
+        _resolve(monkeypatch, runner, wait_s=300.0, busy_mode=busy_mode)
     assert len(polls) == 2
 
 
@@ -2625,6 +2704,95 @@ def test_uncuttable_busy_parent_queues_until_idle_then_forks(monkeypatch):
 
 async def _noop():
     return None
+
+
+def _live_runner(env, agent, *, busy):
+    runner, skey = env["runner"], env["group"].session_key
+    runner._running_agents = {skey: agent} if busy else {}
+    runner._agent_cache = {} if busy else {skey: (agent, 0)}
+    runner._agent_cache_lock = None
+    return runner, skey
+
+
+def test_waiting_claim_is_left_alone_by_the_reconciler_then_bounded_from_the_end_of_the_wait(env):
+    """t_62570874: a claim waiting on a mid-turn parent is never cancelled, however long the wait (here 3 h
+    past its claim); no child starts before the turn ends; then ONE child forks the idle parent and its own
+    MAX_MINUTES runs from the end of the wait."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    key, st = entry["key"], ah.BoomerangWakeState()
+    entry = st.update_claim(key, claimed_at=time.time() - 3 * 3600)
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    runner, skey = _live_runner(env, parent, busy=True)
+    mp = env["monkeypatch"]
+    mp.setattr(ah, "_PARENT_WAIT", set())
+    mp.setattr(ah, "busy_parent_mode", lambda _e: ah.BUSY_WAIT)
+    mp.setattr(ah, "_alive", _REAL_ALIVE)
+    children, release = [], threading.Event()
+
+    def child(p, goal, mode):
+        children.append((p, mode, dict(runner._running_agents)))
+        release.wait(10)
+        return "completed", _verdict(entry, "complete", summary="late")
+
+    mp.setattr(ah, "run_child", child)
+    mp.setattr(ah, "cancel_child", lambda e: release.set() or True)
+    real_sleep = asyncio.sleep
+
+    async def fast(_s):
+        await real_sleep(0.01)
+
+    mp.setattr(ah.asyncio, "sleep", fast)
+
+    async def scenario():
+        ah._INFLIGHT[key] = asyncio.ensure_future(_REAL_RUN_ENTRY(runner, entry, st))
+        await real_sleep(0.2)
+        assert key in ah._PARENT_WAIT and children == []
+        assert await ah.reconcile(runner) == 0
+        assert st.get_claim(key)["state"] == ah.STATE_CLAIMED
+        runner._running_agents.clear()
+        runner._agent_cache[skey] = (parent, 0)   # the turn ends
+        for _ in range(200):
+            if children:
+                break
+            await real_sleep(0.02)
+        claim = st.get_claim(key)
+        assert claim["state"] == ah.STATE_RUNNING and claim["max_minutes"] > ah.MAX_MINUTES + 179
+        assert await ah.reconcile(runner) == 0   # inside its own MAX_MINUTES
+        assert await ah.reconcile(runner, now=time.time() + 50 * 60, cancel_wait_s=5) == 1   # bounded after
+        await ah._INFLIGHT[key + "#cancel"]
+        await ah._INFLIGHT[key]
+
+    asyncio.run(scenario())
+    assert len(children) == 1 and children[0] == (parent, "fork", {})
+    assert ah._PARENT_WAIT == set()
+
+
+def test_idle_parent_wake_is_mains_path(env, caplog):
+    """t_62570874 item 5: an idle parent forks at once: one child, the agent itself, no wait line, no budget
+    change on the claim (the frame is pinned in tests/tools/test_boomerang_busy_parent_fork.py)."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    parent = _busy(list(_DONE_TURN))
+    runner, _ = _live_runner(env, parent, busy=False)
+    env["monkeypatch"].setattr(ah, "busy_parent_mode", lambda _e: ah.BUSY_WAIT)
+    children = []
+    env["monkeypatch"].setattr(ah, "run_child", lambda p, goal, mode: children.append((p, mode)) or (
+        "completed", _verdict(entry, "complete")))
+    writes, real_update = [], ah.BoomerangWakeState.update_claim
+
+    def update(self, key, **kw):
+        writes.append(sorted(kw))
+        return real_update(self, key, **kw)
+
+    env["monkeypatch"].setattr(ah.BoomerangWakeState, "update_claim", update)
+    with caplog.at_level("INFO", logger=ah.logger.name):
+        asyncio.run(_REAL_RUN_ENTRY(runner, entry, ah.BoomerangWakeState()))
+    assert children == [(parent, "fork")]
+    assert writes and not any("max_minutes" in w for w in writes)
+    assert "parent wait" not in caplog.text and ah.PARENT_WAIT_FAULT not in caplog.text
 
 
 def test_live_parent_is_a_fork_whatever_the_entry_mode(monkeypatch):
