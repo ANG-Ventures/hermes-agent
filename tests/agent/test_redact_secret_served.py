@@ -1,0 +1,150 @@
+"""t_14d686fc: values scripts/op-cached-read served this session are masked by exact match.
+
+The contract (hermes-home t_07e0f878): op-cached-read appends {"cache_file", "class", "ts"} to
+<fleet root>/state/secret-served/<session>.jsonl; the value is in <fleet root>/secrets/op-cache/<cache_file>.
+"""
+
+import json
+import logging
+import os
+import time
+
+import pytest
+
+from agent.redact import redact_sensitive_text, redact_terminal_output
+
+SID = "20261209_150000_abcdef"
+CODES = ["k7Qp2xRa", "m3Vt9LzB", "p8Wn4HcD", "r2Ys6JfE", "t5Xu1KgF", "w9Zb3MhG"]
+
+
+def _ss():
+    from agent import secret_served
+    return secret_served
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch):
+    root = tmp_path / "fleet"
+    (root / "state" / "secret-served").mkdir(parents=True)
+    (root / "secrets" / "op-cache").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "worker"))
+    (root / "profiles" / "worker").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_SESSION_ID", SID)
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+    monkeypatch.delenv("OP_CACHE_DIR", raising=False)
+    try:
+        _ss().clear_served_values()
+    except ImportError:
+        pass
+    yield root
+    try:
+        _ss().clear_served_values()
+    except ImportError:
+        pass
+
+
+def _record(root, name, value):
+    p = root / "secrets" / "op-cache" / name
+    p.write_text(json.dumps({"ref": "op://v/i/f", "value": value, "fetched_at": time.time()}))
+    os.chmod(p, 0o600)
+
+
+_TICK = [0]
+
+
+def _serve(root, name, cls="recovery"):
+    p = root / "state" / "secret-served" / f"{SID}.jsonl"
+    with open(p, "a") as f:
+        f.write(json.dumps({"cache_file": name, "class": cls, "ts": int(time.time())}) + "\n")
+    os.chmod(p, 0o600)
+    # Force a visible mtime change even on coarse-mtime filesystems.
+    _TICK[0] += 1
+    st = os.stat(p)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + _TICK[0] * 1_000_000_000))
+
+
+def test_backup_code_block_masked_code_by_code(fleet):
+    _record(fleet, "aaa.json", "\n".join(CODES))
+    _serve(fleet, "aaa.json")
+    out = redact_terminal_output(f"Your codes: blah {CODES[3]} and more text after it\n", "cat notes.txt")
+    assert CODES[3] not in out
+    assert "Your codes: blah" in out and "more text after it" in out
+    out2 = redact_sensitive_text(json.dumps({"stdout": " ".join(CODES)}))
+    assert not any(c in out2 for c in CODES)
+
+
+def test_printable_class_not_registered(fleet):
+    _record(fleet, "user.json", "ace.gierczyk")
+    _serve(fleet, "user.json", cls="printable")
+    assert redact_sensitive_text("login as ace.gierczyk now") == "login as ace.gierczyk now"
+
+
+def test_short_value_not_registered(fleet):
+    _record(fleet, "pin.json", "48213")
+    _serve(fleet, "pin.json", cls="pin")
+    _record(fleet, "ans.json", "abc 12345 qwertyu")  # tokens under 6 chars are never registered alone
+    _serve(fleet, "ans.json")
+    out = redact_sensitive_text("pin 48213 abc then 12345 then qwertyu")
+    assert out.startswith("pin 48213 abc then 12345 then ")
+    assert "qwertyu" not in out
+
+
+def test_list_gains_a_line_mid_session(fleet):
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    assert "Mothers-Maiden" in redact_sensitive_text("x Mothers-Maiden y")  # not served yet
+    _record(fleet, "two.json", "Mothers-Maiden")
+    _serve(fleet, "two.json")
+    out = redact_sensitive_text("x Mothers-Maiden y FirstSecret-1")
+    assert "Mothers-Maiden" not in out and "FirstSecret-1" not in out
+
+
+def test_off_switch_registers_nothing(fleet):
+    _record(fleet, "aaa.json", "\n".join(CODES))
+    _serve(fleet, "aaa.json")
+    (fleet / "state" / "secret-guard-off").write_text("")
+    assert redact_sensitive_text(f"code {CODES[0]}") == f"code {CODES[0]}"
+    assert _ss().served_values() == ()
+
+
+def test_missing_or_unreadable_list_and_record(fleet, caplog):
+    ss = _ss()
+    before = dict(ss.WARNINGS)
+    # no list at all
+    assert redact_sensitive_text("plain tool output 12345678") == "plain tool output 12345678"
+    assert ss.WARNINGS.get("list_missing", 0) == before.get("list_missing", 0) + 1
+    # list names a record that does not exist, and one that is not JSON
+    _serve(fleet, "gone.json")
+    (fleet / "secrets" / "op-cache" / "bad.json").write_text("{not json")
+    _serve(fleet, "bad.json")
+    with caplog.at_level(logging.WARNING, logger="agent.secret_served"):
+        assert redact_sensitive_text("still returns") == "still returns"
+    assert ss.WARNINGS.get("record_unreadable", 0) >= before.get("record_unreadable", 0) + 2
+    # unreadable list (a directory where the file should be)
+    ss.clear_served_values()
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    p.unlink()
+    p.mkdir()
+    assert redact_sensitive_text("still returns") == "still returns"
+    assert ss.WARNINGS.get("list_unreadable", 0) >= before.get("list_unreadable", 0) + 1
+
+
+def test_logs_never_carry_a_value(fleet, caplog):
+    _record(fleet, "aaa.json", "\n".join(CODES))
+    _serve(fleet, "aaa.json")
+    _serve(fleet, "missing.json")
+    with caplog.at_level(logging.DEBUG, logger="agent.secret_served"):
+        redact_sensitive_text("anything")
+    text = caplog.text
+    assert not any(c in text for c in CODES)
+    assert not any(c[:3] in text for c in CODES)
+
+
+def test_session_key_named_list(fleet, monkeypatch):
+    # op-cached-read prefers HERMES_SESSION_KEY and replaces non [\w.-] chars with "_".
+    monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:discord:123")
+    _record(fleet, "k.json", "KeyNamedSecret")
+    p = fleet / "state" / "secret-served" / "agent_main_discord_123.jsonl"
+    p.write_text(json.dumps({"cache_file": "k.json", "class": "recovery", "ts": 1}) + "\n")
+    assert "KeyNamedSecret" not in redact_sensitive_text("v KeyNamedSecret")

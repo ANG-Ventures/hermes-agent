@@ -110,7 +110,9 @@ def redact_registered_vault_values(text: str) -> str:
     for value in values:
         if value in text:
             text = text.replace(value, "«redacted-vault-secret»")
-    return text
+    # Values scripts/op-cached-read served this session (t_14d686fc): same exact-match boundary.
+    from agent.secret_served import redact_served_values
+    return redact_served_values(text)
 
 
 def registered_redaction_max_len() -> int:
@@ -118,11 +120,12 @@ def registered_redaction_max_len() -> int:
 
     LCM masks a region around a cut instead of a whole row and widens the region's margin to this (t_f1a0f66e).
     """
+    from agent.secret_served import served_max_len
     with _VAULT_REDACTION_LOCK:
         scope = _vault_scope()
         lengths = [len(v) for v in (_VAULT_REDACTION_VALUES.get(scope) or ())]
         lengths += [len(v) for v in (_CREDENTIAL_REDACTION_VALUES.get(scope) or {}).values()]
-    return max(lengths, default=0)
+    return max([*lengths, served_max_len()])
 
 # Sensitive query-string param names (case-insensitive): opaque tokens / OAuth
 # codes / pre-signed signatures with no vendor prefix.
