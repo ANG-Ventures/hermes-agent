@@ -16,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -4250,6 +4251,33 @@ def _push_target(repo):
     return None, None
 
 
+def _url_git(repo, url, verb, *args, **kwargs):
+    """``git <verb> <url> ...`` with the URL in the environment, never in argv: a push URL can embed a
+    token, and argv is readable by every local user (Prism 4a6b4c68639b). The alias is fresh per call:
+    git merges ``--config-env`` with any ``remote.<alias>.*`` already in the repo config, so a fixed
+    name could pick up a configured ``pushurl``/``url`` and push elsewhere (Prism 5845609f8e2a)."""
+    alias = f"kanban-survivor-push-{secrets.token_hex(8)}"
+    env = dict(os.environ, KANBAN_PUSH_URL=url)
+    auth = []
+    parts = urlsplit(url)
+    if parts.scheme in ("http", "https") and "@" in parts.netloc:
+        # git hands the resolved URL to ``git-remote-http(s)`` as argv (Prism 5845609f8e2a r2): give git
+        # the URL without userinfo and the credential through a helper that reads it from the env.
+        # Both the helper and the reset of inherited helpers are scoped to the original scheme://host,
+        # so a ``url.*.insteadOf`` that rewrites the stripped URL to another host never gets the
+        # token (Prism 5dc9df23effa).
+        user, _, password = parts.netloc.rpartition("@")[0].partition(":")
+        host = parts.netloc.rpartition("@")[2]
+        scope = f"credential.{parts.scheme}://{host}.helper"
+        env.update(KANBAN_PUSH_URL=parts._replace(netloc=host).geturl(),
+                   KANBAN_PUSH_USER=unquote(user), KANBAN_PUSH_PASS=unquote(password))
+        auth = ["-c", f"{scope}=",
+                "-c", f"{scope}=!f() {{ test \"$1\" = get || return 0; printf 'username=%s\\n"
+                      "password=%s\\n' \"$KANBAN_PUSH_USER\" \"$KANBAN_PUSH_PASS\"; }; f"]
+    return _git(repo, *auth, f"--config-env=remote.{alias}.url=KANBAN_PUSH_URL",
+                verb, *args[:-1], alias, args[-1], env=env, **kwargs)
+
+
 def _worktree_commit(repo, task_id):
     """A commit of the whole working tree (tracked + untracked, not ignored) on HEAD."""
     with tempfile.TemporaryDirectory(prefix="kanban-push-index-") as tmp:
@@ -4293,11 +4321,11 @@ def _push_oversize(repo, key, task_id, workspace):
     branch = _oversize_branch(task_id, key)
     try:
         sha = _worktree_commit(repo, task_id)
-        pushed = _git(repo, "push", "--force", "--no-verify", url, f"{sha}:refs/heads/{branch}",
-                      check=False, timeout=_PUSH_TIMEOUT)
+        pushed = _url_git(repo, url, "push", "--force", "--no-verify", f"{sha}:refs/heads/{branch}",
+                          check=False, timeout=_PUSH_TIMEOUT)
         if pushed.returncode:
             return None, f"git push rc={pushed.returncode}"
-        seen = _git(repo, "ls-remote", url, f"refs/heads/{branch}", check=False, timeout=_PUSH_TIMEOUT)
+        seen = _url_git(repo, url, "ls-remote", f"refs/heads/{branch}", check=False, timeout=_PUSH_TIMEOUT)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return None, _ext.redact(str(exc))[:200]
     if seen.returncode or seen.stdout.decode().split()[:1] != [sha]:
@@ -4330,8 +4358,8 @@ def push_unpushed_survivor(conn, task_id, workspace):
                     results.append({"repository": key, "error": "no push remote configured"})
                     continue
                 sha = _worktree_commit(repo, task_id)
-                _git(repo, "push", "--force", "--no-verify", url, f"{sha}:refs/heads/{branch}",
-                     timeout=_PUSH_TIMEOUT)
+                _url_git(repo, url, "push", "--force", "--no-verify", f"{sha}:refs/heads/{branch}",
+                         timeout=_PUSH_TIMEOUT)
                 results.append({"repository": key, "remote": name, "url": _ext.redact(url),
                                 "branch": branch, "sha": sha})
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
