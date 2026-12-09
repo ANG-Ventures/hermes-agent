@@ -2973,7 +2973,8 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     from tools.delegate_tool_fork import _parent_history, fork_prefix_messages
 
     try:
-        prefix = fork_prefix_messages(list(_parent_history(live_parent) or []))
+        captured = list(_parent_history(live_parent) or [])
+        prefix = fork_prefix_messages(captured)
         if not prefix:
             return None
         frozen = copy.deepcopy(prefix)
@@ -2983,6 +2984,9 @@ def _busy_fork_parent(live_parent: Any) -> Any:
         # (snapshot_parent's timeout): one more reason to wait; resolve_parent polls again.
         return None
     view._session_messages = frozen   # never the live list: the parent keeps appending to it
+    # t_b32a173f: the frame says a turn is hidden only when rows were actually cut. In the turn tail
+    # the final answer is already the last row while the slot is still held: nothing is hidden.
+    view._fork_turn_in_flight = len(prefix) < len(captured)
     return view
 
 
