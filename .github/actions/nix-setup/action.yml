@@ -11,7 +11,7 @@ runs:
   using: composite
   steps:
     - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-    - uses: cachix/cachix-action@1eb2ef646ac0255473d23a5907ad7b04ce94065c # v17
+    - uses: cachix/cachix-action@db925c3132f7fabf33e4c53b1da69595cfb2405a # v17
       with:
         name: hermes-agent
         authToken: ${{ inputs.cachix-auth-token }}
