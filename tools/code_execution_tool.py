@@ -792,9 +792,12 @@ def _sandbox_tools_for(enabled_tools: Optional[List[str]]) -> frozenset:
 
 def dispatch_enabled_tools(agent: Any) -> Optional[List[str]]:
     """``enabled_tools`` for a registry dispatch from *agent*. Built from ``executable_tool_names``
-    so a fork's denied name never enters the helper grant (t_91e37407 r3)."""
+    so a fork's denied name never enters the helper grant (t_91e37407 r3). A fork child (overlay
+    applied) gets its list even when empty, never None: an empty grant is nothing (t_99efff1b r1)."""
     from agent.turn_tool_validation import executable_tool_names
     allowed = executable_tool_names(agent)
+    if getattr(agent, "_inherit_mode", None) == "fork":
+        return [n for n in (agent.valid_tool_names or ()) if n in (allowed or ())]
     return [n for n in agent.valid_tool_names if n in allowed] if allowed else None
 
 

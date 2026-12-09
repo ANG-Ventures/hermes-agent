@@ -434,6 +434,23 @@ def test_helper_grant_never_carries_a_denied_name_after_the_raw_set_is_widened()
     assert "is not available in execute_code" in _refusal("write_file", grant, [0], 50)
 
 
+def test_overlaid_fork_with_an_empty_own_set_gets_an_empty_grant_not_none():
+    """r1 (Prism P2 ab3a732c805b): a fork child whose executable set is empty hands [] (nothing),
+    never None (everything), to the sandbox grant. An ordinary agent with no names is unchanged."""
+    from tools.code_execution_tool import _sandbox_tools_for, dispatch_enabled_tools
+    child = SimpleNamespace(tools=[], valid_tool_names=set())
+    parent = SimpleNamespace(tools=[_schema("execute_code"), _schema("write_file")],
+                             _cached_system_prompt="sys", _session_messages=[], session_id="p")
+    assert dispatch_enabled_tools(child) is None                 # ordinary agent: as on main
+    with patch.object(fork, "_parent_history", return_value=[]), \
+            patch.object(fork, "fork_prefix_messages", return_value=[]):
+        undo = fork.apply_fork_overlay(child, parent)
+        assert dispatch_enabled_tools(child) == []
+        assert _sandbox_tools_for(dispatch_enabled_tools(child)) == frozenset()
+        fork.revert_fork_overlay(child, undo)
+    assert dispatch_enabled_tools(child) is None                 # reverted: ordinary again
+
+
 def test_overlay_and_revert_leave_the_dispatch_grant_the_childs_own():
     child = SimpleNamespace(tools=[_schema("execute_code")], valid_tool_names={"execute_code"})
     parent = SimpleNamespace(tools=[_schema("execute_code"), _schema("read_file")],
