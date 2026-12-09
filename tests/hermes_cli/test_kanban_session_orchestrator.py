@@ -272,7 +272,9 @@ def test_tool_unresolved_session_id_is_not_explicit(kanban_home, monkeypatch):
                         lambda v: None if v == "20261208_000000_ghost" else (v or None))
     res = json.loads(kt._handle_create({"board": "default", "title": "t", "assignee": "peer",
                                         "session_id": "20261208_000000_ghost"}))
-    assert f"this session has an orchestrator ({ORCH_SID})" in json.dumps(res), res
+    # t_043d310e item 4: the unresolvable home is named as exactly that.
+    assert res["error"] == ("kanban_create: home 20261208_000000_ghost is not a session of this "
+                            "profile: create it from the CLI with --session 20261208_000000_ghost"), res
     assert _count() == 0
 
 
@@ -331,3 +333,63 @@ def test_verb_set_never_removes_another_setting_named_like_its_temp_file(kanban_
     assert kb.session_orchestrator(other) == ORCH_SID
     assert kb.session_orchestrator(CALLER_SID) == ORCH_SID
     assert sorted(p.name for p in kb.session_orchestrator_dir().iterdir()) == sorted([other, CALLER_SID])
+
+
+# --- t_7d0e9a8e (safe half of hermes-agent#800, card t_043d310e) -----------
+
+def test_tool_refusal_names_the_session_id_parameter(kanban_home, monkeypatch):
+    _set()
+    res = _tool(monkeypatch)
+    assert (f"pass session_id={ORCH_SID}, or session_id={CALLER_SID} to keep it here"
+            in res["error"]), res
+    assert "--session" not in res["error"], res
+
+
+def _slash(rest: str, *, chat_admin) -> str:
+    return kc.run_slash(rest, session_id=CALLER_SID, chat_admin=chat_admin)
+
+
+def test_non_admin_chat_may_not_set_or_clear_another_sessions_setting(kanban_home):
+    other = "20261208_000000_other"
+    for verb in (f"set {ORCH_SID}", "clear"):
+        out = _slash(f"session-orchestrator {verb} --session {other}", chat_admin=False)
+        assert "refused" in out and "Nothing was changed" in out, out
+    assert kb.session_orchestrator(other) is None
+    # Its own session (by --session or by default) is allowed from the same chat.
+    out = _slash(f"session-orchestrator set {ORCH_SID} --session {CALLER_SID}", chat_admin=False)
+    assert kb.session_orchestrator(CALLER_SID) == ORCH_SID, out
+    out = _slash("session-orchestrator clear", chat_admin=False)
+    assert kb.session_orchestrator(CALLER_SID) is None, out
+    # An admin chat may still name another session.
+    out = _slash(f"session-orchestrator set {ORCH_SID} --session {other}", chat_admin=True)
+    assert kb.session_orchestrator(other) == ORCH_SID, out
+
+
+def test_refused_non_admin_clear_leaves_a_seeded_setting_intact(kanban_home):
+    # Prism P2 1f054bf153f6: a refused clear must not remove an existing setting.
+    other = "20261208_000000_other"
+    _set(other, ORCH_SID)
+    out = _slash(f"session-orchestrator clear --session {other}", chat_admin=False)
+    assert "refused" in out and "Nothing was changed" in out, out
+    assert kb.session_orchestrator(other) == ORCH_SID
+    out = _slash(f"session-orchestrator set {CALLER_SID} --session {other}", chat_admin=False)
+    assert "refused" in out, out
+    assert kb.session_orchestrator(other) == ORCH_SID
+
+
+def test_set_refuses_a_target_in_the_same_lineage(kanban_home, capsys, monkeypatch):
+    a, b = "20261208_000000_aaaa", "20261208_000001_bbbb"
+    monkeypatch.setattr(kb, "home_ids", lambda sid, **kw: frozenset({a, b}) if sid in (a, b)
+                        else frozenset({sid}))
+    rc, out = _cli(f"session-orchestrator set {b} --session {a}", capsys)
+    assert rc == 2, out
+    assert not (kb.session_orchestrator_dir() / a).exists()
+
+
+def test_reader_skips_an_invalid_file_and_keeps_looking_through_the_lineage(kanban_home, monkeypatch):
+    a, b = "20261208_000000_aaaa", "20261208_000001_bbbb"
+    monkeypatch.setattr(kb, "home_ids", lambda sid, **kw: frozenset({a, b}) if sid in (a, b)
+                        else frozenset({sid}))
+    _set(a, "two tokens")
+    _set(b, ORCH_SID)
+    assert kb.session_orchestrator(a) == ORCH_SID
