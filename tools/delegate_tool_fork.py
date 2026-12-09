@@ -126,6 +126,29 @@ def _parent_history(parent: Any) -> Any:
     return getattr(parent, "conversation_history", None) if history is None else history
 
 
+def fork_history(parent: Any) -> Optional[List[Dict[str, Any]]]:
+    """The message prefix a fork child replays: the parent's last COMPLETED request.
+
+    Mid-turn (a ``delegate_task`` issued from the parent's own tool call) the parent's last
+    completed request carries the in-flight turn: its user row and every tool round already
+    answered. That request is what the parent's cache holds, so the fork replays it and its
+    first call reads it (owner ruling 2026-12-08: a child of a live parent is a real fork from
+    the last completed request, never a fold). Between turns the last request stops BEFORE the
+    final answer, which the child needs: there the transcript through that answer is used, as
+    before. The request snapshot is used only when it belongs to the parent's current session and
+    extends that transcript row for row."""
+    prefix = fork_prefix_messages(_parent_history(parent))
+    snap = getattr(parent, "_fork_last_request_messages", None)
+    if not (isinstance(snap, tuple) and len(snap) == 2 and snap[0] == getattr(parent, "session_id", None)):
+        return prefix
+    last = snap[1]
+    if not isinstance(last, list) or not last:
+        return prefix
+    if prefix is not None and (len(last) <= len(prefix) or last[: len(prefix)] != prefix):
+        return prefix
+    return list(last)
+
+
 def fork_eligible(
     parent: Any, rt: Dict[str, Any], delegation_cfg: Any, *, now: Optional[float] = None,
 ) -> Tuple[bool, str]:
@@ -157,7 +180,7 @@ def fork_eligible(
     now = time.time() if now is None else now
     if not isinstance(served_at, (int, float)) or now - served_at >= ttl_s - _WARM_MARGIN_S:
         return False, "warm"
-    prefix = fork_prefix_messages(_parent_history(parent))
+    prefix = fork_history(parent)
     if not prefix or _has_orphan_tool_calls(prefix):
         return False, "turn_complete"
     if not isinstance(getattr(parent, "_cached_system_prompt", None), str):
@@ -237,7 +260,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     child._tool_snapshot_generation = _FROZEN_TOOL_SNAPSHOT_GENERATION
     # Runs as conversation_history through the live send path (canonicalize_replay_history ->
     # ... -> build_prompt_cache_plan), the same chain the parent's request took (P0.3).
-    child._fork_history = copy.deepcopy(fork_prefix_messages(_parent_history(parent)))
+    child._fork_history = copy.deepcopy(fork_history(parent))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
     child._inherit_mode = "fork"
     return undo
@@ -288,7 +311,15 @@ def fork_run_inputs(child: Any, goal: Any) -> Tuple[Any, Optional[List[Dict[str,
     if not isinstance(history, list) or not isinstance(goal, str):
         return goal, None
     frame = build_fork_frame(goal, getattr(child, "_fork_parent_session_id", None), getattr(child, "_delegation_id", None))
-    return frame, copy.deepcopy(history)
+    history = copy.deepcopy(history)
+    last = history[-1] if history else None
+    if isinstance(last, dict) and last.get("role") == "user" and isinstance(last.get("content"), str):
+        # A fork taken in the parent's first tool round ends on the parent's own user row. The
+        # pre-call repair joins two plain-text user rows into one string, which rewrites that
+        # row's cached bytes; as a text-block list it is left alone, and the wire puts the frame
+        # in a block of its own after the row's unchanged block (block-level prefix kept).
+        last["content"] = [{"type": "text", "text": last["content"]}]
+    return frame, history
 
 
 def _tool_call_ids(msg: Any) -> List[str]:

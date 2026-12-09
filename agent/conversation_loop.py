@@ -2242,6 +2242,10 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             _rc = _run_phase(check_api_response, agent, s)
             if _route_call is not None and _route.call_succeeded(s, _rc.action):
                 _route_call = _route.commit_call_safely(agent, s, _route_call)
+            if _route.call_succeeded(s, _rc.action):
+                # The last COMPLETED request's conversation: a fork taken mid-turn starts from it
+                # (delegate_tool_fork.fork_history), so its prefix is the one the parent just cached.
+                agent._fork_last_request_messages = (getattr(agent, "session_id", None), list(s.messages))
             if _rc.action == "return":
                 return _rc.result
             if _rc.action == "break":
