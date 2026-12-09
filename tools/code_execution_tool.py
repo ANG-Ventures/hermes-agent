@@ -785,8 +785,26 @@ def _finish_remote_kernel_result(kernel_result: Dict[str, Any], *,
 
 
 def _sandbox_tools_for(enabled_tools: Optional[List[str]]) -> frozenset:
-    """Enabled ∩ SANDBOX_ALLOWED_TOOLS, or every sandbox tool when the intersection is empty."""
-    return frozenset(SANDBOX_ALLOWED_TOOLS & set(enabled_tools or ())) or SANDBOX_ALLOWED_TOOLS
+    """Enabled ∩ SANDBOX_ALLOWED_TOOLS, or every sandbox tool when the intersection is empty.
+    With ``EXPLICIT_SANDBOX_GRANT`` in *enabled_tools* (fork dispatch) an empty grant stays empty."""
+    granted = frozenset(SANDBOX_ALLOWED_TOOLS & set(enabled_tools or ()))
+    if enabled_tools and EXPLICIT_SANDBOX_GRANT in enabled_tools:
+        return granted   # t_91e37407: no fallback; the code runs and every RPC tool call is refused
+    return granted or SANDBOX_ALLOWED_TOOLS
+
+
+# t_91e37407: a boomerang fork's sandbox grant is exactly its leaf set, never the fallback above.
+# Rides in ``enabled_tools`` so no dispatch signature changes; never a real tool name.
+EXPLICIT_SANDBOX_GRANT = "__explicit_sandbox_grant__"
+
+
+def dispatch_enabled_tools(agent: Any) -> Optional[List[str]]:
+    """``enabled_tools`` for a registry dispatch from *agent*. A fork child (overlay applied)
+    adds ``EXPLICIT_SANDBOX_GRANT`` so execute_code never widens an empty leaf grant."""
+    names = list(agent.valid_tool_names) if agent.valid_tool_names else None
+    if getattr(agent, "_fork_explicit_sandbox_grant", False):
+        return [*(names or ()), EXPLICIT_SANDBOX_GRANT]
+    return names
 
 
 def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
