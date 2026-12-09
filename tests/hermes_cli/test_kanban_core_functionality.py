@@ -697,6 +697,9 @@ def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
         return FakeProc()
 
     monkeypatch.setattr("subprocess.Popen", fake_popen)
+    # venue-independent: under a systemd unit (INVOCATION_ID set, e.g. the ACE-AI test gate) the restart-safe
+    # scope policy refuses a spawn for a task with no run id; this test is about skill flags, not topology
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
 
     conn = kbc.connect()
     try:
