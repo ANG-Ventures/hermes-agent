@@ -5495,6 +5495,12 @@ def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from
             f"(`hermes kanban {action}`), {who}. Nothing was changed.")
 
 
+# Set by tui_gateway's slash worker for a request that came from the browser web chat (operator ruling,
+# t_81d42ebf): run_slash then treats it as a chat with no admin list. Checked on the parsed verb, so a profile
+# quick_commands alias the worker expands cannot reach dispatch-pause/resume from the browser.
+WEB_CHAT_SURFACE: "contextvars.ContextVar[bool]" = contextvars.ContextVar("kanban_web_chat_surface", default=False)
+
+
 def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
               chat_admin_key: Optional[str] = "allow_admin_from") -> str:
     """Execute a ``/kanban …`` string and return captured stdout/stderr.
@@ -5514,6 +5520,8 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     ``chat_admin_key`` is the admin-list key for the sender's scope, named in
     the refusal (``group_allow_admin_from`` for a group chat).
     """
+    if chat_admin is None and WEB_CHAT_SURFACE.get():
+        chat_admin, chat_admin_key = False, None
     token = _SLASH_SESSION_ID.set((session_id or "").strip() or None)
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.

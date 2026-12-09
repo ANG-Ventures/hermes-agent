@@ -1134,13 +1134,12 @@ def _(rid, params: dict) -> dict:
     return _err(rid, 4018, f"not a quick/plugin/bundle/skill command: {name}")
 
 
-def _web_kanban_refusal(arg: str) -> str | None:
-    """The refusal for ``/kanban dispatch-pause|dispatch-resume`` from a browser, else None (operator ruling,
-    t_81d42ebf). A browser web chat is reachable from the house network with no login, so it follows the chat
-    rule with no admin list: refused. That covers a WebSocket client and a dashboard chat PTY
-    (``HERMES_TUI_DASHBOARD=1``, which a named-profile chat reaches over stdio). The local TUI (stdio) and the
-    desktop app (``HERMES_DESKTOP=1``) are the machine's user, like the CLI, and run it. Gated here because the
-    verb runs in the slash worker process, which cannot see which client sent it."""
+def _web_chat_surface() -> bool:
+    """True when this request came from a browser web chat (operator ruling, t_81d42ebf). A browser web chat is
+    reachable from the house network with no login, so it follows the chat rule with no admin list for the
+    dispatch pause. That covers a WebSocket client and a dashboard chat PTY (``HERMES_TUI_DASHBOARD=1``, which a
+    named-profile chat reaches over stdio). The local TUI (stdio) and the desktop app (``HERMES_DESKTOP=1``) are
+    the machine's user, like the CLI."""
     import os as _os
 
     from tui_gateway.transport import current_transport
@@ -1148,8 +1147,14 @@ def _web_kanban_refusal(arg: str) -> str | None:
     from utils import is_truthy_value as _truthy
 
     if _truthy(_os.environ.get("HERMES_DESKTOP")):
-        return None
-    if not (isinstance(current_transport(), WSTransport) or _truthy(_os.environ.get("HERMES_TUI_DASHBOARD"))):
+        return False
+    return isinstance(current_transport(), WSTransport) or _truthy(_os.environ.get("HERMES_TUI_DASHBOARD"))
+
+
+def _web_kanban_refusal(arg: str) -> str | None:
+    """The refusal for ``/kanban dispatch-pause|dispatch-resume`` from a browser, else None. The slash worker
+    enforces the same rule on the final parsed verb (``web`` request flag), which covers quick_commands aliases."""
+    if not _web_chat_surface():
         return None
     from hermes_cli.kanban import _CHAT_ADMIN_ONLY_ACTIONS, chat_admin_refusal, slash_action
 
@@ -1229,7 +1234,8 @@ def _(rid, params: dict) -> dict:
                 except Exception as e:
                     return _err(rid, 5030, f"slash worker start failed: {e}")
     try:
-        output = worker.run(cmd)
+        # A browser request carries its surface into the worker, which gates the verb after alias expansion.
+        output = worker.run(cmd, web=True) if _web_chat_surface() else worker.run(cmd)
         if seed := (worker.pop_seed() if hasattr(worker, "pop_seed") else ""):
             # /prompt//blueprint composed a next-turn prompt in the worker; route it as a
             # send dispatch (both Desktop and TUI clients already handle {type:"send"}).

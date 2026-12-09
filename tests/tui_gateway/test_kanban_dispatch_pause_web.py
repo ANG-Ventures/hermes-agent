@@ -22,7 +22,7 @@ class _Worker:
     def __init__(self, *a, **kw):
         pass
 
-    def run(self, command):
+    def run(self, command, *, web=False):
         _Worker.ran.append(command)
         return "worker ran it"
 
@@ -97,3 +97,66 @@ def test_dashboard_pty_chat_over_stdio_is_refused(session, monkeypatch):
     monkeypatch.setenv("HERMES_DESKTOP", "1")   # the desktop app's dashboard is the machine's user
     resp = _exec(session, "/kanban dispatch-resume", None)
     assert resp["result"]["output"] == "worker ran it"
+
+
+class _WebFlagWorker(_Worker):
+    flags: list = []
+
+    def run(self, command, *, web=False):
+        _WebFlagWorker.flags.append(web)
+        return super().run(command)
+
+
+def test_browser_request_carries_its_surface_into_the_worker(session, monkeypatch):
+    """A quick_commands alias (/resume-dispatch) is expanded inside the worker, past the name gate (Prism
+    ba905153691f): the browser request must tell the worker its surface, the local TUI's must not."""
+    _WebFlagWorker.flags = []
+    monkeypatch.setattr(server, "_SlashWorker", _WebFlagWorker)
+    assert _exec(session, "/resume-dispatch", _ws())["result"]["output"] == "worker ran it"
+    server._sessions[session].pop("slash_worker", None)
+    assert _exec(session, "/resume-dispatch", None)["result"]["output"] == "worker ran it"
+    assert _WebFlagWorker.flags == [True, False]
+
+
+@pytest.fixture
+def paused_home(tmp_path, monkeypatch):
+    from hermes_cli import kanban_dispatch_pause as kdp
+
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
+    for var in ("HERMES_KANBAN_TASK", "HERMES_SESSION_ID"):
+        monkeypatch.delenv(var, raising=False)
+    kdp.engage("containment", "apollo", now=100.0)
+    return kdp
+
+
+class _AliasCLI:
+    """The worker's CLI, reduced to the real quick_commands alias re-dispatch and the real /kanban handler."""
+
+    config = {"quick_commands": {"resume-dispatch": {"type": "alias", "target": "/kanban dispatch-resume"}}}
+
+    def _console_print(self, text):
+        print(text)
+
+    def process_command(self, cmd, redispatch=False):
+        from cli import HermesCLI
+
+        base = cmd.split()[0].lstrip("/")
+        if base in self.config["quick_commands"]:
+            return HermesCLI._run_quick_command(self, f"/{base}", self.config["quick_commands"][base], "")
+        HermesCLI._handle_kanban_command(self, cmd)
+        return True
+
+
+def test_worker_refuses_an_aliased_resume_from_the_browser(paused_home, monkeypatch):
+    from tui_gateway import slash_worker
+
+    monkeypatch.setattr(slash_worker, "_refuse_skill_slash", lambda cmd: None)
+    out = slash_worker._run_for_surface(_AliasCLI(), "/resume-dispatch", web=True)
+    assert "refused" in out and "web chat" in out, out
+    assert paused_home.is_paused() is True and paused_home.get_state()["by"] == "apollo"
+    out = slash_worker._run_for_surface(_AliasCLI(), "/resume-dispatch", web=False)   # the local TUI
+    assert "refused" not in out, out
+    assert paused_home.is_paused() is False

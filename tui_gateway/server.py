@@ -302,8 +302,8 @@ class _SlashWorker:
             if text := line.rstrip("\n"):
                 self.stderr_tail = (self.stderr_tail + [text])[-80:]
 
-    def run(self, command: str) -> str:
-        """Run one command; return its output text.
+    def run(self, command: str, *, web: bool = False) -> str:
+        """Run one command; return its output text. ``web``: the request came from a browser web chat.
 
         A command like /prompt may also have parked a next-turn prompt (a "seed")
         on the worker CLI; it rides back on the reply's ``seed`` field and is
@@ -314,7 +314,8 @@ class _SlashWorker:
         with self._lock:
             self._seq += 1
             rid = self._seq
-            self.proc.stdin.write(json.dumps({"id": rid, "command": command}) + "\n")
+            req = {"id": rid, "command": command, **({"web": True} if web else {})}
+            self.proc.stdin.write(json.dumps(req) + "\n")
             self.proc.stdin.flush()
             while True:
                 try:
