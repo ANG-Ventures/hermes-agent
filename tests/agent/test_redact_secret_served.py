@@ -148,3 +148,39 @@ def test_session_key_named_list(fleet, monkeypatch):
     p = fleet / "state" / "secret-served" / "agent_main_discord_123.jsonl"
     p.write_text(json.dumps({"cache_file": "k.json", "class": "recovery", "ts": 1}) + "\n")
     assert "KeyNamedSecret" not in redact_sensitive_text("v KeyNamedSecret")
+
+
+def test_refreshed_record_keeps_earlier_value_masked(fleet):
+    # Prism 9b2db33e3cba: a cache record refreshed in place must not unmask what was served before.
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    _record(fleet, "one.json", "SecondSecret-2")
+    _serve(fleet, "one.json")
+    out = redact_sensitive_text("x FirstSecret-1 y SecondSecret-2 z")
+    assert "FirstSecret-1" not in out and "SecondSecret-2" not in out
+
+
+def test_removed_record_keeps_earlier_value_masked(fleet):
+    # Prism 2126fb6d83f0: a list refresh never drops a value already loaded.
+    _record(fleet, "gone.json", "GoneSecret-9")
+    _serve(fleet, "gone.json")
+    assert "GoneSecret-9" not in redact_sensitive_text("x GoneSecret-9 y")
+    (fleet / "secrets" / "op-cache" / "gone.json").unlink()
+    _record(fleet, "two.json", "OtherSecret-3")
+    _serve(fleet, "two.json")
+    out = redact_sensitive_text("x GoneSecret-9 y OtherSecret-3 z")
+    assert "GoneSecret-9" not in out and "OtherSecret-3" not in out
+
+
+def test_absolute_cache_path_from_routed_profile(fleet, tmp_path):
+    # Prism 8c143e00f8d9: a routed profile's own OP_CACHE_DIR; the row names the absolute record path.
+    other = tmp_path / "other-cache"
+    other.mkdir()
+    rec = other / "rt.json"
+    rec.write_text(json.dumps({"ref": "op://v/i/f", "value": "RoutedSecret-7", "fetched_at": time.time()}))
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    with open(p, "a") as f:
+        f.write(json.dumps({"cache_file": "rt.json", "cache_path": str(rec), "class": "recovery",
+                            "ts": int(time.time())}) + "\n")
+    assert "RoutedSecret-7" not in redact_sensitive_text("x RoutedSecret-7 y")

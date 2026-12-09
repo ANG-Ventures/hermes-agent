@@ -5,12 +5,16 @@ Backup codes, security answers and birth dates have no shape a pattern can catch
 process's registry. Instead, for each never-print value it serves inside a session it appends
 ``{"cache_file", "class", "ts"}`` to ``<fleet root>/state/secret-served/<session>.jsonl``; the value
 stays in the op cache record ``<fleet root>/secrets/op-cache/<cache_file>`` (``OP_CACHE_DIR``
-overrides). This module reads that list, loads the named values and masks them exactly.
+overrides). A row may also carry ``cache_path``, the absolute record path the serving process used
+(a routed profile with its own ``OP_CACHE_DIR``); when present it is opened instead. This module
+reads that list, loads the named values and masks them exactly.
 
 * One ``stat`` per served-list candidate per call; the list is re-read only when its mtime/size moves.
 * Each value registers itself, each of its lines and each whitespace-separated token, all >= 6 chars,
   so a block of backup codes is masked code by code. Shorter fragments are never registered.
-* Memory only, per (profile home, list file), bounded at ``_MAX_VALUES_PER_SESSION``.
+* Memory only, per (profile home, list file), bounded at ``_MAX_VALUES_PER_SESSION``. Grow-only: a
+  refresh adds what the records hold now and never drops a form already loaded, so a value served
+  earlier stays masked after its cache record is refreshed or removed.
 * Logs counts only: never a value, a length or a prefix.
 * ``<fleet root>/state/secret-guard-off`` turns it off.
 """
@@ -37,7 +41,7 @@ _MAX_RECORD_BYTES = 1024 * 1024
 
 _LOCK = threading.RLock()
 _LOCAL = threading.local()
-# list path -> {"sig": (mtime_ns, size) | None, "values": tuple[str, ...] longest first, "max_len": int}
+# list path -> {"sig": (mtime_ns, size) | None, "values": tuple[str, ...] longest first}
 _SESSIONS: dict = {}
 # Counted warnings (no values): missing/unreadable list or record, refused class, cap hit.
 WARNINGS: dict = {}
@@ -82,13 +86,27 @@ def _forms(value: str):
             yield cand
 
 
-def _read_record_value(cache_dir: Path, name: str):
-    """The cached value named by ``name`` (a bare file name inside the cache dir), else None."""
+def _record_path(cache_dir: Path, row: dict):
+    """The record a served row names: its absolute ``cache_path`` if any, else ``cache_dir/cache_file``."""
+    path = row.get("cache_path")
+    if isinstance(path, str) and path:
+        if not os.path.isabs(path):
+            _count("bad_cache_file")
+            return None
+        return Path(path)
+    name = row.get("cache_file")
     if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
         _count("bad_cache_file")
         return None
+    return cache_dir / name
+
+
+def _read_record_value(path):
+    """The cached value in the record at ``path``, else None."""
+    if path is None:
+        return None
     try:
-        fd = os.open(cache_dir / name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         _count("record_unreadable")
         return None
@@ -113,8 +131,8 @@ def _read_record_value(cache_dir: Path, name: str):
     return value
 
 
-def _load(list_path: Path, cache_dir: Path) -> tuple:
-    """Parse the served list and return every registrable form, longest first."""
+def _load(list_path: Path, cache_dir: Path, known: tuple = ()) -> tuple:
+    """Parse the served list; return ``known`` plus every registrable form, longest first."""
     try:
         with open(list_path, "rb") as f:
             raw = f.read(_MAX_LIST_BYTES + 1)
@@ -123,7 +141,7 @@ def _load(list_path: Path, cache_dir: Path) -> tuple:
         return ()
     if len(raw) > _MAX_LIST_BYTES:
         _count("list_too_large")
-    values: dict = {}
+    values: dict = dict.fromkeys(known)
     records: dict = {}
     for line in raw[:_MAX_LIST_BYTES].decode("utf-8", "replace").splitlines():
         if not line.strip():
@@ -138,10 +156,10 @@ def _load(list_path: Path, cache_dir: Path) -> tuple:
             continue
         if str(row.get("class") or "") == _PRINTABLE_CLASS:
             continue
-        name = row.get("cache_file")
-        if name not in records:
-            records[name] = _read_record_value(cache_dir, name)
-        value = records[name]
+        path = _record_path(cache_dir, row)
+        if path not in records:
+            records[path] = _read_record_value(path)
+        value = records[path]
         if value is None:
             continue
         for form in _forms(value):
@@ -187,10 +205,10 @@ def served_values() -> tuple:
                 if entry is None or entry["sig"] != sig:
                     if sig is None and entry is None:
                         _count("list_missing")
-                    values = _load(path, cache_dir) if sig is not None else ()
+                    known = entry["values"] if entry is not None else ()
+                    values = _load(path, cache_dir, known) if sig is not None else known
                     _SESSIONS.pop(key, None)
-                    _SESSIONS[key] = entry = {"sig": sig, "values": values,
-                                              "max_len": max((len(v) for v in values), default=0)}
+                    _SESSIONS[key] = entry = {"sig": sig, "values": values}
                     while len(_SESSIONS) > _MAX_SESSIONS:
                         del _SESSIONS[next(iter(_SESSIONS))]
                     if sig is not None:
