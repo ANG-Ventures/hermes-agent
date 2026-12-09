@@ -139,10 +139,6 @@ SPEED_REL = Path("var") / "placement" / "host-speed.json"     # written by R2b (
 SEED_MT_YIELD_SMT2 = 1.3     # Ace 10-18 09:48: ci-box 166 = 128 x 1.3 until measured; SMT2 hosts only, else 1.0
 # CLOSED on PSI cpu some avg10 >= 40 is closed_when (DEFAULT_CLOSED_WHEN, both scorers); v2 adds avg60 >= 25
 V2_PSI_CPU_SOME60 = 25.0
-# t_78b8cf5a: the table's top-level ``psi_cpu_busy_floor`` (0..1) is the cpu_busy under which utilization admission
-# ignores PSI cpu (both arms, both scorers: admission.Limits.psi_cpu_busy_floor). Absent = admission.PSI_CPU_BUSY_FLOOR
-# (0.5, the rule before this card); 0 = PSI cpu counts at any busy (the rule before t_e0fbc8c9).
-PSI_CPU_BUSY_FLOOR_KEY = "psi_cpu_busy_floor"
 # t_aeb2c1f8: the table's top-level ``ramp_by_sample_age`` (true|false, absent = false) prices a ramp-listed lease at
 # its ramp for settle_s + the sample's age instead of settle_s of its own age (admission.Limits.ramp_by_sample_age).
 RAMP_BY_SAMPLE_AGE_KEY = "ramp_by_sample_age"
@@ -320,8 +316,6 @@ class HostSpec:
     # t_7566ba56: ((job_class, cpus), ...) from consumers.<c>.ramp_cpus: an unsettled lease of that class is charged its
     # measured first-90-s CPU (admission.Limits.ramp_cpus); () = full estimate. A malformed value is dropped, never fatal
     ramp_cpus: tuple = ()
-    # t_78b8cf5a: the table's top-level psi_cpu_busy_floor (admission.Limits.psi_cpu_busy_floor)
-    psi_cpu_busy_floor: float = admission.PSI_CPU_BUSY_FLOOR
     # t_aeb2c1f8: the table's top-level ramp_by_sample_age (admission.Limits.ramp_by_sample_age)
     ramp_by_sample_age: bool = False
     # t_31911eb0: ((axis, N | "P%"), ...) from hosts.<id>.fleet_cap, the host's ONE cap on fleet work
@@ -579,10 +573,6 @@ def validate(doc) -> List[str]:
                 errs.append(f"hosts.{hid}.cpu_saturable must be true|false")
             elif h["cpu_saturable"] and _num(h.get("cores_reserve")) and h["cores_reserve"] > 0:
                 errs.append(f"hosts.{hid}: cpu_saturable with cores_reserve {h['cores_reserve']} > 0 (a saturable cpu axis keeps no cores back)")
-    if PSI_CPU_BUSY_FLOOR_KEY in doc:
-        bf = doc[PSI_CPU_BUSY_FLOOR_KEY]
-        if not _num(bf) or not 0 <= bf <= 1:
-            errs.append(f"{PSI_CPU_BUSY_FLOOR_KEY} must be a number 0..1 (a cpu_busy fraction), not {bf!r}")
     errs.extend(_ramp_by_sample_age_errors(doc))
     sc = doc.get("scorer", DEFAULT_SCORER)
     if sc not in SCORERS:
@@ -869,7 +859,6 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
             fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
-            psi_cpu_busy_floor=float(doc.get(PSI_CPU_BUSY_FLOOR_KEY, admission.PSI_CPU_BUSY_FLOOR)),
             ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True)
     for hid, s in list(hosts.items()):
         # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
@@ -1514,12 +1503,12 @@ def _sample_row(spec: HostSpec, sample: Sample) -> dict:
 
 
 def _limits(spec: HostSpec) -> "admission.Limits":
-    # cpu_saturable is scorer v1 ONLY (fleet-hosts.json scorer_v1._doc: "R2c retires it"): under v2 a Linux host's
-    # PSI cpu avg10 >= 40 / avg60 >= 25 and a saturated cpu axis REFUSE (FWA F1, t_d456e9cd). scorer v1 restores it.
+    # cpu_saturable is scorer v1 ONLY (fleet-hosts.json scorer_v1._doc: "R2c retires it"): under v2 a saturated cpu
+    # axis REFUSES (FWA F1, t_d456e9cd). scorer v1 restores it. PSI cpu is no admission axis (t_0b67f5cd).
     return admission.Limits(mem_reserve_gb=spec.mem_reserve_gb,
                             cpu_saturable=spec.cpu_saturable and spec.scorer == "v1", r2c=spec.scorer == "v2",
                             unmeasurable=tuple(a for a in spec.unmeasurable_axes if a.startswith("psi_")),
-                            psi_cpu_busy_floor=spec.psi_cpu_busy_floor, ramp_cpus=spec.ramp_cpus,
+                            ramp_cpus=spec.ramp_cpus,
                             ramp_by_sample_age=spec.ramp_by_sample_age,
                             fleet_cap=spec.fleet_cap)
 

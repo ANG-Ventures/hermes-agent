@@ -18,7 +18,9 @@ darwin) is skipped; any other unmeasured required axis REFUSES (fail closed, `un
 
 Limits are utilization fractions / pressure percentages per host (Limits), not counts. `cpu_saturable` (ci-box,
 ace-ai, ace-media today) makes the CPU axis a score penalty instead of a refusal; memory, PSI mem/io, procs, GPU and
-the SLO guard still refuse.
+the SLO guard still refuse. PSI cpu is read into the sample and reported, never an axis (t_0b67f5cd, Ace 2026-12-08
+23:59 Discord 1580131758643351563: "drop it, it's not necessary"): the cpu line (busy_after > cpu_busy_max) is the
+one CPU refusal.
 
 A consumer that runs inside its own cgroup (kanban workers in kanbanw.slice: ci-box MemoryHigh 56G / MemoryMax 60G,
 ace-ai / ace-media 24G) passes ``slice_mem`` (read_slice_memory()): the slice is a second memory axis, free =
@@ -26,7 +28,7 @@ slice limit - slice memory.current - live leases of the slice's classes - this j
 the kernel would enforce, not at the (much larger) host MemAvailable bound (Prism 063a212ff63e).
 
 score(sample, need, leases) orders admitted hosts (Ace's (b): spread by free capacity, never by load-vs-cores): the
-binding free fraction after this job, PSI cpu as a penalty.
+binding free fraction after this job.
 """
 from __future__ import annotations
 
@@ -75,17 +77,13 @@ class Lease:
 class Limits:
     cpu_busy_max: float = 0.90         # fraction of all CPUs busy after this job
     mem_reserve_gb: float = 0.0        # held back for residents (the host table's mem_reserve_gb)
-    psi_cpu_max: float = 40.0          # PSI some avg10 %, a refusal unless cpu_saturable
-    psi_cpu60_max: float = 25.0        # PSI cpu some avg60 % (FWA R2c), a refusal when MEASURED, unless cpu_saturable
     psi_mem_max: float = 20.0          # 14:33 readback: refuse at PSI mem some > 20 % even at low CPU
     psi_io_max: float = 30.0
     procs_frac_max: float = 0.85       # procs / maxproc
     cpu_saturable: bool = False        # CPU over the line = score penalty, never a refusal
     unmeasurable: tuple = ()           # axes this host's OS cannot report (never required)
-    r2c: bool = False                  # scorer v2 (FWA R2c) only: the avg60 axis + PSI cpu closing AT its line; False =
-                                       # the pre-R2c predicate byte for byte (the v1 kill switch, Prism 78da7ab3e3d9)
-    psi_cpu_busy_floor: float = 0.0    # psi_cpu_exempt(): below this cpu_busy PSI cpu neither refuses nor scores.
-                                       # 0 = off (every caller but placement._limits, so the CI allocator is unchanged)
+    r2c: bool = False                  # scorer v2 flag; no admit() effect since the PSI cpu axes went (t_0b67f5cd).
+                                       # Kept: placement and test-gate still pass it (old and new remote agents)
     ramp_cpus: tuple = ()              # ((job_class, cpus), ...): an UNSETTLED lease of that class is charged its
                                        # measured first-settle_s CPU instead of its full estimate (live_leases ramp;
                                        # t_7566ba56). () = every lease at its full estimate (the rule before)
@@ -152,21 +150,6 @@ def _fleet_caps(sample: Mapping, limits: "Limits") -> dict:
         key = FLEET_CAP_AXES[ax][1]
         return None if sample.get(f"{key}_from_spec") else sample.get(key)
     return {ax: (fleet_cap_value(v, total(ax)), v) for ax, v in limits.fleet_cap if ax in FLEET_CAP_AXES}
-
-
-# t_d7881247 / t_e0fbc8c9: PSI cpu `some` counts a task waiting on its cgroup's cpu.max (CFS quota throttling), so a
-# host with idle CPUs reads high PSI cpu (ACE-AI 11-13 05:00: busy 0.31, psi60 78; 1,023 of 1,500 pressure-stall
-# refusals at busy < 0.5). Below the floor PSI cpu measures a quota, not host contention. ONE predicate: allocd's start
-# check reads it on the sample's cpu_busy (admit() via Limits.psi_cpu_busy_floor); the CI allocator's own
-# psi_cpu_exempt(ema) is the same rule on its 60 s busy EMA (test_admission pins the two contracts equal).
-PSI_CPU_BUSY_FLOOR = 0.5
-
-
-def psi_cpu_exempt(busy, floor: float = PSI_CPU_BUSY_FLOOR) -> bool:
-    """True = busy (fraction of all CPUs) is measured and under ``floor``: PSI cpu is quota throttling there, not host
-    contention. Unmeasured busy is never exempt (fail closed), nor is a busy fraction outside 0..1, which cannot be a
-    real reading (t_ceac26cb); floor <= 0 = never (the rule before t_d7881247)."""
-    return _num(floor) and floor > 0 and _num(busy) and 0.0 <= float(busy) <= 1.0 and float(busy) < float(floor)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -246,8 +229,6 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     if not host:                           # no host: no lease can match, so every in-flight lease would be ignored
         return Verdict(False, "host", "unmeasured:host", {})      # fail closed (Prism 5702b20dda6c)
     unmeasurable = set(limits.unmeasurable) | (set(DARWIN_UNMEASURABLE) if sample.get("os") == "darwin" else set())
-    if psi_cpu_exempt(sample.get("cpu_busy"), limits.psi_cpu_busy_floor):
-        unmeasurable |= {"psi_cpu_some10", "psi_cpu_some60"}     # quota throttling, not contention (t_e0fbc8c9)
     # Static impossibility is distinct from a transient busy-host wait. Never underbook
     # a measured estimate to make it fit; name both the need and this host's ceiling.
     for ax, ceiling in ceilings(sample, limits).items():
@@ -290,17 +271,13 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     else:
         busy_after = float(sample["cpu_busy"]) + (held.cpus + need.cpus) / float(ncpu)
         free["cpu"] = limits.cpu_busy_max - busy_after
-    for axis, lim in (("psi_mem_some10", limits.psi_mem_max), ("psi_io_some10", limits.psi_io_max),
-                      ("psi_cpu_some10", limits.psi_cpu_max)):
+    for axis, lim in (("psi_mem_some10", limits.psi_mem_max), ("psi_io_some10", limits.psi_io_max)):
         if axis in unmeasurable:
             continue
         if not _num(sample.get(axis)):
             missing(axis)
             continue
         free[axis] = lim - float(sample[axis])
-    # R2c avg60 stall closure (t_d456e9cd): read when the sampler pushed it; a pre-avg60 sample is not refused for it
-    if limits.r2c and not {"psi_cpu_some10", "psi_cpu_some60"} & unmeasurable and _num(sample.get("psi_cpu_some60")):
-        free["psi_cpu_some60"] = limits.psi_cpu60_max - float(sample["psi_cpu_some60"])
     if _num(sample.get("procs")) and _num(sample.get("maxproc")) and sample["maxproc"] > 0:
         free["procs"] = limits.procs_frac_max - float(sample["procs"]) / float(sample["maxproc"])
     if need.gpu_mib > 0:
@@ -332,14 +309,11 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
 
     if sample.get("slo_breach") is True:
         return Verdict(False, "slo", "saturated:slo (latency guard breached)", free)
-    order = ("slice_mem_gb", "mem_gb", "psi_mem_some10", "psi_io_some10", "procs", "gpu_mib", "psi_cpu_some10",
-             "psi_cpu_some60", "cpu")
-    at_line = ("psi_cpu_some10", "psi_cpu_some60") if limits.r2c else ()
+    order = ("slice_mem_gb", "mem_gb", "psi_mem_some10", "psi_io_some10", "procs", "gpu_mib", "cpu")
     for axis in order:
-        # R2c only: PSI cpu closes AT its line (avg10 >= 40 OR avg60 >= 25, as closed_when does on the legacy path)
-        if axis not in free or free[axis] > 0 or (free[axis] == 0 and axis not in at_line):
+        if axis not in free or free[axis] >= 0:
             continue
-        if axis in ("cpu", "psi_cpu_some10", "psi_cpu_some60") and limits.cpu_saturable:
+        if axis == "cpu" and limits.cpu_saturable:
             continue                       # a score penalty on a saturable host (score() reads it), never a refusal
         return Verdict(False, axis, f"saturated:{axis} {free[axis]:+.2f}", free)
     for key, (ax, used, young, n, cap, spec) in cap_terms.items():   # after contention: a busy box names contention
@@ -358,8 +332,7 @@ def _fractions(free: Mapping[str, float], sample: Mapping, limits: Limits):
     out = [("cpu", free["cpu"])]
     tot = sample.get("mem_total_gb")
     out.append(("mem_gb", free["mem_gb"] / float(tot) if _num(tot) and tot > 0 else free["mem_gb"] / 100.0))
-    for axis, lim in (("psi_mem_some10", limits.psi_mem_max), ("psi_io_some10", limits.psi_io_max),
-                      ("psi_cpu_some10", limits.psi_cpu_max), ("psi_cpu_some60", limits.psi_cpu60_max)):
+    for axis, lim in (("psi_mem_some10", limits.psi_mem_max), ("psi_io_some10", limits.psi_io_max)):
         if axis in free and lim > 0:
             out.append((axis, free[axis] / lim))
     if "procs" in free:
@@ -536,6 +509,7 @@ def plan(workload: str, host: str, sample: Mapping, my_units: int, door: Iterabl
     return Plan(start, 0, reason, tuple(stuck))
 
 
+# the psi_cpu names stay readable: a door verdict published by a consumer still on the old admission may bind on them
 CPU_AXES = frozenset(("cpu", "psi_cpu_some10", "psi_cpu_some60"))
 
 
@@ -567,7 +541,7 @@ def admit_class(sample: Mapping, workload: str, need: Estimate, leases: Iterable
                 host: Optional[str] = None, settle_s: float = DEFAULT_SETTLE_S,
                 slice_mem: Optional[SliceMem] = None, now: Optional[float] = None) -> Verdict:
     """THE admission decision for any workload class on any host. ``limits`` supplies the host's own facts
-    (mem_reserve_gb, unmeasurable axes); the CPU line is ``priority.line`` and the CPU / PSI cpu axes always refuse
+    (mem_reserve_gb, unmeasurable axes); the CPU line is ``priority.line`` and the CPU axis always refuses
     (cpu_saturable is ignored: a class that can run past the line is how one decider starves the others). Every class
     has the same line: the per-class CI line (t_71471192 class_line, admit_ci_cpu_pct) is deleted (t_31911eb0).
     A refusal caused only by higher-priority demand reads ``held_back:<class> ...`` with binding ``priority``."""
