@@ -4728,12 +4728,19 @@ def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
                         "other than this session", 2)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Temp file + rename: an existing symlink at the path is replaced, never written
-        # through (Prism b6ac9a269121).
-        tmp = path.with_name(f".{sid}.{os.getpid()}.tmp")
-        tmp.unlink(missing_ok=True)
-        with open(tmp, "x", encoding="utf-8") as fh:
-            fh.write(orch + "\n")
-        os.replace(tmp, path)
+        # through (Prism b6ac9a269121). mkstemp creates a NEW unique name (O_EXCL), so an
+        # existing setting that happens to look like a temp name is never removed.
+        import tempfile
+
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{sid}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(orch + "\n")
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
         print(f"{sid}: orchestrator {orch} (a create naming no home is refused)")
     elif action == "clear":
         # Every file `show`/`create` would read: any id of this home (Prism 11b38a6f4f46).

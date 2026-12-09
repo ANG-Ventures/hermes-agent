@@ -6,6 +6,7 @@ Never remapped (hermes-agent#787 was closed for remapping)."""
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -317,3 +318,16 @@ def test_verb_clear_removes_the_setting_wherever_show_finds_it(kanban_home, caps
     assert rc == 0 and "cleared" in out, out
     rc, out = _cli(f"session-orchestrator show --session {b}", capsys)
     assert "no orchestrator set" in out, out
+
+
+def test_verb_set_never_removes_another_setting_named_like_its_temp_file(kanban_home, capsys):
+    # Prism b6ac9a269121 (round 2): the staging file must be created exclusively, so a
+    # setting whose name matches an old predictable temp name is left alone.
+    other = f".{CALLER_SID}.{os.getpid()}.tmp"
+    rc, out = _cli(f"session-orchestrator set {ORCH_SID} --session {other}", capsys)
+    assert rc == 0, out
+    rc, out = _cli(f"session-orchestrator set {ORCH_SID} --session {CALLER_SID}", capsys)
+    assert rc == 0, out
+    assert kb.session_orchestrator(other) == ORCH_SID
+    assert kb.session_orchestrator(CALLER_SID) == ORCH_SID
+    assert sorted(p.name for p in kb.session_orchestrator_dir().iterdir()) == sorted([other, CALLER_SID])
