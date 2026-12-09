@@ -55,7 +55,7 @@ def _blocks(messages):
     return out
 
 
-def _midturn_fork(parent, *, inherit_mode="fork", tool_rounds=1):
+def _midturn_fork(parent, *, inherit_mode="fork", tool_rounds=1, prompt="Now read the Kestrel logs.", fork_clock_skew=0.0):
     """Parent turn 2: the model calls ``terminal`` ``tool_rounds`` times; while the LAST of those
     tools runs (the parent is mid-turn) a fork child is built and its first request captured,
     exactly what ``delegate_task`` does from the parent's own tool call."""
@@ -71,9 +71,11 @@ def _midturn_fork(parent, *, inherit_mode="fork", tool_rounds=1):
         calls["n"] += 1
         if calls["n"] == tool_rounds:
             parent.last_served_at = time.time() - 30   # the stubbed call carries no seat header
-            child = _build(parent, mode=inherit_mode)
-            seen["child"] = child
-            seen["request"] = _child_first_request(child)
+            real_time = time.time
+            with patch.object(fork, "time", SimpleNamespace(time=lambda: real_time() + fork_clock_skew)):
+                child = _build(parent, mode=inherit_mode)
+                seen["child"] = child
+                seen["request"] = _child_first_request(child)
         return json.dumps({"output": f"kestrel.log round {calls['n']}"})
 
     with ExitStack() as stack:
@@ -85,7 +87,7 @@ def _midturn_fork(parent, *, inherit_mode="fork", tool_rounds=1):
         stack.enter_context(patch.object(parent, "_cleanup_task_resources"))
         stack.enter_context(patch("model_tools.handle_function_call", side_effect=_tool))
         history = parent._session_messages or None
-        parent.run_conversation("Now read the Kestrel logs.", **({"conversation_history": history} if history else {}))
+        parent.run_conversation(prompt, **({"conversation_history": history} if history else {}))
     return seen, parent_reqs
 
 
@@ -141,3 +143,35 @@ def test_fork_history_prefers_the_last_request_only_when_it_extends_the_transcri
     first = SimpleNamespace(session_id="s1", _session_messages=[{"role": "user", "content": "q"}],
                             _fork_last_request_messages=("s1", [{"role": "user", "content": "q"}]))
     assert fork.fork_history(first) == [{"role": "user", "content": "q"}]
+
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("skew", [61.0, 0.0])
+def test_fork_never_replays_an_expired_dangerous_confirmation(warm, skew):
+    """Prism 804ab0ef2ed1 / ruling t_2ec83623-r1: a last request that carries a high-risk
+    confirmation the parent's replay cleanup would expire is not replayed. The fork falls back
+    to the last-completed-turn cut (a warm parent: still a fork, without the in-flight turn; a
+    first-turn parent: no cut, so not a fork). A live confirmation is forked as usual."""
+    parent = _warm_parent() if warm else _make_parent()
+    seen, _ = _midturn_fork(parent, prompt="confirm shutdown", fork_clock_skew=skew)
+    sent = json.dumps(seen["request"]["messages"])
+    mode = getattr(seen["child"], "_inherit_mode", None)
+    if skew:
+        assert "confirm shutdown" not in sent
+        assert (mode == "fork") is warm
+    else:
+        assert "confirm shutdown" in sent and mode == "fork"
+    if mode == "fork":
+        assert seen["request"]["extra_headers"][_PIN] == _SEAT
+
+
+def test_dangerous_confirmation_predicate_reads_text_block_lists():
+    from agent.replay_cleanup import is_dangerous_confirmation, strip_stale_dangerous_confirmations
+
+    blocks = [{"type": "image", "source": {}}, {"type": "text", "text": "OK, confirm shutdown."}]
+    assert is_dangerous_confirmation(blocks)
+    assert not is_dangerous_confirmation([{"type": "text", "text": "read the logs"}])
+    row = {"role": "user", "content": blocks, "timestamp": 1000.0}
+    [out] = strip_stale_dangerous_confirmations([row], now=1061.0)
+    assert "EXPIRED" in out["content"] and "confirm shutdown" not in json.dumps(out)

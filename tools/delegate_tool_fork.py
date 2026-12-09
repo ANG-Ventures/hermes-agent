@@ -146,7 +146,19 @@ def fork_history(parent: Any) -> Optional[List[Dict[str, Any]]]:
         return prefix
     if prefix is not None and (len(last) <= len(prefix) or last[: len(prefix)] != prefix):
         return prefix
+    if _carries_expired_confirmation(last):
+        # Safety over cache (ruling t_2ec83623-r1): a request still carrying a high-risk
+        # confirmation the parent's replay cleanup would expire is not replayed; today's cut
+        # (last completed turn) goes through that cleanup on the child's send path.
+        return prefix
     return list(last)
+
+
+def _carries_expired_confirmation(messages: List[Dict[str, Any]]) -> bool:
+    from agent.replay_cleanup import strip_stale_dangerous_confirmations
+
+    cleaned = strip_stale_dangerous_confirmations(messages, now=time.time())
+    return len(cleaned) != len(messages) or any(a is not b for a, b in zip(cleaned, messages))
 
 
 def fork_eligible(

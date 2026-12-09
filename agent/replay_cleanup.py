@@ -195,7 +195,13 @@ _EXPIRED_CONFIRMATION_SENTINEL = (
 
 
 def is_dangerous_confirmation(content: Any) -> bool:
-    """True if user-message text contains a known dangerous confirmation phrase."""
+    """True if user-message text contains a known dangerous confirmation phrase. ``content``
+    is a string or a content-block list (its text blocks are read; other blocks are ignored)."""
+    if isinstance(content, list):
+        content = "\n".join(
+            b.get("text") for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
     if not isinstance(content, str):
         return False
     lowered = content.strip().lower()

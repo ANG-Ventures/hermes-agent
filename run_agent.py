@@ -1127,6 +1127,7 @@ class AIAgent(
         # on a closed delegate child they were the only remaining owners, pinning its history in the parent heap.
         self._session_messages = []
         self._db_flush_scan_prefix = None
+        self._fork_last_request_messages = None  # delegate_tool_fork.fork_history snapshot
         self._streamed_assistant_text_parts = []
         _quietly(self._trim_process_memory)
         _quietly(self._finalize_owned_session_row)
