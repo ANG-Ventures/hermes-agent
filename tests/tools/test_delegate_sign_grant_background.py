@@ -589,6 +589,35 @@ def test_a_background_task_agent_foreground_call_joins_a_child_past_its_budget(b
     assert out["results"][0]["status"] == dt.TIMED_OUT_RUNNING, out
 
 
+def test_a_background_task_agent_unpublished_late_result_points_at_the_transcript(board, monkeypatch):
+    """Prism 7a764483f56b: a gateway /background child that misses the bounded join records its late result in the
+    unit's own bg_ session, so action='list' from the chat cannot show it. The note names the child's live
+    transcript (where the result lands) and suggests no 'list'."""
+    import time
+
+    def body(task_index, goal, child=None, *a, **kw):
+        late_id = f"late-bgnever-{task_index}"
+        handle = dt._LateCompletion(late_id, absorbed=True)
+        handle.join_deadline = time.monotonic() + 0.3  # never published: the join gives up at the bound
+        with dt._late_results_lock:
+            dt._late_handles[late_id] = handle
+        return {"task_index": task_index, "status": dt.TIMED_OUT_RUNNING, "summary": None, "api_calls": 1,
+                "duration_seconds": 600.0, "model": MODEL, "late_result_id": late_id}
+
+    dt, child = _patch(monkeypatch, body)
+    parent = _parent()
+    parent.platform = "discord"
+    parent.background_task_agent = True
+    out = json.loads(dt.delegate_task(tasks=[_task(board)], background=False, parent_agent=parent))
+    res = out["results"][0]
+    assert res["exit_reason"] == "late_result_unpublished", out
+    transcript = res["live_transcript"]
+    assert transcript and transcript.endswith("task-0.log"), out
+    assert f"Its live transcript is {transcript}; if the subagent finishes later, its result is recorded there" in (
+        res["error"]), res["error"]
+    assert "action='list'" not in json.dumps(out), out
+
+
 def test_a_json_string_tasks_array_with_a_per_task_grant_is_a_granted_call(board):
     """Prism 4dc51902e3e1 / d1393867b2c9: the model dispatcher reads the grant before delegate_task decodes a JSON-string
     `tasks`. background=false on such a call must run it in the foreground (and the refusal note must offer it)."""
