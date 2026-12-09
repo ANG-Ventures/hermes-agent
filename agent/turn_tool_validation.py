@@ -70,6 +70,13 @@ def _partial_exit(agent, messages, conversation_history, api_call_count, final_r
     }, "truncated", True)
 
 
+def executable_tool_names(agent: Any) -> Any:
+    """``valid_tool_names`` minus a fork's denied names: a denied name never validates, whatever
+    rewrote ``valid_tool_names`` (t_91e37407 r2; e.g. a pin restore from the parent's schemas)."""
+    denied = getattr(agent, "_fork_denied_tool_names", None)
+    return set(agent.valid_tool_names) - denied if denied else agent.valid_tool_names
+
+
 def validate_tool_calls(
     agent: Any, assistant_message: Any, finish_reason: str, *, messages: List[Dict[str, Any]],
     conversation_history: Any, api_call_count: int, effective_task_id: Any,
@@ -82,7 +89,7 @@ def validate_tool_calls(
     from agent.conversation_loop import _invalid_tool_name_error_content
 
     tool_calls = assistant_message.tool_calls
-    valid_names = agent.valid_tool_names
+    valid_names = executable_tool_names(agent)
 
     def _verdict(action: str, result: Optional[Dict[str, Any]] = None) -> ToolValidationVerdict:
         return ToolValidationVerdict(action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch)
@@ -138,7 +145,8 @@ def validate_tool_calls(
         _append_tool_error_results(
             messages, tool_calls,
             lambda tc: (
-                _invalid_tool_name_error_content(tc.function.name, valid_names)
+                _invalid_tool_name_error_content(tc.function.name, valid_names,
+                                                 getattr(agent, "_fork_denied_tool_names", ()))
                 if tc.function.name not in valid_names
                 else "Skipped: another tool call in this turn used an invalid name. Please retry this tool call."
             ),

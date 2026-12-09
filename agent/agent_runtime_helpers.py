@@ -2864,11 +2864,12 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
             )
     else:
         def _execute(next_args: dict) -> Any:
+            from tools.code_execution_tool import dispatch_enabled_tools
             dispatch_kwargs = dict(
                 tool_call_id=tool_call_id, session_id=agent.session_id or "",
                 turn_id=getattr(agent, "_current_turn_id", "") or "",
                 api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-                enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
+                enabled_tools=dispatch_enabled_tools(agent),   # t_91e37407: fork grant stays explicit
                 skip_pre_tool_call_hook=True, skip_tool_request_middleware=True,
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
@@ -2893,8 +2894,9 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     ``TodoTool_tool`` reduces fully, then fuzzy match) before aborting. Returns the repaired
     name if in valid_tool_names, else None."""
     from difflib import get_close_matches
-    if not tool_name:
-        return None
+    denied = getattr(agent, "_fork_denied_tool_names", None) or frozenset()
+    if not tool_name or tool_name in denied:
+        return None   # t_91e37407: a fork's leaf-denied schema tool is refused by name, never repaired
     # VolcEngine api/plan leaks XML attribute fragments into tool_use.name (`terminal"
     # parameter="command" ...`); trim at the first quote/angle bracket. Do NOT split on whitespace:
     # "write file" must reach ``_norm`` -> ``write_file``.
@@ -2931,11 +2933,19 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
             if stripped:
                 extra.update((stripped, _norm(stripped), _camel_snake(stripped)))
         cands |= extra
+    if cands & denied:
+        # A variant of a fork-denied name is refused, not repaired. Compared case-sensitively against the
+        # raw denied names, so a variant of a MIXED-case denied name (``sendmessage`` vs ``SendMessage``)
+        # can still repair to an allowed neighbour: base does the same, and that tool is in the child's
+        # own set (by-design, Prism 3a270fa3e0d9).
+        return None
     for c in cands:
         if c and c in agent.valid_tool_names:
             return c
-    matches = get_close_matches(lowered, agent.valid_tool_names, n=1, cutoff=0.7)
-    return matches[0] if matches else None
+    # Fuzzy over valid + denied: a near-miss of a denied name stays refused instead of landing on a
+    # different (valid) tool. ``denied`` is empty outside a fork, so the match is unchanged there.
+    matches = get_close_matches(lowered, set(agent.valid_tool_names) | denied, n=1, cutoff=0.7)
+    return matches[0] if matches and matches[0] not in denied else None
 
 
 # Placeholder for an empty non-final message the provider would reject. Kept identical to the stub

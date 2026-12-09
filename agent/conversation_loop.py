@@ -1115,7 +1115,7 @@ def _canonicalize_api_tool_calls(api_messages) -> None:
         am["tool_calls"] = new_tcs
 
 
-def _invalid_tool_name_error_content(name: str, valid_tool_names) -> str:
+def _invalid_tool_name_error_content(name: str, valid_tool_names, denied_tool_names=()) -> str:
     """Error content for an unknown tool name. A blank name is a model echoing tool-call
     syntax seen in data (#47967) — dumping the catalog feeds that loop, so it gets a terse
     error; a nonempty wrong name still gets the catalog to self-correct."""
@@ -1126,6 +1126,10 @@ def _invalid_tool_name_error_content(name: str, valid_tool_names) -> str:
             "tool, use a valid name from your tool list; otherwise reply in plain text."
         )
     available = ", ".join(sorted(valid_tool_names))
+    if name in denied_tool_names:
+        # t_91e37407: a fork carries the parent's tool schemas for the prompt cache only.
+        return (f"Tool '{name}' is not available to this forked child (its schema comes from the parent "
+                f"for the prompt cache only); the call did not run. Available tools: {available}")
     return f"Tool '{name}' does not exist. Available tools: {available}"
 
 
