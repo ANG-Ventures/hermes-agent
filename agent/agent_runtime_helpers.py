@@ -2934,7 +2934,11 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
                 extra.update((stripped, _norm(stripped), _camel_snake(stripped)))
         cands |= extra
     if cands & denied:
-        return None   # a case/separator/suffix variant of a fork-denied name is refused, not repaired
+        # A variant of a fork-denied name is refused, not repaired. Compared case-sensitively against the
+        # raw denied names, so a variant of a MIXED-case denied name (``sendmessage`` vs ``SendMessage``)
+        # can still repair to an allowed neighbour: base does the same, and that tool is in the child's
+        # own set (by-design, Prism 3a270fa3e0d9).
+        return None
     for c in cands:
         if c and c in agent.valid_tool_names:
             return c

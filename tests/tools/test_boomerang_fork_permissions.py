@@ -206,6 +206,37 @@ def test_misspelled_denied_name_is_never_repaired_and_never_runs(misspelled):
         parent.close()
 
 
+@pytest.mark.parametrize("denied", ["send_message", "delegate_task"])
+def test_denied_name_refused_even_when_a_pin_restore_widens_valid_tool_names(denied):
+    """r2 invariant: ``_fork_denied_tool_names`` wins over ``valid_tool_names``. The real pin
+    restore (tools/mcp_tool_agent.py restore_agent_tool_prefix) rewrites valid_tool_names from the
+    merged schemas, which on a fork are the parent's; the denied name must still never run."""
+    from tools.mcp_tool_agent import restore_agent_tool_prefix, tool_pin_version
+    parent = _parent_with_denied_tools()
+    child = _build(parent)
+    try:
+        assert restore_agent_tool_prefix(child, {"tools": list(reversed(child.tools)), "version": tool_pin_version()})
+        assert denied in child.valid_tool_names                  # the helper widened it
+        names_run, rows = _run_fork_turn(child, _tool_use("read_file", denied))
+        assert names_run == ["read_file"]
+        assert f"Tool '{denied}' is not available to this forked child" in rows["toolu_01"]
+        names_run, rows = _run_fork_turn(child, _tool_use(denied))   # all-invalid path too
+        assert names_run == []
+        assert f"Tool '{denied}' is not available to this forked child" in rows["toolu_00"]
+    finally:
+        child.close()
+        parent.close()
+
+
+def test_repair_never_lands_a_denied_name_on_an_allowed_neighbour():
+    """Kills the surviving F59 mutant M3 (every denied check in repair_tool_call removed):
+    without them, ``Send_Message`` fuzzy-matches the ALLOWED ``send_messages``."""
+    from agent.agent_runtime_helpers import repair_tool_call
+    agent = SimpleNamespace(valid_tool_names={"read_file", "send_messages"},
+                            _fork_denied_tool_names=frozenset({"send_message"}))
+    assert repair_tool_call(agent, "Send_Message") is None
+
+
 def test_repair_outside_a_fork_is_unchanged():
     """No denied set (a plain agent): case/fuzzy repair still lands on the valid tool."""
     agent = SimpleNamespace(valid_tool_names={"read_file", "terminal"})
