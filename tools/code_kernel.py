@@ -828,6 +828,22 @@ def _with_stderr(stdout_text: str, stderr_text: str) -> str:
     return stdout_text + "\n--- stderr ---\n" + stderr_text
 
 
+def _redact_cell_spill(path: str, clean) -> str:
+    """Rewrite the cell-side spill through *clean*; return its path, or "" (file dropped) on failure."""
+    try:
+        from tools.spill_safety import write_text_exclusive
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        write_text_exclusive(Path(path), clean(text), private=True, overwrite=True, errors="replace")
+        return path
+    except Exception:  # noqa: BLE001
+        logger.debug("cell spill redaction failed; dropping spill handle", exc_info=True)
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+        return ""
+
+
 def _cell_result(kernel: SessionKernel, key: Tuple, status: str, payload: Dict[str, Any], *,
                  timeout: int, sandbox_tools: frozenset, reused: bool,
                  state_reset: bool, exec_start: float) -> Dict[str, Any]:
@@ -863,7 +879,9 @@ def _cell_result(kernel: SessionKernel, key: Tuple, status: str, payload: Dict[s
         result["tool_errors"] = tool_errors
     # Cell-side spill (runner clipped before replying): same read_file recipe as the host-side spill.
     cell_spill = str(payload.get("stdout_spill_path", "") or "")
-    if cell_spill and payload.get("stdout_clipped"):
+    # The runner wrote it raw (the child has no redactor) and read_file skips the output redactor.
+    cell_spill = _redact_cell_spill(cell_spill, clean) if cell_spill and payload.get("stdout_clipped") else ""
+    if cell_spill:
         result["stdout_spill_path"] = cell_spill
         result["warning"] = (
             f"Cell stdout exceeded the inline cap; head shown. FULL output saved to {cell_spill} "

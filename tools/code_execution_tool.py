@@ -55,6 +55,7 @@ MAX_STDOUT_BYTES = 50_000    # 50 KB
 MAX_STDERR_BYTES = 10_000    # 10 KB
 # Hard ceiling on the spilled file (as web_tools' MAX_STORED_TEXT_CHARS): a runaway print loop must not fill the disk.
 MAX_SPILLED_STDOUT_BYTES = 5_000_000
+_SPILL_REDACT_SLACK = 65_536  # > any PEM block, so a key cut by the spill cap is still matched whole
 
 
 def _truncate_stdout_text(stdout_text: str) -> Tuple[str, Dict[str, Any]]:
@@ -87,12 +88,20 @@ def _truncate_stdout_text(stdout_text: str) -> Tuple[str, Dict[str, Any]]:
 def _spill_full_stdout(stdout_text: str) -> Optional[str]:
     """Write full stdout to cache/exec; return its path (None on failure — best-effort,
     the truncated inline output is still returned). Keyed by content digest so identical
-    reruns coalesce; the dir rides the cache/web remote bind-mount list (credential_files)."""
+    reruns coalesce; the dir rides the cache/web remote bind-mount list (credential_files).
+    The file gets the inline result's redaction: read_file skips the output redactor, so a
+    secret in the omitted middle would otherwise sit in clear text one read away (t_7016c629)."""
     try:
         import hashlib
         from hermes_constants import get_hermes_dir
         from tools.spill_safety import write_text_exclusive
-        if len(stdout_text) > MAX_SPILLED_STDOUT_BYTES:
+        from tools.ansi_strip import strip_ansi
+        from agent.redact import redact_sensitive_text
+        # Redact only what can be written (plus slack so a secret straddling the cap is masked whole).
+        capped = len(stdout_text) > MAX_SPILLED_STDOUT_BYTES
+        stdout_text = redact_sensitive_text(
+            strip_ansi(stdout_text[:MAX_SPILLED_STDOUT_BYTES + _SPILL_REDACT_SLACK]), code_file=True)
+        if capped:
             stdout_text = (stdout_text[:MAX_SPILLED_STDOUT_BYTES]
                            + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} bytes ...]")
         cache_dir = get_hermes_dir("cache/exec", "exec_spill")
