@@ -4,6 +4,7 @@ Short tokens (< 18 chars) are fully masked; longer ones keep the first 6 and
 last 4 characters for debuggability.
 """
 
+import contextvars
 import json
 import logging
 import math
@@ -1367,13 +1368,15 @@ def _is_ssn_number(v) -> bool:
     return isinstance(v, _JsonNumberLiteral) and re.fullmatch(r"\d{9}", v.literal) is not None
 
 
-def _json_walk_redact(value, leaf, field_mask, ssn_on: bool):
-    if isinstance(value, str):
-        return leaf(value)
+def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None):
+    """``pair`` (rebuild-from-input only): every scalar is also redacted WITH its nearest enclosing ``key``, so a
+    value the patterns mask only because of the key beside it stays masked."""
     if isinstance(value, list):
-        return [_json_walk_redact(v, leaf, field_mask, ssn_on) for v in value]
+        return [_json_walk_redact(v, leaf, field_mask, ssn_on, pair, key) for v in value]
     if not isinstance(value, dict):
-        return value
+        if pair is not None and key is not None:
+            return pair(key, value)
+        return leaf(value) if isinstance(value, str) else value
     out = {}
     for k, v in value.items():
         new_k = leaf(k)
@@ -1392,8 +1395,50 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool):
         elif masked is not None:
             out[new_k] = masked
         else:
-            out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on)
+            out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on, pair, k)
     return out
+
+
+_JSON_GUARD_OFF = contextvars.ContextVar("_redact_json_guard_off", default=False)
+
+
+def _pattern_pass(fn, text: str) -> str:
+    """``fn`` (a redact entry point) with the structural guard switched off: the regex passes only."""
+    token = _JSON_GUARD_OFF.set(True)
+    try:
+        return fn(text)
+    finally:
+        _JSON_GUARD_OFF.reset(token)
+
+
+def _json_pair_redactor(leaf, parse):
+    """Redact one scalar WITH its key: the pattern pass over the one-member document ``{key: value}`` serialised
+    compactly, value taken from the result (and its decoded text through ``leaf`` as well). A result that does not
+    parse makes the value ``"***"``, unless the same pass under a neutral key changes the value's text in exactly
+    the same way: then the key added nothing and the decoded value goes through ``leaf`` alone."""
+    def dump(k, v):
+        return _json_dumps_literals({k: v}, ensure_ascii=False, separators=(",", ":"))
+
+    def plain(v):
+        return leaf(v) if isinstance(v, str) else v
+
+    def pair(key, value):
+        doc = dump(key, value)
+        res = _pattern_pass(leaf, doc)
+        if res == doc:
+            return plain(value)
+        try:
+            parsed = parse(res)
+        except (ValueError, RecursionError):
+            head, n_doc = dump(key, 0)[:-2], dump("_", value)
+            n_res = _pattern_pass(leaf, n_doc)
+            if res.startswith(head) and n_res.startswith('{"_":') and res[len(head):] == n_res[5:]:
+                return plain(value)
+            return "***"
+        if not isinstance(parsed, dict) or len(parsed) != 1:
+            return "***"
+        return plain(next(iter(parsed.values())))
+    return pair
 
 
 def _json_layout(doc, body: str) -> dict:
@@ -1413,7 +1458,7 @@ def _json_layout(doc, body: str) -> dict:
 
 def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
     """Masked beats parseable: the rebuild may never return less masked than the pattern pass (``out``)."""
-    if not isinstance(raw, str) or not isinstance(out, str):
+    if not isinstance(raw, str) or not isinstance(out, str) or _JSON_GUARD_OFF.get():
         return out
     body = raw.strip()
     if body[:1] not in ("{", "[") or len(body) > _JSON_GUARD_MAX_BYTES:
@@ -1430,6 +1475,7 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
     # input, never the raw input: a registered value spanning JSON syntax makes that text unparseable, and then
     # the pattern output stands, parseable or not (Prism 21ae4e934ebc).
     src = out
+    pair = None
     try:
         body = out.strip()
         doc = parse(body)
@@ -1442,13 +1488,49 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
             doc = parse(body)
         except (ValueError, RecursionError):
             return out  # not JSON: no structure to preserve
-    redacted = _json_walk_redact(doc, leaf, field_mask, ssn_on)
+        # Rebuilding from the input: each scalar is redacted WITH its key, or a value the patterns mask only
+        # because of the key beside it would come back in clear text.
+        pair = _json_pair_redactor(leaf, parse)
+    redacted = _json_walk_redact(doc, leaf, field_mask, ssn_on, pair)
     lead = src[:len(src) - len(src.lstrip())]
     tail = src[len(src.rstrip()):]
     rebuilt = lead + _json_dumps_literals(redacted, ensure_ascii=False, **_json_layout(doc, body)) + tail
+    # Backstop: one pattern pass over the rebuild. A change that parses is taken; a change that does not means
+    # the rebuild left something the patterns mask, so the pattern output of the input stands (masked beats
+    # parseable).
+    again = _pattern_pass(leaf, rebuilt)
+    if again != rebuilt:
+        try:
+            parse(again.strip())
+            rebuilt = again
+        except (ValueError, RecursionError):
+            # The pass re-reads masks the rebuild already holds (``SECRET=***"`` swallows the quote and what
+            # follows). That breaks the text without hiding anything new; any word of the rebuilt document that
+            # the pass removes is something new, and then the pattern output of the input stands.
+            if any(t not in again for t in _json_words(redacted, set())):
+                return out
     if redact_registered_vault_values(rebuilt) != rebuilt:  # a registered value is back: discard the rebuild
         return out
     return rebuilt
+
+
+_JSON_WORD_RE = re.compile(r"[A-Za-z0-9]{4,}")
+
+
+def _json_words(value, acc: set) -> set:
+    """Every run of four or more letters/digits in the document's keys, strings and numbers."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            acc.update(_JSON_WORD_RE.findall(k))
+            _json_words(v, acc)
+    elif isinstance(value, list):
+        for v in value:
+            _json_words(v, acc)
+    elif isinstance(value, str):
+        acc.update(_JSON_WORD_RE.findall(value))
+    elif isinstance(value, _JsonNumberLiteral):
+        acc.update(_JSON_WORD_RE.findall(value.literal))
+    return acc
 
 
 def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = False,

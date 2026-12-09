@@ -297,3 +297,46 @@ def test_numeric_ssn_does_not_unmask_annotated_ssn_string():
         for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
             assert first not in out and "111223333" not in out, out
             json.loads(out)
+
+
+# Rebuild-from-input matrix (Apollo 2026-12-09 15:10): a breaker puts the document on the rebuild-from-input path;
+# a value the patterns mask only because of the key beside it must stay masked there.
+_OPAQUE = "q7Xk2LmP9vR4tZ8wN3bY6cH1fJ5dS0aE"
+_BREAKERS = [("stdout", "SECRET=JBSW Y3DP EHPK 3PXP"), ("message", f'Open "otpauth://totp/E?secret={SEED}"')]
+_KEYED_SHAPES = [
+    ("setup key", SEED),
+    ("secret_key", SEED),
+    ("ssn", ["123456789"]),
+    ("ssn", [123456789]),
+    ("ssn", {"value": "123456789"}),
+    ("ssn", {"value": 123456789}),
+    ("social security", {"number": "123456789"}),
+    ("token", {"value": _OPAQUE}),
+]
+_MATRIX_SECRETS = ("123456789", SEED, _OPAQUE, "JBSW", "Y3DP", "EHPK", "3PXP")
+
+
+@pytest.mark.parametrize("layout", [{"separators": (",", ":")}, {}, {"indent": 2}], ids=["compact", "default", "indent2"])
+@pytest.mark.parametrize("shape", _KEYED_SHAPES, ids=lambda s: f"{s[0]}:{type(s[1]).__name__}")
+@pytest.mark.parametrize("breaker", _BREAKERS, ids=["env-seed", "escaped-uri"])
+def test_rebuild_from_input_keeps_key_labelled_values_masked(breaker, shape, layout, monkeypatch):
+    import json
+    raw = json.dumps({shape[0]: shape[1], breaker[0]: breaker[1]}, **layout)
+    entries = (lambda s: redact_sensitive_text(s), lambda s: redact_terminal_output(s, "cat report.json"),
+               lambda s: redact_terminal_output(s, "printenv PAYLOAD"))
+    guarded = [fn(raw) for fn in entries]
+    monkeypatch.setattr(redact, "_json_structural_guard", lambda raw, out, *a: out)
+    plain = [fn(raw) for fn in entries]
+    for p, g in zip(plain, guarded):
+        for s in _MATRIX_SECRETS:
+            if s in raw and s not in p:
+                assert s not in g, (s, p, g)
+
+
+def test_setup_key_beside_escaped_uri_stays_masked():
+    # The send-back's example: main masks setup_key and breaks the document; the rebuild must keep the mask.
+    import json
+    raw = json.dumps({"setup_key": SEED, "message": f'Open "otpauth://totp/E?secret={SEED}"'}, separators=(",", ":"))
+    out = redact_terminal_output(raw, "cat report.json")
+    assert SEED not in out, out
+    assert json.loads(out)["setup_key"] != SEED, out
