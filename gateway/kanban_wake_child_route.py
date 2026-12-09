@@ -202,6 +202,7 @@ def delegate_kwargs(route: Optional[dict], mode: str) -> dict:
     effort = {"reasoning_effort": route["effort"]} if route and route.get("effort") else {}
     if not route or not route.get("model"):
         return {"inherit_mode": mode, **effort}
+    # The wake-model override folds a live parent as on main; card t_cbd87e59 deletes it (ruling t_8e5ac5a5-r2 #5).
     creds = {"provider": route["provider"], "model": route["model"], "base_url": "", "api_key": "",
              "api_mode": "", "fallback_providers": []}
     return {"inherit_mode": "summary", "model": route["model"], "provider": route["provider"],

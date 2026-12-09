@@ -182,7 +182,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             terminal_error TEXT,
             reasoning_effort TEXT,
             placement_host TEXT,
-            model_slot TEXT
+            model_slot TEXT,
+            inherit_route TEXT
         );
 
         CREATE TABLE IF NOT EXISTS turn_tool_calls (
@@ -558,8 +559,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # rows written before the column existed.
     # `model_slot` (t_5c87d313): the slot the turn asked for (`sol`), `''` for a
     # literal id; `model` holds the id it resolved to. NULL on older rows.
+    # `inherit_route` (t_8e5ac5a5): fork | fold | fold_live_parent for an inheriting subagent's
+    # turn; NULL otherwise and on older rows. Its first call is turn_api_calls seq 0.
     for _col in ("served_subs_json", "attribution", "terminal_error", "reasoning_effort",
-                 "placement_host", "model_slot"):
+                 "placement_host", "model_slot", "inherit_route"):
         if _col not in _existing:
             try:
                 conn.execute(f"ALTER TABLE turns ADD COLUMN {_col} TEXT")
@@ -930,6 +933,7 @@ _INSERT_TURN_COLUMNS = (
     "reasoning_effort",
     "placement_host",
     "model_slot",
+    "inherit_route",
 )
 
 _INSERT_TURN_SQL = (
@@ -1153,6 +1157,7 @@ def insert_turn(
                     if record.placement_host is not None
                     else None,
                     str(record.model_slot).strip() if record.model_slot is not None else None,
+                    (str(record.inherit_route).strip() or None) if record.inherit_route is not None else None,
                 ),
             )
             if provisional and cur.rowcount == 0:

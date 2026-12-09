@@ -1102,6 +1102,8 @@ def emit_session_end(
                 model=agent.model,
                 # The slot of the seat that served the turn (a fallback rung's, '' for a literal id); model is its id.
                 model_slot=served_slot(agent),
+                # fork | fold | fold_live_parent for an inheriting subagent (t_8e5ac5a5); None otherwise.
+                inherit_route=getattr(agent, "_inherit_route", None),
                 platform=getattr(agent, "platform", None) or "",
                 provider=getattr(agent, "provider", None) or "",
                 chat_id=getattr(agent, "_chat_id", None) or "",

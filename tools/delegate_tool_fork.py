@@ -9,9 +9,11 @@ and still claims a saving, so it is never shipped.
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import json
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -105,7 +107,10 @@ def fork_prefix_messages(history: Any) -> Optional[List[Dict[str, Any]]]:
         return None
     for idx in range(len(history) - 1, -1, -1):
         msg = history[idx]
-        if isinstance(msg, dict) and msg.get("role") == "assistant" and not msg.get("tool_calls"):
+        # finish_reason "incomplete" is an interim row of a continuation in flight (turn_final_response),
+        # not a completed turn: the cut goes before it and its user message (t_8e5ac5a5 r2, F54 #4).
+        if (isinstance(msg, dict) and msg.get("role") == "assistant" and not msg.get("tool_calls")
+                and msg.get("finish_reason") != "incomplete"):
             return history[: idx + 1]
     return None
 
@@ -182,6 +187,20 @@ def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
 
 
+def _endpoint_key(base_url: Any) -> Any:
+    """*base_url* with one trailing ``/`` stripped from its PATH only; anything unparsable as written."""
+    if not isinstance(base_url, str) or not base_url:
+        return base_url
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        return base_url
+    path = parts.path[:-1] if parts.path.endswith("/") else parts.path
+    return urlunsplit(parts._replace(path=path))
+
+
 def request_fingerprint(agent: Any) -> Dict[str, str]:
     """Every agent attribute that lands in the cached request prefix (spec §5.1
     ``same_request_params``). Compared parent vs child after construction."""
@@ -190,7 +209,9 @@ def request_fingerprint(agent: Any) -> Dict[str, str]:
     fields = {
         "model": getattr(agent, "model", None),
         "provider": getattr(agent, "provider", None),
-        "base_url": getattr(agent, "base_url", None),
+        # A trailing slash on the PATH is the same endpoint (an activated fallback stores ``.../v1/``, its
+        # chain entry ``.../v1``); query and fragment are compared as written (t_8e5ac5a5 r2, F54 #6).
+        "base_url": _endpoint_key(getattr(agent, "base_url", None)),
         "api_mode": getattr(agent, "api_mode", None),
         "reasoning_config": getattr(agent, "reasoning_config", None),
         "request_overrides": effective_request_overrides(agent),
@@ -259,6 +280,91 @@ def revert_fork_overlay(child: Any, undo: Dict[str, Any]) -> None:
     child._cached_system_prompt_static = None
     child._fork_history = None
     child._inherit_mode = "summary"
+
+
+# t_8e5ac5a5 (owner 2026-12-08): a wake child of a LIVE parent is always a fork. A fold of one is a
+# counted fault: this fixed token at WARNING, plus the process counter below.
+LIVE_PARENT_FOLD_TOKEN = "boomerang.live_parent_fold"
+# t_8e5ac5a5 r1: a live wake parent whose fork is refused (fork_enabled false, a cold seat, a request
+# fingerprint that moved) gets NO child: the original wake is re-delivered to the parent (the wake
+# runner's _fail, as for a child that died). Counted too.
+LIVE_PARENT_NO_FORK_TOKEN = "boomerang.live_parent_no_fork"
+_live_parent_folds = 0
+_live_parent_no_forks = 0
+_live_parent_folds_lock = threading.Lock()
+
+
+class LiveParentForkRefused(ValueError):
+    """The fork of a live wake parent was refused; no child is built (never a fold of a live parent).
+    A ValueError so delegate_task's build path reports it as an error result, not a crash."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"{LIVE_PARENT_NO_FORK_TOKEN}: fork refused ({reason}); no child built")
+        self.reason = reason
+
+
+#: Set by the wake runner around its delegate_task call; the builder records a refusal reason here
+#: so the runner can tell it from any other build error.
+FORK_REFUSAL: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("boomerang_fork_refusal", default=None)
+
+
+def live_parent_fold_count() -> int:
+    """Folds of a live wake parent since this process started."""
+    return _live_parent_folds
+
+
+def live_parent_no_fork_count() -> int:
+    """Live wake parents whose fork was refused (original wake re-delivered, no child) since this process started."""
+    return _live_parent_no_forks
+
+
+def is_live_wake_parent(parent: Any) -> bool:
+    """True when *parent* is the live agent (or a view cut from it) a boomerang WAKE child is built
+    from, i.e. not the session-DB rehydration of ``no_live_parent``."""
+    from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+
+    return (DETACHED_FROM_PARENT_TURN.get() is parent
+            and getattr(parent, "_boomerang_route_source", None) != "session-rehydrated")
+
+
+def refuse_live_parent_fork(parent: Any, reason: str, *, delegation_id: Any = None, task_index: Any = None) -> None:
+    """Count + WARN one refused live-parent fork, record it for the wake runner, and raise."""
+    global _live_parent_no_forks
+    with _live_parent_folds_lock:
+        _live_parent_no_forks += 1
+        count = _live_parent_no_forks
+    logger.warning(
+        "%s count=%d parent_session=%s delegation=%s task=%s reason=%s", LIVE_PARENT_NO_FORK_TOKEN, count,
+        str(getattr(parent, "session_id", "") or "-").replace(" ", "_"),
+        str(delegation_id or "-").replace(" ", "_"), "-" if task_index is None else task_index,
+        str(reason or "-").replace(" ", "_"),
+    )
+    holder = FORK_REFUSAL.get()
+    if holder is not None:
+        holder.append(reason)
+    raise LiveParentForkRefused(reason)
+
+
+def note_child_route(child: Any, parent: Any, mode: Any, *, reason: str = "", delegation_id: Any = None,
+                     task_index: Any = None) -> None:
+    """Stamp the route the child actually GOT (``child._inherit_route``, blackbox ``turns.inherit_route``):
+    ``fork``; ``fold`` (a summary of the parent's history was inherited); ``none`` (nothing inherited,
+    e.g. an empty parent transcript); or ``fold_live_parent`` when a boomerang WAKE child folds although
+    its parent is a live agent. That last one is the counted fault."""
+    global _live_parent_folds
+    route = {"fork": "fork", "summary": "fold"}.get(mode, "none")
+    if route == "fold" and is_live_wake_parent(parent):
+        route = "fold_live_parent"
+        with _live_parent_folds_lock:
+            _live_parent_folds += 1
+            count = _live_parent_folds
+        logger.warning(
+            "%s count=%d parent_session=%s delegation=%s task=%s reason=%s", LIVE_PARENT_FOLD_TOKEN, count,
+            str(getattr(parent, "session_id", "") or "-").replace(" ", "_"),
+            str(delegation_id or "-").replace(" ", "_"), "-" if task_index is None else task_index,
+            str(reason or "requested_summary").replace(" ", "_"),
+        )
+    child._inherit_route = route
 
 
 def log_ineligible(reason: str, parent: Any, *, delegation_id: Any = None, task_index: Any = None) -> None:

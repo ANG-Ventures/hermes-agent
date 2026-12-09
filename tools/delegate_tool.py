@@ -2214,6 +2214,7 @@ def _build_child_agent(
     # ── Boomerang v2 fork (spec §5.1): eligibility decides, downgrade = v1 fold ──
     from tools import delegate_tool_fork as _fork
     mode = None if materialized_prefill_messages is not None else _fork.resolve_inherit_mode(inherit_context, inherit_mode)
+    _fold_reason = ""
     if mode == "fork":
         # A fork FORCES the parent's lane/model/thinking/overrides, ignoring delegation.model/provider.
         _fork_rt = _fork.build_fork_runtime(rt if inherit_parent_route else _resolve_child_runtime(
@@ -2228,7 +2229,12 @@ def _build_child_agent(
             if explicit_child_route:
                 _reason = "explicit_child_route"
             _fork.log_ineligible(_reason, parent_agent, delegation_id=delegation_id, task_index=task_index)
+            if _fork.is_live_wake_parent(parent_agent):
+                # t_8e5ac5a5 r1: a live wake parent is never folded; no child, the wake goes as a notice.
+                _fork.refuse_live_parent_fork(parent_agent, _reason, delegation_id=delegation_id,
+                                              task_index=task_index)
             mode = "summary"
+            _fold_reason = _reason
     if reasoning_override is not None:
         rt = {**rt, "reasoning_config": copy.deepcopy(reasoning_override)}
     # ── Boomerang context inheritance (spec v0.8 D-4 / P0.3) ────────────
@@ -2342,12 +2348,19 @@ def _build_child_agent(
                 with _quiet(None):
                     from hermes_state_registry import release_or_close
                     release_or_close(child_session_db)
+            if _fork.is_live_wake_parent(parent_agent):
+                _fork.refuse_live_parent_fork(parent_agent, "same_request_params:" + ",".join(_diff),
+                                              delegation_id=delegation_id, task_index=task_index)
             return _build_child_agent(**{**_call_args, "inherit_mode": "summary", "inherit_context": True})
         _arm_first_request_pin(child, parent_agent, "fork")
         child._fork_rebuild_args = {**_call_args, "inherit_mode": "summary", "inherit_context": True}
         child._context_inherited = "fork"
         child._boomerang_fork_log_pending = True   # one `boomerang.fork served_by=…` line
+        _fork.note_child_route(child, parent_agent, "fork")
     else:
+        # The route the child actually got: a summary that inherited nothing (empty transcript) is "none".
+        _fork.note_child_route(child, parent_agent, "summary" if context_inherited == "summary" else None,
+                               reason=_fold_reason, delegation_id=delegation_id, task_index=task_index)
         _apply_child_cache_ttl(child)
         if not override_provider:
             _regate_inherited_child_tier(child, parent_agent, explicit_tier_overrides)
