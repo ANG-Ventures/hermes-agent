@@ -61,15 +61,28 @@ def select_person_first(runner: Any, key: str, adapter: Any) -> bool:
     keeps its position. This is a selection, not a sort: among a person's items position decides
     (arrival, ``/queue move``, the held release, the leftover-steer insertion), and internal items
     keep their own order. Owner's ruling (Discord 1578762217061490730, t_1eb0a176): a person's
-    messages run before internal wake-ups. The slot keeps its armed state. True when it moved one."""
+    messages run before internal wake-ups. The slot keeps its armed state. True when it moved one.
+
+    With no person item queued, the first parent wake (``is_parent_wake``) is picked the same way
+    (t_915d6d0c): it runs after every queued person item and before the machine wakes. With no parent
+    wake queued this is exactly the person-first pick."""
     items = active_items(runner, key, adapter)
-    first = next((n for n, e in enumerate(items) if is_person_item(runner, e)), 0)
+    first = next((n for n, e in enumerate(items) if is_person_item(runner, e)), None)
+    op = "person_first"
+    if first is None:
+        first, op = next((n for n, e in enumerate(items) if is_parent_wake(e)), 0), "parent_first"
     if first <= 0:
         return False
     if not rewrite_active(runner, key, adapter, [items[first]] + items[:first] + items[first + 1:], arm=None):
         return False
-    logger.info("queue_mgmt op=person_first session=%s from_pos=%d depth=%d", key, first + 1, len(items))
+    logger.info("queue_mgmt op=%s session=%s from_pos=%d depth=%d", op, key, first + 1, len(items))
     return True
+
+
+def is_parent_wake(event: Any) -> bool:
+    """A wake its sender marked as a parent wake (control-socket ``parent_wake: true``, t_915d6d0c).
+    Only the busy drain's pick reads it; every other path treats it as the machine wake it is."""
+    return bool(getattr(event, "_parent_wake", False))
 
 
 _AHEAD_OF_STEER = "_ahead_of_steer"

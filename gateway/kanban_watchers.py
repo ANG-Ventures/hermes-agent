@@ -1790,7 +1790,11 @@ class GatewayKanbanWatchersMixin:
         """Run one cross-process wake (control-socket ``wake`` verb).
 
         ``params``: platform, chat_id, chat_type, text (required); thread_id,
-        user_id, user_id_alt, scope_id, profile (optional). Routing is the
+        user_id, user_id_alt, scope_id, profile, parent_wake (optional;
+        ``parent_wake: true`` is the sender's own mark, t_915d6d0c: the busy
+        drain picks the wake after every queued person item, before machine
+        wakes; the socket is owner-only, so this is a priority order among the
+        owner's sessions, not an authorization). Routing is the
         notifier's (``_build_wake_source``: live-routing identity fill,
         phantom refusal), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
@@ -1868,7 +1872,8 @@ class GatewayKanbanWatchersMixin:
             from gateway.wake_kind import control_wake_identity
             _wake_kind, _wake_detail = control_wake_identity(params, text)
             await deliver_wake(adapter, text=text, source=source, wake_kind=_wake_kind,
-                               metadata={**(wake_metadata or {}), **_wake_detail})
+                               metadata={**(wake_metadata or {}), **_wake_detail},
+                               parent_wake=params.get("parent_wake") is True)
         except Exception as exc:
             logger.warning(
                 "control wake failed on %s/%s: %s", platform_str, chat_id, exc,

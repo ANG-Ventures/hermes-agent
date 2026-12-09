@@ -122,6 +122,10 @@ class MessageEvent:
     # An internal item that absorbed a person's message (platforms.base._note_absorbed_person_input):
     # a person item for pick, hold and release (queue_mgmt.is_person_item). Carried like _leftover_steer.
     _absorbed_person_input: bool = field(default=False, init=False, repr=False, compare=False)
+    # A wake its sender marked as a parent wake (control-socket ``parent_wake``, t_915d6d0c): the busy
+    # drain picks it after every person item, before machine wakes (queue_mgmt.select_person_first).
+    # Set only by gateway.wake.deliver_wake, never from ingress metadata; not carried across a restart.
+    _parent_wake: bool = field(default=False, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
 

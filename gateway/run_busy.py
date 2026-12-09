@@ -1053,8 +1053,10 @@ class GatewayBusySessionMixin:
                     or self._queued_watch_notification_count(session_key, adapter) >= self._BUSY_QUEUE_MAX_WATCH):
                 logger.info("Deferring watch notification for busy session %s — queue depth %d.", session_key, depth)
                 return
-        elif depth >= cap and not (getattr(event, "internal", False)
-                                   and self._evict_oldest_watch_notification(session_key, adapter)):
+        # t_915d6d0c: a parent wake is never folded or refused at the wake budget; it takes its own
+        # slot, so the drain can pick it ahead of the machine wakes (queue_mgmt.select_person_first).
+        elif depth >= cap and not getattr(event, "_parent_wake", False) and not (
+                getattr(event, "internal", False) and self._evict_oldest_watch_notification(session_key, adapter)):
             if getattr(event, "internal", False) and self._fold_into_wake_digest(session_key, event, adapter):
                 return   # t_fae510f4: past the wake budget a wake joins the one digest item, accepted
             suffix = _refusal_log_suffix(self, "busy_cap", session_key)
