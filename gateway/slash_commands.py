@@ -593,7 +593,7 @@ class GatewaySlashCommandsMixin(
     async def _handle_kanban_command(self, event: MessageEvent) -> str:
         """Handle /kanban — delegate to the shared kanban CLI (DB work in a thread pool). Allowed
         while an agent runs: the board is profile-agnostic and never touches agent state."""
-        from hermes_cli.kanban import _HOME_GUARDED_ACTIONS, run_slash
+        from hermes_cli.kanban import _HOME_GUARDED_ACTIONS, IDEMPOTENT_HIT_PREFIX, run_slash
 
         # Strip the leading "/kanban" (with or without slash), leaving args.
         text = (event.text or "").strip().lstrip("/")
@@ -678,6 +678,9 @@ class GatewaySlashCommandsMixin(
         # ("Created t_abcd  (ready, ...)"). With --json there is no such line, so a scripting user
         # gets no subscription and can call /kanban notify-subscribe explicitly.
         m = re.search(r"Created\s+(t_[0-9a-f]+)\b", output) if is_create and output else None
+        # An idempotent hit returned an existing card: this chat does not own it (Prism 9c5b923d6e77).
+        if m and f"{IDEMPOTENT_HIT_PREFIX} {m.group(1)}:" in output:
+            m = None
         if m:
             task_id = m.group(1)
             try:

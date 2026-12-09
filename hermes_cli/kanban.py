@@ -896,6 +896,9 @@ _SILENT_CREATE_WARNING = (
     "(set HERMES_SESSION_PLATFORM/CHAT_ID or run notify-subscribe)"
 )
 
+# Printed after "Created <id>" when an idempotency key returned an existing card (Prism 9c5b923d6e77).
+IDEMPOTENT_HIT_PREFIX = "Idempotent hit"
+
 
 def _warn_if_silent_create(auto_subscribed: bool) -> None:
     """One stderr line when a create from inside a session cannot subscribe its chat.
@@ -1141,9 +1144,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
             dup_warning = kb.near_duplicate_warning(conn, task_id)
             # An idempotent hit returns an existing card: subscribe nobody to it (t_043d310e,
             # Prism 82b03cbafc08); its home's subscriptions were set when it was created.
-            auto_subscribed = bool(conn.execute(
+            reused = not conn.execute(
                 "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
-                (task_id, _event_mark)).fetchone()) and _maybe_cli_auto_subscribe(
+                (task_id, _event_mark)).fetchone()
+            auto_subscribed = not reused and _maybe_cli_auto_subscribe(
                 conn, task_id, boomerang_wake=bool(boomerang),
                 explicit_home=(task.session_id or "" if getattr(args, "session", None) is not None
                                else None),
@@ -1176,6 +1180,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
                          wake_route=route))
     else:
         print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        if reused:
+            # Prism 9c5b923d6e77: the slash handler reads this line and subscribes nobody.
+            # The "Created <id>" line above stays for parsers of idempotent retries.
+            print(f"{IDEMPOTENT_HIT_PREFIX} {task_id}: the idempotency key matched; nothing new was created")
         from hermes_cli.model_registry import slot_store_note
         if (_canon := slot_store_note(getattr(args, "model_override", None), task.model_override)):
             print(f"Model {_canon} (--force-model <reason> keeps the literal id)")

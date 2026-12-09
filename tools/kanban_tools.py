@@ -1737,6 +1737,7 @@ def _handle_create(args: dict, **kw) -> str:
             # whatever the caller's env (script/cron creates carry no gateway identity).
             or bool(not unhomed and args.get("session_id") and session_id
                     and routable_home_target(session_id) is not None))
+        _event_mark = kb.max_event_id(conn)
         try:
             new_tid = kb.create_task(
                 conn, title=str(title).strip(), body=args.get("body"), assignee=str(assignee),
@@ -1793,7 +1794,11 @@ def _handle_create(args: dict, **kw) -> str:
                          _CREATED_FIELDS + ("reasoning_effort", "boomerang_wake"))
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
-        subscribed = _maybe_auto_subscribe(
+        # An idempotent hit returns an existing card: subscribe nobody to it (Prism 9c5b923d6e77).
+        reused = not conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
+            (new_tid, _event_mark)).fetchone()
+        subscribed = False if reused else _maybe_auto_subscribe(
             conn, new_tid,
             # boomerang wake is a wake level: it always subscribes as a waker.
             wake=(True if boomerang

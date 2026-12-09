@@ -511,3 +511,29 @@ def test_slash_create_below_floor_pages_the_foreign_home(kanban_home, monkeypatc
         assert kb.block_task(conn, tid, reason="need a ruling", kind="needs_input")
         [item] = [c for c in kb.needs_input_page_candidates(conn) if c["task_id"] == tid]
     assert item["channel"] == CHAN_B
+
+
+# --- t_043d310e Prism round 2 ------------------------------------------------
+
+def test_tool_idempotent_retry_subscribes_nobody(kanban_home, monkeypatch, capsys):
+    # Prism 9c5b923d6e77: kanban_create with the same key returns B's card and adds no subscriber.
+    rc, out = _cli(f"--board default create card --assignee w --idempotency-key t043-k3 "
+                   f"--session {ORCH_SID}", capsys)
+    first = _tid(out)
+    before = _chats(first)
+    _set()
+    monkeypatch.setattr("tools.kanban_tools._current_session_id", lambda: CALLER_SID)
+    res = _tool(monkeypatch, idempotency_key="t043-k3")
+    assert res.get("task_id") == first, res
+    assert res.get("subscribed") is False, res
+    assert _chats(first) == before
+
+
+def test_cli_idempotent_hit_says_so_after_the_created_line(kanban_home, capsys):
+    argv = "--board default create card --assignee w --idempotency-key t043-k4"
+    rc, out = _cli(argv, capsys)
+    assert kc.IDEMPOTENT_HIT_PREFIX not in out, out
+    first = _tid(out)
+    rc, out = _cli(argv, capsys)
+    assert rc == 0 and _tid(out) == first, out
+    assert f"{kc.IDEMPOTENT_HIT_PREFIX} {first}:" in out, out
