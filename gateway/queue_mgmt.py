@@ -51,9 +51,11 @@ def is_system_event(runner: Any, event: Any) -> bool:
 
 def is_person_item(runner: Any, event: Any) -> bool:
     """A person's message, or an internal item that absorbed one (``_absorbed_person_input``: the busy
-    text debounce or a photo merge into an internal head). One predicate for the drain's selection,
-    the steer-place markers and the overflow-eviction guard (t_1eb0a176, R5)."""
-    return not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
+    text debounce or a photo merge into an internal head), or a control wake from the session's parent
+    (``_control_wake``, t_e47ee113: it goes where a person's message goes). One predicate for the
+    drain's selection, the steer-place markers and the overflow-eviction guard (t_1eb0a176, R5)."""
+    return (not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
+            or bool(getattr(event, "_control_wake", False)))
 
 
 def select_person_first(runner: Any, key: str, adapter: Any) -> bool:

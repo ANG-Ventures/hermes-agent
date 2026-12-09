@@ -1053,8 +1053,9 @@ class GatewayBusySessionMixin:
                     or self._queued_watch_notification_count(session_key, adapter) >= self._BUSY_QUEUE_MAX_WATCH):
                 logger.info("Deferring watch notification for busy session %s — queue depth %d.", session_key, depth)
                 return
-        elif depth >= cap and not (getattr(event, "internal", False)
-                                   and self._evict_oldest_watch_notification(session_key, adapter)):
+        elif depth >= cap and not getattr(event, "_control_wake", False) and not (
+                getattr(event, "internal", False) and self._evict_oldest_watch_notification(session_key, adapter)):
+            # t_e47ee113: a control wake from the session's parent is never refused by the cap.
             if getattr(event, "internal", False) and self._fold_into_wake_digest(session_key, event, adapter):
                 return   # t_fae510f4: past the wake budget a wake joins the one digest item, accepted
             suffix = _refusal_log_suffix(self, "busy_cap", session_key)
@@ -1097,6 +1098,8 @@ class GatewayBusySessionMixin:
         card = meta.get(CARD_ID_KEY)
         if not (getattr(event, "internal", False) and card) or _is_plugin_wake(event):
             return False
+        if getattr(event, "_control_wake", False):
+            return False   # t_e47ee113: a parent's control wake keeps its own slot and its place
         if self._fold_card_into_digest_line(session_key, event, adapter, card):
             return True
         pending_slot = getattr(adapter, "_pending_messages", None)
@@ -1108,7 +1111,8 @@ class GatewayBusySessionMixin:
             old_meta = getattr(old, "metadata", None) or {}
             if not (getattr(old, "internal", False) and old_meta.get(CARD_ID_KEY) == card
                     and not getattr(old, "_absorbed_person_input", False)
-                    and not getattr(old, "_leftover_steer", False) and not _is_plugin_wake(old)):
+                    and not getattr(old, "_leftover_steer", False) and not _is_plugin_wake(old)
+                    and not getattr(old, "_control_wake", False)):   # a parent's ruling is never replaced
                 continue
             kinds = [*(old_meta.get(WAKE_FOLDED_KINDS) or []), _wake_notice_kind(event if _is_deadman_wake(event) else old)]
             both = _is_deadman_wake(event) and _is_deadman_wake(old)

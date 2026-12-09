@@ -234,6 +234,25 @@ def _resolve_home_line(session_id: Optional[str]) -> str:
     return format_home_line(sid, row)
 
 
+def _control_parent_wake(runner: Any, params: dict, source: Any) -> bool:
+    """t_e47ee113: record a hand-up (``hand_up``: the woken session becomes the sender's control
+    parent), then whether this wake comes from the woken session's own control parent. A wake that
+    names no sender is an ordinary wake, and so is any failure here."""
+    from gateway import control_parent
+    store = getattr(runner, "session_store", None)
+    sender = control_parent.sender_session_key(store, params)
+    if not sender:
+        return False
+    try:
+        target_key = runner._session_key_for_source(source)
+    except Exception:
+        logger.warning("control parent: no session key for the woken source", exc_info=True)
+        return False
+    if params.get("hand_up") is True:
+        control_parent.record_hand_up(store, sender, target_key)
+    return control_parent.is_parent_wake(store, sender, target_key)
+
+
 class _SessionOriginReader:
     """One reused SessionDB per state.db path for the notifier's origin lookups (t_69e10010).
 
@@ -1790,7 +1809,10 @@ class GatewayKanbanWatchersMixin:
         """Run one cross-process wake (control-socket ``wake`` verb).
 
         ``params``: platform, chat_id, chat_type, text (required); thread_id,
-        user_id, user_id_alt, scope_id, profile (optional). Routing is the
+        user_id, user_id_alt, scope_id, profile, sender_session_key or
+        sender_session_id, hand_up (optional; the last three:
+        ``gateway.control_parent``, a wake from the woken session's control
+        parent queues as a control wake). Routing is the
         notifier's (``_build_wake_source``: live-routing identity fill,
         phantom refusal), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
@@ -1867,8 +1889,9 @@ class GatewayKanbanWatchersMixin:
             # ``watcher``), ``wake_sub`` and ``card_id`` (t_17ba87a6).
             from gateway.wake_kind import control_wake_identity
             _wake_kind, _wake_detail = control_wake_identity(params, text)
+            control = await _to_thread_process_service(_control_parent_wake, self, params, source)
             await deliver_wake(adapter, text=text, source=source, wake_kind=_wake_kind,
-                               metadata={**(wake_metadata or {}), **_wake_detail})
+                               metadata={**(wake_metadata or {}), **_wake_detail}, control=control)
         except Exception as exc:
             logger.warning(
                 "control wake failed on %s/%s: %s", platform_str, chat_id, exc,
@@ -1876,13 +1899,14 @@ class GatewayKanbanWatchersMixin:
             )
             return {"delivered": False, "error": f"{type(exc).__name__}: {exc}"}
         logger.info(
-            "control wake: woke %s/%s thread=%s profile=%s participant=%s",
+            "control wake: woke %s/%s thread=%s profile=%s participant=%s control=%s",
             platform_str, chat_id, sub["thread_id"] or "-",
-            profile or "default", identity.participant or "-",
+            profile or "default", identity.participant or "-", control,
         )
         return {
             "delivered": True,
             "error": "",
+            "control": control,
             "chat_type": source.chat_type,
             "user_id": source.user_id or "",
         }
