@@ -177,7 +177,8 @@ def test_content_scan_keeps_credential_bearing_url_out_of_fetch_argv(board, tmp_
     args, env = fetch_calls[0]
     assert all(raw_url not in str(arg) for arg in args)
     assert env["KANBAN_FETCH_URL"] == raw_url
-    assert "candidate" in args
+    alias = args[args.index("fetch") + 4]  # fetch --no-tags --depth N <alias>
+    assert f"--config-env=remote.{alias}.url=KANBAN_FETCH_URL" in args
 
 
 def test_patch_id_is_stable_across_a_sha_rewrite(board, tmp_path):

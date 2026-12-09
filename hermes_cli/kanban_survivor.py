@@ -1692,6 +1692,13 @@ def _landed_contains_history(workspace_repo, landed_repo, landed_sha):
     return None
 
 
+def _probe_alias():
+    """A fresh remote name for one probe fetch: git merges ``--config-env=remote.<alias>.url`` with any
+    ``remote.<alias>.*`` in global/system config (listed first, so it wins), and a fixed name let a
+    configured ``remote.candidate.url`` answer the probe instead of the computed URL (t_75080a97)."""
+    return f"kanban-survivor-probe-{secrets.token_hex(8)}"
+
+
 def _content_advisory(repo, head, published, *, budget=_CONTENT_SCAN_BUDGET):
     """ADVISORY ONLY: a published commit with the same normalized patch-id.
 
@@ -1721,11 +1728,12 @@ def _content_advisory(repo, head, published, *, budget=_CONTENT_SCAN_BUDGET):
             timeout = _probe_timeout(120)
             if timeout <= 0:
                 return None
+            alias = _probe_alias()
             try:
                 fetched = _git(
-                    probe, "--config-env=remote.candidate.url=KANBAN_FETCH_URL",
+                    probe, f"--config-env=remote.{alias}.url=KANBAN_FETCH_URL",
                     "fetch", "--no-tags", "--depth", str(_CONTENT_SCAN_DEPTH + 1),
-                    "candidate", f"+refs/heads/{ref['branch']}:refs/heads/candidate",
+                    alias, f"+refs/heads/{ref['branch']}:refs/heads/candidate",
                     env=fetch_env, check=False, timeout=timeout, network=True,
                 )
             except subprocess.TimeoutExpired:
@@ -2179,9 +2187,10 @@ def _reachable_from_live(repo, remote, branch, sha, *, timeout=_LIVE_BASE_TIMEOU
             if _git(probe, "update-ref", "refs/heads/recorded", sha, env=env,
                     check=False).returncode:
                 return False
+            alias = _probe_alias()
             fetched = _git(
-                probe, "--config-env=remote.candidate.url=KANBAN_FETCH_URL",
-                "fetch", "-q", "--no-tags", "candidate",
+                probe, f"--config-env=remote.{alias}.url=KANBAN_FETCH_URL",
+                "fetch", "-q", "--no-tags", alias,
                 f"+refs/heads/{branch}:refs/heads/candidate",
                 env=dict(env, KANBAN_FETCH_URL=url.stdout.decode().strip()),
                 check=False, timeout=timeout, network=True,
