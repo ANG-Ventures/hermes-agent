@@ -26,6 +26,7 @@ import queue
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,9 @@ _IS_WINDOWS = sys.platform == "win32"
 
 # Runner-side cap on captured python-level output; the host re-applies its own MAX_STDOUT cap.
 _RUNNER_CAPTURE_BYTES = 1_000_000
+# Raw bytes the runner spills: the host spill cap plus the redaction lookahead (code_execution_tool
+# MAX_SPILLED_STDOUT_BYTES + _SPILL_REDACT_LOOKAHEAD); the host redacts, then caps at a line boundary.
+_RUNNER_SPILL_BYTES = 5_000_000 + 65_536
 
 # Shared by both generated runners (which define _CAPTURE_LIMIT first): exec one request in the
 # persistent GLOBALS namespace, build the payload. `__name__` is `__main__` as on the per-call path.
@@ -193,10 +197,9 @@ def _spill(text, spill_name):
         return ""
     try:
         spill_path = os.path.join(_SPILL_DIR, spill_name)
-        with open(spill_path, "w", encoding="utf-8", errors="replace") as f:
-            f.write(text[:_SPILL_CAP])
-            if len(text) > _SPILL_CAP:
-                f.write("\\n\\n[... spill capped ...]")
+        # newline="": the host must see the cell's stdout byte for byte (a CRLF vault value).
+        with open(spill_path, "w", encoding="utf-8", errors="replace", newline="") as f:
+            f.write(text[:_SPILL_CAP])  # host redacts, then caps at a line boundary
         return spill_path
     except Exception:
         return ""
@@ -232,7 +235,7 @@ def main():
 
 if __name__ == "__main__":
     main()
-'''.format(cell_source=RUNNER_CELL_SOURCE, capture_limit=_RUNNER_CAPTURE_BYTES, spill_cap=5_000_000)
+'''.format(cell_source=RUNNER_CELL_SOURCE, capture_limit=_RUNNER_CAPTURE_BYTES, spill_cap=_RUNNER_SPILL_BYTES)
 
 
 class CellAuthority:
@@ -828,6 +831,41 @@ def _with_stderr(stdout_text: str, stderr_text: str) -> str:
     return stdout_text + "\n--- stderr ---\n" + stderr_text
 
 
+def _redact_cell_spill(reported: str, kernel: SessionKernel) -> str:
+    """Rewrite this cell's runner spill through the spill redactor; return its path, or "".
+
+    Only the spill this cell's runner writes (``<tmpdir>/cell_<n>_stdout.txt``) is touched, and only
+    when it is a regular file: any other path in the reply is ignored, never read or removed."""
+    if not kernel.tmpdir:
+        return ""
+    expected = os.path.join(kernel.tmpdir, "cell_%06d_stdout.txt" % kernel.execution_count)
+    if reported != expected:
+        logger.debug("cell spill path %r is not this cell's spill %r; ignoring it", reported, expected)
+        return ""
+    try:
+        from tools.code_execution_tool import _redact_spill_text
+        from tools.spill_safety import write_text_exclusive
+        fd = os.open(expected, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        # No newline translation on either side (runner writes newline="" too): the redactor sees the
+        # cell's original stdout, so a registered CRLF value still matches, and the rewrite keeps
+        # every line ending as printed (Prism 5cec4fe075de).
+        with os.fdopen(fd, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return ""
+            text = fh.read()
+        write_text_exclusive(Path(expected), _redact_spill_text(text), private=True, overwrite=True,
+                             errors="replace", newline="")
+        return expected
+    except Exception:  # noqa: BLE001
+        logger.debug("cell spill redaction failed; dropping spill handle", exc_info=True)
+        try:
+            if stat.S_ISREG(os.lstat(expected).st_mode):
+                os.unlink(expected)
+        except OSError:
+            pass
+        return ""
+
+
 def _cell_result(kernel: SessionKernel, key: Tuple, status: str, payload: Dict[str, Any], *,
                  timeout: int, sandbox_tools: frozenset, reused: bool,
                  state_reset: bool, exec_start: float) -> Dict[str, Any]:
@@ -863,7 +901,9 @@ def _cell_result(kernel: SessionKernel, key: Tuple, status: str, payload: Dict[s
         result["tool_errors"] = tool_errors
     # Cell-side spill (runner clipped before replying): same read_file recipe as the host-side spill.
     cell_spill = str(payload.get("stdout_spill_path", "") or "")
-    if cell_spill and payload.get("stdout_clipped"):
+    # The runner wrote it raw (the child has no redactor) and read_file skips the output redactor.
+    cell_spill = _redact_cell_spill(cell_spill, kernel) if cell_spill and payload.get("stdout_clipped") else ""
+    if cell_spill:
         result["stdout_spill_path"] = cell_spill
         result["warning"] = (
             f"Cell stdout exceeded the inline cap; head shown. FULL output saved to {cell_spill} "
