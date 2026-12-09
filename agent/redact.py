@@ -1256,6 +1256,70 @@ def _redact_url_credentials(text: str, code_file: bool) -> str:
     return _URL_BARE_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_mask_token(m.group(2))}{m.group(3)}", text)
 
 
+# US SSNs and authenticator (TOTP/HOTP) seeds (t_c71c1d43): accidental disclosure in tool output.
+# Dashed SSN anywhere (not part of a longer dash/digit run: order numbers, dates, UUIDs, phones stay);
+# nine bare digits only right after an "ssn" / "social security" label.
+# The left boundary is checked in _ssn_dashed_hit: a leading lookbehind doubles the scan cost.
+_SSN_DASHED_RE = re.compile(r"\d\d\d-\d\d-\d\d\d\d(?![\d-])")
+_SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])[^\d\n]{0,20}?)(?<!\d)\d{9}(?!\d)",
+                             re.IGNORECASE)
+# An escaped quote (`\"SSN\": 1` inside a JSON string) is text, not the end of a key.
+_QUOTED_KEY_TAIL_RE = re.compile(r"(?<!\\)[\"']\s*:\s*$")
+# The secret inside an otpauth:// URI (and the seed payload of an otpauth-migration:// export).
+# One URI at a time: the path and query never cross a quote or bracket (compact JSON lists of URIs);
+# a seed written in space-separated groups of four is masked whole.
+_OTPAUTH_SECRET_RE = re.compile(
+    r"(otpauth(?:-migration)?://[^\s?#\"'<>]*\?(?:[^\s#\"'<>]*?&)?(?:secret|data)=)"
+    r"([A-Za-z2-7]{4}(?: [A-Za-z2-7]{4})+=*(?![A-Za-z0-9])|[^&\s#\"'<>]+)",
+    re.IGNORECASE)
+# A base32 run (16+ chars, contiguous or in space-separated groups of four) only after a seed label.
+_OTP_SEED_LABELED_RE = re.compile(
+    r"((?i:secret\s*=|(?:setup|secret|authenticator)[\s_-]?(?:key|code)|manual[\s_-]?entry)"
+    r"(?:[^A-Za-z0-9\n]{0,12}(?:is[^A-Za-z0-9\n]{1,4})?)(?:\n[ \t]{0,8})?)"
+    r"([A-Za-z2-7]{16,}=*|[A-Za-z2-7]{4}(?: [A-Za-z2-7]{4}){3,})(?![A-Za-z0-9])"
+)
+
+
+def _ssn_otp_enabled() -> bool:
+    """``security.redact_ssn_and_otp_seeds`` (default true); read only when a candidate matched."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        value = (load_config_readonly().get("security") or {}).get("redact_ssn_and_otp_seeds")
+    except Exception:
+        return True
+    if value is None or isinstance(value, bool):
+        return value is not False
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _ssn_dashed_hit(text: str, start: int) -> bool:
+    # Only a digit or a dash extends the number; a letter or underscore (`ssn_123-45-6789.pdf`) does not.
+    return start == 0 or not (text[start - 1].isdigit() or text[start - 1] == "-")
+
+
+def _redact_ssn_and_otp_seeds(text: str) -> str:
+    # Substring gates on one lowered copy (~0.1 ms / 200 KB) keep the label regexes off ordinary output.
+    low = text.lower()
+    ssn_dashed = "-" in text and any(_ssn_dashed_hit(text, m.start()) for m in _SSN_DASHED_RE.finditer(text))
+    ssn_labeled = ("ssn" in low or "social" in low) and _SSN_LABELED_RE.search(text)
+    otp_uri = "otpauth" in low and _OTPAUTH_SECRET_RE.search(text)
+    otp_labeled = (("secret" in low or "setup" in low or "authenticator" in low or "manual" in low)
+                   and _OTP_SEED_LABELED_RE.search(text))
+    if not (ssn_dashed or ssn_labeled or otp_uri or otp_labeled) or not _ssn_otp_enabled():
+        return text
+    if otp_uri:
+        text = _OTPAUTH_SECRET_RE.sub(lambda m: m.group(1) + "***", text)
+    if otp_labeled:
+        text = _OTP_SEED_LABELED_RE.sub(lambda m: m.group(1) + "***", text)
+    if ssn_dashed:
+        text = _SSN_DASHED_RE.sub(lambda m: "***-**-****" if _ssn_dashed_hit(m.string, m.start()) else m.group(0), text)
+    if ssn_labeled:
+        # A JSON/dict value (`"ssn": 123456789`) gets a quoted mask so the document still parses.
+        text = _SSN_LABELED_RE.sub(
+            lambda m: m.group(1) + ('"*********"' if _QUOTED_KEY_TAIL_RE.search(m.group(1)) else "*********"), text)
+    return text
+
+
 def _redact_phone(m):
     phone = m.group(1)
     keep = 2 if len(phone) <= 8 else 4
@@ -1330,6 +1394,11 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     if "." in text:
         _zhipu_sub = _mask_token_nonreusable if file_read else _mask_token
         text = _ZHIPU_API_KEY_RE.sub(lambda m: _zhipu_sub(m.group(1)), text)
+
+    # Before the assignment pass: it would split a grouped seed (`SECRET=JBSW Y3DP ...`) and leave the tail.
+    # File content stays byte-identical to the disk (an edit built from it would write the mask back).
+    if not file_read:
+        text = _redact_ssn_and_otp_seeds(text)
 
     if not code_file:
         text = _redact_assignments(text, mask_nonreusable=file_read)
