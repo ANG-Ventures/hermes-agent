@@ -465,14 +465,15 @@ def is_redundant(event: Any, card: Optional[dict], subscription: Optional[dict],
     ident = closer_identity(event)
     if ident and is_closer(ident, cfg.closers):
         # A trusted closer acting on a card the receiver OWNS (its home session
-        # is one of the receiver's sessions) is self-operator by construction:
-        # the lander only closes what the operator's lane handed it. The
-        # APPROVE-in-window test gates closers on cards the receiver does NOT
-        # own (second miss, t_fb95da9b 2026-10-12 14:10: the PR landed under the
-        # lander before the attended read, so no APPROVE existed, and the echo
-        # was delivered).
+        # is one of the receiver's sessions) is redundant only when the
+        # receiving operator APPROVED the card: the lander also merges on a
+        # derived approval the operator never gave (t_42330664, t_b82f8f40
+        # 2026-12-08: owner never woken, learned of the merge hours later), so
+        # with no operator approve the notice is delivered. No window on an
+        # owned card. The APPROVE-in-window test below gates closers on cards
+        # the receiver does NOT own.
         #
-        # The shortcut has no window and no APPROVE, so it trusts ONLY a STAMPED
+        # The shortcut has no window, so it trusts ONLY a STAMPED
         # ``actor_profile`` that is EXACTLY a configured closer: never the
         # summary-prose guess, never the prefix match (Prism #1933 r1: an
         # unstamped "(merge-pass follow-up) ..." summary would otherwise silence
@@ -482,9 +483,11 @@ def is_redundant(event: Any, card: Optional[dict], subscription: Optional[dict],
             home_sid in {_s(x) for x in (sub.get("session_ids") or ())}
             or sub.get("is_home") is True   # the notifier's explicit "this subscription IS the home chat"
         )
-        if owned and actor_profile.lower() in {_s(c).lower() for c in cfg.closers}:
-            return True, "closer-on-owned-card"
         approve = card.get("latest_approve") or None
+        if owned and actor_profile.lower() in {_s(c).lower() for c in cfg.closers}:
+            if approve and same_operator(approve.get("by"), operator):
+                return True, "closer-on-owned-card"
+            return False, "closer-on-owned-card-unapproved"
         if not approve or not same_operator(approve.get("by"), operator):
             return False, "closer-without-operator-approve"
         try:

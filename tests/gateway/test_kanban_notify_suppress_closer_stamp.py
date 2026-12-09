@@ -7,8 +7,13 @@ closer -> other-actor -> delivered. Fix: the closer stamps actor_profile (``kanb
 
 Miss 2 (14:10, t_fb95da9b): review-card closer, identity parsed correctly, but the card had
 no review_coverage APPROVE (the PR landed under the lander before the attended read) ->
-closer-without-operator-approve -> delivered. Fix: a trusted closer on a card the receiver
-OWNS is self-operator by construction; the APPROVE gate applies to foreign cards only.
+closer-without-operator-approve -> delivered. That fix made a trusted closer on an OWNED card
+suppress with no APPROVE at all.
+
+t_54facc25 (2026-12-08, t_42330664 / t_b82f8f40): the lander also merges on a derived approval
+the operator never gave, and the owner was never woken. The owned-card shortcut now needs an
+APPROVE by the receiving operator (no window); without one the close is delivered as
+``closer-on-owned-card-unapproved``.
 """
 from __future__ import annotations
 
@@ -62,12 +67,14 @@ def test_unstamped_merge_pass_close_of_owned_card_is_redundant():
     assert ns.is_redundant(_ev(), owned, {"session_ids": {HOME_SID}}, cfg) == (False, "other-actor")
 
 
-def test_trusted_closer_on_owned_card_needs_no_approve():
-    """Miss 2: review-card closer, identity correct, home session IS the subscriber's."""
+def test_trusted_closer_on_owned_card_with_operator_approve_is_redundant():
+    """Miss 2 shape, with the operator's APPROVE: review-card closer, identity correct, home
+    session IS the subscriber's. The approve may be older than the window (owned card)."""
     cfg = ns.parse_config({})
     ev = _ev(id=1, task_id="t_fb95da9b", created_at=1791839400, actor_profile="review-card closer",
              payload={"summary": "Apollo merge pass (review-card closer, board default): vh#3852 landed"})
-    card = {"session_id": HOME_SID, "operator_profile": "default", "latest_approve": None}
+    card = {"session_id": HOME_SID, "operator_profile": "default",
+            "latest_approve": {"by": "apollo", "ts": 1791839400 - 3 * 86400}}
     # owner-wake shape: the receiver's own session ids
     assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (True, "closer-on-owned-card")
     # notifier shape: the subscription is the home chat
@@ -101,6 +108,7 @@ def test_owned_card_shortcut_requires_a_stamped_exact_closer():
     prefix = _ev(id=5, task_id="t_fb95da9b", created_at=1791839400, actor_profile="merge-pass follow-up", payload={})
     assert ns.is_redundant(prefix, owned, sub, cfg) == (False, "closer-without-operator-approve")
     exact = _ev(id=6, task_id="t_fb95da9b", created_at=1791839400, actor_profile="Merge-Pass", payload={})
+    owned["latest_approve"] = {"by": "default", "ts": 1791839400 - 60}
     assert ns.is_redundant(exact, owned, sub, cfg) == (True, "closer-on-owned-card")
 
 
@@ -109,3 +117,33 @@ def test_ownership_alone_never_suppresses_a_non_closer():
     ev = _ev(id=3, task_id="t_fb95da9b", created_at=1791839400, actor_profile="daedalus-opus", payload={})
     owned = {"session_id": HOME_SID, "operator_profile": "default", "latest_approve": None}
     assert ns.is_redundant(ev, owned, {"session_ids": {HOME_SID}}, cfg) == (False, "other-actor")
+
+
+def _owned_merge_close():
+    """t_b82f8f40 shape: stamped merge-pass close of a card the receiver owns."""
+    ev = _ev(id=7, task_id="t_b82f8f40", created_at=1796786280, actor_profile="kanban-review-merge-pass")
+    card = {"session_id": HOME_SID, "operator_profile": "default", "latest_approve": None}
+    return ev, card
+
+
+def test_stamped_closer_on_owned_card_without_approve_wakes_owner():
+    """t_54facc25: derived-approval merge, no operator approve -> delivered, both receiver shapes."""
+    cfg = ns.parse_config({})
+    ev, card = _owned_merge_close()
+    assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (False, "closer-on-owned-card-unapproved")
+    assert ns.is_redundant(ev, card, {"self_event_ids": set(), "is_home": True}, cfg) == (
+        False, "closer-on-owned-card-unapproved")
+
+
+def test_stamped_closer_on_owned_card_approved_by_other_operator_wakes_owner():
+    cfg = ns.parse_config({})
+    ev, card = _owned_merge_close()
+    card["latest_approve"] = {"by": "aegis", "ts": 1796786280 - 60}
+    assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (False, "closer-on-owned-card-unapproved")
+
+
+def test_stamped_closer_on_owned_card_approved_by_receiving_operator_is_redundant():
+    cfg = ns.parse_config({})
+    ev, card = _owned_merge_close()
+    card["latest_approve"] = {"by": "human:apollo", "ts": 1796786280 - 60}
+    assert ns.is_redundant(ev, card, {"session_ids": {HOME_SID}}, cfg) == (True, "closer-on-owned-card")
