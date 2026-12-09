@@ -4712,6 +4712,48 @@ def _cmd_session_closeout(args: argparse.Namespace) -> int:
     return kanban_session_closeout.run(args)
 
 
+def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
+    """set / show / clear ``<kanban_home>/state/session-orchestrator/<sid>`` (t_eb93a88d)."""
+    sid = (getattr(args, "session", None) or _caller_session_id() or "").strip()
+    if (not sid or os.path.basename(sid) != sid or re.search(r"[/\\:\x00]", sid)
+            or sid in (".", "..")):
+        # One plain file name on every host: no separator of any platform (Prism c66081cc0e09).
+        return _err("kanban session-orchestrator: no session (pass --session <sid>)", 2)
+    path = kb.session_orchestrator_dir() / sid
+    action = args.so_action
+    if action == "set":
+        orch = (args.orchestrator or "").strip()
+        if not orch or len(orch.split()) != 1 or orch == sid:
+            return _err("kanban session-orchestrator set: expected one orchestrator session id "
+                        "other than this session", 2)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Temp file + rename: an existing symlink at the path is replaced, never written
+        # through (Prism b6ac9a269121). mkstemp creates a NEW unique name (O_EXCL), so an
+        # existing setting that happens to look like a temp name is never removed.
+        import tempfile
+
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{sid}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(orch + "\n")
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        print(f"{sid}: orchestrator {orch} (a create naming no home is refused)")
+    elif action == "clear":
+        # Every file `show`/`create` would read: any id of this home (Prism 11b38a6f4f46).
+        found = kb.session_orchestrator_files(sid)
+        for f in found:
+            f.unlink(missing_ok=True)
+        print(f"{sid}: orchestrator cleared" if found else f"{sid}: no orchestrator set")
+    else:
+        orch = kb.session_orchestrator(sid)
+        print(f"{sid}: orchestrator {orch}" if orch else f"{sid}: no orchestrator set")
+    return 0
+
+
 def _cmd_home_index(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_home_index
 
@@ -5457,7 +5499,8 @@ _HANDLERS = {
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch, "admit": _cmd_admit,
     "studio-override": _cmd_studio_override,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
-    "home-index": _cmd_home_index, "session-closeout": _cmd_session_closeout,
+    "home-index": _cmd_home_index, "session-orchestrator": _cmd_session_orchestrator,
+    "session-closeout": _cmd_session_closeout,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat, "resource": _cmd_resource,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-status": _cmd_notify_status,

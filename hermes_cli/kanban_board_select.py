@@ -30,7 +30,7 @@ ABSENT_POLICY = BARE_VERB_REFUSE
 # Verbs that address no single board: they sweep every board, or touch none.
 BOARD_AGNOSTIC_VERBS = frozenset({
     "clone", "base-check", "budget", "home-index", "session-closeout", "notify-status", "locate",
-    "dispatch-pause", "dispatch-resume",
+    "dispatch-pause", "dispatch-resume", "session-orchestrator",
 })
 
 _POLICY_CACHE: dict[str, tuple[Optional[tuple[int, int]], str]] = {}

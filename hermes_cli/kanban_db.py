@@ -4060,6 +4060,10 @@ def is_operator_home(session_id: Any) -> bool:
 class UnhomedCreateError(ValueError):
     """``create`` would mint a card no session can drive (``unhomed``)."""
 
+
+class OrchestratorHomeRequired(ValueError):
+    """``create`` named no home from a session with an orchestrator setting (t_eb93a88d)."""
+
 # Who is minting a card (t_6281f908, Ace 2026-10-03 14:42 option A, D-O1/D-O2).
 # Automated minters (a dispatched worker, a cron script, the gateway's
 # in-process ``/kanban``) with no resolvable home are REFUSED unless they say
@@ -4184,6 +4188,73 @@ def stamp_origin_body(body: Optional[str], origin_line: str) -> str:
         return body or ""
     rest = (body or "").strip("\n")
     return f"{origin_line}\n\n{rest}" if rest.strip() else origin_line
+
+
+def session_orchestrator_dir() -> Path:
+    """``<kanban_home>/state/session-orchestrator/``: one file per session that
+    has an orchestrator, named by any id of that session's home, holding the
+    orchestrator's session id. Undo = delete the file (t_eb93a88d)."""
+    return kanban_home() / "state" / "session-orchestrator"
+
+
+def session_orchestrator(session_id: Optional[str]) -> Optional[str]:
+    """The orchestrator session set for ``session_id`` (any id of its home
+    lineage), or None. A blank, multi-token or self-pointing setting is
+    ignored. Fail-open: any read error is None (behaviour unchanged)."""
+    files = session_orchestrator_files(session_id)
+    if not files:
+        return None
+    try:
+        tokens = files[0].read_text(encoding="utf-8-sig").split()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if len(tokens) != 1 or tokens[0] in home_ids(str(session_id).strip()):
+        return None
+    return tokens[0]
+
+
+def session_orchestrator_files(session_id: Optional[str]) -> list[Path]:
+    """The setting files that apply to ``session_id``: its own first, then any
+    other id of its home lineage (sorted). Empty on any read error."""
+    sid = (str(session_id).strip() if session_id else "")
+    if not sid or is_unhomed(sid) or is_operator_home(sid):
+        return []
+    d = session_orchestrator_dir()
+    try:
+        names = {p.name for p in d.iterdir() if p.is_file()}
+    except OSError:
+        return []
+    if not names:
+        return []
+    lineage = home_ids(sid)
+    return [d / n for n in ([sid] if sid in names else []) + sorted((lineage - {sid}) & names)]
+
+
+def orchestrator_create_refusal(
+    conn: sqlite3.Connection,
+    caller_sid: Optional[str],
+    parents: Iterable[str] = (),
+    *,
+    creator_task_id: Optional[str] = None,
+    caller_over_foreign_parent: bool = False,
+) -> Optional[str]:
+    """The one-line refusal for a create that names NO home from a session with
+    an orchestrator setting, or None (t_eb93a88d). Never remaps: the caller
+    names the home. A home inherited from a parent / creator / worker lineage
+    counts as named; only a card that would fall back to the caller's own
+    session is refused. Called by :func:`create_task` only."""
+    orch = session_orchestrator(caller_sid)
+    if not orch:
+        return None
+    caller = str(caller_sid).strip()
+    home, _ = _resolve_birth_session(
+        conn, caller, parents, creator_task_id=creator_task_id,
+        caller_over_foreign_parent=caller_over_foreign_parent)
+    lineage_home, _ = _resolve_birth_session(conn, None, parents, creator_task_id=creator_task_id)
+    if not is_unhomed(lineage_home) and home == lineage_home:
+        return None
+    return (f"this session has an orchestrator ({orch}): pass --session {orch}, "
+            f"or --session {caller} to keep it here")
 
 
 def _resolve_birth_session(
@@ -6459,6 +6530,7 @@ def create_task(
     duplicate_guard: bool = False,
     force_reason: Optional[str] = None,
     require_home: bool = False,
+    home_named: bool = False,
     until: Optional[int] = None,
     time_gate_guard: bool = False,
     i_mean_blocks: bool = False,
@@ -6676,6 +6748,14 @@ def create_task(
             raise ValueError('--continues cannot be combined with different explicit parents')
         parents = (continues,)
         parents_kind = LINK_KIND_DERIVED_FROM
+    # t_eb93a88d: a CLI/tool create from a session with an orchestrator setting must name
+    # the home; never remapped. Judged on the EFFECTIVE parents (incl. --continues) and the
+    # resolved session; ``home_named`` = the caller's session_id survived resolution.
+    if require_home and not session_explicit and not home_named and (
+            refusal := orchestrator_create_refusal(
+                conn, session_id, parents, creator_task_id=creator_task_id,
+                caller_over_foreign_parent=not home_with_parent)):
+        raise OrchestratorHomeRequired(f"kanban create: {refusal}")
     created_by = created_by or _ambient_session_env("HERMES_SESSION_PROFILE") or None
     requested_session_id, unstamped_body = session_id, body
     birth = _resolve_birth_session(

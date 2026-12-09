@@ -1767,6 +1767,9 @@ def _handle_create(args: dict, **kw) -> str:
                 initial_status=str(args.get("initial_status") or "running"), triage=bool(triage)),
             created_by=_persisted_identity(), session_id=None if unhomed else session_id,
             session_explicit=unhomed, require_home=True,
+            # Named only if it SURVIVED resolution: a discarded raw session_id fell back
+            # to the caller above (Prism e4bda5926881).
+            home_named=bool(_persisted_session_id(args.get("session_id"))),
             duplicate_guard=True, force_reason=force_reason,
             until=until, time_gate_guard=True, i_mean_blocks=i_mean_blocks)
         dup_warning = kb.near_duplicate_warning(conn, new_tid)
