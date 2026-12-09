@@ -4202,15 +4202,17 @@ def session_orchestrator(session_id: Optional[str]) -> Optional[str]:
     lineage), or None. A blank, multi-token or self-pointing setting is
     ignored. Fail-open: any read error is None (behaviour unchanged)."""
     files = session_orchestrator_files(session_id)
-    if not files:
-        return None
-    try:
-        tokens = files[0].read_text(encoding="utf-8-sig").split()
-    except (OSError, UnicodeDecodeError):
-        return None
-    if len(tokens) != 1 or tokens[0] in home_ids(str(session_id).strip()):
-        return None
-    return tokens[0]
+    lineage = home_ids(str(session_id).strip()) if files else frozenset()
+    # An invalid file is skipped and the rest of the lineage is read (t_043d310e,
+    # Prism 0044d30d059e): one bad setting must not hide a good one.
+    for f in files:
+        try:
+            tokens = f.read_text(encoding="utf-8-sig").split()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if len(tokens) == 1 and tokens[0] not in lineage:
+            return tokens[0]
+    return None
 
 
 def session_orchestrator_files(session_id: Optional[str]) -> list[Path]:

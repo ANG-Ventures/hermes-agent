@@ -1737,41 +1737,50 @@ def _handle_create(args: dict, **kw) -> str:
             # whatever the caller's env (script/cron creates carry no gateway identity).
             or bool(not unhomed and args.get("session_id") and session_id
                     and routable_home_target(session_id) is not None))
-        new_tid = kb.create_task(
-            conn, title=str(title).strip(), body=args.get("body"), assignee=str(assignee),
-            parents=tuple(parents), parents_kind=parents_kind, continues=args.get("continues"),
-            workspace_of=args.get("workspace_of") or None,
-            tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
-            priority=(_opt_int(args.get("priority")) if args.get("priority") is not None
-                      else _tool_default_priority(conn)),
-            workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
-            # Board-project inheritance must read the board this call opened, not the
-            # session's current board.
-            board=args.get("board"),
-            project_source_task_id=project_source_task_id, triage=triage,
-            creator_task_id=self_tid,
-            idempotency_key=args.get("idempotency_key"),
-            max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
-            model_override=model_override, provider_override=provider_override,
-            force_model_reason=force_model, keep_literal_model=bool(model_rewritten),
-            flagship_override_reason=allow_flagship,
-            flagship_override_author=_persisted_identity(),
-            reasoning_effort=reasoning_effort,
-            goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
-            completion_contract=args.get("completion_contract"),
-            # Only the caller's own choice; create_task applies the default and records which.
-            boomerang_wake=boomerang_arg,
-            initial_status=str(args.get("initial_status") or "running"),
-            # Fan-out brake: worker-created cards park per kanban.worker_created_status.
-            forced_status=_worker_policy.resolve_park_status(
-                initial_status=str(args.get("initial_status") or "running"), triage=bool(triage)),
-            created_by=_persisted_identity(), session_id=None if unhomed else session_id,
-            session_explicit=unhomed, require_home=True,
-            # Named only if it SURVIVED resolution: a discarded raw session_id fell back
-            # to the caller above (Prism e4bda5926881).
-            home_named=bool(_persisted_session_id(args.get("session_id"))),
-            duplicate_guard=True, force_reason=force_reason,
-            until=until, time_gate_guard=True, i_mean_blocks=i_mean_blocks)
+        try:
+            new_tid = kb.create_task(
+                conn, title=str(title).strip(), body=args.get("body"), assignee=str(assignee),
+                parents=tuple(parents), parents_kind=parents_kind, continues=args.get("continues"),
+                workspace_of=args.get("workspace_of") or None,
+                tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
+                priority=(_opt_int(args.get("priority")) if args.get("priority") is not None
+                          else _tool_default_priority(conn)),
+                workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
+                # Board-project inheritance must read the board this call opened, not the
+                # session's current board.
+                board=args.get("board"),
+                project_source_task_id=project_source_task_id, triage=triage,
+                creator_task_id=self_tid,
+                idempotency_key=args.get("idempotency_key"),
+                max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
+                model_override=model_override, provider_override=provider_override,
+                force_model_reason=force_model, keep_literal_model=bool(model_rewritten),
+                flagship_override_reason=allow_flagship,
+                flagship_override_author=_persisted_identity(),
+                reasoning_effort=reasoning_effort,
+                goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
+                completion_contract=args.get("completion_contract"),
+                # Only the caller's own choice; create_task applies the default and records which.
+                boomerang_wake=boomerang_arg,
+                initial_status=str(args.get("initial_status") or "running"),
+                # Fan-out brake: worker-created cards park per kanban.worker_created_status.
+                forced_status=_worker_policy.resolve_park_status(
+                    initial_status=str(args.get("initial_status") or "running"), triage=bool(triage)),
+                created_by=_persisted_identity(), session_id=None if unhomed else session_id,
+                session_explicit=unhomed, require_home=True,
+                # Named only if it SURVIVED resolution: a discarded raw session_id fell back
+                # to the caller above (Prism e4bda5926881).
+                home_named=bool(_persisted_session_id(args.get("session_id"))),
+                duplicate_guard=True, force_reason=force_reason,
+                until=until, time_gate_guard=True, i_mean_blocks=i_mean_blocks)
+        except kb.OrchestratorHomeRequired as exc:
+            # t_043d310e: name the tool's parameter, and say plainly when the named
+            # home is a session this profile cannot see (another profile's).
+            raw = str(args.get("session_id") or "").strip()
+            if raw and not _persisted_session_id(raw):
+                raise _Reject(f"kanban_create: home {raw} is not a session of this profile: "
+                              f"create it from the CLI with --session {raw}") from exc
+            raise ValueError(str(exc).replace("--session ", "session_id=")) from exc
         dup_warning = kb.near_duplicate_warning(conn, new_tid)
         scope_warning = kb.inferred_scope_warning(kb.get_task(conn, new_tid).body)
         # Placeholder-assignee lint (``default``/``apollo``/``human:x``) runs inside
