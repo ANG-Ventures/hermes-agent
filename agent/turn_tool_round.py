@@ -103,7 +103,8 @@ def run_tool_round(
     if _invalid_batch_calls:
         _append_tool_error_results(  # card-masked synthetic rows (t_110f649d)
             messages, _invalid_batch_calls,
-            lambda tc: _invalid_tool_name_error_content(tc.function.name, agent.valid_tool_names),
+            lambda tc: _invalid_tool_name_error_content(tc.function.name, agent.valid_tool_names,
+                                                        getattr(agent, "_fork_denied_tool_names", ())),
         )
         assistant_message.tool_calls = [
             tc for tc in assistant_message.tool_calls if tc.function.name in agent.valid_tool_names

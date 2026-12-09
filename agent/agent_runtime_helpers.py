@@ -2893,8 +2893,9 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     ``TodoTool_tool`` reduces fully, then fuzzy match) before aborting. Returns the repaired
     name if in valid_tool_names, else None."""
     from difflib import get_close_matches
-    if not tool_name:
-        return None
+    denied = getattr(agent, "_fork_denied_tool_names", None) or frozenset()
+    if not tool_name or tool_name in denied:
+        return None   # t_91e37407: a fork's leaf-denied schema tool is refused by name, never repaired
     # VolcEngine api/plan leaks XML attribute fragments into tool_use.name (`terminal"
     # parameter="command" ...`); trim at the first quote/angle bracket. Do NOT split on whitespace:
     # "write file" must reach ``_norm`` -> ``write_file``.
@@ -2931,11 +2932,15 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
             if stripped:
                 extra.update((stripped, _norm(stripped), _camel_snake(stripped)))
         cands |= extra
+    if cands & denied:
+        return None   # a case/separator/suffix variant of a fork-denied name is refused, not repaired
     for c in cands:
         if c and c in agent.valid_tool_names:
             return c
-    matches = get_close_matches(lowered, agent.valid_tool_names, n=1, cutoff=0.7)
-    return matches[0] if matches else None
+    # Fuzzy over valid + denied: a near-miss of a denied name stays refused instead of landing on a
+    # different (valid) tool. ``denied`` is empty outside a fork, so the match is unchanged there.
+    matches = get_close_matches(lowered, set(agent.valid_tool_names) | denied, n=1, cutoff=0.7)
+    return matches[0] if matches and matches[0] not in denied else None
 
 
 # Placeholder for an empty non-final message the provider would reject. Kept identical to the stub
