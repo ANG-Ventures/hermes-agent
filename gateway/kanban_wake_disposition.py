@@ -29,6 +29,8 @@ its ``trigger``. The payload is the event payload, plus two keys the caller reso
   Anything else (False / None / missing) leaves today's rows deciding (t_6e9f48cc).
 - ``human_reviewer``: True only when the handback's reviewer (the event's ``reviewer``, else the
   card's assignee) is the human sentinel and the row's stop file is absent (t_efb6f435).
+- ``first_read_fork``: False when that human-review handback's PR class takes no first-read child
+  (t_018f1a47: Prism reviewed it, or it is test-only / prose). Missing/True leaves the row as it was.
 - ``park_return``: True only when the event is the board's ``lifecycle_entry_repair`` re-entry into
   review, its reviewer is the human sentinel and the row's stop file is absent (t_ff6f4be4).
 
@@ -138,9 +140,12 @@ _TABLE: tuple = (
     # (``human`` / ``human:<name>``): the operator owes a read, so a child does the first read
     # (stage it and surface, or send back a plainly incomplete handback; never approve or land)
     # instead of a bare home-session turn (t_efb6f435). The caller sets ``human_reviewer`` (False
-    # while the row's stop file is present). A dirty PR keeps its own row below.
+    # while the row's stop file is present). A dirty PR keeps its own row below. t_018f1a47: the caller
+    # sets ``first_read_fork`` False when the PR class is not "code that Prism did not review" (reviewed,
+    # in review, test-only or prose): the handback then falls to the plain-wake row below.
     _Row(3, "own_repo_review_human",
          lambda c: _own_review(c) and c.payload.get("human_reviewer") is True
+         and c.payload.get("first_read_fork") is not False
          and _pr_state(c) in ("green", "pending", "red"), AUTO, MODE_FORK),
     # Tier 3 — the merge pass owns a green/pending own-repo handback, and a red one without a
     # conflict too: a red check has not held a merge since 2026-11-09, so no child proves the red

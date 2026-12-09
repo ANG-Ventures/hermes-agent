@@ -940,6 +940,124 @@ def row_enabled(name: str) -> bool:
         return True
 
 
+#: t_018f1a47: which own_repo_review_human handbacks get a first-read child. ``unreviewed_code`` (default): only
+#: a code PR Prism did not review at its head (a policy/budget skip, the round cap, no verdict or no record); a
+#: Prism-reviewed, in-review, test-only or prose PR gets the plain wake instead. ``always``: every one (as before).
+FIRST_READ_FORK_KEY = "boomerang_first_read_fork"
+FIRST_READ_ALWAYS, FIRST_READ_UNREVIEWED = "always", "unreviewed_code"
+#: Prism states at the head that already gave the PR a read (or will: a review of this head is in flight).
+_PRISM_READ_STATES = frozenset({"reviewed", "reviewing"})
+_PROSE_SUFFIXES = (".md", ".mdx", ".rst", ".txt")
+
+
+def first_read_fork_mode() -> str:
+    """``kanban.boomerang_first_read_fork``, read every tick; anything but ``always`` is the default rule."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        value = ((load_config_readonly() or {}).get("kanban") or {}).get(FIRST_READ_FORK_KEY)
+    except Exception:
+        value = None
+    return FIRST_READ_ALWAYS if str(value or "").strip().lower() == FIRST_READ_ALWAYS else FIRST_READ_UNREVIEWED
+
+
+def _default_pr_files(repo: str, number: int) -> Optional[list]:
+    """Every changed path of the PR (REST, paged), or None when any page is unreadable."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    from gateway import kanban_owner_wake as _ow
+
+    out: list = []
+    for page in range(1, 31):   # GitHub lists at most 3000 files
+        rows = _ow._gh_json(f"repos/{repo}/pulls/{int(number)}/files?per_page=100&page={page}")
+        if not isinstance(rows, list):
+            return None
+        out.extend(str((r or {}).get("filename") or "") for r in rows if isinstance(r, dict))
+        if len(rows) < 100:
+            return out
+    return None
+
+
+#: Seam (tests): ``(repo, number) -> [path] | None``.
+pr_files_fn = _default_pr_files
+
+
+def _is_test_path(path: str) -> bool:
+    parts = path.lower().split("/")
+    name = parts[-1]
+    return (any(p in ("tests", "test") for p in parts[:-1]) or name.startswith("test_")
+            or name.endswith(("_test.py", ".test.ts", ".test.js")) or name == "conftest.py")
+
+
+def _is_prose_path(path: str) -> bool:
+    low = path.lower()
+    return low.endswith(_PROSE_SUFFIXES) or low.split("/")[0] == "docs"
+
+
+def path_class(files: Optional[list]) -> str:
+    """``prose`` (every path is prose), ``test-only`` (every path is a test or prose, one test at least) or
+    ``code``. An unreadable or empty list is ``code`` (the fork stays, as before)."""
+    files = [f for f in files or [] if f]
+    if not files:
+        return "code"
+    if all(_is_prose_path(f) for f in files):
+        return "prose"
+    if all(_is_test_path(f) or _is_prose_path(f) for f in files):
+        return "test-only"
+    return "code"
+
+
+def first_read_class(kb: Any, conn: Any, task_id: str, task_result: Any, payload: Optional[dict], run_id: Any,
+                     memo: dict) -> tuple:
+    """``(fork, class)`` of a human-review handback: fork the first read only for a code PR Prism did not review
+    at its head. ``class`` is ``always`` / ``test-only`` / ``prose`` / ``code/<prism state>`` per PR (comma
+    joined). Any unreadable piece reads as code / ``unknown``: the fork stays (today's behaviour)."""
+    if first_read_fork_mode() == FIRST_READ_ALWAYS:
+        return True, FIRST_READ_ALWAYS
+    from gateway import kanban_prism_answers as _pa
+
+    try:
+        refs = _handback_refs(kb, conn, task_result, payload, run_id)
+    except Exception:
+        refs = []
+    if not refs:
+        return True, "code/unknown"
+    classes = []
+    for ref in refs:
+        repo, number = ref.repo, int(ref.number)
+        try:
+            files = pr_files_fn(repo, number)
+        except Exception:
+            files = None
+        cls = path_class(files)
+        if cls == "code":
+            key = (repo.lower(), number)
+            if key not in memo:
+                fn = _health_fn()
+                try:
+                    memo[key] = fn(repo, number) if fn is not None else None
+                except Exception:
+                    memo[key] = None
+            head = str((memo.get(key) or {}).get("head") or "")
+            cls = f"code/{_pa.review_state(repo, number, head, task_id) or 'unknown'}"
+        classes.append(cls)
+    fork = any(c.startswith("code/") and c[5:] not in _PRISM_READ_STATES for c in classes)
+    return fork, ",".join(classes)
+
+
+def _set_first_read(kb: Any, conn: Any, task_id: str, task_result: Any, payload: dict, raw: Optional[dict],
+                    run_id: Any, memo: dict) -> None:
+    """Sets ``first_read_fork`` / ``pr_class`` on a payload that would match own_repo_review_human (only then:
+    the class costs a REST read and a Prism read)."""
+    if not (payload.get("own_repo") is True and payload.get("human_reviewer") is True
+            and str(payload.get("pr_state") or "") in ("green", "pending", "red")):
+        return
+    fork, cls = first_read_class(kb, conn, task_id, task_result, raw, run_id, memo)
+    payload["first_read_fork"], payload["pr_class"] = fork, cls
+    logger.info("kanban boomerang-wake: %s review handback class %s -> %s", task_id, cls,
+                "first-read child" if fork else "plain wake")
+
+
 def claim_key(board: Optional[str], task_id: str, event_id: Any) -> str:
     return f"{board or 'default'}|{task_id}|{int(event_id)}"
 
@@ -1091,8 +1209,10 @@ def collect_candidates(kb: Any, conn: Any, board: str, task: Any, events: list, 
                                      pr_health, memo)
             payload["human_reviewer"] = human_reviewer(ev.payload, task)
             payload["park_return"] = park_return(ev.payload, task)
+            _set_first_read(kb, conn, task_id, _field(task, "result"), payload, ev.payload, ev.run_id, memo)
         disp = classify_event(ev.kind, payload, task, retries)
-        if disp.verdict == "auto":
+        # t_018f1a47: every AUTO row honours kanban.boomerang_wake_rows.<row>: false (today's wake instead)
+        if disp.verdict == "auto" and row_enabled(disp.row):
             out[ev.id] = disp
     return out
 
@@ -3600,16 +3720,24 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
                                human_reviewer=human_reviewer(i.get("payload"), task))
                 if row_enabled(ROW_REVIEW_ALL_ANSWERED):
                     payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
+                _set_first_read(kb, conn, task_id, _field(task, "result"), payload, i.get("payload"),
+                                _event_run_id(conn, i), memo)
             disp = classify_event(str(i.get("kind") or ""), payload, task, retries)
-            if disp.row == ROW_REVIEW_DEADMAN and not row_enabled(ROW_REVIEW_DEADMAN):
-                continue   # row off: the owner-wake delivers the deadman page as today's turn
-            if disp.row == ROW_MECHANICAL_WAKE and not row_enabled(ROW_MECHANICAL_WAKE):
-                continue   # row off: the owner-wake delivers the mechanical wake as today's turn
+            if not row_enabled(disp.row):
+                continue   # row off (t_018f1a47: any AUTO row): the owner-wake delivers it as today's turn
             if disp.verdict == "auto":
                 out[int(i["event_id"])] = disp
         return out
     finally:
         conn.close()
+
+
+def _event_run_id(conn: Any, item: dict) -> Any:
+    try:
+        row = conn.execute("SELECT run_id FROM task_events WHERE id = ?", (int(item["event_id"]),)).fetchone()
+    except Exception:
+        return None
+    return row[0] if row else None
 
 
 def _owner_all_answered(kb: Any, conn: Any, task: Any, item: dict, memo: dict) -> Optional[bool]:

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -103,6 +104,60 @@ def _default_open_keys(repo: str, pr: int, head: str, card: str) -> Optional[lis
 
 #: Seam (tests): ``(repo, pr, head, card) -> [key12] | None``.
 open_keys_fn: Callable[..., Optional[list]] = _default_open_keys
+
+
+#: t_018f1a47: ``at-head --prism-only`` kind -> did Prism review this head. ``reviewed`` (a real review, clean or
+#: not), ``reviewing`` (a review of this head is in flight), ``skipped`` (a policy/budget/docs skip record),
+#: ``cap`` (round cap), ``none`` (no verdict, or no record at all). Anything else is unreadable (None).
+_AT_HEAD_STATE = {"verdict-clean": "reviewed", "carried": "reviewed", "open-p0p1": "reviewed",
+                  "skipped": "skipped", "round-cap": "cap", "no-verdict": "none", "in-flight": "reviewing"}
+_VERDICT_RE = re.compile(r"^VERDICT (?:CLEAN|NOT-CLEAN) (\S+) lands=(?:yes|no) (.*)$", re.M)
+_NOT_STARTED = "round not started"
+
+
+def parse_at_head(out: str) -> Optional[str]:
+    """The Prism record state at the head from ``at-head --prism-only`` stdout (its last VERDICT line)."""
+    found = _VERDICT_RE.findall(out or "")
+    if not found:
+        return None
+    kind, reason = found[-1]
+    if kind == "in-flight" and _NOT_STARTED in reason:
+        return "none"
+    if kind == "verdict-clean" and "SKIPPED-BY-POLICY" in reason:
+        return "skipped"
+    return _AT_HEAD_STATE.get(kind)
+
+
+def _default_review_state(repo: str, pr: int, head: str, card: str) -> Optional[str]:
+    script = _scripts() / "prism_soft_gate.py"
+    if os.environ.get("PYTEST_CURRENT_TEST") or not script.is_file():   # no live Prism read from pytest
+        return None
+    argv = [sys.executable, str(script), "at-head", "--repo", repo, "--pr", str(int(pr)), "--head", head,
+            "--prism-only"] + (["--card", card] if card else [])
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=ROUND_TIMEOUT_S, stdin=subprocess.DEVNULL, cwd=str(script.parent.parent))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.debug("kanban prism answers: at-head failed (%s)", exc)
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    return parse_at_head(proc.stdout or "")
+
+
+#: Seam (tests): ``(repo, pr, head, card) -> "reviewed"|"reviewing"|"skipped"|"cap"|"none"|None``.
+review_state_fn: Callable[..., Optional[str]] = _default_review_state
+
+
+def review_state(repo: str, pr: int, head: str, card: str) -> Optional[str]:
+    """t_018f1a47: Prism's record state at ``head`` (see ``_AT_HEAD_STATE``); None when unreadable."""
+    if not (repo and pr and re.fullmatch(r"[0-9a-f]{40}", str(head or ""))):
+        return None
+    try:
+        return review_state_fn(repo, int(pr), str(head), str(card or ""))
+    except Exception as exc:
+        logger.debug("kanban prism answers: review state of %s#%s unread (%s)", repo, pr, exc)
+        return None
 
 
 def all_answered(repo: str, pr: int, head: str, card: str, texts: Iterable[Any]) -> Optional[bool]:

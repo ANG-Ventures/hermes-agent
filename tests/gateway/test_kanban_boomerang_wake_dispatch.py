@@ -3960,3 +3960,144 @@ def test_derived_approve_next_to_a_rowless_comment_event_still_refuses(env):
         with kb.write_txn(conn):
             kb._append_event(conn, tid, "commented", {"author": "default", "len": len(DERIVED)})  # noqa: SLF001
     assert _desk_sendbacks(env, tid, entry) == 0
+
+
+# --- t_018f1a47: the first read forks only for a code PR Prism did not review; every AUTO row has its switch ------
+
+
+def _classed(env, pr, *, files=("gateway/run.py",), prism="skipped"):
+    """A green human-review handback on PR ``pr`` whose changed paths are ``files`` and whose Prism state at the head
+    is ``prism`` (the at-head --prism-only read, a seam)."""
+    from gateway import kanban_prism_answers as pa
+
+    seen: list = []
+    env["monkeypatch"].setattr(ah, "pr_files_fn", lambda repo, n: list(files))
+    env["monkeypatch"].setattr(pa, "review_state_fn", lambda repo, n, head, card: seen.append(head) or prism)
+    _green(env, pr)
+    tid = _card(env)
+    _sub(tid)
+    _human_handback(tid, pr)
+    return tid, seen
+
+
+def _write_config(text: str) -> None:
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("prism", ["reviewed", "reviewing"])
+def test_prism_reviewed_code_pr_handback_makes_no_fork(env, prism):
+    """RED before: every human-review handback forked. Prism read this head: the owner gets the plain wake."""
+    tid, seen = _classed(env, 3301, prism=prism)
+    turns = _tick(env)
+    assert env["dispatched"] == [] and _claims() == {}
+    assert _turn_kinds(turns) == ["notifier"] and tid in turns[0].text
+    assert seen == ["c" * 40], "the Prism state is read at the PR's live head"
+
+
+@pytest.mark.parametrize("prism", ["skipped", "cap", "none", None])
+def test_code_pr_prism_did_not_review_makes_the_fork(env, prism):
+    """A policy skip, the round cap, no record, or an unreadable Prism state: the first-read child runs."""
+    tid, _ = _classed(env, 3302, prism=prism)
+    turns = _tick(env)
+    assert [(e["row"], e["task_id"]) for e in env["dispatched"]] == [("own_repo_review_human", tid)]
+    assert turns == []
+
+
+@pytest.mark.parametrize("files", [("tests/gateway/test_x.py",), ("docs/a.md", "README.md"),
+                                   ("tests/test_y.py", "CHANGELOG.md")])
+def test_test_only_or_prose_pr_makes_no_fork(env, files):
+    tid, seen = _classed(env, 3303, files=files, prism="skipped")
+    turns = _tick(env)
+    assert env["dispatched"] == [] and _turn_kinds(turns) == ["notifier"]
+    assert seen == [], "no Prism read for a PR the path class already settles"
+
+
+def test_always_restores_the_fork(env):
+    _write_config("kanban:\n  boomerang_first_read_fork: always\n")
+    tid, seen = _classed(env, 3304, files=("tests/test_z.py",), prism="reviewed")
+    _tick(env)
+    assert [e["row"] for e in env["dispatched"]] == ["own_repo_review_human"] and seen == []
+
+
+def test_path_class():
+    assert ah.path_class(["gateway/run.py", "tests/test_run.py"]) == "code"
+    assert ah.path_class(["tests/gateway/test_a.py", "conftest.py"]) == "test-only"
+    assert ah.path_class(["docs/x.png", "SKILL.md"]) == "prose"
+    assert ah.path_class(None) == "code" and ah.path_class([]) == "code"
+
+
+def test_parse_at_head_states():
+    from gateway import kanban_prism_answers as pa
+
+    line = "VERDICT {} {} lands={} r#1 @ abc: {}"
+    assert pa.parse_at_head(line.format("CLEAN", "verdict-clean", "yes", "verified COMPLETED review x")) == "reviewed"
+    assert pa.parse_at_head(line.format("NOT-CLEAN", "open-p0p1", "no", "2 open P0/P1")) == "reviewed"
+    assert pa.parse_at_head(line.format("NOT-CLEAN", "skipped", "no", "skips")) == "skipped"
+    assert pa.parse_at_head(line.format("CLEAN", "round-cap", "yes", "3/3 completed")) == "cap"
+    assert pa.parse_at_head(line.format("NOT-CLEAN", "no-verdict", "no", "no verified")) == "none"
+    assert pa.parse_at_head(line.format("NOT-CLEAN", "in-flight", "no",
+                                        "no Prism record at abc: round not started")) == "none"
+    assert pa.parse_at_head(line.format("NOT-CLEAN", "in-flight", "no", "review in flight 3m")) == "reviewing"
+    assert pa.parse_at_head(line.format("NOT-CLEAN", "unknown", "no", "store stale")) is None
+    assert pa.parse_at_head("") is None
+
+
+def _changes_requested(tid) -> None:
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+        kb._append_event(conn, tid, "changes_requested", {"reason": "fix the lint"})  # noqa: SLF001
+
+
+def _row_event(env, row) -> str:
+    tid = _card(env)
+    _sub(tid)
+    if row == "completed":
+        _worker_close(tid)
+    elif row == "blocked_assess":
+        _block(tid)
+    elif row == "changes_requested":
+        _changes_requested(tid)
+    elif row == "own_repo_review_human":
+        _green(env, 3310)
+        _human_handback(tid, 3310)
+    else:   # own_repo_review_red: a conflicted PR
+        _dirty(env, 3311)
+        _handback(tid, 3311)
+    return tid
+
+
+ROWS = ["completed", "blocked_assess", "changes_requested", "own_repo_review_human", "own_repo_review_red"]
+
+
+@pytest.mark.parametrize("row", ROWS)
+def test_row_switch_on_forks_its_row(env, row):
+    tid = _row_event(env, row)
+    _tick(env)
+    assert [(e["row"], e["task_id"]) for e in env["dispatched"]] == [(row, tid)]
+
+
+@pytest.mark.parametrize("row", ROWS)
+def test_row_switch_false_stops_its_row(env, row):
+    """RED before for every row here: only mechanical_wake / review_deadman / review_all_answered read the switch."""
+    _write_config(f"kanban:\n  boomerang_wake_rows:\n    {row}: false\n")
+    _row_event(env, row)
+    _tick(env)
+    assert env["dispatched"] == [] and _claims() == {}
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_owner_wake_candidates_honour_the_row_switch(env, on):
+    """The owner-wake path (red/dirty review handbacks) reads the same switch for every AUTO row."""
+    if not on:
+        _write_config("kanban:\n  boomerang_wake_rows:\n    own_repo_review_red: false\n")
+    _dirty(env, 3312)
+    tid = _card(env)
+    _handback(tid, 3312)
+    with kb.connect_closing() as conn:
+        ev = [e for e in kb.list_events(conn, tid) if e.kind == "review_requested"][-1]
+    item = {"event_id": ev.id, "kind": ev.kind, "payload": ev.payload, "pr_state": "dirty (merge conflict)"}
+    cands = ah._owner_candidates(None, tid, [item])   # noqa: SLF001
+    cands.pop("task", None)
+    assert [d.row for d in cands.values()] == (["own_repo_review_red"] if on else [])
