@@ -1081,6 +1081,12 @@ _SPECS = [
         _json_flag(help="Print the machine summary (counts, cards_listed, gates, open, cost) as JSON"),
     ], help="Render one Obsidian-ready closeout for a session's cards: accounting, waves, rulings, "
             "open remainder, cost, incidents, docs, ang-closeout gates (read-only)"),
+    _cmd("session-orchestrator", [
+        _arg("so_action", choices=("set", "show", "clear"), help="set / show / clear the setting"),
+        _arg("orchestrator", nargs="?", help="set: the orchestrator's session id"),
+        _arg("--session", help="The session the setting is for (default: this session)"),
+    ], help="A session with an orchestrator setting must name the home of every card it creates "
+            "(create without --session/--home is refused)"),
     _cmd("home-index", [
         _arg("--check", action="store_true", help="Report drift only; exit 1 when drift >= 1"),
         _json_flag(),

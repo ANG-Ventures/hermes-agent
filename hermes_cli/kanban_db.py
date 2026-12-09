@@ -4186,6 +4186,66 @@ def stamp_origin_body(body: Optional[str], origin_line: str) -> str:
     return f"{origin_line}\n\n{rest}" if rest.strip() else origin_line
 
 
+def session_orchestrator_dir() -> Path:
+    """``<kanban_home>/state/session-orchestrator/``: one file per session that
+    has an orchestrator, named by any id of that session's home, holding the
+    orchestrator's session id. Undo = delete the file (t_eb93a88d)."""
+    return kanban_home() / "state" / "session-orchestrator"
+
+
+def session_orchestrator(session_id: Optional[str]) -> Optional[str]:
+    """The orchestrator session set for ``session_id`` (any id of its home
+    lineage), or None. A blank, multi-token or self-pointing setting is
+    ignored. Fail-open: any read error is None (behaviour unchanged)."""
+    sid = (str(session_id).strip() if session_id else "")
+    if not sid or is_unhomed(sid) or is_operator_home(sid):
+        return None
+    d = session_orchestrator_dir()
+    try:
+        names = {p.name for p in d.iterdir() if p.is_file()}
+    except OSError:
+        return None
+    if not names:
+        return None
+    lineage = home_ids(sid)
+    for name in ([sid] if sid in names else []) + sorted((lineage - {sid}) & names):
+        try:
+            tokens = (d / name).read_text(encoding="utf-8-sig").split()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if len(tokens) != 1 or tokens[0] in lineage or tokens[0] == sid:
+            return None
+        return tokens[0]
+    return None
+
+
+def orchestrator_create_refusal(
+    conn: sqlite3.Connection,
+    caller_sid: Optional[str],
+    parents: Iterable[str] = (),
+    *,
+    creator_task_id: Optional[str] = None,
+    caller_over_foreign_parent: bool = False,
+) -> Optional[str]:
+    """The one-line refusal for a create that names NO home from a session with
+    an orchestrator setting, or None (t_eb93a88d). Never remaps: the caller
+    names the home. A home inherited from a parent / creator / worker lineage
+    counts as named; only a card that would fall back to the caller's own
+    session is refused. Call only for a non-explicit create."""
+    orch = session_orchestrator(caller_sid)
+    if not orch:
+        return None
+    caller = str(caller_sid).strip()
+    home, _ = _resolve_birth_session(
+        conn, caller, parents, creator_task_id=creator_task_id,
+        caller_over_foreign_parent=caller_over_foreign_parent)
+    lineage_home, _ = _resolve_birth_session(conn, None, parents, creator_task_id=creator_task_id)
+    if not is_unhomed(lineage_home) and home == lineage_home:
+        return None
+    return (f"this session has an orchestrator ({orch}): pass --session {orch}, "
+            f"or --session {caller} to keep it here")
+
+
 def _resolve_birth_session(
     conn: sqlite3.Connection,
     session_id: Optional[str],

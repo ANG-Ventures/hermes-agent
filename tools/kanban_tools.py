@@ -1720,6 +1720,10 @@ def _handle_create(args: dict, **kw) -> str:
                       or _persisted_session_id(_current_origin_session_id())
                       or _persisted_session_id(_current_session_id())
                       or _persisted_session_id(get_session_env("HERMES_SESSION_ID", "")))
+        if not unhomed and not args.get("session_id") and (refusal := kb.orchestrator_create_refusal(
+                conn, session_id, tuple(parents), creator_task_id=self_tid)):
+            # t_eb93a88d: a session with an orchestrator names the home; never remapped.
+            raise _Reject(refusal)
         if (project_id is None and workspace_kind is None and workspace_path is None
                 and not args.get("workspace_of")):
             if self_task is not None and self_task.project_id:

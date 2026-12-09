@@ -1037,6 +1037,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
             from hermes_cli.config import cfg_get as _cfg_get, load_config as _load_config
             from tools.kanban_tools import (_auto_boomerang, _auto_wake, _resolve_notify_target,
                                             routable_home_target)
+            if getattr(args, "session", None) is None and (refusal := kb.orchestrator_create_refusal(
+                    conn, _resolve_session_flag(None), tuple(args.parent or ()),
+                    creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
+                                     if is_dispatcher_owned_worker_context() else None),
+                    caller_over_foreign_parent=not getattr(args, "home_with_parent", False))):
+                # t_eb93a88d: a session with an orchestrator names the home; never remapped.
+                return _err(f"kanban create: {refusal}", 2)
             # Scripts and cron drive the CLI: the boomerang default only follows a CLI create
             # that kanban.cli_auto_subscribe (default False) would subscribe (Prism 1aec29b63c57),
             # OR one that names an explicit --session whose home has a routable chat (Ace
@@ -4712,6 +4719,31 @@ def _cmd_session_closeout(args: argparse.Namespace) -> int:
     return kanban_session_closeout.run(args)
 
 
+def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
+    """set / show / clear ``<kanban_home>/state/session-orchestrator/<sid>`` (t_eb93a88d)."""
+    sid = (getattr(args, "session", None) or _caller_session_id() or "").strip()
+    if not sid or "/" in sid or sid in (".", ".."):
+        return _err("kanban session-orchestrator: no session (pass --session <sid>)", 2)
+    path = kb.session_orchestrator_dir() / sid
+    action = args.so_action
+    if action == "set":
+        orch = (args.orchestrator or "").strip()
+        if not orch or len(orch.split()) != 1 or orch == sid:
+            return _err("kanban session-orchestrator set: expected one orchestrator session id "
+                        "other than this session", 2)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(orch + "\n", encoding="utf-8")
+        print(f"{sid}: orchestrator {orch} (a create naming no home is refused)")
+    elif action == "clear":
+        existed = path.is_file()
+        path.unlink(missing_ok=True)
+        print(f"{sid}: orchestrator cleared" if existed else f"{sid}: no orchestrator set")
+    else:
+        orch = kb.session_orchestrator(sid)
+        print(f"{sid}: orchestrator {orch}" if orch else f"{sid}: no orchestrator set")
+    return 0
+
+
 def _cmd_home_index(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_home_index
 
@@ -5457,7 +5489,8 @@ _HANDLERS = {
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch, "admit": _cmd_admit,
     "studio-override": _cmd_studio_override,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
-    "home-index": _cmd_home_index, "session-closeout": _cmd_session_closeout,
+    "home-index": _cmd_home_index, "session-orchestrator": _cmd_session_orchestrator,
+    "session-closeout": _cmd_session_closeout,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat, "resource": _cmd_resource,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-status": _cmd_notify_status,
