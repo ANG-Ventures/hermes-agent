@@ -212,11 +212,13 @@ def _confirmation_text(content: Any) -> str:
             parts.append(block)
         elif (
             isinstance(block, dict)
-            and block.get("type") in _CONFIRMATION_TEXT_BLOCK_TYPES
+            and isinstance(block.get("type"), str)
+            and block["type"] in _CONFIRMATION_TEXT_BLOCK_TYPES
             and isinstance(block.get("text"), str)
         ):
             parts.append(block["text"])
-    return "\n".join(parts)
+    # Block boundaries read as one space, so a phrase split across adjacent blocks still matches.
+    return re.sub(r"\s+", " ", " ".join(parts))
 
 
 def is_dangerous_confirmation(content: Any) -> bool:
@@ -258,7 +260,7 @@ def strip_stale_dangerous_confirmations(
             continue
         logger.debug(
             "Redacting stale dangerous-confirmation text in user message (age=%.1fs, expiry=%.1fs): %r",
-            age, expiry_seconds, (msg.get("content") or "")[:80],
+            age, expiry_seconds, _confirmation_text(msg.get("content"))[:80],
         )
         redacted = dict(msg)
         redacted["content"] = _EXPIRED_CONFIRMATION_SENTINEL

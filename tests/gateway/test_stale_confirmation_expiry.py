@@ -165,6 +165,8 @@ def test_stale_confirmation_expires_in_every_text_shape(shape):
 @pytest.mark.parametrize("content", [
     [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
     [{"type": "tool_result", "content": "confirm shutdown"}],
+    [{"type": "tool_result", "text": "confirm shutdown"}],
+    [{"type": "image", "text": "confirm shutdown"}],
     [{"type": "text", "text": None}],
     {"type": "text", "text": "confirm shutdown"},
     None,
@@ -194,3 +196,39 @@ def test_parent_next_request_drops_stale_confirmation_in_every_shape(shape):
     sent = json.dumps(captured[0]["messages"])
     assert "confirm shutdown" not in sent
     assert "EXPIRED" in sent
+
+
+@pytest.mark.parametrize("bad_type", [["text"], {"t": "text"}])
+@pytest.mark.parametrize("age", [61, 5])
+def test_non_string_block_type_is_kept_and_never_raises(bad_type, age):
+    now = time.time()
+    content = [{"type": bad_type, "text": "confirm shutdown"}]
+    history = [{"role": "user", "content": content, "timestamp": now - age}]
+    assert not _is_dangerous_confirmation(content)
+    assert _strip_stale_dangerous_confirmations(history, now=now)[0] is history[0]
+
+
+@pytest.mark.parametrize("block_type", ["text", "input_text"])
+@pytest.mark.parametrize("age,expired", [(61, True), (5, False)])
+def test_phrase_split_across_blocks_expires_when_stale(block_type, age, expired):
+    now = time.time()
+    content = [{"type": block_type, "text": "confirm "}, {"type": block_type, "text": "shutdown"}]
+    history = [{"role": "user", "content": content, "timestamp": now - age}]
+    assert _is_dangerous_confirmation(content)
+    out = _strip_stale_dangerous_confirmations(history, now=now)[0]
+    if expired:
+        assert out["content"] == _EXPIRED_CONFIRMATION_SENTINEL
+    else:
+        assert out is history[0]
+
+
+def test_expiry_debug_log_carries_text_preview_not_raw_blocks(caplog):
+    import logging
+    now = time.time()
+    blob = "data:image/png;base64," + "Q" * 500
+    content = [{"type": "image_url", "image_url": {"url": blob}}, {"type": "text", "text": "confirm shutdown"}]
+    with caplog.at_level(logging.DEBUG, logger="agent.replay_cleanup"):
+        _strip_stale_dangerous_confirmations([{"role": "user", "content": content, "timestamp": now - 61}], now=now)
+    logged = "\n".join(r.getMessage() for r in caplog.records if "stale dangerous-confirmation" in r.getMessage())
+    assert "confirm shutdown" in logged
+    assert "base64" not in logged and "QQQQ" not in logged
