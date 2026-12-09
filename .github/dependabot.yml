@@ -30,9 +30,13 @@ updates:
     directories:
       - "/"
       - "/.github/actions/*"
+    # Monthly (first day of the month) at a fixed time, so the operator reads
+    # and labels `ci-reviewed` on one PR a month. Without `time` Dependabot
+    # picks a random time of day.
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
+      time: "09:00"
+      timezone: "America/Los_Angeles"
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -41,9 +45,8 @@ updates:
       prefix: "chore(actions)"
       include: "scope"
     groups:
-      # Batch routine action bumps into one PR per week to reduce noise.
+      # Every action update (major, minor and patch) in one PR per month.
       # Security updates still open individually and bypass grouping.
-      actions-minor-patch:
-        update-types:
-          - "minor"
-          - "patch"
+      all-actions:
+        patterns:
+          - "*"
