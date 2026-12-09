@@ -67,7 +67,7 @@ _GIT_CFG_MAX_LEN = 8192                   # longer value: digest ``!`` (unknown)
 _GIT_CFG_PAIR_RE = re.compile(r"GIT_CONFIG_(KEY|VALUE)_([0-9]{1,2})")
 _GIT_CFG_DIGEST_RE = re.compile(r"u|!|\?|[0-9]+\.[0-9a-f]{8}")
 _GIT_CFG_VARS = ("__hermes_n", "__hermes_v", "__hermes_d", "__hermes_h", "__hermes_j", "__hermes_b",
-                 "__hermes_c", "__hermes_i", "__hermes_cfg", "__hermes_e")
+                 "__hermes_c", "__hermes_i", "__hermes_cfg", "__hermes_e", "__hermes_p")
 _GIT_CFG_PUB = "__hermes_pub"  # 1 = this command's snapshot was published (``_wrap_command_script``)
 
 
@@ -95,7 +95,12 @@ def _git_cfg_digest_script() -> str:
         "__hermes_cm=0\n"
         "[[ $__hermes_mk == 1 ]] && set +eufvx && trap - DEBUG RETURN ERR && { "
         "if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); "
-        f"then \\unset -n {' '.join(_GIT_CFG_VARS)}; else \\unset -v {' '.join(_GIT_CFG_VARS)}; fi; "
+        f"then \\unset -n {' '.join(_GIT_CFG_VARS)}; "
+        # The publish flag was set in the command's own shell: a nameref on it wrote through to its target
+        # before the dump (Prism 1371c422dc68), so that reads as not published; a readonly one aborts the unset.
+        f"\\builtin test -R {_GIT_CFG_PUB} && __hermes_p=0 || __hermes_p=${{{_GIT_CFG_PUB}-}}; "
+        f"\\unset -n {_GIT_CFG_PUB}; "
+        f"else \\unset -v {' '.join(_GIT_CFG_VARS)}; __hermes_p=${{{_GIT_CFG_PUB}-}}; \\unset -v {_GIT_CFG_PUB}; fi; "
         "LC_ALL=C; __hermes_cfg=; __hermes_e=$(\\builtin compgen -e) && { "
         "__hermes_e=$'\\n'\"$__hermes_e\"$'\\n'; "
         f"for __hermes_n in {' '.join(SESSION_GIT_CONFIG_ENV_NAMES)}; do {body}; done; "
@@ -105,7 +110,7 @@ def _git_cfg_digest_script() -> str:
         "else __hermes_i=0; while (( __hermes_i < __hermes_c )); do "
         'for __hermes_n in "GIT_CONFIG_KEY_$__hermes_i" "GIT_CONFIG_VALUE_$__hermes_i"; '
         f"do {body}; done; __hermes_i=$((__hermes_i + 1)); done; fi; "
-        f"[[ ${{{_GIT_CFG_PUB}-}} == 1 ]] || "
+        "[[ $__hermes_p == 1 ]] || "
         f"__hermes_cfg=\"{''.join(f' {name}=?' for name in SESSION_GIT_CONFIG_ENV_NAMES)}\"; "
         "__hermes_cm=1; }; }")
 

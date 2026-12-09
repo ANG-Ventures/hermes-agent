@@ -39,7 +39,8 @@ def _clean_store(monkeypatch):
     monkeypatch.setattr(tt, "_env_git_unknown", {})
     monkeypatch.setattr(tt, "_task_env_overrides", {})
     monkeypatch.delenv("TERMINAL_ENV", raising=False)
-    for name in (*SESSION_GIT_ENV_NAMES, *(n for n in SESSION_GIT_CONFIG_ENV_NAMES if n != "HOME"), *_LOGIN):
+    pairs = (f"GIT_CONFIG_{kind}_{i}" for kind in ("KEY", "VALUE") for i in range(100))   # every slot git reads
+    for name in (*SESSION_GIT_ENV_NAMES, *(n for n in SESSION_GIT_CONFIG_ENV_NAMES if n != "HOME"), *pairs):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -251,14 +252,39 @@ class TestEpilogueKeepsItsProperties:
         _tool(monkeypatch, login_env, "true")
         assert _changed(_payload()) == {"GIT_CONFIG_GLOBAL"}
 
+    @pytest.mark.parametrize("steer", [
+        "declare -n __hermes_pub=GIT_CONFIG_NOSYSTEM",      # publish flag writes through to an exported name
+        "readonly __hermes_pub=1; mktemp() { return 1; }",  # failed publish behind a pinned 'published'
+    ])
+    def test_steered_publish_flag_cannot_forge_unchanged(self, tmp_path, monkeypatch, steer):
+        """The wrapper's publish flag is assigned in the command's own shell before the epilogue's sanitising
+        (Prism 1371c422dc68): a nameref on it must not let the snapshot and the report disagree."""
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        environment = _make_env(tmp_path)
+        try:
+            if steer.startswith("readonly"):   # an override the failed publish must not hide
+                environment.execute("export GIT_CONFIG_NOSYSTEM=0", cwd=str(tmp_path))
+                steer = f"export GIT_CONFIG_NOSYSTEM=1; {steer}"
+            result = environment.execute(steer, cwd=str(tmp_path))
+            nxt = environment.execute('printf %s "${GIT_CONFIG_NOSYSTEM-unset}"', cwd=str(tmp_path))
+        finally:
+            environment.cleanup()
+        changed = result.get("git_cfg_changed") or {}
+        if nxt["output"] != "1":
+            assert result.get("git_env_unknown") or changed.get("?") or changed.get("GIT_CONFIG_NOSYSTEM"), \
+                (result, nxt["output"])
+
     def test_nameref_scrub_only_where_bash_has_namerefs(self):
         """``unset -n`` is a usage error before bash 4.3 (macOS /bin/bash 3.2), and a usage error of a special
         builtin exits a POSIX-mode shell: it must sit behind the readonly BASH_VERSINFO check (Prism c1ab60bb04f8)."""
         from tools.environments.base_session_env import _git_cfg_digest_script
         script = _git_cfg_digest_script()
         guard = "if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then \\unset -n "
-        assert script.count("unset -n") == 1 and guard in script
-        assert "else \\unset -v " in script
+        assert guard in script
+        then_branch, _, else_branch = script.partition(guard)[2].partition("; else ")
+        assert script.count("unset -n") == 2 and then_branch.count("unset -n") == 1   # helpers (guard) + flag
+        assert "test -R" in then_branch and "test -R" not in else_branch
+        assert else_branch.startswith("\\unset -v ")
 
     @pytest.mark.parametrize("steer", [
         "declare -n __hermes_cfg=FORGED; FORGED=' GIT_CONFIG_COUNT=u'",   # nameref on a helper
