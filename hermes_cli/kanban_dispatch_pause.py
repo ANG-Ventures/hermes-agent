@@ -159,8 +159,9 @@ def engage(reason: str, by: str, now: Optional[float] = None) -> Path:
     def _text() -> str:
         return json.dumps(body, indent=2) + "\n"
 
-    # The longer field first, so an over-long `by` never costs a short reason its text.
-    for field in sorted(("reason", "by"), key=lambda f: -len(body[f])):
+    # The field that SERIALIZES longer first (JSON escapes a non-ASCII char to up to 12 bytes), so an over-long
+    # `by` never costs a short reason its text, nor an over-long reason the `by` (Prism 2435ed2581a9).
+    for field in sorted(("reason", "by"), key=lambda f: -len(json.dumps(body[f]))):
         if len(_text().encode("utf-8")) <= READ_CAP:
             break
         # The longest prefix that fits (a char serializes to 1..12 bytes, so search, do not estimate).

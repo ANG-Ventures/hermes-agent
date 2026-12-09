@@ -558,3 +558,13 @@ def test_web_chat_child_is_refused_on_the_parsed_verb(home, argv):
     r = _cli(home, *argv, extra_env={"HERMES_KANBAN_WEB_CHAT": "1"})
     assert r.returncode != 0 and "refused" in r.stderr and "web chat" in r.stderr, (r.stdout, r.stderr)
     assert kdp.is_paused() is True and kdp.get_state()["by"] == "apollo"
+
+
+def test_cut_order_follows_serialized_bytes_not_characters(home):
+    """Prism 2435ed2581a9: 6,000 emoji serialize to 72,000 bytes, more than a 7,000-char ASCII `by`; the reason is
+    cut and the `by` survives whole."""
+    path = kdp.engage("\U0001F600" * 6000, "a" * 7000, now=100.0)
+    assert path.stat().st_size <= kdp.READ_CAP
+    state = kdp.get_state()
+    assert state["unreadable"] is False and state["by"] == "a" * 7000, (state["by"] or "")[:40]
+    assert state["reason"].endswith(kdp.TRUNCATED_MARK)
