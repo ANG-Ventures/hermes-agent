@@ -1930,6 +1930,19 @@ def _start_late_completion(
                     "late_result_id": late_id,
                     "error": f"late-completion thread failed: {type(exc).__name__}: {exc}",
                 }
+                # Close steering first, then report what was accepted and never
+                # delivered, as the normal completion path does (Prism 2138d65fa1cf).
+                try:
+                    pending = _close_and_read_missed(subagent_id, child)
+                except BaseException:
+                    pending = None
+                    logger.warning("late fallback steer read failed", exc_info=True)
+                if isinstance(pending, str) and pending.strip():
+                    entry["missed_steer"] = pending
+                    entry["error"] += (
+                        " [steer did not land before the subagent stopped: "
+                        f"{pending}]"
+                    )
                 try:
                     _record_late_result(handle, entry, child=child, parent_agent=parent_agent)
                 except BaseException:

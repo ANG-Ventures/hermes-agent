@@ -20,6 +20,7 @@ from tests.tools.test_delegate_late_completion import (  # noqa: F401 (fixtures)
     _Agent,
     _Pool,
     _clean_registry,
+    _late_results,
     _registered,
     _wait_until,
     fleet_home,
@@ -191,3 +192,45 @@ def test_systemexit_in_the_correction_turn_tears_the_child_down(fleet_home, monk
     )
     assert not _registered("sa-0-corrsx")
     assert _wait_until(closed.is_set, timeout=10.0), "child never closed through the teardown door"
+
+
+def test_systemexit_in_the_correction_turn_keeps_the_accepted_steer(fleet_home, monkeypatch):
+    """Prism 2138d65fa1cf: a steer accepted before the fallback is reported as missed_steer."""
+    from tools import delegate_tool
+
+    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr(delegate_tool, "_get_child_max_wall_seconds", lambda _t: 60.0)
+    release = threading.Event()
+    in_correction = threading.Event()
+    end_correction = threading.Event()
+
+    def _answers(self):
+        if len(self.calls) == 1:
+            release.wait(30)  # held until the wait has reported timed_out_running
+            return {"final_response": "not json", "completed": True, "api_calls": 3}
+        in_correction.set()
+        end_correction.wait(30)  # held until the steer is accepted
+        raise SystemExit(4)
+
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-corrst", parent=parent, api_calls=2, behavior=_answers)
+    child._delegate_output_schema = _SCHEMA
+    child._delegate_join_late = True
+    try:
+        entry = delegate_tool._run_single_child(0, "corr goal", child, parent)
+        assert entry["status"] == delegate_tool.TIMED_OUT_RUNNING
+        release.set()
+        assert in_correction.wait(30), "correction turn never started"
+        assert delegate_tool.steer_subagent("sa-0-corrst", "use the alternate input") is True
+    finally:
+        release.set()
+        end_correction.set()
+
+    late, _ = _join_in_thread(entry, timeout=30.0)
+    assert late is not None, "join never returned"
+    assert late["status"] == "error" and "SystemExit" in late["error"]
+    assert late["missed_steer"] == "use the alternate input"
+    assert "use the alternate input" in late["error"]
+    assert _wait_until(lambda: _late_results(parent))
+    (listed,) = _late_results(parent)
+    assert listed["missed_steer"] == "use the alternate input"
