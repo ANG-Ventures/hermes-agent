@@ -220,3 +220,93 @@ def test_hand_up_from_an_unknown_sender_records_nothing(store):  # noqa: F811
     r = _wake(runner, MAIN_CHAT, sender_session_key="agent:main:discord:group:999:1", hand_up=True)
     assert r["delivered"] and r["control"] is False
     assert store.get_session_metadata(main.session_key, CONTROL_PARENT_KEY) is None
+
+
+# -- F45 (ruling t_e47ee113-r2): /stop hold and release, the held /queue cap, sender consistency ----
+
+def _ev(source, text, *, control=False, absorbed=False):
+    ev = MessageEvent(text=text, source=source, internal=control or absorbed)
+    ev._control_wake = control
+    ev._absorbed_person_input = absorbed
+    return ev
+
+
+def _released(mode, held):
+    runner, adapter, source, key = _route()
+    runner._session_states = {}
+    runner._queue_release_mode = mode
+    items = [_ev(source, text, control=text.startswith("[main]"), absorbed=text.startswith("[absorbed]"))
+             for text in held]
+    runner._session_state(key).conversation.held_queue.extend(items)
+    assert qm.restage_held(runner, key, adapter) == len(items)
+    return [e.text for e in _queued(runner, adapter, key)]
+
+
+@pytest.mark.parametrize("mode", ["per_item", "merged"])
+def test_held_release_keeps_a_person_ahead_of_a_later_parent_wake(mode):
+    assert _released(mode, ["owner 0", "[main] ruling"]) == ["owner 0", "[main] ruling"]
+
+
+def test_merged_release_merges_only_contiguous_people_never_across_a_parent_wake():
+    assert _released("merged", ["owner 0", "owner 1", "[main] ruling", "owner 2", "owner 3"]) == [
+        "owner 0\n\nowner 1", "[main] ruling", "owner 2\n\nowner 3"]
+
+
+@pytest.mark.parametrize("mode", ["per_item", "merged"])
+def test_held_release_drops_no_internal_priority_item(mode):
+    """The mutant F45 found alive: dropping the absorbed/control items on held release."""
+    texts = _released(mode, ["[absorbed] wake + owner text", "owner 0", "[main] ruling", "owner 1"])
+    assert "[absorbed] wake + owner text" in texts and "[main] ruling" in texts
+    assert texts[0] == "[absorbed] wake + owner text"           # absorbed keeps its place ahead, as on main
+
+
+@pytest.mark.asyncio
+async def test_stop_hold_then_queue_run_keeps_person_before_parent():
+    """The F45 path end to end: /stop latched, hold, release -> [person, parent] stays in that order."""
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        _user(runner, key, source, "owner 0")
+        await _parent(adapter, source)
+        runner._session_state(key).conversation.automatic_turns_paused = True
+        assert qm.hold_user_items(runner, key, adapter) == 2
+        assert qm.restage_held(runner, key, adapter) == 2
+        assert [e.text for e in _queued(runner, adapter, key)][:2] == ["owner 0", "[main] ruling: hand-ups go in the digest only"]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_held_control_wakes_take_no_queue_slot_but_absorbed_input_does():
+    runner, adapter, source, key = _route()
+    release = await _busy(runner, adapter, source)
+    try:
+        runner._BUSY_QUEUE_MAX_PENDING = 3
+        runner._BUSY_QUEUE_MAX_SYSTEM = 3
+        for i in range(4):
+            await deliver_wake(adapter, text=f"card ruling {i}", source=source, wake_kind=WATCHER,
+                               metadata={"card_id": "t_00000001"}, control=True)
+        runner._session_state(key).conversation.automatic_turns_paused = True
+        assert qm.hold_user_items(runner, key, adapter) == 4
+        assert qm.cap_reply(runner, key, adapter) is None            # the person's /queue is still open
+        held = runner._session_state(key).conversation.held_queue
+        for e in held[:3]:
+            e._absorbed_person_input = True                          # each now carries a person's text
+        assert qm.cap_reply(runner, key, adapter)                    # those count: at the cap of 3
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+def test_sender_key_and_session_id_must_name_the_same_session(store):  # noqa: F811
+    main, orch, other = (_session(store, c) for c in (MAIN_CHAT, ORCH_CHAT, OTHER_CHAT))
+    adapter = RecordingAdapter()
+    runner = _runner(store, adapter)
+    _wake(runner, MAIN_CHAT, sender_session_key=orch.session_key, hand_up=True)   # main is orch's parent
+    r = _wake(runner, ORCH_CHAT, sender_session_key=main.session_key, sender_session_id=other.session_id)
+    assert r["control"] is False and adapter.handled[-1]._control_wake is False
+    r = _wake(runner, ORCH_CHAT, sender_session_key=main.session_key, sender_session_id="no-such-session")
+    assert r["control"] is False
+    r = _wake(runner, ORCH_CHAT, sender_session_key=main.session_key, sender_session_id=main.session_id)
+    assert r["control"] is True and adapter.handled[-1]._control_wake is True

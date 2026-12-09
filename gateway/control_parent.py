@@ -12,8 +12,8 @@ The link is recorded by the CHILD, never claimed by the sender: a control-socket
 session entry, the woken session as its control parent. A wake from any other session is an ordinary
 machine wake, so a session cannot make itself another session's parent.
 
-The sender names itself; the control socket is the gateway owner's local socket, so this is the same
-trust as every other control-socket param, not an authentication boundary.
+The sender names itself, by design: the control socket is mode 0600 and every session on it is the
+owner's, so this lane is a priority order among the owner's own sessions, not an authentication boundary.
 """
 
 from __future__ import annotations
@@ -29,11 +29,12 @@ CONTROL_PARENT_KEY = "control_parent_session_key"
 
 def sender_session_key(store: Any, params: dict) -> str:
     """The sending session's key from the wake params: ``sender_session_key`` as given, else the key of
-    the live entry for ``sender_session_id``; '' when neither names a session."""
+    the live entry for ``sender_session_id``; '' when neither names a session, and '' when both are
+    given and name different sessions (F45: the wake is then an ordinary machine wake)."""
     key = str(params.get("sender_session_key") or "").strip()
-    if key:
-        return key
     sid = str(params.get("sender_session_id") or "").strip()
+    if key and not sid:
+        return key
     if not sid or store is None:
         return ""
     try:
@@ -41,7 +42,12 @@ def sender_session_key(store: Any, params: dict) -> str:
     except Exception:
         logger.debug("control parent: sender session id lookup failed", exc_info=True)
         return ""
-    return str(getattr(entry, "session_key", "") or "")
+    found = str(getattr(entry, "session_key", "") or "")
+    if key and found != key:
+        logger.info("control parent: sender key %s and session id %s name different sessions; ordinary wake",
+                    key, sid)
+        return ""
+    return found
 
 
 def record_hand_up(store: Any, sender_key: str, target_key: str) -> bool:

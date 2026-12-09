@@ -190,8 +190,15 @@ def active_items(runner: Any, key: str, adapter: Any) -> List[Any]:
     return items
 
 
+def is_control_only(event: Any) -> bool:
+    """A parent's control wake that absorbed no person input (t_e47ee113): a person's place in the
+    queue, but none of the person's slots."""
+    return bool(getattr(event, "_control_wake", False)) and not getattr(event, "_absorbed_person_input", False)
+
+
 def user_depth(runner: Any, key: str, adapter: Any) -> int:
-    held = held_list(runner, key) or []
+    # F45 (t_e47ee113 r2): a held control wake takes no /queue slot; one that absorbed input does.
+    held = [e for e in held_list(runner, key) or [] if not is_control_only(e)]
     active = [e for e in active_items(runner, key, adapter) if not is_system_event(runner, e)]
     return len(held) + len(active)
 
@@ -641,11 +648,28 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     # turn ahead of the plain people in every mode, as on main (independent read 2, P1-1: after a
     # lift it sits in active, behind held people). A held leftover steer merges like any person item:
     # the merged copy is prepared (merge_user_events).
-    absorbed = [e for e in users if is_system_event(runner, e)]
-    plain = [e for e in users if not is_system_event(runner, e)]
-    merged = release_mode(runner) == "merged" and len(plain) > 1
+    # F45 (t_e47ee113 r2): a parent's control wake keeps its place among the people ([person, parent]
+    # stays [person, parent]); merged mode merges each contiguous run of plain people, never across it.
+    absorbed = [e for e in users if is_system_event(runner, e) and not is_control_only(e)]
+    in_order = [e for e in users if not is_system_event(runner, e) or is_control_only(e)]
+    merging = release_mode(runner) == "merged"
+    ordered: List[Any] = []
+    merged_runs: List[List[Any]] = []
+    run: List[Any] = []
+    for e in in_order + [None]:
+        if e is not None and not is_system_event(runner, e):
+            run.append(e)
+            continue
+        if merging and len(run) > 1:
+            ordered.append(merge_user_events(run))
+            merged_runs.append(run)
+        else:
+            ordered.extend(run)
+        run = []
+        if e is not None:
+            ordered.append(e)
     people = list(users)
-    users = absorbed + ([merge_user_events(plain)] if merged else plain)
+    users = absorbed + ordered
     marked = [e for e in users if not is_system_event(runner, e)]
     for e in marked:
         try:
@@ -664,11 +688,11 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
     log_items(runner, "release", key, people + system)
-    if merged:
+    for run in merged_runs:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
-        for e in plain[1:]:
+        for e in run[1:]:
             inbox_log.log_disposition("merged-into-head", key, e, path="held_release_merged",
-                                      into=getattr(plain[0], "message_id", None))
+                                      into=getattr(run[0], "message_id", None))
     return released
 
 
