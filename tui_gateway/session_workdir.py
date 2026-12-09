@@ -397,6 +397,8 @@ def _workdir_row_model_config(session: dict) -> tuple[str, dict]:
     # Same ``_branched_from`` marker the TUI /branch uses (list_sessions_rich + sidebar nesting).
     if parent_session_id := session.get("parent_session_id"):
         model_config["_branched_from"] = parent_session_id
+        if session.get("seeded") and not session.get("_branch_seed_persisted"):  # _persist_branch_seed writes them next
+            model_config["_branch_copied_rows"] = len(session.get("history") or [])
     # Room plumbing always follows the member profile. Canonical Bot Chats do too until the composer records an
     # explicit chat-scoped pick plus the profile model it diverged from (see _stored_session_runtime_overrides).
     for flag in ("room_plumbing", "follow_profile_config"):

@@ -1493,8 +1493,13 @@ def age_resumed_confirmations(agent: Any, messages: List[Dict[str, Any]], *, now
         return messages
     out = []
     for msg in messages:
-        stamp = stamps.get(msg.get("_row_id")) if isinstance(msg, dict) and "timestamp" not in msg else None
-        if stamp is None:
+        # A row the agent merged keeps the first part's id; the absorbed parts' stamps count too, oldest winning.
+        found = [stamps[i] for i in (msg.get("_row_id"), *(msg.get("_absorbed_row_ids") or ()))
+                 if isinstance(i, int) and i in stamps] if isinstance(msg, dict) else []
+        stamp = min(found) if found else None
+        own = msg.get("timestamp") if isinstance(msg, dict) else None
+        # A row that has a time keeps it unless the map's is OLDER (a branch copy: never fresh on the branch).
+        if stamp is None or (own is not None and not (isinstance(own, (int, float)) and stamp < own)):
             out.append(msg)
             continue
         head, content = msg.get(MERGED_TURN_PREFIX), msg.get("content")
