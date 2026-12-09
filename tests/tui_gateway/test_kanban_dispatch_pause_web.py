@@ -160,3 +160,48 @@ def test_worker_refuses_an_aliased_resume_from_the_browser(paused_home, monkeypa
     out = slash_worker._run_for_surface(_AliasCLI(), "/resume-dispatch", web=False)   # the local TUI
     assert "refused" not in out, out
     assert paused_home.is_paused() is False
+
+
+def _cli_exec(argv, transport):
+    token = bind_transport(transport)
+    try:
+        return server._methods["cli.exec"](1, {"argv": argv, "timeout": 120})
+    finally:
+        reset_transport(token)
+
+
+@pytest.mark.parametrize("argv", [["kanban", "dispatch-resume"], ["kanban", "--board", "default", "dispatch-resume"],
+                                  ["kanban", "dispatch-pause", "--reason", "web", "--by", "web"]])
+def test_browser_cli_exec_cannot_pause_or_resume(paused_home, monkeypatch, argv):
+    """cli.exec on the same browser WebSocket runs the real CLI (Prism 0f283be681df): the child is marked as a web
+    chat request and the CLI handler refuses the parsed verb, so the marker and its record stay as they were."""
+    monkeypatch.delenv("HERMES_DESKTOP", raising=False)
+    monkeypatch.delenv("HERMES_TUI_DASHBOARD", raising=False)
+    res = _cli_exec(argv, _ws())["result"]
+    assert res["code"] != 0 and "refused" in res["output"] and "web chat" in res["output"], res
+    assert paused_home.is_paused() is True and paused_home.get_state()["by"] == "apollo"
+
+
+def test_local_cli_exec_still_resumes(paused_home, monkeypatch):
+    monkeypatch.delenv("HERMES_DESKTOP", raising=False)
+    monkeypatch.delenv("HERMES_TUI_DASHBOARD", raising=False)
+    res = _cli_exec(["kanban", "dispatch-resume"], None)["result"]   # stdio: the local TUI
+    assert res["code"] == 0 and "resumed" in res["output"], res
+    assert paused_home.is_paused() is False
+
+
+def test_browser_shell_exec_child_is_marked(monkeypatch):
+    """shell.exec children carry the same web chat mark, so `hermes kanban dispatch-resume` there is refused too."""
+    from hermes_cli.kanban import WEB_CHAT_ENV
+
+    monkeypatch.delenv("HERMES_DESKTOP", raising=False)
+    monkeypatch.delenv("HERMES_TUI_DASHBOARD", raising=False)
+    seen = []
+    monkeypatch.setattr(server, "_captured_exec", lambda rid, cmd, timeout, **kw: seen.append(kw["env"]) or {})
+    for transport in (_ws(), None):
+        token = bind_transport(transport)
+        try:
+            server._methods["shell.exec"](1, {"command": "true"})
+        finally:
+            reset_transport(token)
+    assert [e.get(WEB_CHAT_ENV) for e in seen] == ["1", None]

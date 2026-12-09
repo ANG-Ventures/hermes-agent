@@ -554,7 +554,7 @@ def _(rid, params: dict) -> dict:
         on_result=lambda r: _ok(rid, {
             "blocked": False, "code": r.returncode, "output": (_joined_output(r) or "(no output)")[:48_000]}),
         timeout_err=(5016, "cli.exec: timeout"), fail_code=5017,
-        env=_compat.restore_ambient_pythonpath(hermes_subprocess_env(inherit_credentials=True)))
+        env=_web_chat_child_env(_compat.restore_ambient_pythonpath(hermes_subprocess_env(inherit_credentials=True))))
 
 
 @_rpc("command.resolve", 5012)
@@ -1149,6 +1149,15 @@ def _web_chat_surface() -> bool:
     if _truthy(_os.environ.get("HERMES_DESKTOP")):
         return False
     return isinstance(current_transport(), WSTransport) or _truthy(_os.environ.get("HERMES_TUI_DASHBOARD"))
+
+
+def _web_chat_child_env(env: dict) -> dict:
+    """``env`` for a child run for this request; a browser request marks it (hermes_cli.kanban.WEB_CHAT_ENV) so the
+    CLI's dispatch-pause/resume handlers refuse it on the parsed verb (cli.exec, shell.exec; t_81d42ebf)."""
+    if _web_chat_surface():
+        from hermes_cli.kanban import WEB_CHAT_ENV
+        env = {**(env if env is not None else os.environ), WEB_CHAT_ENV: "1"}
+    return env
 
 
 def _web_kanban_refusal(arg: str) -> str | None:
@@ -2062,7 +2071,7 @@ def _(rid, params: dict) -> dict:
 
     # shell=True preserves the user-facing !cmd grammar (pipes, redirects and interpolation).
     # The child must not inherit credentials held by the long-lived gateway process.
-    env = _tools_mod("tools.environments.local").build_subprocess_env()
+    env = _web_chat_child_env(_tools_mod("tools.environments.local").build_subprocess_env())
     return _captured_exec(
         rid, cmd, 30, shell=True, env=env, fail_code=5003,
         timeout_err=(5002, "command timed out (30s)"), on_result=done)

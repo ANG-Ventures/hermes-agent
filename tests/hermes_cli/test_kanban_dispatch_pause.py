@@ -547,3 +547,14 @@ def test_hand_typed_slash_resume_is_not_the_agent_gate(home, monkeypatch):
     kdp.engage("containment", "apollo")
     assert "resumed" in run_slash("dispatch-resume")
     assert kdp.is_paused() is False
+
+
+@pytest.mark.parametrize("argv", [("dispatch-resume",), ("--board", "default", "dispatch-resume"),
+                                  ("dispatch-pause", "--reason", "web", "--by", "web")])
+def test_web_chat_child_is_refused_on_the_parsed_verb(home, argv):
+    """A CLI child tui_gateway starts for a browser request (cli.exec, shell.exec) carries HERMES_KANBAN_WEB_CHAT
+    (operator ruling (a), Prism 0f283be681df): pause and resume are refused, whatever the argv spelling."""
+    kdp.engage("containment", "apollo", now=100.0)
+    r = _cli(home, *argv, extra_env={"HERMES_KANBAN_WEB_CHAT": "1"})
+    assert r.returncode != 0 and "refused" in r.stderr and "web chat" in r.stderr, (r.stdout, r.stderr)
+    assert kdp.is_paused() is True and kdp.get_state()["by"] == "apollo"

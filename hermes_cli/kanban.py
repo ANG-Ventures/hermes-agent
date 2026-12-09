@@ -2903,9 +2903,25 @@ def _cmd_placement(args: argparse.Namespace) -> int:
     return 0 if not rep["errors"] else 1
 
 
+# Set by tui_gateway in the env of a CLI/shell child it runs for a browser web chat request (cli.exec,
+# shell.exec; operator ruling (a), t_81d42ebf). The CLI handlers then refuse dispatch-pause/resume as the web chat
+# does, on the parsed verb, so no argv spelling gets past it. It only ever narrows: the marker refuses, never allows.
+WEB_CHAT_ENV = "HERMES_KANBAN_WEB_CHAT"
+
+
+def _web_chat_child_refusal(action: str) -> Optional[str]:
+    """The web chat refusal when this CLI process was started for a browser request, else None."""
+    if (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0"):
+        return chat_admin_refusal(action, None)
+    return None
+
+
 def _cmd_dispatch_pause(args: argparse.Namespace) -> int:
     """``dispatch-pause --reason R [--by WHO]`` (t_86945556): hold every new placement on the next dispatcher tick."""
     from hermes_cli import kanban_dispatch_pause as kdp
+    refusal = _web_chat_child_refusal("dispatch-pause")
+    if refusal:
+        return _err(refusal)
     reason = (getattr(args, "reason", None) or "").strip()
     if not reason:
         return _err("dispatch-pause: --reason is required (who reads the board next needs the why)", 2)
@@ -2940,7 +2956,7 @@ def _agent_resume_refusal() -> Optional[str]:
 def _cmd_dispatch_resume(args: argparse.Namespace) -> int:
     """``dispatch-resume`` (t_86945556): remove the dispatch-pause marker; placement resumes on the next tick."""
     from hermes_cli import kanban_dispatch_pause as kdp
-    refusal = _agent_resume_refusal()
+    refusal = _web_chat_child_refusal("dispatch-resume") or _agent_resume_refusal()
     if refusal:
         return _err(refusal)
     try:
