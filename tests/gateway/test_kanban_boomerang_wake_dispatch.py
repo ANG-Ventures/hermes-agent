@@ -2507,11 +2507,12 @@ class _Runner:
         self.session_store = None
 
 
-def _resolve(monkeypatch, runner, *, mode="fork", wait_s=0.0):
+def _resolve(monkeypatch, runner, *, mode="fork", wait_s=0.0, busy_mode="instant", **entry):
     home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: busy_mode)
     monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
     monkeypatch.setattr(ah, "_db_parent", lambda *_a, **_k: "db-parent")
-    return asyncio.run(ah.resolve_parent(runner, {"home_sid": home.session_id, "mode": mode}, wait_s=wait_s))
+    return asyncio.run(ah.resolve_parent(runner, {"home_sid": home.session_id, "mode": mode, **entry}, wait_s=wait_s))
 
 
 _DONE_TURN = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
@@ -4161,3 +4162,298 @@ def test_derived_approve_next_to_a_rowless_comment_event_still_refuses(env):
         with kb.write_txn(conn):
             kb._append_event(conn, tid, "commented", {"author": "default", "len": len(DERIVED)})  # noqa: SLF001
     assert _desk_sendbacks(env, tid, entry) == 0
+
+
+# --- t_d69c200c: busy-parent mode wait|instant (wait bounded at 30 min, then instant) ---------
+
+
+class _Clock:
+    """A fake monotonic clock for the wake module; every ``asyncio.sleep`` advances it by its delay,
+    yields once to the loop, then runs ``on_tick(now)``."""
+
+    def __init__(self, monkeypatch, on_tick=None):
+        self.now, self.on_tick, real = 0.0, on_tick, asyncio.sleep
+        clock = SimpleNamespace(**{n: getattr(time, n) for n in dir(time) if not n.startswith("_")})
+        clock.monotonic = lambda: self.now
+        monkeypatch.setattr(ah, "_time", clock)
+
+        async def sleep(delay, *_a, **_k):
+            self.now += delay
+            await real(0)
+            if self.on_tick:
+                self.on_tick(self.now)
+
+        monkeypatch.setattr(ah.asyncio, "sleep", sleep)
+
+
+def _home_agent(env, agent, *, busy):
+    runner = env["runner"]
+    runner._running_agents = {env["group"].session_key: agent} if busy else {}
+    runner._agent_cache = {} if busy else {env["group"].session_key: (agent, 0)}
+    runner._agent_cache_lock = None
+
+
+def _go_idle(env, agent):
+    _home_agent(env, agent, busy=False)
+
+
+def _spy_claim_writes(env):
+    writes = []
+    real = ah.BoomerangWakeState.update_claim
+
+    def spy(self, key, **fields):
+        writes.append({k: v for k, v in fields.items() if k not in ("handback", "unless_state")})
+        return real(self, key, **fields)
+
+    env["monkeypatch"].setattr(ah.BoomerangWakeState, "update_claim", spy)
+    return writes
+
+
+def _run_real_resolver(env, entry, busy_mode):
+    children = []
+    env["monkeypatch"].setattr(ah, "busy_parent_mode", lambda _e: busy_mode)
+    env["monkeypatch"].setattr(ah, "run_child", lambda parent, goal, mode: (
+        children.append((parent, mode)) or ("completed", _verdict(entry, "complete"))))
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    return children
+
+
+@pytest.mark.parametrize("busy_mode", ["instant", "wait"])
+def test_idle_parent_claim_writes_equal_main_in_both_modes(env, busy_mode, caplog):
+    """An idle parent: one fork of the live agent; the RUNNING write is main's (no max_minutes), no wait line."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    agent = SimpleNamespace(session_id="parent")
+    _home_agent(env, agent, busy=False)
+    writes = _spy_claim_writes(env)
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        children = _run_real_resolver(env, entry, busy_mode)
+    assert children == [(agent, "fork")]
+    assert writes[0] == {"state": ah.STATE_RUNNING, "inherit_mode": "fork"}
+    assert not any("max_minutes" in w for w in writes)
+    assert "parent wait" not in caplog.text and ah.PARENT_WAIT_BOUND not in caplog.text
+
+
+def test_instant_cuttable_busy_parent_claim_writes_equal_main(env, monkeypatch):
+    """instant = main: a mid-turn parent with a finished turn is cut at once (no wait, no sleep)."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    _home_agent(env, parent, busy=True)
+    monkeypatch.setattr(ah, "_wait_for_turn_end", lambda *_a, **_k: pytest.fail("instant never waits"))
+    writes = _spy_claim_writes(env)
+    [(view, mode)] = _run_real_resolver(env, entry, "instant")
+    assert mode == "fork" and view is not parent and view._session_messages == _DONE_TURN
+    assert view._fork_turn_in_flight is True
+    assert writes[0] == {"state": ah.STATE_RUNNING, "inherit_mode": "fork"}
+
+
+def test_wait_ten_minutes_then_idle_forks_the_live_agent_with_55_minutes(env, monkeypatch, caplog):
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    _home_agent(env, parent, busy=True)
+    monkeypatch.setattr(ah, "_busy_fork_parent", lambda _a: pytest.fail("wait mode cut a parent before the bound"))
+    _Clock(monkeypatch, on_tick=lambda now: now >= 600 and _go_idle(env, parent))
+    writes = _spy_claim_writes(env)
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        children = _run_real_resolver(env, entry, "wait")
+    assert children == [(parent, "fork")], "one fork of the live (now idle) agent"
+    budgets = [w["max_minutes"] for w in writes if "max_minutes" in w]
+    assert budgets == [55.0], writes
+    assert [w for w in writes if "max_minutes" in w][0]["state"] == ah.STATE_RUNNING
+    assert f"parent wait task={tid} outcome=waited-then-idle waited_s=600" in caplog.text
+    assert ah.PARENT_WAIT_BOUND not in caplog.text
+
+
+def test_running_write_lost_to_a_read_error_leaves_mains_45_minutes(env, monkeypatch):
+    """F84 #1: update_claim returns None on a claim read error. The child still runs; its budget is then
+    main's 45 from the claim time (the disk claim was never extended): shorter, never a lost wake."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    _home_agent(env, parent, busy=True)
+    _Clock(monkeypatch, on_tick=lambda now: now >= 600 and _go_idle(env, parent))
+    real = ah.BoomerangWakeState.update_claim
+
+    def lossy(self, key, **fields):
+        if fields.get("state") == ah.STATE_RUNNING:
+            return None   # what update_claim returns when _read() masked an OSError
+        return real(self, key, **fields)
+
+    monkeypatch.setattr(ah.BoomerangWakeState, "update_claim", lossy)
+    seen = []
+    monkeypatch.setattr(ah, "_note_child_session", lambda *_a: _noop())
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: "wait")
+    monkeypatch.setattr(ah, "run_child", lambda parent, goal, mode: (
+        seen.append(ah.BoomerangWakeState().get_claim(entry["key"])["max_minutes"])
+        or ("completed", _verdict(entry, "complete"))))
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    assert seen == [ah.MAX_MINUTES]
+
+
+def _bound_entry(**kw):
+    return {"home_sid": "20261020_000000_parent", "mode": "fork", "task_id": "t_bound", **kw}
+
+
+def test_wait_bound_forks_instant_with_the_in_flight_sentence(monkeypatch, caplog):
+    """30 min still busy: ONE bound line (card, parent session, minutes), then instant's own cut."""
+    from tools.delegate_tool_fork import build_fork_frame
+
+    parent = _busy(_DONE_TURN + _IN_FLIGHT)
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: "wait")
+    clock = _Clock(monkeypatch)
+    entry = _bound_entry()
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        view, mode = asyncio.run(ah.resolve_parent(_Runner(running={"k1": parent}), entry))
+    assert mode == "fork" and view is not parent and view._session_messages == _DONE_TURN
+    assert clock.now == ah.PARENT_WAIT_BOUND_S == 1800.0
+    bound = [r for r in caplog.records if r.getMessage().startswith(ah.PARENT_WAIT_BOUND)]
+    assert [(r.levelname, r.getMessage()) for r in bound] == [(
+        "WARNING", "boomerang.parent_wait_bound task=t_bound parent_session=20261020_000000_parent minutes=30: "
+        "wait bound reached, the wake forks instant")]
+    assert "outcome=bound-forked-instant waited_s=1800" in caplog.text
+    assert entry["parent_waited_s"] == 1800.0
+    frame = build_fork_frame("goal", "p", "d", turn_in_flight=view._fork_turn_in_flight)
+    assert "A turn is in flight in the parent and its content is not visible to you." in frame
+
+
+def test_wait_bound_on_an_uncuttable_parent_takes_instants_300s_failure(monkeypatch, caplog):
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: "wait")
+    clock = _Clock(monkeypatch)
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        with pytest.raises(RuntimeError, match="live parent not forkable after 300 s.*no fold of a live parent"):
+            asyncio.run(ah.resolve_parent(_Runner(running={"k1": _busy(list(_IN_FLIGHT))}), _bound_entry()))
+    assert clock.now == ah.PARENT_WAIT_BOUND_S + ah.PARENT_BUSY_WAIT_S
+    assert caplog.text.count(ah.PARENT_WAIT_BOUND) == 1
+
+
+def test_wait_parent_gone_takes_mains_no_live_parent_path(monkeypatch, caplog):
+    runner = _Runner(running={"k1": _busy(list(_IN_FLIGHT))})
+    _Clock(monkeypatch, on_tick=lambda now: now >= 5 and runner._running_agents.clear())
+    with caplog.at_level("INFO"):
+        assert _resolve(monkeypatch, runner, busy_mode="wait", task_id="t_gone") == ("db-parent", "summary")
+    assert "parent wait task=t_gone outcome=parent-gone waited_s=5" in caplog.text
+    assert "boomerang.fork_ineligible reason=no_live_parent" in caplog.text
+
+
+def test_wait_cancelled_logs_cancelled(monkeypatch, caplog):
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: "wait")
+    _Clock(monkeypatch)
+
+    async def go():
+        task = asyncio.ensure_future(ah.resolve_parent(_Runner(running={"k1": _busy(list(_IN_FLIGHT))}),
+                                                       _bound_entry(task_id="t_cx")))
+        for _ in range(5):
+            await asyncio.sleep(1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        asyncio.run(go())
+    assert "parent wait task=t_cx outcome=cancelled" in caplog.text
+
+
+def test_shutdown_during_wait_leaves_the_claim_open_and_logs_no_child(env, monkeypatch, caplog):
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    _home_agent(env, _busy(list(_IN_FLIGHT)), busy=True)
+    runner = env["runner"]
+    _Clock(monkeypatch, on_tick=lambda now: now >= 5 and setattr(runner, "_draining", True))
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: "wait")
+    monkeypatch.setattr(ah, "run_child", lambda *_a: pytest.fail("no child after a stopped wait"))
+    try:
+        with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+            asyncio.run(_REAL_RUN_ENTRY(runner, entry, ah.BoomerangWakeState()))
+    finally:
+        runner._draining = False
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["state"] in ah.OPEN_STATES and claim["interrupted_by_shutdown"] and "max_minutes" in claim
+    assert claim["max_minutes"] == ah.MAX_MINUTES
+    assert f"parent wait task={tid} outcome=shutdown" in caplog.text
+    assert "wait for the live parent stopped (no child)" in caplog.text and "child interrupted" not in caplog.text
+    assert env["adapter"].sent == [] and env["adapter"].handled == []
+
+
+def test_kill_at_minute_20_of_a_wait_is_redispatched_once_by_mains_reconcile(env):
+    """A waiting claim is CLAIMED with main's 45 min: a restart 20 min in redispatches it as any young claim;
+    the reconciler and the restart check carry no wait code."""
+    import inspect
+
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid, claimed_at=time.time() - 20 * 60)
+    assert ah.BoomerangWakeState().get_claim(entry["key"])["state"] == ah.STATE_CLAIMED
+    _kill(env, entry)
+    assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    old = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert old["outcome"] == "redispatched_after_restart"
+    assert len(env["dispatched"]) == 2 and env["adapter"].sent == []
+    for fn in (ah.reconcile, ah._restart_refusal, ah._restart_redispatch_or_lost):
+        src = inspect.getsource(fn)
+        assert not any(w in src for w in ("busy_parent", "parent_wait", "PARENT_WAIT", "waited")), fn.__name__
+
+
+@pytest.mark.parametrize("cfg, entry, want, warns", [
+    ({"kanban": {"boomerang_busy_parent": "wait"}}, {}, "wait", 0),
+    ({"kanban": {"boomerang_busy_parent": "instant"}}, {}, "instant", 0),
+    ({}, {}, "wait", 0),
+    ({"kanban": {"boomerang_busy_parent": "WAIT"}}, {}, "wait", 1),
+    ({"kanban": {"boomerang_busy_parent": None}}, {}, "wait", 1),
+    ({"kanban": {"boomerang_busy_parent": ["instant"]}}, {}, "wait", 1),
+    ({"kanban": {"boomerang_busy_parent_rows": {"completed": "instant"}}}, {"row": "completed"}, "instant", 0),
+    ({"kanban": {"boomerang_busy_parent": "instant", "boomerang_busy_parent_rows": {"completed": "wait"}}},
+     {"row": "completed"}, "wait", 0),
+    ({"kanban": {"boomerang_busy_parent": "instant", "boomerang_busy_parent_rows": {"x": "wait"}}},
+     {"row": "completed"}, "instant", 0),
+    ({"kanban": {"boomerang_busy_parent": "wait", "boomerang_busy_parent_rows": "instant"}}, {}, "wait", 1),
+    ({"kanban": {"boomerang_busy_parent_rows": ["instant"]}}, {}, "wait", 1),
+    ("failed-read", {}, "wait", 1),
+    ("raises", {}, "wait", 1),
+])
+def test_busy_parent_mode_config_cases(monkeypatch, caplog, cfg, entry, want, warns):
+    from hermes_cli import config as vc
+    from hermes_cli.config_read_errors import FailedConfigRead
+
+    def load():
+        if cfg == "raises":
+            raise PermissionError("denied")
+        if cfg == "failed-read":   # a last-known-good fallback that says instant never selects it
+            return FailedConfigRead({"kanban": {"boomerang_busy_parent": "instant"}}, error=OSError("EIO"))
+        return cfg
+
+    monkeypatch.setattr(vc, "load_config_readonly", load)
+    with caplog.at_level("WARNING", logger="gateway.kanban_boomerang_wake"):
+        assert ah.busy_parent_mode(entry) == want
+    assert len([r for r in caplog.records if "busy-parent mode" in r.getMessage()]) == warns
+
+
+def test_busy_parent_default_is_wait():
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    assert DEFAULT_CONFIG["kanban"]["boomerang_busy_parent"] == "wait"
+    assert DEFAULT_CONFIG["kanban"]["boomerang_busy_parent_rows"] == {}
+
+
+@pytest.mark.parametrize("busy_mode", ["instant", "wait"])
+def test_no_live_parent_equals_main_in_both_modes(monkeypatch, caplog, busy_mode):
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+    monkeypatch.setattr(ah, "_db_parent", lambda *_a, **_k: "db-parent")
+    monkeypatch.setattr(ah, "busy_parent_mode", lambda _e: busy_mode)
+    entry = _bound_entry()
+    with caplog.at_level("INFO"):
+        assert asyncio.run(ah.resolve_parent(_Runner(), entry)) == ("db-parent", "summary")
+    assert "parent_waited_s" not in entry and "parent wait" not in caplog.text

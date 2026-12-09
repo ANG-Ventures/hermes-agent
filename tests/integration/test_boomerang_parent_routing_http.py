@@ -160,6 +160,7 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
             "api_key": "synthetic-key", "base_url": base + "/primary/v1"}
         monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda *a, **kw: "wrong-global-default")
         monkeypatch.setattr(wake, "_live_agent", lambda *a: (None, False) if scenario == "cold" else (parent, scenario == "busy"))
+        monkeypatch.setattr(wake, "busy_parent_mode", lambda _e: "instant")   # t_d69c200c: the cut path
         # t_8e5ac5a5: a child of a LIVE parent is always a fork (never a fold); the synthetic openrouter
         # lane is not a pool-affinity lane, so admit it here to keep the wire contract on the fork path.
         # ``refused`` keeps the real predicate: same_lane refuses, no child is built, nothing hits the wire.

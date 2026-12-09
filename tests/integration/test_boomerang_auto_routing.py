@@ -79,6 +79,7 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
             async def resolve_parent(runner, entry):
                 return await wake.resolve_parent(runner, entry, wait_s=0)
             monkeypatch.setattr(wake, "parent_resolver", resolve_parent)
+            monkeypatch.setattr(wake, "busy_parent_mode", lambda _e: "instant")   # t_d69c200c: main's cut path
             sent, turns = [], []
             class Adapter:
                 async def send(self, chat_id, text, **kw):

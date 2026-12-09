@@ -664,6 +664,13 @@ MAX_MINUTES = 45            # ledger max_minutes; the reconciler cancels a live 
 # cannot be cut into a fork yet (mid-turn with no complete turn, or still the pending sentinel).
 # A mid-turn parent with a complete turn forks at once. Past this the dispatch fails; it never folds.
 PARENT_BUSY_WAIT_S = 300.0
+# t_d69c200c: ``wait`` mode (busy_parent_mode) waits for a mid-turn parent's turn to end, then forks the idle
+# parent. Past this bound it logs PARENT_WAIT_BOUND once and takes instant's path unchanged (the cut, its own
+# PARENT_BUSY_WAIT_S, its failure line). Wait + that bound < MAX_MINUTES: a waiting claim is never expired by
+# age, and a restart redispatches it as any young claim, with no reconciler change.
+PARENT_WAIT_BOUND_S = 30 * 60.0
+PARENT_WAIT_BOUND = "boomerang.parent_wait_bound"
+BUSY_WAIT, BUSY_INSTANT = "wait", "instant"
 CANCEL_WAIT_S = 60.0        # §5.7: bounded wait for a cancelled child to exit
 RECEIPT_KIND = "boomerang_wake_executed"
 DELIVERED_KIND = "boomerang_handback_delivered"  # chat-line delivered marker (per delegation)
@@ -3000,16 +3007,78 @@ class ParentWaitStopped(RuntimeError):
     for the next boot's reconcile, as for a child interrupted by the shutdown (t_8e5ac5a5 r2)."""
 
 
+def busy_parent_mode(entry: dict) -> str:
+    """t_d69c200c: ``kanban.boomerang_busy_parent`` (per row: ``boomerang_busy_parent_rows.<row>``), ``wait`` or
+    ``instant`` (main's cut, #793/#816). Anything else, rows not a mapping, or a failed config read
+    (FailedConfigRead included) = ``wait`` with one warning."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.config_read_errors import FailedConfigRead
+
+        cfg = load_config_readonly()
+        if isinstance(cfg, FailedConfigRead):   # a last-known-good fallback never selects a mode
+            raise cfg.read_error
+        kanban = (cfg or {}).get("kanban") or {}
+        value, rows = kanban.get("boomerang_busy_parent", BUSY_WAIT), kanban.get("boomerang_busy_parent_rows")
+        if isinstance(rows, dict) and entry.get("row") in rows:
+            value = rows[entry.get("row")]
+        elif rows is not None and not isinstance(rows, dict):
+            value = f"rows not a mapping ({type(rows).__name__})"
+    except Exception as exc:
+        value = f"unreadable config ({type(exc).__name__})"
+    if value in (BUSY_WAIT, BUSY_INSTANT):
+        return value
+    logger.warning("kanban boomerang-wake: busy-parent mode %r is not wait|instant; using wait", value)
+    return BUSY_WAIT
+
+
+async def _wait_for_turn_end(runner: Any, entry: dict, home: Any, bound_s: float = PARENT_WAIT_BOUND_S) -> None:
+    """``wait``: return once the parent is not mid-turn, or at ``bound_s`` after ONE PARENT_WAIT_BOUND line (the
+    caller then runs instant's path unchanged). No claim write: one outcome line, and the seconds waited on
+    ``entry["parent_waited_s"]`` for the RUNNING write's max_minutes."""
+    started, outcome = None, "error"
+    try:
+        while True:
+            if _gateway_stopping(runner):
+                outcome = "shutdown"
+                raise ParentWaitStopped("gateway shutdown while the wake waited for its live parent")
+            agent, busy = _live_agent(runner, home.session_key)
+            if not busy:
+                outcome = "waited-then-idle" if agent is not None else "parent-gone"
+                return
+            started = _time.monotonic() if started is None else started
+            if _time.monotonic() - started >= bound_s:
+                outcome = "bound-forked-instant"
+                logger.warning("%s task=%s parent_session=%s minutes=%.0f: wait bound reached, the wake forks instant",
+                               PARENT_WAIT_BOUND, entry.get("task_id"), getattr(home, "session_id", None),
+                               (_time.monotonic() - started) / 60)
+                return
+            await asyncio.sleep(1.0)
+    except asyncio.CancelledError:
+        outcome = "shutdown" if _gateway_stopping(runner) else "cancelled"
+        raise
+    finally:
+        if started is not None:
+            waited = _time.monotonic() - started
+            if outcome in ("waited-then-idle", "parent-gone", "bound-forked-instant"):
+                entry["parent_waited_s"] = waited
+            logger.info("kanban boomerang-wake: parent wait task=%s outcome=%s waited_s=%.0f",
+                        entry.get("task_id"), outcome, waited)
+
+
 async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUSY_WAIT_S) -> tuple:
     """``(parent_agent, inherit_mode)`` per §5.5. A LIVE parent is always a fork (t_8e5ac5a5, owner
     ruling 2026-12-08): idle → the agent itself; mid-turn → a view cut at its last completed
     request (``_busy_fork_parent``); not cuttable yet → queue until it is (never a fold). No live
     agent → summary from the session DB (``no_live_parent``; t_cbd87e59 owns that path). An
-    ``operator:`` home uses the route chat's live session as the parent (t_1637dd3e)."""
+    ``operator:`` home uses the route chat's live session as the parent (t_1637dd3e). ``wait`` mode
+    (``busy_parent_mode``) first runs ``_wait_for_turn_end``; ``instant`` is exactly the above."""
     home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
                                    entry.get("home_sid") or "", entry.get("route"))
     if home is None:
         raise RuntimeError("home session not live here")
+    if busy_parent_mode(entry) == BUSY_WAIT:
+        await _wait_for_turn_end(runner, entry, home)
     deadline = _time.monotonic() + wait_s
     bound = (f"live parent not forkable after {wait_s:.0f} s (mid-turn with no complete turn, or still "
              "starting); no fold of a live parent")
@@ -3384,8 +3453,11 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     route, extra = None, {}
     from tools.delegate_tool_fork import LiveParentForkRefused
 
+    no_child, budget = False, {}
     try:
         parent, mode = await parent_resolver(runner, entry)
+        if "parent_waited_s" in entry:   # t_d69c200c: a waited wake's child keeps its own MAX_MINUTES
+            budget["max_minutes"] = MAX_MINUTES + entry.pop("parent_waited_s") / 60
         route = await asyncio.to_thread(_wake_route, entry, parent, getattr(runner, "_provider_routing", None))
         if route and route.get("unusable"):   # t_54bbaca0: the parent runs it; the home is told why
             extra["wake_model_fallback"] = route.pop("unusable")
@@ -3405,7 +3477,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             extra["wake_model_override"] = f"{route['provider']}/{route['model']}"
         # Compare-and-set: a claim cancelled (budget, /stop) while the route was read starts no child.
         entry = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
-                                        state=STATE_RUNNING, inherit_mode=mode, **extra) or entry
+                                        state=STATE_RUNNING, inherit_mode=mode, **extra, **budget) or entry
         if entry.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
             status, final = "interrupted", "claim closed before the child started"
         else:
@@ -3426,7 +3498,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                                    entry.get("task_id"), _first_line(final, 200), entry.get("delegation_id"))
                     status, final = await _run_child_watched(runner, entry, state, parent, mode)
     except ParentWaitStopped as exc:
-        status, final = "interrupted", str(exc)   # _gateway_stopping holds: the claim is left open below
+        status, final, no_child = "interrupted", str(exc), True   # _gateway_stopping holds: claim left open below
     except LiveParentForkRefused as exc:
         status, final = _NO_FORK, exc.reason   # t_f53b9671: no child; the original wake goes to the parent
     except Exception as exc:
@@ -3450,8 +3522,9 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         # The shutdown cut the child (t_abf5cae7): leave the claim OPEN so the next boot's
         # reconcile takes _restart_redispatch_or_lost (one retry, one INFO line), as for a kill.
         await asyncio.to_thread(state.update_claim, key, interrupted_by_shutdown=True)
-        logger.info("kanban boomerang-wake: %s child interrupted by gateway shutdown; claim left open for "
-                    "the next boot delegation=%s", live["task_id"], live.get("delegation_id"))
+        logger.info("kanban boomerang-wake: %s %s by gateway shutdown; claim left open for the next boot "
+                    "delegation=%s", live["task_id"], "wait for the live parent stopped (no child)" if no_child
+                    else "child interrupted", live.get("delegation_id"))
         return
     if status != "completed":
         if status == "refused":
