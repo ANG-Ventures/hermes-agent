@@ -2744,12 +2744,27 @@ def test_all_answered_child_brief_carries_the_three_steps_and_the_refusal_rule(a
     assert not any(ln.startswith("4. ") for ln in goal.splitlines())
     assert "landing_queue" not in goal and "fm_arg" not in goal
     assert f"--head {ANSWERED_HEAD}" in goal and f"{REPO} --pr 3204" in goal and tid in goal
+    step3 = next(ln for ln in goal.splitlines() if ln.startswith("3. "))
+    assert f"--coverage-only --head {ANSWERED_HEAD}`" in step3, step3   # land-handback.py requires --head
     assert "never write an APPROVE on a head that has an unanswered Prism key" in goal
     assert "post ONE card comment" in goal and "return action `surface`" in goal
     assert (f"`coverage recorded at {ANSWERED_HEAD} (a refresh, which lands nothing); "
             f"an operator APPROVE at {ANSWERED_HEAD} is still needed to land`") in goal
     assert "land_on_approve lands it" not in goal
     assert "allowed actions: handled, surface" in goal
+
+
+@pytest.mark.parametrize("bad_head", [None, "", "ABCDEF" * 6 + "ABCD", "a" * 39])
+def test_all_answered_child_brief_without_a_40_hex_head_has_no_runnable_command(answered_env, bad_head):
+    env = answered_env
+    _answered_handback(env, 3206, [f"prism-verdict: {KEY_A} fixed {ANSWERED_HEAD}",
+                                   f"prism-verdict: {KEY_B} by-design advisory"])
+    _tick(env)
+    entry = dict(env["dispatched"][0], head=bad_head)
+    goal = ah.build_goal(entry)
+    assert "land-handback" not in goal and "prism_soft_gate" not in goal, goal
+    assert "<unknown head" not in goal
+    assert "PR head could not be read" in goal and "return action `surface`" in goal
 
 
 def test_all_answered_handled_verdict_writes_only_the_receipt(answered_env):

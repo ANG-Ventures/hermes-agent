@@ -1207,7 +1207,7 @@ REVIEW_ALL_ANSWERED_STEPS = (
     "--repo {repo} --pr {number} --head {head} --card {task_id}` must print `unanswered=0` and no "
     "`unanswered:` / `pending-carry:` / `open-at-head:` line.",
     "3. `python3 {home}/skills-shared/kanban/kanban-review-handback-operator/scripts/land-handback.py {repo} "
-    "{number} {task_id} \"<reason: every open Prism key answered in the handback>\" --coverage-only`; its "
+    "{number} {task_id} \"<reason: every open Prism key answered in the handback>\" --coverage-only --head {head}`; its "
     "COVERAGE_AT= must equal {head}.",
 )
 REVIEW_ALL_ANSWERED_RULE = (
@@ -1222,9 +1222,13 @@ REVIEW_ALL_ANSWERED_RULE = (
 def _review_all_answered_brief(entry: dict) -> str:
     from hermes_constants import display_hermes_home, get_default_hermes_root
 
+    head = entry.get("head")
+    if not (isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
+        return ("The PR head could not be read, so there is no command to run. Post ONE card comment saying "
+                "the PR head could not be read, and return action `surface`.\n")
     repo, _, number = str(entry.get("pr") or "?#?").partition("#")
     fields = {"board": entry.get("board") or "default", "task_id": entry["task_id"], "repo": repo,
-              "number": number, "head": entry.get("head") or "<unknown head: surface>",
+              "number": number, "head": head,
               "home": display_hermes_home(get_default_hermes_root())}
     steps = "\n".join(s.format(**fields) for s in REVIEW_ALL_ANSWERED_STEPS)
     return f"Do these three steps, in order:\n{steps}\n{REVIEW_ALL_ANSWERED_RULE.format(**fields)}\n"
