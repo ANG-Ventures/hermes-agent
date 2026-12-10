@@ -2185,7 +2185,9 @@ def _build_child_agent(
     child._boomerang_parent_route = {
             "source": "parent", "model": rt["model"],
             "provider": rt.get("requested_provider") or rt["provider"], "api_mode": rt["api_mode"],
-            "base_url": rt.get("base_url"),
+            # An elr fork child dials its /pin URL; the durable route keeps the relay face, so a restart
+            # refuses the rebuilt fork as seat_known like every other lane (t_ffb9bf3e r1).
+            "base_url": _fork.durable_route_url(rt, mode),
             "fallback_chain": copy.deepcopy(rt["fallback_model"]),
             "request_overrides": copy.deepcopy(request_overrides),
             "routing_filters": {key: copy.deepcopy(rt.get(key)) for key in (

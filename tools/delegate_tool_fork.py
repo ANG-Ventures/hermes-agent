@@ -294,6 +294,15 @@ def _endpoint_key(base_url: Any) -> Any:
     return urlunsplit(parts._replace(path=path))
 
 
+def durable_route_url(rt: Dict[str, Any], mode: Any) -> Any:
+    """The URL a child's durable route keeps: an elr fork's credit pin is read back as the relay face."""
+    from agent.fork_ext.relay_headers import fork_seat_lane
+
+    if mode == "fork" and fork_seat_lane(rt.get("provider")) == "elr":
+        return _credit_face_url(rt.get("base_url"))
+    return rt.get("base_url")
+
+
 def _credit_face_url(base_url: Any) -> Any:
     from agent.fork_ext.relay_headers import credit_face_url
 

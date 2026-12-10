@@ -117,7 +117,7 @@ _origins_cache: "dict[frozenset, tuple[float, frozenset[str]]]" = {}
 # seat, the box, which sends no x-pool-served-by, so the seat is the lane name. claude-elr is the credit
 # relay: it names its key ``credit:<persona>``, and a fork child dials the relay's own pinned face for
 # that key (``/pin/<persona>/anthropic``, a HARD pin: the relay serves that key or answers 503).
-_APX_LANE_RE = re.compile(r"^claude-apx-(\d+)$")
+_APX_LANE_RE = re.compile(r"^claude-apx-(0|[1-9][0-9]*)$")   # no leading zero: claude-apx-00 is no lane
 _CREDIT_LANE = "claude-elr"
 _CREDIT_SEAT_RE = re.compile(r"^credit:(local|sub-vps-[1-9][0-9]*)$")
 _CREDIT_FACE_PATH = "/face/claude-elr/anthropic"
