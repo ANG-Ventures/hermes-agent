@@ -309,6 +309,28 @@ def test_masked_key_never_overwrites_another_member(fleet):
         clear_vault_redaction_values()
 
 
+def test_masked_key_never_takes_a_later_unmasked_key_name(fleet):
+    """Prism 6a64f06ffbd2: an unmasked key keeps its own value when a masked key before it masks to its name."""
+    from agent.redact import register_vault_redaction_value, clear_vault_redaction_values
+    register_vault_redaction_value("TESTONLYkey")  # made up
+    try:
+        out = json.loads(redact_registered_vault_values('{"\\u0054ESTONLYkey":1,"«redacted-vault-secret»":2}'))
+        assert out["«redacted-vault-secret»"] == 2 and 1 in out.values()
+        assert "TESTONLYkey" not in json.dumps(out)
+    finally:
+        clear_vault_redaction_values()
+
+
+def test_null_class_table_member_fails_closed(fleet):
+    """Prism 5ec982ae2aca: an explicit null member must not skip the cache dir; the table fails closed."""
+    (fleet / "config" / "secret-classes.json").write_text(
+        json.dumps({"never_print_names": {"password": "password"}, "sweep_ignore_names": None}), encoding="utf-8")
+    _record(fleet, PW)
+    _record(fleet, PW2, field="server")
+    out = redact_registered_vault_values(f"value {PW} {PW2}")
+    assert PW not in out and PW2 not in out
+
+
 def test_routed_entry_keeps_forms_the_launch_entry_learned(fleet, monkeypatch, tmp_path):
     """Prism c467fd71ed9b: a record removed after launch warmup stays masked in a routed scope too."""
     from agent import secret_scope

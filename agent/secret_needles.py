@@ -44,6 +44,10 @@ def _valid(cfg) -> bool:
     """True when every member the classifier reads has the shape it expects."""
     if not isinstance(cfg, dict):
         return False
+    # A member that is present must have its shape: the readers default only an ABSENT key, so an explicit
+    # null would raise there and skip the whole cache dir (Prism 5ec982ae2aca).
+    if any(cfg.get(k, "") is None for k in ("never_print_names", "label_patterns", "unknown_class", *_NAME_LISTS)):
+        return False
     np = cfg.get("never_print_names")
     if np is not None and not (isinstance(np, dict) and all(isinstance(k, str) and isinstance(v, str)
                                                            for k, v in np.items())):

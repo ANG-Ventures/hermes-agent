@@ -195,13 +195,20 @@ def _exact_json_guard(text: str) -> str:
         if isinstance(node, list):
             return [walk(v) for v in node]
         if isinstance(node, dict):
-            out_d = {}
+            items = []
             for k, v in node.items():
                 mk = next(it)
-                base, n = mk, 2
-                while mk in out_d:  # a masked key never overwrites another member (Prism 4845ed485f25)
-                    mk, n = f"{base}#{n}", n + 1
-                out_d[mk] = walk(v)
+                items.append((k, mk, walk(v)))
+            # Unmasked keys keep their names; a masked key takes a free ``#N`` name, never another member's
+            # (Prism 4845ed485f25, 6a64f06ffbd2).
+            kept = {k for k, mk, _ in items if mk == k}
+            out_d = {}
+            for k, mk, wv in items:
+                if mk != k:
+                    base, n = mk, 2
+                    while mk in out_d or mk in kept:
+                        mk, n = f"{base}#{n}", n + 1
+                out_d[mk] = wv
             return out_d
         return node
 
