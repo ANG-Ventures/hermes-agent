@@ -126,13 +126,16 @@ def test_layer2_admits_a_soft_card_and_refuses_a_pinned_one(home):
         assert kb.claim_task(conn, soft) is not None
 
 
-def test_soft_review_card_is_not_pause_held(home):
+def test_review_card_stays_origin_keyed(home):
+    """Outside read P7: a review run needs the checkout its PR work lives in, so a review card keeps the
+    origin-keyed hold (body=None), exactly as main does, and a claim of it is refused."""
     with kb.connect_closing() as conn:
         tid = _card(conn, status="review")
         _paused(home)
         res, _spawned = _tick(conn, _plan())
-        assert not res.placement_waits.get(tid, "").startswith(f"pause_hold (ci-box:{MID}"), res.placement_waits
-        assert not res.placement_waits.get(tid, "").startswith("pause_hold (ci-box:fwa:"), res.placement_waits
+        assert res.placement_waits[tid] == f"pause_hold (ci-box:{MID})", res.placement_waits
+        with pytest.raises(kph.PauseHeld):
+            kph.refuse_if_held(conn, tid)
 
 
 def test_kill_switch_restores_the_origin_keyed_hold(home, monkeypatch):
@@ -185,3 +188,42 @@ def test_layer2_refusal_carries_the_bare_manifest_id(home):
         with pytest.raises(kph.PauseHeld) as exc:
             kb.claim_task(conn, tid)
         assert exc.value.manifest_id == MID, exc.value.manifest_id
+
+
+@pytest.mark.parametrize("payload", ["{", "[]"])
+def test_one_unreadable_need_holds_that_card_not_the_host(home, payload):
+    """Outside read P3: a malformed ``continues`` payload holds that card alone, named; the host cache is untouched,
+    so a healthy soft card and a healthy pinned card of the same host, later in the SAME pass, decide as usual."""
+    with kb.connect_closing() as conn:
+        bad = _card(conn)
+        with kb.write_txn(conn):
+            conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'continues', ?, 1)",
+                         (bad, payload))
+        soft = _card(conn)
+        pinned = _card(conn, "host: ci-box\nx")
+        _paused(home)
+        rows = [conn.execute("SELECT * FROM tasks WHERE id=?", (t,)).fetchone() for t in (bad, soft, pinned)]
+        cache: dict = {}
+        held = kph.held_routes(rows, cache, conn)
+        assert held[bad][1].endswith(" needs an unreadable need ("
+                                     + ("JSONDecodeError" if payload == "{" else "AttributeError") + "))"), held
+        assert soft not in held, held
+        assert held[pinned][1] == f"pause_hold (ci-box:{MID} needs the host: pin ci-box)", held
+        assert cache.get("ci-box") is not kph._UNREADABLE
+
+
+def test_hard_need_is_read_once_per_decision(home, monkeypatch):
+    """Outside read P8: the dual-held soft path (legacy wait + live fwa hold) evaluates the need once."""
+    calls = []
+    real = kph.hard_need
+
+    def counting(*a, **kw):
+        calls.append(a)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(kph, "hard_need", counting)
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        _paused(home)
+        assert kph.decide("ci-box", tid, {}, body="do the thing", conn=conn) is None
+        assert len(calls) == 1, calls

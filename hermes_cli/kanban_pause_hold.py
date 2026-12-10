@@ -31,6 +31,10 @@ Override: ``hermes kanban placement-holds --clear <id>`` ends one card's label (
 ``KANBAN_PAUSE_HOLD_STALE=0`` in the dispatcher's env turns off the lease/driver auto-clear and the pin-conflict
 grace, so a stale manifest holds exactly as before.
 
+Soft release (t_05d03cc4, :func:`hard_need`): a ready card tied to a held host only by ``origin_host`` is routed at
+once; a card that needs a host but declares nothing runs elsewhere and fails its own check, so it must carry a
+``host:`` pin. Review cards stay origin-keyed. ``KANBAN_PAUSE_HOLD_SOFT=0`` restores the old holds.
+
 FWA hold records (FWA pause/resume SPEC §5.1-§5.3, card B3 t_0b56b707): :func:`decide` DUAL-READS. A card of host H
 is held when the legacy manifest holds it (above) OR a live fwa hold under ``<kanban_home()>/state/fwa/holds/<H>/``
 covers lane ``kanban``. :func:`fwa_valid` / :func:`fwa_verdict` re-implement hermes-home ``scripts/lib/fwa.py``
@@ -443,6 +447,14 @@ def hard_need(body: Optional[str], host: str, cache: dict, conn=None, task_id: s
         return f"the host: pin {host}"
     if conn is None or not task_id:
         return None
+    try:
+        return _state_need(host, cache, conn, task_id)
+    except Exception as exc:                                # one bad row holds this card only, never the host cache
+        _log.warning("kanban pause_hold: hard_need(%s) unreadable for %s; card HELD", host, task_id, exc_info=True)
+        return f"an unreadable need ({type(exc).__name__})"
+
+
+def _state_need(host: str, cache: dict, conn, task_id: str) -> Optional[str]:
     names = _host_names(host, cache)
     row = conn.execute("SELECT workspace_of FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is not None and row[0]:
@@ -634,6 +646,9 @@ def decide(origin_host: Optional[str], task_id: str, cache: dict, *, body: Optio
         return ("wait", f"{CODE} ({origin_host}:{UNREADABLE})")
 
 
+_NOT_READ = object()
+
+
 def _decide(origin_host, task_id, cache, body=None, conn=None):
     """Dual-read (SPEC §5.3, §8 P1): a legacy wait stands; else a live fwa hold on lane kanban waits (it beats a
     resume pin: a held host takes no run, pinned or not); else the legacy pin / None."""
@@ -642,6 +657,7 @@ def _decide(origin_host, task_id, cache, body=None, conn=None):
     host = str(origin_host)
     soft = body is not None and not follows_origin() and soft_release_on()
     legacy = _decide_manifest(origin_host, task_id, cache)
+    need = _NOT_READ                                        # hard_need is read at most once per decision (P8)
     if legacy is not None and legacy[0] == "wait":
         if not soft or cache.get(host) is _UNREADABLE or _fwa_hold(host, cache) is None:
             return legacy                                   # no destination fence on the host: hold as before
@@ -652,7 +668,8 @@ def _decide(origin_host, task_id, cache, body=None, conn=None):
     fwa = _fwa_hold(host, cache)
     if fwa is not None and body is not None and not follows_origin():
         if soft:
-            need = hard_need(body, host, cache, conn, task_id)
+            if need is _NOT_READ:
+                need = hard_need(body, host, cache, conn, task_id)
             return legacy if need is None else ("wait", f"{fwa[1][:-1]} needs {need})")
         if not pinned_to(body, host, cache):
             return legacy                                   # unpinned: the allocator re-places it (t_72362742)
@@ -865,12 +882,10 @@ def gate_rows(conn, rows, result, row_route: dict, dry_run: bool, cache: dict, *
     if not on or not rows:
         return rows
     kept = []
-    # t_05d03cc4: with soft release on, a review card is scoped by its body too (a review run starts locally or on
-    # its enforced origin, and the review lane's fwa destination fence keeps it off a held host).
-    scoped = lane == "ready" or soft_release_on()
     for r in rows:
+        # A review card stays origin-keyed (body=None, no soft release): its run needs the checkout its PR work lives in.
         verdict = decide(_row(r, "origin_host"), r["id"], cache,
-                         body=_row(r, "body") if scoped else None, conn=conn)
+                         body=_row(r, "body") if lane == "ready" else None, conn=conn)
         if verdict is None:
             kept.append(r)
             continue
@@ -1059,10 +1074,9 @@ def refuse_if_held(conn, task_id: str) -> None:
     origin = row[0] if row is not None else None
     if not origin:
         return
-    # A review opener keeps the origin-keyed hold unless soft release is on; any other claim is scoped by the card's
-    # pin (t_72362742) and, with soft release, by its hard needs (t_05d03cc4).
-    scoped = row[1] != "review" or soft_release_on()
-    verdict = decide(origin, task_id, {}, body=(row[2] or "") if scoped else None, conn=conn)
+    # A review opener keeps the origin-keyed hold (body=None): a review run needs the checkout its PR work lives in.
+    # Any other claim is scoped by the card's pin (t_72362742) and, with soft release, its hard needs (t_05d03cc4).
+    verdict = decide(origin, task_id, {}, body=None if row[1] == "review" else (row[2] or ""), conn=conn)
     if verdict is not None and verdict[0] == "wait":
         # A soft-release hold appends `` needs <what>)``; the id is what precedes it (Prism aa3d4ed90b2c).
         manifest_id = verdict[1].split(" needs ", 1)[0].split(":", 1)[1].rstrip(")")
