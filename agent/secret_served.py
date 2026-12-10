@@ -22,10 +22,10 @@ reads that list, loads the named values and masks them exactly.
 Stored assistant replies and gateway log lines (t_6561e4ed, ``security.redact_served_in_replies_and_logs``,
 default on) use a narrower set: whitespace tokens of a ``notes`` value are left out. A free-text note's
 tokens are ordinary words; with them, 1,973 of 50,610 assistant replies in the 7 days to 2026-12-09
-would have changed, without them 0. Both use only what is already in memory (a dictionary miss when
-nothing was served), never a stat or a ledger read: a value reaches a reply only after its tool output
-went through this module in the same process, which loaded the list. What a platform already showed is
-never changed: the session store masks what it STORES, the formatter what it LOGS.
+would have changed, without them 0. The log formatter uses only what is already in memory (a dictionary
+miss when nothing was served). The session store loads a session that is not in memory from its ledger
+(one stat when it has none). What a platform already showed is never changed: the session store masks
+what it STORES, the formatter what it LOGS.
 """
 
 from __future__ import annotations
@@ -92,6 +92,14 @@ def _fleet_root(home=None) -> Path:
         home = get_hermes_home()
     home = Path(home)
     return home.parent.parent if home.parent.name == "profiles" else home
+
+
+def _root_key(root) -> str:
+    """A fleet root as the index compares it: resolved, so a symlinked home and its target are one root."""
+    try:
+        return os.path.realpath(str(root))
+    except (OSError, ValueError):
+        return str(root)
 
 
 def _raw_session_ids() -> list:
@@ -272,7 +280,7 @@ def served_values() -> tuple:
     return _collect("values")
 
 
-def _collect(kind: str, raw_ids=None) -> tuple:
+def _collect(kind: str, raw_ids=None, root=None) -> tuple:
     if getattr(_LOCAL, "busy", False):  # a log record emitted while loading: use what is cached
         with _LOCK:
             return tuple(v for s in _SESSIONS.values() for v in s[kind])
@@ -280,7 +288,7 @@ def _collect(kind: str, raw_ids=None) -> tuple:
     loaded = []
     try:
         try:
-            root = _fleet_root()
+            root = Path(root) if root is not None else _fleet_root()
         except Exception:
             return ()
         if (root / "state" / "secret-guard-off").exists():
@@ -339,14 +347,16 @@ def _collect(kind: str, raw_ids=None) -> tuple:
 
 def _index(root: str, sids) -> None:
     """Record which lists hold values for each of ``sids`` (ids loaded together: one session), so the
-    log formatter and the session store can find the set by a session id alone, in memory."""
+    log formatter and the session store can find the set by a session id alone, in memory. Keyed by the
+    resolved root (``_root_key``); the paths stay the ``_SESSIONS`` keys."""
+    key = _root_key(root)
     with _LOCK:
         paths = tuple(k for k in (str(Path(root) / "state" / "secret-served" / f"{s}.jsonl") for s in sids)
                       if (_SESSIONS.get(k) or {}).get("values"))
         if not paths:
             return
         for sid in sids:
-            _SID_INDEX[(root, sid)] = tuple(dict.fromkeys(_SID_INDEX.get((root, sid), ()) + paths))
+            _SID_INDEX[(key, sid)] = tuple(dict.fromkeys(_SID_INDEX.get((key, sid), ()) + paths))
         if len(_SID_INDEX) > _MAX_SESSIONS:  # drop ids whose lists were all evicted
             for k in [k for k, ps in _SID_INDEX.items() if not any(p in _SESSIONS for p in ps)]:
                 del _SID_INDEX[k]
@@ -419,7 +429,7 @@ def _mask(text: str, values) -> str:
 
 def _reply_set(session_ids, home) -> tuple:
     """Memory only: the reply/log forms served to ``session_ids`` under ``home``'s fleet root."""
-    root = str(_fleet_root(home))
+    root = _root_key(_fleet_root(home))
     with _LOCK:
         values: dict = {}
         for sid in _sanitise(session_ids):
@@ -441,17 +451,95 @@ def redact_served_in_log(text, session_ids, home: str = "") -> str:
     return _mask(text, values)
 
 
-def redact_served_in_stored(text, session_id: str, home) -> str:
-    """An assistant row's text as the session store writes it: values served to THAT row's session
-    (``session_id``, the store's argument; the ids loaded with it, i.e. its gateway session key, come
-    along) under the store's profile ``home``. Memory only; ``text`` itself when nothing matches.
+def stored_reply_values(session_id, home) -> tuple:
+    """The reply forms the session store masks in an assistant row of ``session_id`` (the store's argument;
+    the ids loaded with it, i.e. its gateway session key, come along) under the store's profile ``home``;
+    () when none or the switch is off. Unlike the log path, a session not in memory (never loaded in this
+    process, or evicted) is loaded from its ledger first: one stat when it has none (Apollo c764b04c635a).
     Values under MIN_LEN chars are never registered, so a short PIN never blanks ordinary numbers."""
-    if not _SID_INDEX or not isinstance(text, str) or len(text) < MIN_LEN or not session_id:
-        return text
-    values = _reply_set((session_id,), home)
+    sids = _sanitise((session_id,))
+    if not sids:
+        return ()
+    root = _fleet_root(home)
+    paths, in_memory = (), False
+    if _SID_INDEX:  # an empty index needs no realpath: only the ledger stat below
+        with _LOCK:
+            paths = _SID_INDEX.get((_root_key(root), sids[0]), ())
+            in_memory = bool(paths) and all(p in _SESSIONS for p in paths)
+    if not in_memory:
+        if not paths and not os.path.exists(root / "state" / "secret-served" / f"{sids[0]}.jsonl"):
+            return ()
+        _collect("reply", [sids[0], *(Path(p).stem for p in paths)], root=root)
+    values = _reply_set(sids, home)
     if not values or not _switch_on(str(home or "")):
+        return ()
+    return values
+
+
+def mask_text(text, values):
+    """``text`` with every one of ``values`` masked; ``text`` itself (same object) when none occurs."""
+    return _mask(text, values) if isinstance(text, str) and values else text
+
+
+_ITEM_TEXT_KEYS = ("text", "content")
+
+
+def _walk_items(node, values):
+    """Mask only string values under the keys ``text`` / ``content``; never a key, never another value
+    (``type`` / ``role`` / ``id`` / ``status``). Returns ``node`` itself when nothing changed."""
+    if isinstance(node, dict):
+        out = None
+        for k, v in node.items():
+            if k in _ITEM_TEXT_KEYS and isinstance(v, str):
+                nv = _mask(v, values)
+            elif isinstance(v, (dict, list)):
+                nv = _walk_items(v, values)
+            else:
+                continue
+            if nv is not v:
+                out = dict(node) if out is None else out
+                out[k] = nv
+        return node if out is None else out
+    if isinstance(node, list):
+        out = None
+        for i, v in enumerate(node):
+            if isinstance(v, (dict, list)):
+                nv = _walk_items(v, values)
+                if nv is not v:
+                    out = list(node) if out is None else out
+                    out[i] = nv
+        return node if out is None else out
+    return node
+
+
+def mask_stored_items(items, values):
+    """The Responses-API ``codex_message_items`` copy of an assistant row, masked field by field (Apollo
+    c49fe08a39ad: never the serialised text, which would rewrite protocol fields). A string is parsed,
+    walked and dumped with its own separators; one that does not parse is left as is and counted."""
+    if not values or not items:
+        return items
+    if not isinstance(items, str):
+        return _walk_items(items, values)
+    try:
+        parsed = json.loads(items)
+    except (ValueError, TypeError):
+        _count("stored_items_unparsed")
+        return items
+    new = _walk_items(parsed, values)
+    if new is parsed:
+        return items
+    for seps in ((", ", ": "), (",", ":")):
+        for ascii_only in (True, False):
+            if json.dumps(parsed, separators=seps, ensure_ascii=ascii_only) == items:
+                return json.dumps(new, separators=seps, ensure_ascii=ascii_only)
+    return json.dumps(new)
+
+
+def redact_served_in_stored(text, session_id: str, home) -> str:
+    """An assistant row's text as the session store writes it (``stored_reply_values``)."""
+    if not isinstance(text, str) or len(text) < MIN_LEN or not session_id:
         return text
-    return _mask(text, values)
+    return mask_text(text, stored_reply_values(session_id, home))
 
 
 def clear_served_values() -> None:

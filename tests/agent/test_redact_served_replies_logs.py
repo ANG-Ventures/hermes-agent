@@ -220,12 +220,92 @@ def test_reply_without_a_served_value_is_byte_identical(fleet, db):
     assert msg["content"] is text
 
 
-def test_nothing_served_in_the_process_does_no_work_beyond_one_check(fleet, db, monkeypatch):
-    monkeypatch.setattr(secret_served, "redact_served_in_stored",
-                        lambda *a: pytest.fail("looked up with nothing served"))
+def test_session_with_no_ledger_costs_one_stat_and_no_load(fleet, db, monkeypatch):
+    """Nothing served to this session: the store does one stat of its ledger, no load, no switch read."""
+    monkeypatch.setattr(secret_served, "_collect", lambda *a, **k: pytest.fail("loaded with no ledger"))
     monkeypatch.setattr(secret_served, "_switch_on", lambda home="": pytest.fail("switch read"))
     db.append_message(SID, "assistant", content=REPLY)
     assert _stored(db) == [REPLY]
+
+
+# ── Apollo final read at the cap (0cdf4e341b) ────────────────────────────────
+
+
+def test_codex_items_mask_only_text_fields_never_protocol_fields(fleet, db):
+    """c49fe08a39ad: a served value equal to a protocol value (``output_text``) must not rewrite ``type``;
+    only string values under ``text`` / ``content`` are masked, for list and string items alike."""
+    _serve(fleet, "output_text")
+    secret_served.served_values()  # the turn's tool output loads the list
+    items = [{"type": "message", "role": "assistant", "id": "msg_1", "status": "completed",
+              "content": [{"type": "output_text", "text": "the word output_text here"}]}]
+    db.append_message(SID, "assistant", content="ok", codex_message_items=items)
+    db.append_message(SID, "assistant", content="ok", codex_message_items=json.dumps(items, separators=(",", ":")))
+    raw = db._read_all("SELECT codex_message_items FROM messages WHERE session_id = ? ORDER BY id", (SID,))
+    for row in raw:
+        got = json.loads(row["codex_message_items"])
+        assert got[0]["type"] == "message" and got[0]["content"][0]["type"] == "output_text"
+        assert got[0]["content"][0]["text"] == f"the word {MASK} here"
+    assert raw[1]["codex_message_items"] == json.dumps(json.loads(raw[1]["codex_message_items"]),
+                                                       separators=(",", ":"))  # same separators
+    # A string that does not parse is left unmasked and counted.
+    before = secret_served.WARNINGS.get("stored_items_unparsed", 0)
+    assert secret_served.mask_stored_items("{not json output_text", ("output_text",)) == "{not json output_text"
+    assert secret_served.WARNINGS["stored_items_unparsed"] == before + 1
+
+
+def test_store_reloads_an_evicted_session_from_its_ledger(fleet, db):
+    """c764b04c635a: load A, evict it with 256 populated sessions, append an assistant row for A: masked.
+    The log path stays memory-only."""
+    _serve(fleet, VALUE)
+    _tool_output_pass()
+    for i in range(secret_served._MAX_SESSIONS):
+        sid = f"other_{i}"
+        _serve(fleet, f"OtherValue{i:04d}", sid=sid)
+        secret_served._collect("values", [sid])
+    assert not any(k.endswith(f"{SID}.jsonl") for k in secret_served._SESSIONS), "A was evicted"
+    assert VALUE in secret_served.redact_served_in_log(REPLY, (SID,), str(fleet / "profiles" / "worker"))
+    db.append_message(SID, "assistant", content=REPLY)
+    assert _stored(db) == [MASKED]
+
+
+def test_fleet_roots_compare_by_realpath_with_a_symlinked_home(tmp_path, monkeypatch):
+    """9bdb1649f24a: the set loaded under a symlinked home is found by the real path and vice versa."""
+    real = tmp_path / "real"
+    (real / "state" / "secret-served").mkdir(parents=True)
+    (real / "secrets" / "op-cache").mkdir(parents=True)
+    (real / "profiles" / "worker").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    monkeypatch.setenv("HERMES_HOME", str(link / "profiles" / "worker"))
+    monkeypatch.setenv("HERMES_SESSION_ID", SID)
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+    monkeypatch.delenv("OP_CACHE_DIR", raising=False)
+    secret_served.clear_served_values()
+    try:
+        _serve(real, VALUE)
+        _tool_output_pass()  # loaded through the symlinked home
+        assert secret_served.redact_served_in_log(REPLY, (SID,), str(real / "profiles" / "worker")) == MASKED
+        assert secret_served.redact_served_in_log(REPLY, (SID,), str(link / "profiles" / "worker")) == MASKED
+    finally:
+        secret_served.clear_served_values()
+
+
+def test_a_masking_fault_never_fails_the_row_write(fleet, db, monkeypatch, caplog):
+    """Item 4: the masker raising does not raise out of append_message; the row is written unmasked."""
+    import hermes_state_messages as vsm
+    _serve(fleet, VALUE)
+    _tool_output_pass()
+
+    def boom(*a, **k):
+        raise RuntimeError("masker fault")
+    monkeypatch.setattr(secret_served, "_reply_set", boom)
+    monkeypatch.setattr(vsm, "_SERVED_MASK_FAULTS", [0], raising=False)
+    with caplog.at_level(logging.WARNING):
+        db.append_message(SID, "assistant", content=REPLY)
+        db.append_message(SID, "assistant", content=REPLY)
+    assert _stored(db) == [REPLY, REPLY]
+    assert vsm._SERVED_MASK_FAULTS[0] == 2
+    assert sum("masking an assistant row failed" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_values_under_six_characters_are_not_masked(fleet):

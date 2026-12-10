@@ -29,6 +29,7 @@ from hermes_state_identity import (
     _absorbed_uids_json, _restore_identity_columns, _tool_call_uid_map, _tool_call_uid_or_none, _tool_call_uids_json)
 
 logger = logging.getLogger("hermes_state")  # caplog tests pin the origin module's name
+_SERVED_MASK_FAULTS = [0]  # t_6561e4ed: served-value masking faults (row written unmasked)
 
 # First line of gateway.run_busy._steer_text_with_origin; the redelivery authority keys on it
 # (tests/gateway/test_steer_redelivery_dedup.py pins it to the producer's real output).
@@ -267,26 +268,34 @@ class SessionMessagesMixin:
 
     def _mask_served_secrets(self, session_id: str, msg: Dict[str, Any]) -> None:
         """t_6561e4ed: an assistant row never STORES a value scripts/op-cached-read served to its session
-        (``agent/secret_served.py``, switch ``security.redact_served_in_replies_and_logs``). Masks the
-        text columns in place (content, api_content, the Responses-API ``codex_message_items`` copy), so
-        the live dict and the row stay identical for the identity/digest checks. What a platform already
-        showed is not changed. Free when nothing was served in this process: one module/dict check."""
+        (``agent/secret_served.py``, switch ``security.redact_served_in_replies_and_logs``). Masks content,
+        api_content and the string fields of the Responses-API ``codex_message_items`` copy in place, so the
+        live dict and the row stay identical for the identity/digest checks. What a platform already showed
+        is not changed. Never fails a write: any fault leaves the row unmasked and is counted (logged once)."""
         served = sys.modules.get("agent.secret_served")
-        if served is None or not served._SID_INDEX:
+        if served is None:
             return
-        home = os.path.dirname(os.path.abspath(str(self.db_path)))
-        for key in ("content", "api_content"):
-            value = msg.get(key)
-            if isinstance(value, str):
-                masked = served.redact_served_in_stored(value, session_id, home)
+        try:
+            values = served.stored_reply_values(session_id, os.path.dirname(os.path.abspath(str(self.db_path))))
+            if not values:
+                return
+            updates = {}
+            for key in ("content", "api_content"):
+                value = msg.get(key)
+                masked = served.mask_text(value, values)
                 if masked is not value:
-                    msg[key] = masked
-        items = msg.get("codex_message_items")
-        if items:
-            text = items if isinstance(items, str) else json.dumps(items)
-            masked = served.redact_served_in_stored(text, session_id, home)
-            if masked is not text:
-                msg["codex_message_items"] = masked if isinstance(items, str) else json.loads(masked)
+                    updates[key] = masked
+            items = msg.get("codex_message_items")
+            masked = served.mask_stored_items(items, values)
+            if masked is not items:
+                updates["codex_message_items"] = masked
+        except Exception:
+            _SERVED_MASK_FAULTS[0] += 1
+            if _SERVED_MASK_FAULTS[0] == 1:
+                logger.warning("secret-served: masking an assistant row failed; written unmasked "
+                               "(further faults counted silently)")
+            return
+        msg.update(updates)
 
     def _message_row_params(self, session_id: str, role: str, msg: Dict[str, Any], tool_calls: Any,
         message_timestamp: float, *, keep_reasoning: bool) -> tuple:
