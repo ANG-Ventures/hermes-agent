@@ -34,7 +34,7 @@
 | 6YXC92H6 |  | capture-journal/2026-12-05-03,capture-journal/2026-12-05-25 | 1 | yes | 0 | 310 | 310 | 0 |  | - |
 | WEE04217 | Q20 | capture-journal/2026-12-05-03 | 0 | yes | 0 | 454 | 454 | 0 | N/N | - |
 | TT1H0AFS |  | service-ha-command-router | 1 | yes | 0 | 357 | 357 | 0 |  | - |
-| EHPMD8H2 |  | host-ace-ai | 1 | yes | 1 | 323 | 585 | 262 |  | N/R |
+| EHPMD8H2 |  | host-ace-ai | 1 | yes | 0 | 323 | 323 | 0 |  | - |
 | RA7Q9Z6A | Q09 | capture-journal/2026-12-05-11 | 1 | yes | 0 | 355 | 355 | 0 | R/R | - |
 | DPBPB5FN |  | capture-journal/2026-09-23-01 | 0 | yes | 0 | 337 | 337 | 0 |  | - |
 | 090AWK7J | Q19 | capture-journal/2026-10-28-02 | 0 | yes | 0 | 333 | 333 | 0 | N/N | - |

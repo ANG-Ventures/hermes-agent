@@ -4,7 +4,7 @@ D = "/srv/ci/scratch/t_0a6c1817"
 R = {r["event"]: r for r in json.load(open(D + "/replay.json"))}
 pk = json.load(open(D + "/packet2.json"))
 g = {}
-for name in ("grader1_r2.txt", "grader2_r2.txt"):
+for name in ("grader1_r3.txt", "grader2_r3.txt"):
     for line in open(D + "/" + name):
         p = line.split()
         if len(p) == 2 and p[0].startswith("I"):
