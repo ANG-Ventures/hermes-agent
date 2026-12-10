@@ -2,9 +2,9 @@
 import json, collections, math
 D = "/srv/ci/scratch/t_0a6c1817"
 R = {r["event"]: r for r in json.load(open(D + "/replay.json"))}
-pk = json.load(open(D + "/packet.json"))
+pk = json.load(open(D + "/packet2.json"))
 g = {}
-for name in ("grader1_out.txt", "grader2_out.txt"):
+for name in ("grader1_r2.txt", "grader2_r2.txt"):
     for line in open(D + "/" + name):
         p = line.split()
         if len(p) == 2 and p[0].startswith("I"):
@@ -60,7 +60,7 @@ cmp = collections.Counter()
 for r in R.values():
     if r["set"] != "t_bee69836":
         continue
-    now = g[item_of[r["event"]]] if r["facts"] else ["none", "none"]
+    now = g[item_of[r["event"]]] if r["facts"] else ["none", "none"]  # graded against the receiving turn
     cmp[(r["g1_prev"], now[0])] += 1
 print("t_bee69836 G1 (best of 3 facts, page level) -> G1 now (delivered line):", dict(cmp))
 
@@ -70,11 +70,11 @@ for r in sorted(R.values(), key=lambda r: r["ts"]):
     it = item_of.get(r["event"], "")
     ab = {"NEEDED": "NEEDED", "RELATED": "R", "NO": "N", "R": "R", "N": "N"}
     lab = "/".join(ab[x] for x in g[it]) if it else "-"
-    rows.append("| %s | %s | %s | %s | %d | %d | %d | %s | %s |" % (
+    rows.append("| %s | %s | %s | %d | %s | %s | %d | %d | %d | %s | %s |" % (
         r["event"][-8:], ("Q%02d" % r["Q"]) if r["Q"] else "", ",".join(s for s, _rk, rt in r["pages"] if rt),
-        len(r["facts"]), r["before_chars"], r["after_chars"], r["added_chars"],
+        r["picked"], r["recv_state"], len(r["facts"]), r["before_chars"], r["after_chars"], r["added_chars"],
         ("%s/%s" % (ab[r["g1_prev"]], ab[r["g2_prev"]])) if r["g1_prev"] else "", lab))
 open(D + "/table.md", "w").write(
-    "| event | t_bee69836 | router page(s) in results | facts shown | before chars | after chars | added | prev G1/G2 | now G1/G2 |\n"
-    "|---|---|---|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
+    "| event | t_bee69836 | router page(s) in results | picked | receiving turn | facts delivered | before chars | after chars | added | prev G1/G2 | now G1/G2 |\n"
+    "|---|---|---|---|---|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
 print("table rows", len(rows))

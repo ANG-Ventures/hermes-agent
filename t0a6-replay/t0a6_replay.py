@@ -12,11 +12,13 @@ Run from the repo root with the repo venv. Writes replay.json (+ grading packet)
 import http.server, json, random, re, statistics, sys, threading, time, datetime as dt
 sys.path.insert(0, ".")
 from plugins.memory.mem0 import gbrain_recall as gr
+from agent.memory_manager import MemoryManager
 
 D = "/srv/ci/scratch/t_0a6c1817"
 m = json.load(open(D + "/matched.json"))
 pull = json.load(open(D + "/pull.json"))
 titles = json.load(open(D + "/titles.json"))
+NEXT = json.load(open(D + "/next.json"))   # event -> receiving turn's user message (None: session ended)
 chunks = {}
 for c in pull["chunks"]:
     chunks.setdefault(c["slug"], []).append(c)
@@ -35,7 +37,7 @@ def cut_lines(text, cutoff):
 
 
 def best_chunk(slug, query, cutoff):
-    best, bkey = None, None
+    best, bkey, bsrc = None, None, None
     q = gr._content_words(query)
     for c in chunks.get(slug, []):
         text = cut_lines(c["text"], cutoff)
@@ -44,8 +46,8 @@ def best_chunk(slug, query, cutoff):
             score = max(score, len(gr._content_words(fact) & q))
         key = (score, -c["idx"])
         if bkey is None or key > bkey:
-            best, bkey = text, key
-    return best
+            best, bkey, bsrc = text, key, c["src"]
+    return best, bsrc
 
 
 PAYLOAD = {"body": b""}
@@ -75,14 +77,17 @@ gr._read_client_creds = lambda p: {"client_id": "c", "client_secret": "s"}
 rows_out = []
 for eid, v in sorted(m.items(), key=lambda kv: kv[1]["ts"]):
     q = v["query"]
+    nx = NEXT.get(eid)
+    recv = MemoryManager._strip_skill_scaffolding(nx["next"]) if nx else None
+    recv_state = "unknown" if eid not in NEXT else ("none" if nx is None else "yes")
     t = dt.datetime.fromtimestamp(v["ts"], dt.timezone.utc)
     cutoff = ((t - dt.timedelta(hours=14)).date() - dt.timedelta(days=1)).isoformat()
     rows = []
     for p in sorted(v["pages"] or [], key=lambda p: p["rank"])[:3]:
         score = round(0.9 - 0.1 * p["rank"], 2)
-        text = best_chunk(p["slug"], q, cutoff) if p["router"] else FILLER
+        text, src = best_chunk(p["slug"], q, cutoff) if p["router"] else (FILLER, "compiled_truth")
         rows.append({"slug": p["slug"], "page_id": p["rank"], "title": titles.get(p["slug"], p["slug"]),
-                     "score": score, "chunk_text": text or ""})
+                     "score": score, "chunk_text": text or "", "chunk_source": src or "compiled_truth"})
     PAYLOAD["body"] = json.dumps({"result": {"content": [{"type": "text", "text": json.dumps(rows)}]}}).encode()
     kw = dict(limit=3, min_score=0.5, deadline_s=4.0, url=url, creds_path="/x")
     t_off, t_on = [], []
@@ -91,17 +96,21 @@ for eid, v in sorted(m.items(), key=lambda kv: kv[1]["ts"]):
             t0 = time.perf_counter()
             hits = gr.gbrain_search(q, router_facts=flag, **kw)
             block = gr.render_gbrain_block(hits)
+            if flag and any(h.get("fact") for h in hits):   # prefetch() of the receiving turn
+                block = gr.render_gbrain_block(gr.recheck_router_facts(hits, recv or ""))
             (t_on if flag else t_off).append(time.perf_counter() - t0)
             if flag:
                 after = block
             else:
                 before = block
-    facts = [h for h in gr.gbrain_search(q, router_facts=True, **kw) if h.get("fact")]
+    picked = [h for h in gr.gbrain_search(q, router_facts=True, **kw) if h.get("fact")]
+    facts = [h for h in gr.recheck_router_facts(picked, recv or "") if h.get("fact")]
     rows_out.append({
         "event": eid, "set": v["set"], "Q": v.get("Q"), "ts": v["ts"], "query": q,
         "pages": [(p["slug"], p["rank"], p["router"]) for p in sorted(v["pages"] or [], key=lambda p: p["rank"])],
         "before_chars": len(before), "after_chars": len(after), "added_chars": len(after) - len(before),
-        "facts": [{"slug": h["file"], "fact": h["fact"]} for h in facts],
+        "facts": [{"slug": h["file"], "fact": h["fact"]} for h in facts], "picked": len(picked),
+        "recv_state": recv_state, "recv_query": recv,
         "client_ms_off": statistics.median(t_off) * 1000, "client_ms_on": statistics.median(t_on) * 1000,
         "server_ms": v["lat_ms"], "g1_prev": v.get("g1_prev"), "g2_prev": v.get("g2_prev"),
         "size_fits": v.get("size_fits", True), "start_anchored_agrees": v.get("start_anchored_agrees", True),
@@ -118,8 +127,13 @@ def pct(xs, p):
 
 add = [r["added_chars"] for r in rows_out]
 dl = [r["client_ms_on"] - r["client_ms_off"] for r in rows_out]
-print("searches", len(rows_out), "with a fact", sum(1 for r in rows_out if r["facts"]),
+import collections
+print("receiving turn:", dict(collections.Counter(r["recv_state"] for r in rows_out)))
+print("searches", len(rows_out), "picked for the searched turn", sum(1 for r in rows_out if r["picked"]),
+      "| fact delivered to the receiving turn", sum(1 for r in rows_out if r["facts"]),
       "facts", sum(len(r["facts"]) for r in rows_out))
+print("no-fact searches byte-identical:", sum(1 for r in rows_out if not r["facts"] and r["before_block"] == r["after_block"]),
+      "of", sum(1 for r in rows_out if not r["facts"]))
 print("added chars all: median %d p90 %d max %d" % (pct(add, .5), pct(add, .9), max(add)))
 fa = [a for a in add if a]
 if fa:
