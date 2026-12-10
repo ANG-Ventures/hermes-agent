@@ -1128,6 +1128,16 @@ _NOTIFIER_WAKE_KINDS = (
 LIFECYCLE_CHANNEL_KEEP_PRIORITY = 100
 
 
+def wake_skip_cause(events, self_ids, alerts_own_ids, suppressed: dict) -> str:
+    """Cause word(s) of the wake-skipped log line (t_0f870876), one per distinct cause in event order:
+    ``suppressed:<receipt reason>``, ``alerts-own``, ``own-session``; ``<kinds>-only`` when no wake kind was cut."""
+    cut = [ev for ev in events if ev.id in self_ids or ev.id in suppressed]
+    causes = dict.fromkeys(
+        f"suppressed:{suppressed[ev.id]}" if ev.id in suppressed else "alerts-own" if ev.id in alerts_own_ids
+        else "own-session" for ev in cut if ev.kind in _NOTIFIER_WAKE_KINDS)
+    return ",".join(causes) or "+".join(sorted({ev.kind for ev in cut})) + "-only"
+
+
 def kanban_artifact_names_tag(paths: list) -> str:
     """``artifacts: a.txt, b.tgz`` for a line that carries no upload (t_4bfc46a3)."""
     names = [os.path.basename(str(p)) for p in paths]
@@ -3311,9 +3321,9 @@ class GatewayKanbanWatchersMixin:
                                     _wake_kinds.discard(_k)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
-                                "kanban notifier: wake skipped for %s on %s/%s: "
-                                "transition made by this chat's own session",
-                                sub["task_id"], platform_str, sub["chat_id"],
+                                "kanban notifier: wake skipped for %s on %s/%s: %s",
+                                sub["task_id"], platform_str, sub["chat_id"], wake_skip_cause(
+                                    d["events"], _self_ids, _alerts_own_ids, d.get("suppressed") or {}),
                             )
                         from gateway.wake import adapter_supports_push as _adapter_push_ok
 
