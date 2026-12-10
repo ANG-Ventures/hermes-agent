@@ -1050,3 +1050,181 @@ def test_unrepairable_mirror_is_dissociated(env, cow, path, monkeypatch):
     assert not (dest / ".git" / "objects" / "info" / "alternates").exists()
     _prune_mirror(mirror)
     assert _readable(dest)
+
+
+# --------------------------------------------------------------------------- learned templates (t_d153df52)
+
+
+def _log_row(env, repo, reason, age_s=60.0, caller="kanban_clone"):
+    with open(env["base"] / "worktree-cache.jsonl", "a") as f:
+        f.write(json.dumps({"ts": time.time() - age_s, "caller": caller, "repo": repo, "mode": "clone",
+                            "cow": reason is None, "reason": reason}) + "\n")
+
+
+def test_learned_repos_come_from_the_log_window(env):
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/configured",))
+    for _ in range(3):
+        _log_row(env, SLUG, "no_template")
+    _log_row(env, "Kyzcreig/once", "no_template")
+    _log_row(env, "Kyzcreig/old", "no_template", age_s=8 * 86400)        # outside the 7-day window
+    _log_row(env, "Kyzcreig/configured", "no_template")                 # already configured
+    _log_row(env, None, "no_template")
+    assert wc.learned_repos(s) == [SLUG, "Kyzcreig/once"]
+
+
+def test_refresh_all_builds_learned_repos_and_clone_uses_them(env, cow, monkeypatch, capsys):
+    """A repo the fleet cloned this week that is not in worktree_cache.repos gets a template on the next
+    `refresh --all`; the next clone of it is CoW, not a no_template fallback."""
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/other",))
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    assert wc.clone(URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
+    assert [r["reason"] for r in ledger(env)] == ["no_template"]
+    import argparse
+
+    p = argparse.ArgumentParser()
+    wc.add_arguments(p)
+    args = p.parse_args(["refresh", "--all"])
+    args.func(args)
+    out = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(r["repo"] == SLUG and r["status"] == "built" and r.get("learned") for r in out), out
+    assert wc.clone(URL, str(env["base"] / "ws" / "b"), caller="kanban_clone", s=s) == 0
+    assert [r["reason"] for r in ledger(env)] == ["no_template"]          # no second fallback row
+    assert log(env)[-1]["cow"] is True and log(env)[-1]["repo"] == SLUG
+
+
+def test_a_template_built_by_hand_is_not_learned(env, cow):
+    """refresh(<slug>) for a repo outside worktree_cache.repos does not opt it in (only refresh --all learning
+    does), so test_no_template's rule holds."""
+    built(env)
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/other",))
+    assert wc.clone(URL, str(env["base"] / "ws" / "x"), caller="kanban_clone", s=s) == 0
+    assert [r["reason"] for r in ledger(env)] == ["no_template"]
+
+
+def test_learned_marker_replaces_a_symlink_never_writes_through_it(env, cow):
+    """A `learned` symlink is neither honoured nor written through: the refresh replaces the link itself
+    and its target keeps its bytes (Prism 1a7762d3eba8)."""
+    built(env)
+    rdir = wc.repo_dir(SLUG)
+    target = env["base"] / "notes.txt"
+    target.write_text("keep me\n")
+    (rdir / wc.LEARNED_MARKER).symlink_to(target)
+    assert not wc.is_learned(rdir)
+    wc.refresh(SLUG, url=URL, learned=True)
+    assert target.read_text() == "keep me\n"
+    assert not (rdir / wc.LEARNED_MARKER).is_symlink() and wc.is_learned(rdir)
+
+
+def test_learned_marker_never_deletes_a_file_it_did_not_create(env, cow):
+    """A file already sitting at an old fixed staging name is left alone and the marker still lands
+    (Prism 1a7762d3eba8, round 2)."""
+    built(env)
+    rdir = wc.repo_dir(SLUG)
+    squatter = rdir / f".{wc.LEARNED_MARKER}.{os.getpid()}.tmp"
+    squatter.write_text("keep me\n")
+    wc.refresh(SLUG, url=URL, learned=True)
+    assert squatter.read_text() == "keep me\n"
+    assert wc.is_learned(rdir)
+
+
+# --------------------------------------------------------------------------- no_template -> agent inbox (t_d153df52)
+
+
+def _second_repo(env, name="other"):
+    """A second fleet repo under the same insteadOf root."""
+    work = env["base"] / "src" / "work" / name
+    work.mkdir(parents=True)
+    _git("init", "-q", "-b", "main", cwd=work)
+    (work / "a.txt").write_text("a\n")
+    _commit(work, "c1")
+    _git("clone", "-q", "--bare", str(work), str(env["base"] / "src" / "Kyzcreig" / f"{name}.git"))
+    return f"https://github.com/Kyzcreig/{name}.git"
+
+
+@pytest.fixture
+def inbox(env, monkeypatch):
+    """A fake `agent-inbox.py`: each `add` appends {argv, stdin} to items.jsonl and prints an id."""
+    items = env["base"] / "inbox-items.jsonl"
+    fake = env["base"] / "fake-inbox.py"
+    fake.write_text("import json, sys\n"
+                    f"open({str(items)!r}, 'a').write(json.dumps({{'argv': sys.argv[1:], 'msg': sys.stdin.read()}})"
+                    " + '\\n')\nprint('ai-1: open count=1')\n")
+    monkeypatch.setenv(wc.ENV_INBOX_CMD, f"{sys.executable} {fake}")
+    return items
+
+
+def test_no_template_files_one_inbox_item_per_repo_and_host(env, inbox):
+    """Two no_template fallbacks of one unconfigured, unlearned repo file ONE inbox item naming the repo and
+    the host; a second repo files a second item (operator send-back 12-09, card ask 2)."""
+    import socket
+
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/configured",), inbox_after_s=0)
+    for name in ("a", "b"):
+        assert wc.clone(URL, str(env["base"] / "ws" / name), caller="kanban_clone", s=s) == 0
+    assert [r["reason"] for r in ledger(env)] == ["no_template", "no_template"]
+    items = _rows(inbox)
+    host = socket.gethostname().split(".")[0].lower()
+    assert len(items) == 1, items
+    assert SLUG in items[0]["msg"] and host in items[0]["msg"]
+    assert items[0]["argv"][:3] == ["add", "--producer", f"{host}:worktree-cache"]
+    assert [r.get("inbox") for r in log(env)] == ["filed", "already_filed"]
+    other = _second_repo(env)
+    assert wc.clone(other, str(env["base"] / "ws" / "c"), caller="kanban_clone", s=s) == 0
+    items = _rows(inbox)
+    assert len(items) == 2 and "Kyzcreig/other" in items[1]["msg"]
+
+
+def test_no_template_inbox_waits_for_learning_then_rearms_after_a_template(env, cow, inbox):
+    """By default a repo is reported only after it has kept falling back for inbox_after_s (refresh --all learns
+    a repo cloned this week, so a first-day fallback is not news). Once a template exists the marker is cleared,
+    so a template that later goes missing is reported again."""
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/configured",))
+    assert s.inbox_after_s == 86400
+    assert wc.clone(URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
+    assert _rows(inbox) == [] and log(env)[-1]["inbox"] == "held_back"
+    _log_row(env, SLUG, "no_template", age_s=2 * 86400)                # it has been falling back for 2 days
+    assert wc.clone(URL, str(env["base"] / "ws" / "b"), caller="kanban_clone", s=s) == 0
+    assert len(_rows(inbox)) == 1
+    wc.refresh(SLUG, url=URL, learned=True)                            # learning built it: marker cleared
+    assert not wc._inbox_marker(SLUG).exists()
+
+
+def test_inbox_route_failure_never_breaks_the_clone_and_retries(env, monkeypatch):
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/configured",), inbox_after_s=0)
+    monkeypatch.setenv(wc.ENV_INBOX_CMD, "/nonexistent/agent-inbox")
+    assert wc.clone(URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
+    assert log(env)[-1]["inbox"].startswith("not_filed")
+    assert not wc._inbox_marker(SLUG).exists()                         # the next fallback tries again
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_unreadable_templates_root_falls_back_to_plain_git(env, monkeypatch):
+    """is_learned() on a templates root that cannot be traversed raises PermissionError on Python 3.11-3.13
+    (pathlib); clone() must return plain git's rc and write a no_template row instead (send-back item 7)."""
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/configured",), inbox_after_s=86400)
+    root = env["base"] / "templates"
+    (root / "Kyzcreig__demo").mkdir(parents=True)
+    root.chmod(0)
+    try:
+        rc = wc.clone(URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s)
+    finally:
+        root.chmod(0o755)
+    assert rc == 0
+    assert [r["reason"] for r in ledger(env)] == ["no_template"]
+
+
+def test_a_bad_log_ts_does_not_abort_refresh_all(env, cow, monkeypatch, capsys):
+    """One log row whose ts is not a number is skipped; refresh --all still refreshes the configured repos
+    (Prism 193e68b548d4)."""
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=(SLUG,))
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    with open(env["base"] / "worktree-cache.jsonl", "a") as f:
+        f.write(json.dumps({"ts": "x", "repo": "Kyzcreig/other", "reason": "no_template"}) + "\n")
+    import argparse
+
+    p = argparse.ArgumentParser()
+    wc.add_arguments(p)
+    args = p.parse_args(["refresh", "--all"])
+    assert args.func(args) == 0
+    out = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(r["repo"] == SLUG and r["status"] == "built" for r in out), out
