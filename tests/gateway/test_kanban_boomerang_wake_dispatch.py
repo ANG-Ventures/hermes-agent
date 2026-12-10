@@ -2754,6 +2754,19 @@ def test_all_answered_child_brief_carries_the_three_steps_and_the_refusal_rule(a
     assert "allowed actions: handled, surface" in goal
 
 
+@pytest.mark.parametrize("bad_head", [None, "", "ABCDEF" * 6 + "ABCD", "a" * 39])
+def test_all_answered_child_brief_without_a_40_hex_head_has_no_runnable_command(answered_env, bad_head):
+    env = answered_env
+    _answered_handback(env, 3206, [f"prism-verdict: {KEY_A} fixed {ANSWERED_HEAD}",
+                                   f"prism-verdict: {KEY_B} by-design advisory"])
+    _tick(env)
+    entry = dict(env["dispatched"][0], head=bad_head)
+    goal = ah.build_goal(entry)
+    assert "land-handback" not in goal and "prism_soft_gate" not in goal, goal
+    assert "<unknown head" not in goal
+    assert "PR head could not be read" in goal and "return action `surface`" in goal
+
+
 def test_all_answered_handled_verdict_writes_only_the_receipt(answered_env):
     env = answered_env
     tid = _answered_handback(env, 3205, [f"prism-verdict: {KEY_A} fixed {ANSWERED_HEAD}",
