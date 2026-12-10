@@ -34,16 +34,19 @@ def _status_error(status, *, headers=None, message="Overloaded"):
                                                                                  "message": message}})
 
 
-def _run_fork(monkeypatch, answers, *, chain=True):
+def _run_fork(monkeypatch, answers, *, chain=True, parent_setup=None):
     """Build a real fork child and run it; ``answers`` yields a response or raises per request."""
     parent = _make_parent()
     parent._session_messages = [{"role": "assistant", "content": "parent context"}]
     parent._fallback_chain = [{"provider": "openai", "model": "other-model"}] if chain else []
+    if parent_setup is not None:
+        parent_setup(parent)
     requests, fallbacks, results = [], [], []
     answers = iter(answers)
 
     def send(agent, kwargs, **kw):
-        requests.append(copy.deepcopy(kwargs.get("extra_headers") or {}))
+        requests.append({**copy.deepcopy(kwargs.get("extra_headers") or {}),
+                         "_url": getattr(agent, "_anthropic_base_url", None)})
         item = next(answers)
         if isinstance(item, BaseException):
             raise item
@@ -233,3 +236,60 @@ def test_a_fork_child_rebuilt_after_a_restart_is_refused_at_build_as_seat_known(
     assert requests == []
     assert "boomerang.fork_ineligible reason=seat_known" in caplog.text, caplog.text[-2000:]
     assert "seat is unknown" in json.dumps(data), data
+
+
+# ── claude-elr: which credit-relay 503 refuses the fork's unserved first call (ruling 2026-12-10 01:32) ──
+
+_ELR_FACE = "http://127.0.0.1:18821/face/claude-elr/anthropic"
+_ELR_PIN = "http://127.0.0.1:18821/pin/sub-vps-6/anthropic"
+_ELR_TAIL = "; call delegate_task without inherit_context and write the brief [lane=claude-elr reason=pin_refused]"
+
+
+def _elr_parent(parent):
+    parent.provider = "claude-elr"
+    parent.base_url = parent._anthropic_base_url = _ELR_FACE
+    parent.last_served_by = "credit:sub-vps-6"
+
+
+def _credit_503(value):
+    return _status_error(503, headers={"x-pool-credit": value},
+                         message=f"no eligible credit key ({value}); tried []")
+
+
+def _run_elr_fork(monkeypatch, answers, **kw):
+    import agent.fork_ext.relay_headers as rh
+    monkeypatch.setattr(rh, "_provider_base_url", {"claude-elr": _ELR_FACE}.get)
+    rh.reset_affinity_relay_origins()
+    try:
+        return _run_fork(monkeypatch, answers, parent_setup=_elr_parent, **kw)
+    finally:
+        rh.reset_affinity_relay_origins()
+
+
+@pytest.mark.parametrize("value", ["exhausted", "off", "auth"])
+def test_elr_key_that_cannot_serve_refuses_the_fork_with_no_second_request(monkeypatch, caplog, value):
+    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+        parent, child, requests, fallbacks, results = _run_elr_fork(monkeypatch, [_credit_503(value)])
+    assert results[0]["error"] == f"fork refused: the relay refused the parent's seat for the fork ({value})" + _ELR_TAIL
+    assert [h["_url"] for h in requests] == [_ELR_PIN]   # one request, on the parent's key
+    assert fallbacks == []
+    assert f"boomerang.fork_ineligible reason=pin_refused:{value}" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["no_key", "rate_limited", "egress_down"])
+def test_elr_cooldown_class_503_is_retried_on_the_parents_key_and_the_fork_runs(monkeypatch, value):
+    parent, child, requests, fallbacks, results = _run_elr_fork(monkeypatch, [_credit_503(value), "served"])
+    assert results[0]["status"] == "completed", results[0]
+    assert [h["_url"] for h in requests] == [_ELR_PIN, _ELR_PIN]
+    assert fallbacks == [] and child.provider == "claude-elr"
+
+
+def test_elr_no_key_until_retries_are_spent_is_a_refusal_and_nothing_reaches_a_fallback(monkeypatch, caplog):
+    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+        parent, child, requests, fallbacks, results = _run_elr_fork(monkeypatch, [_credit_503("no_key")] * 20)
+    assert results[0]["error"].startswith(
+        "fork refused: the fork's first call failed on the parent's lane and a fork never falls back"), results[0]
+    assert results[0]["error"].endswith(_ELR_TAIL)
+    assert len(requests) > 1 and all(h["_url"] == _ELR_PIN for h in requests)
+    assert len(fallbacks) == 1   # the one fallback step is the refusal; no other model got a request
+    assert child.provider == "claude-elr" and child.model == parent.model

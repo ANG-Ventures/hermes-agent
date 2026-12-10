@@ -80,6 +80,10 @@ class ForkRefused(ValueError):
 
 _PIN_CAUSES = {"quota_model": "the parent's seat is out of quota for this model",
                "quota_seat": "the parent's seat is out of quota"}
+#: claude-elr x-pool-credit values on a 503 that mean the pinned key cannot serve (orchestrator ruling
+#: 2026-12-10 01:32). no_key is retried: it is both a 30 s 429 cooldown and a benched key, and the relay
+#: does not say which; the pin is the URL path, so a retry reaches the parent's key or the same 503.
+_ELR_CANNOT_SERVE = frozenset({"off", "exhausted", "auth"})
 
 
 class ForkPinRefused(RuntimeError):
@@ -111,10 +115,11 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
     from agent.error_classifier import pin_refusal_reason
     from agent.fallback_events import relay_error_class
     headers = getattr(getattr(error, "response", None), "headers", {}) or {}
-    if elr:   # the credit relay's 503 (x-pool-credit) on the /pin face: the pinned key cannot serve
-        if headers.get("x-pool-credit"):
-            raise ForkPinRefused(relay_error_class(error)[0] or "pinned", lane=agent)
-        return
+    if elr:   # the credit relay's 503 on the /pin face: refuse only where x-pool-credit says the key cannot serve
+        credit = str(headers.get("x-pool-credit") or "").strip().lower()
+        if credit in _ELR_CANNOT_SERVE:
+            raise ForkPinRefused(credit, lane=agent)
+        return   # rate_limited, egress_down, no_key (cooldown or benched: the relay cannot say), none: retry pinned
     stated = relay_error_class(error)[0]
     cause = headers.get("x-pool-pin-refused") or (stated if stated in _PIN_CAUSES else None)
     if cause is None:

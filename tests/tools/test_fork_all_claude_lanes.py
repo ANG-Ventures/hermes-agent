@@ -189,7 +189,10 @@ def test_elr_fork_pin_is_armed_and_rides_the_path():
 
 
 @pytest.mark.parametrize("headers,refused", [
-    ({"x-pool-credit": "credit_lane_exhausted"}, True), ({"x-pool-credit": "off"}, True),
+    ({"x-pool-credit": "exhausted"}, True), ({"x-pool-credit": "off"}, True), ({"x-pool-credit": "auth"}, True),
+    ({"x-pool-credit": "no_key"}, False),        # a 30 s 429 cooldown and a benched key look the same: retry
+    ({"x-pool-credit": "rate_limited"}, False), ({"x-pool-credit": "egress_down"}, False),
+    ({"x-pool-credit": "something_new"}, False),
     ({"retry-after": "15"}, False),   # draining-for-deploy: an ordinary retry
 ])
 def test_elr_pinned_key_that_cannot_serve_ends_the_fork_as_pin_refused(headers, refused):
