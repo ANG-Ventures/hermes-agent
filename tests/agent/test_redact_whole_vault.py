@@ -1,8 +1,8 @@
 """t_68a28e58: every never-print value in the op cache is masked by exact match, served this session or not.
 
-The needles come from the fleet's ``scripts/secret-leak-sweep.py`` (hermes-home); this repo does not hold
-it, so the tests put a stand-in with the same interface (``build_needles(cache_dir) -> ({token: class},
-unreadable)`` and ``PAGED``) in a fake fleet root. Every value here is made up and says so.
+The needle policy is agent/secret_needles.py (a port of hermes-home's secret-leak-sweep build_needles); the
+tests put a class table in a fake fleet root's config/secret-classes.json. Every value here is made up and
+says so.
 """
 
 import asyncio
@@ -20,28 +20,7 @@ PW2 = "TESTONLYvaultPw0002zz"  # made up
 UNCLASSED = "TESTONLYunclassed0003"  # made up, class unknown: never a needle
 SHORT = "TST0004"  # under 8 chars: never a needle
 
-_SWEEP = '''
-import json, pathlib, sys
-sys.path.insert(0, str(pathlib.Path(__file__).parent / "lib"))
-PAGED = ("password", "notes")
-def build_needles(cache_dir, cfg=None):
-    out, bad = {}, 0
-    for p in sorted(pathlib.Path(cache_dir).iterdir()):
-        if not p.name.endswith(".json"):
-            continue
-        try:
-            rec = json.loads(p.read_text())
-        except ValueError:
-            bad += 1
-            continue
-        field = rec["ref"].rsplit("/", 1)[-1]
-        cls = {"password": "password", "notesPlain": "notes"}.get(field, "unknown")
-        for line in rec["value"].splitlines():
-            for tok in line.split():
-                if len(tok) >= 8:
-                    out[tok] = cls
-    return out, bad
-'''
+_CLASSES = {"never_print_names": {"password": "password", "notesPlain": "notes"}, "printable_names": ["username"]}
 
 
 def _ss():
@@ -53,9 +32,9 @@ def _ss():
 def fleet(tmp_path, monkeypatch):
     root = tmp_path / "fleet"
     (root / "secrets" / "op-cache").mkdir(parents=True)
-    (root / "scripts" / "lib").mkdir(parents=True)
+    (root / "config").mkdir()
     (root / "state").mkdir()
-    (root / "scripts" / "secret-leak-sweep.py").write_text(_SWEEP)
+    (root / "config" / "secret-classes.json").write_text(json.dumps(_CLASSES))
     (root / "profiles" / "worker").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "worker"))
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
@@ -69,11 +48,16 @@ def fleet(tmp_path, monkeypatch):
 _N = [0]
 
 
-def _record(root, value, field="password"):
+def _record(root, value, field="password", cache_dir=None, reload=True):
+    """Write an op-cache record. ``reload``: drop the loaded masks, so the next call reads the cache; a log
+    line formatted on another thread may already have loaded this (then empty) cache."""
     _N[0] += 1
-    p = root / "secrets" / "op-cache" / f"{_N[0]:064x}.json"
+    p = (cache_dir or root / "secrets" / "op-cache") / f"{_N[0]:064x}.json"
     p.write_text(json.dumps({"ref": f"op://v/item/{field}", "value": value, "fetched_at": time.time()}))
     os.chmod(p, 0o600)
+    if reload:
+        with _ss()._LOCK:
+            _ss()._VAULT.clear()
     return p
 
 
@@ -109,21 +93,101 @@ def test_guard_off_switch_turns_it_off(fleet):
     assert PW in redact_registered_vault_values(f"pw {PW}")
 
 
-def test_no_sweep_script_masks_nothing_and_does_not_raise(fleet):
+def test_no_class_table_masks_nothing_and_does_not_raise(fleet):
     _record(fleet, PW)
-    (fleet / "scripts" / "secret-leak-sweep.py").unlink()
-    assert PW in redact_registered_vault_values(f"pw {PW}")
+    (fleet / "config" / "secret-classes.json").unlink()
+    assert PW in redact_registered_vault_values(f"pw {PW}")  # every field is unknown, and unknown is not paged
 
 
-def test_sweep_import_leaves_no_trace_in_sys_path_or_modules(fleet):
-    import sys
-    (fleet / "scripts" / "lib" / "t68_sweep_helper_mod.py").write_text("X = 1\n")
-    (fleet / "scripts" / "secret-leak-sweep.py").write_text(_SWEEP.replace("PAGED", "import t68_sweep_helper_mod\nPAGED", 1))
+def test_no_code_is_loaded_from_the_fleet_root(fleet):
+    """Prism 7f16f503bbc6: an agent can write files under the fleet root; the mask must never run them."""
+    marker = fleet / "ran.txt"
+    (fleet / "scripts").mkdir()
+    (fleet / "scripts" / "secret-leak-sweep.py").write_text(
+        f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\nPAGED = ()\n"
+        "def build_needles(cache_dir, cfg=None):\n    return {}, 0\n")
     _record(fleet, PW)
-    before = list(sys.path)
     assert PW not in redact_registered_vault_values(f"pw {PW}")
-    assert sys.path == before
-    assert "t68_sweep_helper_mod" not in sys.modules
+    assert not marker.exists()
+
+
+def test_printable_field_tokens_are_never_needles(fleet):
+    _record(fleet, PW)
+    _record(fleet, PW, field="username")
+    assert PW in redact_registered_vault_values(f"pw {PW}")  # the sweep's rule: printable somewhere = not secret
+
+
+def test_routed_profile_cache_dir_gets_its_own_entry_and_refresh(fleet, monkeypatch, tmp_path):
+    """Prism 84cd5b5be7c6: a routed profile's OP_CACHE_DIR is masked after launch warmup, and its refresh
+    thread reads that dir, not the launch scope's."""
+    from agent import secret_scope
+    _record(fleet, PW)
+    _ss().start_vault_refresh()
+    for t in [t for t in threading.enumerate() if t.name == "vault-mask-load"]:
+        t.join(10)
+    routed = tmp_path / "routed-cache"
+    routed.mkdir()
+    _record(fleet, PW2, cache_dir=routed)
+    assert PW2 in redact_registered_vault_values(f"pw {PW2}")  # launch scope: not its cache
+    monkeypatch.setattr(secret_scope, "current_secret_scope", lambda: {"OP_CACHE_DIR": str(routed)})
+    out = redact_registered_vault_values(f"{PW} {PW2}")
+    assert PW not in out and PW2 not in out
+    pw3 = "TESTONLYvaultPw0003yy"  # made up
+    monkeypatch.setattr(_ss(), "_VAULT_REFRESH_S", 0.0)
+    _record(fleet, pw3, cache_dir=routed, reload=False)
+    redact_registered_vault_values("trigger a refresh now")
+    for t in [t for t in threading.enumerate() if t.name == "vault-mask-refresh"]:
+        t.join(10)
+    assert pw3 not in redact_registered_vault_values(f"pw {pw3}")
+
+
+def test_json_escaped_value_is_found(fleet):
+    """Prism 0f5fdd26f188: a value written with JSON escapes has no raw match."""
+    _record(fleet, PW)
+    esc = PW.replace("O", "\\u004f", 1).replace("v", "\\u0076", 1)
+    doc = '{"result": "%s", "n": 1.50}' % esc
+    assert PW not in doc
+    out = redact_registered_vault_values(doc)
+    assert json.loads(out)["result"] == _ss().VAULT_MASK and '"n": 1.50' in out
+
+
+def test_json_key_holding_a_value_is_masked(fleet):
+    _record(fleet, PW)
+    out = redact_registered_vault_values('{"%s": 1, "x": "a\\nb"}' % PW.replace("O", "\\u004f", 1))
+    assert list(json.loads(out)) == [_ss().VAULT_MASK, "x"]
+
+
+def test_json_with_escapes_and_no_value_is_returned_unchanged(fleet):
+    _record(fleet, PW)
+    doc = '{"a": "line\\none \\u00e9", "b": [1, 2]}'
+    assert redact_registered_vault_values(doc) is doc or redact_registered_vault_values(doc) == doc
+
+
+def test_registered_value_at_an_escape_keeps_json_valid(fleet):
+    """Prism 7d2d5807b9d5: the JSON guard covers the registered and served passes too."""
+    from agent.redact import register_vault_redaction_value, clear_vault_redaction_values
+    from agent.tool_dispatch_helpers import mask_cards_for_tool
+    reg = "nTESTONLYreg0006"  # made up
+    register_vault_redaction_value(reg)
+    try:
+        doc = '{"text": "a\\nTESTONLYreg0006 b", "pw": "%s"}' % reg
+        out = mask_cards_for_tool("web_extract", doc)
+        parsed = json.loads(out)
+        assert parsed["text"] == "a\nTESTONLYreg0006 b" and parsed["pw"] == "«redacted-vault-secret»"
+    finally:
+        clear_vault_redaction_values()
+
+
+def test_tool_complete_callback_gets_the_masked_result(fleet):
+    """Prism 269c200f6a24: the client frame (Desktop tool.complete, API stream) is masked like history."""
+    from types import SimpleNamespace
+    from agent import tool_executor
+    _record(fleet, PW)
+    seen = []
+    agent = SimpleNamespace(tool_complete_callback=lambda *a: seen.append(a), tool_progress_callback=None)
+    ref = SimpleNamespace(name="web_extract", args={"url": "x"}, call_id="c1")
+    tool_executor._emit_tool_complete_and_risk(agent, ref, f"page {PW}", None, False)
+    assert seen and PW not in seen[0][-1] and _ss().VAULT_MASK in seen[0][-1]
 
 
 def test_refresh_picks_up_new_values_and_keeps_old_ones(fleet, monkeypatch):
@@ -131,7 +195,7 @@ def test_refresh_picks_up_new_values_and_keeps_old_ones(fleet, monkeypatch):
     assert PW not in redact_registered_vault_values(f"pw {PW}")
     monkeypatch.setattr(_ss(), "_VAULT_REFRESH_S", 0.0)
     p.unlink()
-    _record(fleet, PW2)
+    _record(fleet, PW2, reload=False)
     redact_registered_vault_values("trigger a refresh now")
     for t in [t for t in threading.enumerate() if t.name == "vault-mask-refresh"]:
         t.join(10)

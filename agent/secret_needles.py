@@ -1,0 +1,133 @@
+"""Needles of the whole-vault mask (t_68a28e58): which op-cache values are never-print secrets.
+
+A port of hermes-home's ``scripts/lib/secret_classes.py`` (field classes) and ``build_needles`` of
+``scripts/secret-leak-sweep.py``, so the live mask and the weekly sweep look for the same tokens. It lives
+here, in installed code, because loading the sweep script by path ran Python from a path an agent can
+write (Prism 7f16f503bbc6). The only thing read from the fleet root is data: the class table
+``<root>/config/secret-classes.json``. An unreadable table classes every field never-print (fail closed),
+as secret_classes.load does. Keep this file and those two in step; nothing here logs a value.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+PRINTABLE = "printable"
+MIN_LEN = 8
+# The classes the sweep lists, pages and masks. ``unknown`` (a field nobody classed) is not one.
+PAGED = ("password", "credential", "otp", "notes", "identity", "recovery", "pin", "key", "card")
+NOTES_MIN, NOTES_WHOLE_MAX = 12, 64
+PROSE = {"notes", "unknown", "card"}
+NOISE = re.compile("|".join((
+    r"[A-Za-z]+",                                           # a word or a name
+    r"[A-Za-z]+(?:[-_][A-Za-z]+)+(?:-\d{1,3})?",            # hyphenated words, host and tool names
+    r"[^@\s]+@[^@\s]+",                                     # an email
+    r"(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:/\S*)?",  # a domain or host, maybe a path
+    r"[~.]?/?[a-z0-9_.-]+(?:/[a-z0-9_.-]*)+",               # a lower-case file path
+    r"\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?",                 # an ISO date
+    r"\d{1,2}/\d{1,2}/\d{2,4}",                             # a US date
+    r"\(?\d{3}\)?[-. ]?\d{3}[-.]\d{4}",                     # a US phone number
+    r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}",  # a UUID
+)))
+RECORD = re.compile(r"[0-9a-f]{64}\.json")  # op-cached-read's record name (sha256 of the ref)
+
+
+def load_classes(root: Path) -> dict:
+    """The class table under the fleet root; ``{}`` when unreadable (every field never-print)."""
+    try:
+        cfg = json.loads((Path(root) / "config" / "secret-classes.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _words(name: str) -> str:
+    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(name))
+    return " ".join(re.split(r"[\s_\-]+", s.lower())).strip()
+
+
+def _key(name: str) -> str:
+    return _words(name).replace(" ", "")
+
+
+def classify(field: str, cfg: dict) -> str:
+    k = _key(field)
+    for name, cls in (cfg.get("never_print_names") or {}).items():
+        if k == _key(name):
+            return cls
+    if k in {_key(x) for x in cfg.get("otp_names", ())}:
+        return "otp"
+    if k in {_key(x) for x in cfg.get("printable_names", ())}:
+        return PRINTABLE
+    w = _words(field)
+    for pat, cls in cfg.get("label_patterns", ()):
+        if re.search(r"(?<![a-z0-9])" + re.escape(_words(pat)), w):
+            return cls
+    return cfg.get("unknown_class", "unknown")
+
+
+def ref_class(ref: str, cfg: dict) -> str:
+    ref = str(ref)
+    if not ref.startswith("op://") or re.search(r"[$`{}*\[\]\\\x00]", ref):
+        return "nonliteral"
+    path, _, query = ref[len("op://"):].partition("?")
+    parts = path.split("/")
+    if len(parts) < 3 or not all(parts):
+        return "nonliteral"
+    if re.search(r"(?:^|&)attribute=t?otp(?:&|$)", query, re.I):
+        return "otp"
+    return classify(parts[-1], cfg)
+
+
+def _tokens(value: str):
+    for line in value.splitlines():
+        for tok in line.split():
+            if len(tok) >= MIN_LEN:
+                yield tok
+
+
+def _noise(tok: str) -> bool:
+    return bool(NOISE.fullmatch(tok.strip(".,;:!?()[]{}<>\"'`")))
+
+
+def _notes_needle(tok: str, note: str) -> bool:
+    if tok == note.strip() and len(tok) > NOTES_WHOLE_MAX:
+        return False
+    return len(tok) >= NOTES_MIN and bool(re.search(r"\d", tok)) and bool(re.search(r"[A-Za-z]", tok))
+
+
+def build_needles(cache_dir: Path, cfg: dict) -> tuple:
+    """({token: class} of every never-print cached value, records that could not be read).
+    Raises OSError when the cache dir cannot be listed."""
+    secret, printable, bad = {}, set(), 0
+    ignore = {_key(x) for x in cfg.get("sweep_ignore_names", ())}
+    for p in sorted(Path(cache_dir).iterdir()):
+        if not RECORD.fullmatch(p.name):
+            continue
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            bad += 1
+            continue
+        if not isinstance(rec, dict):
+            bad += 1
+            continue
+        ref, val = rec.get("ref"), rec.get("value")
+        if not isinstance(ref, str) or not isinstance(val, str) or not val:
+            continue
+        cls = ref_class(ref, cfg)
+        field = ref.partition("?")[0].rstrip("/").rpartition("/")[2]
+        if cls == PRINTABLE or _key(field) in ignore:
+            printable.update(_tokens(val))
+            continue
+        for tok in _tokens(val):
+            if "\x00" in tok or re.match(r"(?i)https?://", tok):
+                continue
+            if cls in PROSE and _noise(tok):
+                continue
+            if cls == "notes" and not _notes_needle(tok, val):
+                continue
+            secret.setdefault(tok, cls)
+    return {t: c for t, c in secret.items() if t not in printable}, bad

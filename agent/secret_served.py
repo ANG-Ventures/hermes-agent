@@ -555,10 +555,11 @@ def clear_served_values() -> None:
 # ── Whole-vault exact-value mask (t_68a28e58) ────────────────────────────────────────────────────────
 # Every never-print value in the op cache, not only the ones served to this session: 14 of 22 secrets
 # that reached transcripts in 60 days came from config files and app listings, which the served list
-# never sees. The needles are exactly what scripts/secret-leak-sweep.py (hermes-home, t_39c31d66)
-# builds from the same cache: lines split into whitespace tokens of 8+ chars, minus its measured
+# never sees. The needles are what scripts/secret-leak-sweep.py (hermes-home, t_39c31d66) builds from
+# the same cache, ported to agent/secret_needles.py (code is never loaded from the fleet root): lines split into whitespace tokens of 8+ chars, minus its measured
 # false-hit guards (ignored field names, tokens of printable values, URLs, prose-shaped tokens of the
 # prose classes, short notes tokens). One needle policy for the weekly sweep and this live mask.
+# One entry per set of cache directories: a routed profile's scoped OP_CACHE_DIR gets its own.
 # Only the classes the sweep pages and masks are used; ``unknown`` (a field nobody classed) is not,
 # as in the sweep. The values stay where they are (the op cache records, read as the same user);
 # only memory holds the compiled matcher. Loaded at gateway start (``start_vault_refresh``) or on
@@ -571,49 +572,19 @@ VAULT_MASK = "«redacted-vault-secret»"
 _VAULT_MIN_LEN = 8
 _VAULT_REFRESH_S = 300.0
 _VAULT_MAX_FORMS = 16384
-_SWEEP_SCRIPT = ("scripts", "secret-leak-sweep.py")
-# root key -> {"forms": frozenset, "rx": compiled | None, "max_len": int, "at": monotonic, "busy": bool}
+# (cache dirs) -> {"forms": frozenset, "rx": compiled | None, "max_len": int, "at": monotonic, "busy": bool}
 _VAULT: dict = {}
 
 
-def _load_sweep(root: Path):
-    """The fleet's secret-leak-sweep module, loaded by path. Its own ``sys.path`` insert is undone
-    and the ``scripts/lib`` modules it pulls in are dropped from ``sys.modules`` again, so nothing
-    in the runtime can import them by accident. None when the script is absent or fails to load."""
-    import importlib.util
-    path = root.joinpath(*_SWEEP_SCRIPT)
-    if not path.is_file():
-        return None
-    saved_path, before = list(sys.path), set(sys.modules)
-    try:
-        spec = importlib.util.spec_from_file_location("_hermes_secret_leak_sweep", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    except Exception:
-        _count("vault_sweep_unloadable")
-        return None
-    finally:
-        sys.path[:] = saved_path
-        lib = str(path.parent)
-        for name in set(sys.modules) - before:
-            if str(getattr(sys.modules.get(name), "__file__", "") or "").startswith(lib):
-                sys.modules.pop(name, None)
-    if not callable(getattr(mod, "build_needles", None)):
-        _count("vault_sweep_unloadable")
-        return None
-    return mod
-
-
-def _vault_needles(root: Path) -> list:
-    """Every sweep needle of a paged class, from each op-cache directory this process reads."""
-    mod = _load_sweep(root)
-    if mod is None:
-        return []
-    paged = set(getattr(mod, "PAGED", ()))
+def _vault_needles(root: Path, dirs: tuple) -> list:
+    """Every needle of a paged class, from each op-cache directory in ``dirs``. The needle policy is
+    installed code (agent.secret_needles); only the class table is read from the fleet root, as data."""
+    from agent import secret_needles as sn
+    cfg = sn.load_classes(root)
     out: dict = {}
-    for d in _cache_dirs(root):
+    for d in dirs:
         try:
-            needles, bad = mod.build_needles(Path(d))
+            needles, bad = sn.build_needles(Path(d), cfg)
         except OSError:
             continue  # no cache here (a pool host): nothing to mask
         except Exception:
@@ -622,7 +593,7 @@ def _vault_needles(root: Path) -> list:
         if bad:
             _count("vault_record_unreadable", bad)
         for tok, cls in needles.items():
-            if cls in paged and isinstance(tok, str) and len(tok) >= _VAULT_MIN_LEN:
+            if cls in sn.PAGED and isinstance(tok, str) and len(tok) >= _VAULT_MIN_LEN:
                 out[tok] = None
     return list(out)
 
@@ -654,14 +625,14 @@ def _trie_regex(forms):
     return re.compile(emit(trie)) if trie else None
 
 
-def _vault_reload(key: str, root: Path) -> None:
-    """Load the needles into the entry for ``root`` (grow-only) and mark it ready. Never raises.
+def _vault_reload(key, root: Path) -> None:
+    """Load the needles from the cache dirs ``key`` names (grow-only) and mark it ready. Never raises.
     While it runs, a log line it emits (formatted through the redactor) uses what is loaded."""
     prev = getattr(_LOCAL, "vault_busy", False)
     _LOCAL.vault_busy = True
     try:
         forms: dict = {}
-        for tok in _vault_needles(root):
+        for tok in _vault_needles(root, key):
             for form in _forms(tok, tokens=False):
                 if len(form) >= _VAULT_MIN_LEN:
                     forms[form] = None
@@ -689,30 +660,33 @@ def _vault_reload(key: str, root: Path) -> None:
 
 
 _VAULT_FIRST_LOAD_WAIT_S = 10.0
-_ROOT_KEYS: dict = {}  # str(root) -> _root_key(root): one realpath per root, not one per masked text
 
 
-def _vault_entry(root=None):
-    """The loaded entry for ``root`` (current fleet root): loaded now on first use (another thread
-    waits for that load, bounded), refreshed in the background once stale. None when the guard is
-    off or the root cannot be resolved."""
+def _vault_key(root: Path) -> tuple:
+    """The cache dirs this caller reads (its routed scope's OP_CACHE_DIR first): the entry's key, and what
+    a load or a background refresh reads, so a refresh thread never falls back to the launch scope."""
+    return tuple(str(d) for d in _cache_dirs(root))
+
+
+def _vault_entry():
+    """The loaded entry for the caller's cache dirs: loaded now on first use (another thread waits for
+    that load, bounded), refreshed in the background once stale. None when the guard is off or the root
+    cannot be resolved."""
     try:
-        root = Path(root) if root is not None else _fleet_root()
+        root = _fleet_root()
     except Exception:
         return None
     if (root / "state" / "secret-guard-off").exists():
         return None
-    key = _ROOT_KEYS.get(str(root))
-    if key is None:
-        key = _ROOT_KEYS[str(root)] = _root_key(root)
+    key = _vault_key(root)
     first = stale = False
     with _LOCK:
         entry = _VAULT.get(key)
         if entry is None:
-            entry = _VAULT[key] = {"forms": frozenset(), "rx": None, "max_len": 0, "at": 0.0, "busy": True,
+            entry = _VAULT[key] = {"forms": frozenset(), "rx": None, "max_len": 0, "at": float("-inf"), "busy": True,
                                    "ready": threading.Event()}
             first = True
-        elif not entry.get("busy") and time.monotonic() - entry.get("at", 0.0) > _VAULT_REFRESH_S:
+        elif not entry.get("busy") and time.monotonic() - entry.get("at", float("-inf")) > _VAULT_REFRESH_S:
             entry["busy"] = stale = True
     if first:
         _vault_reload(key, root)
@@ -724,13 +698,10 @@ def _vault_entry(root=None):
         return _VAULT.get(key)
 
 
-def start_vault_refresh(root=None) -> None:
-    """Gateway start: load the whole-vault mask now, off the event loop; later calls refresh it."""
-    try:
-        root = Path(root) if root is not None else _fleet_root()
-    except Exception:
-        return
-    threading.Thread(target=_vault_entry, args=(root,), name="vault-mask-load", daemon=True).start()
+def start_vault_refresh() -> None:
+    """Gateway start: load the launch scope's whole-vault mask now, off the event loop. A routed profile
+    with its own OP_CACHE_DIR loads its entry on first use."""
+    threading.Thread(target=_vault_entry, name="vault-mask-load", daemon=True).start()
 
 
 def redact_vault_values(text: str) -> str:
@@ -748,7 +719,7 @@ def redact_vault_values(text: str) -> str:
 def vault_max_len() -> int:
     """Longest whole-vault form loaded for the current fleet root (0: none or not loaded yet)."""
     try:
-        entry = _VAULT.get(_root_key(_fleet_root()))
+        entry = _VAULT.get(_vault_key(_fleet_root()))
     except Exception:
         return 0
     return int(entry.get("max_len") or 0) if entry else 0
