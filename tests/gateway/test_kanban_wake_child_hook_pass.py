@@ -142,7 +142,9 @@ def test_refused_start_no_child_terminal_one_notice_second_tick_noop(env):
     tid = _card(env, body="plain")
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
+    sent0 = list(env["adapter"].sent)
     _run_entry(env, entry)
+    assert env["adapter"].sent == sent0   # Prism 8d8221320379: the refusal turn only, no failure warning beside it
     assert calls == [] and len(seen) == 1
     claim = _claims()[entry["key"]]
     assert (claim["state"], claim["outcome"]) == (ah.STATE_TERMINAL, ah.HOOK_REFUSED)
