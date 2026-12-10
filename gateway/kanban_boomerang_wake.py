@@ -2780,6 +2780,22 @@ _NO_FORK = "no_fork"
 HOOK_REFUSED = "hook_refused"
 
 
+#: t_478681c6: operator off switch for the hook pass below, read per child: a regular file here = the child starts
+#: as before t_7ad272f2 (no hook call). Unreadable or not a file = the pass runs.
+HOOK_PASS_STOP_FILE = "boomerang-wake-hook-pass.disabled"
+_WAKE_DELEGATION: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("wake_delegation", default=None)
+
+
+def _hook_pass_off() -> Optional[Path]:
+    from hermes_constants import get_hermes_home
+
+    try:
+        path = get_hermes_home() / "state" / HOOK_PASS_STOP_FILE
+        return path if path.is_file() else None
+    except Exception:
+        return None
+
+
 class WakeHookRefused(Exception):
     def __init__(self, line: str):
         super().__init__(line)
@@ -3145,9 +3161,13 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     from agent.agent_runtime_helpers import _pre_tool_block_message
 
     seen = {"goal": goal, **(fresh or {"inherit_context": True, "inherit_mode": "fork"})}
-    block, _ = _pre_tool_block_message(parent, "delegate_task", seen, "", f"boomerang-wake-{secrets.token_hex(6)}", [])
-    if block is not None:
-        raise WakeHookRefused(str(block))
+    off = _hook_pass_off()
+    if off is not None:
+        logger.warning("kanban boomerang-wake: hook pass skipped (%s present) delegation=%s", off, _WAKE_DELEGATION.get())
+    else:
+        block, _ = _pre_tool_block_message(parent, "delegate_task", seen, "", f"boomerang-wake-{secrets.token_hex(6)}", [])
+        if block is not None:
+            raise WakeHookRefused(str(block))
     token = DETACHED_FROM_PARENT_TURN.set(parent)
     refusal: list = []
     refusal_token = FORK_REFUSAL.set(refusal)
@@ -3456,6 +3476,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                 route["fall_back"] = _FallBackGate(runner, state, key, extra.get("wake_model_fallback"),
                                                    route.get("parent_mode") or mode)
             CURRENT_ROUTE.set(route)   # asyncio.to_thread copies it into the child's thread
+            _WAKE_DELEGATION.set(entry.get("delegation_id"))
             status, final = await _run_child_watched(runner, entry, state, parent, mode)
             if _rerun_interrupted(runner, route, status, final):
                 # t_cc0f520a: an interrupted child is re-run once, its cause kept on the claim; the
