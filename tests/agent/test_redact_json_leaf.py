@@ -47,10 +47,10 @@ def test_masked_metadata_round_trips_and_stays_masked(leaf, secret, shape):
 
 
 def test_serialized_path_is_the_bug():
-    """Documents why the helper exists: the text path breaks JSON."""
+    """Documented why the helper exists: the text path broke JSON. The structural guard (t_35ac71dd) now
+    rebuilds a JSON input whose pattern output no longer parses."""
     s = redact_sensitive_text(json.dumps({"x": "DB_PASSWORD=abcdef12"}), force=True)
-    with pytest.raises(json.JSONDecodeError):
-        json.loads(s)
+    assert json.loads(s) == {"x": "DB_PASSWORD=***"}
 
 
 def test_key_rule_masks_secret_named_fields():

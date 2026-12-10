@@ -4,6 +4,7 @@ Short tokens (< 18 chars) are fully masked; longer ones keep the first 6 and
 last 4 characters for debuggability.
 """
 
+import contextvars
 import json
 import logging
 import math
@@ -1256,10 +1257,280 @@ def _redact_url_credentials(text: str, code_file: bool) -> str:
     return _URL_BARE_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_mask_token(m.group(2))}{m.group(3)}", text)
 
 
+# US SSNs and authenticator (TOTP/HOTP) seeds (t_c71c1d43): accidental disclosure in tool output.
+# Dashed SSN anywhere (not part of a longer dash/digit run: order numbers, dates, UUIDs, phones stay);
+# nine bare digits only right after an "ssn" / "social security" label.
+# The left boundary is checked in _ssn_dashed_hit: a leading lookbehind doubles the scan cost.
+_SSN_DASHED_RE = re.compile(r"\d\d\d-\d\d-\d\d\d\d(?![\d-])")
+_SSN_LABELED_RE = re.compile(r"((?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])[^\d\n]{0,20}?)(?<!\d)\d{9}(?!\d)",
+                             re.IGNORECASE)
+# An escaped quote (`\"SSN\": 1` inside a JSON string) is text, not the end of a key.
+_QUOTED_KEY_TAIL_RE = re.compile(r"(?<!\\)[\"']\s*:\s*$")
+# The secret inside an otpauth:// URI (and the seed payload of an otpauth-migration:// export).
+# One URI at a time: the path and query never cross a quote or bracket (compact JSON lists of URIs);
+# a seed written in space-separated groups of four is masked whole.
+_OTPAUTH_SECRET_RE = re.compile(
+    r"(otpauth(?:-migration)?://[^\s?#\"'<>]*\?(?:[^\s#\"'<>]*?&)?(?:secret|data)=)"
+    r"([A-Za-z2-7]{4}(?: [A-Za-z2-7]{4})+=*(?![A-Za-z0-9])|[^&\s#\"'<>]+)",
+    re.IGNORECASE)
+# A base32 run (16+ chars, contiguous or in space-separated groups of four) only after a seed label.
+_OTP_SEED_LABELED_RE = re.compile(
+    r"((?i:secret\s*=|(?:setup|secret|authenticator)[\s_-]?(?:key|code)|manual[\s_-]?entry)"
+    r"(?:[^A-Za-z0-9\n]{0,12}(?:is[^A-Za-z0-9\n]{1,4})?)(?:\n[ \t]{0,8})?)"
+    r"([A-Za-z2-7]{16,}=*|[A-Za-z2-7]{4}(?: [A-Za-z2-7]{4}){3,})(?![A-Za-z0-9])"
+)
+
+
+def _ssn_otp_enabled() -> bool:
+    """``security.redact_ssn_and_otp_seeds`` (default true); read only when a candidate matched."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        value = (load_config_readonly().get("security") or {}).get("redact_ssn_and_otp_seeds")
+    except Exception:
+        return True
+    if value is None or isinstance(value, bool):
+        return value is not False
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _ssn_dashed_hit(text: str, start: int) -> bool:
+    # Only a digit or a dash extends the number; a letter or underscore (`ssn_123-45-6789.pdf`) does not.
+    return start == 0 or not (text[start - 1].isdigit() or text[start - 1] == "-")
+
+
+def _redact_ssn_and_otp_seeds(text: str) -> str:
+    # Substring gates on one lowered copy (~0.1 ms / 200 KB) keep the label regexes off ordinary output.
+    low = text.lower()
+    ssn_dashed = "-" in text and any(_ssn_dashed_hit(text, m.start()) for m in _SSN_DASHED_RE.finditer(text))
+    ssn_labeled = ("ssn" in low or "social" in low) and _SSN_LABELED_RE.search(text)
+    otp_uri = "otpauth" in low and _OTPAUTH_SECRET_RE.search(text)
+    otp_labeled = (("secret" in low or "setup" in low or "authenticator" in low or "manual" in low)
+                   and _OTP_SEED_LABELED_RE.search(text))
+    if not (ssn_dashed or ssn_labeled or otp_uri or otp_labeled) or not _ssn_otp_enabled():
+        return text
+    if otp_uri:
+        text = _OTPAUTH_SECRET_RE.sub(lambda m: m.group(1) + "***", text)
+    if otp_labeled:
+        text = _OTP_SEED_LABELED_RE.sub(lambda m: m.group(1) + "***", text)
+    if ssn_dashed:
+        text = _SSN_DASHED_RE.sub(lambda m: "***-**-****" if _ssn_dashed_hit(m.string, m.start()) else m.group(0), text)
+    if ssn_labeled:
+        # A JSON/dict value (`"ssn": 123456789`) gets a quoted mask so the document still parses.
+        text = _SSN_LABELED_RE.sub(
+            lambda m: m.group(1) + ('"*********"' if _QUOTED_KEY_TAIL_RE.search(m.group(1)) else "*********"), text)
+    return text
+
+
 def _redact_phone(m):
     phone = m.group(1)
     keep = 2 if len(phone) <= 8 else 4
     return phone[:keep] + "****" + phone[-keep:]
+
+
+# Structural JSON guard (t_35ac71dd). The text patterns are not JSON-aware: a mask can eat a closing quote or an
+# escape, and a labelled SSN on the line after its key is out of the label regex's reach. When the input is a JSON
+# document and the pattern result is not, or the input holds an SSN key with a bare nine-digit number, the result is
+# rebuilt from the parsed document instead: every string leaf (and key) through the same redactor as plain text,
+# already decoded, so no escape handling. Pattern output that parses is returned as is.
+_JSON_GUARD_MAX_BYTES = 2 * 1024 * 1024
+_SSN_KEY_RE = re.compile(r"(?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z])", re.IGNORECASE)
+
+
+def _json_key_field_mask(key: str, value: str):
+    """The serialized path's ``"password": "..."`` rule (_JSON_FIELD_RE), applied to a decoded field."""
+    if value and _JSON_KEY_FULL_RE.fullmatch(key) and not _ENV_LOOKUP_VALUE_RE.match(value):
+        return _mask_token(value)
+    return None
+
+
+def _tracker_field_mask(key: str, value: str):
+    """redact_terminal_output's tracker-session rule (_TRACKER_FIELD_RE), applied to a decoded field."""
+    if (_TRACKER_FIELD_KEY_RE.fullmatch(key) and _looks_like_opaque_credential(value)
+            and value != "***" and not value.startswith("«redacted")):
+        return "***"
+    return None
+
+
+def _json_has_bare_ssn(value) -> bool:
+    if isinstance(value, dict):
+        return any((isinstance(v, _JsonNumberLiteral) and _SSN_KEY_RE.search(k)
+                    and re.fullmatch(r"\d{9}", v.literal)) or _json_has_bare_ssn(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_json_has_bare_ssn(v) for v in value)
+    return False
+
+
+_SSN_RUN_RE = re.compile(r"(?<!\d)(?:\d{9}|\d{3}-\d{2}-\d{4})(?!\d)")
+
+
+def _is_ssn_number(v) -> bool:
+    """A nine-digit number under an SSN key (Prism 3dd9d9f53ba3)."""
+    return isinstance(v, _JsonNumberLiteral) and re.fullmatch(r"\d{9}", v.literal) is not None
+
+
+def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None):
+    """``pair`` (rebuild-from-input only): every scalar is also redacted WITH its nearest enclosing ``key``, so a
+    value the patterns mask only because of the key beside it stays masked."""
+    if isinstance(value, list):
+        return [_json_walk_redact(v, leaf, field_mask, ssn_on, pair, key) for v in value]
+    if not isinstance(value, dict):
+        if pair is not None and key is not None:
+            return pair(key, value)
+        return leaf(value) if isinstance(value, str) else value
+    out = {}
+    for k, v in value.items():
+        new_k = leaf(k)
+        if new_k in out:  # two keys masked to the same text: suffix rather than drop one (as redact_sensitive_json)
+            n = 2
+            while f"{new_k}#{n}" in out or f"{new_k}#{n}" in value:
+                n += 1
+            new_k = f"{new_k}#{n}"
+        ssn_key = ssn_on and _SSN_KEY_RE.search(k)
+        if ssn_key and isinstance(v, str):
+            # every nine-digit / 3-2-4 run inside the string, not only a full match (Prism 041192829ba4)
+            v = _SSN_RUN_RE.sub("*********", v)
+        masked = field_mask(k, v) if field_mask and isinstance(v, str) else None
+        if ssn_key and _is_ssn_number(v):
+            out[new_k] = "*********"
+        elif masked is not None:
+            out[new_k] = masked
+        else:
+            out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on, pair, k)
+    return out
+
+
+_JSON_GUARD_OFF = contextvars.ContextVar("_redact_json_guard_off", default=False)
+
+
+def _pattern_pass(fn, text: str) -> str:
+    """``fn`` (a redact entry point) with the structural guard switched off: the regex passes only."""
+    token = _JSON_GUARD_OFF.set(True)
+    try:
+        return fn(text)
+    finally:
+        _JSON_GUARD_OFF.reset(token)
+
+
+def _json_pair_redactor(leaf, parse):
+    """Redact one scalar WITH its key: the pattern pass over the one-member document ``{key: value}`` serialised
+    compactly, value taken from the result (and its decoded text through ``leaf`` as well). A result that does not
+    parse makes the value ``"***"``, unless the same pass under a neutral key changes the value's text in exactly
+    the same way: then the key added nothing and the decoded value goes through ``leaf`` alone."""
+    def dump(k, v):
+        return _json_dumps_literals({k: v}, ensure_ascii=False, separators=(",", ":"))
+
+    def plain(v):
+        return leaf(v) if isinstance(v, str) else v
+
+    def pair(key, value):
+        doc = dump(key, value)
+        res = _pattern_pass(leaf, doc)
+        if res == doc:
+            return plain(value)
+        try:
+            parsed = parse(res)
+        except (ValueError, RecursionError):
+            head, n_doc = dump(key, 0)[:-2], dump("_", value)
+            n_res = _pattern_pass(leaf, n_doc)
+            if res.startswith(head) and n_res.startswith('{"_":') and res[len(head):] == n_res[5:]:
+                return plain(value)
+            return "***"
+        if not isinstance(parsed, dict) or len(parsed) != 1:
+            return "***"
+        return plain(next(iter(parsed.values())))
+    return pair
+
+
+def _json_layout(doc, body: str) -> dict:
+    """json.dumps arguments that reproduce the input's layout: an exact match among the common forms, else
+    the indent of its first indented line (2 or 4), else one line with or without spaces."""
+    for fmt in ({}, {"separators": (",", ":")}, {"indent": 2}, {"indent": 4}):
+        try:
+            if _json_dumps_literals(doc, ensure_ascii=False, **fmt) == body:
+                return fmt
+        except (TypeError, ValueError, RecursionError):
+            break
+    nl = body.find("\n")
+    if nl >= 0:
+        return {"indent": 4 if body[nl + 1:].startswith("    ") else 2}
+    return {} if re.search(r'[,:] ["{\[\d\-tfn]', body) else {"separators": (",", ":")}
+
+
+def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
+    """Masked beats parseable: the rebuild may never return less masked than the pattern pass (``out``)."""
+    if not isinstance(raw, str) or not isinstance(out, str) or _JSON_GUARD_OFF.get():
+        return out
+    body = raw.strip()
+    if body[:1] not in ("{", "[") or len(body) > _JSON_GUARD_MAX_BYTES:
+        return out
+    if out == raw:
+        low = raw.lower()
+        if "ssn" not in low and "social" not in low:  # unchanged and no SSN label: nothing to check
+            return out
+    ssn_on = _ssn_otp_enabled()
+    parse = lambda t: json.loads(t, object_pairs_hook=_json_dup_keys_hook,  # noqa: E731
+                                 parse_float=_JsonNumberLiteral, parse_int=_JsonNumberLiteral)
+    # When the pattern output parses, rebuild from IT: text that is already masked cannot be un-masked by the
+    # walk (Prism 041192829ba4). Only when it does not parse, start from what the exact-value scrub left of the
+    # input, never the raw input: a registered value spanning JSON syntax makes that text unparseable, and then
+    # the pattern output stands, parseable or not (Prism 21ae4e934ebc).
+    src = out
+    pair = None
+    try:
+        body = out.strip()
+        doc = parse(body)
+        if not (ssn_on and _json_has_bare_ssn(doc)):
+            return out
+    except (ValueError, RecursionError):
+        src = raw
+        body = redact_registered_vault_values(raw.strip())
+        try:
+            doc = parse(body)
+        except (ValueError, RecursionError):
+            return out  # not JSON: no structure to preserve
+        # Rebuilding from the input: each scalar is redacted WITH its key, or a value the patterns mask only
+        # because of the key beside it would come back in clear text.
+        pair = _json_pair_redactor(leaf, parse)
+    redacted = _json_walk_redact(doc, leaf, field_mask, ssn_on, pair)
+    lead = src[:len(src) - len(src.lstrip())]
+    tail = src[len(src.rstrip()):]
+    rebuilt = lead + _json_dumps_literals(redacted, ensure_ascii=False, **_json_layout(doc, body)) + tail
+    # Backstop: one pattern pass over the rebuild. A change that parses is taken; a change that does not means
+    # the rebuild left something the patterns mask, so the pattern output of the input stands (masked beats
+    # parseable).
+    again = _pattern_pass(leaf, rebuilt)
+    if again != rebuilt:
+        try:
+            parse(again.strip())
+            rebuilt = again
+        except (ValueError, RecursionError):
+            # The pass re-reads masks the rebuild already holds (``SECRET=***"`` swallows the quote and what
+            # follows). That breaks the text without hiding anything new; any word of the rebuilt document that
+            # the pass removes is something new, and then the pattern output of the input stands.
+            if any(t not in again for t in _json_words(redacted, set())):
+                return out
+    if redact_registered_vault_values(rebuilt) != rebuilt:  # a registered value is back: discard the rebuild
+        return out
+    return rebuilt
+
+
+_JSON_WORD_RE = re.compile(r"[A-Za-z0-9]{4,}")
+
+
+def _json_words(value, acc: set) -> set:
+    """Every run of four or more letters/digits in the document's keys, strings and numbers."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            acc.update(_JSON_WORD_RE.findall(k))
+            _json_words(v, acc)
+    elif isinstance(value, list):
+        for v in value:
+            _json_words(v, acc)
+    elif isinstance(value, str):
+        acc.update(_JSON_WORD_RE.findall(value))
+    elif isinstance(value, _JsonNumberLiteral):
+        acc.update(_JSON_WORD_RE.findall(value.literal))
+    return acc
 
 
 def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = False,
@@ -1307,6 +1578,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     text = text if isinstance(text, str) else str(text)
     if not text:
         return text
+    raw = text
     # Vault secrets are a hard model-egress boundary: scrubbed regardless of the redact_secrets preference.
     text = redact_registered_vault_values(text)
     if not (force or _redact_enabled()):
@@ -1330,6 +1602,11 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     if "." in text:
         _zhipu_sub = _mask_token_nonreusable if file_read else _mask_token
         text = _ZHIPU_API_KEY_RE.sub(lambda m: _zhipu_sub(m.group(1)), text)
+
+    # Before the assignment pass: it would split a grouped seed (`SECRET=JBSW Y3DP ...`) and leave the tail.
+    # File content stays byte-identical to the disk (an edit built from it would write the mask back).
+    if not file_read:
+        text = _redact_ssn_and_otp_seeds(text)
 
     if not code_file:
         text = _redact_assignments(text, mask_nonreusable=file_read)
@@ -1373,7 +1650,12 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     if "+" in text:
         text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)
 
-    return text
+    if file_read:  # file content keeps its bytes; a re-serialised document would be written back by an edit
+        return text
+    kwargs = {"force": force, "code_file": code_file, "secret_file": secret_file,
+              "redact_url_credentials": redact_url_credentials}
+    return _json_structural_guard(
+        raw, text, lambda s: redact_sensitive_text(s, **kwargs), None if code_file else _json_key_field_mask)
 
 
 # Commands whose stdout is an env-var dump: terminal redaction runs the
@@ -1553,6 +1835,7 @@ def redact_for_egress(text: str) -> str:
 _TRACKER_FIELD_HINT_RE = re.compile(r"passkey|torrent_pass|cookie|mam_?id|cf_clearance|\"pass\"", re.IGNORECASE)
 _TRACKER_FIELD_RE = re.compile(
     r'("(?:passkey|torrent_pass|cookies?|mam_?id|cf_clearance|pass)")(\s*:\s*)"((?:\\.|[^"\\\n])+)"', re.IGNORECASE)
+_TRACKER_FIELD_KEY_RE = re.compile(r"passkey|torrent_pass|cookies?|mam_?id|cf_clearance|pass", re.IGNORECASE)
 
 
 def _tracker_field_sub(m: re.Match) -> str:
@@ -1611,7 +1894,11 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
         redacted = _redact_python_diagnostic_repr_fields(redacted)
     if (force or _redact_enabled()) and "password" in redacted.lower():
         redacted = _redact_conninfo_passwords(redacted)
-    return redacted
+    if not (force or _redact_enabled()):
+        return redacted
+    return _json_structural_guard(
+        output, redacted, lambda s: redact_terminal_output(s, command, force=force),
+        _tracker_field_mask if code_file else _json_key_field_mask)
 
 
 # Request-signing material: Claude Code billing-header integrity values

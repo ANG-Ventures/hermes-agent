@@ -84,17 +84,46 @@ def _truncate_stdout_text(stdout_text: str) -> Tuple[str, Dict[str, Any]]:
     return text, metadata
 
 
+_SPILL_REDACT_LOOKAHEAD = 65_536
+
+
+def _redact_spill_text(text: str, cap: Optional[int] = None) -> str:
+    """Redact a spill body the way the inline result is redacted, then cap it.
+
+    The redactor sees *lookahead* characters past the cap, so a credential whose delimiter lies
+    just beyond the cut (a DB URL's ``@``) is still recognised; the capped body then ends at the
+    last full line, so no partial trailing record is written (Prism 78b992e035d6)."""
+    from tools.ansi_strip import strip_ansi
+    from agent.redact import redact_sensitive_text
+    from agent.redact_cards import mask_tool_result_content
+    cap = MAX_SPILLED_STDOUT_BYTES if cap is None else cap
+    # The card mask is the one the inline result gets at transcript entry (read_file is exempt from it).
+    clean = mask_tool_result_content(
+        redact_sensitive_text(strip_ansi(text[:cap + _SPILL_REDACT_LOOKAHEAD]), code_file=True))
+    if len(text) <= cap and len(clean) <= cap:
+        return clean
+    head = clean[:cap]
+    cut = head.rfind("\n")
+    if cut >= 0:  # drop the incomplete trailing line (Prism 78b992e035d6)
+        head = head[:cut + 1]
+    elif "\n" not in clean[cap:] and len(text) > cap + _SPILL_REDACT_LOOKAHEAD:
+        # One line longer than the redactor's window: its unscanned tail may hold the context
+        # (a PAN) that masks its head (a labelled CVC), so withhold it (Prism 78b992e035d6).
+        head = ""
+    return head + f"\n\n[... spill capped at {cap:,} bytes ...]"
+
+
 def _spill_full_stdout(stdout_text: str) -> Optional[str]:
     """Write full stdout to cache/exec; return its path (None on failure — best-effort,
     the truncated inline output is still returned). Keyed by content digest so identical
-    reruns coalesce; the dir rides the cache/web remote bind-mount list (credential_files)."""
+    reruns coalesce; the dir rides the cache/web remote bind-mount list (credential_files).
+    The file gets the inline result's redaction: read_file skips the output redactor, so a
+    secret in the omitted middle would otherwise sit in clear text one read away (t_7016c629)."""
     try:
         import hashlib
         from hermes_constants import get_hermes_dir
         from tools.spill_safety import write_text_exclusive
-        if len(stdout_text) > MAX_SPILLED_STDOUT_BYTES:
-            stdout_text = (stdout_text[:MAX_SPILLED_STDOUT_BYTES]
-                           + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} bytes ...]")
+        stdout_text = _redact_spill_text(stdout_text)
         cache_dir = get_hermes_dir("cache/exec", "exec_spill")
         cache_dir.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256(stdout_text.encode("utf-8", errors="replace")).hexdigest()[:12]
