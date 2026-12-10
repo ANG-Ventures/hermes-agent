@@ -219,11 +219,7 @@ def prepare_iteration(
             )
         )
 
-    # In place, as the repair below is: ``agent._session_messages`` (what a fork child copies its
-    # prefix from) is this same list until the tool round re-points it. A rebound copy left that
-    # list un-merged while the repair mutated its shared dicts, so a fork child mid-turn re-merged
-    # the absorbed user turn a second time and missed the parent's cache there (t_b3f81064).
-    messages[:] = [msg for msg in messages if not _is_scaffold_ghost(msg)]
+    messages = [msg for msg in messages if not _is_scaffold_ghost(msg)]
 
     # Repair malformed role alternation (tool→user / user→user tails): providers
     # return empty content on them and the empty-retry loop spins. The _with_cursor
