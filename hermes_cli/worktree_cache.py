@@ -89,6 +89,15 @@ REASONS = (
     "unsupported_opts",  # `hermes kanban clone` options the cache does not reproduce (--depth, --no-checkout, ...)
 )
 
+# Learned repos (t_d153df52): a fleet repo cloned on this host in the last LEARN_WINDOW_S (a row in the per-create
+# log, any caller, cow or not) that is not in ``worktree_cache.repos`` gets a template on the next ``refresh --all``,
+# so the repos the fleet actually clones in a normal week stop falling back ``no_template``. On 2026-12-09 ace-ai's
+# log held 31 such repos in 7 days (mem0-selfhost-deploy 56, hermes-browsers 30, claude-pool 29, ...). At most
+# LEARN_MAX, most-cloned first. Only ``refresh --all`` learns; ``refresh --repo`` never opts a repo in.
+LEARN_WINDOW_S = 7 * 86400
+LEARN_MAX = 48
+LEARNED_MARKER = "learned"     # <root>/<owner>__<repo>/learned: the repo is eligible though not configured
+
 CREATE_LOCK_TIMEOUT_S = 30.0
 REFRESH_LOCK_TIMEOUT_S = 120.0
 META = "template.json"
@@ -577,14 +586,62 @@ def _build_generation(rdir: Path, slug: str, url: str) -> Tuple[Path, dict]:
     return gen, read_meta(gen) or {}
 
 
+def _log_rows(window_s: float, now: Optional[float] = None) -> Iterator[dict]:
+    """Rows of the per-create log (and its rotated ``.1``) newer than *window_s*."""
+    path = log_path()
+    if path is None:
+        return
+    cutoff = (now if now is not None else time.time()) - window_s
+    for p in (Path(str(path) + ".1"), path):
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and float(row.get("ts") or 0) >= cutoff:
+                yield row
+
+
+def learned_repos(s: Optional[Settings] = None, *, now: Optional[float] = None) -> list:
+    """Fleet repos cloned here in the last LEARN_WINDOW_S that ``worktree_cache.repos`` does not list,
+    most-cloned first, at most LEARN_MAX (t_d153df52)."""
+    s = s or settings()
+    counts: dict = {}
+    for row in _log_rows(LEARN_WINDOW_S, now):
+        slug = row.get("repo")
+        if not isinstance(slug, str) or slug in s.repos or repo_slug(_default_url(slug)) != slug:
+            continue
+        counts[slug] = counts.get(slug, 0) + 1
+    return sorted(counts, key=lambda k: (-counts[k], k))[:LEARN_MAX]
+
+
+def is_learned(rdir: Path) -> bool:
+    return (rdir / LEARNED_MARKER).is_file()
+
+
 def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRESH_LOCK_TIMEOUT_S,
-            root: Optional[Path] = None) -> dict:
+            root: Optional[Path] = None, learned: bool = False) -> dict:
     """Bring the template of *slug* under *root* (default: the default root) to origin's default
     branch (spec 3.2), building a new generation when there is none or the current one is
-    dirty/moved (3.5)."""
+    dirty/moved (3.5). *learned*: the repo is not configured but was cloned here this week; it is
+    marked eligible for creates (``LEARNED_MARKER``) once a generation exists."""
     url = url or _default_url(slug)
     rdir = repo_dir(slug, root)
     rdir.mkdir(parents=True, exist_ok=True)
+    out = _refresh_locked(slug, url, rdir, lock_timeout)
+    if learned:
+        out["learned"] = True
+        if current_gen(rdir) is not None:
+            with contextlib.suppress(OSError):
+                (rdir / LEARNED_MARKER).write_text(f"{time.time():.0f}\n", encoding="utf-8")
+    return out
+
+
+def _refresh_locked(slug: str, url: str, rdir: Path, lock_timeout: float) -> dict:
     import fcntl
 
     with _flock(rdir / ".lock", fcntl.LOCK_EX, lock_timeout) as got:
@@ -815,10 +872,12 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
 
     if dest_p.exists() and (not dest_p.is_dir() or any(dest_p.iterdir())):
         return plain_clone(url, dest, branch, rev, quiet, plain_opts)      # git reports the real error
-    if slug is None or slug not in s.repos:
+    if slug is None:
         return fallback("no_template")
     troot = templates_root(dest_p.parent)       # the root on the destination's volume (t_259301d7)
     rdir = repo_dir(slug, troot)
+    if slug not in s.repos and not is_learned(rdir):
+        return fallback("no_template")
     meta: dict = {}
     T = ""
 
@@ -1062,11 +1121,18 @@ def cmd_refresh(args) -> int:
               file=sys.stderr)
         return 0
     slugs = list(s.repos) if args.all else [args.repo]
+    learned = set()
+    if args.all:                            # t_d153df52: plus the repos cloned here this week
+        for slug in learned_repos(s):
+            if slug not in slugs:
+                slugs.append(slug)
+                learned.add(slug)
     rc = 0
     for root in templates_roots():          # one template per root: each volume its checkouts land on
         for slug in slugs:
             try:
-                print(json.dumps(dict(refresh(slug, root=root), root=str(root)), sort_keys=True))
+                print(json.dumps(dict(refresh(slug, root=root, learned=slug in learned), root=str(root)),
+                                 sort_keys=True))
             except Exception as exc:  # noqa: BLE001 - report and continue with the next repo
                 print(json.dumps({"repo": slug, "root": str(root), "status": "error", "error": str(exc)}),
                       file=sys.stderr)
@@ -1117,7 +1183,8 @@ def add_arguments(parser) -> None:
     r = sub.add_parser("refresh", help="Build or refresh templates (the timers call this)")
     g = r.add_mutually_exclusive_group(required=True)
     g.add_argument("--repo", help="owner/repo")
-    g.add_argument("--all", action="store_true", help="every repo in worktree_cache.repos")
+    g.add_argument("--all", action="store_true",
+                   help="every repo in worktree_cache.repos, plus every fleet repo cloned here in the last 7 days")
     r.add_argument("--force", action="store_true", help="run even when worktree_cache.enabled is false")
     r.set_defaults(func=cmd_refresh)
     st = sub.add_parser("status", help="Templates, generations, lag, last fallbacks")

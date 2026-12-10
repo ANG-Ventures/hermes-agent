@@ -1050,3 +1050,52 @@ def test_unrepairable_mirror_is_dissociated(env, cow, path, monkeypatch):
     assert not (dest / ".git" / "objects" / "info" / "alternates").exists()
     _prune_mirror(mirror)
     assert _readable(dest)
+
+
+# --------------------------------------------------------------------------- learned templates (t_d153df52)
+
+
+def _log_row(env, repo, reason, age_s=60.0, caller="kanban_clone"):
+    with open(env["base"] / "worktree-cache.jsonl", "a") as f:
+        f.write(json.dumps({"ts": time.time() - age_s, "caller": caller, "repo": repo, "mode": "clone",
+                            "cow": reason is None, "reason": reason}) + "\n")
+
+
+def test_learned_repos_come_from_the_log_window(env):
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/configured",))
+    for _ in range(3):
+        _log_row(env, SLUG, "no_template")
+    _log_row(env, "Kyzcreig/once", "no_template")
+    _log_row(env, "Kyzcreig/old", "no_template", age_s=8 * 86400)        # outside the 7-day window
+    _log_row(env, "Kyzcreig/configured", "no_template")                 # already configured
+    _log_row(env, None, "no_template")
+    assert wc.learned_repos(s) == [SLUG, "Kyzcreig/once"]
+
+
+def test_refresh_all_builds_learned_repos_and_clone_uses_them(env, cow, monkeypatch, capsys):
+    """A repo the fleet cloned this week that is not in worktree_cache.repos gets a template on the next
+    `refresh --all`; the next clone of it is CoW, not a no_template fallback."""
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/other",))
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    assert wc.clone(URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
+    assert [r["reason"] for r in ledger(env)] == ["no_template"]
+    import argparse
+
+    p = argparse.ArgumentParser()
+    wc.add_arguments(p)
+    args = p.parse_args(["refresh", "--all"])
+    args.func(args)
+    out = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(r["repo"] == SLUG and r["status"] == "built" and r.get("learned") for r in out), out
+    assert wc.clone(URL, str(env["base"] / "ws" / "b"), caller="kanban_clone", s=s) == 0
+    assert [r["reason"] for r in ledger(env)] == ["no_template"]          # no second fallback row
+    assert log(env)[-1]["cow"] is True and log(env)[-1]["repo"] == SLUG
+
+
+def test_a_template_built_by_hand_is_not_learned(env, cow):
+    """refresh(<slug>) for a repo outside worktree_cache.repos does not opt it in (only refresh --all learning
+    does), so test_no_template's rule holds."""
+    built(env)
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/other",))
+    assert wc.clone(URL, str(env["base"] / "ws" / "x"), caller="kanban_clone", s=s) == 0
+    assert [r["reason"] for r in ledger(env)] == ["no_template"]
