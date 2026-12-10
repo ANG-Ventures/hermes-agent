@@ -889,7 +889,7 @@ def _inbox_argv() -> Optional[list]:
     except Exception:  # noqa: BLE001
         pass
     try:
-        kv = dict(ln.strip().split("=", 1) for ln in WEBHOOKS_ENV.read_text().splitlines() if "=" in ln)
+        kv = dict(ln.strip().split("=", 1) for ln in WEBHOOKS_ENV.read_text(encoding="utf-8-sig").splitlines() if "=" in ln)
     except OSError:
         return None
     host = (kv.get("AGENT_INBOX_SSH") or "").strip()
@@ -930,7 +930,8 @@ def report_no_template(slug: str, caller: str, s: Settings, now: Optional[float]
                f"template for a repo cloned through the helper this week), or add {slug} to worktree_cache.repos "
                f"in {host}'s root config.yaml; `hermes worktree-cache status` shows the templates.")
         try:
-            r = subprocess.run(argv, input=msg, capture_output=True, text=True, timeout=INBOX_TIMEOUT_S)
+            r = subprocess.run(argv, input=msg, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=INBOX_TIMEOUT_S)
             out = ((r.stdout or "") + (r.stderr or "")).strip().replace("\n", " ")
             ok = r.returncode == 0 and "held:" not in (r.stdout or "")
         except Exception as exc:  # noqa: BLE001
