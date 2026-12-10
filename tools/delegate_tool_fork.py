@@ -165,7 +165,8 @@ def fork_eligible(
     from types import SimpleNamespace
 
     from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
-    from agent.fork_ext.relay_headers import _active_origin, _on_affinity_relay
+    from agent.fork_ext.relay_headers import (OPENAI_SEAT_AFFINITY_TTL_S, OPENAI_SEAT_PROVIDERS, _active_origin,
+                                              _on_affinity_relay)
 
     # D-17: a fork (any delegated child) may not fork again; it holds the parent's full schema.
     if (getattr(parent, "_delegate_depth", 0) or 0) > 0 or getattr(parent, "side_agent", False) is True:
@@ -177,21 +178,24 @@ def fork_eligible(
     # a missing or unparsable base_url on either side fails closed, pooled names included.
     rt_view = SimpleNamespace(provider=rt.get("provider"), base_url=rt.get("base_url"), api_mode=rt.get("api_mode"))
     origin = _active_origin(parent)
+    # t_99d7ac4a: an OpenAI-seat lane binds the child to the parent's account by the parent's session id
+    # (apply_fork_overlay), not by a relay seat pin: same provider + same origin is the whole lane test.
+    openai_seat = provider in OPENAI_SEAT_PROVIDERS
     if ((rt.get("provider") or "").strip().lower() != provider
             or not origin or origin != _active_origin(rt_view)
-            or not (_on_affinity_relay(parent) and _on_affinity_relay(rt_view))):
+            or not (openai_seat or (_on_affinity_relay(parent) and _on_affinity_relay(rt_view)))):
         return False, "same_lane"
     # An assertion, not a choice: build_fork_runtime forced the parent's model.
     if rt.get("model") != getattr(parent, "model", None):
         return False, "same_model"
     seat = getattr(parent, "last_served_by", None)
-    if not (isinstance(seat, str) and _POOL_SUB_KEY_RE.fullmatch(seat)):
-        return False, "seat_known"
+    if not openai_seat and not (isinstance(seat, str) and _POOL_SUB_KEY_RE.fullmatch(seat)):
+        return False, "seat_known"   # an OpenAI-seat lane reports no seat; its account rides the session id
     served_at = getattr(parent, "last_served_at", None)
     # warm: now - last_served_at < ttl - 300. A 5m parent gets a negative window and NEVER
     # forks. INTENTIONAL (spec pass-2 RC-2): forks are for human-paced 1h sessions;
     # a machine-paced 5m source's fork is refused. Do not "fix" the margin.
-    ttl_s = parent_cache_ttl_seconds(parent)
+    ttl_s = OPENAI_SEAT_AFFINITY_TTL_S if openai_seat else parent_cache_ttl_seconds(parent)
     now = time.time() if now is None else now
     if not isinstance(served_at, (int, float)) or now - served_at >= ttl_s - _WARM_MARGIN_S:
         return False, "warm"
@@ -213,6 +217,11 @@ def build_fork_runtime(rt: Dict[str, Any], parent: Any) -> Dict[str, Any]:
     forced["reasoning_config"] = copy.deepcopy(getattr(parent, "reasoning_config", None))
     if isinstance(getattr(parent, "max_tokens", None), int):
         forced["max_tokens"] = parent.max_tokens
+    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS
+    if (getattr(parent, "provider", "") or "").strip().lower() in OPENAI_SEAT_PROVIDERS:
+        # t_99d7ac4a: no failover. Another provider or model would take the whole prefix cold, and this
+        # lane has no pin to refuse with: a request that cannot be served ends the child with its error.
+        forced["fallback_model"] = []
     return forced
 
 
@@ -282,6 +291,8 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         "_fork_denied_tool_names": getattr(child, "_fork_denied_tool_names", frozenset()),
         "_tool_snapshot_generation": getattr(child, "_tool_snapshot_generation", 0),
         "_cache_ttl": getattr(child, "_cache_ttl", None),
+        "_fork_wire_session_id": getattr(child, "_fork_wire_session_id", None),
+        "_inherited_cache_scope": getattr(child, "_inherited_cache_scope", None),
     }
     child._cached_system_prompt = parent._cached_system_prompt
     child._cached_system_prompt_static = getattr(parent, "_cached_system_prompt_static", None)
@@ -298,6 +309,15 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     # ... -> build_prompt_cache_plan), the same chain the parent's request took (P0.3).
     child._fork_history = copy.deepcopy(fork_prefix_messages(_parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
+    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS
+    provider = (getattr(parent, "provider", "") or "").strip().lower()
+    if provider in OPENAI_SEAT_PROVIDERS and child._fork_parent_session_id:
+        # t_99d7ac4a: the parent's session id (cpa account affinity, codex session_id) and cache scope
+        # (prompt_cache_key) for the WHOLE child run: a later call on its own id would let cpa pick another
+        # account cold. Bound to this provider only (relay_headers.wire_session_id).
+        from agent.prompt_cache_scope import resolve_prompt_cache_scope_safe
+        child._fork_wire_session_id = (provider, child._fork_parent_session_id)
+        child._inherited_cache_scope = resolve_prompt_cache_scope_safe(parent) or child._fork_parent_session_id
     child._fork_turn_in_flight = getattr(parent, "_fork_turn_in_flight", False) is True
     child._inherit_mode = "fork"
     return undo

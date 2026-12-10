@@ -639,6 +639,22 @@ async def anote_aux_http_response(response) -> None:
 # Routing-only, stripped by the relay; only ever stamped on a pool-affinity lane.
 POOL_PIN_SUB_HEADER = "x-hermes-pin-sub"
 
+# t_99d7ac4a: OpenAI-seat lanes have no seat pin. cliproxyapi (cpa) binds a conversation to one of its
+# accounts by the session id (X-Session-ID), and the cache bucket is prompt_cache_key; openai-codex is
+# one account. A fork child sends the PARENT's id and cache scope, so it lands on the parent's account
+# and reads its cache (probe t_80b9ebeb). 1h = cliproxyapi routing.session-affinity-ttl.
+OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex"})
+OPENAI_SEAT_AFFINITY_TTL_S = 3600
+
+
+def wire_session_id(agent):
+    """The session id this request carries: the parent's for a fork child still on the parent's
+    OpenAI-seat lane, else the agent's own. A fallback to any other provider sends its own id."""
+    bound = getattr(agent, "_fork_wire_session_id", None)
+    if isinstance(bound, tuple) and len(bound) == 2 and bound[1] and bound[0] == _provider_of(agent):
+        return bound[1]
+    return getattr(agent, "session_id", None)
+
 
 def note_main_turn_served_by(agent, provider, headers) -> None:
     """Record the seat that served a successful MAIN-turn call on a pool lane.
@@ -649,6 +665,11 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
     (t_f2d7a918) records its seat too: fork_eligible's seat_known/warm read it (t_f53b9671),
     while the one-shot pin itself stays pooled-only (consume_first_request_headers).
     """
+    if provider in OPENAI_SEAT_PROVIDERS and provider == _provider_of(agent):
+        import time   # no seat header on these lanes: the serve time alone feeds fork_eligible's warm (t_99d7ac4a)
+
+        agent.last_served_at = time.time()
+        return
     if not isinstance(headers, dict):
         return
     if provider not in _POOL_AFFINITY_PROVIDERS and not (provider == _provider_of(agent) and _on_affinity_relay(agent)):

@@ -75,6 +75,7 @@ from agent.fork_ext.relay_headers import (
     stamp_call_id,
     stamp_correlation_headers,
     stamp_bridge_lane,
+    wire_session_id,
 )
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from tools.terminal_tool_lifecycle import is_persistent_env
@@ -2348,7 +2349,7 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
     ephemeral_out = _consume_ephemeral_max_output(agent)
     return agent._get_transport().build_kwargs(model=agent.model,
         messages=agent._prepare_messages_for_non_vision_model(api_messages), tools=tools_for_api,
-        reasoning_config=reasoning_config, session_id=getattr(agent, "session_id", None),
+        reasoning_config=reasoning_config, session_id=wire_session_id(agent),
         cache_scope_id=cache_scope_id, base_url=agent.base_url,
         max_tokens=ephemeral_out if ephemeral_out is not None else agent.max_tokens,
         timeout=agent._resolved_api_call_timeout(), request_overrides=request_overrides,
@@ -2394,7 +2395,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
         max_tokens_param_fn=agent._max_tokens_param, reasoning_config=reasoning_config,
-        request_overrides=request_overrides, session_id=getattr(agent, "session_id", None),
+        request_overrides=request_overrides, session_id=wire_session_id(agent),
         cache_scope_id=cache_scope_id, ollama_num_ctx=agent._ollama_num_ctx,
         provider_preferences=_prefs or None, openrouter_min_coding_score=agent.openrouter_min_coding_score,
         supports_reasoning=agent._supports_reasoning_extra_body(),
