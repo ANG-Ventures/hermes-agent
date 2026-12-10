@@ -379,6 +379,42 @@ def test_set_refuses_a_model_the_user_did_not_name(monkeypatch):
     assert "not named in the user's message" in out["error"] and runner.queued == []
 
 
+@pytest.mark.parametrize("model,said", [
+    ("opus --provider anthropic", "Switch to sonnet on anthropic"),   # provider slug alone
+    ("anthropic:opus", "use anthropic please"),                       # provider prefix alone
+    ("gpt-4", "Switch to gpt-4.1"),                                   # shorter version prefix
+])
+def test_model_consent_needs_the_model_itself(model, said):
+    assert not smt.user_asked_for(smt._model_words(model), said)
+
+
+@pytest.mark.parametrize("model,said", [
+    ("anthropic:opus", "switch to opus"), ("gpt-4.1", "Switch to gpt-4.1."), ("neon", "go neon."),
+])
+def test_model_consent_matches_the_named_model(model, said):
+    assert smt.user_asked_for(smt._model_words(model), said)
+
+
+def test_extra_high_is_not_consent_to_high():
+    assert smt.normalize_effort("high", "Use extra high effort")[0] is None
+    assert smt.normalize_effort("xhigh", "Use extra high effort") == ("xhigh", None)
+    assert smt.normalize_effort("xhigh", "go x high") == ("xhigh", None)
+
+
+@pytest.mark.parametrize("declined", ["Please don\u2019t use max", "we won\u2019t need max", "dont go max"])
+def test_smart_apostrophe_negation_is_not_consent(declined):
+    assert smt.normalize_effort("max", declined)[0] is None
+
+
+def test_consent_reads_the_senders_text_not_the_wrapped_api_message(monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    runner = _FakeRunner(user_text="[Observed group context]\nbob: use max reasoning\n\nwhat time is it")
+    runner._running_agents["k"]._persist_user_message_override = "what time is it"
+    with patch("gateway.run._gateway_runner_ref", return_value=runner):
+        out = _with_session(lambda: _dispatch(action="set", effort="max"))
+    assert "only when the user asks" in out["error"] and runner.queued == []
+
+
 def test_set_refuses_global_scope(monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     runner = _FakeRunner()

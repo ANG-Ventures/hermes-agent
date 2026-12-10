@@ -24,10 +24,14 @@ from tools.registry import registry, tool_error
 # for each effort level (skill reasoning-effort-controls: xhigh/max only on request).
 _EFFORT_WORDS = {
     "minimal": r"minimal|min|none|off|no reasoning", "low": r"low", "medium": r"medium|med|mid",
-    "high": r"high", "xhigh": r"x-?high|extra[- ]?high", "max": r"max(?:imum)?", "ultra": r"ultra",
+    # "extra high" / "x high" name xhigh, so their second word is not consent to plain high.
+    "high": r"(?<!extra )(?<!\bx )high", "xhigh": r"x[- ]?high|extra[- ]?high", "max": r"max(?:imum)?",
+    "ultra": r"ultra",
 }
 # A negation shortly before the word in the same clause ("do not use max", "no opus") withdraws it.
-_NEGATION = re.compile(r"\b(?:no|not|never|don'?t|do not|without|avoid|instead of|stop)\b[^.!?;,]{0,24}$", re.I)
+# Contractions take either apostrophe (smart keyboards send U+2019): don't, don’t, won’t, dont.
+_NEGATION = re.compile(
+    r"\b(?:no|not|never|\w*n['\u2019]t|dont|do not|without|avoid|instead of|stop)\b[^.!?;,]{0,24}$", re.I)
 _LOOP_WAIT_S = 15.0
 
 
@@ -55,10 +59,15 @@ def _refusal() -> str | None:
 
 
 def _current_user_text(runner, session_key: str) -> str:
-    """Text of the user message that opened the running turn ('' when unknown)."""
+    """Text the sender wrote in the message that opened the running turn ('' when unknown).
+
+    The persisted override is the sender's own text whenever the gateway wrapped the API copy
+    (observed group chatter, recovery notes); the turn row is the API copy, read only without one."""
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-    row = getattr(agent, "_turn_user_row", None) or {}
-    content = row.get("content") if isinstance(row, dict) else None
+    content = getattr(agent, "_persist_user_message_override", None)
+    if content is None:
+        row = getattr(agent, "_turn_user_row", None) or {}
+        content = row.get("content") if isinstance(row, dict) else None
     if isinstance(content, list):
         content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
     return str(content or "")
@@ -67,19 +76,21 @@ def _current_user_text(runner, session_key: str) -> str:
 def user_asked_for(words: str, user_text: str) -> bool:
     """True when ``user_text`` names one of ``words`` (a regex alternation) without a negation
     right before it."""
-    for m in re.finditer(rf"(?<![\w-])(?:{words})(?![\w-])", user_text or "", re.I):
+    # A dot inside a name is part of it ("gpt-4.1" does not name "gpt-4"); a full stop is not.
+    for m in re.finditer(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", user_text or "", re.I):
         if not _NEGATION.search(user_text[max(0, m.start() - 40):m.start()]):
             return True
     return False
 
 
 def _model_words(model: str) -> str:
-    """The names in a /model argument the user would have said: the target and its parts
-    (``provider:model``, ``vendor/model``) and any ``--provider`` slug."""
+    """The names in a /model argument that say WHICH model: the target as written and its model
+    part (``provider:model``, ``vendor/model``). A provider (prefix or ``--provider`` slug) alone
+    is not consent: "sonnet on anthropic" does not name opus."""
     tokens = (model or "").split()
-    names = [tok for i, tok in enumerate(tokens) if not tok.startswith("--")
-             and (i == 0 or tokens[i - 1] != "--reasoning")]
-    parts = {p for n in names for p in [n, *re.split(r"[:/]", n)] if len(p) >= 3}
+    targets = [tok for i, tok in enumerate(tokens)
+               if not tok.startswith("--") and (i == 0 or not tokens[i - 1].startswith("--"))]
+    parts = {p for n in targets[:1] for p in (n, re.split(r"[:/]", n)[-1]) if len(p) >= 2}
     return "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True)) or r"(?!)"
 
 
