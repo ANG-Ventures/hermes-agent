@@ -152,6 +152,10 @@ def _has_orphan_tool_calls(messages: List[Dict[str, Any]]) -> bool:
 
 
 def _parent_history(parent: Any) -> Any:
+    # t_e2e44436: mid-turn, the finished-turn rows the parent's own request is built from (by identity).
+    turns = getattr(parent, "_fork_turn_prefix", None)
+    if isinstance(turns, list):
+        return turns
     history = getattr(parent, "_session_messages", None)
     return getattr(parent, "conversation_history", None) if history is None else history
 

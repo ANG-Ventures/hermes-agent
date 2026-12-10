@@ -1,0 +1,605 @@
+"""t_e2e44436: a fork cut from a MID-TURN parent takes the finished-turn rows the parent's own request is
+built from, by object identity (``agent._fork_turn_prefix``, set by ``prepare_iteration`` after repair and
+re-anchor; design note t_4566dedd section C/E).
+
+Every test drives the REAL loop (``AIAgent.run_conversation`` -> prepare -> assemble -> transport) with only
+the provider call and the tool dispatcher patched. Forks are built INSIDE the tool round, where a foreground
+``delegate_task`` or a busy-parent wake cuts its prefix.
+"""
+from __future__ import annotations
+
+import copy
+import functools
+import json
+import threading
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from agent import conversation_loop as CL
+from agent.conversation_loop import _INTERRUPT_SCAFFOLD_MARKER
+from gateway import kanban_boomerang_wake as ah
+from run_agent import AIAgent
+from tools import delegate_tool_fork as fork
+from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+from tests.tools.test_delegate_tool_fork_mode import (
+    _SEAT, _anthropic_response, _build, _child_first_request, _patches, _wire_agent,
+)
+
+_GOAL_TEXT = "Fork a child to verify the canary."
+_IN_FLIGHT_SENTENCE = "A turn is in flight in the parent and its content is not visible to you."
+
+HIST = {
+    # api_server reload shape: a delivery row and the next user row come back as two rows with uids, and
+    # the parent's repair merges them every turn (puppet 6c).
+    "merge": [
+        {"role": "user", "content": "The Kestrel canary is at 12 percent.", "message_uid": "u1"},
+        {"role": "assistant", "content": "Noted.", "message_uid": "u2"},
+        {"role": "user", "content": "[Delegation deleg_fd0433aa completed]\nrow-4 result: green.", "message_uid": "u3",
+         "display_kind": "async_delegation_complete", "display_metadata": {"delegation_id": "deleg_fd0433aa"}},
+        {"role": "user", "content": "Good. What about the Heron?", "message_uid": "u4"},
+        {"role": "assistant", "content": "Heron is fine.", "message_uid": "u5"},
+    ],
+    "ghost": [
+        {"role": "user", "content": "The Kestrel canary is at 12 percent."},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Check the Heron."},
+        {"role": "assistant", "content": _INTERRUPT_SCAFFOLD_MARKER, "display_kind": "hidden"},
+        {"role": "assistant", "content": "Heron is fine."},
+    ],
+    # Prism f865c598ce1c: a compaction carrier that already holds a merged "B", then the user sends "B" again.
+    "carrier_repeat": [
+        {"role": "user", "content": "[CONTEXT COMPACTION] handoff\n\nA\n\nB", "_compressed_summary": True,
+         "_merged_turn_prefix": "A", "_absorbed_message_uids": ["uB_old"], "message_uid": "uA"},
+        {"role": "user", "content": "B", "message_uid": "uB_new"},
+        {"role": "assistant", "content": "ok", "message_uid": "u9"},
+    ],
+    "control": [
+        {"role": "user", "content": "The Kestrel canary is at 12 percent."},
+        {"role": "assistant", "content": "Noted."},
+    ],
+}
+
+
+def _strip_cc(o):
+    if isinstance(o, dict):
+        return {k: _strip_cc(v) for k, v in o.items() if k != "cache_control"}
+    return [_strip_cc(v) for v in o] if isinstance(o, list) else o
+
+
+def _row_hash(row):
+    return json.dumps(row, sort_keys=True, default=str)
+
+
+def _tool_use(i):
+    return SimpleNamespace(
+        content=[SimpleNamespace(type="tool_use", id=f"toolu_0{i}", name="read_file", input={"path": f"/nonexistent{i}"})],
+        stop_reason="tool_use", stop_sequence=None, model="claude-fable-5-1", usage=None)
+
+
+_EMPTY = SimpleNamespace(content=[], stop_reason="end_turn", stop_sequence=None, model="claude-fable-5-1", usage=None)
+
+
+def _parent(tmp_path, case, db=True):
+    from hermes_state import SessionDB
+    session_db = SessionDB(db_path=Path(tmp_path) / f"{case}.db") if db else None
+    with ExitStack() as st:
+        _patches(st)
+        parent = AIAgent(api_key="test-key", base_url="http://127.0.0.1:18810/anthropic", provider="claude-alr",
+                         model="claude-fable-5-1", api_mode="anthropic_messages", quiet_mode=True,
+                         skip_context_files=True, skip_memory=True, session_id=f"20261209_190000_{case}",
+                         session_db=session_db)
+    _wire_agent(parent)
+    parent._cache_ttl = "1h"
+    parent.last_served_by = _SEAT
+    parent.last_served_at = time.time() - 60
+    parent._last_cache_creation_split = {"1h": 1000, "5m": 0}
+    return parent
+
+
+def _drive(parent, history, seq, *, user=_GOAL_TEXT, on_tool=None, compact_after_round=None):
+    """Run one parent turn. ``seq`` is the list of provider responses (callables). At every tool round a
+    delegate fork child and a busy-wake view are cut from the live parent. Returns a record."""
+    rec = {"sent": [], "rounds": [], "captures": [], "first_capture_hashes": None, "hash_checks": []}
+    real_prep = CL.prepare_iteration
+
+    def _check_first_capture(where):
+        first = rec["captures"][0] if rec["captures"] else None
+        if first is None or rec["first_capture_hashes"] is None:
+            return
+        now = [_row_hash(r) for r in first]
+        rec["hash_checks"].append((where, now == rec["first_capture_hashes"],
+                                   [i for i, (a, b) in enumerate(zip(now, rec["first_capture_hashes"])) if a != b]))
+
+    @functools.wraps(real_prep)
+    def prep(agent, **kw):
+        r = real_prep(agent, **kw)
+        cap = getattr(agent, "_fork_turn_prefix", None)
+        rec["captures"].append(cap)
+        if rec["first_capture_hashes"] is None and isinstance(cap, list):
+            rec["first_capture_hashes"] = [_row_hash(x) for x in cap]
+        _check_first_capture(f"prepare#{len(rec['captures'])}")
+        # identity: the capture is a new list holding the loop's own row objects, never the live list
+        if isinstance(cap, list):
+            assert cap is not r.messages
+            assert all(a is b for a, b in zip(cap, r.messages))
+        return r
+
+    def create(kwargs, **_kw):
+        rec["sent"].append(_strip_cc(copy.deepcopy(kwargs["messages"])))
+        return seq[len(rec["sent"]) - 1]()
+
+    def tool(*a, **k):
+        rnd = len(rec["rounds"]) + 1
+        snap = {"round": rnd, "after_request": len(rec["sent"]),
+                "capture_is_list": isinstance(getattr(parent, "_fork_turn_prefix", None), list),
+                "published": copy.deepcopy(parent._session_messages)}
+        _check_first_capture(f"tool#{rnd}")
+        child = _build(parent)   # the real delegate_task fork path, cut now, mid-turn
+        snap["child"] = child
+        snap["child_mode"] = child._inherit_mode
+        view = ah._busy_fork_parent(parent)
+        snap["view"] = view
+        rec["rounds"].append(snap)
+        if on_tool:
+            on_tool(parent, rnd)
+        return "no such file"
+
+    cc = parent.context_compressor
+    real_should = cc.should_compress
+
+    def should(tokens, *a, **k):
+        if compact_after_round is not None and len(rec["rounds"]) == compact_after_round and not rec.get("compacted"):
+            rec["compacted"] = True
+            return True
+        return False if compact_after_round is not None else real_should(tokens, *a, **k)
+
+    with ExitStack() as st:
+        _patches(st)
+        st.enter_context(patch.object(CL, "prepare_iteration", prep))
+        st.enter_context(patch.object(parent, "_create_request_anthropic_client", return_value=MagicMock()))
+        st.enter_context(patch.object(parent, "_anthropic_messages_create", side_effect=create))
+        st.enter_context(patch.object(parent, "_save_trajectory"))
+        st.enter_context(patch.object(parent, "_cleanup_task_resources"))
+        st.enter_context(patch("model_tools.handle_function_call", side_effect=tool))
+        if compact_after_round is not None:
+            st.enter_context(patch.object(cc, "should_compress", side_effect=should))
+            st.enter_context(patch.object(cc, "_generate_summary", lambda *a, **k: "Summarized the earlier work."))
+            st.enter_context(patch("agent.auxiliary_client.get_text_auxiliary_client",
+                                   lambda *a, **k: (object(), "test/model")))
+        rec["result"] = parent.run_conversation(user, conversation_history=copy.deepcopy(history))
+    _check_first_capture("after_turn")
+    rec["prefix_after_turn"] = getattr(parent, "_fork_turn_prefix", None)
+    return rec
+
+
+def _child_prefix(child):
+    """The child's first request rows minus the trailing frame row."""
+    cm = _strip_cc(_child_first_request(child))["messages"]
+    return cm[:-1], cm[-1]
+
+
+def _close(rec, parent):
+    for s in rec["rounds"]:
+        s["child"].close()
+    parent.close()
+
+
+SEQ_RETRY = [lambda: _tool_use(1), lambda: _EMPTY, lambda: _tool_use(2), lambda: _tool_use(3),
+             lambda: _anthropic_response("done")]
+
+
+def _bytes_equal_to_parent_request(prefix, sent):
+    a = json.dumps(prefix, sort_keys=True)
+    b = json.dumps(sent[: len(prefix)], sort_keys=True)
+    return a == b, len(a.encode()), len(b.encode())
+
+
+# ── note F: api_server merge shape, delegate fork in tool round 1 ─────────────────────────────────────────
+
+
+def test_api_server_merge_shape_delegate_fork_in_round_1_is_the_parent_request_prefix(tmp_path):
+    """revert-fails: on main the child prefix is 375 B against the parent's 344 B (survivor + absorbed row)."""
+    parent = _parent(tmp_path, "merge_r1")
+    rec = _drive(parent, HIST["merge"], [lambda: _tool_use(1), lambda: _anthropic_response("done")])
+    try:
+        rnd = rec["rounds"][0]
+        assert rnd["capture_is_list"] and rnd["child_mode"] == "fork"
+        prefix, _ = _child_prefix(rnd["child"])
+        eq, child_b, parent_b = _bytes_equal_to_parent_request(prefix, rec["sent"][0])
+        assert eq, (child_b, parent_b)
+        assert json.dumps(prefix).count("What about the Heron?") == 1
+    finally:
+        _close(rec, parent)
+
+
+# ── addition 6 + Prism 138a972aef56: rounds 2 and 3 after an empty-response retry ────────────────────────
+
+
+@pytest.mark.parametrize("case", ["merge", "control"])
+def test_forks_after_an_empty_retry_never_take_the_turn_in_flight(tmp_path, case):
+    """Tool round 1, an empty reply (retry), tool rounds 2 and 3. Every fork prefix (delegate child and busy
+    wake view) holds finished turns only: no current-turn row, no synthetic "(empty)" row, and it equals the
+    parent's own request prefix. revert-fails: round 3 on main hands over the turn in flight (the published
+    list was rebound at the end of round 2 and holds "(empty)"; the role scan cuts there)."""
+    parent = _parent(tmp_path, f"retry_{case}")
+    rec = _drive(parent, HIST[case], SEQ_RETRY)
+    try:
+        assert len(rec["rounds"]) == 3 and "(empty)" in json.dumps(rec["sent"])   # the retry really happened
+        for rnd in rec["rounds"]:
+            prefix, _ = _child_prefix(rnd["child"])
+            blob = json.dumps(prefix)
+            assert _GOAL_TEXT not in blob and "(empty)" not in blob, rnd["round"]
+            assert _bytes_equal_to_parent_request(prefix, rec["sent"][0])[0], rnd["round"]
+            view_blob = json.dumps(rnd["view"]._session_messages, default=str)
+            assert _GOAL_TEXT not in view_blob and "(empty)" not in view_blob, rnd["round"]
+    finally:
+        _close(rec, parent)
+
+
+# ── Prism f865c598ce1c: the carrier with a repeated closing text loses no row ────────────────────────────
+
+
+def test_carrier_with_a_repeated_closing_text_loses_no_row(tmp_path):
+    parent = _parent(tmp_path, "carrier")
+    rec = _drive(parent, HIST["carrier_repeat"], [lambda: _tool_use(1), lambda: _tool_use(2),
+                                                  lambda: _anthropic_response("done")])
+    try:
+        for rnd in rec["rounds"]:
+            prefix, _ = _child_prefix(rnd["child"])
+            eq, child_b, parent_b = _bytes_equal_to_parent_request(prefix, rec["sent"][0])
+            assert eq, (rnd["round"], child_b, parent_b)
+            parent_prefix = rec["sent"][0][: len(prefix)]
+            assert json.dumps(prefix).count("B") == json.dumps(parent_prefix).count("B")
+    finally:
+        _close(rec, parent)
+
+
+# ── addition 1: no later step of the turn writes into a captured row ─────────────────────────────────────
+
+
+def _steer_once(parent, rnd):
+    if rnd == 1:
+        assert parent.steer("STEER_MARKER also look at the Heron")
+
+
+@pytest.mark.parametrize("case", ["merge", "ghost", "carrier_repeat", "control"])
+def test_captured_rows_are_not_written_for_the_rest_of_the_turn(tmp_path, case):
+    """Hash every row of the FIRST capture at capture time, then at every later prepare, every tool round and
+    after the turn: tool rounds, an empty-response retry and a steer. Without a session DB nothing changes.
+    With one, the ONLY write is the flush stamping ``_db_persisted`` on a row the repair rewrote (merge
+    survivor); that key never reaches the wire (the child prefix stays byte-equal) and main's published list
+    holds the same dict, so a concurrent deepcopy sees the same RuntimeError exposure as on main."""
+    for with_db in (False, True):
+        parent = _parent(tmp_path, f"hash_{case}_{with_db}", db=with_db)
+        rec = _drive(parent, HIST[case], SEQ_RETRY, on_tool=_steer_once)
+        try:
+            assert any("STEER_MARKER" in json.dumps(s) for s in rec["sent"])   # the steer landed mid-turn
+            assert len(rec["hash_checks"]) >= 8
+            changed = [h for h in rec["hash_checks"] if not h[1]]
+            if not with_db:
+                assert changed == []
+                continue
+            first = rec["captures"][0]
+            for i, (row, before) in enumerate(zip(first, rec["first_capture_hashes"])):
+                after = {k: v for k, v in row.items() if k != "_db_persisted"}
+                assert _row_hash(after) == _row_hash({k: v for k, v in json.loads(before).items()
+                                                      if k != "_db_persisted"}), (case, i)
+            for rnd in rec["rounds"]:
+                prefix, _ = _child_prefix(rnd["child"])
+                assert _bytes_equal_to_parent_request(prefix, rec["sent"][0])[0]
+        finally:
+            _close(rec, parent)
+
+
+# ── addition 3: mid-turn compaction ──────────────────────────────────────────────────────────────────────
+
+
+def test_mid_turn_compaction_child_gets_a_finished_turn_prefix_either_side(tmp_path):
+    """Compaction after tool round 1. A fork cut before it gets the pre-compaction finished rows (= the
+    parent's pre-compaction request prefix); a fork cut after it gets the post-compaction finished rows
+    (= the parent's post-compaction request prefix). Compaction builds new rows and never writes into the
+    captured ones."""
+    hist = []
+    for i in range(12):
+        hist += [{"role": "user", "content": f"turn {i} " + "content " * 300},
+                 {"role": "assistant", "content": f"reply {i} " + "answer " * 300}]
+    parent = _parent(tmp_path, "compact")
+    parent.compression_in_place = True
+    parent.context_compressor.protect_last_n = 4
+    seq = [lambda: _tool_use(1), lambda: _tool_use(2), lambda: _tool_use(3), lambda: _anthropic_response("done")]
+    rec = _drive(parent, hist, seq, compact_after_round=1)
+    try:
+        assert rec.get("compacted") and len(rec["sent"][1]) < len(rec["sent"][0])
+        assert [h for h in rec["hash_checks"] if not h[1]] == []
+        pre, _ = _child_prefix(rec["rounds"][0]["child"])
+        assert _bytes_equal_to_parent_request(pre, rec["sent"][0])[0]
+        for rnd in rec["rounds"][1:]:
+            post, _ = _child_prefix(rnd["child"])
+            assert len(post) < len(pre)
+            assert _bytes_equal_to_parent_request(post, rec["sent"][1])[0], rnd["round"]
+            assert _GOAL_TEXT not in json.dumps(post)
+            assert post[-1]["role"] == "assistant" and not post[-1].get("tool_calls")
+            assert not fork._has_orphan_tool_calls(post)
+    finally:
+        _close(rec, parent)
+
+
+# ── addition 2: every exit clears the capture; turn N never serves turn N+1 ─────────────────────────────
+
+
+def _assert_main_path(parent):
+    assert getattr(parent, "_fork_turn_prefix", None) is None
+    assert fork._parent_history(parent) is parent._session_messages
+
+
+def test_capture_cleared_after_a_finished_turn_and_never_serves_the_next_turn(tmp_path):
+    parent = _parent(tmp_path, "next_turn")
+    rec1 = _drive(parent, HIST["control"], [lambda: _tool_use(1), lambda: _anthropic_response("FIRST_ANSWER")])
+    try:
+        _assert_main_path(parent)
+        hist2 = rec1["result"]["messages"]
+        rec2 = _drive(parent, hist2, [lambda: _tool_use(2), lambda: _anthropic_response("done")],
+                      user="And now the Heron.")
+        _assert_main_path(parent)
+        prefix, _ = _child_prefix(rec2["rounds"][0]["child"])
+        assert "FIRST_ANSWER" in json.dumps(prefix) and "And now the Heron." not in json.dumps(prefix)
+        assert _bytes_equal_to_parent_request(prefix, rec2["sent"][0])[0]
+        for s in rec2["rounds"]:
+            s["child"].close()
+    finally:
+        _close(rec1, parent)
+
+
+def test_capture_cleared_on_interrupt(tmp_path):
+    parent = _parent(tmp_path, "interrupt")
+    rec = _drive(parent, HIST["control"], [lambda: _tool_use(1), lambda: _tool_use(2),
+                                           lambda: _anthropic_response("done")],
+                 on_tool=lambda p, r: p.interrupt("stop"))
+    try:
+        assert rec["rounds"][0]["capture_is_list"]
+        assert rec["result"].get("interrupted") or not rec["result"].get("completed", True)
+        _assert_main_path(parent)
+    finally:
+        _close(rec, parent)
+
+
+def test_capture_cleared_on_truncation(tmp_path):
+    trunc = lambda: SimpleNamespace(content=[SimpleNamespace(type="text", text="partial")], stop_reason="max_tokens",
+                                    stop_sequence=None, model="claude-fable-5-1", usage=None)
+    parent = _parent(tmp_path, "trunc")
+    rec = _drive(parent, HIST["control"], [lambda: _tool_use(1)] + [trunc] * 8 + [lambda: _anthropic_response("done")])
+    try:
+        assert rec["rounds"][0]["capture_is_list"]
+        _assert_main_path(parent)
+    finally:
+        _close(rec, parent)
+
+
+def test_capture_cleared_when_the_turn_raises(tmp_path):
+    parent = _parent(tmp_path, "error")
+
+    @functools.wraps(CL.finalize_turn)
+    def _boom(agent, **kw):
+        assert isinstance(getattr(agent, "_fork_turn_prefix", None), list)   # mid-turn the capture is set
+        raise RuntimeError("boom")
+
+    with patch.object(CL, "finalize_turn", _boom):
+        with pytest.raises(RuntimeError, match="boom"):
+            _drive(parent, HIST["control"], [lambda: _tool_use(1), lambda: _anthropic_response("done")])
+    try:
+        _assert_main_path(parent)
+    finally:
+        parent.close()
+
+
+def test_session_resets_between_turns_take_mains_path(tmp_path):
+    """/new, /reset, a model switch and a resumed session all happen between turns, where the capture is
+    already None; each then rebinds ``_session_messages`` (or builds a new agent) and a fork follows it."""
+    parent = _parent(tmp_path, "reset")
+    rec = _drive(parent, HIST["control"], [lambda: _tool_use(1), lambda: _anthropic_response("done")])
+    try:
+        _assert_main_path(parent)
+        parent._session_messages = []                                   # /new, /reset (gateway, CLI)
+        _assert_main_path(parent)
+        resumed = copy.deepcopy(HIST["merge"])                          # a session resumed from the store
+        parent._session_messages = resumed
+        assert fork._parent_history(parent) is resumed
+        parent.model = "claude-fable-5-1"                               # a model switch touches no history
+        _assert_main_path(parent)
+    finally:
+        _close(rec, parent)
+
+
+def test_no_turn_anchor_leaves_the_fork_on_mains_path(tmp_path):
+    """addition 4: a None or -1 index (reanchor's "no user row") never captures; the fork reads the
+    published list, as on main."""
+    from agent.turn_iteration_prep import prepare_iteration
+    parent = _parent(tmp_path, "noanchor", db=False)
+    try:
+        rows = copy.deepcopy(HIST["control"]) + [{"role": "user", "content": "now"}]
+        for idx in (None, -1):
+            parent._fork_turn_prefix = ["stale"]
+            prepare_iteration(parent, messages=rows, api_call_count=1, user_message=None, current_turn_user_idx=idx)
+            _assert_main_path(parent)
+        prepare_iteration(parent, messages=rows, api_call_count=1, user_message=None, current_turn_user_idx=2)
+        assert parent._fork_turn_prefix == rows[:2] and parent._fork_turn_prefix is not rows
+        assert all(a is b for a, b in zip(parent._fork_turn_prefix, rows))
+    finally:
+        parent.close()
+
+
+# ── addition 5: the in-flight sentence (#816) on a wake fork; the delegate fork frame as on main ─────────
+
+
+def _frame_before(goal, parent_session_id, delegation_id):
+    from tests.tools.test_boomerang_busy_parent_fork import _frame_before as fb
+    return fb(goal, parent_session_id, delegation_id)
+
+
+def _wake_child(view):
+    token = DETACHED_FROM_PARENT_TURN.set(view)
+    try:
+        return _build(view)
+    finally:
+        DETACHED_FROM_PARENT_TURN.reset(token)
+
+
+@pytest.mark.parametrize("case", ["merge", "control"])
+def test_busy_wake_fork_is_byte_equal_and_says_the_turn_is_in_flight(tmp_path, case):
+    """A wake cut from the parent mid-turn (tool rounds 1-3, after an empty retry) is a fork whose prefix is
+    the parent's request prefix byte for byte, and whose frame carries the #816 sentence exactly once.
+    revert-fails on main: merge round 1 375 vs 344 B; round 3 takes the turn in flight."""
+    parent = _parent(tmp_path, f"wake_{case}")
+    children = []
+    rec = _drive(parent, HIST[case], SEQ_RETRY)
+    try:
+        for rnd in rec["rounds"]:
+            view = rnd["view"]
+            assert view is not None and view._fork_turn_in_flight is True and getattr(view, "_fork_turn_prefix", None) is None
+            child = _wake_child(view)
+            children.append(child)
+            assert child._inherit_mode == "fork"
+            frame, _ = fork.fork_run_inputs(child, "verify the canary")
+            assert frame.count(_IN_FLIGHT_SENTENCE) == 1
+            assert frame.replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == _frame_before(
+                "verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
+            prefix, last = _child_prefix(child)
+            assert _IN_FLIGHT_SENTENCE in json.dumps(last) and _IN_FLIGHT_SENTENCE not in json.dumps(prefix)
+            assert _bytes_equal_to_parent_request(prefix, rec["sent"][0])[0], rnd["round"]
+    finally:
+        for c in children:
+            c.close()
+        _close(rec, parent)
+
+
+def test_delegate_fork_of_a_mid_turn_parent_keeps_mains_frame(tmp_path):
+    """A foreground delegate fork is issued from the parent's own tool call. Main never set the #816
+    sentence on it (``_fork_turn_in_flight`` is only set on a wake view); this change keeps that frame."""
+    parent = _parent(tmp_path, "deleg_frame")
+    rec = _drive(parent, HIST["merge"], [lambda: _tool_use(1), lambda: _anthropic_response("done")])
+    try:
+        child = rec["rounds"][0]["child"]
+        assert child._inherit_mode == "fork" and child._fork_turn_in_flight is False
+        frame, _ = fork.fork_run_inputs(child, "verify the canary")
+        assert frame == _frame_before("verify the canary", child._fork_parent_session_id,
+                                      getattr(child, "_delegation_id", None))
+    finally:
+        _close(rec, parent)
+
+
+# ── idle parent and turn tail: main's path, byte for byte ───────────────────────────────────────────────
+
+
+def test_idle_parent_fork_is_mains(tmp_path):
+    parent = _parent(tmp_path, "idle")
+    rec = _drive(parent, HIST["merge"], [lambda: _tool_use(1), lambda: _anthropic_response("IDLE_DONE")])
+    try:
+        _assert_main_path(parent)
+        child = _build(parent)
+        try:
+            assert child._inherit_mode == "fork" and child._fork_turn_in_flight is False
+            assert child._fork_history == fork.fork_prefix_messages(parent._session_messages)
+            assert "IDLE_DONE" in json.dumps(child._fork_history, default=str)
+            frame, _ = fork.fork_run_inputs(child, "verify the canary")
+            assert frame == _frame_before("verify the canary", child._fork_parent_session_id,
+                                          getattr(child, "_delegation_id", None))
+        finally:
+            child.close()
+    finally:
+        _close(rec, parent)
+
+
+def test_turn_tail_fork_includes_the_finished_turn(tmp_path):
+    """Right after the finalizer publishes the final list (the slot is still held), a wake cut takes the
+    published list with the final answer, and the frame is main's (nothing hidden)."""
+    parent = _parent(tmp_path, "tail")
+    seen = {}
+    import agent.turn_finalizer as TF
+    real_exit = TF._log_turn_exit
+
+    def _exit(agent, *a, **k):
+        seen["capture"] = getattr(agent, "_fork_turn_prefix", None)
+        seen["view"] = ah._busy_fork_parent(agent)
+        return real_exit(agent, *a, **k)
+
+    with patch.object(TF, "_log_turn_exit", _exit):
+        rec = _drive(parent, HIST["control"], [lambda: _tool_use(1), lambda: _anthropic_response("TAIL_DONE")])
+    try:
+        assert seen["capture"] is None
+        view = seen["view"]
+        assert view._fork_turn_in_flight is False
+        assert "TAIL_DONE" in json.dumps(view._session_messages, default=str)
+        assert _GOAL_TEXT in json.dumps(view._session_messages, default=str)
+    finally:
+        _close(rec, parent)
+
+
+# ── probe_a8bd: the parent's sent, stored and published rows are main's ─────────────────────────────────
+
+_KEEP = ("role", "content", "display_kind", "finish_reason", "tool_call_id", "tool_name", "api_content",
+         "_empty_recovery_synthetic")
+
+
+def _norm(rows):
+    out = []
+    for m in rows or []:
+        r = {k: m.get(k) for k in _KEEP if m.get(k) is not None}
+        if m.get("tool_calls"):
+            r["tool_calls"] = [(tc.get("function") or {}).get("name") for tc in m["tool_calls"]]
+        out.append(r)
+    return out
+
+
+def _parent_side(tmp_path, case, shutdown_flush, capture):
+    """One merge/ghost turn (tool round, empty retry, answer) with a delegate fork cut in tool round 1 and,
+    optionally, the shutdown-style flush from another thread. ``capture=False`` drops the capture right
+    after every prepare: the fork then reads the published list exactly as main does."""
+    tag = f"{case}_{int(shutdown_flush)}_{int(capture)}"
+    parent = _parent(tmp_path, tag)
+    published = []
+    real_prep = CL.prepare_iteration
+
+    @functools.wraps(real_prep)
+    def prep(agent, **kw):
+        published.append(_norm(agent._session_messages))
+        r = real_prep(agent, **kw)
+        if not capture:
+            agent._fork_turn_prefix = None
+        published.append(_norm(agent._session_messages))
+        return r
+
+    def on_tool(p, rnd):
+        if shutdown_flush and rnd == 1:
+            def _shutdown():   # gateway/run_shutdown.py _flush_agent_transcript_at_shutdown, another thread
+                sm = p._session_messages
+                p._drop_trailing_empty_response_scaffolding(sm)
+                p._flush_messages_to_session_db(sm)
+            t = threading.Thread(target=_shutdown)
+            t.start()
+            t.join()
+
+    with patch.object(CL, "prepare_iteration", prep):
+        rec = _drive(parent, HIST[case], [lambda: _tool_use(1), lambda: _EMPTY, lambda: _anthropic_response("done")],
+                     on_tool=on_tool)
+    out = {"sent": rec["sent"], "published": published + [_norm(parent._session_messages)],
+           "stored": _norm(parent._session_db.get_messages(parent.session_id))}
+    for s in rec["rounds"]:
+        s["child"].close()
+    parent.close()
+    return out
+
+
+@pytest.mark.parametrize("case", ["merge", "ghost"])
+@pytest.mark.parametrize("shutdown_flush", [False, True])
+def test_parent_sent_stored_and_published_rows_are_mains(tmp_path, case, shutdown_flush):
+    with_capture = _parent_side(tmp_path, case, shutdown_flush, capture=True)
+    without = _parent_side(tmp_path, case, shutdown_flush, capture=False)
+    assert with_capture["sent"] == without["sent"]
+    assert with_capture["stored"] == without["stored"]
+    assert with_capture["published"] == without["published"]
+    assert len(with_capture["stored"]) >= 4
