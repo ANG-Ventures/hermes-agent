@@ -177,7 +177,12 @@ def _exact_json_guard(text: str) -> str:
     joined = "\x00".join(strings)
     masked = exact(joined)
     if masked == joined:  # one pass over every decoded string: the common case, nothing to mask
-        return out  # a raw match spanning JSON syntax stays masked: masked beats parseable (Prism 21ae4e934ebc)
+        # Every raw hit started inside an escape (``\\n`` + ``nVALUE``): no value is in the document, so the
+        # input stands (Prism 71ccd6da4c8c). A raw match spanning JSON syntax stays masked: masked beats
+        # parseable (Prism 21ae4e934ebc).
+        if len(_EXACT_MASK_OUTSIDE_ESCAPE_RE.findall(out)) == len(_EXACT_MASK_OUTSIDE_ESCAPE_RE.findall(text)):
+            return text
+        return out
     parts = masked.split("\x00")
     if len(parts) != len(strings):  # a value held a NUL: mask string by string
         parts = [exact(t) for t in strings]
@@ -193,6 +198,9 @@ def _exact_json_guard(text: str) -> str:
             out_d = {}
             for k, v in node.items():
                 mk = next(it)
+                base, n = mk, 2
+                while mk in out_d:  # a masked key never overwrites another member (Prism 4845ed485f25)
+                    mk, n = f"{base}#{n}", n + 1
                 out_d[mk] = walk(v)
             return out_d
         return node
@@ -204,13 +212,13 @@ def _exact_json_guard(text: str) -> str:
         rebuilt = _json_dumps_literals(red, ensure_ascii=False, **_json_layout(doc, body))
     except (TypeError, ValueError, RecursionError):
         return out
-    # Backstop: a raw match outside the escapes (one spanning JSON syntax) is back in the rebuild, so the raw
-    # result stands: masked beats parseable. A match that starts inside an escape (``\\n`` + ``nVALUE``) is
-    # not a value in the document and does not count.
+    # Backstop: a raw match outside the escapes (one spanning JSON syntax) is back in the rebuild, so it is
+    # masked there too, on top of the decoded masks: masked beats parseable (Prism adce58a14334). A match
+    # that starts inside an escape (``\\n`` + ``nVALUE``) is not a value in the document and does not count.
     again = exact(rebuilt)
     if again != rebuilt and len(_EXACT_MASK_OUTSIDE_ESCAPE_RE.findall(again)) != len(
             _EXACT_MASK_OUTSIDE_ESCAPE_RE.findall(rebuilt)):
-        return out
+        rebuilt = again
     return text[:len(text) - len(text.lstrip())] + rebuilt + text[len(text.rstrip()):]
 
 

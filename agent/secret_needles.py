@@ -4,8 +4,8 @@ A port of hermes-home's ``scripts/lib/secret_classes.py`` (field classes) and ``
 ``scripts/secret-leak-sweep.py``, so the live mask and the weekly sweep look for the same tokens. It lives
 here, in installed code, because loading the sweep script by path ran Python from a path an agent can
 write (Prism 7f16f503bbc6). The only thing read from the fleet root is data: the class table
-``<root>/config/secret-classes.json``. An unreadable table classes every field never-print (fail closed),
-as secret_classes.load does. Keep this file and those two in step; nothing here logs a value.
+``<root>/config/secret-classes.json``. A missing, unreadable or malformed table classes every field a
+password (fail closed). Keep this file and those two in step; nothing here logs a value.
 """
 
 from __future__ import annotations
@@ -34,13 +34,39 @@ NOISE = re.compile("|".join((
 RECORD = re.compile(r"[0-9a-f]{64}\.json")  # op-cached-read's record name (sha256 of the ref)
 
 
+# A missing, unreadable or malformed table: every field is a password (fail closed). An empty table would
+# class every field ``unknown``, which the mask leaves out (Prism 9872f6754eda, b0ab121ac398).
+FAIL_CLOSED = {"unknown_class": "password"}
+_NAME_LISTS = ("otp_names", "printable_names", "sweep_ignore_names")
+
+
+def _valid(cfg) -> bool:
+    """True when every member the classifier reads has the shape it expects."""
+    if not isinstance(cfg, dict):
+        return False
+    np = cfg.get("never_print_names")
+    if np is not None and not (isinstance(np, dict) and all(isinstance(k, str) and isinstance(v, str)
+                                                           for k, v in np.items())):
+        return False
+    for name in _NAME_LISTS:
+        v = cfg.get(name)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+            return False
+    lp = cfg.get("label_patterns")
+    if lp is not None and not (isinstance(lp, list) and all(
+            isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, str) for x in r) for r in lp)):
+        return False
+    uc = cfg.get("unknown_class")
+    return uc is None or isinstance(uc, str)
+
+
 def load_classes(root: Path) -> dict:
-    """The class table under the fleet root; ``{}`` when unreadable (every field never-print)."""
+    """The class table under the fleet root; ``FAIL_CLOSED`` when missing, unreadable or malformed."""
     try:
-        cfg = json.loads((Path(root) / "config" / "secret-classes.json").read_text(encoding="utf-8"))
+        cfg = json.loads((Path(root) / "config" / "secret-classes.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return {}
-    return cfg if isinstance(cfg, dict) else {}
+        return dict(FAIL_CLOSED)
+    return cfg if _valid(cfg) else dict(FAIL_CLOSED)
 
 
 def _words(name: str) -> str:
@@ -107,7 +133,7 @@ def build_needles(cache_dir: Path, cfg: dict) -> tuple:
         if not RECORD.fullmatch(p.name):
             continue
         try:
-            rec = json.loads(p.read_text(encoding="utf-8"))
+            rec = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             bad += 1
             continue
@@ -129,5 +155,6 @@ def build_needles(cache_dir: Path, cfg: dict) -> tuple:
                 continue
             if cls == "notes" and not _notes_needle(tok, val):
                 continue
-            secret.setdefault(tok, cls)
+            if tok not in secret or (cls in PAGED and secret[tok] not in PAGED):
+                secret[tok] = cls  # a paged class wins over one the mask leaves out (Prism 687883c02f85)
     return {t: c for t, c in secret.items() if t not in printable}, bad

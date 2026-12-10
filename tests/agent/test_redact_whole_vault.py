@@ -34,7 +34,7 @@ def fleet(tmp_path, monkeypatch):
     (root / "secrets" / "op-cache").mkdir(parents=True)
     (root / "config").mkdir()
     (root / "state").mkdir()
-    (root / "config" / "secret-classes.json").write_text(json.dumps(_CLASSES))
+    (root / "config" / "secret-classes.json").write_text(json.dumps(_CLASSES), encoding="utf-8")
     (root / "profiles" / "worker").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "worker"))
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
@@ -53,7 +53,7 @@ def _record(root, value, field="password", cache_dir=None, reload=True):
     line formatted on another thread may already have loaded this (then empty) cache."""
     _N[0] += 1
     p = (cache_dir or root / "secrets" / "op-cache") / f"{_N[0]:064x}.json"
-    p.write_text(json.dumps({"ref": f"op://v/item/{field}", "value": value, "fetched_at": time.time()}))
+    p.write_text(json.dumps({"ref": f"op://v/item/{field}", "value": value, "fetched_at": time.time()}), encoding="utf-8")
     os.chmod(p, 0o600)
     if reload:
         with _ss()._LOCK:
@@ -89,14 +89,34 @@ def test_longest_value_wins_over_its_prefix(fleet):
 
 def test_guard_off_switch_turns_it_off(fleet):
     _record(fleet, PW)
-    (fleet / "state" / "secret-guard-off").write_text("")
+    (fleet / "state" / "secret-guard-off").write_text("", encoding="utf-8")
     assert PW in redact_registered_vault_values(f"pw {PW}")
 
 
-def test_no_class_table_masks_nothing_and_does_not_raise(fleet):
-    _record(fleet, PW)
+def test_no_class_table_fails_closed(fleet):
+    """Prism 9872f6754eda: with no class table every field is a password, so the value is masked."""
+    _record(fleet, PW, field="server")
     (fleet / "config" / "secret-classes.json").unlink()
-    assert PW in redact_registered_vault_values(f"pw {PW}")  # every field is unknown, and unknown is not paged
+    assert PW not in redact_registered_vault_values(f"pw {PW}")
+
+
+def test_malformed_class_rule_fails_closed(fleet):
+    """Prism b0ab121ac398: a rule of the wrong shape must not drop the password needles with it."""
+    (fleet / "config" / "secret-classes.json").write_text(
+        json.dumps({"never_print_names": {"password": "password"}, "label_patterns": None,
+                    "printable_names": "username"}), encoding="utf-8")
+    _record(fleet, PW)
+    _record(fleet, PW2, field="server")
+    out = redact_registered_vault_values(f"{PW} {PW2}")
+    assert PW not in out and PW2 not in out
+
+
+def test_paged_class_wins_over_unknown_for_one_token(fleet):
+    """Prism 687883c02f85: an unclassed record that sorts first must not hide the password record."""
+    _N[0] = 0  # the unclassed record gets the smaller file name, so it is read first
+    _record(fleet, PW, field="server")
+    _record(fleet, PW)
+    assert PW not in redact_registered_vault_values(f"pw {PW}")
 
 
 def test_no_code_is_loaded_from_the_fleet_root(fleet):
@@ -105,7 +125,7 @@ def test_no_code_is_loaded_from_the_fleet_root(fleet):
     (fleet / "scripts").mkdir()
     (fleet / "scripts" / "secret-leak-sweep.py").write_text(
         f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\nPAGED = ()\n"
-        "def build_needles(cache_dir, cfg=None):\n    return {}, 0\n")
+        "def build_needles(cache_dir, cfg=None):\n    return {}, 0\n", encoding="utf-8")
     _record(fleet, PW)
     assert PW not in redact_registered_vault_values(f"pw {PW}")
     assert not marker.exists()
@@ -257,3 +277,61 @@ def test_vision_analysis_text_is_masked(fleet):
 
     out = asyncio.run(vision_tools._run_analysis("image", "x.png", "what is shown", None, stage))
     assert PW not in out and json.loads(out)["success"] is True
+
+
+def test_json_only_hit_inside_an_escape_returns_the_input(fleet):
+    """Prism 71ccd6da4c8c: a raw hit that starts inside an escape is no value; the document stays valid."""
+    _record(fleet, "nTESTONLYreg0006")  # made up
+    doc = '{"text":"a\\nTESTONLYreg0006 b"}'
+    assert redact_registered_vault_values(doc) == doc
+
+
+def test_json_decoded_mask_kept_when_a_raw_match_spans_syntax(fleet):
+    """Prism adce58a14334: a match spanning JSON syntax must not undo an escaped value's mask."""
+    from agent.redact import register_vault_redaction_value, clear_vault_redaction_values
+    register_vault_redaction_value('TESTONLYend"')  # made up
+    register_vault_redaction_value("TESTONLYother")  # made up
+    try:
+        out = redact_registered_vault_values('["TESTONLYend","\\u0054ESTONLYother"]')
+        assert "ESTONLYother" not in out and "TESTONLYend" not in out
+    finally:
+        clear_vault_redaction_values()
+
+
+def test_masked_key_never_overwrites_another_member(fleet):
+    """Prism 4845ed485f25: a key that masks to an existing key keeps both values."""
+    from agent.redact import register_vault_redaction_value, clear_vault_redaction_values
+    register_vault_redaction_value("TESTONLYkey")  # made up
+    try:
+        out = json.loads(redact_registered_vault_values('{"«redacted-vault-secret»":1,"\\u0054ESTONLYkey":2}'))
+        assert sorted(out.values()) == [1, 2] and "TESTONLYkey" not in json.dumps(out)
+    finally:
+        clear_vault_redaction_values()
+
+
+def test_routed_entry_keeps_forms_the_launch_entry_learned(fleet, monkeypatch, tmp_path):
+    """Prism c467fd71ed9b: a record removed after launch warmup stays masked in a routed scope too."""
+    from agent import secret_scope
+    p = _record(fleet, PW)
+    assert PW not in redact_registered_vault_values(f"pw {PW}")  # launch scope learns it
+    p.unlink()
+    routed = tmp_path / "routed-cache"
+    routed.mkdir()
+    monkeypatch.setattr(secret_scope, "current_secret_scope", lambda: {"OP_CACHE_DIR": str(routed)})
+    assert PW not in redact_registered_vault_values(f"pw {PW}")
+
+
+def test_multimodal_envelope_is_masked_for_tool_complete(fleet):
+    """Prism 7503132b3ef7: the browser envelope's text part and summary are masked; image data is not."""
+    from types import SimpleNamespace
+    from agent import tool_executor
+    _record(fleet, PW)
+    img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    env = {"_multimodal": True, "content": [{"type": "text", "text": f"stdout {PW}"}, img],
+           "text_summary": f"stdout {PW}"}
+    seen = []
+    agent = SimpleNamespace(tool_complete_callback=lambda *a: seen.append(a), tool_progress_callback=None)
+    ref = SimpleNamespace(name="browser_exec", args={}, call_id="c1")
+    tool_executor._emit_tool_complete_and_risk(agent, ref, env, None, False)
+    got = seen[0][-1]
+    assert PW not in json.dumps(got) and got["content"][1] is img and PW in env["text_summary"]

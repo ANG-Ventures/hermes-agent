@@ -550,6 +550,7 @@ def clear_served_values() -> None:
         _LOGGED.clear()
         _SWITCH_CACHE.clear()
         _VAULT.clear()
+        _VAULT_DIR_FORMS.clear()
 
 
 # ── Whole-vault exact-value mask (t_68a28e58) ────────────────────────────────────────────────────────
@@ -574,13 +575,19 @@ _VAULT_REFRESH_S = 300.0
 _VAULT_MAX_FORMS = 16384
 # (cache dirs) -> {"forms": frozenset, "rx": compiled | None, "max_len": int, "at": monotonic, "busy": bool}
 _VAULT: dict = {}
+# op-cache dir -> frozenset of every form ever loaded from it: an entry that first reads a dir after another
+# entry did still masks a value whose record was removed in between (Prism c467fd71ed9b).
+_VAULT_DIR_FORMS: dict = {}
 
 
-def _vault_needles(root: Path, dirs: tuple) -> list:
-    """Every needle of a paged class, from each op-cache directory in ``dirs``. The needle policy is
-    installed code (agent.secret_needles); only the class table is read from the fleet root, as data."""
+def _vault_needles(root: Path, dirs: tuple) -> dict:
+    """{op-cache dir: [needle, ...]} of every needle of a paged class, for each directory in ``dirs`` that
+    could be scanned. The needle policy is installed code (agent.secret_needles); only the class table is
+    read from the fleet root, as data."""
     from agent import secret_needles as sn
     cfg = sn.load_classes(root)
+    if cfg == sn.FAIL_CLOSED:  # counted, not logged: a pool host has no class table and no cache
+        WARNINGS["vault_classes_fail_closed"] = WARNINGS.get("vault_classes_fail_closed", 0) + 1
     out: dict = {}
     for d in dirs:
         try:
@@ -592,10 +599,8 @@ def _vault_needles(root: Path, dirs: tuple) -> list:
             continue
         if bad:
             _count("vault_record_unreadable", bad)
-        for tok, cls in needles.items():
-            if cls in sn.PAGED and isinstance(tok, str) and len(tok) >= _VAULT_MIN_LEN:
-                out[tok] = None
-    return list(out)
+        out[d] = [tok for tok, cls in needles.items() if cls in sn.PAGED]
+    return out
 
 
 def _trie_regex(forms):
@@ -631,12 +636,12 @@ def _vault_reload(key, root: Path) -> None:
     prev = getattr(_LOCAL, "vault_busy", False)
     _LOCAL.vault_busy = True
     try:
-        forms: dict = {}
-        for tok in _vault_needles(root, key):
-            for form in _forms(tok, tokens=False):
-                if len(form) >= _VAULT_MIN_LEN:
-                    forms[form] = None
+        scanned = {d: {f for tok in toks for f in _forms(tok, tokens=False) if len(f) >= _VAULT_MIN_LEN}
+                   for d, toks in _vault_needles(root, key).items()}
         with _LOCK:
+            for d, forms in scanned.items():  # grow-only per directory, shared by every entry that reads it
+                _VAULT_DIR_FORMS[d] = _VAULT_DIR_FORMS.get(d, frozenset()) | forms
+            forms = {f: None for d in key for f in _VAULT_DIR_FORMS.get(d, ())}
             entry = _VAULT.get(key) or {}
             old = entry.get("forms") or frozenset()
         merged = set(old) | set(forms)

@@ -606,6 +606,11 @@ def mask_cards_for_tool(name: str, content):
     calls the redactor itself (vision_analyze, web_extract, delegate_task's summary, any plugin) is
     covered too (t_68a28e58). Those values are masked in read_file output already."""
     from agent.redact import redact_registered_vault_values
+    if _is_multimodal_tool_result(content):  # the envelope: its text parts and summary; image data untouched
+        out = {**content, "content": mask_cards_for_tool(name, content["content"])}
+        if isinstance(content.get("text_summary"), str):
+            out["text_summary"] = mask_cards_for_tool(name, content["text_summary"])
+        return out if out != content else content  # (Prism 7503132b3ef7)
     if isinstance(content, str):
         content = redact_registered_vault_values(content)
     elif isinstance(content, list):  # a list of parts: each text part, as the card mask walks it

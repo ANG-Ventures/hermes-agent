@@ -1268,6 +1268,8 @@ def _commit_tool_result(
         persisted_result = _persist_multimodal_text_parts(
             persisted_result, function_name, tool_call_id, get_active_env(effective_task_id), budget,
         )
+        # The text parts are masked above; the summary (the stored projection) gets the same masks.
+        persisted_result = mask_cards_for_tool(function_name, persisted_result)
     else:
         # t_90c8b36c: mask before an oversized result spills to disk, or read_file of the spill
         # (exempt from the mask) would bring the full card number back into the transcript.
