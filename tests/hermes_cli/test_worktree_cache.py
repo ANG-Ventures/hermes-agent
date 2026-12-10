@@ -1113,3 +1113,15 @@ def test_learned_marker_replaces_a_symlink_never_writes_through_it(env, cow):
     wc.refresh(SLUG, url=URL, learned=True)
     assert target.read_text() == "keep me\n"
     assert not (rdir / wc.LEARNED_MARKER).is_symlink() and wc.is_learned(rdir)
+
+
+def test_learned_marker_never_deletes_a_file_it_did_not_create(env, cow):
+    """A file already sitting at an old fixed staging name is left alone and the marker still lands
+    (Prism 1a7762d3eba8, round 2)."""
+    built(env)
+    rdir = wc.repo_dir(SLUG)
+    squatter = rdir / f".{wc.LEARNED_MARKER}.{os.getpid()}.tmp"
+    squatter.write_text("keep me\n")
+    wc.refresh(SLUG, url=URL, learned=True)
+    assert squatter.read_text() == "keep me\n"
+    assert wc.is_learned(rdir)

@@ -627,16 +627,20 @@ def is_learned(rdir: Path) -> bool:
 
 def _mark_learned(rdir: Path) -> None:
     """Publish the marker by a same-directory rename, which replaces a ``learned`` symlink itself
-    instead of writing through it into its target."""
-    tmp = rdir / f".{LEARNED_MARKER}.{os.getpid()}.tmp"
+    instead of writing through it into its target. The staging file is uniquely created
+    (mkstemp, O_EXCL), so only a path this call made is ever cleaned up."""
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(prefix=f".{LEARNED_MARKER}.", suffix=".tmp", dir=rdir)
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(f"{time.time():.0f}\n")
+        os.chmod(tmp, 0o644)
         os.replace(tmp, rdir / LEARNED_MARKER)
-    finally:
+    except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
+        raise
 
 
 def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRESH_LOCK_TIMEOUT_S,
