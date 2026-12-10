@@ -2510,6 +2510,9 @@ def run_conversation(
                 turn_author=turn_author,
                 title_user_message=title_user_message,
             )
+        except BaseException:
+            agent._turn_user_row = None   # t_b83a6cf7: a raised turn leaves no anchor behind
+            raise
         finally:
             # Exit paths that skip finalize_turn (which drains and closes) still close steering
             # (t_2b16f0e6). No drain here: anything already buffered keeps main's behaviour.
@@ -2520,7 +2523,10 @@ def run_conversation(
             # turn end at the latest (chain exhausted, terminal error, interrupt).
             from agent.fallback_cause import flush_banner
             flush_banner(agent)
-    result = export_current_turn_boundary(agent, result, user_message)
+    try:   # t_b83a6cf7: this turn's export is the anchor's last reader; it never outlives the turn
+        result = export_current_turn_boundary(agent, result, user_message)
+    finally:
+        agent._turn_user_row = None
     _close_durable_failed_turn(agent, result)
     return result
 

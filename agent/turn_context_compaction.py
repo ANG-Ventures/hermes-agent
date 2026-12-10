@@ -124,7 +124,8 @@ def _reanchor(agent: Any, messages: List[Any], user_message: Any) -> int:
     api_content stamp, injection site and persist-override row hit the same dict."""
     from agent.turn_context import reanchor_current_turn_user_idx
 
-    idx = reanchor_current_turn_user_idx(messages, user_message)
+    idx = reanchor_current_turn_user_idx(
+        messages, user_message, getattr(agent, "_turn_user_row", None), getattr(agent, "session_id", None))
     agent._persist_user_message_idx = idx
     return idx
 
