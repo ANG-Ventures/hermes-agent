@@ -73,8 +73,10 @@ def main(argv=None):
     cfg = json.loads(git(a.root, "show", "%s:%s" % (a.head, COUNT_FILE)))
     if not a.base and (os.environ.get("GITHUB_EVENT_NAME") == "pull_request" or os.environ.get("LINT_SCOPE") == "pr"):
         sys.path.insert(0, str(Path(a.root) / "scripts/lib"))
-        import lint_scope  # the PR base, as every scoped lint reads it; none -> rc 2, never a pass
-        a.base = os.environ.get("LINT_SCOPE_BASE") or lint_scope.pr_base(a.root) or sys.exit("limit-reason: a pull_request run with no PR base: could not grade")
+        import lint_scope  # the PR base, as every scoped lint reads it; none -> rc 2 (cannot scan), never a pass
+        a.base = os.environ.get("LINT_SCOPE_BASE") or lint_scope.pr_base(a.root)
+        if not a.base:
+            return print("limit-reason: a pull_request run with no PR base: cannot scan", file=sys.stderr) or 2
         lint_scope.ensure_commit(a.root, a.base)
     skip = {p for p, why in cfg.get("skip", {}).items() if why_ok(why)}   # a generated table: one stated formula sets every number
     unmarked = lambda rev: [r for r in rows(a.root, rev, cfg["scope"], skip) if not r[4]]
@@ -108,7 +110,9 @@ def main(argv=None):
         slip = unaccounted(head if ref is None else ref, unmarked(at)) if at else []
         print("limit-reason: notice: %d unmarked > stored %d: mark the rows below, merged with no reason since %s (the count stays %d), "
               "or write \"count\": %d with a new count_reason" % (len(head), n, at[:10] or "?", n, len(head)))
-        print("".join("  %s:%d: %s = %s; %s\n" % (p, ln, k, v, fmt(p, k)) for p, ln, k, v, _ in slip), end="")
+        show = 20   # limit-reason: one screen of a CI log; past it the rest is a count, the head of the list is enough to start marking
+        print("".join("  %s:%d: %s = %s; %s\n" % (p, ln, k, v, fmt(p, k)) for p, ln, k, v, _ in slip[:show]), end="")
+        print("  and %d more\n" % (len(slip) - show) if len(slip) > show else "", end="")
     print("\n".join(bad + ["limit-reason: %d unmarked (stored %d): %s" % (len(head), n, "FAIL" if bad else "ok")]))
     return 1 if bad else 0
 

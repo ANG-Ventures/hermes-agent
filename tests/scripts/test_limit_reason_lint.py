@@ -7,8 +7,11 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 # the same bytes ship in hermes-home (scripts/tests/) and hermes-agent (tests/scripts/): find the repo root upward
@@ -49,13 +52,13 @@ class Repo:
         self.git("commit", "-q", "--allow-empty", "-m", "c")
         return self.git("rev-parse", "HEAD")
 
-    def lint(self, base):
+    def lint(self, base, env=None):
         out = io.StringIO()
         old = dict(os.environ)
         os.environ.clear()
-        os.environ.update(ENV)
+        os.environ.update(ENV, **(env or {}))
         try:
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 rc = lrl.main(["--root", str(self.root)] + (["--base", base] if base else []))
         finally:
             os.environ.clear()
@@ -172,6 +175,20 @@ class LimitReasonLint(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("no PR base (a main train or a run by hand): nothing graded", out)
         self.assertIn("2 unmarked > stored 1", out)
+
+    def test_a_pull_request_run_with_no_base_cannot_scan_rc_2(self):
+        fake = types.SimpleNamespace(pr_base=lambda root: "", ensure_commit=lambda root, sha: None)
+        with unittest.mock.patch.dict(sys.modules, {"lint_scope": fake}):
+            rc, out = self.r.lint("", env={"GITHUB_EVENT_NAME": "pull_request"})
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no PR base: cannot scan", out)
+
+    def test_the_slip_notice_names_at_most_20_rows(self):
+        slip = self.r.commit({"scripts/s.py": "".join("SLOT_%d = 6\n" % i for i in range(25))})
+        rc, out = self.r.lint(slip)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("; add `# limit-reason:"), 20, out)
+        self.assertIn("  and 5 more", out)
 
     def test_tests_zero_values_and_non_limit_names_are_not_rows(self):
         self.r.commit({"scripts/tests/test_x.py": "MAX_X = 3\n", "scripts/d.py": "MAX_SEEN = 0\nretries = 3\nmaxsplit = 1\n"})
