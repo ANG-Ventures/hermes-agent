@@ -39,7 +39,9 @@ from hermes_cli.observability.shared_metrics_efficiency import record_cache_brea
 from agent.turn_retry_state import TurnRetryState
 # Phase helpers of the turn loop, bound at import so a source-tree swap cannot load a
 # skewed phase mid-turn.
-from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call
+from agent.turn_api_call import (
+    handle_api_interrupt, nous_rate_limit_guard, perform_api_call, refusal_breaker_guard,
+)
 from agent.turn_api_error import handle_api_error
 from agent.turn_api_request import build_api_request
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, failed_turn_notice, site_copy
@@ -1491,6 +1493,7 @@ class _LoopState:
     # Routes a rebuilt-for-fallback restart already moved to this turn: a new route gets a
     # fresh ``restart_count`` allowance (t_5e3d611f), a repeat keeps counting.
     restart_routes: set = field(default_factory=set)
+    refusal_breaker_pass: bool = False  # let through at half-open: the rest of the turn goes up
     _outer_error_count: int = 0  # outer-loop exceptions this turn (#92450), see _MAX_OUTER_LOOP_ERRORS
     truncated_tool_call_retries: int = 0
     truncated_response_parts: List[tuple[str, bool]] = field(default_factory=list)
@@ -2227,6 +2230,7 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+    from agent import refusal_breaker as _refusal_breaker
     from agent import route_identity as _route
     while s.retry_count < s.max_retries:
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
@@ -2234,6 +2238,9 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             return _ng.result
         if _ng.action == "break":
             return None
+        _rb = _run_phase(refusal_breaker_guard, agent, s)
+        if _rb.action == "return":
+            return _rb.result
         # Route note: computed per rung against the route about to be tried; it rides this
         # request only and is committed (transcript, then Known) only when the rung succeeds.
         _route_call = _route.prepare_call(agent, s)
@@ -2244,6 +2251,10 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             if _run_phase(perform_api_call, agent, s).action == "break":
                 return None
             _rc = _run_phase(check_api_response, agent, s)
+            if _route.call_succeeded(s, _rc.action):  # a validated answer from this route only
+                _refusal_breaker.note_upstream_answer(
+                    getattr(agent, "session_id", None), getattr(agent, "provider", None),
+                    getattr(agent, "model", None))
             if _route_call is not None and _route.call_succeeded(s, _rc.action):
                 _route_call = _route.commit_call_safely(agent, s, _route_call)
             if _rc.action == "return":
