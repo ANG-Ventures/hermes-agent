@@ -146,7 +146,7 @@ def preview_line(conn, task_id: str) -> Optional[str]:
         # Fleet pause hold first, as the dispatcher does (t_133d6efd), plan or no plan: a held card is never handed
         # to a route entry, and the line says it is held instead of naming a host it will not run on.
         pause_cache: dict = {}
-        held = kph.held_routes([row], pause_cache)
+        held = kph.held_routes([row], pause_cache, conn)
         if task_id in held:
             return f"will wait ({held[task_id][1]}), decided by: fleet pause hold"
         cfg = _pool_config()

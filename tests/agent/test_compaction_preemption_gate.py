@@ -35,6 +35,7 @@ from agent.context_engine import (
 class _Cfg:
     def __init__(self, ratio=0.0):
         self.maintenance_min_pressure_ratio = ratio
+        self.maintenance_max_cache_hit_ratio = 0.0  # LCMConfig default; the gate reads it directly
 
 
 class _Mixin:

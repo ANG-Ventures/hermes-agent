@@ -175,6 +175,9 @@ def recover_empty_response(
         # sends the text plus the abnormal-turn explanation.
         agent._response_was_previewed = False
         return _verdict("break")
+    # t_855481e7: an empty first reply of a fork child is not served; its retry and fallback keep the pin and guard.
+    from agent.fork_ext.relay_headers import rearm_first_request
+    rearm_first_request(agent)
 
     # Prior turn had real content + ONLY housekeeping tools: model is done, reuse it.
     # With substantive tools it was mid-task narration and the empty reply is a choke;

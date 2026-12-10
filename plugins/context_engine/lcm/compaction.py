@@ -138,7 +138,7 @@ class CompactionMixin:
         has completed yet) means no evidence to defer on, so the compaction
         proceeds exactly as it did before this gate existed.
         """
-        warm_ratio = getattr(self._config, "maintenance_max_cache_hit_ratio", 0.0) or 0.0
+        warm_ratio = self._config.maintenance_max_cache_hit_ratio or 0.0
         if warm_ratio <= 0.0:
             return True
         if self.threshold_tokens > 0 and observed_tokens >= self.threshold_tokens:

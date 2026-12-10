@@ -262,6 +262,14 @@ def _install_session_record_factory() -> None:
         record = current_factory(*args, **kwargs)
         sid = getattr(_session_context, "session_id", None)
         record.session_tag = f" [{sid}]" if sid else ""  # type: ignore[attr-defined]
+        # t_6561e4ed: while some session holds op-cached-read values, stamp the emitting session so the
+        # formatter on the listener thread can mask them. Otherwise one dict lookup and a falsy check.
+        served = sys.modules.get("agent.secret_served")
+        if served is not None and served._SID_INDEX:
+            try:
+                record.hermes_session_ids = served.log_session_ids()  # type: ignore[attr-defined]
+            except Exception:
+                pass
         # QueueListener formats on its own thread, after the profile-scoped
         # ContextVar is gone; keep the resolved home on the record so a
         # multiplex desktop ticker can route to the job owner's files (#97489).

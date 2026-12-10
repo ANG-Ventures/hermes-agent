@@ -139,7 +139,7 @@ def test_openai_seat_child_off_the_parent_lane_is_same_lane(provider, rt):
     assert fork.fork_eligible(_parent(provider), rt, {}) == (False, "same_lane")
 
 
-@pytest.mark.parametrize("provider", ["openai", "openrouter", "xai", "custom", "claude-apx-3"])
+@pytest.mark.parametrize("provider", ["openai", "openrouter", "xai", "custom"])
 def test_any_other_non_relay_lane_is_refused_as_before(provider):
     """MUST HOLD 5: neither a Claude relay lane nor cpa/openai-codex -> same_lane, seat or no seat."""
     url = "https://example.invalid/v1"

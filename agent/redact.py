@@ -17,7 +17,7 @@ from urllib.parse import unquote_plus
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
-from agent.secret_served import redact_served_values, served_max_len  # t_14d686fc: loaded once, never mid-turn
+from agent.secret_served import redact_served_in_log, redact_served_values, served_max_len  # t_14d686fc: loaded once, never mid-turn
 
 logger = logging.getLogger(__name__)
 
@@ -2192,4 +2192,9 @@ class RedactingFormatter(logging.Formatter):
     """Log formatter that redacts secrets from all log messages."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return redact_sensitive_text(super().format(record))
+        text = super().format(record)
+        # t_6561e4ed: the listener thread has no session context; the record factory stamped the ids.
+        ids = getattr(record, "hermes_session_ids", None)
+        if ids:
+            text = redact_served_in_log(text, ids, getattr(record, "hermes_home", "") or "")
+        return redact_sensitive_text(text)

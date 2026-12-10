@@ -71,7 +71,7 @@ def test_a_fleet_pause_hold_says_the_card_waits_not_a_host(kanban_home, pool, mo
     from hermes_cli import kanban_pause_hold as kph
     seen = {}
 
-    def held(rows, cache):
+    def held(rows, cache, conn=None):
         seen["ids"] = [r["id"] for r in rows]
         return {r["id"]: ("wait", "fleet_pause:ace-ai") for r in rows}
 

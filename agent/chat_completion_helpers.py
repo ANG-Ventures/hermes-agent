@@ -487,10 +487,16 @@ def _emit_api_call_record(
             agent._blackbox_prefix_reset = None
         from plugins.blackbox import record_api_call
 
+        ts = time.time()
+        # Before the recording, so a recording failure cannot change which call the floor measures
+        # (t_81c46ea5, Prism 9694c1b35811). observe_call never raises.
+        from plugins.blackbox.fork_floor import observe_call
+        observe_call(agent, ts=ts, provider=provider, seat=sub_key, model=model, usage=usage,
+                     api_mode=route["api_mode"])
         record_api_call(
             turn_id=turn_id,
             seq=seq,
-            ts=time.time(),
+            ts=ts,
             provider=provider,
             model=model,
             usage=usage,
@@ -1533,7 +1539,8 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         # callback for pooled providers, where the wire stamp is the contract.
         # The callback is call-scoped: swapping one onto the shared agent races
         # interrupt-abandoned workers and can transpose two calls' headers.
-        if str(getattr(agent, "provider", "") or "").strip().lower() in _POOLED_PROVIDERS:
+        _prov = str(getattr(agent, "provider", "") or "").strip().lower()
+        if _prov in _POOLED_PROVIDERS or _prov == "claude-elr":   # elr: the fork seat (t_ffb9bf3e)
             message = agent._anthropic_messages_create(
                 api_kwargs, client=request_client, on_response=_capture_with_pool_headers,
             )
@@ -2279,7 +2286,7 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
     # reset-weighted router can pin this conversation to one sub for the prompt
     # cache. Merges into any existing extra_headers (e.g. anthropic-beta).
     _aff = _pool_affinity_headers(agent)
-    _aff.update(consume_first_request_headers(agent))  # fork seat pin, first request only
+    _aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call
     if _aff:
         _eh = dict(anthropic_kwargs.get("extra_headers") or {})
         _eh.update(_aff)
@@ -2441,6 +2448,7 @@ def _merge_pool_affinity_headers(agent, api_kwargs):
     provider-gated to the a-family pool names, so it is a no-op for every other
     chat_completions route; already-set headers win."""
     aff = _pool_affinity_headers(agent)
+    aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call (t_855481e7)
     if aff and isinstance(api_kwargs, dict):
         api_kwargs["extra_headers"] = {**aff, **dict(api_kwargs.get("extra_headers") or {})}
     return api_kwargs
@@ -3897,6 +3905,9 @@ def try_activate_fallback(
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _provider_reset_delay, switch_deferred_by_reset,
     )
+    # t_855481e7: a fork child whose first call is unserved never falls over with the fork prefix.
+    from tools.delegate_tool_fork import raise_if_fork_unserved
+    raise_if_fork_unserved(agent, reason)
 
     _resuming = getattr(agent, "_sticky_resume_in_progress", False) is True
     if not _resuming:

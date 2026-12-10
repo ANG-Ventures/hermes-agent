@@ -293,8 +293,30 @@ def start_deferred_title_upgrade(agent: Any) -> None:
     start_title_upgrade(upgrade)
 
 
-def reanchor_current_turn_user_idx(messages: List[Any], user_message: Any) -> int:
+def turn_user_row_idx(messages: List[Any], anchor: Any) -> int:
+    """t_b83a6cf7: this turn's user row by identity: the row that IS *anchor* (the dict staged at turn start),
+    carries its uid (a compaction copy), or absorbed it (a merge survivor); -1 when none does.
+    The FIRST such row: a compaction restatement of the turn is always appended after the row it restates."""
+    from agent.message_metadata import ABSORBED_MESSAGE_UIDS, message_uid_or_none, uid_list
+
+    if not isinstance(anchor, dict):
+        return -1
+    uid = message_uid_or_none(anchor)
+    for i in range(len(messages)):
+        msg = messages[i]
+        if msg is anchor or (uid and isinstance(msg, dict) and msg.get("role") == "user" and (
+                message_uid_or_none(msg) == uid or uid in uid_list(msg.get(ABSORBED_MESSAGE_UIDS)))):
+            return i
+    return -1
+
+
+def reanchor_current_turn_user_idx(
+    messages: List[Any], user_message: Any, anchor: Any = None, session_id: Any = None,
+) -> int:
     """Locate this turn's user message after compaction rebuilt ``messages``.
+
+    t_b83a6cf7: by identity first (``turn_user_row_idx``); text below only when no row is the anchor, carries
+    its uid or absorbed it, and every such use logs one line.
 
     Prefers the LAST user message whose content exactly matches this turn's text, else
     the last user-originated turn; compaction handoffs are never the fallback.
@@ -311,9 +333,11 @@ def reanchor_current_turn_user_idx(messages: List[Any], user_message: Any) -> in
     """
     from agent.context_compressor import user_originated_turn_view
 
+    if (hit := turn_user_row_idx(messages, anchor)) >= 0:
+        return hit
     # E11: the live row carries the relabelled text; callers (API server, export) pass raw input.
     user_message = relabel_route_note_content(user_message)
-    fallback = -1
+    idx = fallback = -1
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
@@ -321,17 +345,21 @@ def reanchor_current_turn_user_idx(messages: List[Any], user_message: Any) -> in
         # Typed synthetic current events keep their persistence anchor when raw
         # content is unchanged; not eligible for the human-only fallback below.
         if msg.get("content") == user_message:
-            return i
+            idx = i
+            break
         live_view = user_originated_turn_view(msg)
         if live_view is None:
             continue
         if live_view.get("content") == user_message:
-            return i
+            idx = i
+            break
         # Prefer a real human turn over a synthetic handoff / continuation marker
         # when the exact content was rewritten by merge-into-tail.
         if fallback < 0:
             fallback = i
-    return fallback
+    idx = idx if idx >= 0 else fallback
+    logger.info("current turn user row: no identity match, text lookup gave %s (session=%s)", idx, session_id or "-")
+    return idx
 
 
 def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> Any:
@@ -354,10 +382,12 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     turn_id = str(getattr(agent, "_current_turn_id", "") or "")
     if not isinstance(messages, list) or not turn_id or user_message is None:
         return result
-    idx = reanchor_current_turn_user_idx(messages, user_message)
+    anchor = getattr(agent, "_turn_user_row", None)
+    idx = reanchor_current_turn_user_idx(messages, user_message, anchor, getattr(agent, "session_id", None))
     if idx < 0 or idx >= len(messages):
         return result
     row = messages[idx]
+    proven = idx == turn_user_row_idx(messages, anchor)  # t_b83a6cf7: identity (a merge survivor) is the proof
     if not (isinstance(row, dict) and row.get("role") == "user"):
         return result
     from agent.context_compressor import user_originated_turn_view
@@ -365,7 +395,7 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     user_message = relabel_route_note_content(user_message)  # E11: same canonical text as the row
 
     live_view = user_originated_turn_view(row)
-    if row.get("content") != user_message and not (
+    if not proven and row.get("content") != user_message and not (
         isinstance(live_view, dict) and live_view.get("content") == user_message
     ):
         return result  # rewritten (merge-into-tail) row: not a proven boundary
@@ -611,6 +641,7 @@ def _bind_turn_identity(
     ids. Returns ``(effective_task_id, turn_id)``."""
     agent._stream_callback = stream_callback  # picked up by _interruptible_api_call
     agent._persist_user_message_idx = None
+    agent._turn_user_row = None
     agent._persist_user_message_override = persist_user_message
     agent._persist_user_message_timestamp = persist_user_timestamp
     agent._turn_user_at = None
@@ -1322,6 +1353,7 @@ def build_turn_context(
     append_message(messages, user_msg)
     current_turn_user_idx = len(messages) - 1
     agent._persist_user_message_idx = current_turn_user_idx
+    agent._turn_user_row = user_msg   # t_b83a6cf7: the anchor every re-anchor finds by identity
     # A value, not an index: compaction may move or merge rows before the end-of-turn memory sync reads it.
     agent._turn_user_at = user_msg.get("timestamp")
 
