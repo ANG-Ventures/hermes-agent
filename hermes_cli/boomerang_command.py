@@ -1,40 +1,42 @@
 """Shared ``/boomerang`` argument parsing and seed building (CLI + gateway).
 
 Entry-point contract (docs/boomerang-v2/README.md §1): ``/boomerang <task>`` requests
-``inherit_mode="fork"`` (D-1); ``--summary`` selects the v1 fold; ``--fork`` and ``--branch``
-are explicit aliases of the default (D-16). Eligibility still decides at dispatch time.
+``inherit_mode="fork"`` (D-1); ``--fork`` and ``--branch`` are explicit aliases of the default
+(D-16). Eligibility still decides at dispatch time. ``--summary`` (the history fold) was removed
+and is refused with one line naming the replacement (t_cbd87e59).
 """
 from __future__ import annotations
 
 from typing import Callable, Optional, Tuple
 
 USAGE = (
-    "Usage: /boomerang [--summary|--fork|--branch] <task>\n"
-    "Runs the task autonomously in an isolated subagent that inherits this session's context; "
-    "a summary returns here when it finishes. Default inherits as a fork (warm cache, falls back "
-    "to summary when ineligible); --summary uses the compressed-context fold."
+    "Usage: /boomerang [--fork|--branch] <task>\n"
+    "Runs the task autonomously in a subagent forked from this session (warm cache); its result "
+    "returns here when it finishes. When a fork is not possible the subagent starts fresh on the task "
+    "text alone, so write the task in full."
 )
 
-_MODE_FLAGS = {"--summary": "summary", "--fork": "fork", "--branch": "fork"}
+_MODE_FLAGS = {"--fork": "fork", "--branch": "fork"}
+#: t_cbd87e59: the history-fold flag is gone; one line names the replacement.
+_REMOVED_FLAGS = {"--summary": ("/boomerang: --summary was removed (the history fold is deleted); use "
+                                "/boomerang <task> (a fork of this session), or delegate_task without "
+                                "inherit_context and write the whole brief in the task.")}
 
 
 def parse_boomerang_args(raw: str) -> Tuple[str, str]:
-    """Return ``(inherit_mode, task)``. Leading mode flags are consumed; ``task`` may be empty.
+    """Return ``("fork", task)``. Leading mode flags are consumed; ``task`` may be empty.
 
-    Raises ``ValueError`` when flags request both ``summary`` and ``fork``.
+    Raises ``ValueError`` (one line naming the replacement) on a removed flag.
     """
-    modes = set()
     rest = (raw or "").strip()
     while rest:
-        head, _, tail = rest.partition(" ")
-        mode = _MODE_FLAGS.get(head.lower())
-        if mode is None:
+        head, tail = (rest.split(None, 1) + [""])[:2]   # any whitespace ends the flag, like the space form
+        if head.lower() in _REMOVED_FLAGS:
+            raise ValueError(_REMOVED_FLAGS[head.lower()])
+        if head.lower() not in _MODE_FLAGS:
             break
-        modes.add(mode)
         rest = tail.strip()
-    if len(modes) > 1:
-        raise ValueError("/boomerang: --summary conflicts with --fork/--branch; pick one.")
-    return (modes.pop() if modes else "fork"), rest
+    return "fork", rest
 
 
 def build_boomerang_seed(

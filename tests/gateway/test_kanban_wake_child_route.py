@@ -57,17 +57,26 @@ def _capture_delegate(monkeypatch):
 # --- the default: unchanged ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["fork", "summary"])
-def test_default_unchanged_no_override_runs_the_parent_route(monkeypatch, mode):
+def test_default_unchanged_no_override_runs_the_parent_route(monkeypatch):
     """No card line, no session or global key: the delegate call is byte-for-byte the old one
-    (the parent's route, the resolver's inherit mode, no model or provider pin)."""
+    (the parent's route, a fork, no model or provider pin)."""
     assert wcr.requested(None, "home-1") == (None, None)
     assert ah._wake_route({"task_id": "t_1", "home_sid": "home-1"}, _parent()) is None
     calls = _capture_delegate(monkeypatch)
-    assert ah._run_child_delegate(_parent(), "goal", mode) == ("completed", "ok")
+    assert ah._run_child_delegate(_parent(), "goal", "fork") == ("completed", "ok")
     [kw] = calls
     assert set(kw) == {"goal", "inherit_context", "inherit_mode", "parent_agent"}
-    assert kw["inherit_mode"] == mode and kw["inherit_context"] is True
+    assert kw["inherit_mode"] == "fork" and kw["inherit_context"] is True
+
+
+def test_fresh_wake_child_runs_the_parent_route_with_the_brief_and_no_history(monkeypatch):
+    """t_cbd87e59: no live parent (or an override the fork cannot carry): the child is FRESH on the
+    parent's route (lane, model, chain) with the written brief; never inherit_context, never a fold."""
+    calls = _capture_delegate(monkeypatch)
+    assert ah._run_child_delegate(_parent(), "goal", ah.MODE_FRESH) == ("completed", "ok")
+    [kw] = calls
+    assert set(kw) == {"goal", "context", "parent_route_only", "parent_agent"}
+    assert kw["parent_route_only"] is True and kw["context"] == ah.FRESH_BRIEF
 
 
 def test_inherit_at_any_level_is_the_parent():
@@ -180,16 +189,19 @@ def test_parent_filter_attribute_makes_any_model_override_unusable():
     assert wcr.resolve_route("opus", "claude-elr", source="card", parent=_parent())["provider"] == "claude-elr"
 
 
-def test_override_runs_summary_pinned(monkeypatch):
+def test_override_runs_fresh_pinned(monkeypatch):
+    """t_cbd87e59 (ruling 10:22 item 6): a model override never folds the parent, busy or idle; the
+    child is fresh on its own model with the brief."""
     calls = _capture_delegate(monkeypatch)
     route = wcr.resolve_route("opus", "claude-elr")
     tok = wcr.CURRENT_ROUTE.set(route)
     try:
-        ah._run_child_delegate(_parent(), "goal", "fork")
+        ah._run_child_delegate(_parent(), "goal", ah.MODE_FRESH)
     finally:
         wcr.CURRENT_ROUTE.reset(tok)
     [kw] = calls
-    assert (kw["inherit_mode"], kw["model"], kw["provider"]) == ("summary", "claude-opus-5-5", "claude-elr")
+    assert "inherit_mode" not in kw and "inherit_context" not in kw and "parent_route_only" not in kw
+    assert (kw["model"], kw["provider"], kw["context"]) == ("claude-opus-5-5", "claude-elr", ah.FRESH_BRIEF)
     assert kw["credentials_cfg"]["fallback_providers"] == []   # no chain of its own: failure -> the parent
 
 
@@ -214,7 +226,7 @@ def test_failed_override_reruns_on_the_parent_route(monkeypatch, caplog):
     tok = wcr.CURRENT_ROUTE.set(route)
     try:
         with caplog.at_level(logging.WARNING):
-            assert ah._run_child_delegate(_parent(), "goal", "summary") == ("completed", "ok")
+            assert ah._run_child_delegate(_parent(), "goal", ah.MODE_FRESH) == ("completed", "ok")
     finally:
         wcr.CURRENT_ROUTE.reset(tok)
     first, second = calls
@@ -255,7 +267,7 @@ def test_any_non_success_override_reruns_on_the_parent(monkeypatch, override_res
     route = {**wcr.resolve_route("opus", "claude-elr"), "parent_mode": "fork"}
     tok = wcr.CURRENT_ROUTE.set(route)
     try:
-        assert ah._run_child_delegate(_parent(), "goal", "summary") == ("completed", "ok")
+        assert ah._run_child_delegate(_parent(), "goal", ah.MODE_FRESH) == ("completed", "ok")
     finally:
         wcr.CURRENT_ROUTE.reset(tok)
     first, second = calls
@@ -277,7 +289,7 @@ def test_a_stop_on_an_overridden_child_is_not_rerun(monkeypatch):
     route = wcr.resolve_route("opus", "claude-elr")
     tok = wcr.CURRENT_ROUTE.set(route)
     try:
-        assert ah._run_child_delegate(_parent(), "goal", "summary")[0] == "stopped"
+        assert ah._run_child_delegate(_parent(), "goal", ah.MODE_FRESH)[0] == "stopped"
     finally:
         wcr.CURRENT_ROUTE.reset(tok)
     assert len(calls) == 1 and "fell_back" not in route
@@ -306,6 +318,29 @@ def _run_capturing(env, entry, provider="claude-elr", reasoning=None):
     return seen, claim
 
 
+def test_busy_live_parent_with_model_override_runs_fresh_never_a_fold(env):
+    """Ruling 2026-12-09 10:22 item 6 (F81 #5): a configured model override on a BUSY live parent's
+    wake never sends that parent's history as a summary; the child is fresh on its own model."""
+    tid = _card(env, body="do the thing\nwake-model: opus\n")
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    calls = _capture_delegate(env["monkeypatch"])
+    busy_view = _parent("claude-elr")
+    busy_view._fork_turn_in_flight = True   # a view cut from a mid-turn parent (_busy_fork_parent)
+
+    async def resolved():
+        return busy_view, "fork"
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", lambda *_a, **_k: resolved())
+    env["runner"]._provider_routing = {}
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    assert calls, "no child was dispatched"
+    kw = calls[0]
+    assert kw["parent_agent"] is busy_view and kw["model"] == "claude-opus-5-5"
+    assert not ({"inherit_context", "inherit_mode", "parent_route_only"} & set(kw)), kw
+    assert kw["context"] == ah.FRESH_BRIEF
+
+
 def test_default_unchanged_through_dispatch(env):
     tid = _card(env, body="no override here")
     _worker_close(tid)
@@ -323,8 +358,8 @@ def test_card_line_overrides_through_dispatch(env):
     assert entry["wake_model"] == "opus"
     seen, claim = _run_capturing(env, entry)
     [(mode, route)] = seen
-    assert mode == "summary" and (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-elr")
-    assert claim["inherit_mode"] == "summary" and claim["wake_model_override"] == "claude-elr/claude-opus-5-5"
+    assert mode == ah.MODE_FRESH and (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-elr")
+    assert claim["inherit_mode"] == ah.MODE_FRESH and claim["wake_model_override"] == "claude-elr/claude-opus-5-5"
 
 
 def test_unknown_card_value_still_runs_the_wake_on_the_parent(env):
@@ -398,18 +433,18 @@ def test_failed_override_surfaces_the_fallback_line_through_run_entry(env):
 
 
 def test_surfaced_line_names_an_overridden_model():
-    base = {"task_id": "t_1", "row": "completed", "inherit_mode": "summary", "claimed_at": 0, "wake_text": "w"}
+    base = {"task_id": "t_1", "row": "completed", "inherit_mode": "fresh", "claimed_at": 0, "wake_text": "w"}
     plain = ah.finding_text(base, {"summary": "s"}, "child surfaced").split("\n")[0]
     assert "model" not in plain
     over = ah.finding_text({**base, "wake_model_override": "claude-alr/claude-opus-5-5"},
                            {"summary": "s"}, "child surfaced").split("\n")[0]
-    assert "(completed, summary, model claude-alr/claude-opus-5-5," in over
+    assert "(completed, fresh, model claude-alr/claude-opus-5-5," in over
     note = "wake-model opus failed (lane down), ran on parent claude-elr/claude-fable-5-2"
     fell = ah.finding_text({**base, "wake_model_override": "claude-alr/claude-opus-5-5", "wake_model_fallback": note,
                             "wake_model_fallback_ran": True}, {"summary": "s"}, "child completed").split("\n")[0]
-    assert f"(completed, summary, {note}," in fell
+    assert f"(completed, fresh, {note}," in fell
     eff = ah.finding_text({**base, "wake_effort_applied": "medium"}, {"summary": "s"}, "child surfaced").split("\n")[0]
-    assert "(completed, summary, effort medium," in eff
+    assert "(completed, fresh, effort medium," in eff
 
 
 # --- item 5: the effort override (Ace msgs 1573526187576401950, 1573526653924151358) ---------------
@@ -463,10 +498,11 @@ def test_effort_alone_keeps_the_parent_route_and_fork(monkeypatch):
                   "inherit_mode": "fork", "reasoning_effort": "medium"}
 
 
-def test_effort_with_model_rides_the_summary_pin(monkeypatch):
+def test_effort_with_model_rides_the_fresh_pin(monkeypatch):
     route = {**wcr.resolve_route("opus", "claude-elr"), "effort": "high"}
     kw = wcr.delegate_kwargs(route, "fork")
-    assert (kw["inherit_mode"], kw["model"], kw["reasoning_effort"]) == ("summary", "claude-opus-5-5", "high")
+    assert "inherit_mode" not in kw and "inherit_context" not in kw
+    assert (kw["model"], kw["reasoning_effort"]) == ("claude-opus-5-5", "high")
 
 
 def test_unusable_effort_is_surfaced_and_the_model_override_still_applies(monkeypatch):
@@ -478,19 +514,19 @@ def test_unusable_effort_is_surfaced_and_the_model_override_still_applies(monkey
 
 
 def test_card_effort_through_dispatch_names_the_effort(env):
-    """Review item 4: a changed effort cannot fork (the request fingerprint rebuilds it as a
-    summary), so the wake runs and REPORTS summary; the parent's own effort keeps the fork."""
+    """Review item 4: a changed effort cannot fork (the request fingerprint differs), so the wake runs
+    a fresh child (t_cbd87e59) and REPORTS it; the parent's own effort keeps the fork."""
     tid = _card(env, body="wake-effort: medium")
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
     assert entry["wake_effort"] == "medium"
     seen, claim = _run_capturing(env, entry)
     [(mode, route)] = seen
-    assert mode == "summary" and route["effort"] == "medium" and not route.get("model")
+    assert mode == ah.MODE_FRESH and route["effort"] == "medium" and not route.get("model")
     assert route["parent_mode"] == "fork"   # a fallback still runs the parent's fork
-    assert claim["wake_effort"] == "medium" and claim["inherit_mode"] == "summary"
+    assert claim["wake_effort"] == "medium" and claim["inherit_mode"] == ah.MODE_FRESH
     line = ah.finding_text(claim, {"summary": "s"}, "child surfaced").split("\n")[0]
-    assert ", summary, effort medium," in line
+    assert f", {ah.MODE_FRESH}, effort medium," in line
 
 
 def test_card_effort_equal_to_the_parent_keeps_the_fork(env):
@@ -505,7 +541,7 @@ def test_card_effort_equal_to_the_parent_keeps_the_fork(env):
 # --- the delegate_task kwarg reaches the child build, fork path included ---------------------------
 
 
-@pytest.mark.parametrize("mode", ["fork", "summary"])
+@pytest.mark.parametrize("mode", ["fork", None])
 def test_reasoning_override_replaces_the_child_effort_on_every_path(monkeypatch, mode):
     from tools import delegate_tool as dt
     from tools import delegate_tool_fork as fork
@@ -533,10 +569,11 @@ def test_reasoning_override_replaces_the_child_effort_on_every_path(monkeypatch,
     assert seen["reasoning_config"] == {"enabled": True, "effort": "medium"}
 
 
-def test_changed_effort_fork_is_rebuilt_as_summary_by_the_fingerprint_check(monkeypatch):
+def test_changed_effort_fork_is_refused_by_the_fingerprint_check(monkeypatch):
     """Review item 4: past the constructor. The fork child carries the new effort, the request
-    fingerprint differs on reasoning_config only, and the build is redone as a summary fold (the
-    wake reports that mode; test_card_effort_through_dispatch_names_the_effort)."""
+    fingerprint differs on reasoning_config only, and the fork is refused as an effort override
+    (t_cbd87e59 r3: never a fold, never a fresh rebuild; the wake itself runs a changed effort fresh
+    before it asks, test_card_effort_through_dispatch_names_the_effort)."""
     from tools import delegate_tool as dt
     from tools import delegate_tool_fork as fork
 
@@ -564,12 +601,12 @@ def test_changed_effort_fork_is_rebuilt_as_summary_by_the_fingerprint_check(monk
     monkeypatch.setattr("run_agent.AIAgent", fake_agent)
     monkeypatch.setattr(fork, "fork_eligible", lambda *a, **k: (True, ""))
     monkeypatch.setattr(fork, "log_ineligible", lambda reason, *a, **k: ineligible.append(reason))
-    with pytest.raises(Stop):
+    with pytest.raises(fork.ForkRefused) as exc:
         dt._build_child_agent(task_index=0, goal="g", context=None, toolsets=None, model=None, max_iterations=3,
                               task_count=1, parent_agent=parent, inherit_context=True, inherit_mode="fork",
                               reasoning_override={"enabled": True, "effort": "medium"})
-    assert ineligible == ["same_request_params:reasoning_config"]
-    assert len(built) == 2 and all(kw["reasoning_config"] == {"enabled": True, "effort": "medium"} for kw in built)
+    assert ineligible == ["explicit_child_route"] and exc.value.reason == "explicit_child_route"
+    assert len(built) == 1 and built[0]["reasoning_config"] == {"enabled": True, "effort": "medium"}
 
 
 def test_delegate_task_refuses_an_unknown_effort():
@@ -729,7 +766,7 @@ def test_restart_message_alone_is_not_rerun(monkeypatch):
     route = wcr.resolve_route("opus", "claude-elr")
     tok = wcr.CURRENT_ROUTE.set(route)
     try:
-        assert ah._run_child_delegate(_parent(), "goal", "summary") == ("interrupted", _INTERRUPT_REASON_GATEWAY_RESTART)
+        assert ah._run_child_delegate(_parent(), "goal", ah.MODE_FRESH) == ("interrupted", _INTERRUPT_REASON_GATEWAY_RESTART)
     finally:
         wcr.CURRENT_ROUTE.reset(tok)
     assert len(calls) == 1 and "fell_back" not in route
@@ -924,12 +961,12 @@ def test_rejected_card_effort_is_not_shown_as_applied(env):
 
 
 def test_applied_effort_key_is_the_header_source():
-    base = {"task_id": "t_1", "row": "completed", "inherit_mode": "summary", "claimed_at": 0, "wake_text": "w"}
+    base = {"task_id": "t_1", "row": "completed", "inherit_mode": "fresh", "claimed_at": 0, "wake_text": "w"}
     raw = ah.finding_text({**base, "wake_effort": "medium"}, {"summary": "s"}, "child surfaced").split("\n")[0]
     assert "effort" not in raw   # the card's raw value is not what ran
     ran = ah.finding_text({**base, "wake_effort": "x", "wake_effort_applied": "medium"},
                           {"summary": "s"}, "child surfaced").split("\n")[0]
-    assert "(completed, summary, effort medium," in ran
+    assert "(completed, fresh, effort medium," in ran
 
 
 def test_failed_override_line_wraps_the_label(monkeypatch):

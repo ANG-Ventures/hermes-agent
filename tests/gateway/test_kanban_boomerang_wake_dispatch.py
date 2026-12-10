@@ -2629,22 +2629,41 @@ async def _noop():
 
 def test_live_parent_is_a_fork_whatever_the_entry_mode(monkeypatch):
     idle = object()
-    assert _resolve(monkeypatch, _Runner(cache={"k1": (idle, 0)}), mode="summary") == (idle, "fork")
+    assert _resolve(monkeypatch, _Runner(cache={"k1": (idle, 0)}), mode="anything") == (idle, "fork")
 
 
-def test_no_live_parent_fold_logs_no_live_parent(monkeypatch, caplog):
+def test_no_live_parent_runs_fresh_and_logs_no_live_parent(monkeypatch, caplog):
+    """t_cbd87e59: no live parent is a FRESH child on the route-only parent, never a fold."""
     with caplog.at_level("INFO", logger="tools.delegate_tool"):
         out = _resolve(monkeypatch, _Runner())
-    assert out == ("db-parent", "summary")
+    assert out == ("db-parent", ah.MODE_FRESH)
     assert "boomerang.fork_ineligible reason=no_live_parent" in caplog.text
 
 
-def test_summary_row_and_idle_parent_log_nothing(monkeypatch, caplog):
+def test_idle_parent_logs_nothing(monkeypatch, caplog):
     idle = object()
     with caplog.at_level("INFO", logger="tools.delegate_tool"):
-        assert _resolve(monkeypatch, _Runner(), mode="summary") == ("db-parent", "summary")
         assert _resolve(monkeypatch, _Runner(cache={"k1": (idle, 0)})) == (idle, "fork")
     assert "fork_ineligible" not in caplog.text
+
+
+def test_live_parent_that_appears_while_the_route_parent_is_built_is_forked(monkeypatch, caplog):
+    """F71 (outside read on #793): no live agent at the first lookup, one appears while the
+    no-live-parent route is built: the live path wins (a fork), not a fresh child or a fold."""
+    idle = object()
+    runner = _Runner()
+    home = SimpleNamespace(session_key="k1", session_id="20261020_000000_parent")
+    monkeypatch.setattr(ow, "resolve_owner", lambda *_a, **_k: home)
+
+    def build(*_a, **_k):
+        runner._agent_cache["k1"] = (idle, 0)   # the home turn starts during the build
+        return "db-parent"
+
+    monkeypatch.setattr(ah, "_db_parent", build)
+    with caplog.at_level("INFO", logger="tools.delegate_tool"):
+        out = asyncio.run(ah.resolve_parent(runner, {"home_sid": home.session_id, "mode": "fork"}, wait_s=0.0))
+    assert out == (idle, "fork")
+    assert "no_live_parent" not in caplog.text
 
 
 # --- t_6e9f48cc: an own-repo handback answering every open Prism key forks a child ------------
@@ -2866,7 +2885,10 @@ def test_db_parent_sends_the_configured_gateway_model(monkeypatch):
     monkeypatch.setattr(run_agent, "AIAgent", _Agent)
     from gateway.run import GatewayRunner
     runner = GatewayRunner.__new__(GatewayRunner)
-    runner.session_store = SimpleNamespace(load_transcript=lambda sid: [])
+    def _no_transcript(sid):   # t_cbd87e59: the route-only parent never reads the history (no fold)
+        raise AssertionError("_db_parent loaded the session transcript")
+
+    runner.session_store = SimpleNamespace(load_transcript=_no_transcript)
     runner._session_model_overrides = {}
     runner._refresh_fallback_model = lambda: None
     home = SimpleNamespace(session_id="s1", session_key=None, origin=None)

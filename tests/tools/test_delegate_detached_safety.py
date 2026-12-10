@@ -454,7 +454,7 @@ def test_explicit_inherit_mode_persists_the_childs_inherited_context(monkeypatch
                               session_key="agent:main:telegram:dm:123", session_id="parent-1", profile="default")
     try:
         spec, _boot = dt._build_durable_background_spec(
-            task_list=[{"goal": "Deploy to the target named in our conversation", "inherit_mode": "summary"}],
+            task_list=[{"goal": "Deploy to the target named in our conversation", "inherit_mode": "fork"}],
             shared_context=None, top_role="leaf", inherit_context=None, cfg={}, creds={"model": "m"},
             parent_agent=types.SimpleNamespace(), session_key="agent:main:telegram:dm:123",
             parent_session_id="parent-1", origin_ui_session_id="", max_iterations=10, children=[child])

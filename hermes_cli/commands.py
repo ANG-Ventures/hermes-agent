@@ -114,8 +114,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("merge", "Merge a summary of this session into another session (branched thread, or a named session)", "Session",
                gateway_only=True, args_hint="[name]"),
     # Description stays <= 100 chars (Discord/Telegram menu cap); full flag usage prints on bare /boomerang.
-    CommandDef("boomerang", "Run a task in a subagent inheriting this session (fork; --summary folds); "
-               "summary returns here", "Session",
+    CommandDef("boomerang", "Run a task in a subagent forked from this session; its result returns here",
+               "Session",
                args_hint="<task>"),
     CommandDef("worktree", "Show, list, create, or prune isolated git worktrees", "Session",
                cli_only=True, args_hint="[new [name]|list|prune [--dry-run]]",

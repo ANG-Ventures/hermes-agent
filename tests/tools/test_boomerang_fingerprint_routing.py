@@ -14,11 +14,11 @@ import pytest
 
 @pytest.mark.parametrize("mode,status,header,sent", [
     ("fork", 503, "drain", True), ("fork", 429, "quota", True),
-    ("summary", 503, "drain", True), ("fork", 503, "", True),
+    (None, 503, "drain", True), ("fork", 503, "", True),
     ("fork", 503, "drain", False)])
 def test_pin_refusal_rebuild_requires_explicit_first_request_refusal(mode, status, header, sent):
     from types import SimpleNamespace
-    agent = SimpleNamespace(_inherit_mode=mode, provider="claude-alr", _fork_rebuild_args={"x": 1}, _fork_pin_sent=sent)
+    agent = SimpleNamespace(_inherit_mode=mode, provider="claude-alr", _fork_pin_armed=True, _fork_pin_sent=sent)
     error = SimpleNamespace(status_code=status, response=SimpleNamespace(headers={"x-pool-pin-refused": header}))
     if mode == "fork" and status == 503 and header and sent:
         with pytest.raises(fork.ForkPinRefused):
@@ -27,7 +27,7 @@ def test_pin_refusal_rebuild_requires_explicit_first_request_refusal(mode, statu
         fork.raise_if_fork_pin_refused(agent, error)
 
 
-def test_fingerprint_downgrade_does_not_resnapshot_switched_parent(monkeypatch):
+def test_fingerprint_mismatch_is_refused_without_a_rebuild(monkeypatch):
     parent = _make_parent()
     parent._session_messages = [{"role": "assistant", "content": "parent context"}]
     parent._fallback_chain = [{"provider": "openai", "model": "old-backup"}]
@@ -57,17 +57,12 @@ def test_fingerprint_downgrade_does_not_resnapshot_switched_parent(monkeypatch):
             _patches(stack)
             stack.enter_context(patch("tools.delegate_tool._load_config", return_value={"model": "wrong-worker", "fallback_providers": []}))
             stack.enter_context(patch("run_agent.AIAgent", construct))
-            child = dt._build_child_agent(task_index=0, goal="g", context=None, toolsets=None, model=None,
+            stack.enter_context(pytest.raises(fork.ForkRefused))
+            dt._build_child_agent(task_index=0, goal="g", context=None, toolsets=None, model=None,
                 max_iterations=4, task_count=1, parent_agent=parent, inherit_mode="fork", inherit_parent_route=True)
-        try:
-            assert len(captured) == 2
-            assert captured[0] == captured[1], "fingerprint downgrade recaptured the changed live route"
-            assert (child.model, child.provider, child.base_url, child.api_key) == before
-            assert child._context_inherited == "summary"
-            assert not getattr(child, "_first_request_extra_headers", None)
-            assert child._fallback_chain == [{"provider": "openai", "model": "old-backup"}]
-        finally:
-            child.close()
+        # t_cbd87e59 r3: one construction, then the refusal; no fresh rebuild on any route.
+        assert len(captured) == 1
+        assert captured[0]["model"] == before[0]
     finally:
         parent.close()
 
@@ -108,6 +103,7 @@ def test_pin_refused_fails_without_unowned_replacement(monkeypatch):
                 max_iterations=4, task_count=1, parent_agent=parent, inherit_mode="fork", inherit_parent_route=True)
             result = dt._run_single_child(0, "verify", child, parent)
         assert result["status"] == "error", result
+        assert result["error"] == fork.refusal_line("pin_refused")
         assert len(captured) == 1 and len(requests) == 1
         from tools import delegate_tool_registry as registry
         with registry._active_subagents_lock:
