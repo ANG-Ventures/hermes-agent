@@ -821,6 +821,10 @@ async def _run_analysis(
         analysis_length = len(analysis) if analysis else 0
         logger.info("%s analysis completed (%s characters)", kind.capitalize(), analysis_length)
         analysis = analysis or f"There was a problem with the request and the {kind} could not be analyzed."
+        # t_68a28e58: a secret the vision model writes out from the image (a key, a password beside its
+        # label) gets the same shape and exact-value masks as other tool text.
+        from agent.redact import redact_sensitive_text
+        analysis = redact_sensitive_text(analysis)
         result = {"success": True, "analysis": f"[{scale_note}] {analysis}" if scale_note else analysis}
         if scale_note:
             result["scale_note"] = scale_note

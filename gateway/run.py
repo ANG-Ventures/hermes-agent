@@ -11760,8 +11760,14 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         from hermes_cli.nous_auth_keepalive import start_nous_auth_keepalive
         start_nous_auth_keepalive()
 
+    def _start_vault_mask() -> None:
+        # t_68a28e58: load every never-print op-cache value into the exact-value mask now (off the loop).
+        from agent.secret_served import start_vault_refresh
+        start_vault_refresh()
+
     _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
     _best_effort(_start_keepalive, "Nous auth keepalive did not start: %s")
+    _best_effort(_start_vault_mask, "Whole-vault secret mask did not start: %s")
     _ensure_windows_gateway_venv_imports()
 
     # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.

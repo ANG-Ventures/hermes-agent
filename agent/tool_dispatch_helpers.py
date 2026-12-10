@@ -599,7 +599,21 @@ _CARD_MASK_EXEMPT_TOOLS = frozenset({"read_file", "search_files"})
 
 
 def mask_cards_for_tool(name: str, content):
-    """Card-number mask for a *name* tool's result; read_file/search_files pass through (disk byte-identity)."""
+    """Card-number mask for a *name* tool's result; read_file/search_files pass through (disk byte-identity).
+
+    Every tool, those two included, first gets the exact-value masks (vault fills, values served this
+    session, every never-print op-cache value: ``redact_registered_vault_values``), so a tool that never
+    calls the redactor itself (vision_analyze, web_extract, delegate_task's summary, any plugin) is
+    covered too (t_68a28e58). Those values are masked in read_file output already."""
+    from agent.redact import redact_registered_vault_values
+    if isinstance(content, str):
+        content = redact_registered_vault_values(content)
+    elif isinstance(content, list):  # a list of parts: each text part, as the card mask walks it
+        parts = [{**p, "text": redact_registered_vault_values(p["text"])}
+                 if isinstance(p, dict) and isinstance(p.get("text"), str) else p for p in content]
+        if any(isinstance(a, dict) and isinstance(b, dict) and a.get("text") != b.get("text")
+               for a, b in zip(parts, content)):
+            content = parts
     if name and _own_mcp_tool_name(name) in _CARD_MASK_EXEMPT_TOOLS:
         return content
     from agent.redact_cards import mask_tool_result_content

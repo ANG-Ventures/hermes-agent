@@ -549,3 +549,206 @@ def clear_served_values() -> None:
         _SID_INDEX.clear()
         _LOGGED.clear()
         _SWITCH_CACHE.clear()
+        _VAULT.clear()
+
+
+# ── Whole-vault exact-value mask (t_68a28e58) ────────────────────────────────────────────────────────
+# Every never-print value in the op cache, not only the ones served to this session: 14 of 22 secrets
+# that reached transcripts in 60 days came from config files and app listings, which the served list
+# never sees. The needles are exactly what scripts/secret-leak-sweep.py (hermes-home, t_39c31d66)
+# builds from the same cache: lines split into whitespace tokens of 8+ chars, minus its measured
+# false-hit guards (ignored field names, tokens of printable values, URLs, prose-shaped tokens of the
+# prose classes, short notes tokens). One needle policy for the weekly sweep and this live mask.
+# Only the classes the sweep pages and masks are used; ``unknown`` (a field nobody classed) is not,
+# as in the sweep. The values stay where they are (the op cache records, read as the same user);
+# only memory holds the compiled matcher. Loaded at gateway start (``start_vault_refresh``) or on
+# first use, then re-read in a background thread once older than ``_VAULT_REFRESH_S``. Grow-only per
+# process, like the served sets. Logs counts only. ``state/secret-guard-off`` turns it off.
+# Does NOT catch: a value not in the op cache (never read through op-cached-read, or not in
+# 1Password at all), anything inside an image, tokens under 8 chars, a value split across outputs
+# or re-encoded (base64, URL-encoding).
+VAULT_MASK = "«redacted-vault-secret»"
+_VAULT_MIN_LEN = 8
+_VAULT_REFRESH_S = 300.0
+_VAULT_MAX_FORMS = 16384
+_SWEEP_SCRIPT = ("scripts", "secret-leak-sweep.py")
+# root key -> {"forms": frozenset, "rx": compiled | None, "max_len": int, "at": monotonic, "busy": bool}
+_VAULT: dict = {}
+
+
+def _load_sweep(root: Path):
+    """The fleet's secret-leak-sweep module, loaded by path. Its own ``sys.path`` insert is undone
+    and the ``scripts/lib`` modules it pulls in are dropped from ``sys.modules`` again, so nothing
+    in the runtime can import them by accident. None when the script is absent or fails to load."""
+    import importlib.util
+    path = root.joinpath(*_SWEEP_SCRIPT)
+    if not path.is_file():
+        return None
+    saved_path, before = list(sys.path), set(sys.modules)
+    try:
+        spec = importlib.util.spec_from_file_location("_hermes_secret_leak_sweep", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception:
+        _count("vault_sweep_unloadable")
+        return None
+    finally:
+        sys.path[:] = saved_path
+        lib = str(path.parent)
+        for name in set(sys.modules) - before:
+            if str(getattr(sys.modules.get(name), "__file__", "") or "").startswith(lib):
+                sys.modules.pop(name, None)
+    if not callable(getattr(mod, "build_needles", None)):
+        _count("vault_sweep_unloadable")
+        return None
+    return mod
+
+
+def _vault_needles(root: Path) -> list:
+    """Every sweep needle of a paged class, from each op-cache directory this process reads."""
+    mod = _load_sweep(root)
+    if mod is None:
+        return []
+    paged = set(getattr(mod, "PAGED", ()))
+    out: dict = {}
+    for d in _cache_dirs(root):
+        try:
+            needles, bad = mod.build_needles(Path(d))
+        except OSError:
+            continue  # no cache here (a pool host): nothing to mask
+        except Exception:
+            _count("vault_build_failed")
+            continue
+        if bad:
+            _count("vault_record_unreadable", bad)
+        for tok, cls in needles.items():
+            if cls in paged and isinstance(tok, str) and len(tok) >= _VAULT_MIN_LEN:
+                out[tok] = None
+    return list(out)
+
+
+def _trie_regex(forms):
+    """One alternation of ``forms`` as a prefix trie: at each position the matcher descends one path
+    instead of trying every value, and a longer match wins over its own prefix. Built without
+    recursion along a chain, so a long value never meets the recursion limit."""
+    trie: dict = {}
+    for w in forms:
+        node = trie
+        for ch in w:
+            node = node.setdefault(ch, {})
+        node[""] = {}
+
+    def emit(node) -> str:
+        alts = []
+        for ch in sorted(k for k in node if k):
+            chain, sub = [ch], node[ch]
+            while "" not in sub and len(sub) == 1:  # a single path: emit it as one literal run
+                (nxt, sub), = sub.items()
+                chain.append(nxt)
+            alts.append(re.escape("".join(chain)) + emit(sub))
+        if not alts:
+            return ""
+        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+        return "(?:" + body + ")?" if "" in node else body
+
+    return re.compile(emit(trie)) if trie else None
+
+
+def _vault_reload(key: str, root: Path) -> None:
+    """Load the needles into the entry for ``root`` (grow-only) and mark it ready. Never raises.
+    While it runs, a log line it emits (formatted through the redactor) uses what is loaded."""
+    prev = getattr(_LOCAL, "vault_busy", False)
+    _LOCAL.vault_busy = True
+    try:
+        forms: dict = {}
+        for tok in _vault_needles(root):
+            for form in _forms(tok, tokens=False):
+                if len(form) >= _VAULT_MIN_LEN:
+                    forms[form] = None
+        with _LOCK:
+            entry = _VAULT.get(key) or {}
+            old = entry.get("forms") or frozenset()
+        merged = set(old) | set(forms)
+        if len(merged) > _VAULT_MAX_FORMS:
+            _count("vault_cap_reached")
+            merged = set(old) | set(list(forms)[:max(0, _VAULT_MAX_FORMS - len(old))])
+        rx = entry.get("rx") if merged == set(old) else _trie_regex(merged)
+        with _LOCK:
+            cur = _VAULT.setdefault(key, {"ready": threading.Event()})
+            cur.update(forms=frozenset(merged), rx=rx, max_len=max(map(len, merged), default=0))
+        if merged != set(old):
+            logger.debug("secret-served: whole-vault mask holds %d value form(s)", len(merged))
+    except Exception:
+        _count("vault_load_failed")
+    finally:
+        with _LOCK:
+            cur = _VAULT.setdefault(key, {"forms": frozenset(), "rx": None, "max_len": 0, "ready": threading.Event()})
+            cur.update(at=time.monotonic(), busy=False)
+            cur["ready"].set()
+        _LOCAL.vault_busy = prev
+
+
+_VAULT_FIRST_LOAD_WAIT_S = 10.0
+_ROOT_KEYS: dict = {}  # str(root) -> _root_key(root): one realpath per root, not one per masked text
+
+
+def _vault_entry(root=None):
+    """The loaded entry for ``root`` (current fleet root): loaded now on first use (another thread
+    waits for that load, bounded), refreshed in the background once stale. None when the guard is
+    off or the root cannot be resolved."""
+    try:
+        root = Path(root) if root is not None else _fleet_root()
+    except Exception:
+        return None
+    if (root / "state" / "secret-guard-off").exists():
+        return None
+    key = _ROOT_KEYS.get(str(root))
+    if key is None:
+        key = _ROOT_KEYS[str(root)] = _root_key(root)
+    first = stale = False
+    with _LOCK:
+        entry = _VAULT.get(key)
+        if entry is None:
+            entry = _VAULT[key] = {"forms": frozenset(), "rx": None, "max_len": 0, "at": 0.0, "busy": True,
+                                   "ready": threading.Event()}
+            first = True
+        elif not entry.get("busy") and time.monotonic() - entry.get("at", 0.0) > _VAULT_REFRESH_S:
+            entry["busy"] = stale = True
+    if first:
+        _vault_reload(key, root)
+    elif stale:
+        threading.Thread(target=_vault_reload, args=(key, root), name="vault-mask-refresh", daemon=True).start()
+    elif not entry["ready"].is_set() and not getattr(_LOCAL, "vault_busy", False):
+        entry["ready"].wait(_VAULT_FIRST_LOAD_WAIT_S)
+    with _LOCK:
+        return _VAULT.get(key)
+
+
+def start_vault_refresh(root=None) -> None:
+    """Gateway start: load the whole-vault mask now, off the event loop; later calls refresh it."""
+    try:
+        root = Path(root) if root is not None else _fleet_root()
+    except Exception:
+        return
+    threading.Thread(target=_vault_entry, args=(root,), name="vault-mask-load", daemon=True).start()
+
+
+def redact_vault_values(text: str) -> str:
+    """Exact-substring mask of every whole-vault form; ``text`` itself (same object) when none occurs."""
+    if not isinstance(text, str) or len(text) < _VAULT_MIN_LEN:
+        return text
+    entry = _vault_entry()
+    rx = entry.get("rx") if entry else None
+    if rx is None:
+        return text
+    out, n = rx.subn(VAULT_MASK, text)
+    return out if n else text
+
+
+def vault_max_len() -> int:
+    """Longest whole-vault form loaded for the current fleet root (0: none or not loaded yet)."""
+    try:
+        entry = _VAULT.get(_root_key(_fleet_root()))
+    except Exception:
+        return 0
+    return int(entry.get("max_len") or 0) if entry else 0

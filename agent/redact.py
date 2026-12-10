@@ -18,6 +18,7 @@ from urllib.parse import unquote_plus
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.secret_served import redact_served_in_log, redact_served_values, served_max_len  # t_14d686fc: loaded once, never mid-turn
+from agent.secret_served import redact_vault_values, vault_max_len  # t_68a28e58: whole-vault exact values
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +113,47 @@ def redact_registered_vault_values(text: str) -> str:
         if value in text:
             text = text.replace(value, "«redacted-vault-secret»")
     # Values scripts/op-cached-read served this session (t_14d686fc): same exact-match boundary.
-    return redact_served_values(text)
+    # Then every never-print value in the op cache (t_68a28e58), served this session or not.
+    return _redact_whole_vault(redact_served_values(text))
+
+
+def _redact_whole_vault(text: str) -> str:
+    """``redact_vault_values``; valid JSON in stays valid JSON out. A match on the raw text can start
+    inside an escape (``\\n`` then a value that begins with ``n``) or span syntax; when the masked text
+    no longer parses but the input did, each string value is masked as decoded text and the document is
+    written back in its own layout (object keys are left as they are)."""
+    out = redact_vault_values(text)
+    if out is text:
+        return text
+    body = text.strip()
+    if body[:1] not in ("{", "[") or len(body) > _JSON_GUARD_MAX_BYTES:
+        return out
+    parse = lambda t: json.loads(t, object_pairs_hook=_json_dup_keys_hook,  # noqa: E731
+                                 parse_float=_JsonNumberLiteral, parse_int=_JsonNumberLiteral)
+    try:
+        doc = parse(body)
+    except (ValueError, RecursionError):
+        return out  # not JSON in: nothing to keep valid
+    try:
+        parse(out.strip())
+        return out
+    except (ValueError, RecursionError):
+        pass
+
+    def walk(node):
+        if isinstance(node, str):
+            return redact_vault_values(node)
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        if isinstance(node, dict):
+            return {k: walk(v) for k, v in node.items()}
+        return node
+
+    try:
+        rebuilt = _json_dumps_literals(walk(doc), ensure_ascii=False, **_json_layout(doc, body))
+    except (TypeError, ValueError, RecursionError):
+        return out
+    return text[:len(text) - len(text.lstrip())] + rebuilt + text[len(text.rstrip()):]
 
 
 def registered_redaction_max_len() -> int:
@@ -124,7 +165,7 @@ def registered_redaction_max_len() -> int:
         scope = _vault_scope()
         lengths = [len(v) for v in (_VAULT_REDACTION_VALUES.get(scope) or ())]
         lengths += [len(v) for v in (_CREDENTIAL_REDACTION_VALUES.get(scope) or {}).values()]
-    return max([*lengths, served_max_len()])
+    return max([*lengths, served_max_len(), vault_max_len()])
 
 # Sensitive query-string param names (case-insensitive): opaque tokens / OAuth
 # codes / pre-signed signatures with no vendor prefix.
