@@ -239,6 +239,20 @@ def test_bare_day_without_a_month_is_the_most_recent_past_such_day():
         date(2026, 12, 5), date(2026, 12, 5))
 
 
+def test_named_month_day_after_reference_day_is_last_year():
+    """Prism f7c49a05d3c2: on Dec 28, 'December, around the 30th' is 2025-12-30, not a future day."""
+    win = parse_temporal_window("December, around the 30th", reference_date=date(2026, 12, 28))
+    assert _pt_days(win) == (date(2025, 12, 30), date(2025, 12, 30))
+
+
+def test_modal_may_is_not_the_month():
+    """Prism 5af4b5eef73a: 'May I ...' is the modal verb; the bare 21st stays the most recent 21st."""
+    win = parse_temporal_window("May I see the notes from the 21st?", reference_date=DEC9)
+    assert _pt_days(win) == (date(2026, 11, 21), date(2026, 11, 21))
+    win = parse_temporal_window("in May, around the 21st", reference_date=DEC9)
+    assert _pt_days(win) == (date(2026, 5, 21), date(2026, 5, 21))
+
+
 def test_lowercase_may_is_a_verb_not_the_month():
     win = parse_temporal_window("the job may fail on the 21st", reference_date=DEC9)
     assert _pt_days(win) == (date(2026, 11, 21), date(2026, 11, 21))

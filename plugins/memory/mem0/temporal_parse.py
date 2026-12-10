@@ -59,6 +59,8 @@ _RE_PART_MONTH = re.compile(
     r"\b(early|mid|late)[-\s]+(" + _MONTH_ALT + r")\b(?:,?\s+((?:19|20)\d{2})\b)?", re.IGNORECASE)
 # "<Month> <year>" e.g. "October 2026", "Nov, 2026" (the whole month)
 _RE_MONTH_YEAR = re.compile(r"\b(" + _MONTH_ALT + r"),?\s+((?:19|20)\d{2})\b", re.IGNORECASE)
+# "May I / we / you ..." — the modal verb, not the month
+_RE_MAY_MODAL = re.compile(r"\s+(?:i|we|you|they|he|she|it)\b", re.IGNORECASE)
 # any month name, used only to anchor a bare "the 21st" to the month the question names
 _RE_ANY_MONTH = re.compile(r"\b(" + _MONTH_ALT + r")\b(?:,?\s+((?:19|20)\d{2})\b)?", re.IGNORECASE)
 # "in June" / "during June" (whole month)
@@ -159,19 +161,22 @@ def _past_year(month: int, day: int, ref: date, year: Optional[str] = None) -> i
     """The year of the most recent ``month``/``day`` on or before ``ref``, or ``year`` when written."""
     if year:
         return int(year)
-    d = _clamp_day(ref.year, month, min(day, 28))
+    d = _clamp_day(ref.year, month, day) or date(ref.year, month, 1)
     return ref.year - 1 if d and d > ref else ref.year
 
 
 def _month_match(rex: "re.Pattern", query: str, group: int) -> Optional["re.Match"]:
     """First match of ``rex`` whose month word (``group``) is a month, not the verb "may".
 
-    A lowercase "may" is the verb ("the job may fail on the 21st"), so only a
-    capitalized "May" counts as the month in the rules added by t_d8fba4f2.
+    A lowercase "may" is the verb ("the job may fail on the 21st"), and so is the
+    modal "May I / we / you ...", so only another capitalized "May" counts as the
+    month in the rules added by t_d8fba4f2.
     """
     for m in rex.finditer(query):
         word = m.group(group)
-        if word.lower() != "may" or word == "May":
+        if word.lower() != "may":
+            return m
+        if word == "May" and not _RE_MAY_MODAL.match(query, m.end(group)):
             return m
     return None
 
