@@ -2289,6 +2289,13 @@ def resolve_pre_tool_block(
     return _dispatch_pre_tool_call_hooks(tool_name, args, **hook_kwargs)[0]
 
 
+# ``(tool_call_id, block_line)``: an ``approve`` on THAT one call blocks with the line instead of
+# waiting on a person (a mid-turn /boomerang's handler must never hold for a tap, t_a0ad6529).
+# Keyed by call id, so a context copied into the child it starts never matches the child's calls.
+NO_HUMAN_WAIT_CALL: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = contextvars.ContextVar(
+    "hermes_no_human_wait_call", default=None)
+
+
 def _resolve_block_from_details(
     details: "_PreToolCallDirective", tool_name: str, *, turn_id: str = "", tool_call_id: str = "",
     session_id: str = "",
@@ -2299,6 +2306,9 @@ def _resolve_block_from_details(
         return details.message
     if details.action != "approve":
         return None
+    no_wait = NO_HUMAN_WAIT_CALL.get()
+    if no_wait is not None and tool_call_id and no_wait[0] == tool_call_id:
+        return no_wait[1]
     try:
         from tools.approval import request_tool_approval
         from tools.approval_context import reset_current_observability_context, set_current_observability_context

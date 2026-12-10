@@ -69,6 +69,16 @@ class _FakeDelegate:
         return json.dumps(self.result)
 
 
+def _live(agent):
+    """The session's live agent as a gateway builds it: its model can call delegate_task now (the
+    mid-turn /boomerang starts a child only then, Prism 94bb10f4cc5d)."""
+    if isinstance(agent, MagicMock):
+        agent._fork_denied_tool_names = None
+        agent.valid_tool_names = set()
+    agent.valid_tool_names = set(agent.valid_tool_names) | {"delegate_task"}
+    return agent
+
+
 def _fake(monkeypatch, **kw) -> _FakeDelegate:
     fake = _FakeDelegate(**kw)
     monkeypatch.setattr("tools.delegate_tool.delegate_task", fake)
@@ -93,6 +103,8 @@ def pre_tool_hook():
         seen.append({"tool_name": tool_name, "args": dict(args or {}), "session_id": kw.get("session_id")})
         if verdict["block"] and tool_name == "delegate_task":
             return {"action": "block", "message": verdict["block"]}
+        if verdict.get("approve") and tool_name == "delegate_task":
+            return {"action": "approve", "message": verdict["approve"]}
         return None
 
     manager = plugins_mod.get_plugin_manager()
@@ -116,7 +128,7 @@ async def test_a_hook_that_refuses_delegate_task_refuses_a_midturn_boomerang(rig
     runner, *_ = rig
     parent, _ = _busy_parent()
     live_before = [dict(m) for m in parent._session_messages]
-    runner._session_state(SK).turn.agent = parent
+    runner._session_state(SK).turn.agent = _live(parent)
     fake = _fake(monkeypatch)
     try:
         reply = await _boomerang(runner)
@@ -131,6 +143,70 @@ async def test_a_hook_that_refuses_delegate_task_refuses_a_midturn_boomerang(rig
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["toolset_disabled", "fork_denied"])
+async def test_a_session_whose_model_cannot_call_delegate_task_gets_the_refusal_and_no_child(
+        rig, monkeypatch, pre_tool_hook, cut):
+    """Prism 94bb10f4cc5d (fails at c542cfaaf640): the model path refuses a name outside
+    executable_tool_names(agent); so does the mid-turn /boomerang, before any dispatch."""
+    seen, _ = pre_tool_hook
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    _live(parent)
+    if cut == "toolset_disabled":
+        parent.valid_tool_names = set(parent.valid_tool_names) - {"delegate_task"}
+    else:
+        parent._fork_denied_tool_names = frozenset({"delegate_task"})
+    runner._session_state(SK).turn.agent = parent
+    fake = _fake(monkeypatch)
+    try:
+        reply = await _boomerang(runner)
+    finally:
+        parent.close()
+    assert reply == "/boomerang: not started; this session cannot call delegate_task. The running turn is unchanged."
+    assert fake.calls == [] and _delegate_calls(seen) == []
+
+
+@pytest.mark.asyncio
+async def test_a_hook_approve_directive_is_a_refusal_line_never_a_wait_on_a_person(rig, monkeypatch, pre_tool_hook):
+    """Prism 00ee79888e14: the busy handler holds the platform's update handler (Telegram), so an
+    approve directive on its call never reaches the human gate: one refusal line, no child."""
+    seen, verdict = pre_tool_hook
+    verdict["approve"] = "a person confirms every delegation"
+    asked: list = []
+    monkeypatch.setattr("tools.approval.request_tool_approval", lambda *a, **k: asked.append(a) or {"approved": True})
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = _live(parent)
+    fake = _fake(monkeypatch)
+    try:
+        reply = await _boomerang(runner)
+    finally:
+        parent.close()
+    assert reply == ("/boomerang: not started; needs approval; send /boomerang when the turn has ended. "
+                     "The running turn is unchanged.")
+    assert asked == [] and fake.calls == []
+    assert len(_delegate_calls(seen)) == 1
+
+
+def test_the_no_wait_mark_matches_only_its_own_call(monkeypatch):
+    """The mark is keyed by call id: a context copied into the child never turns the child's own
+    approve directives into refusals; they still reach the human gate."""
+    from hermes_cli import plugins as plugins_mod
+
+    asked: list = []
+    monkeypatch.setattr("tools.approval.request_tool_approval", lambda *a, **k: asked.append(a) or {"approved": True})
+    approve = plugins_mod._PreToolCallDirective(action="approve", message="confirm")
+    token = plugins_mod.NO_HUMAN_WAIT_CALL.set(("busy-boomerang-1", "needs approval"))
+    try:
+        assert plugins_mod._resolve_block_from_details(approve, "delegate_task", tool_call_id="busy-boomerang-1") == "needs approval"
+        assert asked == []
+        assert plugins_mod._resolve_block_from_details(approve, "terminal", tool_call_id="child-call-7") is None
+        assert len(asked) == 1
+    finally:
+        plugins_mod.NO_HUMAN_WAIT_CALL.reset(token)
+
+
+@pytest.mark.asyncio
 async def test_midturn_boomerang_forks_from_the_last_finished_turn(rig, monkeypatch, pre_tool_hook):
     """Rig row 4b steps 1-4 with an allowing hook present: unchanged, and the hook saw the one call."""
     seen, _ = pre_tool_hook
@@ -138,7 +214,7 @@ async def test_midturn_boomerang_forks_from_the_last_finished_turn(rig, monkeypa
     parent, completed = _busy_parent()
     live_before = [dict(m) for m in parent._session_messages]
     children_before = list(getattr(parent, "_active_children", []) or [])
-    runner._session_state(SK).turn.agent = parent
+    runner._session_state(SK).turn.agent = _live(parent)
     fake = _fake(monkeypatch)
     try:
         await _check_started(runner, parent, completed, live_before, children_before, fake)
@@ -168,7 +244,7 @@ async def _check_started(runner, parent, completed, live_before, children_before
 
 def _no_complete_turn(runner, parent):
     parent._session_messages = [dict(m) for m in _IN_FLIGHT]
-    runner._session_state(SK).turn.agent = parent
+    runner._session_state(SK).turn.agent = _live(parent)
 
 
 def _pending(runner, parent):
@@ -179,13 +255,13 @@ def _pending(runner, parent):
 def _cold(runner, parent):
     import time
     parent.last_served_at = time.time() - 7200   # a cold seat: the fork would rewrite the whole context
-    runner._session_state(SK).turn.agent = parent
+    runner._session_state(SK).turn.agent = _live(parent)
 
 
 def _no_async(runner, parent):
     adapter = runner.adapters[_source().platform]
     adapter.supports_async_delivery = False
-    runner._session_state(SK).turn.agent = parent
+    runner._session_state(SK).turn.agent = _live(parent)
 
 
 _NO_TURN = "the parent has no complete turn to fork from"
@@ -215,7 +291,7 @@ async def test_unforkable_midturn_parent_gets_the_refusal_line_and_no_child(rig,
 async def test_pool_full_is_refused_not_joined(rig, monkeypatch):
     runner, *_ = rig
     parent, _ = _busy_parent()
-    runner._session_state(SK).turn.agent = parent
+    runner._session_state(SK).turn.agent = _live(parent)
     _fake(monkeypatch, build=False, result={
         "status": "rejected", "reason": "pool_capacity", "started": False,
         "error": "Async delegation capacity reached (3 running)."})
@@ -231,7 +307,7 @@ async def test_pool_full_is_refused_not_joined(rig, monkeypatch):
 async def test_a_failed_dispatch_logs_the_exception_and_the_reply_carries_none_of_it(rig, monkeypatch, caplog):
     runner, *_ = rig
     parent, _ = _busy_parent()
-    runner._session_state(SK).turn.agent = parent
+    runner._session_state(SK).turn.agent = _live(parent)
     secret = "/Users/someone/.hermes/profiles/private/config.yaml"
 
     def _boom(**_kw):
@@ -257,7 +333,7 @@ async def test_the_reply_does_not_wait_on_a_full_turn_pool(rig, monkeypatch):
 
     runner, *_ = rig
     parent, _ = _busy_parent()
-    runner._session_state(SK).turn.agent = parent
+    runner._session_state(SK).turn.agent = _live(parent)
     fake = _fake(monkeypatch, build=False)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="hermes-gateway")
     hold = threading.Event()
@@ -280,7 +356,7 @@ async def test_the_reply_does_not_wait_on_a_full_turn_pool(rig, monkeypatch):
 ])
 async def test_usage_and_removed_flag_match_the_idle_command(rig, monkeypatch, text, expected):
     runner, *_ = rig
-    runner._session_state(SK).turn.agent = MagicMock()
+    runner._session_state(SK).turn.agent = _live(MagicMock())
     fake = _fake(monkeypatch)
     assert (await _boomerang(runner, text)).startswith(expected)
     assert fake.calls == []
@@ -352,7 +428,7 @@ async def test_real_dispatch_returns_once_through_the_completion_queue(rig, monk
     dt, seen = _seams(monkeypatch)
     monkeypatch.setattr(dt, "_build_durable_background_spec", lambda **kw: (None, None))
     view = _mock_parent()
-    runner._session_state(SK).turn.agent = MagicMock()
+    runner._session_state(SK).turn.agent = _live(MagicMock())
     monkeypatch.setattr("gateway.kanban_boomerang_wake._busy_fork_parent", lambda _agent: view)
     reply = await _boomerang(runner)
     assert reply.startswith("/boomerang started from the last finished turn (the turn in flight is not visible")
@@ -376,7 +452,7 @@ async def test_real_dispatch_with_the_pool_full_is_a_refusal_with_nothing_run(ri
     runner, *_ = rig
     dt, seen = _seams(monkeypatch)
     monkeypatch.setattr(dt, "_get_max_async_children", lambda: 1)
-    runner._session_state(SK).turn.agent = MagicMock()
+    runner._session_state(SK).turn.agent = _live(MagicMock())
     monkeypatch.setattr("gateway.kanban_boomerang_wake._busy_fork_parent", lambda _agent: _mock_parent())
     release = _occupy_pool(1)
     try:

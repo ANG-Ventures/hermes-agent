@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 _STARTED = "/boomerang started from the last finished turn{hidden}; its result returns here when it finishes. delegation {did}"
 _HIDDEN = " (the turn in flight is not visible to it)"
+_NEEDS_APPROVAL = "needs approval; send /boomerang when the turn has ended"
+_NO_DELEGATE = "this session cannot call delegate_task"
 
 
 def refusal(why: str) -> str:
@@ -36,6 +38,7 @@ def _dispatch(runner: Any, parent: Any, task: str, event: Any, source: Any, quic
     from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
     from tools.delegate_tool_dispatch import _resolve_async_wake_sid
     from tools.delegate_tool_fork import FORK_REFUSAL
+    from hermes_cli.plugins import NO_HUMAN_WAIT_CALL
 
     tokens = runner._set_session_vars_for_source(  # noqa: SLF001
         source=source, session_key=quick_key, session_id=getattr(parent, "session_id", None),
@@ -49,6 +52,10 @@ def _dispatch(runner: Any, parent: Any, task: str, event: Any, source: Any, quic
         refused: list = []
         detached = DETACHED_FROM_PARENT_TURN.set(parent)   # never one of the running turn's children
         holder = FORK_REFUSAL.set(refused)
+        call_id = f"busy-boomerang-{uuid.uuid4().hex[:12]}"
+        # A hook's approve directive on this call is a refusal line, never a wait on a person:
+        # the busy handler holds the platform's update handler (Telegram) while it runs.
+        no_wait = NO_HUMAN_WAIT_CALL.set((call_id, _NEEDS_APPROVAL))
         try:
             with runner._profile_scope_for_source(source):  # noqa: SLF001
                 # The model's own dispatch (t_a0ad6529): tool_request middleware, every pre_tool_call
@@ -56,8 +63,9 @@ def _dispatch(runner: Any, parent: Any, task: str, event: Any, source: Any, quic
                 # _dispatch_delegate_task a model-issued call reaches (top level: background).
                 raw = invoke_tool(parent, "delegate_task",
                                   {"goal": task, "inherit_context": True, "inherit_mode": "fork"},
-                                  str(uuid.uuid4()), f"busy-boomerang-{uuid.uuid4().hex[:12]}")
+                                  str(uuid.uuid4()), call_id)
         finally:
+            NO_HUMAN_WAIT_CALL.reset(no_wait)
             FORK_REFUSAL.reset(holder)
             DETACHED_FROM_PARENT_TURN.reset(detached)
         return raw, (refused[0] if refused else None)
@@ -67,6 +75,7 @@ def _dispatch(runner: Any, parent: Any, task: str, event: Any, source: Any, quic
 
 
 async def busy_boomerang(runner: Any, event: Any, quick_key: str, source: Any) -> str:
+    from agent.turn_tool_validation import executable_tool_names
     from gateway.kanban_boomerang_wake import _busy_fork_parent, _live_agent
     from tools.delegate_tool_fork import REFUSAL_REASONS
     from hermes_cli.boomerang_command import USAGE, parse_boomerang_args
@@ -81,6 +90,10 @@ async def busy_boomerang(runner: Any, event: Any, quick_key: str, source: Any) -
     agent, busy = _live_agent(runner, quick_key)
     if agent is None:   # the pending sentinel: the turn is still starting
         return refusal(no_turn)
+    # The child starts only if this session's model could call delegate_task right now: the LIVE
+    # agent's executable names (the model path's check), not the cut view copied from it.
+    if "delegate_task" not in executable_tool_names(agent):
+        return refusal(_NO_DELEGATE)
     parent = await asyncio.to_thread(_busy_fork_parent, agent) if busy else agent
     if parent is None:
         return refusal(no_turn)
