@@ -1493,8 +1493,8 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
 
     def _handle_boomerang_command(self, cmd_original: str) -> bool:
         """/boomerang [--fork|--branch] <task>: queue a boomerang skill invocation as the
-        next agent turn. Default inherit_mode is fork (D-1); the child's summary re-enters the
-        session when it finishes."""
+        next agent turn. Default inherit_mode is fork (D-1); the child's result re-enters the
+        session when it finishes, or the fork is refused with one line."""
         from hermes_cli.boomerang_command import USAGE, build_boomerang_seed, parse_boomerang_args
         parts = cmd_original.split(None, 1)
         try:
@@ -1514,7 +1514,7 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
                 lambda instr: build_skill_invocation_message(cmd_key, instr) if cmd_key else None,
             )
             self._pending_agent_seed = seed
-            _cprint("  🔁 Boomerang queued — the subagent inherits this session; its result returns when it finishes.")
+            _cprint("  🔁 Boomerang queued — it runs as a fork of this session or is refused with one line; its result returns when it finishes.")
         except Exception as _boom_exc:
             _cprint(f"  Failed to prepare the boomerang turn: {_boom_exc}")
         return True
