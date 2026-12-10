@@ -149,6 +149,9 @@ def check_api_response(
             return _verdict(_iv.action, _iv.result)
 
     agent._turn_received_provider_response = True
+    # t_855481e7: served means accepted by the loop; an invalid 200 above keeps the fork pin and its guard.
+    from agent.fork_ext.relay_headers import note_first_request_served
+    note_first_request_served(agent)
     if _retry.invalid_response_retry_floor is not None:
         # t_d35beb85: the same-route retry of an empty tool_use 200 came back valid
         # (cache_read ~= prompt => it was warm).

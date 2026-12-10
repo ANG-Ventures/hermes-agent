@@ -6,8 +6,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,6 +29,7 @@ from hermes_state_identity import (
     _absorbed_uids_json, _restore_identity_columns, _tool_call_uid_map, _tool_call_uid_or_none, _tool_call_uids_json)
 
 logger = logging.getLogger("hermes_state")  # caplog tests pin the origin module's name
+_SERVED_MASK_FAULTS = [0]  # t_6561e4ed: served-value masking faults (row written unmasked)
 
 # First line of gateway.run_busy._steer_text_with_origin; the redelivery authority keys on it
 # (tests/gateway/test_steer_redelivery_dedup.py pins it to the producer's real output).
@@ -263,11 +266,45 @@ class SessionMessagesMixin:
         if _ended_by_compression(conn.execute(_ENDED_ROW_SQL, (session_id,)).fetchone()) and not allow_closed_compression_parent:
             raise CompressionSessionClosedError(session_id)
 
+    def _mask_served_secrets(self, session_id: str, msg: Dict[str, Any]) -> None:
+        """t_6561e4ed: an assistant row never STORES a value scripts/op-cached-read served to its session
+        (``agent/secret_served.py``, switch ``security.redact_served_in_replies_and_logs``). Masks content,
+        api_content and the string fields of the Responses-API ``codex_message_items`` copy in place, so the
+        live dict and the row stay identical for the identity/digest checks. What a platform already showed
+        is not changed. Never fails a write: any fault leaves the row unmasked and is counted (logged once)."""
+        served = sys.modules.get("agent.secret_served")
+        if served is None:
+            return
+        try:
+            values = served.stored_reply_values(session_id, os.path.dirname(os.path.abspath(str(self.db_path))))
+            if not values:
+                return
+            updates = {}
+            for key in ("content", "api_content"):
+                value = msg.get(key)
+                masked = served.mask_text(value, values)
+                if masked is not value:
+                    updates[key] = masked
+            items = msg.get("codex_message_items")
+            masked = served.mask_stored_items(items, values)
+            if masked is not items:
+                updates["codex_message_items"] = masked
+        except Exception:
+            _SERVED_MASK_FAULTS[0] += 1
+            if _SERVED_MASK_FAULTS[0] == 1:
+                logger.warning("secret-served: masking an assistant row failed; written unmasked "
+                               "(further faults counted silently)")
+            return
+        msg.update(updates)
+
     def _message_row_params(self, session_id: str, role: str, msg: Dict[str, Any], tool_calls: Any,
         message_timestamp: float, *, keep_reasoning: bool) -> tuple:
         """Bind values for ``_INSERT_MESSAGE_SQL`` from one message dict (*tool_calls* already parsed;
         *keep_reasoning* False NULLs every reasoning column). ``platform_message_id`` falls back to
-        ``message_id`` (yuanbao's message-dict convention)."""
+        ``message_id`` (yuanbao's message-dict convention). Every INSERT and the repair compare bind here,
+        so it is the one place assistant text is masked (``_mask_served_secrets``)."""
+        if role == "assistant":
+            self._mask_served_secrets(session_id, msg)
         _str_or_none = lambda v: _scrub_surrogates(v) if isinstance(v, str) else None  # noqa: E731
         _reasoning = lambda key: msg.get(key) if keep_reasoning else None  # noqa: E731
         encoded_content = self._encode_content(msg.get("content"))
@@ -482,6 +519,9 @@ class SessionMessagesMixin:
                     turn_lease_ttl_seconds=turn_lease_ttl_seconds, row_ids_out=row_ids_out,
                     recompute_last_active=recompute_last_active)
                 for start in range(0, len(messages), chunk_rows))
+        for msg in messages:  # before the repair pass: its blank-row fill writes content without a bind
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                self._mask_served_secrets(session_id, msg)
         def _do(conn):
             self._check_transcript_write_guards(conn, session_id, compression_lock_holder,
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)

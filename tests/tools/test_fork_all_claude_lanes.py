@@ -181,7 +181,10 @@ def test_elr_fork_pin_is_armed_and_rides_the_path():
     parent, child = _agent(*_ELR, seat="credit:sub-vps-6"), _agent(*_ELR)
     dt._arm_first_request_pin(child, parent, "fork")
     assert rh.consume_first_request_headers(child) == {} and child._fork_pin_sent is True
-    assert rh.consume_first_request_headers(child) == {} and child._fork_pin_sent is False   # first request only
+    # t_855481e7: every attempt of the first call stays pinned until a response is accepted
+    assert rh.consume_first_request_headers(child) == {} and child._fork_pin_sent is True
+    rh.note_first_request_served(child)
+    assert rh.consume_first_request_headers(child) == {} and child._fork_pin_sent is False
     assert rh._pool_affinity_headers(child) == {}   # no session header: a hard pin, not affinity
 
 

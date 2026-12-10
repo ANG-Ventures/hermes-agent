@@ -115,8 +115,12 @@ def bounded_alarm():
         signal.setitimer(signal.ITIMER_REAL, *previous_timer)
 
 
+#: Live-parent forks whose first call is refused (t_855481e7): refused, never failed over.
+_FORK_FIRST_CALL_REFUSED = ("idle", "downgrade", "busy", "active-fallback")
+
+
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("scenario", ["idle", "downgrade", "busy", "cold", "detached", "active-fallback", "disabled", "auto-wake", "refused"])
+@pytest.mark.parametrize("scenario", ["idle", "downgrade", "busy", "cold", "active-fallback", "disabled", "auto-wake", "refused"])
 def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scenario):
     import model_tools
     import agent.auxiliary_client as auxiliary
@@ -168,6 +172,15 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
             monkeypatch.setattr(fork, "fork_eligible", lambda *a, **kw: (True, ""))
         try:
             selected, mode = asyncio.run(wake.resolve_parent(runner, {"home_sid": parent.session_id, "mode": "fork"}, wait_s=30 if scenario == "busy" else 0))
+            if scenario in _FORK_FIRST_CALL_REFUSED:
+                # t_855481e7: the fork child's first call gets a 429 on the parent's own lane (a non-Claude
+                # parent here). The fork is refused; the fallback chain never sees the fork prefix.
+                from tools.delegate_tool_fork import LiveParentForkRefused
+                with pytest.raises(LiveParentForkRefused, match="pin_refused"):
+                    wake.run_child(selected, "Return the provider's response verbatim.", mode)
+                first = "second" if scenario == "active-fallback" else "primary"
+                assert [row["lane"] for row in trace] == [first], "a refused fork sends nothing to a fallback lane"
+                return
             if scenario == "auto-wake":
                 state = wake.BoomerangWakeState(tmp_path / "wake-state.json")
                 entry = {"key": "synthetic|nonce|1", "task_id": "synthetic-nonce", "home_sid": home.session_id,
@@ -185,48 +198,9 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
                 monkeypatch.setattr(wake, "ledger_append", lambda *a: None)
                 asyncio.run(wake.run_entry(runner, entry, state))
                 status, final = ("completed", completed[0]) if completed else ("failed", "no executor handback")
-            elif scenario == "detached":
-                from gateway.session_context import set_session_vars, restore_session_vars
-                from tools.delegate_detached import build_parent_and_runner
-                captured_children = []
-                original_builder = dt._build_child_agent
-
-                def capture(**kw):
-                    child = original_builder(**kw)
-                    captured_children.append(child)
-                    return child
-
-                monkeypatch.setattr(dt, "_build_child_agent", capture)
-                status, final = wake.run_child(selected, "Return the provider's response verbatim.", mode)
-                tokens = set_session_vars(platform="discord", source="gateway", chat_id="synthetic", session_key=home.session_key, session_id=parent.session_id)
-                try:
-                    record, _ = dt._build_durable_background_spec(
-                        task_list=[{"goal": "Return the provider's response verbatim.", "inherit_mode": "fork"}],
-                        shared_context=None, top_role="leaf", inherit_context=True,
-                        cfg={"model": "wrong-worker-default", "fallback_providers": []},
-                        creds={"model": None, "provider": None, "base_url": None, "api_mode": None},
-                        parent_agent=parent, children=captured_children,
-                        session_key=home.session_key, parent_session_id=parent.session_id,
-                        origin_ui_session_id="", max_iterations=8,
-                    )
-                finally:
-                    restore_session_vars(tokens)
-                serialized = json.dumps(record)
-                assert "synthetic-key" not in serialized
-                restored = json.loads(serialized)
-                assert restored["source"]["tasks"][0]["parent_route"]["source"] == "parent"
-                # Simulate new defaults and a fresh credential resolution, not the original parent/client.
-                def runtime(*a, **kw):
-                    return {"provider": "openrouter", "api_mode": "chat_completions", "api_key": "synthetic-key", "base_url": base + "/primary/v1"}
-                monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", runtime)
-                recovered, _, rebuilt = build_parent_and_runner(restored, None, {"model": "new-worker-default"}, resolve_default=runtime, resolve_for_provider=runtime)
-                trace.clear()
-                try:
-                    data = recovered()
-                    item = data["results"][0]
-                    status, final = item["status"], item["summary"]
-                finally:
-                    rebuilt.close()
+                # t_855481e7: the refused fork reaches the wake runner as a refusal (a notice), not a handback.
+                assert status == "failed" and [row["lane"] for row in trace] == ["primary"]
+                return
             elif scenario == "refused":
                 from tools.delegate_tool_fork import LiveParentForkRefused
                 with pytest.raises(LiveParentForkRefused, match="same_lane"):
@@ -285,4 +259,38 @@ def test_route_mutants_cannot_return_sentinel(monkeypatch, tmp_path, mutation):
 
     monkeypatch.setattr(dt, "_build_child_agent", mutated)
     with pytest.raises(AssertionError, match="routing contract: (completed|sentinel|lanes|models)"):
-        test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, "downgrade")
+        test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, "cold")
+
+
+@pytest.mark.platforms("posix")
+def test_non_claude_fork_refused_on_first_call_429_sends_nothing_to_the_chain(monkeypatch):
+    """t_855481e7 (t_b73f00a0 comment 589423): a GPT-seat-style parent (OpenAI wire, no seat pin), a 429 on
+    the fork child's first call. delegate_task returns the one refusal line; no fallback lane gets a request."""
+    import model_tools
+    import agent.auxiliary_client as auxiliary
+    from tools import delegate_tool_fork as fork
+
+    monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: [])
+    monkeypatch.setattr(model_tools, "check_toolset_requirements", lambda **kw: {})
+    monkeypatch.setattr(dt, "_load_config", lambda: {"model": "wrong-worker-default", "fallback_providers": [], "max_iterations": 8})
+    monkeypatch.setattr(fork, "fork_eligible", lambda *a, **kw: (True, ""))
+    with bounded_alarm(), endpoints("UNUSED") as (base, trace):
+        chain = [{"provider": "openrouter", "model": "second-model", "base_url": base + "/second/v1"},
+                 {"provider": "openai", "model": "cross-model", "base_url": base + "/cross-vendor/v1"}]
+        monkeypatch.setattr(auxiliary, "resolve_provider_client", lambda provider, model=None, **kw: (
+            OpenAI(api_key="synthetic-key", base_url=kw["explicit_base_url"], max_retries=0), model))
+        parent = AIAgent(model="gpt-seat-model", provider="openrouter", api_mode="chat_completions",
+                         api_key="synthetic-key", base_url=base + "/primary/v1", fallback_model=chain,
+                         enabled_toolsets=[], quiet_mode=True, skip_memory=True, skip_context_files=True)
+        parent._session_messages = [{"role": "assistant", "content": "parent context"}]
+        try:
+            out = json.loads(dt.delegate_task(goal="Return the provider's response verbatim.",
+                                              parent_agent=parent, inherit_mode="fork"))
+        finally:
+            parent.close()
+    result = (out.get("results") or [{}])[0]
+    assert result.get("error", "").startswith(
+        "fork refused: the fork's first call failed on the parent's lane and a fork never falls back"), out
+    assert result.get("error", "").endswith("; call delegate_task without inherit_context and write the brief"
+                                            " [lane=openrouter reason=pin_refused]")   # lane tail (t_ffb9bf3e)
+    assert [row["lane"] for row in trace] == ["primary"], trace

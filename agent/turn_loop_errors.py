@@ -52,6 +52,9 @@ def handle_outer_loop_error(
             _turn_exit_reason=_turn_exit_reason, failed=failed, final_response=final_response,
         )
 
+    from tools.delegate_tool_fork import ForkPinRefused
+    if isinstance(e, ForkPinRefused):
+        raise e  # t_855481e7: a refused fork ends the child; its supervisor returns the refusal line
     # Count every escaped exception before classification so permanent failures
     # terminate even with an unlimited turn budget.
     _outer_error_count += 1

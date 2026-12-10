@@ -54,8 +54,15 @@ _RE_MONTH_DAY = re.compile(
 # "<day> of <Month>" e.g. "20th of June", "21 of June"
 _RE_DAY_OF_MONTH = re.compile(
     r"\b(\d{1,2})(?:st|nd|rd|th)?\s+of\s+(" + _MONTH_ALT + r")\b", re.IGNORECASE)
-# "mid-June" / "mid June"
-_RE_MID_MONTH = re.compile(r"\bmid[-\s]+(" + _MONTH_ALT + r")\b", re.IGNORECASE)
+# "early / mid / late <Month> [year]" e.g. "mid-June", "late September 2026", "early Aug, 2026"
+_RE_PART_MONTH = re.compile(
+    r"\b(early|mid|late)[-\s]+(" + _MONTH_ALT + r")\b(?:,?\s+((?:19|20)\d{2})\b)?", re.IGNORECASE)
+# "<Month> <year>" e.g. "October 2026", "Nov, 2026" (the whole month)
+_RE_MONTH_YEAR = re.compile(r"\b(" + _MONTH_ALT + r"),?\s+((?:19|20)\d{2})\b", re.IGNORECASE)
+# "May I / we / you ..." — the modal verb, not the month
+_RE_MAY_MODAL = re.compile(r"\s+(?:i|we|you|they|he|she|it)\b", re.IGNORECASE)
+# any month name, used only to anchor a bare "the 21st" to the month the question names
+_RE_ANY_MONTH = re.compile(r"\b(" + _MONTH_ALT + r")\b(?:,?\s+((?:19|20)\d{2})\b)?", re.IGNORECASE)
 # "in June" / "during June" (whole month)
 _RE_IN_MONTH = re.compile(
     r"\b(?:in|during|throughout)\s+(" + _MONTH_ALT + r")\b", re.IGNORECASE)
@@ -118,6 +125,7 @@ def parse_temporal_window(
     *,
     reference_date: Optional[date] = None,
     tz_name: str = DEFAULT_TZ,
+    pad_days: int = 0,
 ) -> Optional[UTCWindow]:
     """Resolve the first temporal expression in ``query`` to a ``[start, end)`` UTC window.
 
@@ -125,21 +133,77 @@ def parse_temporal_window(
     behaves exactly as before — no window, no boost).
 
     Precedence (most-specific / explicit first): explicit ISO date → "<Month>
-    <day>" / "<day> of <Month>" → "the <N>th" → "mid-<Month>" → "in <Month>" →
-    yesterday/today → past/last N days → last week → last month. Explicit date
-    tokens win over relative words, so e.g. "yesterday's tests on the 21st"
-    resolves to the 21st, not yesterday.
+    <day>" / "<day> of <Month>" → "the <N>th" → "early/mid/late <Month> [year]" →
+    "<Month> <year>" → "in <Month>" → yesterday/today → past/last N days → last
+    week → last month. Explicit date tokens win over relative words, so e.g.
+    "yesterday's tests on the 21st" resolves to the 21st, not yesterday.
 
     ``reference_date`` anchors relative/bare-day expressions (defaults to today
     in the reference zone). ``tz_name`` is the calendar-day zone (default PT).
+    ``pad_days`` widens the resolved window by that many reference-zone days on
+    each side (a row written 22:07 PT on the 20th is the 21st in UTC, so the
+    person's "the 21st" can name a row stamped on the 20th).
     """
     if not query:
         return None
     tz = ZoneInfo(tz_name)
     if reference_date is None:
         reference_date = datetime.now(tz).date()
-    ref = reference_date
+    window = _resolve_window(query, reference_date, tz)
+    if window is None or pad_days <= 0:
+        return window
+    first = window[0].astimezone(tz).date() - timedelta(days=pad_days)
+    last = window[1].astimezone(tz).date() - timedelta(days=1) + timedelta(days=pad_days)
+    return _span_window(first, last, tz)
 
+
+def _past_year(month: int, day: int, ref: date, year: Optional[str] = None) -> int:
+    """The year of the most recent ``month``/``day`` on or before ``ref``, or ``year`` when written."""
+    if year:
+        return int(year)
+    d = _clamp_day(ref.year, month, day) or date(ref.year, month, 1)
+    return ref.year - 1 if d and d > ref else ref.year
+
+
+def _month_match(rex: "re.Pattern", query: str, group: int,
+                 qualifier: Optional[int] = None) -> Optional["re.Match"]:
+    """First match of ``rex`` whose month word (``group``) is a month, not the verb "may".
+
+    A capitalized "May" with an explicit qualifier is always the month: ``qualifier`` names
+    the match group that holds it (early / mid / late, a written year), so "late May it
+    rained" and "May 2026 we shipped" are May. Only a bare "May" is checked for the modal
+    verb ("May I / we / you ..."). A lowercase "may" is never the month in these rules: it
+    is the verb ("the job may fail on the 21st", "running late may slip the release",
+    "it may 2026 times retry"), which keeps the no-date controls unwindowed.
+    """
+    for m in rex.finditer(query):
+        word = m.group(group)
+        if word.lower() != "may":
+            return m
+        if word != "May":
+            continue
+        if qualifier is not None and m.group(qualifier):
+            return m
+        if not _RE_MAY_MODAL.match(query, m.end(group)):
+            return m
+    return None
+
+
+def _named_month(query: str) -> Optional[Tuple[int, Optional[str]]]:
+    """(month, written year or None) for the first month the question names, else None.
+
+    The earliest valid month in the question wins. A month with an early / mid / late
+    qualifier is valid even as "May" followed by a pronoun ("late May it rained, around
+    the 27th"); any other month word is valid unless it is the verb "may".
+    """
+    part = _month_match(_RE_PART_MONTH, query, 2, qualifier=1)
+    word = _month_match(_RE_ANY_MONTH, query, 1, qualifier=2)
+    if part and (word is None or part.start(2) <= word.start(1)):
+        return _MONTHS[part.group(2).lower()], part.group(3)
+    return (_MONTHS[word.group(1).lower()], word.group(2)) if word else None
+
+
+def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
     # 1. explicit ISO date
     m = _RE_ISO.search(query)
     if m:
@@ -161,10 +225,17 @@ def parse_temporal_window(
             if d:
                 return _day_window(d, tz)
 
-    # 3. bare "the <N>th" — infer month/year from reference (most recent past day-of-month)
+    # 3. bare "the <N>th" — bound to the month the question names ("late September
+    #    (around the 27th)"), else the most recent past such day-of-month
     m = _RE_THE_NTH.search(query)
     if m:
         day = int(m.group(1))
+        named = _named_month(query)
+        if named:
+            month, year = named
+            d = _clamp_day(_past_year(month, day, ref, year), month, day)
+            if d:
+                return _day_window(d, tz)
         d = _clamp_day(ref.year, ref.month, day)
         if d and d > ref:
             # day-of-month hasn't happened yet this month → previous month
@@ -173,17 +244,21 @@ def parse_temporal_window(
         if d:
             return _day_window(d, tz)
 
-    # 4. "mid-<Month>" — the middle third (days 11..20)
-    m = _RE_MID_MONTH.search(query)
+    # 4. "early / mid / late <Month> [year]" — days 1..10 / 11..20 / 21..end
+    m = _month_match(_RE_PART_MONTH, query, 2, qualifier=1)
     if m:
-        month = _MONTHS[m.group(1).lower()]
-        year = ref.year
-        if _clamp_day(year, month, 1) and date(year, month, 1) > ref:
-            year -= 1
-        start = _clamp_day(year, month, 11)
-        end = _clamp_day(year, month, 20)
-        if start and end:
-            return _span_window(start, end, tz)
+        month = _MONTHS[m.group(2).lower()]
+        year = _past_year(month, 1, ref, m.group(3))
+        last_day = (date(year + (month == 12), (month % 12) + 1, 1) - timedelta(days=1)).day
+        first, last = {"early": (1, 10), "mid": (11, 20), "late": (21, last_day)}[m.group(1).lower()]
+        return _span_window(date(year, month, first), date(year, month, last), tz)
+
+    # 4b. "<Month> <year>" — the whole month
+    m = _month_match(_RE_MONTH_YEAR, query, 1, qualifier=2)
+    if m:
+        month, year = _MONTHS[m.group(1).lower()], int(m.group(2))
+        last = date(year + (month == 12), (month % 12) + 1, 1) - timedelta(days=1)
+        return _span_window(date(year, month, 1), last, tz)
 
     # 5. "in <Month>" — the whole month
     m = _RE_IN_MONTH.search(query)
