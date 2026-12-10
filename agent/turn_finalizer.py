@@ -578,6 +578,10 @@ def apply_llm_output_transform(
     rewritten (prompt-cache invariant)."""
     if logger is None:
         from agent.conversation_loop import logger
+    # t_6561e4ed: values op-cached-read served this session never reach the stored row or a send.
+    # Exact, idempotent, and not a "transform" (that flag re-sends a streamed reply): every return.
+    from agent.secret_served import redact_served_in_reply
+    final_response = redact_served_in_reply(final_response)
     recorded = getattr(agent, "_llm_output_transform", None)
     if isinstance(recorded, tuple) and len(recorded) == 3 and recorded[0] == turn_id:
         _, transformed, pre_transform = recorded
@@ -597,7 +601,7 @@ def apply_llm_output_transform(
         turn_id=turn_id,  # per-turn identity for the hook callback gate
     ):
         if isinstance(_hook_result, str) and _hook_result:
-            pre_transform, final_response, transformed = final_response, _hook_result, True
+            pre_transform, final_response, transformed = final_response, redact_served_in_reply(_hook_result), True
             break
     agent._llm_output_transform = (turn_id, transformed, pre_transform)
     return final_response, transformed, pre_transform

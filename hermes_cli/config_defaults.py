@@ -2095,6 +2095,9 @@ DEFAULT_CONFIG = {
         "mask_card_numbers_memory_capture": True,
         # The assistant's chat reply at the send boundary (t_abd83687): last line of defence.
         "mask_card_numbers_replies": True,
+        # Values scripts/op-cached-read served this session, in the model's own reply (stored row and every
+        # send) and in gateway log lines (t_6561e4ed, agent/secret_served.py). Set false to turn both off.
+        "redact_served_in_replies_and_logs": True,
         "browser_vision_card_ocr": True,
         # vision_analyze: the same OCR check on the image bytes before any model call (t_56a9d083).
         "image_read_card_ocr": True,

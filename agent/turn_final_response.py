@@ -419,9 +419,11 @@ def finish_text_response(
     from agent.turn_finalizer import apply_llm_output_transform
     _transformed = False
     if not getattr(agent, "_interrupt_requested", False):
+        _raw = final_response
         final_response, _transformed, _ = apply_llm_output_transform(
             agent, final_response, turn_id=getattr(agent, "_current_turn_id", "") or "", logger=logger,
         )
+        _transformed = _transformed or final_response != _raw  # or a served value masked (t_6561e4ed)
     if _transformed:
         if _promoted:
             final_msg["api_content"] = final_response

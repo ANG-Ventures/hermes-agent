@@ -18,6 +18,12 @@ reads that list, loads the named values and masks them exactly.
   list keeps every loaded form and retries; a bad row or record is skipped, the other rows still load.
 * Logs counts only: never a value, a length or a prefix.
 * ``<fleet root>/state/secret-guard-off`` turns it off.
+
+Replies and gateway log lines (t_6561e4ed, ``security.redact_served_in_replies_and_logs``, default on) use
+a narrower set: whitespace tokens of a ``notes`` value are left out. A free-text note's tokens are
+ordinary words; with them, 1,973 of 50,610 assistant replies in the 7 days to 2026-12-09 would have
+changed, without them 0. Log lines use only what is already in memory (a dictionary miss when nothing
+was served), never a stat or a ledger read on the listener thread.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ import re
 import stat
 import sys
 import threading
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -36,6 +43,8 @@ logger = logging.getLogger(__name__)
 MASK = "«redacted-served-secret»"
 MIN_LEN = 6
 _PRINTABLE_CLASS = "printable"
+_NOTES_CLASS = "notes"  # free text: its tokens are words, so replies/logs skip them (module docstring)
+_SWITCH = "redact_served_in_replies_and_logs"
 _MAX_VALUES_PER_SESSION = 4096
 _MAX_SESSIONS = 256  # a multi-session gateway keeps at most this many lists in memory
 _MAX_LIST_BYTES = 4 * 1024 * 1024
@@ -43,8 +52,11 @@ _MAX_RECORD_BYTES = 1024 * 1024
 
 _LOCK = threading.RLock()
 _LOCAL = threading.local()
-# list path -> {"sig": (mtime_ns, size) | None, "values": tuple[str, ...] longest first}
+# list path -> {"sig": (mtime_ns, size) | None, "values": tuple[str, ...] longest first,
+#              "reply": the subset replies and log lines mask (no notes tokens), longest first}
 _SESSIONS: dict = {}
+# sanitised session id -> list path, for sessions holding values: the log formatter's only lookup.
+_SID_INDEX: dict = {}
 # Counted warnings (no values): missing/unreadable list or record, refused class, cap hit.
 WARNINGS: dict = {}
 # Kinds already logged by this process: each logs once, the counter keeps counting silently.
@@ -75,8 +87,8 @@ def _fleet_root() -> Path:
     return home.parent.parent if home.parent.name == "profiles" else home
 
 
-def _session_ids() -> list:
-    """The ids op-cached-read may have named the list after (it prefers HERMES_SESSION_KEY), sanitised alike."""
+def _raw_session_ids() -> list:
+    """The unsanitised ids of the current session (HERMES_SESSION_KEY first, then the session id)."""
     raw = [os.environ.get("HERMES_SESSION_KEY", ""), os.environ.get("HERMES_SESSION_ID", "")]
     # Never import gateway.session_context from here: the redactor runs mid-turn, and an import would
     # register new loggers during the turn. Use it only when the gateway has already loaded it.
@@ -86,19 +98,35 @@ def _session_ids() -> list:
             raw = [ctx.get_session_env("HERMES_SESSION_KEY", ""), ctx.resolve_current_session_id() or ""]
         except Exception:
             pass
+    return raw
+
+
+def _sanitise(raw) -> list:
     out = []
     for v in raw:
-        sid = re.sub(r"[^\w.-]", "_", v)[:80] if v else ""
+        sid = re.sub(r"[^\w.-]", "_", v)[:80] if isinstance(v, str) and v else ""
         if sid and sid not in out:
             out.append(sid)
     return out
 
 
-def _forms(value: str):
-    """The whole value, each line, each whitespace token; only those of MIN_LEN or more chars. Each
-    also as it reads inside JSON text when that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
+def _session_ids() -> list:
+    """The ids op-cached-read may have named the list after (it prefers HERMES_SESSION_KEY), sanitised alike."""
+    return _sanitise(_raw_session_ids())
+
+
+def log_session_ids() -> tuple:
+    """Raw ids the log record factory stamps on a record while some session holds values, so the
+    formatter on the listener thread (no session context there) can find that session's set."""
+    return tuple(v for v in _raw_session_ids() if v)
+
+
+def _forms(value: str, tokens: bool = True):
+    """The whole value, each line, each whitespace token (``tokens``); only those of MIN_LEN or more chars.
+    Each also as it reads inside JSON text when that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
     seen = set()
-    for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()), *value.split()):
+    for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()),
+                 *(value.split() if tokens else ())):
         if len(cand) < MIN_LEN:
             continue
         for form in (cand, json.dumps(cand)[1:-1], json.dumps(cand, ensure_ascii=False)[1:-1]):
@@ -172,8 +200,9 @@ def _read_record_value(path, *, quiet: bool = False):
     return value
 
 
-def _load(list_path: Path, cache_dirs: tuple, known: tuple = ()):
-    """Parse the served list; return ``known`` plus every registrable form, longest first.
+def _load(list_path: Path, cache_dirs: tuple, known: tuple = (), known_reply: tuple = ()):
+    """Parse the served list; return ``(values, reply)``: ``known`` plus every registrable form, and
+    ``known_reply`` plus the forms replies and log lines mask, each longest first.
 
     Fail-keep: None when the list itself cannot be read (the caller keeps ``known`` and retries);
     a bad row or record is skipped and never stops the other rows loading."""
@@ -186,6 +215,7 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = ()):
     if len(raw) > _MAX_LIST_BYTES:
         _count("list_too_large")
     values: dict = dict.fromkeys(known)
+    reply: dict = dict.fromkeys(known_reply)
     records: dict = {}
     for line in raw[:_MAX_LIST_BYTES].decode("utf-8", "replace").splitlines():
         if not line.strip():
@@ -199,7 +229,8 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = ()):
             _count("list_bad_line")
             continue
         try:
-            if str(row.get("class") or "") == _PRINTABLE_CLASS:
+            cls = str(row.get("class") or "")
+            if cls == _PRINTABLE_CLASS:
                 continue
             paths = _record_paths(cache_dirs, row)
             if not paths:
@@ -223,14 +254,26 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = ()):
                 _count("cap_reached")
                 break
             values[form] = None
-    return tuple(sorted(values, key=len, reverse=True))
+        for form in _forms(value, tokens=cls != _NOTES_CLASS):
+            if form in values:
+                reply[form] = None
+    return (tuple(sorted(values, key=len, reverse=True)), tuple(sorted(reply, key=len, reverse=True)))
 
 
 def served_values() -> tuple:
     """Every form registered for the current session, longest first (refreshes on a list change)."""
+    return _collect("values")
+
+
+def served_reply_values() -> tuple:
+    """The forms replies mask for the current session (no notes tokens), longest first."""
+    return _collect("reply")
+
+
+def _collect(kind: str) -> tuple:
     if getattr(_LOCAL, "busy", False):  # a log record emitted while loading: use what is cached
         with _LOCK:
-            return tuple(v for s in _SESSIONS.values() for v in s["values"])
+            return tuple(v for s in _SESSIONS.values() for v in s[kind])
     _LOCAL.busy = True
     loaded = []
     try:
@@ -262,26 +305,33 @@ def served_values() -> tuple:
                     if sig is None and entry is None:
                         _count("list_missing")
                     known = entry["values"] if entry is not None else ()
-                    values = _load(path, cache_dirs, known) if sig is not None else known
-                    if values is None:
+                    known_reply = entry["reply"] if entry is not None else ()
+                    got = _load(path, cache_dirs, known, known_reply) if sig is not None else (known, known_reply)
+                    if got is None:
                         # Fail-keep (Prism 607fa50290f6 / 1b710f846949): keep every form already
                         # loaded and leave the old signature so the next call retries the read.
-                        values, sig = known, (entry["sig"] if entry is not None else None)
+                        got, sig = (known, known_reply), (entry["sig"] if entry is not None else None)
+                    values, reply = got
                     _SESSIONS.pop(key, None)
-                    entry = {"sig": sig, "values": values}
+                    entry = {"sig": sig, "values": values, "reply": reply}
                     # Prism d4ca81a1f4d8: a session with no list and no values takes no slot; eviction
                     # drops the oldest value-less entry first and never one of the current session's.
                     if sig is not None or values:
                         _SESSIONS[key] = entry
+                        if values:
+                            _SID_INDEX[sid] = key
                         current = {str(root / "state" / "secret-served" / f"{s}.jsonl") for s in sids}
                         while len(_SESSIONS) > _MAX_SESSIONS:
                             others = [k for k in _SESSIONS if k not in current]
                             if not others:
                                 break
                             del _SESSIONS[next((k for k in others if not _SESSIONS[k]["values"]), others[0])]
+                        if len(_SID_INDEX) > _MAX_SESSIONS:  # drop ids whose list was evicted
+                            for s in [s for s, k in _SID_INDEX.items() if k not in _SESSIONS]:
+                                del _SID_INDEX[s]
                     if sig is not None and values is not known:
                         loaded.append(len(values))
-                out.extend(entry["values"])
+                out.extend(entry[kind])
         return tuple(sorted(set(out), key=len, reverse=True)) if len(sids) > 1 else tuple(out)
     finally:
         _LOCAL.busy = False
@@ -310,8 +360,77 @@ def redact_served_values(text: str) -> str:
     return text
 
 
+_SWITCH_TTL_S = 5.0
+_SWITCH_CACHE: dict = {}  # profile home -> (monotonic expiry, on)
+
+
+def _switch_on() -> bool:
+    """``security.redact_served_in_replies_and_logs`` (default true; unreadable config keeps it on).
+    Re-read at most every few seconds per profile home: a config read costs ~0.6 ms, a log line must not."""
+    try:
+        from hermes_constants import get_hermes_home
+        home = str(get_hermes_home())
+    except Exception:
+        home = ""
+    now = time.monotonic()
+    cached = _SWITCH_CACHE.get(home)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    try:
+        from hermes_cli.config import load_config_readonly
+        value = (load_config_readonly().get("security") or {}).get(_SWITCH)
+    except Exception:
+        value = None
+    if value is None or isinstance(value, bool):
+        on = value is not False
+    else:
+        on = str(value).strip().lower() in {"1", "true", "yes", "on"}
+    _SWITCH_CACHE[home] = (now + _SWITCH_TTL_S, on)
+    return on
+
+
+def _mask(text: str, values) -> str:
+    for value in values:
+        if value in text:
+            text = text.replace(value, MASK)
+    return text
+
+
+def redact_served_in_reply(text):
+    """The model's own reply (stored row and every send, t_6561e4ed): served values masked exactly.
+    Returns ``text`` itself when nothing matches; a session with no values costs the one list lookup."""
+    if not isinstance(text, str) or len(text) < MIN_LEN:
+        return text
+    try:
+        values = served_reply_values()
+    except Exception:
+        _count("load_failed")
+        return text
+    if not values or not _switch_on():
+        return text
+    return _mask(text, values)
+
+
+def redact_served_in_log(text, session_ids) -> str:
+    """A formatted log line from the session(s) ``session_ids`` names (stamped on the record by the
+    record factory). Memory only: a dictionary miss when no session holds values."""
+    if not _SID_INDEX or not session_ids or not isinstance(text, str) or len(text) < MIN_LEN:
+        return text
+    with _LOCK:
+        values: dict = {}
+        for sid in _sanitise(session_ids):
+            entry = _SESSIONS.get(_SID_INDEX.get(sid, ""))
+            if entry is not None:
+                values.update(dict.fromkeys(entry["reply"]))
+    if not values or not _switch_on():
+        return text
+    return _mask(text, sorted(values, key=len, reverse=True))
+
+
 def clear_served_values() -> None:
     """Drop every cached session list (tests / profile teardown)."""
     with _LOCK:
         _SESSIONS.clear()
+        _SID_INDEX.clear()
         _LOGGED.clear()
+        _SWITCH_CACHE.clear()
