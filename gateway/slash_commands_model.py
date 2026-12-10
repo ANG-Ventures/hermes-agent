@@ -959,12 +959,18 @@ class GatewayModelCommandsMixin:
     # ------------------------------------- agent-requested route change (session_model tool)
 
     def _agent_route_source(self, session_key: str):
-        """The routing origin (SessionSource) of ``session_key``, or None."""
+        """The routing origin (SessionSource) of ``session_key``, or None: a COPY with the receiving
+        bot's identity pinned (``_restored_source`` + ``replace_source``), so slash access and
+        delivery follow the transport profile, never the runtime profile's heuristics."""
+        from gateway.session_identity import replace_source
+
         store = getattr(self, "session_store", None)
         entry = None
         with contextlib.suppress(Exception):
             entry = store.entry_for(session_key) if store is not None else None
-        return getattr(entry, "origin", None)
+        if entry is None or getattr(entry, "origin", None) is None:
+            return None
+        return replace_source(self._restored_source(entry))
 
     def _preview_agent_model_switch(self, session_key: str, model_args: str):
         """Resolve ``/model <model_args>`` for ``session_key`` WITHOUT committing anything: the
@@ -1029,7 +1035,8 @@ class GatewayModelCommandsMixin:
         if source is None:
             return "this session has no routing origin; ask the user to type /model instead"
         if user_id and str(getattr(source, "user_id", "") or "") != str(user_id):
-            source = dataclasses.replace(source, user_id=str(user_id))
+            from gateway.session_identity import replace_source
+            source = replace_source(source, user_id=str(user_id))  # keeps the pinned transport identity
         for text in commands:
             denied = self._check_slash_access(source, text.split()[0].lstrip("/"))
             if denied:

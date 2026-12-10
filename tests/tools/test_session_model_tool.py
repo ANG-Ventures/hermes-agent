@@ -69,6 +69,31 @@ async def test_preview_calls_the_resolver_exactly_as_typed_model_does(tmp_path, 
     assert len(calls) == 2 and calls[0] == calls[1], calls
 
 
+@pytest.mark.asyncio
+async def test_preview_and_typed_model_resolve_from_the_same_channel_route(tmp_path, monkeypatch):
+    """Prism 97a261bf288d repro shape: global provider A, this chat's channel_overrides provider B,
+    no session override. The live typed /model (gateway/slash_commands.py, which the runner's MRO
+    resolves) layers the channel override exactly as the preview does: both call the resolver
+    with current_provider=B."""
+    from hermes_cli.model_switch import ModelSwitchResult
+
+    runner, key = _runner(tmp_path, monkeypatch)
+    runner._channel_override_for = lambda source: SimpleNamespace(provider="nous", model=None)
+    calls = []
+
+    def _fake_switch(**kwargs):
+        calls.append(kwargs)
+        return ModelSwitchResult(success=False, error_message="stop")
+
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", _fake_switch)
+    await runner._handle_model_command(
+        MessageEvent(text="/model deepseek/deepseek-v4-pro --session", message_type=MessageType.TEXT, source=SOURCE))
+    await asyncio.to_thread(runner._preview_agent_model_switch, key, "deepseek/deepseek-v4-pro --session")
+
+    assert len(calls) == 2 and calls[0] == calls[1], calls
+    assert calls[0]["current_provider"] == "nous"
+
+
 @pytest.mark.parametrize("target", sorted(_ROUTES))
 def test_preview_returns_the_resolved_route(tmp_path, monkeypatch, target):
     from hermes_cli.model_switch import ModelSwitchResult
@@ -203,6 +228,32 @@ def test_queue_applies_the_slash_access_policy_to_the_turns_sender(tmp_path, mon
     assert adapter.callbacks == [] and checked == [("not-admin", "reasoning")]
     assert runner._queue_agent_route_request(key, ["/model neon --session", "/reasoning high"], user_id="admin") is None
     assert checked[1:] == [("admin", "model"), ("admin", "reasoning")]
+
+
+def test_queue_authorizes_against_the_receiving_bot_identity(tmp_path, monkeypatch):
+    """Prism 24327f74f012: the sender swap must keep the receiving bot's pinned identity, or
+    policy_for_runner_source falls back to source.profile (the runtime profile) and a satellite with
+    no slash policy reads as open."""
+    import dataclasses
+    from pathlib import Path
+
+    from gateway.session_identity import RoutingIdentity, identity_of
+
+    runner, key = _runner(tmp_path, monkeypatch)
+    origin = dataclasses.replace(SOURCE, user_id="admin")
+    pinned = RoutingIdentity(transport_profile="default", runtime_profile="satellite",
+                             authorization_home=Path(tmp_path), runtime_home=Path(tmp_path),
+                             multiplexed=True, transport=None)
+    origin._identity = pinned
+    runner.session_store = SimpleNamespace(entry_for=lambda k: SimpleNamespace(origin=origin, transport_profile="default"))
+    adapter = _Adapter(key)
+    runner._delivery_adapter_for = lambda source: adapter
+    seen = []
+    runner._check_slash_access = lambda source, cmd: seen.append((source.user_id, identity_of(source))) or None
+
+    assert runner._queue_agent_route_request(key, ["/reasoning high"], user_id="not-admin") is None
+    assert seen == [("not-admin", pinned)]
+    assert origin.user_id == "admin"  # the stored origin is not mutated by the sender swap
 
 
 @pytest.mark.asyncio
