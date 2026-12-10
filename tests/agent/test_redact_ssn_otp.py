@@ -421,3 +421,27 @@ def test_fallback_rebuild_does_not_reach_across_a_masked_ssn(id_value, layout):
     for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
         assert _NESTED_SSN not in out and nested not in out and backup not in out, out
         assert json.loads(out)["id"] == sid, out
+
+
+_SSN_A, _SSN_B = "1234" + "56789", "9876" + "54321"
+# Raw documents for the guard-vs-pattern-only differential (Prism d83577b018b3: a literal "SSN*" string beside a
+# second number; the pattern pass masks both, the rebuild must not hand either back).
+_DIFF_RAW_DOCS = [
+    '{"ssn":[%s],"row":["SSN*",%s]}' % (_SSN_A, _SSN_A),
+    '{"ssn":[%s],"row":["SSN*",%s]}' % (_SSN_A, _SSN_B),
+    '{"ssn":[%s],"row":["SSN*",%s]}' % (_SSN_B, _SSN_A),
+    '{"ssn": [%s], "row": ["SSN*", %s]}' % (_SSN_A, _SSN_B),
+]
+
+
+@pytest.mark.parametrize("raw", _DIFF_RAW_DOCS)
+def test_guard_output_never_less_masked_than_pattern_only(raw, monkeypatch):
+    surfaces = (lambda t: redact_sensitive_text(t, force=True), lambda t: redact_terminal_output(t, "cat r.json"))
+    guarded = [f(raw) for f in surfaces]
+    monkeypatch.setattr(redact, "_json_structural_guard", lambda raw, out, *a: out)
+    plain = [f(raw) for f in surfaces]
+    for p, g in zip(plain, guarded):
+        for s in (_SSN_A, _SSN_B):
+            if s in raw and s not in p:
+                assert s not in g, (s, p, g)
+    assert _SSN_A not in guarded[0]

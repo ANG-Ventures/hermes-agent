@@ -1539,7 +1539,20 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
                 return out
     if redact_registered_vault_values(rebuilt) != rebuilt:  # a registered value is back: discard the rebuild
         return out
+    if rebuilt != out and _guard_unmasks(raw, out, rebuilt):
+        return out
     return rebuilt
+
+
+# SSN-shaped runs (nine digits not inside a longer digit run; 3-2-4 dashed) and base32 runs of 16+ characters.
+_GUARD_SENSITIVE_RUN_RE = re.compile(
+    r"(?<!\d)(?:\d{9}|\d{3}-\d{2}-\d{4})(?!\d)|(?<![A-Za-z2-7])[A-Za-z2-7]{16,}(?![A-Za-z2-7])")
+
+
+def _guard_unmasks(raw: str, out: str, rebuilt: str) -> bool:
+    """The guard's last check, true by construction: a run the pattern pass masked (in ``raw``, absent from
+    ``out``) that is back in the rebuild means the rebuild is less masked, and the pattern output stands."""
+    return any(d not in out and d in rebuilt for d in set(_GUARD_SENSITIVE_RUN_RE.findall(raw)))
 
 
 _JSON_WORD_RE = re.compile(r"[A-Za-z0-9]{4,}")
