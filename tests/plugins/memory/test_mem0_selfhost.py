@@ -989,6 +989,241 @@ def test_temporal_parse_failure_is_non_fatal(monkeypatch, tmp_path):
     assert client.searches[-1]["top_k"] == 3         # fell back to plain fetch (no window)
 
 
+class _TwoLegClient:
+    """Reranked leg returns ``ranked``; the un-reranked deep leg returns ``deep`` (t_d8fba4f2)."""
+    def __init__(self, ranked, deep, deep_delay=0.0, deep_error=None, suppressible=True):
+        self._ranked, self._deep = ranked, deep
+        self._deep_delay, self._deep_error = deep_delay, deep_error
+        self._suppressible = suppressible
+        self.probes = 0
+        self.searches = []
+        self._lock = threading.Lock()
+
+    def recall_log_suppressible(self):
+        self.probes += 1
+        return self._suppressible
+
+    def search(self, **kwargs):
+        with self._lock:
+            self.searches.append(kwargs)
+        if kwargs.get("rerank"):
+            return {"results": list(self._ranked)}
+        if self._deep_delay:
+            time.sleep(self._deep_delay)
+        if self._deep_error:
+            raise self._deep_error
+        return {"results": list(self._deep)}
+
+    def get_all(self, **kwargs):
+        return {"results": []}
+
+
+_RANKED = [
+    {"id": "r1", "memory": "ranked out-of-window", "score": 0.9, "created_at": "2026-05-01T12:00:00+00:00"},
+    {"id": "r2", "memory": "ranked in-window", "score": 0.8, "created_at": "2026-06-20T18:00:00+00:00"},
+    {"id": "r3", "memory": "ranked out-of-window 2", "score": 0.7, "created_at": "2026-06-01T12:00:00+00:00"},
+]
+_DEEP = [
+    {"id": "r1", "memory": "ranked out-of-window", "score": 0.5, "created_at": "2026-05-01T12:00:00+00:00"},
+    {"id": "d1", "memory": "deep in-window", "score": 0.3, "created_at": "2026-06-21T05:16:00+00:00"},
+    {"id": "d2", "memory": "deep out-of-window", "score": 0.2, "created_at": "2026-04-01T12:00:00+00:00"},
+]
+
+
+def _reranked_temporal_provider(monkeypatch, tmp_path, client):
+    provider = _temporal_provider(monkeypatch, tmp_path, client, temporal_search=True,
+                                  rerank="builtin")
+    monkeypatch.setattr(provider, "_rerank_killed", lambda: False)
+    monkeypatch.setattr(provider, "_observe_rerank_response", lambda *a, **k: None)
+    return provider
+
+
+def test_temporal_reranked_never_reranks_the_deep_pool(monkeypatch, tmp_path):
+    """t_d8fba4f2 latency: the reranked search keeps top_k (as with the feature off) and the
+    deep pool is a second, UN-reranked fetch; nothing ever reranks overfetch rows."""
+    client = _TwoLegClient(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    assert provider._temporal_overfetch == 20                       # default deep pool
+    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    legs = sorted((bool(s["rerank"]), s["top_k"]) for s in client.searches)
+    assert legs == [(False, 20), (True, 3)]
+
+
+def test_temporal_reranked_merge_order(monkeypatch, tmp_path):
+    """In-window reranked rows first, then in-window rows only the deep pool found, then the
+    out-of-window reranked rows; the result is trimmed to top_k."""
+    client = _TwoLegClient(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+    assert [r["memory"] for r in out["results"]] == [
+        "ranked in-window", "deep in-window", "ranked out-of-window"]
+
+
+def test_temporal_reranked_late_deep_pool_is_dropped(monkeypatch, tmp_path):
+    """A deep leg slower than the reranked leg plus the grace is dropped, not waited for."""
+    import plugins.memory.mem0 as mod
+    client = _TwoLegClient(_RANKED, _DEEP, deep_delay=1.0)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    t0 = time.monotonic()
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+    assert time.monotonic() - t0 < 1.0 - mod._TEMPORAL_DEEP_GRACE_S / 2
+    assert [r["memory"] for r in out["results"]] == [
+        "ranked in-window", "ranked out-of-window", "ranked out-of-window 2"]
+    provider.shutdown()
+
+
+def test_temporal_reranked_failed_deep_pool_keeps_recall(monkeypatch, tmp_path):
+    client = _TwoLegClient(_RANKED, _DEEP, deep_error=RuntimeError("deep down"))
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+    assert out["count"] == 3
+    assert out["results"][0]["memory"] == "ranked in-window"
+
+
+def test_temporal_reranked_no_window_is_one_unchanged_search(monkeypatch, tmp_path):
+    client = _TwoLegClient(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what is my postgres password", "top_k": 3}))
+    assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
+    assert [r["memory"] for r in out["results"]] == [r["memory"] for r in _RANKED]
+
+
+def test_temporal_deep_leg_is_sent_unlogged(monkeypatch, tmp_path):
+    """One question = one recall event: the deep leg carries no_recall_log, the reranked one does not."""
+    client = _TwoLegClient(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    flags = sorted((bool(s["rerank"]), bool(s.get("no_recall_log"))) for s in client.searches)
+    assert flags == [(False, True), (True, False)]
+
+
+def test_temporal_deep_leg_skipped_when_the_store_would_log_it(monkeypatch, tmp_path):
+    """A key the store does not honour the no-log header for (scoped/per-user key, AUTH_DISABLED):
+    no second search; the result is the reranked list with the in-window boost of the single search."""
+    client = _TwoLegClient(_RANKED, _DEEP, suppressible=False)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+    assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
+    assert client.probes == 1
+    assert [r["memory"] for r in out["results"]] == [
+        "ranked in-window", "ranked out-of-window", "ranked out-of-window 2"]
+
+
+def test_temporal_deep_leg_skipped_for_a_client_without_the_probe(monkeypatch, tmp_path):
+    """A client that cannot send the no-log header (Platform client) never gets a second search."""
+    class _NoProbe(_TwoLegClient):
+        recall_log_suppressible = None
+    client = _NoProbe(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
+
+
+def _rest_client_with_server(statuses):
+    """A _DirectRestMem0Client against a local server; ``statuses`` maps path -> HTTP status.
+    Returns (client, seen) where seen lists (method, path, no-recall-log header) per request."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import plugins.memory.mem0 as mod
+    seen = []
+
+    class _H(BaseHTTPRequestHandler):
+        def _reply(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            seen.append((self.command, self.path, self.headers.get_all("X-Mem0-No-Recall-Log")))
+            code = statuses.get(self.path, 200)
+            if code in (301, 302, 307, 308):
+                self.send_response(code)
+                self.send_header("Location", "/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b'{"results": []}' if code == 200 else b'{"detail": "no"}'
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = _reply
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    client = mod._DirectRestMem0Client(host=f"http://127.0.0.1:{server.server_address[1]}",
+                                       admin_api_key="k", agent_id="a", user_id="ace")
+    return client, seen, server
+
+
+def test_rest_client_no_recall_log_header_only_when_asked():
+    client, seen, server = _rest_client_with_server({})
+    try:
+        client.search(query="q", top_k=3)
+        client.search(query="q", top_k=20, rerank=False, no_recall_log=True)
+    finally:
+        server.shutdown()
+    assert seen == [("POST", "/search", None), ("POST", "/search", ["1"])]
+
+
+@pytest.mark.parametrize("status,verdict", [(200, True), (403, False), (404, False)])
+def test_rest_client_recall_log_probe_is_get_pages_and_cached(status, verdict):
+    """GET /pages answers 200 only to the admin key, the one principal the store honours the
+    no-log header for; 403 (scoped/per-user key, JWT) and 404 (AUTH_DISABLED, older store) are no."""
+    client, seen, server = _rest_client_with_server({"/pages": status})
+    try:
+        assert client.recall_log_suppressible() is verdict
+        assert client.recall_log_suppressible() is verdict
+    finally:
+        server.shutdown()
+    assert seen == [("GET", "/pages", None)]                 # one probe per key
+
+
+def test_rest_client_recall_log_probe_never_follows_a_redirect():
+    """Prism 09991063b8c0: the probe does not re-send X-API-Key to a redirect target; a redirect is 'no'."""
+    client, seen, server = _rest_client_with_server({"/pages": 302})
+    try:
+        assert client.recall_log_suppressible() is False
+    finally:
+        server.shutdown()
+    assert [s[1] for s in seen] == ["/pages"]                # /elsewhere never requested
+
+
+def test_rest_client_recall_log_probe_network_error_is_no_and_not_cached():
+    import plugins.memory.mem0 as mod
+    client = mod._DirectRestMem0Client(host="http://127.0.0.1:9", admin_api_key="k",
+                                       agent_id="a", user_id="ace")
+    assert client.recall_log_suppressible() is False
+    assert getattr(client, "_recall_log_probe", None) is None
+
+
+def test_rest_client_recall_log_probe_without_a_key_is_no():
+    import plugins.memory.mem0 as mod
+    client = mod._DirectRestMem0Client(host="http://127.0.0.1:9", admin_api_key="",
+                                       agent_id="a", user_id="ace")
+    assert client.recall_log_suppressible() is False
+
+
+def test_temporal_window_is_padded_one_day(monkeypatch, tmp_path):
+    """'June 21st' reaches a row written 22:00 PT on 06-20 (06-21 05:00 UTC) and one on 06-22."""
+    rows = [
+        {"memory": "far", "score": 0.9, "created_at": "2026-05-01T12:00:00+00:00"},
+        {"memory": "day before, PT", "score": 0.5, "created_at": "2026-06-20T08:00:00+00:00"},
+    ]
+    client = _DatedSearchClient(rows)
+    provider = _temporal_provider(monkeypatch, tmp_path, client, temporal_search=True)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 21st", "top_k": 2}))
+    assert out["results"][0]["memory"] == "day before, PT"
+
+
 def test_admin_api_key_is_scrubbed_from_tool_output_after_initialize(monkeypatch, tmp_path):
     """The admin key has no vendor prefix, so only exact-value registration masks it in a
     ``cat mem0.json`` result before state.db / blackbox persist it (t_9627c5fd)."""

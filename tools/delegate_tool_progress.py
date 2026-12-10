@@ -177,7 +177,7 @@ _NESTED_CHILDREN_NOTE = (
 
 def _build_child_system_prompt(
     goal: str, context: Optional[str] = None, *, workspace_path: Optional[str] = None, role: str = "leaf",
-    max_spawn_depth: int = 2, child_depth: int = 1,
+    max_spawn_depth: Optional[int] = None, child_depth: int = 1,
 ) -> str:
     """Focused system prompt for a child agent. role='orchestrator' appends a delegation-capability block (modeled on
     OpenClaw's buildSubagentSystemPrompt); its depth note is literal truth grounded in the passed config so the LLM
@@ -208,6 +208,9 @@ def _build_child_system_prompt(
             parts.append(_CONTEXT_FILES_INTRO + _ctx_files.strip())
     parts.append(_COMPLETION_INSTRUCTIONS)
     if role == "orchestrator":
+        if max_spawn_depth is None:  # the one bound: delegation.max_spawn_depth (production passes it)
+            from tools.delegate_tool_config import _get_max_spawn_depth
+            max_spawn_depth = _get_max_spawn_depth()
         child_note = _LEAF_CHILDREN_NOTE if child_depth + 1 >= max_spawn_depth else _NESTED_CHILDREN_NOTE
         parts.append(
             _ORCHESTRATOR_BLOCK

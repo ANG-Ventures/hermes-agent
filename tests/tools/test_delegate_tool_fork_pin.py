@@ -51,6 +51,10 @@ def test_fork_second_request_unpinned():
     child = _child()
     _arm_first_request_pin(child, _parent(), "fork")
     assert _PIN in _headers(child)
+    # t_855481e7: a retry of the unserved first call keeps the pin; once a call is served it is spent.
+    assert _headers(child)[_PIN] == "sub-vps-16"
+    from agent.fork_ext.relay_headers import note_first_request_served
+    note_first_request_served(child)
     second = _headers(child)
     assert _PIN not in second
     # Still a pool request: affinity headers keep flowing, only the pin is one-shot.

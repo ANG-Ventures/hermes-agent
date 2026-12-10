@@ -32,6 +32,7 @@ def _preview(value: Any) -> str:
 
 from plugins.blackbox.card import render_card
 from plugins.blackbox.cost import compute_turn_cost
+from plugins.blackbox.fork_floor import check_route_pair
 from plugins.blackbox.record import TurnRecord
 from plugins.blackbox import routing
 
@@ -815,6 +816,8 @@ def _build_record(
         cli_invocation_id=kwargs.get("cli_invocation_id"),
         model_slot=model_slot,
         inherit_route=kwargs.get("inherit_route"),
+        inherit_route_requested=kwargs.get("inherit_route_requested"),
+        fork_parent=kwargs.get("fork_parent"),
         # A caller writing on another process's behalf (orphan repair) passes
         # the key explicitly so this process's placement is never stamped.
         placement_host=(
@@ -970,6 +973,8 @@ def _on_session_end(
         )
         if record is None:
             return
+        # Loud, never hidden: requested fork + actual not fork is impossible since t_cbd87e59.
+        check_route_pair(record.inherit_route_requested, record.inherit_route, session_id)
 
         # Serialized with provisional writes/refreshes for the same process:
         # dropping the entry and writing the real row under the lock means a

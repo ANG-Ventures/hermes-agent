@@ -193,3 +193,163 @@ def test_created_at_in_window_bad_input_is_false():
 
 def test_default_tz_is_pacific():
     assert DEFAULT_TZ == "America/Los_Angeles"
+
+
+# ---------------------------------------------------------------------------
+# t_d8fba4f2 parser rules: bare day bound to the named month, early/mid/late
+# <Month> [year], <Month> <year>, and the one-day pad each side.
+# ---------------------------------------------------------------------------
+
+DEC9 = date(2026, 12, 9)  # the gold run's reference date
+
+
+def _pt_days(win):
+    """(first PT day, last PT day inclusive) of a window."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    pt = ZoneInfo(DEFAULT_TZ)
+    return win[0].astimezone(pt).date(), (win[1] - timedelta(microseconds=1)).astimezone(pt).date()
+
+
+@pytest.mark.parametrize("query,first,last", [
+    # the three questions that misparsed on t_a6f1e50d (date phrasing kept, subject replaced)
+    ("Back in late June, what did the guard report (around the 21st)?", date(2026, 6, 21), date(2026, 6, 21)),
+    ("As of mid-August 2026 (around the 16th), which job may fail?", date(2026, 8, 16), date(2026, 8, 16)),
+    ("As of late September 2026 (around the 27th), what did the lane answer?",
+     date(2026, 9, 27), date(2026, 9, 27)),
+])
+def test_bare_day_binds_to_the_month_named_in_the_question(query, first, last):
+    assert _pt_days(parse_temporal_window(query, reference_date=DEC9)) == (first, last)
+
+
+def test_bare_day_named_month_uses_the_written_year():
+    win = parse_temporal_window("in June 2025, around the 3rd", reference_date=DEC9)
+    assert _pt_days(win) == (date(2025, 6, 3), date(2025, 6, 3))
+
+
+def test_bare_day_named_future_month_is_last_year():
+    win = parse_temporal_window("December, around the 25th", reference_date=DEC9)
+    assert _pt_days(win) == (date(2025, 12, 25), date(2025, 12, 25))
+
+
+def test_bare_day_without_a_month_is_the_most_recent_past_such_day():
+    assert _pt_days(parse_temporal_window("around the 21st", reference_date=DEC9)) == (
+        date(2026, 11, 21), date(2026, 11, 21))
+    assert _pt_days(parse_temporal_window("on the 5th", reference_date=DEC9)) == (
+        date(2026, 12, 5), date(2026, 12, 5))
+
+
+def test_named_month_day_after_reference_day_is_last_year():
+    """Prism f7c49a05d3c2: on Dec 28, 'December, around the 30th' is 2025-12-30, not a future day."""
+    win = parse_temporal_window("December, around the 30th", reference_date=date(2026, 12, 28))
+    assert _pt_days(win) == (date(2025, 12, 30), date(2025, 12, 30))
+
+
+def test_modal_may_is_not_the_month():
+    """Prism 5af4b5eef73a: 'May I ...' is the modal verb; the bare 21st stays the most recent 21st."""
+    win = parse_temporal_window("May I see the notes from the 21st?", reference_date=DEC9)
+    assert _pt_days(win) == (date(2026, 11, 21), date(2026, 11, 21))
+    win = parse_temporal_window("in May, around the 21st", reference_date=DEC9)
+    assert _pt_days(win) == (date(2026, 5, 21), date(2026, 5, 21))
+
+
+@pytest.mark.parametrize("query,first,last", [
+    # Prism 5af4b5eef73a follow-up: a qualified May is always the month, pronoun after it or not
+    ("late May it rained a lot", date(2026, 5, 21), date(2026, 5, 31)),        # early/mid/late
+    ("early May we moved the rack", date(2026, 5, 1), date(2026, 5, 10)),
+    ("mid-May they called back", date(2026, 5, 11), date(2026, 5, 20)),
+    ("late May 2025 I think", date(2025, 5, 21), date(2025, 5, 31)),          # + year
+    ("May 2026 we shipped it", date(2026, 5, 1), date(2026, 5, 31)),           # a year
+    ("May 21 we met", date(2026, 5, 21), date(2026, 5, 21)),                   # a day number
+    ("the 21st of May I think", date(2026, 5, 21), date(2026, 5, 21)),
+    ("late May it rained, around the 27th", date(2026, 5, 27), date(2026, 5, 27)),  # bare day anchor
+    ("May 2025 we said, around the 3rd", date(2025, 5, 3), date(2025, 5, 3)),
+])
+def test_qualified_may_is_always_the_month(query, first, last):
+    assert _pt_days(parse_temporal_window(query, reference_date=DEC9)) == (first, last)
+
+
+def test_earliest_month_anchors_the_bare_day_over_a_later_qualified_month():
+    """Prism 78d174f98fae: a later 'late July' must not steal the bare day from 'June 2025'."""
+    win = parse_temporal_window(
+        "In June 2025, around the 3rd, what did we decide about the late July rollout?",
+        reference_date=DEC9)
+    assert _pt_days(win) == (date(2025, 6, 3), date(2025, 6, 3))
+
+
+@pytest.mark.parametrize("query", [
+    "May I see the notes?",              # bare modal May, no other date word
+    "May we talk about the 3rd item?",
+    "running late may slip the release",  # lowercase: the verb after an adverb
+    "early may we start",
+])
+def test_bare_or_lowercase_may_is_not_a_window(query):
+    assert parse_temporal_window(query, reference_date=DEC9, pad_days=1) is None
+
+
+def test_lowercase_may_is_a_verb_not_the_month():
+    win = parse_temporal_window("the job may fail on the 21st", reference_date=DEC9)
+    assert _pt_days(win) == (date(2026, 11, 21), date(2026, 11, 21))
+
+
+@pytest.mark.parametrize("query,first,last", [
+    ("As of early July 2026", date(2026, 7, 1), date(2026, 7, 10)),
+    ("what broke mid-July", date(2026, 7, 11), date(2026, 7, 20)),
+    ("As of late August 2026", date(2026, 8, 21), date(2026, 8, 31)),
+    ("late February 2028", date(2028, 2, 21), date(2028, 2, 29)),       # leap year end
+    ("late Sept, 2025", date(2025, 9, 21), date(2025, 9, 30)),
+    ("early December", date(2026, 12, 1), date(2026, 12, 10)),          # current month
+    ("late December", date(2026, 12, 21), date(2026, 12, 31)),          # month has begun: this year
+])
+def test_early_mid_late_month(query, first, last):
+    assert _pt_days(parse_temporal_window(query, reference_date=DEC9)) == (first, last)
+
+
+def test_early_month_not_yet_begun_is_last_year():
+    win = parse_temporal_window("early March", reference_date=date(2026, 2, 10))
+    assert _pt_days(win) == (date(2025, 3, 1), date(2025, 3, 10))
+
+
+@pytest.mark.parametrize("query,first,last", [
+    ("under Ace's October 2026 ruling", date(2026, 10, 1), date(2026, 10, 31)),
+    ("the saved November 2026 plan", date(2026, 11, 1), date(2026, 11, 30)),
+    ("Dec, 2025 notes", date(2025, 12, 1), date(2025, 12, 31)),
+])
+def test_month_year_is_the_whole_month(query, first, last):
+    assert _pt_days(parse_temporal_window(query, reference_date=DEC9)) == (first, last)
+
+
+def test_specific_day_beats_month_part():
+    """'late June 2026 (around June 29th)' is the 29th, not the last third."""
+    win = parse_temporal_window("As of late June 2026 (around June 29th)", reference_date=DEC9)
+    assert _pt_days(win) == (date(2026, 6, 29), date(2026, 6, 29))
+
+
+def test_pad_days_widens_one_pt_day_each_side():
+    """The PT/UTC edge: a row written 22:16 PT on 06-14 is 06-15 in UTC; 'June 15th' must reach it."""
+    plain = parse_temporal_window("around June 15th", reference_date=DEC9)
+    padded = parse_temporal_window("around June 15th", reference_date=DEC9, pad_days=1)
+    assert _pt_days(plain) == (date(2026, 6, 15), date(2026, 6, 15))
+    assert _pt_days(padded) == (date(2026, 6, 14), date(2026, 6, 16))
+    assert created_at_in_window("2026-06-15T05:16:00+00:00", plain) is False
+    assert created_at_in_window("2026-06-15T05:16:00+00:00", padded) is True
+
+
+def test_pad_days_is_dst_correct_across_fall_back():
+    """Padding 'November 2nd' reaches back over the 25h fall-back day 11-01 to PT-midnight 11-01."""
+    start, end = parse_temporal_window("on November 2nd", reference_date=DEC9, pad_days=1)
+    assert start == datetime(2026, 11, 1, 7, 0, tzinfo=timezone.utc)   # PDT midnight 11-01
+    assert end == datetime(2026, 11, 4, 8, 0, tzinfo=timezone.utc)     # PST midnight 11-04
+
+
+@pytest.mark.parametrize("query", [
+    "what is the early access flag",
+    "the late fee rule",
+    "which mid-tier plan do I use",
+    "how many rows: 2026 of them",
+    "it may 2026 times retry",            # lowercase may + a number is still not a month
+    "show me the 3rd result",
+    "what does the job do",
+])
+def test_new_rules_do_not_window_questions_without_a_date(query):
+    assert parse_temporal_window(query, reference_date=DEC9, pad_days=1) is None

@@ -101,7 +101,17 @@ _CAPTURE_MAX_TURN_CHARS = 16000
 # /search before the in-window boost re-rank (the window can favour rows below the
 # top_k semantic cut, so we need a deeper pool to surface them — spec §2.1).
 _TEMPORAL_DEFAULT_TZ = "America/Los_Angeles"
-_TEMPORAL_DEFAULT_OVERFETCH = 50
+# A windowed query must cost no more than an unwindowed one. Reranking the 50-row pool is
+# what cost the time (t_d8fba4f2, 40 windowed questions: top-10 reranked 0.66 s median,
+# top-50 reranked 2.01 s, top-50 un-reranked 0.30 s). So the reranked top_k search runs
+# unchanged and the un-reranked deep pool runs beside it; once the reranked list is back,
+# the pool gets this much longer, then it is dropped and the reranked list is used alone.
+# A 50-row deep pool beside it still added +0.25 s at p90 (store contention); 20 rows
+# added +0.05 s at p90 with the same recall on the gold set, hence 20.
+_TEMPORAL_DEFAULT_OVERFETCH = 20
+_TEMPORAL_DEEP_GRACE_S = 0.15
+# One PT day each side: a row written 22:07 PT on the 20th is the 21st in UTC.
+_TEMPORAL_PAD_DAYS = 1
 
 
 def resolve_capture(env_value: Optional[str], config_value: Optional[str]) -> tuple:
@@ -234,6 +244,14 @@ def _url_origin(url: str) -> str:
         return "<unparsed>"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect (it surfaces as the 3xx HTTPError), so a header set on the
+    request is never re-sent to the redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class _DirectRestMem0Client:
     """Small stdlib client for the self-hosted OSS Mem0 server."""
 
@@ -283,10 +301,10 @@ class _DirectRestMem0Client:
         return {k: v for k, v in scope.items() if v is not None and v != ""}
 
     def _request(self, method: str, path: str, *, body: Optional[dict] = None,
-                 params: Optional[dict] = None) -> Any:
+                 params: Optional[dict] = None, **extra) -> Any:
         sent_key = self._admin_api_key
         try:
-            return self._request_once(method, path, body=body, params=params)
+            return self._request_once(method, path, body=body, params=params, **extra)
         except urllib.error.HTTPError as e:
             if e.code != 401 or self._key_refresh is None:
                 raise self._http_error(method, path, e) from e
@@ -298,7 +316,7 @@ class _DirectRestMem0Client:
             logger.warning("mem0: HTTP 401 and mem0.json changed since init; retrying once with the re-read admin key")
             self._admin_api_key = new_key
             try:
-                return self._request_once(method, path, body=body, params=params)
+                return self._request_once(method, path, body=body, params=params, **extra)
             except urllib.error.HTTPError as e2:
                 raise self._http_error(method, path, e2) from e2
 
@@ -315,7 +333,9 @@ class _DirectRestMem0Client:
         )
 
     def _request_once(self, method: str, path: str, *, body: Optional[dict] = None,
-                      params: Optional[dict] = None) -> Any:
+                      params: Optional[dict] = None,
+                      headers: Optional[Dict[str, str]] = None,
+                      follow_redirects: bool = True) -> Any:
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
         query = urllib.parse.urlencode(clean_params)
@@ -332,9 +352,17 @@ class _DirectRestMem0Client:
             req.add_header("Content-Type", "application/json")
         if self._admin_api_key:
             req.add_header("X-API-Key", self._admin_api_key)
+        for name, value in (headers or {}).items():
+            req.add_header(name, value)
 
         try:
-            with urllib.request.urlopen(req, timeout=30, context=self._ssl_context) as resp:
+            if follow_redirects:
+                opened = urllib.request.urlopen(req, timeout=30, context=self._ssl_context)
+            else:  # a redirect is an HTTPError: the X-API-Key never goes to another URL
+                opened = urllib.request.build_opener(
+                    urllib.request.HTTPSHandler(context=self._ssl_context),
+                    _NoRedirectHandler()).open(req, timeout=30)
+            with opened as resp:
                 raw = resp.read()
         except urllib.error.URLError as e:
             if isinstance(e, urllib.error.HTTPError):
@@ -367,9 +395,38 @@ class _DirectRestMem0Client:
                 body[key] = kwargs[key]
         return self._request("POST", "/memories", body=body)
 
+    def recall_log_suppressible(self) -> bool:
+        """True when a ``/search`` sent with ``X-Mem0-No-Recall-Log: 1`` writes no recall_events row.
+
+        The store honours that header only for the admin API key (auth_type admin_api_key,
+        mem0-selfhost-deploy docs/RECALL-LOG.md); a scoped key, a per-user key, a JWT or
+        AUTH_DISABLED is logged regardless. ``GET /pages`` is served to exactly that principal
+        (200; any other gets 403, AUTH_DISABLED and older stores 404) and only lists topic names,
+        so one GET tells. A definite answer is cached per key; a network error is not (False
+        now, asked again next time). Never raises.
+        """
+        key = self._admin_api_key
+        cached = getattr(self, "_recall_log_probe", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        if not key:
+            self._recall_log_probe = (key, False)
+            return False
+        try:
+            self._request_once("GET", "/pages", follow_redirects=False)
+            verdict = True
+        except urllib.error.HTTPError as e:
+            if e.code == 401:  # rotated key: no verdict for the old one; ask again next time
+                return False
+            verdict = False
+        except Exception:
+            return False
+        self._recall_log_probe = (key, verdict)
+        return verdict
+
     def search(self, query=None, filters=None, rerank=None, top_k=None,
                keyword_search=None, reference_date=None,
-               rerank_deadline_ms=None, **kwargs):
+               rerank_deadline_ms=None, no_recall_log=False, **kwargs):
         # reads scope to user_id only (scope_agent=False): cross-session recall +
         # match historical agent-scoped-without-user memories. Explicit agent_id in
         # filters is still honored by _scope.
@@ -389,7 +446,11 @@ class _DirectRestMem0Client:
         ):
             if _flag_val is not None:
                 body[_flag_key] = _flag_val
-        response = self._request("POST", "/search", body=body)
+        if no_recall_log:  # only the admin key is honoured: see recall_log_suppressible
+            response = self._request("POST", "/search", body=body,
+                                     headers={"X-Mem0-No-Recall-Log": "1"})
+        else:
+            response = self._request("POST", "/search", body=body)
         try:
             limit = int(top_k)
         except (TypeError, ValueError):
@@ -618,6 +679,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread = None
         self._prefetch_executor: Optional[ThreadPoolExecutor] = None
+        self._temporal_executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_future: Optional[Future] = None
         self._prefetch_submit_lock = threading.Lock()
         self._prefetch_pending: Optional[str] = None
@@ -1726,6 +1788,42 @@ class Mem0MemoryProvider(MemoryProvider):
             key=lambda r: 0 if created_at_in_window(r.get("created_at"), window) else 1,
         )
 
+    @staticmethod
+    def _merge_temporal(ranked: list, deep: list, window) -> list:
+        """Windowed order without reranking the deep pool (t_d8fba4f2).
+
+        ``ranked`` is the reranked top_k list, exactly what the search returns with the
+        feature off; ``deep`` is the un-reranked over-fetched pool. Order: in-window rows of
+        ``ranked`` (reranked order), then in-window rows only ``deep`` found (its order),
+        then the out-of-window rows of ``ranked``. With no in-window row anywhere the
+        result is ``ranked`` unchanged.
+        """
+        def key(r):
+            return r.get("id") or r.get("memory")
+
+        seen = {key(r) for r in ranked}
+        inside = [r for r in ranked if created_at_in_window(r.get("created_at"), window)]
+        extra = [r for r in deep
+                 if key(r) not in seen and created_at_in_window(r.get("created_at"), window)]
+        outside = [r for r in ranked if not created_at_in_window(r.get("created_at"), window)]
+        return inside + extra + outside
+
+    def _temporal_deep_leg(self, client, query: str, deep_k: int):
+        """The un-reranked deep fetch, sent unlogged and forgotten-filtered; [] when the store would log it."""
+        if not client.recall_log_suppressible():
+            return []
+        return self._drop_forgotten(self._unwrap_results(client.search(
+            query=query, filters=self._read_filters(), rerank=False,
+            keyword_search=self._keyword_search, top_k=deep_k,
+            no_recall_log=True)))
+
+    def _temporal_pool(self) -> ThreadPoolExecutor:
+        with self._client_lock:
+            if self._temporal_executor is None:
+                self._temporal_executor = _DaemonThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="mem0-temporal")
+            return self._temporal_executor
+
     def system_prompt_block(self) -> str:
         return (
             "# Mem0 Memory\n"
@@ -2365,11 +2463,27 @@ class Mem0MemoryProvider(MemoryProvider):
             window = None
             if self._temporal_search:
                 try:
-                    window = parse_temporal_window(query, tz_name=self._temporal_tz)
+                    window = parse_temporal_window(
+                        query, tz_name=self._temporal_tz, pad_days=_TEMPORAL_PAD_DAYS)
                 except Exception as e:  # never let a parse bug break recall
                     logger.debug("Mem0 temporal parse failed (%s); ignoring window", e)
                     window = None
-            fetch_k = max(top_k, self._temporal_overfetch) if window else top_k
+            # Reranked: never rerank the deep pool (that tripled latency). The reranked
+            # top_k search is unchanged and an un-reranked deep fetch runs beside it.
+            deep_k = max(top_k, self._temporal_overfetch) if window else top_k
+            # One question = one recall_events row set: the deep leg is sent with
+            # X-Mem0-No-Recall-Log, and runs only when the store is known to honour it for
+            # this key (admin key). Otherwise it is skipped and the reranked search stands
+            # alone (the feature degrades to the single search, never a double-logged one).
+            deep = None
+            if (window is not None and rerank and deep_k > top_k
+                    and callable(getattr(client, "recall_log_suppressible", None))):
+                try:
+                    deep = self._temporal_pool().submit(
+                        self._temporal_deep_leg, client, query, deep_k)
+                except Exception as e:
+                    logger.debug("Mem0 temporal deep fetch not started (%s)", e)
+            fetch_k = top_k if rerank else deep_k  # un-reranked: one deep fetch is cheap
             try:
                 response = client.search(
                     query=query, filters=self._read_filters(), rerank=rerank,
@@ -2378,7 +2492,14 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._observe_rerank_response(response, requested=rerank)
                 results = self._drop_forgotten(self._unwrap_results(response))
                 self._record_success()
-                if window is not None:
+                if deep is not None:
+                    try:
+                        pool = deep.result(timeout=_TEMPORAL_DEEP_GRACE_S)
+                    except Exception as e:  # late or failed: the reranked list stands alone
+                        logger.debug("Mem0 temporal deep fetch dropped (%s)", type(e).__name__)
+                        pool = []
+                    results = self._merge_temporal(results, pool, window)
+                elif window is not None:
                     results = self._apply_temporal_boost(results, window)
                 results = results[:top_k]
                 # INV-7/AC4: explicit search fans out to the gbrain document leg
@@ -2911,6 +3032,9 @@ class Mem0MemoryProvider(MemoryProvider):
         if self._prefetch_executor is not None:
             self._prefetch_executor.shutdown(wait=False, cancel_futures=True)
         self._prefetch_executor = None
+        if self._temporal_executor is not None:
+            self._temporal_executor.shutdown(wait=False, cancel_futures=True)
+        self._temporal_executor = None
         self._prefetch_future = None
         self._prefetch_thread = None
         with self._client_lock:

@@ -76,7 +76,9 @@ def test_refused_seat_pin_ends_the_child_with_its_line():
     error = SimpleNamespace(status_code=503, response=SimpleNamespace(headers={"x-pool-pin-refused": "drain"}))
     with pytest.raises(fork.ForkPinRefused) as exc:
         fork.raise_if_fork_pin_refused(agent, error)
-    assert str(exc.value) == ROWS["pin_refused"]
+    # t_855481e7: the line names the relay's stated cause, so the caller can decide to wait or go brief-only.
+    assert str(exc.value) == ROWS["pin_refused"].replace(" for the fork;", " for the fork (drain);")
+    assert exc.value.reason == "pin_refused:drain"
 
 
 def test_delegate_task_entry_point_returns_the_one_line(monkeypatch, built):

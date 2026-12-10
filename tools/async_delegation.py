@@ -49,7 +49,12 @@ _records_lock = threading.Lock()
 # delegation_id -> record dict; kept for the run plus a short completed tail.
 _records: Dict[str, Dict[str, Any]] = {}
 
-_DEFAULT_MAX_ASYNC_CHILDREN = 3
+def _max_async(value: Optional[int]) -> int:
+    """None -> delegation.max_concurrent_children, the one bound every production caller already passes."""
+    if value is not None:
+        return value
+    from tools.delegate_tool import _get_max_async_children
+    return _get_max_async_children()
 # Completed records retained (in memory and in the ledger) for status queries.
 _MAX_RETAINED_COMPLETED = 50
 _MAX_REGISTRY_RECORDS = _store.MAX_REGISTRY_RECORDS
@@ -1571,7 +1576,7 @@ def dispatch_async_delegation(
     *, goal: str, context: Optional[str], toolsets: Optional[List[str]], role: str, model: Optional[str],
     session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], Dict[str, Any]],
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
-    max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, progress_fn: Optional[Callable[[], tuple]] = None,
+    max_async_children: Optional[int] = None, progress_fn: Optional[Callable[[], tuple]] = None,
     durable_spec: Optional[Dict[str, Any]] = None, current_boot_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Spawn ``runner`` on the daemon executor and return a handle immediately.
@@ -1580,6 +1585,7 @@ def dispatch_async_delegation(
     ``progress_fn() -> (token, in_tool)`` enables stale monitoring; omitted = unmonitored.
     ``durable_spec``/``current_boot_id`` register a restart-durable attempt (see ``_dispatch_admitted``).
     Returns ``{"status": "dispatched", "delegation_id"}`` or ``{"status": "rejected", "error"}``."""
+    max_async_children = _max_async(max_async_children)
     delegation_id = _new_delegation_id()
     handle = _dispatch(
         delegation_id=delegation_id, goal=goal, goals=None, context=context,
@@ -1602,7 +1608,7 @@ def dispatch_async_delegation_batch(
     *, goals: List[str], context: Optional[str], toolsets: Optional[List[str]], role: str, model: Optional[str],
     session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], Dict[str, Any]],
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
-    max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, delegation_id: Optional[str] = None,
+    max_async_children: Optional[int] = None, delegation_id: Optional[str] = None,
     progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
     task_indexes: Optional[List[int]] = None,
     task_transcripts: Optional[Dict[str, str]] = None,
@@ -1614,6 +1620,7 @@ def dispatch_async_delegation_batch(
     "total_duration_seconds": N}`` dict. The unit occupies ONE async slot — or joins the slot named
     by ``slot_key`` (in-unit parallelism is bounded separately) — and produces a SINGLE completion
     event carrying per-task ``results``."""
+    max_async_children = _max_async(max_async_children)
     delegation_id = delegation_id or _new_delegation_id()
     # ``goals`` is the whole call (result task_index indexes it); the unit's own goals label the record.
     unit_goals = [goals[i] for i in task_indexes] if task_indexes is not None else list(goals)
@@ -2568,9 +2575,10 @@ def recover_async_delegations(
     runner_factory: Callable[[Dict[str, Any], str], Any],
     resume_enabled: bool = True,
     profile_home=None,
-    max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN,
+    max_async_children: Optional[int] = None,
 ) -> Dict[str, int]:
     """Claim and submit restartable records once for one profile/boot."""
+    max_async_children = _max_async(max_async_children)
     profile_home = _store.registry_path(profile_home).parent.parent
     from tools import delegate_detached as dd
 

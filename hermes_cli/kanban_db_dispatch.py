@@ -7566,7 +7566,7 @@ def _dispatch_once_locked(
     # tick would then see no origin. Every route entry below skips the ids in ``_pause_held``.
     from hermes_cli import kanban_pause_hold as _kph
     _pause_cache: dict = {}
-    _pause_held = _kph.held_routes(ready_rows, _pause_cache)
+    _pause_held = _kph.held_routes(ready_rows, _pause_cache, conn)
     # One route per row (KWLB D-11): with a pool plan, ONE stable sort puts
     # remote pins first, then non-portable cards (first claim on the local
     # budget), then portable ones; the ORDER BY holds inside each class.
