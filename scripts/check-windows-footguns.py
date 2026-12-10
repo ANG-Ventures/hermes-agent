@@ -86,6 +86,9 @@ EXCLUDED_DIRS = {
     "site-packages",
     "website/build",
     "optional-skills",  # external skills
+    # Byte copy of NousResearch/hermes-official-plugins google/ (pin in its VENDORED_FROM, t_22ae106a):
+    # fixes land upstream and are re-vendored with scripts/vendor-google-plugin.sh.
+    "_google_official",
 }
 
 # File globs we never scan (beyond the dirs above).

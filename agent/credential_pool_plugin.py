@@ -21,6 +21,7 @@ Contract (documented in website/docs/developer-guide/model-provider-plugin.md):
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Tuple
 
@@ -31,6 +32,50 @@ if TYPE_CHECKING:  # pragma: no cover
     from agent.credential_pool import CredentialPool, PooledCredential
 
 logger = logging.getLogger(__name__)
+
+# Unreadable-stamp rows already warned about (bounded); see plugin_row_is_expiring.
+_UNREADABLE_EXPIRY_WARNED: set[tuple[str, str]] = set()
+# Default proactive refresh skew before ``expires_at_ms`` (ProviderProfile.proactive_refresh_margin_seconds overrides).
+_EXPIRY_SKEW_MS = 120_000
+
+
+def _expiry_skew_ms(provider: str) -> int:
+    try:
+        from providers import get_provider_profile
+
+        profile = get_provider_profile(provider)
+        margin = getattr(profile, "proactive_refresh_margin_seconds", None)
+        if margin is not None and int(margin) > 0:
+            return int(margin) * 1000
+    except (AttributeError, ImportError, TypeError, ValueError):
+        logger.debug("Using default expiry skew for provider %s", provider, exc_info=True)
+    return _EXPIRY_SKEW_MS
+
+
+def plugin_row_is_expiring(entry: PooledCredential, *, unreadable: bool = False) -> bool:
+    """An expiry-stamped OAuth row (a plugin's, or Anthropic's) is due within the skew of ``expires_at_ms``.
+
+    An unreadable stamp returns ``unreadable``: selection passes False so a refresh that does not rewrite the
+    stamp is not repeated every time; a caller deciding whether a failed refresh left a usable bearer passes True.
+
+    The token endpoint's ``expires_in`` is the only clock: many providers issue opaque bearers (Google's
+    ``ya29.*``) with no JWT ``exp`` to decode, so without this a long session sends the dead bearer.
+    """
+    try:
+        return entry.expires_at_ms is not None and int(entry.expires_at_ms) <= int(time.time() * 1000) + _expiry_skew_ms(
+            entry.provider
+        )
+    except (TypeError, ValueError, OverflowError):
+        if (entry.provider, entry.id) not in _UNREADABLE_EXPIRY_WARNED:
+            if len(_UNREADABLE_EXPIRY_WARNED) >= 256:  # bound the set; a row may warn again after a reset
+                _UNREADABLE_EXPIRY_WARNED.clear()
+            _UNREADABLE_EXPIRY_WARNED.add((entry.provider, entry.id))
+            logger.warning(
+                "%s credential %s (%s) has an unreadable expires_at_ms, so Hermes cannot renew it ahead of expiry. "
+                "Sign in to that credential again to repair it.", entry.provider, entry.label or entry.id[:8],
+                entry.source,
+            )
+        return unreadable
 
 
 def apply_plugin_refresh_result(entry: "PooledCredential", result: Any) -> "PooledCredential":

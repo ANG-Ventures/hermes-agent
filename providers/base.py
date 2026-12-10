@@ -12,7 +12,7 @@ Those stay on AIAgent.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -198,6 +198,52 @@ class ProviderProfile:
     # Per-model metadata in the canonical model_overrides schema. Partial entries
     # patch catalog metadata; explicit user overrides still win. Exact model IDs.
     model_capabilities: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    # ── Fields ported from upstream NousResearch/hermes-agent ``providers/base.py`` so the official
+    # ``google`` plugin's profiles construct here (t_22ae106a). Keyword-only, so existing positional
+    # construction keeps its meaning. Consumed in this fork: ``proactive_refresh_margin_seconds``
+    # (agent/credential_pool_plugin.py) and ``single_use_refresh_token``
+    # (hermes_cli/auth_oauth_grants.uses_single_use_refresh_grants). The rest are carried for parity
+    # with upstream (Desktop/dashboard cards, picker placement, catalog rows) and read by nothing yet.
+    _: KW_ONLY
+    # True when the provider is pre-release / not for public listing (upstream discovery surfaces skip it).
+    hidden: bool = False
+    # Opt-in: auxiliary calls forward an explicit max_tokens only on routes known to honor it.
+    forwards_max_tokens: bool = False
+    # Accounts-tab card overrides ``{name, flow, cli_command, docs_url}`` for the Desktop/dashboard.
+    account_card: dict[str, Any] = field(default_factory=dict)
+    # ``account_status() -> Mapping``: that card's live status.
+    account_status: Callable[[], Any] | None = None
+    # In-app PKCE browser sign-in (Desktop/dashboard).
+    start_pkce_login: Callable[[], Any] | None = None
+    # ``disconnect_account(mode="disconnect", sub=None) -> Mapping``: local sign-out vs remote revocation.
+    disconnect_account: Callable[..., Any] | None = None
+    # Proactive OAuth refresh skew in seconds before ``expires_at_ms``; None = pool default (120 s).
+    proactive_refresh_margin_seconds: int | None = None
+    # Env names holding this provider's own secrets (tokens, client secrets).
+    secret_env_vars: tuple[str, ...] = ()
+    # The provider rotates refresh tokens on every use: its pool rows get the same single-grant,
+    # no-profile-fork handling as the built-in single-use-refresh providers.
+    single_use_refresh_token: bool = False
+    # ``setup_reasoning_efforts(model) -> tuple | None``: levels the setup effort picker offers for *model*.
+    setup_reasoning_efforts: Callable[[str], Any] | None = None
+    # Hosts (exact or any subdomain) that serve THIS provider's API.
+    hostnames: tuple = ()
+    # models.dev provider id when it differs from ``name``.
+    models_dev_id: str = ""
+    # Tool calls keep Gemini ``extra_content`` signatures (by provider name).
+    replays_tool_call_signatures: bool = False
+    # Curated ids registered as this provider's row of core's static catalog.
+    static_models: tuple = ()
+    picker_after: str = ""  # provider slug this row follows in the provider list ("" = appended)
+    picker_group: tuple = ()  # (group_id, label, description): fold with same-group rows in pickers
+    catalog_aliases: bool = False  # ``aliases`` also normalize in the model catalog (``/model``, pickers)
+    # Env var overriding ``base_url`` on the registry row when it is not listed in ``env_vars``.
+    base_url_env_var: str = ""
+    # Registry id this provider's row sits right after; "" or an unknown id = appended.
+    registry_after: str = ""
+    # True when ``create_client`` owns this provider's native transport.
+    strict_client: bool = False
 
     # ── Hooks (override in subclass for complex providers) ───
 

@@ -1,0 +1,5 @@
+name: google-ai-ultra
+kind: model-provider
+version: 1.0.2
+description: "Google AI Ultra plan (Gemini 4) via the vendored official google plugin"
+author: Nous Research

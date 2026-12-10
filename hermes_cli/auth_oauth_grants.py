@@ -25,6 +25,19 @@ logger = logging.getLogger("hermes_cli.auth")
 # it through the ``read_credential_pool`` root fallback.
 SINGLE_USE_REFRESH_POOL_PROVIDERS = frozenset({"anthropic", "openai-codex", "xai-oauth", "nous"})
 
+
+def uses_single_use_refresh_grants(provider: str) -> bool:
+    """A built-in single-use-refresh provider, or a plugin profile declaring ``single_use_refresh_token``."""
+    if provider in SINGLE_USE_REFRESH_POOL_PROVIDERS:
+        return True
+    try:
+        from providers import get_provider_profile
+
+        return bool(getattr(get_provider_profile(provider), "single_use_refresh_token", False))
+    except Exception:
+        logger.debug("Could not read provider profile for %s", provider, exc_info=True)
+        return False
+
 # Singleton credential files holding the same single-use grants outside ``auth.json``. Copying one
 # into a profile re-seeds a forked pool row on the profile's next ``load_pool()``.
 SINGLE_USE_OAUTH_SINGLETON_FILES = (".anthropic_oauth.json",)
@@ -113,7 +126,7 @@ def strip_cloned_single_use_oauth_grants(profile_dir: Path) -> Dict[str, Any]:
     if isinstance(pool, dict):
         for provider_id in list(pool):
             entries = pool.get(provider_id)
-            if (provider_id not in SINGLE_USE_REFRESH_POOL_PROVIDERS
+            if (not uses_single_use_refresh_grants(provider_id)
                     or not isinstance(entries, list)):
                 continue
             kept = [e for e in entries if not _is_forkable_pool_row(provider_id, e)]
@@ -352,7 +365,7 @@ def heal_forked_single_use_oauth_grants(provider_id: str) -> Optional[Dict[str, 
     ``{"adopted", "stripped_ids", "files", "providers_block"}`` when something healed, else None.
     Never raises.
     """
-    if provider_id not in SINGLE_USE_REFRESH_POOL_PROVIDERS:
+    if not uses_single_use_refresh_grants(provider_id):
         return None
     try:
         return _heal_forked_single_use_oauth_grants(provider_id)
