@@ -1283,6 +1283,16 @@ _OTP_SEED_LABELED_RE = re.compile(
 )
 
 
+# Set only for the structural guard's backstop over a rebuild: a labelled-SSN match whose label-to-digits gap holds a
+# mask (`"ssn":"*********","id":[9d]`) reaches across an already-masked value into the next field, and is left alone
+# (Prism 42f2bb1d2fe4, 136c07439e4c).
+_SSN_LABEL_SKIP_MASKED = contextvars.ContextVar("_redact_ssn_label_skip_masked", default=False)
+
+
+def _ssn_label_crosses_mask(m) -> bool:
+    return _SSN_LABEL_SKIP_MASKED.get() and "*" in m.group(1)
+
+
 def _ssn_otp_enabled() -> bool:
     """``security.redact_ssn_and_otp_seeds`` (default true); read only when a candidate matched."""
     try:
@@ -1304,7 +1314,8 @@ def _redact_ssn_and_otp_seeds(text: str) -> str:
     # Substring gates on one lowered copy (~0.1 ms / 200 KB) keep the label regexes off ordinary output.
     low = text.lower()
     ssn_dashed = "-" in text and any(_ssn_dashed_hit(text, m.start()) for m in _SSN_DASHED_RE.finditer(text))
-    ssn_labeled = ("ssn" in low or "social" in low) and _SSN_LABELED_RE.search(text)
+    ssn_labeled = ("ssn" in low or "social" in low) and any(
+        not _ssn_label_crosses_mask(m) for m in _SSN_LABELED_RE.finditer(text))
     otp_uri = "otpauth" in low and _OTPAUTH_SECRET_RE.search(text)
     otp_labeled = (("secret" in low or "setup" in low or "authenticator" in low or "manual" in low)
                    and _OTP_SEED_LABELED_RE.search(text))
@@ -1319,7 +1330,8 @@ def _redact_ssn_and_otp_seeds(text: str) -> str:
     if ssn_labeled:
         # A JSON/dict value (`"ssn": 123456789`) gets a quoted mask so the document still parses.
         text = _SSN_LABELED_RE.sub(
-            lambda m: m.group(1) + ('"*********"' if _QUOTED_KEY_TAIL_RE.search(m.group(1)) else "*********"), text)
+            lambda m: m.group(0) if _ssn_label_crosses_mask(m)
+            else m.group(1) + ('"*********"' if _QUOTED_KEY_TAIL_RE.search(m.group(1)) else "*********"), text)
     return text
 
 
@@ -1353,16 +1365,20 @@ def _tracker_field_mask(key: str, value: str):
     return None
 
 
-def _json_has_bare_ssn(value) -> bool:
-    if isinstance(value, dict):
-        return any((isinstance(v, _JsonNumberLiteral) and _SSN_KEY_RE.search(k)
-                    and re.fullmatch(r"\d{9}", v.literal)) or _json_has_bare_ssn(v) for k, v in value.items())
-    if isinstance(value, list):
-        return any(_json_has_bare_ssn(v) for v in value)
-    return False
-
-
 _SSN_RUN_RE = re.compile(r"(?<!\d)(?:\d{9}|\d{3}-\d{2}-\d{4})(?!\d)")
+
+
+def _json_has_bare_ssn(value, under: bool = False) -> bool:
+    """A nine-digit number, or a string holding a nine-digit / 3-2-4 run, anywhere UNDER an SSN key (lists and
+    nested objects, any depth): pretty-printed, those digits are off the key's line and out of the label regex's
+    reach (t_f25345a2)."""
+    if isinstance(value, dict):
+        return any(_json_has_bare_ssn(v, under or bool(_SSN_KEY_RE.search(k))) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_json_has_bare_ssn(v, under) for v in value)
+    if not under:
+        return False
+    return _is_ssn_number(value) or (isinstance(value, str) and _SSN_RUN_RE.search(value) is not None)
 
 
 def _is_ssn_number(v) -> bool:
@@ -1370,12 +1386,18 @@ def _is_ssn_number(v) -> bool:
     return isinstance(v, _JsonNumberLiteral) and re.fullmatch(r"\d{9}", v.literal) is not None
 
 
-def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None):
+def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None, under_ssn=False):
     """``pair`` (rebuild-from-input only): every scalar is also redacted WITH its nearest enclosing ``key``, so a
-    value the patterns mask only because of the key beside it stays masked."""
+    value the patterns mask only because of the key beside it stays masked. ``under_ssn``: inside the value of an
+    SSN key, every nine-digit number and every nine-digit / 3-2-4 run in a string is masked, at any depth."""
     if isinstance(value, list):
-        return [_json_walk_redact(v, leaf, field_mask, ssn_on, pair, key) for v in value]
+        return [_json_walk_redact(v, leaf, field_mask, ssn_on, pair, key, under_ssn) for v in value]
     if not isinstance(value, dict):
+        if under_ssn:
+            if _is_ssn_number(value):
+                return "*********"
+            if isinstance(value, str):
+                value = _SSN_RUN_RE.sub("*********", value)
         if pair is not None and key is not None:
             return pair(key, value)
         return leaf(value) if isinstance(value, str) else value
@@ -1387,7 +1409,7 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
             while f"{new_k}#{n}" in out or f"{new_k}#{n}" in value:
                 n += 1
             new_k = f"{new_k}#{n}"
-        ssn_key = ssn_on and _SSN_KEY_RE.search(k)
+        ssn_key = under_ssn or (ssn_on and _SSN_KEY_RE.search(k) is not None)
         if ssn_key and isinstance(v, str):
             # every nine-digit / 3-2-4 run inside the string, not only a full match (Prism 041192829ba4)
             v = _SSN_RUN_RE.sub("*********", v)
@@ -1397,19 +1419,23 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
         elif masked is not None:
             out[new_k] = masked
         else:
-            out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on, pair, k)
+            out[new_k] = _json_walk_redact(v, leaf, field_mask, ssn_on, pair, k, ssn_key)
     return out
 
 
 _JSON_GUARD_OFF = contextvars.ContextVar("_redact_json_guard_off", default=False)
 
 
-def _pattern_pass(fn, text: str) -> str:
-    """``fn`` (a redact entry point) with the structural guard switched off: the regex passes only."""
+def _pattern_pass(fn, text: str, skip_masked_label: bool = False) -> str:
+    """``fn`` (a redact entry point) with the structural guard switched off: the regex passes only.
+    ``skip_masked_label``: a labelled-SSN match whose gap holds a mask is left alone."""
     token = _JSON_GUARD_OFF.set(True)
+    label_token = _SSN_LABEL_SKIP_MASKED.set(True) if skip_masked_label else None
     try:
         return fn(text)
     finally:
+        if label_token is not None:
+            _SSN_LABEL_SKIP_MASKED.reset(label_token)
         _JSON_GUARD_OFF.reset(token)
 
 
@@ -1499,8 +1525,10 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
     rebuilt = lead + _json_dumps_literals(redacted, ensure_ascii=False, **_json_layout(doc, body)) + tail
     # Backstop: one pattern pass over the rebuild. A change that parses is taken; a change that does not means
     # the rebuild left something the patterns mask, so the pattern output of the input stands (masked beats
-    # parseable).
-    again = _pattern_pass(leaf, rebuilt)
+    # parseable). On both routes the walk has masked the SSN keys' values; a label match whose gap crosses one of
+    # those masks reaches into the next field (``"ssn":"*********","id":[9d]``) and is skipped (Prism 42f2bb1d2fe4,
+    # 136c07439e4c). Label matches that cross no mask still run.
+    again = _pattern_pass(leaf, rebuilt, skip_masked_label=True)
     if again != rebuilt:
         try:
             parse(again.strip())
@@ -1513,7 +1541,20 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
                 return out
     if redact_registered_vault_values(rebuilt) != rebuilt:  # a registered value is back: discard the rebuild
         return out
+    if rebuilt != out and _guard_unmasks(raw, out, rebuilt):
+        return out
     return rebuilt
+
+
+# SSN-shaped runs (nine digits not inside a longer digit run; 3-2-4 dashed) and base32 runs of 16+ characters.
+_GUARD_SENSITIVE_RUN_RE = re.compile(
+    r"(?<!\d)(?:\d{9}|\d{3}-\d{2}-\d{4})(?!\d)|(?<![A-Za-z2-7])[A-Za-z2-7]{16,}(?![A-Za-z2-7])")
+
+
+def _guard_unmasks(raw: str, out: str, rebuilt: str) -> bool:
+    """The guard's last check, true by construction: a run the pattern pass masked (in ``raw``, absent from
+    ``out``) that is back in the rebuild means the rebuild is less masked, and the pattern output stands."""
+    return any(d not in out and d in rebuilt for d in set(_GUARD_SENSITIVE_RUN_RE.findall(raw)))
 
 
 _JSON_WORD_RE = re.compile(r"[A-Za-z0-9]{4,}")
