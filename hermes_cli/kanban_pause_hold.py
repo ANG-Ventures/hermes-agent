@@ -107,6 +107,9 @@ FOLLOWS_ORIGIN_ENV = "KANBAN_PAUSE_FOLLOWS_ORIGIN"
 #: for the allocator; ``kanban_placement_reasons.PLACEMENT_REROUTED_EVENT``
 REROUTE_EVENT = "allocation_rerouted"
 REROUTE_REASON = "origin_host_paused"
+#: kill switch (env): ``KANBAN_PAUSE_HOLD_SOFT=0`` restores the pre-t_05d03cc4 holds (legacy manifest arm keyed on
+#: ``origin_host`` alone; review lane origin-keyed). Default on: only a HARD need (:func:`hard_need`) holds a card.
+SOFT_ENV = "KANBAN_PAUSE_HOLD_SOFT"
 
 
 class _Unreadable:
@@ -425,6 +428,36 @@ def follows_origin() -> bool:
     return os.environ.get(FOLLOWS_ORIGIN_ENV, "").strip().lower() in ("1", "on", "true", "yes")
 
 
+def soft_release_on() -> bool:
+    """t_05d03cc4: a card whose only tie to a held host is ``origin_host`` (where its last run happened to go, a warm
+    checkout) is a SOFT affinity and is never held; it is routed at once and the fwa destination fence keeps it off
+    the held host. ``KANBAN_PAUSE_HOLD_SOFT=0`` (dispatcher env) restores the old holds. Default on."""
+    return os.environ.get(SOFT_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def hard_need(body: Optional[str], host: str, cache: dict, conn=None, task_id: str = "") -> Optional[str]:
+    """What the card itself names on ``host``, or None (a soft affinity). Hard: a ``host:`` pin naming ``host``;
+    ``--workspace-of X`` (the card works in X's directory); a ``--continues`` transfer of state on ``host``. The two
+    state needs are read from ``conn`` only; with no ``conn`` only the pin counts."""
+    if pinned_to(body, host, cache):
+        return f"host: pin {host}"
+    if conn is None or not task_id:
+        return None
+    row = conn.execute("SELECT workspace_of FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None and row[0]:
+        return f"the workspace of {row[0]}"
+    ev = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = 'continues' "
+                      "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    if ev is not None:
+        try:
+            p = json.loads(ev[0] or "{}")
+        except (TypeError, ValueError):
+            p = {}
+        if isinstance(p, dict) and str(p.get("host") or "").lower() in _host_names(host, cache):
+            return f"the state of {p.get('parent') or '?'} (--continues)"
+    return None
+
+
 def _pin_words(cache: dict):
     """``(known_hosts, aliases)`` of the pool registry, read once per tick.
 
@@ -575,7 +608,7 @@ def _load(host: str, cache: dict):
     return doc
 
 
-def decide(origin_host: Optional[str], task_id: str, cache: dict, *, body: Optional[str] = None):
+def decide(origin_host: Optional[str], task_id: str, cache: dict, *, body: Optional[str] = None, conn=None):
     """None | ("wait", "pause_hold (<host>:<id>)") | ("pin", host). Pure over the manifest contents.
 
     ``body`` (a READY card's body; None = unknown) scopes the fwa arm (t_72362742): a live fwa hold on the origin
@@ -584,10 +617,15 @@ def decide(origin_host: Optional[str], task_id: str, cache: dict, *, body: Optio
     unknown lane) and ``KANBAN_PAUSE_FOLLOWS_ORIGIN=1`` keep the origin-keyed hold. The legacy manifest arm is
     always origin-keyed: its resume pins return drained work to its host.
 
+    Soft release (t_05d03cc4, :func:`soft_release_on`): with ``body`` known, a legacy HOLD-phase wait also holds only
+    a card with a :func:`hard_need` on the host, and only while a live fwa hold fences that host as a destination (a
+    manifest-only pause has no destination fence, so it keeps the origin-keyed hold). A held card's reason names
+    the need: ``pause_hold (<host>:<id> needs <what>)``. ``conn`` lets :func:`hard_need` read the state needs.
+
     Never raises: any unexpected failure holds the host's card (fail closed), so neither layer can take a
     dispatch tick or a claim down with something other than :class:`PauseHeld`."""
     try:
-        return _decide(origin_host, task_id, cache, body)
+        return _decide(origin_host, task_id, cache, body, conn)
     except Exception:
         _log.warning("kanban pause_hold: decide(%s) failed; card %s HELD", origin_host, task_id, exc_info=True)
         if origin_host:
@@ -595,17 +633,28 @@ def decide(origin_host: Optional[str], task_id: str, cache: dict, *, body: Optio
         return ("wait", f"{CODE} ({origin_host}:{UNREADABLE})")
 
 
-def _decide(origin_host, task_id, cache, body=None):
+def _decide(origin_host, task_id, cache, body=None, conn=None):
     """Dual-read (SPEC §5.3, §8 P1): a legacy wait stands; else a live fwa hold on lane kanban waits (it beats a
     resume pin: a held host takes no run, pinned or not); else the legacy pin / None."""
     if not origin_host:
         return None
+    host = str(origin_host)
+    soft = body is not None and not follows_origin() and soft_release_on()
     legacy = _decide_manifest(origin_host, task_id, cache)
     if legacy is not None and legacy[0] == "wait":
-        return legacy
-    fwa = _fwa_hold(str(origin_host), cache)
-    if fwa is not None and body is not None and not follows_origin() and not pinned_to(body, str(origin_host), cache):
-        return legacy                                       # unpinned: the allocator re-places it (t_72362742)
+        if not soft or cache.get(host) is _UNREADABLE or _fwa_hold(host, cache) is None:
+            return legacy                                   # no destination fence on the host: hold as before
+        need = hard_need(body, host, cache, conn, task_id)
+        if need is not None:
+            return ("wait", f"{legacy[1][:-1]} needs {need})")
+        legacy = None                                       # soft: routed now, fenced off the held host (t_05d03cc4)
+    fwa = _fwa_hold(host, cache)
+    if fwa is not None and body is not None and not follows_origin():
+        if soft:
+            need = hard_need(body, host, cache, conn, task_id)
+            return legacy if need is None else ("wait", f"{fwa[1][:-1]} needs {need})")
+        if not pinned_to(body, host, cache):
+            return legacy                                   # unpinned: the allocator re-places it (t_72362742)
     return fwa or legacy
 
 
@@ -729,7 +778,9 @@ def _row(r, key):
 def held_routes(rows, cache: dict) -> dict:
     """Ready-lane PRE-ROUTE pass (Prism 76b7233abe29): ``{task_id: ("wait", reason)}`` for every row the hold
     keeps. The dispatcher routes only the rows NOT in this dict, so ``origin_route`` (which can persist
-    ``origin_host=NULL`` under continuation=enforce) never sees a held card. Empty when the switch is off."""
+    ``origin_host=NULL`` under continuation=enforce) never sees a held card. Empty when the switch is off.
+    No ``conn`` here, so a soft-release hard need is the ``host:`` pin only; :func:`gate_rows` (post-route, with
+    ``conn``) holds a ``--continues`` / ``--workspace-of`` card (t_05d03cc4)."""
     if not rows or not enabled():
         return {}
     out = {}
@@ -813,9 +864,12 @@ def gate_rows(conn, rows, result, row_route: dict, dry_run: bool, cache: dict, *
     if not on or not rows:
         return rows
     kept = []
+    # t_05d03cc4: with soft release on, a review card is scoped by its body too (a review run starts locally or on
+    # its enforced origin, and the review lane's fwa destination fence keeps it off a held host).
+    scoped = lane == "ready" or soft_release_on()
     for r in rows:
         verdict = decide(_row(r, "origin_host"), r["id"], cache,
-                         body=_row(r, "body") if lane == "ready" else None)
+                         body=_row(r, "body") if scoped else None, conn=conn)
         if verdict is None:
             kept.append(r)
             continue
@@ -1004,8 +1058,10 @@ def refuse_if_held(conn, task_id: str) -> None:
     origin = row[0] if row is not None else None
     if not origin:
         return
-    # A review opener keeps the origin-keyed hold; any other claim is scoped by the card's pin (t_72362742).
-    verdict = decide(origin, task_id, {}, body=None if row[1] == "review" else (row[2] or ""))
+    # A review opener keeps the origin-keyed hold unless soft release is on; any other claim is scoped by the card's
+    # pin (t_72362742) and, with soft release, by its hard needs (t_05d03cc4).
+    scoped = row[1] != "review" or soft_release_on()
+    verdict = decide(origin, task_id, {}, body=(row[2] or "") if scoped else None, conn=conn)
     if verdict is not None and verdict[0] == "wait":
         manifest_id = verdict[1].split(":", 1)[1].rstrip(")")
         raise PauseHeld(str(origin), manifest_id, task_id)
