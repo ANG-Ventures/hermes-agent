@@ -300,9 +300,12 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     child._tool_snapshot_generation = _FROZEN_TOOL_SNAPSHOT_GENERATION
     # Runs as conversation_history through the live send path (canonicalize_replay_history ->
     # ... -> build_prompt_cache_plan), the same chain the parent's request took (P0.3).
-    child._fork_history = copy.deepcopy(fork_prefix_messages(_parent_history(parent)))
+    # t_e2e44436: read the capture once (the finalizer may clear it); a fork cut from it hides the turn in
+    # flight, so its frame says so (#816). The sentence is in the frame, never the cached prefix.
+    turns = getattr(parent, "_fork_turn_prefix", None)
+    child._fork_history = copy.deepcopy(fork_prefix_messages(turns if isinstance(turns, list) else _parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
-    child._fork_turn_in_flight = getattr(parent, "_fork_turn_in_flight", False) is True
+    child._fork_turn_in_flight = isinstance(turns, list) or getattr(parent, "_fork_turn_in_flight", False) is True
     child._inherit_mode = "fork"
     return undo
 

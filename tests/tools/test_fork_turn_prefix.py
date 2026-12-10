@@ -296,6 +296,39 @@ def test_captured_rows_are_not_written_for_the_rest_of_the_turn(tmp_path, case):
             _close(rec, parent)
 
 
+def test_surrogate_recovery_rewrites_a_captured_row_but_not_the_wire(tmp_path):
+    """F98 finding: after a UnicodeEncodeError, ``_recover_unicode_encode_error`` (agent/turn_recovery.py,
+    ``_sanitize_messages_surrogates(messages)``) rewrites a live prefix row in place: the captured dict
+    changes. The request builder (turn_request_assembly, ``_sanitize_messages_surrogates(api_messages)``)
+    applies the same strip to every request copy, so the bytes on the wire are equal before and after: the
+    parent's request prefix and a fork child's prefix cut before and after the rewrite are byte-equal."""
+    hist = [{"role": "user", "content": "The Kestrel canary is at 12 percent \ud800 pasted."},
+            {"role": "assistant", "content": "Noted."}]
+    raised = []
+
+    def _encode_error():
+        raised.append(1)
+        raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+    parent = _parent(tmp_path, "surrogate", db=False)
+    seq = [lambda: _tool_use(1), _encode_error, lambda: _tool_use(2), lambda: _anthropic_response("done")]
+    rec = _drive(parent, hist, seq)
+    try:
+        assert raised and len(rec["rounds"]) == 2
+        changed = [h for h in rec["hash_checks"] if not h[1]]
+        assert changed and all(h[2] == [0] for h in changed)          # only the surrogate row was rewritten
+        assert "\ud800" not in rec["captures"][0][0]["content"]       # ... in place, in the captured dict
+        before, _ = _child_prefix(rec["rounds"][0]["child"])           # cut before the rewrite
+        after, _ = _child_prefix(rec["rounds"][1]["child"])            # cut after it
+        assert json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True)
+        n = len(before)
+        wire = [json.dumps(s[:n], sort_keys=True) for s in rec["sent"]]
+        assert len(set(wire)) == 1                                      # every parent request, before and after
+        assert _bytes_equal_to_parent_request(after, rec["sent"][-1])[0]
+    finally:
+        _close(rec, parent)
+
+
 # ── addition 3: mid-turn compaction ──────────────────────────────────────────────────────────────────────
 
 
@@ -477,17 +510,30 @@ def test_busy_wake_fork_is_byte_equal_and_says_the_turn_is_in_flight(tmp_path, c
         _close(rec, parent)
 
 
-def test_delegate_fork_of_a_mid_turn_parent_keeps_mains_frame(tmp_path):
-    """A foreground delegate fork is issued from the parent's own tool call. Main never set the #816
-    sentence on it (``_fork_turn_in_flight`` is only set on a wake view); this change keeps that frame."""
-    parent = _parent(tmp_path, "deleg_frame")
-    rec = _drive(parent, HIST["merge"], [lambda: _tool_use(1), lambda: _anthropic_response("done")])
+@pytest.mark.parametrize("case", ["merge", "control"])
+def test_delegate_fork_of_a_mid_turn_parent_says_the_turn_is_in_flight(tmp_path, case):
+    """Fix round (orchestrator 20:12, addition 5): a delegate fork cut from the parent's own turn takes the
+    finished turns only, so its frame carries the #816 sentence exactly once, set from the same fact the wake
+    uses (the capture is a list). The sentence sits in the frame row after the prefix: the child's prefix rows
+    are byte-equal with and without it, and equal the parent's request prefix (tool rounds 1-3, empty retry).
+    revert-fails: without the ``isinstance(turns, list)`` term the frame has no sentence (count 0)."""
+    parent = _parent(tmp_path, f"deleg_frame_{case}")
+    rec = _drive(parent, HIST[case], SEQ_RETRY)
     try:
-        child = rec["rounds"][0]["child"]
-        assert child._inherit_mode == "fork" and child._fork_turn_in_flight is False
-        frame, _ = fork.fork_run_inputs(child, "verify the canary")
-        assert frame == _frame_before("verify the canary", child._fork_parent_session_id,
-                                      getattr(child, "_delegation_id", None))
+        for rnd in rec["rounds"]:
+            child = rnd["child"]
+            assert child._inherit_mode == "fork" and child._fork_turn_in_flight is True, rnd["round"]
+            frame, _ = fork.fork_run_inputs(child, "verify the canary")
+            assert frame.count(_IN_FLIGHT_SENTENCE) == 1
+            assert frame.replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == _frame_before(
+                "verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
+            with_sentence, last = _child_prefix(child)
+            assert _IN_FLIGHT_SENTENCE in json.dumps(last) and _IN_FLIGHT_SENTENCE not in json.dumps(with_sentence)
+            child._fork_turn_in_flight = False
+            without_sentence, last_plain = _child_prefix(child)
+            assert _IN_FLIGHT_SENTENCE not in json.dumps(last_plain)
+            assert json.dumps(with_sentence, sort_keys=True) == json.dumps(without_sentence, sort_keys=True)
+            assert _bytes_equal_to_parent_request(with_sentence, rec["sent"][0])[0], rnd["round"]
     finally:
         _close(rec, parent)
 
