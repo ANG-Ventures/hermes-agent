@@ -165,25 +165,40 @@ def _past_year(month: int, day: int, ref: date, year: Optional[str] = None) -> i
     return ref.year - 1 if d and d > ref else ref.year
 
 
-def _month_match(rex: "re.Pattern", query: str, group: int) -> Optional["re.Match"]:
+def _month_match(rex: "re.Pattern", query: str, group: int,
+                 qualifier: Optional[int] = None) -> Optional["re.Match"]:
     """First match of ``rex`` whose month word (``group``) is a month, not the verb "may".
 
-    A lowercase "may" is the verb ("the job may fail on the 21st"), and so is the
-    modal "May I / we / you ...", so only another capitalized "May" counts as the
-    month in the rules added by t_d8fba4f2.
+    A capitalized "May" with an explicit qualifier is always the month: ``qualifier`` names
+    the match group that holds it (early / mid / late, a written year), so "late May it
+    rained" and "May 2026 we shipped" are May. Only a bare "May" is checked for the modal
+    verb ("May I / we / you ..."). A lowercase "may" is never the month in these rules: it
+    is the verb ("the job may fail on the 21st", "running late may slip the release",
+    "it may 2026 times retry"), which keeps the no-date controls unwindowed.
     """
     for m in rex.finditer(query):
         word = m.group(group)
         if word.lower() != "may":
             return m
-        if word == "May" and not _RE_MAY_MODAL.match(query, m.end(group)):
+        if word != "May":
+            continue
+        if qualifier is not None and m.group(qualifier):
+            return m
+        if not _RE_MAY_MODAL.match(query, m.end(group)):
             return m
     return None
 
 
 def _named_month(query: str) -> Optional[Tuple[int, Optional[str]]]:
-    """(month, written year or None) for the first month the question names, else None."""
-    m = _month_match(_RE_ANY_MONTH, query, 1)
+    """(month, written year or None) for the first month the question names, else None.
+
+    A month with an early / mid / late qualifier counts first ("late May it rained,
+    around the 27th"), then any month word, a bare "may" checked for the verb.
+    """
+    m = _month_match(_RE_PART_MONTH, query, 2, qualifier=1)
+    if m:
+        return _MONTHS[m.group(2).lower()], m.group(3)
+    m = _month_match(_RE_ANY_MONTH, query, 1, qualifier=2)
     return (_MONTHS[m.group(1).lower()], m.group(2)) if m else None
 
 
@@ -229,7 +244,7 @@ def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
             return _day_window(d, tz)
 
     # 4. "early / mid / late <Month> [year]" — days 1..10 / 11..20 / 21..end
-    m = _month_match(_RE_PART_MONTH, query, 2)
+    m = _month_match(_RE_PART_MONTH, query, 2, qualifier=1)
     if m:
         month = _MONTHS[m.group(2).lower()]
         year = _past_year(month, 1, ref, m.group(3))
@@ -238,7 +253,7 @@ def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
         return _span_window(date(year, month, first), date(year, month, last), tz)
 
     # 4b. "<Month> <year>" — the whole month
-    m = _month_match(_RE_MONTH_YEAR, query, 1)
+    m = _month_match(_RE_MONTH_YEAR, query, 1, qualifier=2)
     if m:
         month, year = _MONTHS[m.group(1).lower()], int(m.group(2))
         last = date(year + (month == 12), (month % 12) + 1, 1) - timedelta(days=1)

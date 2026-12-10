@@ -991,11 +991,17 @@ def test_temporal_parse_failure_is_non_fatal(monkeypatch, tmp_path):
 
 class _TwoLegClient:
     """Reranked leg returns ``ranked``; the un-reranked deep leg returns ``deep`` (t_d8fba4f2)."""
-    def __init__(self, ranked, deep, deep_delay=0.0, deep_error=None):
+    def __init__(self, ranked, deep, deep_delay=0.0, deep_error=None, suppressible=True):
         self._ranked, self._deep = ranked, deep
         self._deep_delay, self._deep_error = deep_delay, deep_error
+        self._suppressible = suppressible
+        self.probes = 0
         self.searches = []
         self._lock = threading.Lock()
+
+    def recall_log_suppressible(self):
+        self.probes += 1
+        return self._suppressible
 
     def search(self, **kwargs):
         with self._lock:
@@ -1084,6 +1090,109 @@ def test_temporal_reranked_no_window_is_one_unchanged_search(monkeypatch, tmp_pa
         "mem0_search", {"query": "what is my postgres password", "top_k": 3}))
     assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
     assert [r["memory"] for r in out["results"]] == [r["memory"] for r in _RANKED]
+
+
+def test_temporal_deep_leg_is_sent_unlogged(monkeypatch, tmp_path):
+    """One question = one recall event: the deep leg carries no_recall_log, the reranked one does not."""
+    client = _TwoLegClient(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    flags = sorted((bool(s["rerank"]), bool(s.get("no_recall_log"))) for s in client.searches)
+    assert flags == [(False, True), (True, False)]
+
+
+def test_temporal_deep_leg_skipped_when_the_store_would_log_it(monkeypatch, tmp_path):
+    """A key the store does not honour the no-log header for (scoped/per-user key, AUTH_DISABLED):
+    no second search; the result is the reranked list with the in-window boost of the single search."""
+    client = _TwoLegClient(_RANKED, _DEEP, suppressible=False)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+    assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
+    assert client.probes == 1
+    assert [r["memory"] for r in out["results"]] == [
+        "ranked in-window", "ranked out-of-window", "ranked out-of-window 2"]
+
+
+def test_temporal_deep_leg_skipped_for_a_client_without_the_probe(monkeypatch, tmp_path):
+    """A client that cannot send the no-log header (Platform client) never gets a second search."""
+    class _NoProbe(_TwoLegClient):
+        recall_log_suppressible = None
+    client = _NoProbe(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
+
+
+def _rest_client_with_server(statuses):
+    """A _DirectRestMem0Client against a local server; ``statuses`` maps path -> HTTP status.
+    Returns (client, seen) where seen lists (method, path, no-recall-log header) per request."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import plugins.memory.mem0 as mod
+    seen = []
+
+    class _H(BaseHTTPRequestHandler):
+        def _reply(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            seen.append((self.command, self.path, self.headers.get_all("X-Mem0-No-Recall-Log")))
+            code = statuses.get(self.path, 200)
+            body = b'{"results": []}' if code == 200 else b'{"detail": "no"}'
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = _reply
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    client = mod._DirectRestMem0Client(host=f"http://127.0.0.1:{server.server_address[1]}",
+                                       admin_api_key="k", agent_id="a", user_id="ace")
+    return client, seen, server
+
+
+def test_rest_client_no_recall_log_header_only_when_asked():
+    client, seen, server = _rest_client_with_server({})
+    try:
+        client.search(query="q", top_k=3)
+        client.search(query="q", top_k=20, rerank=False, no_recall_log=True)
+    finally:
+        server.shutdown()
+    assert seen == [("POST", "/search", None), ("POST", "/search", ["1"])]
+
+
+@pytest.mark.parametrize("status,verdict", [(200, True), (403, False), (404, False)])
+def test_rest_client_recall_log_probe_is_get_pages_and_cached(status, verdict):
+    """GET /pages answers 200 only to the admin key, the one principal the store honours the
+    no-log header for; 403 (scoped/per-user key, JWT) and 404 (AUTH_DISABLED, older store) are no."""
+    client, seen, server = _rest_client_with_server({"/pages": status})
+    try:
+        assert client.recall_log_suppressible() is verdict
+        assert client.recall_log_suppressible() is verdict
+    finally:
+        server.shutdown()
+    assert seen == [("GET", "/pages", None)]                 # one probe per key
+
+
+def test_rest_client_recall_log_probe_network_error_is_no_and_not_cached():
+    import plugins.memory.mem0 as mod
+    client = mod._DirectRestMem0Client(host="http://127.0.0.1:9", admin_api_key="k",
+                                       agent_id="a", user_id="ace")
+    assert client.recall_log_suppressible() is False
+    assert getattr(client, "_recall_log_probe", None) is None
+
+
+def test_rest_client_recall_log_probe_without_a_key_is_no():
+    import plugins.memory.mem0 as mod
+    client = mod._DirectRestMem0Client(host="http://127.0.0.1:9", admin_api_key="",
+                                       agent_id="a", user_id="ace")
+    assert client.recall_log_suppressible() is False
 
 
 def test_temporal_window_is_padded_one_day(monkeypatch, tmp_path):

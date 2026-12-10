@@ -253,6 +253,32 @@ def test_modal_may_is_not_the_month():
     assert _pt_days(win) == (date(2026, 5, 21), date(2026, 5, 21))
 
 
+@pytest.mark.parametrize("query,first,last", [
+    # Prism 5af4b5eef73a follow-up: a qualified May is always the month, pronoun after it or not
+    ("late May it rained a lot", date(2026, 5, 21), date(2026, 5, 31)),        # early/mid/late
+    ("early May we moved the rack", date(2026, 5, 1), date(2026, 5, 10)),
+    ("mid-May they called back", date(2026, 5, 11), date(2026, 5, 20)),
+    ("late May 2025 I think", date(2025, 5, 21), date(2025, 5, 31)),          # + year
+    ("May 2026 we shipped it", date(2026, 5, 1), date(2026, 5, 31)),           # a year
+    ("May 21 we met", date(2026, 5, 21), date(2026, 5, 21)),                   # a day number
+    ("the 21st of May I think", date(2026, 5, 21), date(2026, 5, 21)),
+    ("late May it rained, around the 27th", date(2026, 5, 27), date(2026, 5, 27)),  # bare day anchor
+    ("May 2025 we said, around the 3rd", date(2025, 5, 3), date(2025, 5, 3)),
+])
+def test_qualified_may_is_always_the_month(query, first, last):
+    assert _pt_days(parse_temporal_window(query, reference_date=DEC9)) == (first, last)
+
+
+@pytest.mark.parametrize("query", [
+    "May I see the notes?",              # bare modal May, no other date word
+    "May we talk about the 3rd item?",
+    "running late may slip the release",  # lowercase: the verb after an adverb
+    "early may we start",
+])
+def test_bare_or_lowercase_may_is_not_a_window(query):
+    assert parse_temporal_window(query, reference_date=DEC9, pad_days=1) is None
+
+
 def test_lowercase_may_is_a_verb_not_the_month():
     win = parse_temporal_window("the job may fail on the 21st", reference_date=DEC9)
     assert _pt_days(win) == (date(2026, 11, 21), date(2026, 11, 21))
