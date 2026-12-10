@@ -291,5 +291,6 @@ def test_non_claude_fork_refused_on_first_call_429_sends_nothing_to_the_chain(mo
     result = (out.get("results") or [{}])[0]
     assert result.get("error", "").startswith(
         "fork refused: the fork's first call failed on the parent's lane and a fork never falls back"), out
-    assert result.get("error", "").endswith("; call delegate_task without inherit_context and write the brief")
+    assert result.get("error", "").endswith("; call delegate_task without inherit_context and write the brief"
+                                            " [lane=openrouter reason=pin_refused]")   # lane tail (t_ffb9bf3e)
     assert [row["lane"] for row in trace] == ["primary"], trace

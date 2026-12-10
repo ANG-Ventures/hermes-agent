@@ -203,7 +203,7 @@ def test_one_system_byte_mutation_downgrades_with_log_line(caplog):
         _build(parent)
     assert "boomerang.fork_ineligible reason=same_request_params:system_prompt" in caplog.text
     # t_cbd87e59 r3: refused with one line, never rebuilt fresh or as a fold.
-    assert str(exc.value) == fork.refusal_line("same_request_params")
+    assert str(exc.value) == fork.refusal_line("same_request_params", parent)
 
 
 # ── AC-10: forced parent model ─────────────────────────────────────────────
@@ -448,14 +448,14 @@ def test_log_ineligible_carries_delegation_and_task_after_existing_fields(caplog
     fork.log_ineligible("warm", SimpleNamespace(session_id="20261107_000000_p"), delegation_id="deleg_ab12", task_index=3)
     rec = [r.getMessage() for r in caplog.records if "fork_ineligible" in r.getMessage()][-1]
     assert rec == ("boomerang.fork_ineligible reason=warm parent_session=20261107_000000_p "
-                   "delegation=deleg_ab12 task=3")
+                   "delegation=deleg_ab12 task=3 lane=-")   # t_ffb9bf3e: the lane rides last
 
 
 def test_log_ineligible_without_ids_is_unchanged(caplog):
     caplog.set_level(logging.INFO, logger="tools.delegate_tool")
     fork.log_ineligible("no_live_parent", SimpleNamespace(session_id="s1"))
     rec = [r.getMessage() for r in caplog.records if "fork_ineligible" in r.getMessage()][-1]
-    assert rec == "boomerang.fork_ineligible reason=no_live_parent parent_session=s1"
+    assert rec == "boomerang.fork_ineligible reason=no_live_parent parent_session=s1 lane=-"
 
 
 def test_build_child_downgrade_line_names_its_delegation_and_task(caplog):

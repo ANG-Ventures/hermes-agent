@@ -162,10 +162,9 @@ def _apply_child_cache_ttl(child) -> None:
 
 def _should_pin_first_request(parent, mode) -> bool:
     """Boomerang v2 D-3: only a FORK child pins, and only when the parent's seat is known."""
-    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
+    from agent.fork_ext.relay_headers import fork_lane_seat_ok
 
-    seat = getattr(parent, "last_served_by", None)
-    return mode == "fork" and isinstance(seat, str) and bool(_POOL_SUB_KEY_RE.fullmatch(seat))
+    return mode == "fork" and fork_lane_seat_ok(getattr(parent, "provider", None), getattr(parent, "last_served_by", None))
 
 
 def _arm_first_request_pin(child, parent, mode) -> None:
@@ -2186,7 +2185,9 @@ def _build_child_agent(
     child._boomerang_parent_route = {
             "source": "parent", "model": rt["model"],
             "provider": rt.get("requested_provider") or rt["provider"], "api_mode": rt["api_mode"],
-            "base_url": rt.get("base_url"),
+            # An elr fork child dials its /pin URL; the durable route keeps the relay face, so a restart
+            # refuses the rebuilt fork as seat_known like every other lane (t_ffb9bf3e r1).
+            "base_url": _fork.durable_route_url(rt, mode),
             "fallback_chain": copy.deepcopy(rt["fallback_model"]),
             "request_overrides": copy.deepcopy(request_overrides),
             "routing_filters": {key: copy.deepcopy(rt.get(key)) for key in (

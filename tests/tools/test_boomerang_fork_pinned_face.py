@@ -54,7 +54,7 @@ def test_pinned_face_parent_is_fork_eligible(face):
 
 
 @pytest.mark.parametrize("parent,rt", [
-    (_APX, _APX),                                   # direct seat proxy: its own box, never a relay face
+    # (_APX, _APX) forks since t_ffb9bf3e: tests/tools/test_fork_all_claude_lanes.py
     (_ALX, ("claude-alr", _ALX[1])),                # another lane name than the parent's
     (_ALX, (_ALX[0], "https://api.anthropic.com")),  # the child would dial elsewhere
     (("anthropic", "https://api.anthropic.com"), ("anthropic", "https://api.anthropic.com")),
@@ -86,9 +86,10 @@ def test_missing_or_unparsable_base_url_fails_closed(provider, parent_url, rt_ur
     assert fork.fork_eligible(parent, _rt(provider, rt_url), {}, now=_NOW) == (False, "same_lane")
 
 
-@pytest.mark.parametrize("face,recorded", [(_ALX, True), (_ALXF, True), (_APX, False)])
+@pytest.mark.parametrize("face,recorded", [(_ALX, True), (_ALXF, True)])
 def test_pinned_face_records_the_seat_that_served_it(face, recorded):
-    """seat_known/warm read last_served_*: a pinned relay face records them; a direct seat proxy does not."""
+    """seat_known/warm read last_served_*: a pinned relay face records them (a direct seat proxy records its
+    box since t_ffb9bf3e: tests/tools/test_fork_all_claude_lanes.py)."""
     agent = _parent(*face, last_served_by=None, last_served_at=None)
     rh.note_main_turn_served_by(agent, face[0], {"x-pool-served-by": _SEAT})
     assert (agent.last_served_by == _SEAT) is recorded

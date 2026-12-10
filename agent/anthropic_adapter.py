@@ -1142,8 +1142,8 @@ def create_anthropic_message(
     gateways are SSE-only and answer ``create()`` with ``text/event-stream``, which the SDK surfaces
     as raw text (callers then crash on ``.content``), so prefer ``messages.stream()`` like the main
     turn path and fall back to ``create()`` only for providers that explicitly don't support
-    streaming (restricted Bedrock roles). Both callbacks are best-effort and fire only on the
-    streaming path: ``on_stream_event(event)`` lets liveness watchdogs see forward progress;
+    streaming (restricted Bedrock roles). Both callbacks are best-effort; ``on_stream_event`` fires
+    only on the streaming path, ``on_response`` also on create() with the real SDK: ``on_stream_event(event)`` lets liveness watchdogs see forward progress;
     ``on_response(httpx_response)`` exposes headers the parsed Message drops (Nous Portal's
     ``x-nous-credits-*`` balance family)."""
     sanitize_anthropic_kwargs(api_kwargs, log_prefix=log_prefix)
@@ -1160,4 +1160,22 @@ def create_anthropic_message(
             logger.debug(
                 "%sAnthropic Messages stream unavailable; falling back to messages.create(): %s", log_prefix, exc
             )
-    return messages_api.create(**{k: v for k, v in api_kwargs.items() if k != "stream"})
+    create_kwargs = {k: v for k, v in api_kwargs.items() if k != "stream"}
+    if callable(on_response) and _is_sdk_messages(messages_api):
+        # Non-streaming still owes on_response its headers (relay seat attribution, t_ffb9bf3e).
+        raw = messages_api.with_raw_response.create(**create_kwargs)
+        try:
+            on_response(raw.http_response)
+        except Exception:
+            logger.debug("%son_response callback failed", log_prefix, exc_info=True)
+        return raw.parse()
+    return messages_api.create(**create_kwargs)
+
+
+def _is_sdk_messages(messages_api: Any) -> bool:
+    """True only for the real anthropic SDK Messages resource (test doubles keep the plain create())."""
+    try:
+        from anthropic.resources.messages import Messages
+    except Exception:
+        return False
+    return isinstance(messages_api, Messages)

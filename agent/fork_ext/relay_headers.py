@@ -112,6 +112,49 @@ _POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs",
 _AFFINITY_ORIGIN_TTL_S = 60.0
 _origins_cache: "dict[frozenset, tuple[float, frozenset[str]]]" = {}
 
+# t_ffb9bf3e (owner: forks on every Claude lane; probe t_e28fcebd; rulings 2026-12-09 18:33): two lanes
+# off the affinity relays whose fork reads the parent's cache. claude-apx-N is a direct seat proxy: ONE
+# seat, the box, which sends no x-pool-served-by, so the seat is the lane name. claude-elr is the credit
+# relay: it names its key ``credit:<persona>``, and a fork child dials the relay's own pinned face for
+# that key (``/pin/<persona>/anthropic``, a HARD pin: the relay serves that key or answers 503).
+_APX_LANE_RE = re.compile(r"^claude-apx-(0|[1-9][0-9]*)$")   # no leading zero: claude-apx-00 is no lane
+_CREDIT_LANE = "claude-elr"
+_CREDIT_SEAT_RE = re.compile(r"^credit:(local|sub-vps-[1-9][0-9]*)$")
+_CREDIT_FACE_PATH = "/face/claude-elr/anthropic"
+_CREDIT_PIN_PATH_RE = re.compile(r"^(.*)/pin/(local|sub-vps-[1-9][0-9]*)/anthropic$")
+
+
+def fork_seat_lane(provider) -> str:
+    """``"apx"`` / ``"elr"`` for a lane whose fork reads the parent's cache off the affinity relays, else ``""``."""
+    p = str(provider or "").strip().lower()
+    return "apx" if _APX_LANE_RE.fullmatch(p) else "elr" if p == _CREDIT_LANE else ""
+
+
+def fork_lane_seat_ok(provider, seat) -> bool:
+    """A seat a fork may name on ``provider``'s lane: a pool sub key, or ``credit:<persona>`` on claude-elr."""
+    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
+
+    if fork_seat_lane(provider) == "elr":
+        return isinstance(seat, str) and bool(_CREDIT_SEAT_RE.fullmatch(seat))
+    return isinstance(seat, str) and bool(_POOL_SUB_KEY_RE.fullmatch(seat))
+
+
+def credit_pin_url(base_url, seat):
+    """The credit relay's pinned face for ``seat`` on the relay ``base_url`` dials, or None."""
+    m = _CREDIT_SEAT_RE.fullmatch(seat) if isinstance(seat, str) else None
+    parts = urlsplit(base_url) if isinstance(base_url, str) else None
+    if not m or not parts or not parts.path.rstrip("/").endswith(_CREDIT_FACE_PATH):
+        return None
+    head = parts.path.rstrip("/")[: -len(_CREDIT_FACE_PATH)]
+    return parts._replace(path=f"{head}/pin/{m.group(1)}/anthropic").geturl()
+
+
+def credit_face_url(base_url):
+    """``base_url`` with a credit pin path read back as the pooled face (the cache does not key on the path)."""
+    parts = urlsplit(base_url) if isinstance(base_url, str) else None
+    m = _CREDIT_PIN_PATH_RE.fullmatch(parts.path.rstrip("/")) if parts else None
+    return parts._replace(path=m.group(1) + _CREDIT_FACE_PATH).geturl() if m else base_url
+
 
 def _provider_base_url(name):
     from hermes_cli.auth import PROVIDER_REGISTRY
@@ -651,12 +694,15 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
     """
     if not isinstance(headers, dict):
         return
-    if provider not in _POOL_AFFINITY_PROVIDERS and not (provider == _provider_of(agent) and _on_affinity_relay(agent)):
+    lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
+    if (not lane and provider not in _POOL_AFFINITY_PROVIDERS
+            and not (provider == _provider_of(agent) and _on_affinity_relay(agent))):
         return
     served_by = headers.get(_POOL_SERVED_BY_HEADER)
-    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
-
-    if not (isinstance(served_by, str) and _POOL_SUB_KEY_RE.fullmatch(served_by)):
+    if lane == "apx":   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N)
+        n = _APX_LANE_RE.fullmatch(str(provider).strip().lower()).group(1)
+        served_by = "local" if n == "0" else f"sub-vps-{n}"
+    if not fork_lane_seat_ok(provider, served_by):
         return
     import time
 
@@ -722,6 +768,9 @@ def consume_first_request_headers(agent) -> dict:
     agent._fork_pin_sent = False
     pending = getattr(agent, "_first_request_extra_headers", None)
     if not pending:
+        return {}
+    if fork_seat_lane(getattr(agent, "provider", "")) == "elr":
+        agent._fork_pin_sent = True   # t_ffb9bf3e: the pin rides the URL path (credit_pin_url), no header
         return {}
     # Pooled names only, never the relay-origin rule (t_f2d7a918): a pinned relay face
     # carries its own standing x-hermes-pin-sub, which a fork's one-shot pin must not override.
