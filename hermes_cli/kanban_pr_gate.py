@@ -1575,6 +1575,32 @@ _PREFETCH_DEPLOY_BUDGET_S = 30.0
 _DEPLOY_PROBE_STARVED: list[tuple[str, str]] = []
 
 
+# ``unblock_when: <kind>:<arg>`` in a block reason (grammar owner:
+# hermes-home scripts/lib/unblock_when.py; the last one wins).
+_UNBLOCK_WHEN_RE = re.compile(
+    r"(?<![\w-])unblock_when[ \t]*:[*_]*[ \t]*`?([^\s`]*)", re.IGNORECASE,
+)
+
+
+def _gate_ref_text(reason: Optional[str]) -> Optional[str]:
+    """The text this gate may read PR refs from, or None for "not a PR gate".
+
+    An explicit ``unblock_when`` predicate is the card's gate: only a
+    ``pr_merged:<o/r#n>`` predicate is this gate's to clear, and only its PR.
+    A ruling, card or time predicate is never cleared by a PR named in the
+    prose around it (t_4111f879, t_47ee55d3). With no predicate the whole
+    reason is read, as before.
+    """
+    if not isinstance(reason, str):
+        return reason
+    preds = _UNBLOCK_WHEN_RE.findall(reason)
+    if not preds:
+        return reason
+    kind, _, arg = preds[-1].partition(":")
+    arg = arg.rstrip(".,;")
+    return arg if kind.lower() == "pr_merged" and arg else None
+
+
 def _gate_candidates(
     conn: sqlite3.Connection,
 ) -> list[tuple[str, tuple, Optional[str], Optional[str], str, Optional[float]]]:
@@ -1596,6 +1622,8 @@ def _gate_candidates(
     for row in rows:
         reason, blocked_at = _latest_block_event(conn, row["id"])
         if not reason or ("#" not in reason and "pull/" not in reason):
+            continue
+        if _gate_ref_text(reason) is None:
             continue
         if owner_holds_unblock(reason):
             # The blocker reserved the unblock for a named owner. No PR state
@@ -1638,7 +1666,7 @@ def _blocked_gate_refs(
                 # fail safe instead — a deferred gate costs one tick.
                 continue
             default_repo = cached[1]
-        refs = parse_pr_refs(reason, default_repo=default_repo)
+        refs = parse_pr_refs(_gate_ref_text(reason), default_repo=default_repo)
         if refs:
             candidates.append(
                 (task_id, refs, _deploy_checks(refs, reason=reason, body=body),
@@ -1680,7 +1708,7 @@ def prefetch_pr_gate_states(
     ) in _gate_candidates(conn):
         default_repo = repo_context(workspace_path=workspace_path, body=body)
         contexts[task_id] = (fingerprint, default_repo)
-        card_refs = parse_pr_refs(reason, default_repo=default_repo)
+        card_refs = parse_pr_refs(_gate_ref_text(reason), default_repo=default_repo)
         deploy_checks.extend(_deploy_checks(card_refs, reason=reason, body=body))
         for ref in card_refs:
             key = (ref.repo.lower(), ref.number)

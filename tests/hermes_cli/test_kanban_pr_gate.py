@@ -2594,7 +2594,8 @@ def test_ruling_wait_ignores_a_merged_pr_in_the_reason(kanban_home: Path) -> Non
         tid = _blocked_card(conn, reason=_RULING_REASON)
         outcomes = prg.reevaluate_pr_gates(
             conn,
-            query_fn=_stub({("ANG-Ventures/hermes-home", 16313): _merged(_HOME_SHA)},
+            query_fn=_stub({("ANG-Ventures/hermes-home", 16313):
+                            _merged(_HOME_SHA, at=_BEFORE_ANY_BLOCK)},
                            calls=calls),
             deploy_fn=oracle,
         )
@@ -2610,7 +2611,7 @@ def test_pr_merged_predicate_unblocks_on_its_merge_only(kanban_home: Path) -> No
         "unblock_when: pr_merged:o/r#8"
     )
     with kb.connect() as conn:
-        tid = _blocked_card(conn, reason=reason, kind="dependency")
+        tid = _blocked_card(conn, reason=reason)
         held = prg.reevaluate_pr_gates(
             conn, query_fn=_stub({("o/r", 7): _merged(), ("o/r", 8): _open_pr()}),
         )
