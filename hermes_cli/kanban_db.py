@@ -6040,8 +6040,10 @@ _FACTORY_REPO_LINE_RE = re.compile(r"^[ \t*_`-]*repo(?:s|sitory|sitories)?[*_`]*
 _FACTORY_GH_URL_RE = re.compile(r"(?:https?://(?:www\.)?|ssh://(?:git@)?|git@)github\.com[:/]", re.IGNORECASE)
 _FACTORY_OWNER_NAME_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/.*)?$")
 # Words on a Repo line that name nothing; anything else the parser cannot resolve makes the card admitted.
-_FACTORY_FILLER_WORDS = frozenset({"and", "&", "+", "at", "in", "on", "pr", "only", "main", "branch", "checkout",
-                                   "-", "--"})
+_FACTORY_FILLER_WORDS = frozenset({"and", "&", "+", "/", "both", "at", "in", "on", "pr", "only", "main", "branch",
+                                   "checkout", "-", "--"})
+# t_31ed38d1: a bare ``Repos:`` heading followed directly by list items (``-``/``*``/``+``/``1.``) names those repos.
+_FACTORY_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(.*)$")
 _FACTORY_FALLBACK_RE = re.compile(r"^[ \t>*_`-]*factory-fallback:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 FACTORY_FALLBACK_MIN_CHARS = 10
 FACTORY_EXEMPT_TITLE_PREFIXES = ("main-red:", "main-tip red:")
@@ -6063,11 +6065,21 @@ def body_repos(body: Optional[str]) -> set[str]:
     is never a subset of the factory repos and the card is admitted."""
     repos: set[str] = set()
     for m in _FACTORY_REPO_LINE_RE.finditer(body or ""):
-        text = _FACTORY_GH_URL_RE.sub("", m.group(1))
+        text = m.group(1)
+        if not text.strip():  # bare heading: the list items directly under it, up to the first non-item line
+            items = []
+            for line in (body or "")[m.end():].splitlines()[1:]:
+                im = _FACTORY_LIST_ITEM_RE.match(line)
+                if not im:
+                    break
+                items.append(im.group(1))
+            text = " ".join(items)
+        text = _FACTORY_GH_URL_RE.sub("", text)
         words = [w.strip("*_`\"'<>").rstrip(".:").strip("*_`\"'<>") for w in re.split(r"[\s,;()\[\]{}|]+", text)]
         line_repos: dict[str, str] = {}
         rest: list[str] = []
         for w in words:
+            w = re.sub(r"#\d+$", "", w)  # ``owner/name#12`` is a PR ref in that repo (t_31ed38d1)
             om = _FACTORY_OWNER_NAME_RE.match(w) if not w.startswith((".", "~", "/")) else None
             if om:
                 name = om.group(2).lower()
