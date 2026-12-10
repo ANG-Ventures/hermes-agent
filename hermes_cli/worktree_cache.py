@@ -620,7 +620,23 @@ def learned_repos(s: Optional[Settings] = None, *, now: Optional[float] = None) 
 
 
 def is_learned(rdir: Path) -> bool:
-    return (rdir / LEARNED_MARKER).is_file()
+    """A regular-file marker only: a symlink named ``learned`` never opts a repo in."""
+    m = rdir / LEARNED_MARKER
+    return not m.is_symlink() and m.is_file()
+
+
+def _mark_learned(rdir: Path) -> None:
+    """Publish the marker by a same-directory rename, which replaces a ``learned`` symlink itself
+    instead of writing through it into its target."""
+    tmp = rdir / f".{LEARNED_MARKER}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"{time.time():.0f}\n")
+        os.replace(tmp, rdir / LEARNED_MARKER)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRESH_LOCK_TIMEOUT_S,
@@ -637,7 +653,7 @@ def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRE
         out["learned"] = True
         if current_gen(rdir) is not None:
             with contextlib.suppress(OSError):
-                (rdir / LEARNED_MARKER).write_text(f"{time.time():.0f}\n", encoding="utf-8")
+                _mark_learned(rdir)
     return out
 
 

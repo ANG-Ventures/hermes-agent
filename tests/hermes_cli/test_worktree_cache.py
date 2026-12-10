@@ -1099,3 +1099,17 @@ def test_a_template_built_by_hand_is_not_learned(env, cow):
     s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/other",))
     assert wc.clone(URL, str(env["base"] / "ws" / "x"), caller="kanban_clone", s=s) == 0
     assert [r["reason"] for r in ledger(env)] == ["no_template"]
+
+
+def test_learned_marker_replaces_a_symlink_never_writes_through_it(env, cow):
+    """A `learned` symlink is neither honoured nor written through: the refresh replaces the link itself
+    and its target keeps its bytes (Prism 1a7762d3eba8)."""
+    built(env)
+    rdir = wc.repo_dir(SLUG)
+    target = env["base"] / "notes.txt"
+    target.write_text("keep me\n")
+    (rdir / wc.LEARNED_MARKER).symlink_to(target)
+    assert not wc.is_learned(rdir)
+    wc.refresh(SLUG, url=URL, learned=True)
+    assert target.read_text() == "keep me\n"
+    assert not (rdir / wc.LEARNED_MARKER).is_symlink() and wc.is_learned(rdir)
