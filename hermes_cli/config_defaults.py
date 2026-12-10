@@ -2095,9 +2095,10 @@ DEFAULT_CONFIG = {
         "mask_card_numbers_memory_capture": True,
         # The assistant's chat reply at the send boundary (t_abd83687): last line of defence.
         "mask_card_numbers_replies": True,
-        # Values scripts/op-cached-read served this session, in the model's final reply as stored at turn end
-        # (and the non-streamed send) and in gateway log lines (t_6561e4ed, agent/secret_served.py). A STREAMED
-        # reply already shown on the platform is not recalled or edited. Set false to turn both off.
+        # Values scripts/op-cached-read served a session are masked in that session's assistant rows as the
+        # session store WRITES them (state.db) and in gateway log lines as they are LOGGED (t_6561e4ed,
+        # agent/secret_served.py). What was sent or shown on the platform is NOT changed, streamed or not.
+        # Set false to turn both off.
         "redact_served_in_replies_and_logs": True,
         "browser_vision_card_ocr": True,
         # vision_analyze: the same OCR check on the image bytes before any model call (t_56a9d083).

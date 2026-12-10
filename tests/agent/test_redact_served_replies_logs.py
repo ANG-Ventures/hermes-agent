@@ -1,6 +1,7 @@
-"""t_6561e4ed: values scripts/op-cached-read served this session are masked in the model's final reply as
-stored at turn end (and so the non-streamed send) and in gateway file-log lines formatted on the listener
-thread. Live streamed messages are never rewritten (Apollo scope cut, Prism round 1 on #832).
+"""t_6561e4ed: values scripts/op-cached-read served a session are masked in that session's assistant rows
+as the session store WRITES them (one choke point, hermes_state_messages._message_row_params) and in gateway
+file-log lines formatted on the listener thread. Nothing sent or shown on a platform is changed, streamed or
+not (Apollo design cut, Prism round 2 on #832).
 
 Same per-session set and marker as t_14d686fc (agent/secret_served.py); one switch,
 ``security.redact_served_in_replies_and_logs``, default on.
@@ -23,6 +24,7 @@ from agent.secret_served import MASK
 SID = "20261209_170000_abcdef"
 VALUE = "BerryHex42"
 REPLY = f"Your recovery code is {VALUE}"
+MASKED = f"Your recovery code is {MASK}"
 
 
 @pytest.fixture
@@ -61,7 +63,7 @@ def _switch(monkeypatch, value):
                         lambda: {"security": {} if value is None else {"redact_served_in_replies_and_logs": value}})
 
 
-# ── 1. the model's own reply ─────────────────────────────────────────────────
+# ── 1. the model's own reply, as stored ───────────────────────────────────────
 
 
 def _fake_completion(text):
@@ -74,12 +76,22 @@ def _fake_completion(text):
     return create
 
 
+def _tool_output_pass():
+    """What a served value's tool output does in the turn: the redactor loads this session's list."""
+    assert VALUE not in secret_served.redact_served_values(REPLY)
+
+
 @pytest.fixture
-def db_agent(fleet, monkeypatch):
-    from run_agent import AIAgent
+def db(fleet):
     from hermes_state import SessionDB
-    home = fleet / "profiles" / "worker"
-    db = SessionDB(db_path=home / "state.db")
+    d = SessionDB(db_path=fleet / "profiles" / "worker" / "state.db")
+    d.create_session(SID, source="cli")
+    return d
+
+
+@pytest.fixture
+def db_agent(fleet, db):
+    from run_agent import AIAgent
     with (
         patch("model_tools.get_tool_definitions", return_value=[]),
         patch("model_tools.check_toolset_requirements", return_value={}),
@@ -94,25 +106,23 @@ def db_agent(fleet, monkeypatch):
     return agent, db
 
 
-def _stored(db):
-    return [r["content"] for r in db.get_messages(SID) if r["role"] == "assistant"]
+def _stored(db, sid=SID):
+    return [r["content"] for r in db.get_messages(sid) if r["role"] == "assistant"]
 
 
-def test_non_streamed_reply_is_masked_in_the_stored_row_and_the_returned_text(fleet, db_agent):
-    """Prism repro: the value was served, the provider returns it in the reply; neither the session row nor
-    the text handed to the platform keeps it."""
+def test_non_streamed_reply_is_masked_in_the_stored_row_and_the_send_is_untouched(fleet, db_agent):
+    """Prism repro: the value was served, the provider returns it in the reply; the session row does not
+    keep it. The text handed to the platform is not changed (Apollo cut: no outbound change)."""
     agent, db = db_agent
     _serve(fleet, VALUE)
+    _tool_output_pass()
     agent.client.chat.completions.create = _fake_completion(REPLY)
 
     result = agent.run_conversation("what is my recovery code")
 
-    assert result["final_response"] == f"Your recovery code is {MASK}"
-    assert _stored(db) == [result["final_response"]]
-    last = next(m for m in reversed(result["messages"]) if m.get("role") == "assistant")
-    assert last["content"] == result["final_response"]
-    # Not a plugin "transform": that flag makes the gateway re-send a streamed reply.
-    assert result["response_transformed"] is False and result["pre_transform_response"] is None
+    assert _stored(db) == [MASKED]
+    assert result["final_response"] == REPLY
+    assert result["response_transformed"] is False
 
 
 def test_streamed_reply_split_across_chunks_is_masked_in_the_stored_row(fleet, db_agent):
@@ -121,6 +131,7 @@ def test_streamed_reply_split_across_chunks_is_masked_in_the_stored_row(fleet, d
     from tests.run_agent._run_agent_helpers import _make_chunk
     agent, db = db_agent
     _serve(fleet, VALUE)
+    _tool_output_pass()
     deltas = []
     agent.stream_delta_callback = deltas.append
     chunks = [_make_chunk(content="Your recovery code is Berry"), _make_chunk(content="Hex42"),
@@ -130,19 +141,17 @@ def test_streamed_reply_split_across_chunks_is_masked_in_the_stored_row(fleet, d
     result = agent.run_conversation("what is my recovery code")
 
     assert "Hex42" in deltas and not any(VALUE in d for d in deltas)  # split: no single delta holds it
-    assert _stored(db) == [f"Your recovery code is {MASK}"]
-    # Live streamed messages are never touched: the text handed back is what was streamed, so the gateway's
-    # delivered-final check matches and neither edits nor re-sends the message (Apollo scope cut, #832).
+    assert _stored(db) == [MASKED]
     assert result["final_response"] == "".join(deltas) == REPLY
     assert result["response_transformed"] is False
 
 
-def test_interrupted_reply_is_masked(fleet, db_agent, monkeypatch):
-    """Prism 582bee094adc: an interrupt skips the output hook; the served mask still applies to the
-    text that is persisted. The interrupt lands right before finish_text_response's hook guard."""
+def test_interrupted_reply_is_masked_in_the_stored_row(fleet, db_agent, monkeypatch):
+    """Prism 582bee094adc: an interrupt skips the output hook; the store still masks what it writes."""
     import agent.turn_final_response as tfr
     agent, db = db_agent
     _serve(fleet, VALUE)
+    _tool_output_pass()
     agent.client.chat.completions.create = _fake_completion(REPLY)
     real_gates = tfr.apply_stop_gates
 
@@ -151,64 +160,80 @@ def test_interrupted_reply_is_masked(fleet, db_agent, monkeypatch):
         a._interrupt_requested = True
         return out
     monkeypatch.setattr(tfr, "apply_stop_gates", gates)
-    import agent.conversation_loop as cl
-    verdicts = []
-    real_finish = cl.finish_text_response
 
-    @functools.wraps(real_finish)  # _run_phase binds loop state by the phase's signature
-    def finish(*args, **kw):
-        v = real_finish(*args, **kw)
-        verdicts.append(v.final_response)
-        return v
-    monkeypatch.setattr(cl, "finish_text_response", finish)
+    agent.run_conversation("what is my recovery code")
 
-    result = agent.run_conversation("what is my recovery code")
-
-    assert verdicts and all(VALUE not in (v or "") for v in verdicts)  # Prism repro: finish_text_response's output
     assert _stored(db), "the interrupted reply was persisted"
     assert not any(VALUE in (c or "") for c in _stored(db))
-    assert VALUE not in (result.get("final_response") or "")
-    assert not any(VALUE in str(m.get("content") or "") for m in result["messages"] if m.get("role") == "assistant")
 
 
-def test_reply_uses_the_turns_own_session_not_process_state(fleet, db_agent, monkeypatch):
-    """Apollo item 3: the set is looked up by the ids on the turn (agent), never by env/current context.
-    Process state names another session (served); the turn's own gateway key was served nothing."""
-    agent, db = db_agent
-    agent._gateway_session_key = "agent:job:dm:1"
-    _serve(fleet, VALUE, sid="some_other_session")
-    monkeypatch.setenv("HERMES_SESSION_KEY", "some_other_session")
-    agent.client.chat.completions.create = _fake_completion(REPLY)
-    assert agent.run_conversation("q")["final_response"] == REPLY
-    secret_served.clear_served_values()
-    _serve(fleet, VALUE, sid="agent_job_dm_1")  # served to the turn's own key; process state still the other
-    monkeypatch.setenv("HERMES_SESSION_KEY", "nothing_served_here")
-    assert agent.run_conversation("q2")["final_response"] == f"Your recovery code is {MASK}"
-
-
-def test_reply_without_a_served_value_is_byte_identical(fleet):
+def test_every_store_writer_masks_assistant_rows(fleet, db):
+    """Prism 87dae602c040 (a budget summary / stop-during-stream row appended outside finalization) and
+    ae5c38e187aa (the Responses-API codex_message_items copy): every writer binds through one place."""
     _serve(fleet, VALUE)
-    from agent.redact_cards import mask_reply_text
+    _tool_output_pass()
+    items = [{"type": "message", "role": "assistant", "id": "msg_1",
+              "content": [{"type": "output_text", "text": REPLY}]}]
+    db.append_message(SID, "assistant", content=REPLY, codex_message_items=items, api_content=REPLY)
+    db.append_messages_batch(SID, [{"role": "user", "content": REPLY},
+                                   {"role": "assistant", "content": "summary: " + REPLY}])
+    rows = db.get_messages(SID)
+    assert [r["content"] for r in rows if r["role"] == "assistant"] == [MASKED, "summary: " + MASKED]
+    raw = db._read_all("SELECT role, content, api_content, codex_message_items FROM messages WHERE session_id = ?",
+                       (SID,))
+    assistant_bytes = json.dumps([[r[k] for k in ("content", "api_content", "codex_message_items")]
+                                  for r in raw if r["role"] == "assistant"])
+    assert VALUE not in assistant_bytes and MASK in json.loads(raw[0]["codex_message_items"])[0]["content"][0]["text"]
+    # User and tool rows are the tool-result path's business (t_14d686fc), not this one.
+    assert any(r["role"] == "user" and VALUE in r["content"] for r in raw)
+    # Replace/compaction re-inserts keep it masked and never reintroduce the raw text.
+    db.replace_messages(SID, db.get_messages(SID))
+    assert VALUE not in json.dumps([r["content"] for r in db.get_messages(SID) if r["role"] == "assistant"])
+
+
+def test_row_uses_its_own_session_and_its_gateway_key_not_process_state(fleet, db, monkeypatch):
+    """Apollo item 2: the set is the row's own session's (store argument), never ambient state. A gateway
+    turn's list is named after its session key; the key and the session id were loaded together."""
+    import gateway.session_context as ctx
+    other = "20261209_170001_999999"
+    db.create_session(other, source="discord")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    tokens = ctx.set_session_vars(session_key="agent:main:discord:dm:77", session_id=other)
+    try:
+        _serve(fleet, VALUE, sid="agent_main_discord_dm_77")
+        assert VALUE not in secret_served.redact_served_values(REPLY)  # the turn's tool output
+    finally:
+        ctx.clear_session_vars(tokens)
+    db.append_message(other, "assistant", content=REPLY)
+    db.append_message(SID, "assistant", content=REPLY)  # nothing was served to this session
+    assert _stored(db, other) == [MASKED]
+    assert _stored(db, SID) == [REPLY]
+
+
+def test_reply_without_a_served_value_is_byte_identical(fleet, db):
+    _serve(fleet, VALUE)
+    _tool_output_pass()
     text = "Nothing secret here: Berry and Hex are words, 42 a number."
-    assert secret_served.redact_served_in_reply(text) is text
-    assert mask_reply_text(text) == text
+    assert secret_served.redact_served_in_stored(text, SID, str(fleet / "profiles" / "worker")) is text
+    msg = {"role": "assistant", "content": text}
+    db._mask_served_secrets(SID, msg)
+    assert msg["content"] is text
 
 
-def test_session_with_no_served_values_does_one_lookup(fleet, monkeypatch):
-    calls = []
-    real = secret_served._collect
-    monkeypatch.setattr(secret_served, "_collect", lambda kind, ids=None: calls.append(kind) or real(kind, ids))
-    monkeypatch.setattr(secret_served, "_switch_on", lambda home="": pytest.fail("switch read with no values"))
-    text = "a reply with no served values in a session that was served nothing"
-    assert secret_served.redact_served_in_reply(text) is text
-    assert calls == ["reply"]
+def test_nothing_served_in_the_process_does_no_work_beyond_one_check(fleet, db, monkeypatch):
+    monkeypatch.setattr(secret_served, "redact_served_in_stored",
+                        lambda *a: pytest.fail("looked up with nothing served"))
+    monkeypatch.setattr(secret_served, "_switch_on", lambda home="": pytest.fail("switch read"))
+    db.append_message(SID, "assistant", content=REPLY)
+    assert _stored(db) == [REPLY]
 
 
-def test_values_under_six_characters_are_not_masked_in_replies(fleet):
+def test_values_under_six_characters_are_not_masked(fleet):
     _serve(fleet, "4821")
     _serve(fleet, "ab12c")
+    secret_served.served_values()
     text = "Order 4821 shipped; ref ab12c."
-    assert secret_served.redact_served_in_reply(text) is text
+    assert secret_served.redact_served_in_stored(text, SID, str(fleet / "profiles" / "worker")) is text
 
 
 def test_notes_tokens_are_left_out_of_replies_but_the_whole_note_is_masked(fleet):
@@ -216,19 +241,19 @@ def test_notes_tokens_are_left_out_of_replies_but_the_whole_note_is_masked(fleet
     note = "Account recovery: question answer Wombat-77"
     _serve(fleet, note, cls="notes")
     _serve(fleet, "k7Qp2xRa m3Vt9LzB", cls="otp")
-    out = secret_served.redact_served_in_reply(f"The account recovery steps. Code m3Vt9LzB. Note: {note}")
+    assert "recovery:" in secret_served.served_values()  # tool-result set (t_14d686fc) unchanged
+    out = secret_served.redact_served_in_stored(f"The account recovery steps. Code m3Vt9LzB. Note: {note}", SID,
+                                                str(fleet / "profiles" / "worker"))
     assert out == f"The account recovery steps. Code {MASK}. Note: {MASK}"
-    # The tool-result set (t_14d686fc) is unchanged: it still has the note's tokens.
-    assert "recovery:" in secret_served.served_values()
 
 
 @pytest.mark.parametrize("value, masked", [(None, True), (True, True), (False, False), ("off", False)])
-def test_switch_turns_off_replies_and_logs(fleet, monkeypatch, value, masked):
+def test_switch_turns_off_stored_replies_and_logs(fleet, db, monkeypatch, value, masked):
     _switch(monkeypatch, value)
     _serve(fleet, VALUE)
-    out = secret_served.redact_served_in_reply(REPLY)
-    assert (VALUE not in out) is masked
-    secret_served.served_values()
+    _tool_output_pass()
+    db.append_message(SID, "assistant", content=REPLY)
+    assert (VALUE not in _stored(db)[0]) is masked
     assert (VALUE not in secret_served.redact_served_in_log(REPLY, (SID,))) is masked
 
 
@@ -266,6 +291,33 @@ def test_log_record_carries_no_ids_while_nothing_was_served(fleet):
     record = logging.getLogRecordFactory()("gateway.run", logging.INFO, __file__, 1, "x", (), None)
     assert not hasattr(record, "hermes_session_ids")
     assert secret_served.redact_served_in_log("some log line text", ("anything",)) == "some log line text"
+
+
+def test_two_fleet_roots_reusing_a_session_id_keep_their_own_sets(tmp_path, monkeypatch):
+    """Prism c764b04c635a: root A served BerryHex42 to session-1, root B served another value to its
+    session-1; a record from root A is masked with root A's set."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    secret_served.clear_served_values()
+    monkeypatch.delenv("OP_CACHE_DIR", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "session-1")
+    homes = {}
+    for name, value in (("a", VALUE), ("b", "OtherVal99")):
+        root = tmp_path / f"home-{name}"
+        (root / "state" / "secret-served").mkdir(parents=True)
+        (root / "secrets" / "op-cache").mkdir(parents=True)
+        _serve(root, value, sid="session-1")
+        tok = set_hermes_home_override(str(root))
+        try:
+            secret_served.served_values()
+        finally:
+            reset_hermes_home_override(tok)
+        homes[name] = str(root)
+    try:
+        assert secret_served.redact_served_in_log(REPLY, ("session-1",), homes["a"]) == MASKED
+        assert secret_served.redact_served_in_log(REPLY, ("session-1",), homes["b"]) == REPLY
+    finally:
+        secret_served.clear_served_values()
 
 
 def test_log_switch_is_read_from_the_emitting_profile_two_profiles_one_process(fleet, monkeypatch):

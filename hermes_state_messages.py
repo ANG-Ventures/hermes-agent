@@ -6,8 +6,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -263,11 +265,37 @@ class SessionMessagesMixin:
         if _ended_by_compression(conn.execute(_ENDED_ROW_SQL, (session_id,)).fetchone()) and not allow_closed_compression_parent:
             raise CompressionSessionClosedError(session_id)
 
+    def _mask_served_secrets(self, session_id: str, msg: Dict[str, Any]) -> None:
+        """t_6561e4ed: an assistant row never STORES a value scripts/op-cached-read served to its session
+        (``agent/secret_served.py``, switch ``security.redact_served_in_replies_and_logs``). Masks the
+        text columns in place (content, api_content, the Responses-API ``codex_message_items`` copy), so
+        the live dict and the row stay identical for the identity/digest checks. What a platform already
+        showed is not changed. Free when nothing was served in this process: one module/dict check."""
+        served = sys.modules.get("agent.secret_served")
+        if served is None or not served._SID_INDEX:
+            return
+        home = os.path.dirname(os.path.abspath(str(self.db_path)))
+        for key in ("content", "api_content"):
+            value = msg.get(key)
+            if isinstance(value, str):
+                masked = served.redact_served_in_stored(value, session_id, home)
+                if masked is not value:
+                    msg[key] = masked
+        items = msg.get("codex_message_items")
+        if items:
+            text = items if isinstance(items, str) else json.dumps(items)
+            masked = served.redact_served_in_stored(text, session_id, home)
+            if masked is not text:
+                msg["codex_message_items"] = masked if isinstance(items, str) else json.loads(masked)
+
     def _message_row_params(self, session_id: str, role: str, msg: Dict[str, Any], tool_calls: Any,
         message_timestamp: float, *, keep_reasoning: bool) -> tuple:
         """Bind values for ``_INSERT_MESSAGE_SQL`` from one message dict (*tool_calls* already parsed;
         *keep_reasoning* False NULLs every reasoning column). ``platform_message_id`` falls back to
-        ``message_id`` (yuanbao's message-dict convention)."""
+        ``message_id`` (yuanbao's message-dict convention). Every INSERT and the repair compare bind here,
+        so it is the one place assistant text is masked (``_mask_served_secrets``)."""
+        if role == "assistant":
+            self._mask_served_secrets(session_id, msg)
         _str_or_none = lambda v: _scrub_surrogates(v) if isinstance(v, str) else None  # noqa: E731
         _reasoning = lambda key: msg.get(key) if keep_reasoning else None  # noqa: E731
         encoded_content = self._encode_content(msg.get("content"))
@@ -482,6 +510,9 @@ class SessionMessagesMixin:
                     turn_lease_ttl_seconds=turn_lease_ttl_seconds, row_ids_out=row_ids_out,
                     recompute_last_active=recompute_last_active)
                 for start in range(0, len(messages), chunk_rows))
+        for msg in messages:  # before the repair pass: its blank-row fill writes content without a bind
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                self._mask_served_secrets(session_id, msg)
         def _do(conn):
             self._check_transcript_write_guards(conn, session_id, compression_lock_holder,
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
