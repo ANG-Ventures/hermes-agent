@@ -17,6 +17,7 @@ from urllib.parse import unquote_plus
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
+from agent.secret_served import redact_served_values, served_max_len  # t_14d686fc: loaded once, never mid-turn
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +112,6 @@ def redact_registered_vault_values(text: str) -> str:
         if value in text:
             text = text.replace(value, "«redacted-vault-secret»")
     # Values scripts/op-cached-read served this session (t_14d686fc): same exact-match boundary.
-    from agent.secret_served import redact_served_values
     return redact_served_values(text)
 
 
@@ -120,7 +120,6 @@ def registered_redaction_max_len() -> int:
 
     LCM masks a region around a cut instead of a whole row and widens the region's margin to this (t_f1a0f66e).
     """
-    from agent.secret_served import served_max_len
     with _VAULT_REDACTION_LOCK:
         scope = _vault_scope()
         lengths = [len(v) for v in (_VAULT_REDACTION_VALUES.get(scope) or ())]

@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import threading
 from pathlib import Path
 
@@ -76,12 +77,15 @@ def _fleet_root() -> Path:
 
 def _session_ids() -> list:
     """The ids op-cached-read may have named the list after (it prefers HERMES_SESSION_KEY), sanitised alike."""
-    raw = []
-    try:
-        from gateway.session_context import get_session_env, resolve_current_session_id
-        raw = [get_session_env("HERMES_SESSION_KEY", ""), resolve_current_session_id() or ""]
-    except Exception:
-        raw = [os.environ.get("HERMES_SESSION_KEY", ""), os.environ.get("HERMES_SESSION_ID", "")]
+    raw = [os.environ.get("HERMES_SESSION_KEY", ""), os.environ.get("HERMES_SESSION_ID", "")]
+    # Never import gateway.session_context from here: the redactor runs mid-turn, and an import would
+    # register new loggers during the turn. Use it only when the gateway has already loaded it.
+    ctx = sys.modules.get("gateway.session_context")
+    if ctx is not None:
+        try:
+            raw = [ctx.get_session_env("HERMES_SESSION_KEY", ""), ctx.resolve_current_session_id() or ""]
+        except Exception:
+            pass
     out = []
     for v in raw:
         sid = re.sub(r"[^\w.-]", "_", v)[:80] if v else ""
@@ -152,7 +156,7 @@ def _read_record_value(path, *, quiet: bool = False):
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_RECORD_BYTES:
             _count("record_unreadable")
             return None
-        with os.fdopen(fd, "r", encoding="utf-8") as f:
+        with os.fdopen(fd, "r", encoding="utf-8-sig") as f:
             fd = -1
             data = json.loads(f.read())
     except (OSError, ValueError, UnicodeDecodeError):
