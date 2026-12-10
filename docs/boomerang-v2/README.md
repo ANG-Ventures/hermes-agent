@@ -25,7 +25,7 @@ fresh child (owner, Discord 1580367785169526917).
   It reads the parent's warm prompt cache instead of writing a new one. `inherit_context=true`
   with no `inherit_mode` is a fork request.
 - When any eligibility check fails, the fork is refused: the gateway logs
-  `boomerang.fork_ineligible reason=<reason>` and the task does not run. On a direct call the caller gets one line; a refused fork of a live kanban-wake parent instead re-delivers the original wake to the parent as a turn. A child object is built and torn down for three cases: `pin_refused` (the relay refuses the first request), `same_request_params` found after construction, and `explicit_child_route` after construction when a reasoning override moved the fingerprint. Every other refusal comes before construction.
+  `boomerang.fork_ineligible reason=<reason>`, the caller gets one line, and the task does not run (see the reasons table below for the two reasons where a child object is built and torn down).
   To run the task anyway, call `delegate_task` without `inherit_context` and without `inherit_mode` (an explicit mode alone still requests a fork) and write the whole
   brief in `goal`/`context`.
 
@@ -90,8 +90,8 @@ Rules that follow from the table:
   `inherit_context=true` is a fork request. `inherit_mode="summary"` is rejected.
 - `inherit_mode="fork"` and `inherit_mode="branch"` resolve to the same mode. Never argue the
   difference (D-16).
-- A delegated child (forked or brief-only) cannot fork: `inherit_mode=fork` from inside any
-  delegated child is refused with `reason=fork_depth` (D-17).
+- A forked child cannot fork again: `inherit_mode=fork` from inside a fork is refused with
+  `reason=fork_depth` (D-17).
 - A forked child carries the parent's full tool **schemas** and SOUL (D-11, needed for byte
   identity) but at dispatch it refuses gateway-restart-class `terminal` commands, `clarify`, and
   `inherit_mode=fork`; the child sees a tool error (D-18).
@@ -112,15 +112,14 @@ child on the fixed brief (see the opening section).
 | `reason=` | The check that failed | What to do |
 |---|---|---|
 | `same_lane` | Parent's provider lane is not a pool-affinity lane (by name, or a pinned face such as `claude-alx-N` that dials a pool relay origin, t_f53b9671), or the child's lane or relay origin (scheme://host:port) differs from it, or either side has no parsable base_url (fails closed). A cross-lane child is a delegation, not a fork; `claude-bpr` cannot fork at all. | Nothing. Expected off the pool lanes. If you wanted a fork, run the parent on a pool lane (e.g. `claude-alr`). |
-| `same_model` | Before construction the fork runtime's model differs from the parent's model (only the model is compared; lane, tier and request overrides are `same_lane`, `same_request_params` or `explicit_child_route`). A fork FORCES the parent's model and ignores `delegation.model/provider`, so this means something mutated the request. | File a bug with the log line: it is defence-in-depth tripping, not a config choice. |
+| `same_model` | After construction the child's wire kwargs (model, tier, provider, request overrides) still differ from the parent's. A fork FORCES the parent's model and ignores `delegation.model/provider`, so this means something mutated the request. | File a bug with the log line: it is defence-in-depth tripping, not a config choice. |
 | `same_request_params` | Something in the prefix differs: tool list or schemas, thinking/effort config, system prompt bytes, or cache-control TTL. | If you changed tools/effort/skills mid-session, expect it. Otherwise file a bug: a near-fork was caught. |
 | `turn_complete` | The parent's last turn had in-flight tool calls at dispatch (D-8). | Retry after the parent's turn ends. |
 | `seat_known` | The parent has no `last_served_by` (no seat recorded for its last turn, e.g. a fresh session or a non-pool response). | Nothing; the next fork after one served parent turn can pin. |
 | `warm` | `now − parent.last_served_at ≥ ttl_s − 300 s`. The parent's cache has expired or is about to. | Nothing. A cold fork would write the whole prefix; nothing runs in its place, so the caller dispatches a brief-only child itself if the task must run. |
 | `fork_enabled` | No longer logged: the switch was removed (t_cbd87e59, §4 below). | None. |
-| `fork_depth` | The caller is itself a delegated child, forked or not (D-17). | Nothing; recursion is closed on purpose. |
+| `fork_depth` | The caller is itself a forked child (D-17). | Nothing; recursion is closed on purpose. |
 | `pin_refused` | The relay refused the pinned seat (draining or cooling). The relay serves a pinned request or refuses it; it never reroutes (INV-3). | Nothing. No child ran; never a cold fork on another seat. |
-| `explicit_child_route` | The caller passed a model, provider or credentials for the child (refused before construction), or a reasoning override moved the request fingerprint (the child object is built and torn down before its first request). | Nothing if the different route or effort was intended: call `delegate_task` without `inherit_context` and without `inherit_mode` and write the whole brief. |
 
 **How `warm` decides the TTL (P0.4 correction).** `ttl_s` comes from the parent's **last
 response usage split**, not from the harness's `_cache_ttl`:
@@ -166,17 +165,15 @@ What each return value does downstream:
 
 | Value | Effect |
 |---|---|
-| `auto` | The passive line posts as today, tagged `[boomerang-waking…]`. The gateway takes a single-owner claim on `(board, task_id, event_id)` (if the other wake path already holds it, stop). It snapshots the home session, dispatches a boomerang child (a fork only from a live parent with no model override and no differing effort override; see below this table) whose goal is a fixed instruction with the wake text quoted as DATA, writes a ledger entry, and advances the cursor only after dispatch is accepted. The parent's live turn is never interrupted. |
+| `auto` | The passive line posts as today, tagged `[boomerang-waking…]`. The gateway takes a single-owner claim on `(board, task_id, event_id)` (if the other wake path already holds it, stop). It snapshots the home session, dispatches a boomerang child (a fork from a live parent; see below this table for a parent that cannot fork or is not live) whose goal is a fixed instruction with the wake text quoted as DATA, writes a ledger entry, and advances the cursor only after dispatch is accepted. The parent's live turn is never interrupted. |
 | `surface` | Existing path, unchanged: passive line + wake turn in the live session. Ace sees it exactly as today (INV-5). |
 | `none` | Existing path, unchanged. No child, no claim. The merge pass owns the event. |
 
 The dispatcher dispatches a child only on an explicit `auto`. Any other string, or an exception
 in `wake_disposition`, is treated as `surface` (fail-safe).
 
-Each `auto` row requests a fork only when the parent is live, no model override is set, and any effort override
-equals the parent's effort (subject to §2 eligibility; a live parent that cannot fork gets no child and the original
-wake is re-delivered to it as a turn). With no live parent, a model override, or an effort different from the
-parent's, a fresh child runs on the brief.
+Each `auto` row dispatches a fork request (subject to §2 eligibility; a live parent that cannot fork gets no child
+and the original wake is re-delivered to it as a turn; with no live parent a fresh child runs on the brief).
 
 Retries (D-13): a crash-class event gets one automatic retry. The count is persisted per card in
 `kanban_boomerang_wake.json` (`retries[task_id]`), survives restarts, and resets when the card
@@ -260,7 +257,7 @@ path: every wake surfaces to the home session as a plain `wake`.
 | `delegation.boomerang.fork_enabled` | removed (t_cbd87e59) | No longer read: setting it does nothing. There is no fork kill switch; to stop boomerang children use the stop file above. A delegate_task fork that cannot run is refused with one line (no child); a boomerang-wake of a LIVE parent that cannot fork builds no child and the wake is re-delivered to the parent (`boomerang.live_parent_no_fork`). |
 | card body line `wake-model: <slot>` | absent (the parent's model) | Overrides the wake child's model for that card (t_54bbaca0). A model-routing slot name only (a worker can edit a card body). Wins over the two keys below. |
 | `delegation.boomerang.wake_child.sessions.<home session id>` | unset | Same override for every wake homed to that (resolved) session; a slot, a bare id or `provider/model`. |
-| `delegation.boomerang.wake_child.model` / `.provider` | unset (the parent's model and lane) | Global override. A slot or bare id keeps the parent's lane unless `provider` is set. An overridden child runs fresh on a written brief (no fork: a different model cannot read the parent's cache; never a fold, t_cbd87e59) and its surfaced line names the model. Any non-success outcome (failed, timeout, error, interrupted, refused, empty final, an exception) reruns the wake on the parent's model and chain, except an explicit stop of that child or a /stop (neither starts a second child), a gateway restart, any other gateway stop (the rerun gate refuses while the gateway is stopping) or a claim cancelled for its budget (no second child; a restart or other gateway stop leaves the claim open for the next boot), and the surfaced line says `wake-model <x> failed (<why>), ran on parent <provider/model>`. An override that cannot be used (unknown, not on the lane, unreadable, a `wake_child` section that is not a mapping, or any model override while any `provider_routing` filter is configured (`models` included, or a filter on the parent) or the routing config cannot be read) runs on the parent and the line says `wake-model <x> not usable (<why>)`. |
+| `delegation.boomerang.wake_child.model` / `.provider` | unset (the parent's model and lane) | Global override. A slot or bare id keeps the parent's lane unless `provider` is set. An overridden child runs fresh on a written brief (no fork: a different model cannot read the parent's cache; never a fold, t_cbd87e59) and its surfaced line names the model. Any non-success outcome (failed, timeout, error, interrupted, refused, empty final, an exception) reruns the wake on the parent's model and chain, except an explicit stop of that child or a /stop (neither starts a second child), a gateway restart or a claim cancelled for its budget (no second child; a restart leaves the claim open for the next boot), and the surfaced line says `wake-model <x> failed (<why>), ran on parent <provider/model>`. An override that cannot be used (unknown, not on the lane, unreadable, a `wake_child` section that is not a mapping, or any model override while any `provider_routing` filter is configured (`models` included, or a filter on the parent) or the routing config cannot be read) runs on the parent and the line says `wake-model <x> not usable (<why>)`. |
 | card body line `wake-effort: <level>`, `wake_child.effort_sessions.<home session id>`, `wake_child.effort` | unset (the home's effort) | Reasoning effort of the wake child, same precedence. `none` or a `VALID_REASONING_EFFORTS` level; anything else is `not usable` and runs at the parent's effort. Alone it keeps the parent's model and lane; a level different from the parent's runs fresh on a written brief (a changed effort changes the request fingerprint, so it cannot fork; never a fold, t_cbd87e59); the parent's own level keeps the fork. With `wake-model` it rides the same fresh child. The surfaced line names the effort. |
 
 Scope: boomerang wake is armed for the `default` (Apollo) profile only (spec §2).
