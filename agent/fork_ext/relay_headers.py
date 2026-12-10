@@ -682,6 +682,34 @@ async def anote_aux_http_response(response) -> None:
 # Routing-only, stripped by the relay; only ever stamped on a pool-affinity lane.
 POOL_PIN_SUB_HEADER = "x-hermes-pin-sub"
 
+# t_99d7ac4a: OpenAI-seat lanes have no seat pin. cliproxyapi (cpa) binds a conversation to one of its
+# accounts by the session id (X-Session-ID), and the cache bucket is prompt_cache_key; openai-codex is
+# one account. A fork child sends the PARENT's id and cache scope, so it lands on the parent's account
+# and reads its cache (probe t_80b9ebeb). 1h = cliproxyapi routing.session-affinity-ttl.
+OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex"})
+OPENAI_SEAT_AFFINITY_TTL_S = 3600
+
+
+def _fork_wire_binding(agent):
+    """``(parent session id, parent cache scope)`` while a fork child is on its parent's OpenAI-seat
+    lane, else None: off that provider NOTHING of the parent's rides a request (F91 property 3)."""
+    bound = getattr(agent, "_fork_wire_session_id", None)
+    if isinstance(bound, tuple) and len(bound) == 3 and bound[1] and bound[0] == _provider_of(agent):
+        return bound[1], bound[2]
+    return None
+
+
+def wire_session_id(agent):
+    """The session id this request carries: the parent's for a bound fork child, else the agent's own."""
+    bound = _fork_wire_binding(agent)
+    return bound[0] if bound else getattr(agent, "session_id", None)
+
+
+def wire_cache_scope(agent):
+    """The parent's cache scope (prompt_cache_key) for a bound fork child, else None (own scope)."""
+    bound = _fork_wire_binding(agent)
+    return bound[1] if bound else None
+
 
 def note_main_turn_served_by(agent, provider, headers) -> None:
     """Record the seat that served a successful MAIN-turn call on a pool lane.
@@ -692,6 +720,12 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
     (t_f2d7a918) records its seat too: fork_eligible's seat_known/warm read it (t_f53b9671),
     while the one-shot pin itself stays pooled-only (consume_first_request_headers).
     """
+    if provider in OPENAI_SEAT_PROVIDERS and provider == _provider_of(agent):
+        import time   # no seat header on these lanes: the serve time alone feeds fork_eligible's warm (t_99d7ac4a)
+
+        # last_served_on only: a Claude lane's fork_eligible reads last_served_at, which this serve must not touch
+        agent.last_served_on = (provider, time.time())   # warm = served on THIS provider (F91)
+        return
     if not isinstance(headers, dict):
         return
     lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
