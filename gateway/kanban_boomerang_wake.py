@@ -1207,7 +1207,7 @@ REVIEW_ALL_ANSWERED_STEPS = (
     "--repo {repo} --pr {number} --head {head} --card {task_id}` must print `unanswered=0` and no "
     "`unanswered:` / `pending-carry:` / `open-at-head:` line.",
     "3. `python3 {home}/skills-shared/kanban/kanban-review-handback-operator/scripts/land-handback.py {repo} "
-    "{number} {task_id} \"<reason: every open Prism key answered in the handback>\" --coverage-only`; its "
+    "{number} {task_id} \"<reason: every open Prism key answered in the handback>\" --coverage-only --head {head}`; its "
     "COVERAGE_AT= must equal {head}.",
 )
 REVIEW_ALL_ANSWERED_RULE = (
