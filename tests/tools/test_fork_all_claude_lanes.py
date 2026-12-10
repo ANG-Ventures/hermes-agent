@@ -231,3 +231,37 @@ def test_every_refusal_carries_the_lane_and_token_in_the_log_and_the_line(monkey
     assert line == "boomerang.fork_ineligible reason=bridge_fork_key parent_session=sid-parent delegation=d1 task=0 lane=claude-dtlr"
     assert fork.refusal_line("same_request_params:base_url", "claude-alr").endswith(
         " [lane=claude-alr reason=same_request_params]")
+
+
+# ── Prism round 1 (c6d2ffe197fc) ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("rt_url", ["http://127.0.0.1:18821/pin/sub-vps-7/anthropic",   # another key's pin
+                                    "http://127.0.0.1:18821/pin/sub-vps-6/anthropic",
+                                    _ELR[1]])
+def test_elr_fork_child_is_pinned_to_the_parents_key_whatever_pin_the_runtime_carries(rt_url):
+    """Prism 3c4655270f03: a runtime already on another key's /pin face must not keep that key."""
+    parent = _agent(*_ELR, seat="credit:sub-vps-6")
+    rt = fork.build_fork_runtime(_rt("claude-elr", rt_url), parent)
+    assert rt["base_url"] == "http://127.0.0.1:18821/pin/sub-vps-6/anthropic"
+
+
+def test_elr_nonstreaming_turn_records_the_seat_the_relay_named(monkeypatch):
+    """Prism c0606c23f1fa: a non-streaming claude-elr turn keeps x-pool-served-by, so its seat is known."""
+    import agent.chat_completion_helpers as cch
+
+    class Agent:
+        api_mode, provider, log_prefix = "anthropic_messages", "claude-elr", ""
+
+        def _capture_anthropic_response_headers(self, response):
+            pass
+
+        def _anthropic_messages_create(self, api_kwargs, *, client=None, on_response=None):
+            if on_response is not None:
+                on_response(SimpleNamespace(headers={"x-pool-served-by": "credit:sub-vps-6"}))
+            return SimpleNamespace(usage=None)
+
+    message = cch._dispatch_nonstreaming_api_request(Agent(), {"model": _MODEL}, make_client=lambda *a, **k: object())
+    assert message.pool_headers == {"x-pool-served-by": "credit:sub-vps-6"}
+    parent = _agent(*_ELR, seat=None, last_served_at=None)
+    rh.note_main_turn_served_by(parent, "claude-elr", message.pool_headers)
+    assert parent.last_served_by == "credit:sub-vps-6"

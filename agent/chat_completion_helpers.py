@@ -1537,7 +1537,8 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         # callback for pooled providers, where the wire stamp is the contract.
         # The callback is call-scoped: swapping one onto the shared agent races
         # interrupt-abandoned workers and can transpose two calls' headers.
-        if str(getattr(agent, "provider", "") or "").strip().lower() in _POOLED_PROVIDERS:
+        _prov = str(getattr(agent, "provider", "") or "").strip().lower()
+        if _prov in _POOLED_PROVIDERS or _prov == "claude-elr":   # elr: the fork seat (t_ffb9bf3e)
             message = agent._anthropic_messages_create(
                 api_kwargs, client=request_client, on_response=_capture_with_pool_headers,
             )

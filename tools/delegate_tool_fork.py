@@ -264,11 +264,12 @@ def build_fork_runtime(rt: Dict[str, Any], parent: Any) -> Dict[str, Any]:
     ignoring delegation.model/provider/reasoning_effort: anything else rewrites bytes."""
     forced = dict(rt)
     forced["model"] = getattr(parent, "model", None)
-    from agent.fork_ext.relay_headers import credit_pin_url, fork_seat_lane
+    from agent.fork_ext.relay_headers import credit_face_url, credit_pin_url, fork_seat_lane
 
     if fork_seat_lane(getattr(parent, "provider", None)) == "elr":   # hard pin to the parent's key (t_ffb9bf3e)
-        forced["base_url"] = credit_pin_url(forced.get("base_url"), getattr(parent, "last_served_by", None)) \
-            or forced.get("base_url")
+        # Read any pin the runtime already carries back as the face first: the child dials the PARENT's key.
+        face = credit_face_url(forced.get("base_url"))
+        forced["base_url"] = credit_pin_url(face, getattr(parent, "last_served_by", None)) or face
     forced["reasoning_config"] = copy.deepcopy(getattr(parent, "reasoning_config", None))
     if isinstance(getattr(parent, "max_tokens", None), int):
         forced["max_tokens"] = parent.max_tokens
