@@ -1193,10 +1193,14 @@ def _emit_tool_complete_and_risk(agent, ref: _ToolCallRef, result, risk_metadata
     if not blocked and agent.tool_complete_callback:
         try:
             display_args = _redact_tool_args_for_display(ref.name, ref.args) or ref.args
+            # The client frame (Desktop tool.complete and its replay, API-server streams, Slack cards) gets
+            # the masks the stored message gets (t_68a28e58, Prism 269c200f6a24).
+            display_result = mask_cards_for_tool(ref.name, result)
         except Exception as cb_err:
             logging.debug("Tool complete callback error: %s", cb_err)
         else:
-            _safe_callback(agent.tool_complete_callback, "Tool complete", ref.call_id, ref.name, display_args, result)
+            _safe_callback(agent.tool_complete_callback, "Tool complete", ref.call_id, ref.name, display_args,
+                           display_result)
     if risk_metadata is not None and risk_metadata.get("risk") != "low":
         _safe_callback(
             agent.tool_progress_callback, "Tool output risk",
@@ -1264,6 +1268,8 @@ def _commit_tool_result(
         persisted_result = _persist_multimodal_text_parts(
             persisted_result, function_name, tool_call_id, get_active_env(effective_task_id), budget,
         )
+        # The text parts are masked above; the summary (the stored projection) gets the same masks.
+        persisted_result = mask_cards_for_tool(function_name, persisted_result)
     else:
         # t_90c8b36c: mask before an oversized result spills to disk, or read_file of the spill
         # (exempt from the mask) would bring the full card number back into the transcript.
