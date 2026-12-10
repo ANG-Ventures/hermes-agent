@@ -70,7 +70,21 @@ def _current_user_text(runner, session_key: str) -> str:
         content = row.get("content") if isinstance(row, dict) else None
     if isinstance(content, list):
         content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
-    return str(content or "")
+    return _strip_reply_quote(str(content or ""))
+
+
+# gateway/run_inbound.py _prepend_inbound_reply_context: '[Replying to<who>: "<quoted>"]\n\n<text>',
+# outermost but for a timestamp / Discord note. The quote is someone else's words, never consent.
+_REPLY_QUOTE = re.compile(r"\s*(?:\[[^\]\n]*\]\s*)*\[Replying to[^\n:]*: \"")
+
+
+def _strip_reply_quote(text: str) -> str:
+    """The sender's text without a leading reply quote. The quote may itself hold '"]\\n\\n', so
+    cut at the LAST one: an ambiguous split drops sender words (refuses), never keeps quoted ones."""
+    if not _REPLY_QUOTE.match(text):
+        return text
+    end = text.rfind('"]\n\n')
+    return text[end + 4:] if end >= 0 else ""
 
 
 def user_asked_for(words: str, user_text: str) -> bool:
@@ -83,14 +97,37 @@ def user_asked_for(words: str, user_text: str) -> bool:
     return False
 
 
+def _is_provider_prefix(left: str) -> bool:
+    """True when ``left`` is an explicit provider id, by the same test /model's inline
+    ``provider:model`` parser uses (hermes_cli.model_switch._parse_inline_provider_model)."""
+    try:
+        from hermes_cli.model_switch import _inline_provider_matches_exact_id, resolve_provider_full
+        pdef = resolve_provider_full(left)
+        return pdef is not None and _inline_provider_matches_exact_id(left, pdef.id)
+    except Exception:
+        return False
+
+
 def _model_words(model: str) -> str:
     """The names in a /model argument that say WHICH model: the target as written and its model
-    part (``provider:model``, ``vendor/model``). A provider (prefix or ``--provider`` slug) alone
-    is not consent: "sonnet on anthropic" does not name opus."""
+    part with only the qualifiers stripped (a ``provider:`` prefix that is a real provider id, a
+    ``vendor/`` namespace). A variant suffix stays on the model (``glm-5.2:free``, never ``free``),
+    and a provider (prefix or ``--provider`` slug) alone is not consent: "sonnet on anthropic"
+    does not name opus."""
     tokens = (model or "").split()
     targets = [tok for i, tok in enumerate(tokens)
                if not tok.startswith("--") and (i == 0 or not tokens[i - 1].startswith("--"))]
-    parts = {p for n in targets[:1] for p in (n, re.split(r"[:/]", n)[-1]) if len(p) >= 2}
+    parts = set()
+    for name in targets[:1]:
+        parts.add(name)
+        left, colon, right = name.partition(":")
+        if colon and right and "/" not in left and _is_provider_prefix(left):
+            name = right
+            parts.add(name)
+        base, colon, variant = name.partition(":")
+        if "/" in base:
+            parts.add(base.rsplit("/", 1)[1] + colon + variant)
+    parts = {p for p in parts if len(p) >= 2}
     return "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True)) or r"(?!)"
 
 
