@@ -578,10 +578,6 @@ def apply_llm_output_transform(
     rewritten (prompt-cache invariant)."""
     if logger is None:
         from agent.conversation_loop import logger
-    # t_6561e4ed: values op-cached-read served this session never reach the stored row or a send.
-    # Exact, idempotent, and not a "transform" (that flag re-sends a streamed reply): every return.
-    from agent.secret_served import redact_served_in_reply
-    final_response = redact_served_in_reply(final_response)
     recorded = getattr(agent, "_llm_output_transform", None)
     if isinstance(recorded, tuple) and len(recorded) == 3 and recorded[0] == turn_id:
         _, transformed, pre_transform = recorded
@@ -601,7 +597,7 @@ def apply_llm_output_transform(
         turn_id=turn_id,  # per-turn identity for the hook callback gate
     ):
         if isinstance(_hook_result, str) and _hook_result:
-            pre_transform, final_response, transformed = final_response, redact_served_in_reply(_hook_result), True
+            pre_transform, final_response, transformed = final_response, _hook_result, True
             break
     agent._llm_output_transform = (turn_id, transformed, pre_transform)
     return final_response, transformed, pre_transform
@@ -720,7 +716,10 @@ def finalize_turn(
             with _tail.step("output_transform"):
                 final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
         with _tail.step("close_tail"):
-            _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
+            # t_6561e4ed: the stored tail never holds a value op-cached-read served this turn (interrupted too).
+            from agent.secret_served import mask_turn_reply
+            _close_transcript_tail(agent, messages, mask_turn_reply(agent, final_response), interrupted,
+                                   _recovered_from_stream)
         if not interrupted and not failed:
             with _tail.step("micro_compact"):
                 _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
@@ -781,6 +780,9 @@ def finalize_turn(
     # the conversation loop, so every delivery surface receives valid Unicode.
     if isinstance(final_response, str):
         final_response = _sanitize_surrogates(final_response)
+        # t_6561e4ed: the non-streamed send carries no served value; a streamed one is returned as shown.
+        from agent.secret_served import mask_turn_reply
+        final_response = mask_turn_reply(agent, final_response, outbound=True)
 
     result = {
         "final_response": final_response,

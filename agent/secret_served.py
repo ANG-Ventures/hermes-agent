@@ -265,12 +265,13 @@ def served_values() -> tuple:
     return _collect("values")
 
 
-def served_reply_values() -> tuple:
-    """The forms replies mask for the current session (no notes tokens), longest first."""
-    return _collect("reply")
+def served_reply_values(session_ids=None) -> tuple:
+    """The forms replies mask for ``session_ids`` (the turn's own ids; the current session when
+    None), no notes tokens, longest first."""
+    return _collect("reply", session_ids)
 
 
-def _collect(kind: str) -> tuple:
+def _collect(kind: str, raw_ids=None) -> tuple:
     if getattr(_LOCAL, "busy", False):  # a log record emitted while loading: use what is cached
         with _LOCK:
             return tuple(v for s in _SESSIONS.values() for v in s[kind])
@@ -283,7 +284,7 @@ def _collect(kind: str) -> tuple:
             return ()
         if (root / "state" / "secret-guard-off").exists():
             return ()
-        sids = _session_ids()
+        sids = _sanitise(raw_ids) if raw_ids else _session_ids()
         if not sids:
             return ()
         cache_dirs = _cache_dirs(root)
@@ -364,21 +365,29 @@ _SWITCH_TTL_S = 5.0
 _SWITCH_CACHE: dict = {}  # profile home -> (monotonic expiry, on)
 
 
-def _switch_on() -> bool:
-    """``security.redact_served_in_replies_and_logs`` (default true; unreadable config keeps it on).
+def _switch_on(home: str = "") -> bool:
+    """``security.redact_served_in_replies_and_logs`` of profile ``home`` (the emitting profile a log
+    record carries; the current profile when empty). Default true; an unreadable config keeps it on.
     Re-read at most every few seconds per profile home: a config read costs ~0.6 ms, a log line must not."""
-    try:
-        from hermes_constants import get_hermes_home
-        home = str(get_hermes_home())
-    except Exception:
-        home = ""
+    if not home:
+        try:
+            from hermes_constants import get_hermes_home
+            home = str(get_hermes_home())
+        except Exception:
+            home = ""
     now = time.monotonic()
     cached = _SWITCH_CACHE.get(home)
     if cached is not None and cached[0] > now:
         return cached[1]
     try:
         from hermes_cli.config import load_config_readonly
-        value = (load_config_readonly().get("security") or {}).get(_SWITCH)
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        token = set_hermes_home_override(home) if home else None
+        try:
+            value = (load_config_readonly().get("security") or {}).get(_SWITCH)
+        finally:
+            if token is not None:
+                reset_hermes_home_override(token)
     except Exception:
         value = None
     if value is None or isinstance(value, bool):
@@ -396,13 +405,32 @@ def _mask(text: str, values) -> str:
     return text
 
 
-def redact_served_in_reply(text):
-    """The model's own reply (stored row and every send, t_6561e4ed): served values masked exactly.
+def turn_session_ids(agent) -> tuple:
+    """The turn's own ids, from the agent (gateway session key first, then the session id)."""
+    return tuple(v for v in (getattr(agent, "_gateway_session_key", None), getattr(agent, "session_id", None))
+                 if isinstance(v, str) and v)
+
+
+def mask_turn_reply(agent, text, *, outbound: bool = False):
+    """The served mask for one turn's final reply, looked up by the turn's own ids. ``outbound``: the
+    text handed back for sending; a turn that streamed (a stream consumer is attached) returns it as
+    streamed, because the platform already shows it and a differing final would make the gateway edit
+    or re-send the live message. The stored text (``outbound=False``) is always masked."""
+    if outbound and (getattr(agent, "stream_delta_callback", None) is not None
+                     or getattr(agent, "_stream_callback", None) is not None):
+        return text
+    return redact_served_in_reply(text, turn_session_ids(agent) or None)
+
+
+def redact_served_in_reply(text, session_ids=None):
+    """The model's final reply as it is stored at turn finalization (and so the non-streamed send):
+    values served to ``session_ids`` (the turn's own; current session when None) masked exactly.
+    A streamed reply already shown on a platform is not recalled (t_6561e4ed scope).
     Returns ``text`` itself when nothing matches; a session with no values costs the one list lookup."""
     if not isinstance(text, str) or len(text) < MIN_LEN:
         return text
     try:
-        values = served_reply_values()
+        values = served_reply_values(session_ids)
     except Exception:
         _count("load_failed")
         return text
@@ -411,9 +439,9 @@ def redact_served_in_reply(text):
     return _mask(text, values)
 
 
-def redact_served_in_log(text, session_ids) -> str:
-    """A formatted log line from the session(s) ``session_ids`` names (stamped on the record by the
-    record factory). Memory only: a dictionary miss when no session holds values."""
+def redact_served_in_log(text, session_ids, home: str = "") -> str:
+    """A formatted log line from the session(s) ``session_ids`` names and profile ``home`` (both stamped
+    on the record by the record factory). Memory only: a dictionary miss when no session holds values."""
     if not _SID_INDEX or not session_ids or not isinstance(text, str) or len(text) < MIN_LEN:
         return text
     with _LOCK:
@@ -422,7 +450,7 @@ def redact_served_in_log(text, session_ids) -> str:
             entry = _SESSIONS.get(_SID_INDEX.get(sid, ""))
             if entry is not None:
                 values.update(dict.fromkeys(entry["reply"]))
-    if not values or not _switch_on():
+    if not values or not _switch_on(home):
         return text
     return _mask(text, sorted(values, key=len, reverse=True))
 

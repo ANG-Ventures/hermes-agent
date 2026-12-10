@@ -419,16 +419,20 @@ def finish_text_response(
     from agent.turn_finalizer import apply_llm_output_transform
     _transformed = False
     if not getattr(agent, "_interrupt_requested", False):
-        _raw = final_response
         final_response, _transformed, _ = apply_llm_output_transform(
             agent, final_response, turn_id=getattr(agent, "_current_turn_id", "") or "", logger=logger,
         )
-        _transformed = _transformed or final_response != _raw  # or a served value masked (t_6561e4ed)
-    if _transformed:
+    # t_6561e4ed: served values never reach the stored row (interrupted turns too); the text handed on
+    # is masked unless it was streamed (mask_turn_reply). Not a "transform": that flag re-sends a stream.
+    from agent.secret_served import mask_turn_reply
+    _pre_mask = final_response
+    _stored_text = mask_turn_reply(agent, final_response)
+    final_response = mask_turn_reply(agent, final_response, outbound=True)
+    if _transformed or _stored_text != _pre_mask:
         if _promoted:
-            final_msg["api_content"] = final_response
+            final_msg["api_content"] = _stored_text
         else:
-            final_msg["content"] = final_response
+            final_msg["content"] = _stored_text
 
     append_message(messages, final_msg)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps

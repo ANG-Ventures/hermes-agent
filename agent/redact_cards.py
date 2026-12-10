@@ -372,11 +372,7 @@ def mask_tool_result_content(content: Any) -> Any:
 
 
 def mask_reply_text(text: Any) -> Any:
-    """Chat-reply entry point (``security.mask_card_numbers_replies``): length-preserving, adds no characters.
-    Values op-cached-read served this session are masked first (t_6561e4ed, own switch); that mask is not
-    length-preserving, and a reply holding none is returned unchanged."""
-    from agent.secret_served import redact_served_in_reply
-    text = redact_served_in_reply(text)
+    """Chat-reply entry point (``security.mask_card_numbers_replies``): length-preserving, adds no characters."""
     if not card_knob("mask_card_numbers_replies"):
         return text
     return mask_card_numbers(text, json_quoting=False)

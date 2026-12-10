@@ -2196,5 +2196,5 @@ class RedactingFormatter(logging.Formatter):
         # t_6561e4ed: the listener thread has no session context; the record factory stamped the ids.
         ids = getattr(record, "hermes_session_ids", None)
         if ids:
-            text = redact_served_in_log(text, ids)
+            text = redact_served_in_log(text, ids, getattr(record, "hermes_home", "") or "")
         return redact_sensitive_text(text)

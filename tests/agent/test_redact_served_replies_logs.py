@@ -1,11 +1,12 @@
-"""t_6561e4ed: values scripts/op-cached-read served this session are masked in the model's own reply (the
-stored row and every send) and in gateway file-log lines formatted on the listener thread.
+"""t_6561e4ed: values scripts/op-cached-read served this session are masked in the model's final reply as
+stored at turn end (and so the non-streamed send) and in gateway file-log lines formatted on the listener
+thread. Live streamed messages are never rewritten (Apollo scope cut, Prism round 1 on #832).
 
 Same per-session set and marker as t_14d686fc (agent/secret_served.py); one switch,
 ``security.redact_served_in_replies_and_logs``, default on.
 """
 
-import asyncio
+import functools
 import json
 import logging
 import os
@@ -115,8 +116,8 @@ def test_non_streamed_reply_is_masked_in_the_stored_row_and_the_returned_text(fl
 
 
 def test_streamed_reply_split_across_chunks_is_masked_in_the_stored_row(fleet, db_agent):
-    """The value arrives split over two deltas; the first was already handed to the platform (that one
-    cannot be recalled), the stored row is masked."""
+    """The value arrives split over two deltas, both already handed to the platform (not recalled on any
+    platform); the stored row is masked."""
     from tests.run_agent._run_agent_helpers import _make_chunk
     agent, db = db_agent
     _serve(fleet, VALUE)
@@ -129,53 +130,60 @@ def test_streamed_reply_split_across_chunks_is_masked_in_the_stored_row(fleet, d
     result = agent.run_conversation("what is my recovery code")
 
     assert "Hex42" in deltas and not any(VALUE in d for d in deltas)  # split: no single delta holds it
-    assert result["final_response"] == f"Your recovery code is {MASK}"
     assert _stored(db) == [f"Your recovery code is {MASK}"]
+    # Live streamed messages are never touched: the text handed back is what was streamed, so the gateway's
+    # delivered-final check matches and neither edits nor re-sends the message (Apollo scope cut, #832).
+    assert result["final_response"] == "".join(deltas) == REPLY
+    assert result["response_transformed"] is False
 
 
-def _final_adapter(sent):
-    from gateway.platforms.base import BasePlatformAdapter, Platform, PlatformConfig, SendResult
-
-    class _A(BasePlatformAdapter):
-        def __init__(self):
-            super().__init__(PlatformConfig(enabled=True, token="test"), Platform.TELEGRAM)
-
-        async def connect(self, *, is_reconnect=False):
-            return True
-
-        async def disconnect(self):
-            pass
-
-        async def send(self, chat_id, content, reply_to=None, metadata=None):
-            sent.append(content)
-            return SendResult(success=True, message_id="m1")
-
-        async def edit_message(self, chat_id, message_id, content, **kw):
-            sent.append(content)
-            return SendResult(success=True, message_id=message_id)
-
-        async def get_chat_info(self, chat_id):
-            return {"id": chat_id, "type": "dm"}
-    return _A()
-
-
-def test_ledgered_send_and_streamed_edits_are_masked(fleet):
-    """The send boundary: the ledgered final send, and a streamed message whose next edit completes the
-    value (the edit replaces the earlier frame on an edit-capable platform)."""
-    from gateway.platforms.event import MessageEvent, MessageType
-    from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+def test_interrupted_reply_is_masked(fleet, db_agent, monkeypatch):
+    """Prism 582bee094adc: an interrupt skips the output hook; the served mask still applies to the
+    text that is persisted. The interrupt lands right before finish_text_response's hook guard."""
+    import agent.turn_final_response as tfr
+    agent, db = db_agent
     _serve(fleet, VALUE)
-    sent = []
-    adapter = _final_adapter(sent)
-    event = MessageEvent(text="hi", message_type=MessageType.TEXT, message_id="in-1",
-                         source=adapter.build_source(chat_id="8", user_id="u1"))
-    asyncio.run(adapter.send_final_ledgered(event, "k", REPLY, {}, reply_to=None))
-    consumer = GatewayStreamConsumer(adapter, "8", StreamConsumerConfig(cursor=""))
-    asyncio.run(consumer._send_or_edit("Your recovery code is Berry"))
-    asyncio.run(consumer._send_or_edit(REPLY + " (keep it safe)"))
-    assert sent[0] == f"Your recovery code is {MASK}"
-    assert sent[1] == "Your recovery code is Berry"  # the already-sent first frame: the stated limit
-    assert sent[2] == f"Your recovery code is {MASK} (keep it safe)"
+    agent.client.chat.completions.create = _fake_completion(REPLY)
+    real_gates = tfr.apply_stop_gates
+
+    def gates(a, *args, **kw):
+        out = real_gates(a, *args, **kw)
+        a._interrupt_requested = True
+        return out
+    monkeypatch.setattr(tfr, "apply_stop_gates", gates)
+    import agent.conversation_loop as cl
+    verdicts = []
+    real_finish = cl.finish_text_response
+
+    @functools.wraps(real_finish)  # _run_phase binds loop state by the phase's signature
+    def finish(*args, **kw):
+        v = real_finish(*args, **kw)
+        verdicts.append(v.final_response)
+        return v
+    monkeypatch.setattr(cl, "finish_text_response", finish)
+
+    result = agent.run_conversation("what is my recovery code")
+
+    assert verdicts and all(VALUE not in (v or "") for v in verdicts)  # Prism repro: finish_text_response's output
+    assert _stored(db), "the interrupted reply was persisted"
+    assert not any(VALUE in (c or "") for c in _stored(db))
+    assert VALUE not in (result.get("final_response") or "")
+    assert not any(VALUE in str(m.get("content") or "") for m in result["messages"] if m.get("role") == "assistant")
+
+
+def test_reply_uses_the_turns_own_session_not_process_state(fleet, db_agent, monkeypatch):
+    """Apollo item 3: the set is looked up by the ids on the turn (agent), never by env/current context.
+    Process state names another session (served); the turn's own gateway key was served nothing."""
+    agent, db = db_agent
+    agent._gateway_session_key = "agent:job:dm:1"
+    _serve(fleet, VALUE, sid="some_other_session")
+    monkeypatch.setenv("HERMES_SESSION_KEY", "some_other_session")
+    agent.client.chat.completions.create = _fake_completion(REPLY)
+    assert agent.run_conversation("q")["final_response"] == REPLY
+    secret_served.clear_served_values()
+    _serve(fleet, VALUE, sid="agent_job_dm_1")  # served to the turn's own key; process state still the other
+    monkeypatch.setenv("HERMES_SESSION_KEY", "nothing_served_here")
+    assert agent.run_conversation("q2")["final_response"] == f"Your recovery code is {MASK}"
 
 
 def test_reply_without_a_served_value_is_byte_identical(fleet):
@@ -189,8 +197,8 @@ def test_reply_without_a_served_value_is_byte_identical(fleet):
 def test_session_with_no_served_values_does_one_lookup(fleet, monkeypatch):
     calls = []
     real = secret_served._collect
-    monkeypatch.setattr(secret_served, "_collect", lambda kind: calls.append(kind) or real(kind))
-    monkeypatch.setattr(secret_served, "_switch_on", lambda: pytest.fail("switch read with no values"))
+    monkeypatch.setattr(secret_served, "_collect", lambda kind, ids=None: calls.append(kind) or real(kind, ids))
+    monkeypatch.setattr(secret_served, "_switch_on", lambda home="": pytest.fail("switch read with no values"))
     text = "a reply with no served values in a session that was served nothing"
     assert secret_served.redact_served_in_reply(text) is text
     assert calls == ["reply"]
@@ -218,9 +226,8 @@ def test_notes_tokens_are_left_out_of_replies_but_the_whole_note_is_masked(fleet
 def test_switch_turns_off_replies_and_logs(fleet, monkeypatch, value, masked):
     _switch(monkeypatch, value)
     _serve(fleet, VALUE)
-    from agent.redact_cards import mask_reply_text
     out = secret_served.redact_served_in_reply(REPLY)
-    assert (VALUE not in out) is masked and (VALUE not in mask_reply_text(REPLY)) is masked
+    assert (VALUE not in out) is masked
     secret_served.served_values()
     assert (VALUE not in secret_served.redact_served_in_log(REPLY, (SID,))) is masked
 
@@ -259,3 +266,43 @@ def test_log_record_carries_no_ids_while_nothing_was_served(fleet):
     record = logging.getLogRecordFactory()("gateway.run", logging.INFO, __file__, 1, "x", (), None)
     assert not hasattr(record, "hermes_session_ids")
     assert secret_served.redact_served_in_log("some log line text", ("anything",)) == "some log line text"
+
+
+def test_log_switch_is_read_from_the_emitting_profile_two_profiles_one_process(fleet, monkeypatch):
+    """Prism 9bdb1649f24a / a7ce970155eb: the listener's own profile has the switch off, the emitting job
+    profile has it on; the line is masked by the job profile's switch (and the converse is not)."""
+    import gateway.session_context as ctx
+    from agent.redact import RedactingFormatter
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    default = fleet / "profiles" / "worker"
+    job = fleet / "profiles" / "job"
+    job.mkdir()
+    (default / "config.yaml").write_text("security:\n  redact_served_in_replies_and_logs: false\n")
+    (job / "config.yaml").write_text("security:\n  redact_served_in_replies_and_logs: true\n")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+
+    def record_from(home, key):
+        tok = set_hermes_home_override(str(home))
+        tokens = ctx.set_session_vars(session_key=key)
+        try:
+            assert VALUE not in secret_served.redact_served_values(REPLY)  # loads that session's set
+            return logging.getLogRecordFactory()("gateway.run", logging.INFO, __file__, 1, "r: %s", (REPLY,), None)
+        finally:
+            ctx.clear_session_vars(tokens)
+            reset_hermes_home_override(tok)
+
+    _serve(fleet, VALUE, sid="job_sess")
+    _serve(fleet, VALUE, sid="default_sess")
+    job_rec = record_from(job, "job_sess")
+    default_rec = record_from(default, "default_sess")
+    fmt = RedactingFormatter("%(message)s")
+    out = {}
+
+    def listener():  # runs in the default (listener) profile, switch off there
+        out["job"] = fmt.format(job_rec)
+        out["default"] = fmt.format(default_rec)
+    t = threading.Thread(target=listener)
+    t.start()
+    t.join()
+    assert out["job"] == f"r: Your recovery code is {MASK}"
+    assert VALUE in out["default"]
