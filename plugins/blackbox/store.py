@@ -184,7 +184,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             placement_host TEXT,
             model_slot TEXT,
             inherit_route TEXT,
-            inherit_route_requested TEXT
+            inherit_route_requested TEXT,
+            fork_parent_json TEXT
         );
 
         CREATE TABLE IF NOT EXISTS turn_tool_calls (
@@ -563,8 +564,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # `inherit_route` (t_8e5ac5a5): fork | none for a delegated subagent's turn (older rows may hold
     # the removed fold routes, t_cbd87e59); NULL otherwise and on older rows. Its first call is turn_api_calls seq 0.
     # `inherit_route_requested` (t_81c46ea5): the route the child asked for, fork | none; NULL as above.
+    # `fork_parent_json` (t_81c46ea5): a fork child's parent call at the fork (fork_floor.parent_facts); NULL otherwise.
     for _col in ("served_subs_json", "attribution", "terminal_error", "reasoning_effort",
-                 "placement_host", "model_slot", "inherit_route", "inherit_route_requested"):
+                 "placement_host", "model_slot", "inherit_route", "inherit_route_requested", "fork_parent_json"):
         if _col not in _existing:
             try:
                 conn.execute(f"ALTER TABLE turns ADD COLUMN {_col} TEXT")
@@ -937,6 +939,7 @@ _INSERT_TURN_COLUMNS = (
     "model_slot",
     "inherit_route",
     "inherit_route_requested",
+    "fork_parent_json",
 )
 
 _INSERT_TURN_SQL = (
@@ -1163,6 +1166,7 @@ def insert_turn(
                     (str(record.inherit_route).strip() or None) if record.inherit_route is not None else None,
                     (str(record.inherit_route_requested).strip() or None)
                     if record.inherit_route_requested is not None else None,
+                    json.dumps(record.fork_parent, sort_keys=True) if isinstance(record.fork_parent, dict) else None,
                 ),
             )
             if provisional and cur.rowcount == 0:

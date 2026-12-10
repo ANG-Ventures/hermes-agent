@@ -817,6 +817,7 @@ def _build_record(
         model_slot=model_slot,
         inherit_route=kwargs.get("inherit_route"),
         inherit_route_requested=kwargs.get("inherit_route_requested"),
+        fork_parent=kwargs.get("fork_parent"),
         # A caller writing on another process's behalf (orphan repair) passes
         # the key explicitly so this process's placement is never stamped.
         placement_host=(

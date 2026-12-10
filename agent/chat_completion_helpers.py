@@ -486,6 +486,11 @@ def _emit_api_call_record(
         from plugins.blackbox import record_api_call
 
         ts = time.time()
+        # Before the recording, so a recording failure cannot change which call the floor measures
+        # (t_81c46ea5, Prism 9694c1b35811). observe_call never raises.
+        from plugins.blackbox.fork_floor import observe_call
+        observe_call(agent, ts=ts, provider=provider, seat=sub_key, model=model, usage=usage,
+                     api_mode=route["api_mode"])
         record_api_call(
             turn_id=turn_id,
             seq=seq,
@@ -507,11 +512,6 @@ def _emit_api_call_record(
             prefix_reset=str(prefix_reset) if prefix_reset else None,
             prefix_compare_across_turns=not is_review_fork,
         )
-        with contextlib.suppress(Exception):   # the fork first-call floor (t_81c46ea5); log-only
-            from agent.usage_pricing import CanonicalUsage, normalize_usage
-            from plugins.blackbox.fork_floor import observe_call
-            observe_call(agent, ts=ts, seat=sub_key, model=model, usage=usage if isinstance(usage, CanonicalUsage)
-                         else normalize_usage(usage, provider=provider, api_mode=route["api_mode"]))
         return seq
     except Exception:
         _note_api_call_recording_failure(agent)
