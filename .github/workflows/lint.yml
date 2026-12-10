@@ -242,20 +242,26 @@ jobs:
           fi
           python scripts/lints/slots-vocabulary-lint.py "$@"
 
-      # t_4b8a830d (owner rule, Discord 1580410091767865436): every limit of ours carries its written reason where it is set.
-      # A new or changed max/limit/cap/concurren/slot/budget/ttl number in gateway/ tools/ config_defaults.py needs
-      # `# limit-reason: <why>`. A PR fails only for a row it adds or changes (a row already on its base never fails
-      # it); with no BASE_SHA (push) the lint prints the count against scripts/lints/limit-reason-count.json and exits 0.
+      # t_4b8a830d (owner rule, Discord 1580410091767865436): a limit a PR adds carries its written reason where it is set.
+      # An ADDED line under gateway/ tools/ config_defaults.py that sets a max/limit/cap/concurren/slot/budget/ttl name
+      # to a number needs `# limit-reason: <why>`. Base on pull_request = the checked-out merge commit's FIRST PARENT
+      # (as lint-diff's "Determine base ref": parent 1 is the base tip GitHub merged into), never the event's
+      # base.sha, which can be behind the tip and would bill main's own rows to this PR. This job's checkout is depth 1,
+      # so the merge commit is re-fetched at depth 2 to read its parents; no merge commit = rc 2 (cannot scan).
+      # merge_group / push: no base, nothing graded, rc 0.
       # Same lint bytes as hermes-home scripts/lints/limit-reason-lint.py (the source copy). Kill: state/limit-reason.off.
-      - name: Every limit carries its reason
+      - name: Every limit a PR adds carries its reason
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ inputs.event_name }}
         run: |
           python -m unittest tests/scripts/test_limit_reason_lint.py
           set --
-          if [ -n "$BASE_SHA" ]; then
-            git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"
-            set -- --base "$BASE_SHA"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)"
+            if ! git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+              echo "limit-reason: cannot scan: HEAD is not the PR merge commit" >&2; exit 2
+            fi
+            set -- --base "$(git rev-parse 'HEAD^1')"
           fi
           GITHUB_EVENT_NAME=push python scripts/lints/limit-reason-lint.py "$@"
 
