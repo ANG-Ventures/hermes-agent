@@ -340,3 +340,108 @@ def test_setup_key_beside_escaped_uri_stays_masked():
     out = redact_terminal_output(raw, "cat report.json")
     assert SEED not in out, out
     assert json.loads(out)["setup_key"] != SEED, out
+
+
+# t_f25345a2: an SSN in a list or nested object under an ssn key, pretty-printed so the digits are off the key's
+# line. The guard walks everything UNDER the key; sibling keys and documents with no SSN under such a key stay as is.
+_NESTED_SSN = "1234" + "56789"
+_NESTED_LAYOUTS = [{"separators": (",", ":")}, {}, {"indent": 2}]
+_NESTED_SHAPES = [
+    ("ssn", [_NESTED_SSN]),
+    ("ssn", [int(_NESTED_SSN)]),
+    ("ssn", {"value": _NESTED_SSN}),
+    ("ssn", {"value": int(_NESTED_SSN)}),
+    ("social security", {"number": _NESTED_SSN}),
+]
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+@pytest.mark.parametrize("shape", _NESTED_SHAPES, ids=lambda s: f"{s[0]}:{type(s[1]).__name__}")
+def test_ssn_nested_under_ssn_key_is_masked(shape, layout):
+    import json
+    raw = json.dumps({shape[0]: shape[1], "name": "Ann", "count": 3}, **layout)
+    for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+        assert _NESTED_SSN not in out, out
+        doc = json.loads(out)
+        assert doc["name"] == "Ann" and doc["count"] == 3, out
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+def test_ssn_deep_nesting_and_dashed_form(layout):
+    import json
+    dashed = "123-45-" + "6789"
+    raw = json.dumps({"person": {"ssn": {"history": [{"v": int(_NESTED_SSN)}, {"v": f"old {dashed}"}]}},
+                      "id": 7}, **layout)
+    for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+        assert _NESTED_SSN not in out and dashed not in out, out
+        assert json.loads(out)["id"] == 7, out
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+def test_ssn_count_key_leaves_sibling_ids_unchanged(layout):
+    import json
+    raw = json.dumps({"ssn_count": 3, "ids": [int(_NESTED_SSN)]}, **layout)
+    assert redact_sensitive_text(raw, force=True) == raw
+    assert redact_terminal_output(raw, "cat report.json") == raw
+
+
+def test_null_ssn_beside_id_on_its_own_line_unchanged():
+    # Indented, the id is off the ssn key's line: nothing under the ssn key, so the guard leaves it. (On ONE line
+    # #819's label regex masks the id; that is regex behaviour, outside this guard.)
+    import json
+    raw = json.dumps({"ssn": None, "id": int(_NESTED_SSN)}, indent=2)
+    assert redact_sensitive_text(raw, force=True) == raw
+    assert redact_terminal_output(raw, "cat report.json") == raw
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+@pytest.mark.parametrize("id_value", ["list", "scalar"])
+def test_backstop_does_not_reach_across_a_masked_ssn_into_a_sibling(id_value, layout):
+    # Prism 42f2bb1d2fe4: after the direct SSN is masked, the label regex's gap can span the digit-free mask into
+    # the next field. The array id then broke the rebuild (nested SSN exposed); the scalar id was overwritten.
+    import json
+    other, nested = "9876" + "54321", "2345" + "67890"
+    sid = [int(other)] if id_value == "list" else int(other)
+    raw = json.dumps({"ssn": _NESTED_SSN, "id": sid, "person": {"ssn": {"history": {"value": nested}}}}, **layout)
+    for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+        assert _NESTED_SSN not in out and nested not in out, out
+        assert json.loads(out)["id"] == sid, out
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+@pytest.mark.parametrize("id_value", ["list", "scalar"])
+def test_fallback_rebuild_does_not_reach_across_a_masked_ssn(id_value, layout):
+    # Prism 136c07439e4c: a numeric SSN in an array breaks the first pass, so the guard rebuilds from the input.
+    # Its backstop must not match from a masked ssn across into the id either, or the nested SSN came back.
+    import json
+    other, nested, backup = "9876" + "54321", "2345" + "67890", "3456" + "78901"
+    sid = [int(other)] if id_value == "list" else int(other)
+    raw = json.dumps({"ssn": _NESTED_SSN, "id": sid, "person": {"ssn": {"history": {"value": nested}}},
+                      "backup": {"ssn": [int(backup)]}}, **layout)
+    for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+        assert _NESTED_SSN not in out and nested not in out and backup not in out, out
+        assert json.loads(out)["id"] == sid, out
+
+
+_SSN_A, _SSN_B = "1234" + "56789", "9876" + "54321"
+# Raw documents for the guard-vs-pattern-only differential (Prism d83577b018b3: a literal "SSN*" string beside a
+# second number; the pattern pass masks both, the rebuild must not hand either back).
+_DIFF_RAW_DOCS = [
+    '{"ssn":[%s],"row":["SSN*",%s]}' % (_SSN_A, _SSN_A),
+    '{"ssn":[%s],"row":["SSN*",%s]}' % (_SSN_A, _SSN_B),
+    '{"ssn":[%s],"row":["SSN*",%s]}' % (_SSN_B, _SSN_A),
+    '{"ssn": [%s], "row": ["SSN*", %s]}' % (_SSN_A, _SSN_B),
+]
+
+
+@pytest.mark.parametrize("raw", _DIFF_RAW_DOCS)
+def test_guard_output_never_less_masked_than_pattern_only(raw, monkeypatch):
+    surfaces = (lambda t: redact_sensitive_text(t, force=True), lambda t: redact_terminal_output(t, "cat r.json"))
+    guarded = [f(raw) for f in surfaces]
+    monkeypatch.setattr(redact, "_json_structural_guard", lambda raw, out, *a: out)
+    plain = [f(raw) for f in surfaces]
+    for p, g in zip(plain, guarded):
+        for s in (_SSN_A, _SSN_B):
+            if s in raw and s not in p:
+                assert s not in g, (s, p, g)
+    assert _SSN_A not in guarded[0]
