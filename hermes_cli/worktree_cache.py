@@ -602,6 +602,46 @@ def _build_generation(rdir: Path, slug: str, url: str) -> Tuple[Path, dict]:
     return gen, read_meta(gen) or {}
 
 
+def _learned_urls(slug: str) -> list:
+    """Where a learned repo is fetched from, in order: HTTPS, then SSH (ruling t_09f90805-try-in-order).
+    Nothing is learned from the create log, so no URL or token is ever read from or written to it."""
+    return [("https", _default_url(slug)), ("ssh", f"git@github.com:{slug}.git")]
+
+
+def _build_learned(rdir: Path, slug: str, first: Optional[Tuple[str, str]] = None) -> Tuple[Path, dict]:
+    """Build a learned repo's generation from the first source that works (*first*, then HTTPS, then SSH).
+    The error names the transports tried by word, never a URL."""
+    tried, seen = [], set()
+    for word, url in ([first] if first else []) + _learned_urls(slug):
+        if url in seen:
+            continue
+        seen.add(url)
+        try:
+            return _build_generation(rdir, slug, url)
+        except RuntimeError:
+            tried.append(word)
+    raise RuntimeError(f"template clone of {slug} failed over {', '.join(tried)}")
+
+
+def _fetch_learned(gen: Path, slug: str) -> Tuple[str, str]:
+    """Fetch a learned generation from its own origin, else HTTPS, else SSH; the first that works stays its
+    origin. Returns (word, url) of that source. On total failure the origin is restored and the error names
+    the transports tried by word, never a URL."""
+    old = _out(_git("config", "--get", "remote.origin.url", cwd=gen))
+    tried = []
+    for word, url in [("origin", old)] + _learned_urls(slug):
+        if not url or (word != "origin" and url == old):
+            continue
+        if word != "origin":
+            _must(_git("remote", "set-url", "origin", url, cwd=gen), f"template set-url of {slug}")
+        if _git("fetch", "--quiet", "origin", cwd=gen).returncode == 0:
+            return word, url
+        tried.append(word)
+    if old:
+        _git("remote", "set-url", "origin", old, cwd=gen)
+    raise RuntimeError(f"template fetch of {slug} failed over {', '.join(tried)}")
+
+
 def _log_rows(window_s: float, now: Optional[float] = None) -> Iterator[dict]:
     """Rows of the per-create log (and its rotated ``.1``) newer than *window_s*."""
     path = log_path()
@@ -639,41 +679,6 @@ def learned_repos(s: Optional[Settings] = None, *, now: Optional[float] = None) 
             continue
         counts[slug] = counts.get(slug, 0) + 1
     return sorted(counts, key=lambda k: (-counts[k], k))[:LEARN_MAX]
-
-
-def transport(url: str) -> Optional[str]:
-    """``ssh`` or ``https`` for a GitHub clone URL, else None. Only this word is logged, never the URL,
-    so a token in a caller's URL cannot reach the log or an error row (Prism 22f6db130f5b)."""
-    u = (url or "").strip()
-    if u.startswith(("git@", "ssh://")):
-        return "ssh"
-    if u.lower().startswith("https://"):
-        return "https"
-    return None
-
-
-def transport_url(slug: str, tr: Optional[str]) -> str:
-    """The credential-free URL of *slug* over transport *tr* (HTTPS for anything but ``ssh``)."""
-    return f"git@github.com:{slug}.git" if tr == "ssh" else _default_url(slug)
-
-
-def learned_transport(slug: str, *, now: Optional[float] = None) -> str:
-    """The transport a learned repo is refreshed over: that of its newest SUCCESSFUL logged clone (a failed
-    clone logs none, so it cannot override a working one: Prism c988fb3465ce), else that of the fleet
-    mirror's origin, else HTTPS. A host that reaches GitHub only over SSH logs ``ssh`` (Prism 7094117d833c)."""
-    tr = None
-    for row in _log_rows(LEARN_WINDOW_S, now):
-        if row.get("repo") == slug and row.get("transport") in ("ssh", "https"):
-            tr = row["transport"]                 # rows are oldest first: keep the newest
-    if tr:
-        return tr
-    owner, repo = slug.split("/", 1)
-    mirror = kanban_clone.mirror_path(owner, repo)
-    if (mirror / "objects").is_dir():
-        origin = _out(_git("--git-dir", str(mirror), "config", "--get", "remote.origin.url"))
-        if origin and repo_slug(origin) == slug and transport(origin):
-            return transport(origin)
-    return "https"
 
 
 def is_learned(rdir: Path) -> bool:
@@ -714,7 +719,7 @@ def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRE
     url = url or _default_url(slug)
     rdir = repo_dir(slug, root)
     rdir.mkdir(parents=True, exist_ok=True)
-    out = _refresh_locked(slug, url, rdir, lock_timeout, set_origin=learned)
+    out = _refresh_locked(slug, url, rdir, lock_timeout, learned)
     if current_gen(rdir) is not None:       # a template exists: a later no_template is news again
         with contextlib.suppress(OSError):
             _inbox_marker(slug).unlink()
@@ -726,7 +731,7 @@ def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRE
     return out
 
 
-def _refresh_locked(slug: str, url: str, rdir: Path, lock_timeout: float, set_origin: bool = False) -> dict:
+def _refresh_locked(slug: str, url: str, rdir: Path, lock_timeout: float, learned: bool = False) -> dict:
     import fcntl
 
     with _flock(rdir / ".lock", fcntl.LOCK_EX, lock_timeout) as got:
@@ -740,19 +745,21 @@ def _refresh_locked(slug: str, url: str, rdir: Path, lock_timeout: float, set_or
                 retired = {"gen": str(mark_bad(gen, problem)), "reason": problem}
                 gen = None
         if gen is None:
-            gen, meta = _build_generation(rdir, slug, url)
+            gen, meta = _build_learned(rdir, slug) if learned else _build_generation(rdir, slug, url)
             return {"repo": slug, "status": "built", "gen": str(gen), "head": meta.get("head"), "retired": retired}
         drift = _assert_template_config(gen)
-        if set_origin:                    # a learned template fetches over the transport chosen now (904137b42195)
-            _must(_git("remote", "set-url", "origin", url, cwd=gen), f"template set-url of {slug}")
-        _must(_git("fetch", "--quiet", "origin", cwd=gen), f"template fetch of {slug}")
+        source = None
+        if learned:
+            source = _fetch_learned(gen, slug)
+        else:
+            _must(_git("fetch", "--quiet", "origin", cwd=gen), f"template fetch of {slug}")
         target = _origin_head(gen)
         before = _out(_git("rev-parse", "HEAD", cwd=gen))
         if target != before and _attributes_changed(gen, before, target):
             # git leaves unchanged blobs alone on a move, so an eol/text rule change
             # would not reach the files: write the new commit fresh instead.
             retired = {"gen": str(mark_bad(gen, "attributes_changed")), "reason": "attributes_changed"}
-            gen, meta = _build_generation(rdir, slug, url)
+            gen, meta = _build_learned(rdir, slug, source) if learned else _build_generation(rdir, slug, url)
             return {"repo": slug, "status": "built", "gen": str(gen), "head": meta.get("head"), "retired": retired}
         if target != before:
             _must(_git("checkout", "-q", "--detach", target, cwd=gen), "template checkout")
@@ -1036,13 +1043,6 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
     slug = repo_slug(url)
     row = {"ts": round(time.time(), 3), "caller": caller, "repo": slug, "mode": "clone", "dest": str(dest_p),
            "cow": False, "reason": None, "T": None, "C": None, "bytes_logical": None}
-    tr = transport(url) if slug else None
-
-    def log_row() -> None:
-        if row.get("rc") == 0 and tr:
-            row["transport"] = tr             # only a clone that succeeded names the transport refresh uses
-        _log(row)
-
     if served_opts:
         row["opts_served"] = list(served_opts)
     if register_opts:
@@ -1059,7 +1059,7 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
         row.update(reason=reason, bytes_logical=nbytes, rc=rc, ms=round((time.monotonic() - t0) * 1000))
         if reason == "no_template" and slug:
             row["inbox"] = report_no_template(slug, caller, s)
-        log_row()
+        _log(row)
         return rc
 
     if dest_p.exists() and (not dest_p.is_dir() or any(dest_p.iterdir())):
@@ -1178,7 +1178,7 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
                 _must(_git("update-ref", "--no-deref", "HEAD", C, cwd=dest_p), "detach HEAD")
             record_fallback(caller, "far_commit", slug, gen, dest_p, nbytes=meta.get("tree_bytes"))
             row.update(reason="far_commit", rc=0, ms=round((time.monotonic() - t0) * 1000))
-            log_row()
+            _log(row)
             return 0
         for name in os.listdir(staging):
             os.rename(staging / name, dest_p / name)
@@ -1204,7 +1204,7 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
         with contextlib.suppress(OSError):
             os.unlink(index_src)
     row.update(cow=True, bytes_logical=meta.get("tree_bytes"), rc=0, ms=round((time.monotonic() - t0) * 1000))
-    log_row()
+    _log(row)
     return 0
 
 
@@ -1319,18 +1319,14 @@ def cmd_refresh(args) -> int:
             if slug not in slugs:
                 slugs.append(slug)
                 learned.add(slug)
-    urls = {slug: transport_url(slug, learned_transport(slug)) if slug in learned else _default_url(slug)
-            for slug in slugs}
     rc = 0
     for root in templates_roots():          # one template per root: each volume its checkouts land on
         for slug in slugs:
-            url = urls[slug]
             try:
-                print(json.dumps(dict(refresh(slug, url=url, root=root, learned=slug in learned),
-                                      root=str(root)), sort_keys=True))
+                print(json.dumps(dict(refresh(slug, root=root, learned=slug in learned), root=str(root)),
+                                 sort_keys=True))
             except Exception as exc:  # noqa: BLE001 - report and continue with the next repo
-                print(json.dumps({"repo": slug, "root": str(root), "status": "error", "error": str(exc),
-                                  "url": url, "transport": transport(url)}),
+                print(json.dumps({"repo": slug, "root": str(root), "status": "error", "error": str(exc)}),
                       file=sys.stderr)
                 rc = 1
     return rc
