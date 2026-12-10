@@ -134,8 +134,67 @@ def _is_call_to(node, name: str) -> bool:
 ])
 def test_async_bound_is_read_at_the_call(rel, callee):
     calls = _calls(rel, callee)
-    assert calls and all(_is_call_to(_kw_value(rel, c, "max_async_children"), "_get_max_async_children")
-                         for c in calls), (rel, callee)
+    assert calls and all(_is_call_to(_resolve_name(rel, _kw_value(rel, c, "max_async_children")),
+                                     "_get_max_async_children") for c in calls), (rel, callee)
+
+
+def _resolve_name(rel: str, node):
+    """A bare name passed as the kw resolves to its single assignment in *rel* (cron reads it in the try)."""
+    if not isinstance(node, ast.Name):
+        return node
+    values = [n.value for n in ast.walk(ast.parse((ROOT / rel).read_text())) if isinstance(n, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)]
+    return values[0] if len(values) == 1 else None
+
+
+def test_cron_cap_lookup_failure_runs_the_claimed_job_inline(monkeypatch):
+    """Prism 07c0619a4362: a failing cap lookup runs the claimed job inline; the claim is never stranded."""
+    from unittest.mock import patch
+    from tools import cronjob_tools as ct
+    from tools import delegate_tool as dt
+    from tools.approval_context import _approval_session_key
+
+    def _boom():
+        raise OverflowError("cannot convert float infinity to integer")
+
+    monkeypatch.setattr(dt, "_get_max_async_children", _boom)
+    job = {"id": "job-cap-fail", "name": "cap fail", "prompt": "hi", "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+    token = _approval_session_key.set("agent:main:telegram:dm:123")
+    try:
+        with patch.object(ct, "claim_job_for_fire", side_effect=lambda jid, **kw: {**job, "fire_claim": {"by": "o"}}), \
+             patch("tools.async_delegation.dispatch_async_delegation") as m_disp, \
+             patch("cron.scheduler.run_one_job", return_value=True) as m_run, \
+             patch.object(ct, "get_job", return_value={"last_status": "ok", "last_error": None}):
+            res = ct._try_dispatch_background_run(job)
+    finally:
+        _approval_session_key.reset(token)
+    assert res["claimed"] is True and res["dispatched"] is False and res["success"] is True
+    m_run.assert_called_once()
+    m_disp.assert_not_called()
+
+
+@pytest.mark.parametrize("raw,expected", [("0", 1), ("null", 10)])
+def test_recovery_limit_equals_dispatch_limit_for_falsy_config(tmp_path, monkeypatch, raw, expected):
+    """Operator ruling on #847: for 0 and null, recovery runs at dispatch's number (main ran recovery at 3)."""
+    from unittest.mock import MagicMock, patch
+    from gateway.run import GatewayRunner
+    from tools.delegate_tool import _get_max_async_children
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("DELEGATION_MAX_CONCURRENT_CHILDREN", raising=False)
+    (tmp_path / "config.yaml").write_text(f"delegation:\n  max_concurrent_children: {raw}\n")
+    runner = object.__new__(GatewayRunner)
+    runner.__dict__["config"] = types.SimpleNamespace(multiplex_profiles=False)
+    runner._current_boot_id = MagicMock(return_value="200:2.0")
+    seen = {}
+    with patch("hermes_cli.profiles.profiles_to_serve", return_value=[("default", tmp_path)]), \
+         patch("tools.async_delegation.recover_async_delegations",
+               side_effect=lambda **kw: seen.update(kw) or {"claimed": 0}), \
+         patch("tools.async_delegation.enqueue_pending_outbox", return_value=0), \
+         patch("tools.async_delegation_kanban.observe_running"):
+        runner._recover_async_delegations_once()
+        dispatch_limit = _get_max_async_children()
+    assert seen["max_async_children"] == dispatch_limit == expected
 
 
 def test_gateway_reads_no_second_copy_of_max_concurrent_children():
