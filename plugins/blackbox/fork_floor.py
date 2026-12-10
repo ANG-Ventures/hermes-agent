@@ -7,6 +7,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+from tools.delegate_tool_fork import fork_warm_bound_s
+
 logger = logging.getLogger(__name__)
 
 ROUTE_MISMATCH_TOKEN = "blackbox.fork_route_mismatch"
@@ -17,9 +19,6 @@ COLD_TOKEN = "blackbox.fork_first_call_cold"
 UNCACHED_BOUND = 4000
 SHARE_FLOOR = 0.80          # coarse second line, only for prompts of at least SHARE_MIN_PROMPT
 SHARE_MIN_PROMPT = 10_000
-# Our limit, not the provider's: the fleet asks for the 1 h cache tier (agent/prompt_caching.py), and a
-# parent idle past 55 min leaves 5 min for the child's first call to reach the provider before it expires.
-COLD_PARENT_S = 55 * 60
 
 
 def check_route_pair(requested: Any, got: Any, session_id: Any) -> None:
@@ -37,7 +36,7 @@ def first_call_fault(read: int, prompt: int) -> Optional[str]:
 
 
 def cold_cause(parent: dict, ts: float, seat: Any, model: Any) -> str:
-    if parent.get("ts") is not None and ts - parent["ts"] > COLD_PARENT_S:
+    if parent.get("ts") is not None and ts - parent["ts"] > fork_warm_bound_s():
         return "cold_parent_expected"
     if parent.get("seat") and seat and parent["seat"] != seat:
         return "seat_differs"
@@ -57,10 +56,11 @@ def parent_facts(parent: Any, *, cut: bool, now: float) -> dict:
     in_turn = getattr(parent, "_blackbox_last_call_turn", None) == getattr(parent, "_current_turn_id", None)
     src = getattr(parent, "_blackbox_last_finished_call" if cut and in_turn else "_blackbox_last_call", None) or {}
     gap = round(now - src["ts"]) if src.get("ts") is not None else None
+    bound = fork_warm_bound_s()
     return {"call": ("last_finished_turn" if cut else "latest") if src else "none",
             "provider": src.get("provider") or getattr(parent, "provider", None), "seat": src.get("seat"),
             "model": src.get("model"), "ts": src.get("ts"), "cached": src.get("cached"), "warm_gap_s": gap,
-            "warm_bound_s": COLD_PARENT_S, "warm": None if gap is None else gap <= COLD_PARENT_S}
+            "warm_bound_s": bound, "warm": None if gap is None else gap <= bound}
 
 
 def observe_call(agent: Any, *, ts: float, provider: Any, seat: Any, model: Any, usage: Any,

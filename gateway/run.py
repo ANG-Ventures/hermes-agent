@@ -5856,6 +5856,7 @@ class GatewayRunner(
             enqueue_pending_outbox,
             recover_async_delegations,
         )
+        from tools.delegate_tool import _get_max_async_children
 
         totals = {"claimed": 0, "queued": 0, "exhausted": 0, "failed_validation": 0}
         profiles = profiles_to_serve(
@@ -5869,10 +5870,6 @@ class GatewayRunner(
                     resume_enabled = is_truthy_value(
                         delegation_cfg.get("resume_on_restart"), default=True
                     )
-                    max_children = int(
-                        delegation_cfg.get("max_concurrent_children") or 3
-                    )
-
                     def _runner_factory(record: dict, continuation: str, _delegation_cfg=delegation_cfg):
                         # One reconstruction shared with the detached child process
                         # (tools/delegate_detached.py, docs/dev/delegate-detached-background.md).
@@ -5892,7 +5889,8 @@ class GatewayRunner(
                         runner_factory=_runner_factory,
                         resume_enabled=resume_enabled,
                         profile_home=profile_home,
-                        max_async_children=max_children,
+                        # the one bound (delegation.max_concurrent_children), read in this profile's scope
+                        max_async_children=_get_max_async_children(),
                     )
                     queued = enqueue_pending_outbox(
                         current_boot_id=boot_id,

@@ -64,9 +64,10 @@ def test_busy_queue_cap_reads_the_runner_constant(monkeypatch):
     from gateway import queue_mgmt as qm
     from gateway.run import GatewayRunner
     runner = object.__new__(GatewayRunner)
-    monkeypatch.setattr(qm, "user_depth", lambda *_a: GatewayRunner._BUSY_QUEUE_MAX_PENDING)
+    monkeypatch.setattr(GatewayRunner, "_BUSY_QUEUE_MAX_PENDING", 5)  # not 32: a hard-coded 32 fails here
+    monkeypatch.setattr(qm, "user_depth", lambda *_a: 5)
     assert qm.cap_reply(runner, "k", None) is not None
-    monkeypatch.setattr(qm, "user_depth", lambda *_a: GatewayRunner._BUSY_QUEUE_MAX_PENDING - 1)
+    monkeypatch.setattr(qm, "user_depth", lambda *_a: 4)
     assert qm.cap_reply(runner, "k", None) is None
 
 
@@ -96,9 +97,123 @@ def test_child_prompt_spawn_depth_has_no_literal_default(monkeypatch):
 ])
 def test_production_callers_pass_the_bound(rel, callee, kw):
     """The real path never reaches the parameter default, so its value is unchanged by this card."""
-    src = (ROOT / rel).read_text()
-    calls = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
-             and (getattr(n.func, "id", None) or getattr(n.func, "attr", None)) == callee]
-    # a ``**routing`` splat counts when the file builds that dict with the keyword (delegate_tool_dispatch.py)
-    passed = lambda c: kw in {k.arg for k in c.keywords} or (None in {k.arg for k in c.keywords} and f"{kw}=" in src)
-    assert calls and all(passed(c) for c in calls), (rel, callee)
+    calls = _calls(rel, callee)
+    assert calls and all(_kw_value(rel, c, kw) is not None for c in calls), (rel, callee)
+
+
+def _calls(rel: str, callee: str) -> list:
+    tree = ast.parse((ROOT / rel).read_text())
+    return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and (getattr(n.func, "id", None) or getattr(n.func, "attr", None)) == callee]
+
+
+def _kw_value(rel: str, call: ast.Call, kw: str):
+    """The value *call* passes for *kw*: a direct keyword, or that key in the ``dict(...)`` a ``**name``
+    splat unpacks (``name = dict(...)`` in the same file, delegate_tool_dispatch.py's ``routing``)."""
+    for k in call.keywords:
+        if k.arg == kw:
+            return k.value
+    splats = {k.value.id for k in call.keywords if k.arg is None and isinstance(k.value, ast.Name)}
+    for n in ast.walk(ast.parse((ROOT / rel).read_text())):
+        if (isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and getattr(n.value.func, "id", None) == "dict"
+                and any(isinstance(t, ast.Name) and t.id in splats for t in n.targets)):
+            for k in n.value.keywords:
+                if k.arg == kw:
+                    return k.value
+    return None
+
+
+def _is_call_to(node, name: str) -> bool:
+    return isinstance(node, ast.Call) and (getattr(node.func, "id", None) or getattr(node.func, "attr", None)) == name
+
+
+# ── 5. recovery and cron manual-run read the async bound itself: no ``or 3`` / ``= 3`` fallback ─
+@pytest.mark.parametrize("rel,callee", [
+    ("gateway/run.py", "recover_async_delegations"),
+    ("tools/cronjob_tools.py", "dispatch_async_delegation"),
+])
+def test_async_bound_is_read_at_the_call(rel, callee):
+    calls = _calls(rel, callee)
+    assert calls and all(_is_call_to(_resolve_name(rel, _kw_value(rel, c, "max_async_children")),
+                                     "_get_max_async_children") for c in calls), (rel, callee)
+
+
+def _resolve_name(rel: str, node):
+    """A bare name passed as the kw resolves to its single assignment in *rel* (cron reads it in the try)."""
+    if not isinstance(node, ast.Name):
+        return node
+    values = [n.value for n in ast.walk(ast.parse((ROOT / rel).read_text())) if isinstance(n, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)]
+    return values[0] if len(values) == 1 else None
+
+
+def test_cron_cap_lookup_failure_runs_the_claimed_job_inline(monkeypatch):
+    """Prism 07c0619a4362: a failing cap lookup runs the claimed job inline; the claim is never stranded."""
+    from unittest.mock import patch
+    from tools import cronjob_tools as ct
+    from tools import delegate_tool as dt
+    from tools.approval_context import _approval_session_key
+
+    def _boom():
+        raise OverflowError("cannot convert float infinity to integer")
+
+    monkeypatch.setattr(dt, "_get_max_async_children", _boom)
+    job = {"id": "job-cap-fail", "name": "cap fail", "prompt": "hi", "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+    token = _approval_session_key.set("agent:main:telegram:dm:123")
+    try:
+        with patch.object(ct, "claim_job_for_fire", side_effect=lambda jid, **kw: {**job, "fire_claim": {"by": "o"}}), \
+             patch("tools.async_delegation.dispatch_async_delegation") as m_disp, \
+             patch("cron.scheduler.run_one_job", return_value=True) as m_run, \
+             patch.object(ct, "get_job", return_value={"last_status": "ok", "last_error": None}):
+            res = ct._try_dispatch_background_run(job)
+    finally:
+        _approval_session_key.reset(token)
+    assert res["claimed"] is True and res["dispatched"] is False and res["success"] is True
+    m_run.assert_called_once()
+    m_disp.assert_not_called()
+
+
+@pytest.mark.parametrize("raw,expected", [("0", 1), ("null", 10)])
+def test_recovery_limit_equals_dispatch_limit_for_falsy_config(tmp_path, monkeypatch, raw, expected):
+    """Operator ruling on #847: for 0 and null, recovery runs at dispatch's number (main ran recovery at 3)."""
+    from unittest.mock import MagicMock, patch
+    from gateway.run import GatewayRunner
+    from tools.delegate_tool import _get_max_async_children
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("DELEGATION_MAX_CONCURRENT_CHILDREN", raising=False)
+    (tmp_path / "config.yaml").write_text(f"delegation:\n  max_concurrent_children: {raw}\n")
+    runner = object.__new__(GatewayRunner)
+    runner.__dict__["config"] = types.SimpleNamespace(multiplex_profiles=False)
+    runner._current_boot_id = MagicMock(return_value="200:2.0")
+    seen = {}
+    with patch("hermes_cli.profiles.profiles_to_serve", return_value=[("default", tmp_path)]), \
+         patch("tools.async_delegation.recover_async_delegations",
+               side_effect=lambda **kw: seen.update(kw) or {"claimed": 0}), \
+         patch("tools.async_delegation.enqueue_pending_outbox", return_value=0), \
+         patch("tools.async_delegation_kanban.observe_running"):
+        runner._recover_async_delegations_once()
+        dispatch_limit = _get_max_async_children()
+    assert seen["max_async_children"] == dispatch_limit == expected
+
+
+def test_gateway_reads_no_second_copy_of_max_concurrent_children():
+    tree = ast.parse((ROOT / "gateway/run.py").read_text())
+    reads = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "get"
+             and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == "max_concurrent_children"]
+    assert reads == []
+
+
+# ── 6. fork warm bound: one function, read by fork_eligible and the blackbox telemetry ─────────
+def test_fork_warm_bound_has_one_source(monkeypatch):
+    from plugins.blackbox import fork_floor as ff
+    from tools import delegate_tool_fork as dtf
+    assert dtf.fork_warm_bound_s() == 55 * 60  # unchanged value on the real path
+    assert not hasattr(ff, "COLD_PARENT_S")
+    monkeypatch.setattr(ff, "fork_warm_bound_s", lambda: 100)
+    assert ff.cold_cause({"ts": 0.0}, 101.0, None, None) == "cold_parent_expected"
+    assert ff.cold_cause({"ts": 0.0}, 100.0, None, None) == "unexplained"
+    assert ff.parent_facts(types.SimpleNamespace(), cut=False, now=0.0)["warm_bound_s"] == 100
+    body = list(ast.walk(ast.parse(inspect.getsource(dtf.fork_eligible))))
+    assert any(_is_call_to(n, "fork_warm_bound_s") for n in body)
+    assert not any(isinstance(n, ast.Name) and n.id == "_WARM_MARGIN_S" for n in body)
