@@ -241,3 +241,88 @@ def test_allow_path_kwargs_equal_main(monkeypatch, route, mode):
             **wcr.delegate_kwargs(route, mode)}
     [kw] = calls
     assert list(kw) == list(main) and kw == main
+
+
+# --- t_478681c6: the operator off switch ------------------------------------------------------
+
+
+def _home(monkeypatch, tmp_path, name="home"):
+    home = tmp_path / name
+    (home / "state").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    return home / "state" / ah.HOOK_PASS_STOP_FILE
+
+
+@pytest.mark.parametrize("mode", ["fork", ah.MODE_FRESH])
+def test_switch_on_no_hook_call_and_same_kwargs_as_allow_path(monkeypatch, tmp_path, mode):
+    stop = _home(monkeypatch, tmp_path)
+    seen, calls = _hooks(monkeypatch), _delegate(monkeypatch)
+    assert ah._run_child_delegate(_parent(), "g", mode) == ("completed", "ok")
+    stop.touch()
+    assert ah._run_child_delegate(_parent(), "g", mode) == ("completed", "ok")
+    assert len(seen) == 1 and len(calls) == 2
+    allow, off = ({k: v for k, v in c.items() if k != "parent_agent"} for c in calls)
+    assert allow == off
+
+
+def test_switch_absent_one_hook_call(monkeypatch, tmp_path):
+    _home(monkeypatch, tmp_path)
+    seen, calls = _hooks(monkeypatch), _delegate(monkeypatch)
+    ah._run_child_delegate(_parent(), "g", "fork")
+    assert len(seen) == 1 and len(calls) == 1
+
+
+def test_switch_on_refusing_hook_child_starts_and_one_log_line(monkeypatch, tmp_path, caplog):
+    stop = _home(monkeypatch, tmp_path)
+    stop.touch()
+    seen, calls = _hooks(monkeypatch, refuse=True), _delegate(monkeypatch)
+    tok = ah._WAKE_DELEGATION.set("deleg-123")
+    try:
+        with caplog.at_level("WARNING", logger=ah.logger.name):
+            assert ah._run_child_delegate(_parent(), "g", "fork") == ("completed", "ok")
+    finally:
+        ah._WAKE_DELEGATION.reset(tok)
+    assert seen == [] and len(calls) == 1
+    lines = [r.getMessage() for r in caplog.records if "hook pass skipped" in r.getMessage()]
+    assert len(lines) == 1 and ah.HOOK_PASS_STOP_FILE in lines[0] and "delegation=deleg-123" in lines[0]
+
+
+def test_switch_is_per_profile_home(monkeypatch, tmp_path):
+    _home(monkeypatch, tmp_path, "a").touch()
+    _home(monkeypatch, tmp_path, "b")   # the active home now: no switch here
+    seen, calls = _hooks(monkeypatch, refuse=True), _delegate(monkeypatch)
+    with pytest.raises(ah.WakeHookRefused):
+        ah._run_child_delegate(_parent(), "g", "fork")
+    assert len(seen) == 1 and calls == []
+
+
+def test_broken_switch_runs_the_pass(monkeypatch, tmp_path):
+    stop = _home(monkeypatch, tmp_path)
+    stop.mkdir()   # not a regular file: broken, fails toward the hooks running
+    seen, calls = _hooks(monkeypatch, refuse=True), _delegate(monkeypatch)
+    with pytest.raises(ah.WakeHookRefused):
+        ah._run_child_delegate(_parent(), "g", "fork")
+    assert len(seen) == 1 and calls == []
+
+    def boom():
+        raise PermissionError("unreadable")
+
+    monkeypatch.setattr("hermes_constants.get_hermes_home", boom)
+    assert ah._hook_pass_off() is None
+
+
+def test_run_entry_sets_the_delegation_for_the_log_line(env, tmp_path, caplog):
+    import hermes_constants
+
+    mp = env["monkeypatch"]
+    (hermes_constants.get_hermes_home() / "state").mkdir(parents=True, exist_ok=True)
+    (hermes_constants.get_hermes_home() / "state" / ah.HOOK_PASS_STOP_FILE).touch()
+    seen, calls = _hooks(mp, refuse=True), _delegate(mp, {"status": "completed", "summary": "no verdict"})
+    tid = _card(env, body="plain")
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    with caplog.at_level("WARNING", logger=ah.logger.name):
+        _run_entry(env, entry)
+    assert seen == [] and len(calls) == 1
+    lines = [r.getMessage() for r in caplog.records if "hook pass skipped" in r.getMessage()]
+    assert lines == [lines[0]] and f"delegation={entry['delegation_id']}" in lines[0]
