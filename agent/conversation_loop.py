@@ -2250,7 +2250,10 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             if _run_phase(perform_api_call, agent, s).action == "break":
                 return None
             _rc = _run_phase(check_api_response, agent, s)
-            _refusal_breaker.note_upstream_answer(getattr(agent, "session_id", None))
+            if _route.call_succeeded(s, _rc.action):  # a validated answer from this route only
+                _refusal_breaker.note_upstream_answer(
+                    getattr(agent, "session_id", None), getattr(agent, "provider", None),
+                    getattr(agent, "model", None))
             if _route_call is not None and _route.call_succeeded(s, _rc.action):
                 _route_call = _route.commit_call_safely(agent, s, _route_call)
             if _rc.action == "return":

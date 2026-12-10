@@ -85,7 +85,9 @@ def test_two_refusals_then_third_turn_makes_no_upstream_call(agent):
     assert not r1.get("refusal_breaker") and not r2.get("refusal_breaker")
     assert r3["final_response"] == refusal_breaker.NOTICE
     assert r3["failed"] is True and r3["refusal_breaker"] is True
-    assert r3["failure_reason"] == "content_policy_blocked"
+    # Own code: no request was sent, so no client shows the provider-declined copy.
+    assert r3["error_code"] == r3["failure_reason"] == refusal_breaker.ERROR_CODE == "refusal_breaker_open"
+    assert r3["error"] == refusal_breaker.NOTICE
 
 
 def test_history_extending_the_refused_prefix_stays_blocked(agent):
@@ -145,18 +147,174 @@ def test_upstream_answer_between_refusals_resets_count(agent):
     assert c4 == 1
 
 
-def test_expires_after_six_hours(agent, monkeypatch):
+def test_entry_with_no_refusal_for_six_hours_is_dropped(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(refusal_breaker, "_clock", lambda: now[0])
+    with _cfg():
+        refusal_breaker.record_refusal("s", "p", "m", HISTORY, HISTORY + [{"role": "user", "content": "a"}])
+        refusal_breaker.record_refusal("s", "p", "m", HISTORY, HISTORY + [{"role": "user", "content": "b"}])
+        assert refusal_breaker.blocked("s", "p", "m", HISTORY)
+        now[0] += refusal_breaker.EXPIRY_S
+        assert not refusal_breaker.blocked("s", "p", "m", HISTORY)
+    assert not refusal_breaker._entries
+
+
+def test_empty_history_refusals_never_arm(agent):
+    # Ruling 1 (Prism d1d96d9088ed): with nothing before it the refused content is the message.
+    _setup(agent)
+    with _cfg():
+        _turn(agent, "one", [], [_refusal()])
+        _turn(agent, "two", [], [_refusal()])
+        r3, c3 = _turn(agent, "three", [], [_mock_response(content="ok", finish_reason="stop")])
+        _, c4 = _turn(agent, "four", [{"role": "user", "content": "Unrelated question"}],
+                      [_mock_response(content="ok", finish_reason="stop")])
+    assert (c3, c4) == (1, 1) and r3["final_response"] == "ok"
+    assert not refusal_breaker._entries
+
+
+def test_identical_resend_does_not_count_twice(agent):
+    # Ruling 2a: the same refused message sent again is not a second, different refusal.
+    _setup(agent)
+    with _cfg():
+        _turn(agent, "one", HISTORY, [_refusal()])
+        _turn(agent, "one", HISTORY, [_refusal()])
+        _, c3 = _turn(agent, "one", HISTORY, [_refusal()])
+        _, c4 = _turn(agent, "two", HISTORY, [_refusal()])
+        _, c5 = _turn(agent, "three", HISTORY, [_refusal()])
+    assert (c3, c4, c5) == (1, 1, 0)
+
+
+def _arm(agent, now):
+    _turn(agent, "one", HISTORY, [_refusal()])
+    _turn(agent, "two", HISTORY, [_refusal()])
+    _, c = _turn(agent, "blocked", HISTORY, [_refusal()])
+    assert c == 0
+    now[0] += refusal_breaker.HALF_OPEN_S
+
+
+def test_half_open_call_refused_rearms_for_30_min(agent, monkeypatch):
     _setup(agent)
     now = [1000.0]
     monkeypatch.setattr(refusal_breaker, "_clock", lambda: now[0])
     with _cfg():
+        _arm(agent, now)
+        _, probe = _turn(agent, "probe", HISTORY, [_refusal()])
+        _, after = _turn(agent, "after", HISTORY, [_refusal()])
+        now[0] += refusal_breaker.HALF_OPEN_S - 1
+        _, still = _turn(agent, "still", HISTORY, [_refusal()])
+        now[0] += 1
+        _, probe2 = _turn(agent, "probe2", HISTORY, [_refusal()])
+    assert (probe, after, still, probe2) == (1, 0, 0, 1)
+
+
+def test_half_open_call_answered_clears(agent, monkeypatch):
+    _setup(agent)
+    now = [1000.0]
+    monkeypatch.setattr(refusal_breaker, "_clock", lambda: now[0])
+    with _cfg():
+        _arm(agent, now)
+        r, probe = _turn(agent, "probe", HISTORY, [_mock_response(content="ok", finish_reason="stop")])
+        _, after = _turn(agent, "after", HISTORY, [_mock_response(content="ok2", finish_reason="stop")])
+    assert (probe, after) == (1, 1) and r["final_response"] == "ok"
+    assert not refusal_breaker._entries
+
+
+def test_half_open_lets_exactly_one_of_concurrent_turns_through(monkeypatch):
+    import threading
+
+    now = [1000.0]
+    monkeypatch.setattr(refusal_breaker, "_clock", lambda: now[0])
+    with _cfg():
+        refusal_breaker.record_refusal("s", "p", "m", HISTORY, HISTORY + [{"role": "user", "content": "a"}])
+        refusal_breaker.record_refusal("s", "p", "m", HISTORY, HISTORY + [{"role": "user", "content": "b"}])
+        now[0] += refusal_breaker.HALF_OPEN_S
+        barrier = threading.Barrier(8)
+        out = []
+
+        def _call():
+            barrier.wait()
+            out.append(refusal_breaker.blocked("s", "p", "m", HISTORY))
+
+        threads = [threading.Thread(target=_call) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert sorted(out) == [False] + [True] * 7
+
+
+def test_invalid_primary_response_does_not_reset_fallback_count(agent):
+    # Ruling 3 (Prism 979c09bea7a6): the primary returns choices=[] every turn and the fallback
+    # refuses. Only a validated answer from the keyed route resets: fallback called twice, not 3x.
+    _setup(agent, provider="primary-p", model="primary-m")
+    agent._fallback_chain = [{"provider": "fb-p", "model": "fb-m"}]
+    bad = SimpleNamespace(choices=[], model="m", usage=None)
+    fb_calls = []
+
+    def _activate(*a, **k):
+        if agent.provider == "fb-p":
+            return False
+        agent.provider, agent.model = "fb-p", "fb-m"
+        return True
+
+    def _side_effect(*a, **k):
+        if agent.provider == "fb-p":
+            fb_calls.append(1)
+            raise _refusal()
+        return bad
+
+    with _cfg(), patch.object(agent, "_try_activate_fallback", side_effect=_activate):
+        for msg in ("one", "two", "three"):
+            agent.provider, agent.model = "primary-p", "primary-m"
+            _turn(agent, msg, HISTORY, _side_effect)
+    assert len(fb_calls) == 2
+
+
+def test_answer_from_another_route_leaves_entry(agent):
+    _setup(agent)
+    with _cfg():
         _turn(agent, "one", HISTORY, [_refusal()])
         _turn(agent, "two", HISTORY, [_refusal()])
-        now[0] += refusal_breaker.EXPIRY_S - 1
-        _, blocked = _turn(agent, "three", HISTORY, [_refusal()])
-        now[0] += refusal_breaker.EXPIRY_S
-        _, reopened = _turn(agent, "four", HISTORY, [_mock_response(content="ok", finish_reason="stop")])
-    assert (blocked, reopened) == (0, 1)
+        agent.provider, agent.model = "claude-alx-0", "claude-opus-5-5"
+        _, c = _turn(agent, "other", HISTORY, [_mock_response(content="ok", finish_reason="stop")])
+        agent.provider, agent.model = "claude-dtlr", "claude-fable"
+        _, back = _turn(agent, "back", HISTORY, [_refusal()])
+    assert (c, back) == (1, 0)
+
+
+def test_gateway_frame_carries_breaker_code_and_notice(monkeypatch):
+    # Ruling 4 (Prism 06cc59241f2c): the frame a Desktop client reads names the breaker's own
+    # code and carries the notice in ``error`` (Desktop card for the code: follow-up).
+    import contextlib
+
+    import tui_gateway.server as srv
+
+    monkeypatch.setattr(srv, "_get_usage", lambda _agent: {})
+    monkeypatch.setattr(srv, "render_message", lambda _text, _cols: None)
+    monkeypatch.setattr(srv, "_fail_inflight_turn", lambda *a, **k: None)
+    agent = SimpleNamespace(_session_title_hint="Scratch", provider="claude-dtlr", model="claude-fable")
+    session = {"pending_title": None, "session_key": "k", "history_lock": contextlib.nullcontext(),
+               "agent": agent}
+    monkeypatch.setattr(srv, "_session_live_title", lambda _s, _k: "Scratch")
+    from agent.turn_api_call import refusal_breaker_guard
+
+    refusal_breaker.record_refusal("s", "claude-dtlr", "claude-fable", HISTORY,
+                                   HISTORY + [{"role": "user", "content": "a"}])
+    refusal_breaker.record_refusal("s", "claude-dtlr", "claude-fable", HISTORY,
+                                   HISTORY + [{"role": "user", "content": "b"}])
+    guard_agent = SimpleNamespace(session_id="s", provider="claude-dtlr", model="claude-fable", log_prefix="")
+    with _cfg():
+        v = refusal_breaker_guard(guard_agent, conversation_history=HISTORY, messages=[], api_call_count=0)
+    assert v.action == "return"
+    st = SimpleNamespace(
+        result=v.result, agent=agent, terminal_callback=None, receipt_committed=True,
+        receipt_attempted=False, marker_key="", error_retained=False, error_detail="", prompt_text="c",
+    )
+    payload, _, status = srv._complete_turn_payload(session, st, None, 80)
+    assert status == "error"
+    assert payload["error"] == refusal_breaker.NOTICE
+    assert payload["text"] == refusal_breaker.NOTICE
+    assert payload["error_surface"]["code"] == "refusal_breaker_open"
 
 
 def test_switch_off_matches_today(agent):

@@ -372,17 +372,19 @@ def refusal_breaker_guard(
             "%srefusal breaker: %s/%s refused session %s twice; no upstream call this turn",
             getattr(agent, "log_prefix", ""), agent.provider, agent.model, agent.session_id,
         )
+        # Own code (not content_policy_blocked): no request was sent, so a client must not show
+        # the provider-declined copy. The notice rides ``error``, the field every surface prints.
         result = stamp_failure({
             "final_response": refusal_breaker.NOTICE,
             "messages": messages,
             "api_calls": api_call_count,
             "completed": False,
             "failed": True,
-            "error": "safeguard_refusal: refusal breaker open (no upstream call)",
-            "error_code": "safeguard_refusal",
+            "error": refusal_breaker.NOTICE,
+            "error_code": refusal_breaker.ERROR_CODE,
             "refusal_breaker": True,
             "context_overflow": False,
-        }, FailoverReason.content_policy_blocked.value, False)
+        }, refusal_breaker.ERROR_CODE, False)
         return RefusalBreakerVerdict("return", result)
     except Exception:
         logger.debug("refusal breaker guard failed", exc_info=True)

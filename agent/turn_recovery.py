@@ -1098,7 +1098,8 @@ def nonretryable_client_error_result(
             try:
                 from agent import refusal_breaker
                 refusal_breaker.record_refusal(
-                    getattr(agent, "session_id", None), provider, model, conversation_history)
+                    getattr(agent, "session_id", None), provider, model, conversation_history,
+                    messages)
             except Exception:
                 logger.debug("refusal breaker record failed", exc_info=True)
             return _policy_result
