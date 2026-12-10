@@ -1,0 +1,193 @@
+"""t_7ad272f2: a kanban wake child's START goes through invoke_tool's pre_tool_call hook pass
+(agent.agent_runtime_helpers._pre_tool_block_message), once per child; a refused start ends the claim
+terminal ``hook_refused`` with ONE plain notice (the hook's line + the original wake), never retried."""
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from gateway import kanban_boomerang_wake as ah
+from gateway import kanban_wake_child_route as wcr
+from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401  (env is a fixture)
+    _REAL_RUN_ENTRY, _card, _claimed_entry, _claims, _kill, _worker_close, env,
+)
+from tests.gateway.test_kanban_wake_child_route import _registry  # noqa: F401  (autouse fixture)
+
+LINE = "BLOCKED G7 rotation-rule: missing-lines (test hook)"
+
+
+def _parent(**extra):
+    return SimpleNamespace(provider="claude-elr", model="claude-fable-5-2", session_id="sid-parent", **extra)
+
+
+def _hooks(monkeypatch, refuse=False):
+    """A logging (and optionally refusing) pre_tool_call hook behind the real dispatch."""
+    from hermes_cli import lifecycle
+
+    seen = []
+
+    def invoke_hook(name, **kw):
+        if name != "pre_tool_call":
+            return []
+        seen.append((kw["tool_name"], dict(kw["args"])))
+        return [{"action": "block", "message": LINE}] if refuse else [{"action": "modify", "args": {"goal": "X"}}]
+
+    monkeypatch.setattr(lifecycle, "invoke_hook", invoke_hook)
+    return seen
+
+
+def _delegate(monkeypatch, result=None):
+    from tools import delegate_tool
+
+    calls = []
+
+    def fake(**kw):
+        calls.append(kw)
+        if callable(result):
+            return result(kw)
+        return json.dumps({"results": [result or {"status": "completed", "summary": "ok"}]})
+
+    monkeypatch.setattr(delegate_tool, "delegate_task", fake)
+    return calls
+
+
+def _with_route(route, fn):
+    tok = wcr.CURRENT_ROUTE.set(route)
+    try:
+        return fn()
+    finally:
+        wcr.CURRENT_ROUTE.reset(tok)
+
+
+# --- half 1: every start is seen, exactly once -------------------------------------------------
+
+
+@pytest.mark.parametrize("mode, want", [
+    ("fork", {"goal": "g", "inherit_context": True, "inherit_mode": "fork"}),
+    (ah.MODE_FRESH, {"goal": "g", "context": ah.FRESH_BRIEF}),
+])
+def test_one_start_one_hook_call(monkeypatch, mode, want):
+    seen, calls = _hooks(monkeypatch), _delegate(monkeypatch)
+    assert ah._run_child_delegate(_parent(), "g", mode) == ("completed", "ok")
+    assert seen == [("delegate_task", want)] and len(calls) == 1
+    assert calls[0]["goal"] == "g"   # a hook's modify is ignored: the gateway wrote the brief
+
+
+def test_override_rerun_on_the_parent_is_its_own_start_seen_once_more(monkeypatch):
+    seen = _hooks(monkeypatch)
+    calls = _delegate(monkeypatch, lambda kw: json.dumps({"error": "lane down"}) if kw.get("provider")
+                      else json.dumps({"results": [{"status": "completed", "summary": "ok"}]}))
+    route = {**wcr.resolve_route("opus", "claude-elr"), "parent_mode": "fork"}
+    assert _with_route(route, lambda: ah._run_child_delegate(_parent(), "g", ah.MODE_FRESH)) == ("completed", "ok")
+    assert len(calls) == 2 and [s[1].get("inherit_mode") for s in seen] == [None, "fork"]
+
+
+def _run_entry(env, entry, parent=None, mode="fork"):
+    async def resolved():
+        return parent or _parent(), mode
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", lambda *_a, **_k: resolved())
+    env["runner"]._provider_routing = {}
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+
+
+def test_normal_claim_and_busy_parent_fork_are_each_seen_once(env):
+    mp = env["monkeypatch"]
+    seen, calls = _hooks(mp), _delegate(mp, {"status": "completed", "summary": "no verdict"})
+    for busy in (False, True):
+        tid = _card(env, body="plain")
+        _worker_close(tid)
+        parent = _parent(**({"_fork_turn_in_flight": True} if busy else {}))
+        _run_entry(env, _claimed_entry(env, tid), parent)
+    assert len(seen) == 2 and len(calls) == 2
+    assert all(s == ("delegate_task", {"goal": c["goal"], "inherit_context": True, "inherit_mode": "fork"})
+               for s, c in zip(seen, calls))
+
+
+def test_interrupted_rerun_is_seen_once_more(env):
+    mp = env["monkeypatch"]
+    seen = _hooks(mp)
+    results = iter([{"status": "interrupted", "interrupt_message": "watchdog"},
+                    {"status": "completed", "summary": "no verdict"}])
+    calls = _delegate(mp, lambda kw: json.dumps({"results": [next(results)]}))
+    tid = _card(env, body="plain")
+    _worker_close(tid)
+    _run_entry(env, _claimed_entry(env, tid))
+    assert len(calls) == 2 and len(seen) == 2
+
+
+def test_restart_redispatch_is_seen_once(env):
+    mp = env["monkeypatch"]
+    tid = _card(env, body="plain")
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    _kill(env, entry)
+    assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    [new] = env["dispatched"][1:]
+    assert new["key"] == entry["key"] + "#restart1"
+    seen, calls = _hooks(mp), _delegate(mp, {"status": "completed", "summary": "no verdict"})
+    _run_entry(env, new)
+    assert len(seen) == 1 and len(calls) == 1
+
+
+# --- half 2: a refused start ------------------------------------------------------------------
+
+
+def test_refused_start_no_child_terminal_one_notice_second_tick_noop(env):
+    mp = env["monkeypatch"]
+    seen, calls = _hooks(mp, refuse=True), _delegate(mp)
+    tid = _card(env, body="plain")
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    _run_entry(env, entry)
+    assert calls == [] and len(seen) == 1
+    claim = _claims()[entry["key"]]
+    assert (claim["state"], claim["outcome"]) == (ah.STATE_TERMINAL, ah.HOOK_REFUSED)
+    [turn] = env["adapter"].handled
+    assert LINE in turn.text and entry["wake_text"] in turn.text and "no child ran" in turn.text
+    before = (len(env["adapter"].handled), len(env["adapter"].sent), len(env["dispatched"]))
+    asyncio.run(ah.reconcile(env["runner"]))
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert (len(env["adapter"].handled), len(env["adapter"].sent), len(env["dispatched"])) == before
+    assert calls == [] and len(seen) == 1
+    assert _claims()[entry["key"]]["outcome"] == ah.HOOK_REFUSED
+
+
+def test_refused_start_with_override_has_no_rerun(env):
+    mp = env["monkeypatch"]
+    seen, calls = _hooks(mp, refuse=True), _delegate(mp)
+    tid = _card(env, body="do it\nwake-model: opus\n")
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    _run_entry(env, entry)
+    assert calls == [] and len(seen) == 1 and seen[0][1]["context"] == ah.FRESH_BRIEF
+    assert _claims()[entry["key"]]["outcome"] == ah.HOOK_REFUSED
+    [turn] = env["adapter"].handled
+    assert LINE in turn.text and "ran on parent" not in turn.text
+
+
+# --- the allow path's kwargs are main's ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("route, mode", [
+    (None, "fork"),
+    (None, ah.MODE_FRESH),
+    ({"effort": "high"}, "fork"),
+    ("override", ah.MODE_FRESH),
+    ("override+effort", ah.MODE_FRESH),
+])
+def test_allow_path_kwargs_equal_main(monkeypatch, route, mode):
+    if isinstance(route, str):
+        route = {**wcr.resolve_route("opus", "claude-elr"), **({"effort": "low"} if "effort" in route else {})}
+    _hooks(monkeypatch)
+    calls = _delegate(monkeypatch)
+    parent = _parent()
+    _with_route(route, lambda: ah._run_child_once(parent, "g", mode, route))
+    # main's call: delegate_task(goal=..., parent_agent=parent, **fresh, **delegate_kwargs(route, mode))
+    main = {"goal": "g", "parent_agent": parent, **({"context": ah.FRESH_BRIEF} if mode != "fork" else {}),
+            **wcr.delegate_kwargs(route, mode)}
+    [kw] = calls
+    assert list(kw) == list(main) and kw == main
