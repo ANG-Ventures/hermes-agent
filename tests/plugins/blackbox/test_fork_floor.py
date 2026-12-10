@@ -241,6 +241,27 @@ def test_the_overlay_cuts_at_the_finished_turn_when_the_parent_delegates_mid_tur
         parent.close()
 
 
+def test_a_busy_cut_before_the_new_turns_first_call_takes_the_finished_turns_call():
+    """Prism a1ac87e32448: t1 finishes on sub-a, t2's user row is persisted, t2's first response is
+    held; a fork cut from ``_busy_fork_parent`` records t1's call, not ``none``/the turn before t1."""
+    from gateway import kanban_boomerang_wake as ah
+    from tests.tools.test_boomerang_busy_parent_fork import _busy_parent, _wake_build
+
+    parent, _ = _busy_parent()
+    parent._current_turn_id = "t1"
+    _obs(parent, ts=time.time() - 40, seat="sub-a", usage=_usage(12_000, 13_000, write=700))  # t1's only call
+    parent._current_turn_id = "t2"   # t2 started, its user row persisted, no API response yet
+    view = ah._busy_fork_parent(parent)
+    assert view is not None and view._fork_turn_in_flight is True
+    child = _wake_build(view, mode="fork")
+    try:
+        fp = child._fork_parent
+        assert (fp["call"], fp["seat"], fp["cached"]) == ("last_finished_turn", "sub-a", 12_700)
+    finally:
+        child.close()
+        parent.close()
+
+
 def test_fork_parent_json_on_the_row_and_null_otherwise(bb):  # noqa: F811
     facts = ff.parent_facts(SimpleNamespace(provider="cpa"), cut=False, now=_NOW)
     row = _end(bb, "turn_fp", inherit_route="fork", inherit_route_requested="fork", fork_parent=facts)
