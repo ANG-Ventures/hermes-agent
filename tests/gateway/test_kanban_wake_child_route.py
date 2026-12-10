@@ -569,10 +569,11 @@ def test_reasoning_override_replaces_the_child_effort_on_every_path(monkeypatch,
     assert seen["reasoning_config"] == {"enabled": True, "effort": "medium"}
 
 
-def test_changed_effort_fork_is_rebuilt_fresh_by_the_fingerprint_check(monkeypatch):
+def test_changed_effort_fork_is_refused_by_the_fingerprint_check(monkeypatch):
     """Review item 4: past the constructor. The fork child carries the new effort, the request
-    fingerprint differs on reasoning_config only, and the build is redone as a fresh child (t_cbd87e59:
-    never a fold; the wake reports it; test_card_effort_through_dispatch_names_the_effort)."""
+    fingerprint differs on reasoning_config only, and the fork is refused as an effort override
+    (t_cbd87e59 r3: never a fold, never a fresh rebuild; the wake itself runs a changed effort fresh
+    before it asks, test_card_effort_through_dispatch_names_the_effort)."""
     from tools import delegate_tool as dt
     from tools import delegate_tool_fork as fork
 
@@ -600,12 +601,12 @@ def test_changed_effort_fork_is_rebuilt_fresh_by_the_fingerprint_check(monkeypat
     monkeypatch.setattr("run_agent.AIAgent", fake_agent)
     monkeypatch.setattr(fork, "fork_eligible", lambda *a, **k: (True, ""))
     monkeypatch.setattr(fork, "log_ineligible", lambda reason, *a, **k: ineligible.append(reason))
-    with pytest.raises(Stop):
+    with pytest.raises(fork.ForkRefused) as exc:
         dt._build_child_agent(task_index=0, goal="g", context=None, toolsets=None, model=None, max_iterations=3,
                               task_count=1, parent_agent=parent, inherit_context=True, inherit_mode="fork",
                               reasoning_override={"enabled": True, "effort": "medium"})
-    assert ineligible == ["same_request_params:reasoning_config"]
-    assert len(built) == 2 and all(kw["reasoning_config"] == {"enabled": True, "effort": "medium"} for kw in built)
+    assert ineligible == ["explicit_child_route"] and exc.value.reason == "explicit_child_route"
+    assert len(built) == 1 and built[0]["reasoning_config"] == {"enabled": True, "effort": "medium"}
 
 
 def test_delegate_task_refuses_an_unknown_effort():

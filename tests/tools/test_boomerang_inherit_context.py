@@ -5,6 +5,7 @@ fork; a parent that cannot fork (here: an openrouter lane, no pool affinity) get
 carries none of the parent's history, only its own goal/context.
 """
 import inspect
+import json
 
 from tools.delegate_tool import (
     delegate_task,
@@ -142,10 +143,10 @@ class TestInheritContextIntegration:
             return child
 
         with patch("run_agent.AIAgent", side_effect=_fake_aiagent):
-            delegate_task(**delegate_kwargs)
+            self.out = json.loads(delegate_task(**delegate_kwargs))
         return captured
 
-    def test_inherit_true_on_a_parent_that_cannot_fork_gets_no_history(self):
+    def test_inherit_true_on_a_parent_that_cannot_fork_is_refused(self):
         history = [
             {"role": "user", "content": "Deploy region is ap-southeast-2"},
             {"role": "assistant", "content": "checking health"},
@@ -154,11 +155,12 @@ class TestInheritContextIntegration:
         captured = self._capture_child_kwargs(
             goal="investigate the failing replica", inherit_context=True, parent_agent=parent,
         )
-        assert captured, "no child was built"
-        assert captured.get("prefill_messages") is None
-        assert "ap-southeast-2" not in str(captured)
+        # t_cbd87e59 r3: a requested fork that cannot run builds no child; the caller gets one line.
+        assert captured == {}
+        assert self.out["error"].startswith("fork refused: ") and "\n" not in self.out["error"]
+        assert "ap-southeast-2" not in str(self.out)
 
-    def test_gateway_parent_that_cannot_fork_gets_no_history(self):
+    def test_gateway_parent_that_cannot_fork_is_refused(self):
         session_messages = [
             {"role": "user", "content": "The Meridian canary is at 12 percent"},
             {"role": "assistant", "content": "Noted, 12% canary."},
@@ -167,8 +169,7 @@ class TestInheritContextIntegration:
         captured = self._capture_child_kwargs(
             goal="what is the canary percent", inherit_context=True, parent_agent=parent,
         )
-        assert captured, "no child was built"
-        assert "12 percent" not in str(captured.get("prefill_messages"))
+        assert captured == {} and self.out["error"].startswith("fork refused: ")
 
     def test_inherit_false_default_does_not_seed_conversation_history(self):
         history = [{"role": "user", "content": "SECRET_SHOULD_NOT_LEAK to the child"}]
@@ -197,10 +198,10 @@ class TestInheritContextIntegration:
             return child
 
         with patch("run_agent.AIAgent", side_effect=_fake_aiagent):
-            delegate_task(**delegate_kwargs)
+            self.out = json.loads(delegate_task(**delegate_kwargs))
         return captured
 
-    def test_batch_children_of_a_parent_that_cannot_fork_get_no_history(self):
+    def test_batch_refused_fork_is_that_tasks_result_and_the_others_run(self):
         history = [{"role": "user", "content": "BATCH_MARKER established fact"}]
         parent = self._make_parent(history)
         kids = self._capture_all_child_kwargs(
@@ -208,8 +209,13 @@ class TestInheritContextIntegration:
             inherit_context=True,
             parent_agent=parent,
         )
-        assert len(kids) == 2, f"expected 2 batch children, got {len(kids)}"
-        assert all("BATCH_MARKER" not in str(k.get("prefill_messages")) for k in kids)
+        # t_cbd87e59 r3: task A asked for a fork that cannot run: no child, its line is its result.
+        assert len(kids) == 1, f"expected 1 batch child, got {len(kids)}"
+        assert "BATCH_MARKER" not in str(kids[0].get("prefill_messages"))
+        results = sorted(self.out["results"], key=lambda r: r["task_index"])
+        assert [r["task_index"] for r in results] == [0, 1]
+        assert results[0]["status"] == "error" and results[0]["error"].startswith("fork refused: ")
+        assert results[1]["status"] == "completed", results[1]
 
     def test_schema_batch_task_item_advertises_inherit_context(self):
         item_props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]

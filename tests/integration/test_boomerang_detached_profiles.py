@@ -37,7 +37,7 @@ def test_detached_two_profile_process_isolation(tmp_path, routes):
                 "fallback_chain": [], "max_iterations": 4, "toolsets": [], "parent_toolsets": [],
                 "credential_ref": {"source": "provider", "provider": "custom:selected", "inherited_route": True}},
                 "route": {"parent_session_id": "20261108_000000_" + name, "platform": "discord"},
-                "source": {"tasks": [{"goal": "Return the response verbatim", "inherit_mode": "summary",
+                "source": {"tasks": [{"goal": "Return the response verbatim",
                     "route_source": "live-parent", "parent_route": route, "materialized_prefill_messages": []}]}}
             direct_task = {"goal": "Return the response verbatim", "route_source": "delegation-default",
                 "credential_ref": {"source": "delegation_config"}, "materialized_prefill_messages": [],

@@ -199,14 +199,11 @@ def test_one_system_byte_mutation_downgrades_with_log_line(caplog):
         return undo
 
     caplog.set_level(logging.INFO, logger="tools.delegate_tool")
-    with patch.object(fork, "apply_fork_overlay", _mutating_overlay):
-        child = _build(parent)
-    assert getattr(child, "_inherit_mode", None) != "fork"
-    assert getattr(child, "_fork_history", None) is None
+    with patch.object(fork, "apply_fork_overlay", _mutating_overlay), pytest.raises(fork.ForkRefused) as exc:
+        _build(parent)
     assert "boomerang.fork_ineligible reason=same_request_params:system_prompt" in caplog.text
-    # t_cbd87e59: rebuilt FRESH, never as a fold of the parent's history.
-    assert child._inherit_route == "none"
-    assert "Kestrel" not in json.dumps(child.prefill_messages, default=str)
+    # t_cbd87e59 r3: refused with one line, never rebuilt fresh or as a fold.
+    assert str(exc.value) == fork.refusal_line("same_request_params")
 
 
 # ── AC-10: forced parent model ─────────────────────────────────────────────
@@ -349,17 +346,15 @@ def test_5m_parent_never_forks_even_fresh():
     assert fork.fork_eligible(parent, _RT, {}, now=1_000_000.0 + 1) == (False, "warm")
 
 
-def test_ineligible_fork_runs_fresh_and_logs(caplog):
-    """t_cbd87e59: a fork that is not possible builds a FRESH child (no fold of the parent)."""
+def test_ineligible_fork_is_refused_and_logs(caplog):
+    """t_cbd87e59 r3: a fork that is not possible is refused with one line (no child, no fold)."""
     parent = _warm_parent()
     parent.last_served_at = time.time() - 56 * 60
     caplog.set_level(logging.INFO, logger="tools.delegate_tool")
-    child = _build(parent)
+    with pytest.raises(fork.ForkRefused) as exc:
+        _build(parent)
     assert "boomerang.fork_ineligible reason=warm" in caplog.text
-    assert getattr(child, "_fork_history", None) is None
-    assert child._inherit_route == "none" and child._context_inherited is None
-    assert "Kestrel" not in json.dumps(_child_first_request(child)["messages"], default=str)
-    assert getattr(child, "_first_request_extra_headers", None) is None
+    assert exc.value.reason == "warm" and "\n" not in str(exc.value)
 
 
 # ── D-16 / D-2 resolution ──────────────────────────────────────────────────
@@ -433,9 +428,10 @@ def test_fork_child_cannot_fork_again(caplog):
     child._session_messages = parent._session_messages
     child.last_served_by, child.last_served_at = _SEAT, time.time()
     caplog.set_level(logging.INFO, logger="tools.delegate_tool")
-    grandchild = _build(child)
+    with pytest.raises(fork.ForkRefused) as exc:
+        _build(child)
     assert "boomerang.fork_ineligible reason=fork_depth" in caplog.text
-    assert getattr(grandchild, "_inherit_mode", None) != "fork"
+    assert exc.value.reason == "fork_depth"
 
 
 def test_fork_child_has_no_clarify():
@@ -471,6 +467,7 @@ def test_build_child_downgrade_line_names_its_delegation_and_task(caplog):
     with ExitStack() as stack:
         _patches(stack)
         stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        stack.enter_context(pytest.raises(fork.ForkRefused))
         _build_child_agent(
             task_index=2, goal="verify the canary", context=None, toolsets=None, model=None,
             max_iterations=5, task_count=3, parent_agent=child, inherit_mode="fork", delegation_id="deleg_feed",

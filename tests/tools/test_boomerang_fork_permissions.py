@@ -67,7 +67,7 @@ def test_idle_fork_keeps_parent_schemas_but_leaf_permissions():
         parent.close()
 
 
-def test_retried_fork_and_its_fresh_rebuild_keep_leaf_permissions():
+def test_retried_fork_keeps_leaf_permissions():
     parent = _parent_with_denied_tools()
     first = _build(parent)
     retry = _build(parent)   # a second build of the same fork (delegate retry)
@@ -75,17 +75,7 @@ def test_retried_fork_and_its_fresh_rebuild_keep_leaf_permissions():
         for child in (first, retry):
             assert child._inherit_mode == "fork"
             _assert_leaf_permissions(child)
-        # The pin-refused rebuild args build a fresh child (t_cbd87e59: never a fold).
-        with ExitStack() as stack:
-            _patches(stack)
-            stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
-            rebuilt = _build_child_agent(**retry._fork_rebuild_args)
-        try:
-            assert getattr(rebuilt, "_inherit_mode", None) != "fork"
-            assert not set(_DENIED) & set(rebuilt.valid_tool_names)
-            assert not getattr(rebuilt, "_fork_denied_tool_names", frozenset()) & set(rebuilt.valid_tool_names)
-        finally:
-            rebuilt.close()
+        assert retry._fork_pin_armed is True   # a refused pin ends the child; nothing is rebuilt (t_cbd87e59 r3)
     finally:
         first.close()
         retry.close()

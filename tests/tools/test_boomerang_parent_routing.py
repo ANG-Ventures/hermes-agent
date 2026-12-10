@@ -46,6 +46,9 @@ def test_context_mode_does_not_select_route(monkeypatch, mode, explicit, disable
         goal="read parent context", parent_agent=parent, inherit_mode=mode,
         model="explicit-child-model" if explicit else None,
     ))
+    if mode:   # t_cbd87e59 r3: this parent cannot fork (no pool lane), so the fork is refused, no child
+        assert result["error"].startswith("fork refused: ") and captured == []
+        return
     assert not result.get("error"), result
     assert captured
     expected = "explicit-child-model" if explicit else ("parent-model" if mode else "worker-model")
@@ -185,7 +188,7 @@ def test_recovery_replays_each_selected_task_route(monkeypatch, sources):
         route = {"source": "parent", "provider": "openrouter", "model": source,
                  "api_mode": "chat_completions", "fallback_chain": [] if source != "live-parent" else parent._fallback_chain,
                  "request_overrides": {}}
-        tasks.append({"goal": "restore selected route " + str(index), "inherit_mode": "fork",
+        tasks.append({"goal": "restore selected route " + str(index),
                       "route_source": source, "parent_route": route, "materialized_prefill_messages": []})
     record = {"execution": {"model": "parent", "provider": "openrouter", "fallback_chain": parent._fallback_chain,
               "credential_ref": {"source": "provider", "provider": "openrouter", "inherited_route": True}},
@@ -250,7 +253,7 @@ def test_direct_recovery_uses_endpoint_bound_delegation_key(monkeypatch, source,
     if source.startswith("mixed"):
         task["route_source"] = "delegation-default"
         inherited = {"goal": "restore inherited child", "route_source": "live-parent",
-            "inherit_mode": "fork", "parent_route": inherited_route,
+            "parent_route": inherited_route,
             "credential_ref": {"source": "provider", "provider": "openrouter"},
             "materialized_prefill_messages": []}
         tasks = [inherited, task] if source == "mixed-parent-first" else [task, inherited]

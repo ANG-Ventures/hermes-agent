@@ -498,10 +498,9 @@ def test_only_the_sessions_own_identity_may_be_granted(board, monkeypatch, profi
 
 
 @pytest.mark.parametrize("extra, minted", [
-    # t_cbd87e59: a parent that cannot fork (this mock is on no pool lane) builds a FRESH child.
+    # t_cbd87e59 r3: a parent that cannot fork (this mock is on no pool lane) gets NO child: refused.
     ({}, False),
-    # Prism b0adf0220303: an empty materialized prefix skips inheritance (delegate_tool.py mode=None)
-    # while the request still says inherit_context=true; the built child decides.
+    # Prism b0adf0220303: an empty materialized prefix no longer skips the fork request; refused too.
     ({"materialized_prefill_messages": []}, False),
 ])
 def test_a_child_built_without_the_transcript_gets_no_grant(board, extra, minted):
@@ -543,7 +542,7 @@ def test_a_child_built_without_the_transcript_gets_no_grant(board, extra, minted
         dsg.revoke_turn_grants(parent)
     else:
         assert rows == 0, out
-        assert "sign_grant refused" in out.get("error", "") and "inherit" in out["error"], out
+        assert out.get("error", "").startswith("fork refused: "), out
 
 
 def _api_parent(**kw):

@@ -101,17 +101,15 @@ def test_refused_fork_of_a_live_wake_parent_builds_no_child(why, caplog):
     assert f"reason={why}" in lines[0].getMessage()
 
 
-def test_empty_transcript_child_records_none():
-    """r1 (P2 db1e0af6127a): the recorded route is what the child got. A child whose parent
-    transcript is empty cannot fork and inherited nothing: ``none``."""
+def test_empty_transcript_fork_is_refused():
+    """t_cbd87e59 r3: a parent whose transcript is empty cannot fork; the request is refused, no child."""
     parent = _warm_parent()
     parent._session_messages = []
-    child = _build(parent)
     try:
-        assert child._context_inherited is None
-        assert child._inherit_route == "none"
+        with pytest.raises(fork.ForkRefused) as exc:
+            _build(parent)
+        assert exc.value.reason == "turn_complete"
     finally:
-        child.close()
         parent.close()
 
 
@@ -132,20 +130,19 @@ def test_route_lock_timeout_waits_instead_of_failing(monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["no_live_parent", "not_a_wake_child"])
-def test_cold_fork_without_a_live_wake_parent_runs_fresh(case, caplog):
-    """t_cbd87e59: no fold. A child that cannot fork and has no live wake parent runs fresh."""
+def test_cold_fork_without_a_live_wake_parent_is_refused(case, caplog):
+    """t_cbd87e59 r3: no fold and no fresh child. A requested fork that cannot run, with no live wake
+    parent, is refused with one line (ForkRefused); the wake's no-fork notice is not involved."""
     parent = _warm_parent()
     parent.last_served_at = time.time() - 7200
     if case == "no_live_parent":
         parent._boomerang_route_source = "session-rehydrated"   # _db_parent's mark
-    with caplog.at_level("WARNING", logger="tools.delegate_tool"):
-        child = _wake_build(parent) if case == "no_live_parent" else _build(parent)
     try:
-        assert child._inherit_route == "none" and child._context_inherited is None
-        assert "Kestrel" not in json.dumps(_child_first_request(child)["messages"], default=str)
+        with caplog.at_level("WARNING", logger="tools.delegate_tool"), pytest.raises(fork.ForkRefused) as exc:
+            _wake_build(parent) if case == "no_live_parent" else _build(parent)
+        assert not isinstance(exc.value, fork.LiveParentForkRefused) and exc.value.reason == "warm"
         assert fork.LIVE_PARENT_NO_FORK_TOKEN not in caplog.text
     finally:
-        child.close()
         parent.close()
 
 

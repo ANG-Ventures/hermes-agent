@@ -6,8 +6,10 @@ assistant turn) so its first request, pinned to the parent's seat (P1), reads th
 parent's warm cache. Anything that would make the prefix diverge is logged as
 ``boomerang.fork_ineligible reason=<...>`` (INV-2): a near-fork writes cold and still
 claims a saving, so it is never shipped. There is no other inheritance route (t_cbd87e59,
-owner ruling 2026-12-08): the summary fold is deleted. A child of a live wake parent that
-cannot fork is not built; any other child that cannot fork runs fresh on its written brief.
+owner ruling 2026-12-08): the summary fold is deleted. A requested fork is a real fork or a
+refusal with one line, never a fresh child (owner, Discord 1580367785169526917): no child is
+built and the caller gets :func:`refusal_line`. A brief-only child exists only when asked for by
+name (delegate_task without inheritance).
 """
 from __future__ import annotations
 
@@ -37,13 +39,42 @@ _TTL_SECONDS = {"1h": 3600, "5m": 300}
 _FROZEN_TOOL_SNAPSHOT_GENERATION = 2_147_483_647
 
 
+_REPLACEMENT = "call delegate_task without inherit_context and write the brief"
+#: Why a requested fork cannot run, one entry per reason the builder can produce (contract-tested).
+REFUSAL_REASONS = {
+    "fork_depth": "a fork cannot fork again",
+    "same_lane": "forks are not available on this lane yet",
+    "same_model": "a fork cannot change model",
+    "seat_known": "the parent's seat is unknown, so the fork cannot read its cache",
+    "warm": "the parent's cache is cold",
+    "turn_complete": "the parent has no complete turn to fork from",
+    "same_request_params": "the fork's request parameters would differ from the parent's",
+    "explicit_child_route": "a fork cannot change model, provider or effort",
+    "pin_refused": "the relay refused the parent's seat for the fork",
+}
+
+
+def refusal_line(reason: str) -> str:
+    """The one line a caller gets for a refused fork: why, then what to call instead."""
+    why = REFUSAL_REASONS.get(str(reason).split(":", 1)[0], f"the fork cannot run ({reason})")
+    return f"fork refused: {why}; {_REPLACEMENT}"
+
+
+class ForkRefused(ValueError):
+    """A requested fork cannot run: no child is built (never a fold, never a fresh child)."""
+
+    def __init__(self, reason: str):
+        super().__init__(refusal_line(reason))
+        self.reason = reason
+
+
 class ForkPinRefused(RuntimeError):
     """The first fork request was refused before any upstream work was accepted."""
 
 
 def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
     """Only a relay's explicit 503 refusal ends a fork child as ``pin_refused`` (no rebuild)."""
-    if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_rebuild_args", None)
+    if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_pin_armed", False)
             or not getattr(agent, "_fork_pin_sent", False)):
         return
     from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS
@@ -51,7 +82,7 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
         return
     headers = getattr(getattr(error, "response", None), "headers", {}) or {}
     if getattr(error, "status_code", None) == 503 and headers.get("x-pool-pin-refused"):
-        raise ForkPinRefused("relay refused the first-request seat pin")
+        raise ForkPinRefused(refusal_line("pin_refused"))
 
 
 def normalize_inherit_mode(value: Any) -> Optional[str]:
@@ -159,7 +190,7 @@ def fork_eligible(
     served_at = getattr(parent, "last_served_at", None)
     # warm: now - last_served_at < ttl - 300. A 5m parent gets a negative window and NEVER
     # forks. INTENTIONAL (spec pass-2 RC-2): forks are for human-paced 1h sessions;
-    # a machine-paced 5m source's child runs fresh on its brief. Do not "fix" the margin.
+    # a machine-paced 5m source's fork is refused. Do not "fix" the margin.
     ttl_s = parent_cache_ttl_seconds(parent)
     now = time.time() if now is None else now
     if not isinstance(served_at, (int, float)) or now - served_at >= ttl_s - _WARM_MARGIN_S:
@@ -335,9 +366,20 @@ def refuse_live_parent_fork(parent: Any, reason: str, *, delegation_id: Any = No
     raise LiveParentForkRefused(reason)
 
 
-def note_child_route(child: Any, mode: Any) -> None:
-    """Stamp the route the child actually GOT (``child._inherit_route``, blackbox ``turns.inherit_route``):
-    ``fork``, or ``none`` (a fresh child on its written brief; nothing of the parent's history)."""
+def refuse_fork(reason: str, parent: Any, *, delegation_id: Any = None, task_index: Any = None) -> None:
+    """THE refusal of a requested fork: log it, then raise (no child). A live wake parent's refusal
+    goes to the wake runner (:class:`LiveParentForkRefused`); any other caller gets :class:`ForkRefused`."""
+    log_ineligible(reason, parent, delegation_id=delegation_id, task_index=task_index)
+    if is_live_wake_parent(parent):
+        refuse_live_parent_fork(parent, reason, delegation_id=delegation_id, task_index=task_index)
+    raise ForkRefused(reason)
+
+
+def note_child_route(child: Any, mode: Any, requested: Any) -> None:
+    """Stamp the route the child GOT (``child._inherit_route``, blackbox ``turns.inherit_route``) beside the
+    route REQUESTED (``child._inherit_route_requested``): ``fork`` or ``none``. They differ never: a requested
+    fork that cannot run is refused (:func:`refuse_fork`) before this point."""
+    child._inherit_route_requested = "fork" if requested == "fork" else "none"
     child._inherit_route = "fork" if mode == "fork" else "none"
 
 
