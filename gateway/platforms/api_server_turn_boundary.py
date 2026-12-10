@@ -49,6 +49,9 @@ def response_turn_start_index(
     agent_messages = result.get("messages") if isinstance(result, dict) else None
     if not isinstance(agent_messages, list) or not agent_messages:
         return 0
+    exported = result.get("current_turn_user_idx")   # t_b83a6cf7: the loop's proven (identity) boundary first
+    if type(exported) is int and 0 <= exported < len(agent_messages):
+        return exported + 1
     user_idx = reanchor_current_turn_user_idx(agent_messages, user_message)
     if user_idx >= 0:
         return user_idx + 1

@@ -67,7 +67,7 @@ def test_idle_fork_keeps_parent_schemas_but_leaf_permissions():
         parent.close()
 
 
-def test_retried_fork_and_its_summary_rebuild_keep_leaf_permissions():
+def test_retried_fork_keeps_leaf_permissions():
     parent = _parent_with_denied_tools()
     first = _build(parent)
     retry = _build(parent)   # a second build of the same fork (delegate retry)
@@ -75,17 +75,7 @@ def test_retried_fork_and_its_summary_rebuild_keep_leaf_permissions():
         for child in (first, retry):
             assert child._inherit_mode == "fork"
             _assert_leaf_permissions(child)
-        # The pin-refused rebuild path builds a fresh summary child from ``_fork_rebuild_args``.
-        with ExitStack() as stack:
-            _patches(stack)
-            stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
-            rebuilt = _build_child_agent(**retry._fork_rebuild_args)
-        try:
-            assert getattr(rebuilt, "_inherit_mode", None) != "fork"
-            assert not set(_DENIED) & set(rebuilt.valid_tool_names)
-            assert not getattr(rebuilt, "_fork_denied_tool_names", frozenset()) & set(rebuilt.valid_tool_names)
-        finally:
-            rebuilt.close()
+        assert retry._fork_pin_armed is True   # a refused pin ends the child; nothing is rebuilt (t_cbd87e59 r3)
     finally:
         first.close()
         retry.close()
@@ -94,7 +84,7 @@ def test_retried_fork_and_its_summary_rebuild_keep_leaf_permissions():
 
 def test_overlay_reverted_and_reapplied_never_widens_permissions():
     parent = _parent_with_denied_tools()
-    child = _build(parent, mode="summary")
+    child = _build(parent, mode=None)
     try:
         own_names = set(child.valid_tool_names)
         own_tools = child.tools
@@ -372,7 +362,7 @@ def test_prism_repro_fork_with_no_sandbox_tool_in_its_leaf_gets_an_empty_rpc_gra
 
 def test_plain_child_with_the_same_leaf_gets_an_empty_grant_too():
     parent = _code_parent()
-    child = _code_child(parent, "summary", ["code_execution"])
+    child = _code_child(parent, None, ["code_execution"])
     try:
         assert getattr(child, "_inherit_mode", None) != "fork"
         assert _execute_code_grant(child) == frozenset()   # t_99efff1b: no fallback for anyone

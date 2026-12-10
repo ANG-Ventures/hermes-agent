@@ -10,7 +10,8 @@ carries the claude-alr provider registration:
   cache   AC-4: build a >= --prefix-tokens parent transcript, run ONE parent turn (the warm
           1h write, served seat captured by P1), then N fork children; each child's FIRST
           request usage is recorded. Writes one JSONL row per trial.
-  cost    AC-4b: same warm parent; for each task run a fork child and a fold child to
+  cost    AC-4b: same warm parent; for each task run a fork child and a fresh child (no
+          inheritance; the history fold was removed, t_cbd87e59) to
           completion (bounded iterations, read-only toolsets) and sum usage over EVERY
           request. Writes one JSONL row per pair.
 
@@ -31,7 +32,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 # Price weights relative to uncached input (Anthropic list ratios): cost is reported in
-# "input-token equivalents" so fork and fold compare on one axis without a $ table.
+# "input-token equivalents" so fork and fresh compare on one axis without a $ table.
 W_INPUT, W_READ, W_WRITE_1H, W_WRITE_5M, W_OUTPUT = 1.0, 0.1, 2.0, 1.25, 5.0
 
 _CALLS: list = []
@@ -212,7 +213,7 @@ def cmd_cost(a):
         goal = _abs_paths(_TASKS[name])
         row = {"task": name, "ts": time.time(), "model": a.model, "lane": "claude-alr",
                "parent_prompt_tokens": warm["prompt_tokens"]}
-        for mode in ("fork", "summary"):
+        for mode, label in (("fork", "fork"), (None, "fresh")):
             child = _child(parent, goal, mode, a.max_iterations)
             try:
                 res = _run_child(child, goal, parent)
@@ -220,8 +221,8 @@ def cmd_cost(a):
                 calls = _calls_for(child)
                 child.close()
             usages = [_usage(c["resp"]) for c in calls]
-            row[mode] = {
-                "effective_mode": getattr(child, "_inherit_mode", None) or "summary",
+            row[label] = {
+                "effective_mode": getattr(child, "_inherit_mode", None) or "none",
                 "requests": len(usages), "cost_input_equiv": round(sum(_cost(u) for u in usages), 1),
                 "usage_total": {k: sum(u[k] for u in usages) for k in usages[0]} if usages else {},
                 "first_read_share": round(usages[0]["cache_read"] / max(1, usages[0]["input"] + usages[0]["cache_read"]
@@ -229,7 +230,7 @@ def cmd_cost(a):
                 "final": ((res or {}).get("final_response") or "")[:300],
             }
             # Keep the parent warm between children: reads within the 1h window refresh it.
-        row["fork_le_fold"] = row["fork"]["cost_input_equiv"] <= row["summary"]["cost_input_equiv"]
+        row["fork_le_fresh"] = row["fork"]["cost_input_equiv"] <= row["fresh"]["cost_input_equiv"]
         with out.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row) + "\n")
         print(json.dumps(row), flush=True)

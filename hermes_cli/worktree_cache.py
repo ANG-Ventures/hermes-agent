@@ -47,6 +47,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -60,6 +61,8 @@ ENV_SWITCH = "HERMES_WORKTREE_CACHE"                 # "0" forces plain git for 
 ENV_TEMPLATES = "HERMES_WORKTREE_CACHE_TEMPLATES"    # override <workspaces_root>/.templates
 ENV_LOG = "HERMES_WORKTREE_CACHE_LOG"                # override the per-create log path
 LEDGER_ENV = "CLONE_FALLBACK_LEDGER"                  # same knob as hermes-home live_sqlite_snapshot
+ENV_INBOX_CMD = "HERMES_WORKTREE_CACHE_INBOX_CMD"     # argv of `agent-inbox.py` here; "0" = never file
+ENV_INBOX_STATE = "HERMES_WORKTREE_CACHE_INBOX_STATE" # override <log dir>/worktree-cache-inbox
 LEDGER_MAX_B = 4 << 20
 
 DEFAULT_REPOS = (
@@ -89,6 +92,25 @@ REASONS = (
     "unsupported_opts",  # `hermes kanban clone` options the cache does not reproduce (--depth, --no-checkout, ...)
 )
 
+# Learned repos (t_d153df52): a fleet repo cloned on this host in the last LEARN_WINDOW_S (a row in the per-create
+# log, any caller, cow or not) that is not in ``worktree_cache.repos`` gets a template on the next ``refresh --all``,
+# so the repos the fleet actually clones in a normal week stop falling back ``no_template``. On 2026-12-09 ace-ai's
+# log held 31 such repos in 7 days (mem0-selfhost-deploy 56, hermes-browsers 30, claude-pool 29, ...). At most
+# LEARN_MAX, most-cloned first. Only ``refresh --all`` learns; ``refresh --repo`` never opts a repo in.
+LEARN_WINDOW_S = 7 * 86400
+LEARN_MAX = 48
+LEARNED_MARKER = "learned"     # <root>/<owner>__<repo>/learned: the repo is eligible though not configured
+
+# A missing template is an agent-inbox item, not a silent full copy (t_d153df52, card ask 2). One item per repo
+# per host: an O_EXCL marker under <log dir>/worktree-cache-inbox/ claims it, refresh clears it once a template
+# exists. A repo is reported only after it has kept falling back no_template for ``inbox_after_s`` (default a
+# day): refresh --all learns a repo cloned this week, so a first-day fallback is not news, a day of them is.
+# Route: $HERMES_WORKTREE_CACHE_INBOX_CMD, else the local <hermes root>/scripts/agent-inbox.py (the Studio),
+# else AGENT_INBOX_SSH from ~/.config/fleet-crons-webhooks.env (pool hosts, as fleet-crons-notify does).
+INBOX_PRODUCER = "worktree-cache"
+INBOX_TIMEOUT_S = 20
+WEBHOOKS_ENV = Path.home() / ".config" / "fleet-crons-webhooks.env"
+
 CREATE_LOCK_TIMEOUT_S = 30.0
 REFRESH_LOCK_TIMEOUT_S = 120.0
 META = "template.json"
@@ -117,6 +139,7 @@ class Settings:
     repos: Tuple[str, ...] = DEFAULT_REPOS
     max_lag_s: float = 900.0
     max_diff_files: int = 2000
+    inbox_after_s: float = 86400.0
 
 
 def host_config() -> dict:
@@ -146,6 +169,8 @@ def settings(cfg: Optional[dict] = None) -> Settings:
         repos=tuple(str(r) for r in repos) if isinstance(repos, (list, tuple)) else DEFAULT_REPOS,
         max_lag_s=float(cfg.get("max_lag_s") or 900),
         max_diff_files=int(cfg.get("max_diff_files") or 2000),
+        inbox_after_s=float(cfg["inbox_after_s"]) if isinstance(cfg.get("inbox_after_s"), (int, float))
+        else 86400.0,
     )
 
 
@@ -577,14 +602,136 @@ def _build_generation(rdir: Path, slug: str, url: str) -> Tuple[Path, dict]:
     return gen, read_meta(gen) or {}
 
 
+def _learned_urls(slug: str) -> list:
+    """Where a learned repo is fetched from, in order: HTTPS, then SSH (ruling t_09f90805-try-in-order).
+    Nothing is learned from the create log, so no URL or token is ever read from or written to it."""
+    return [("https", _default_url(slug)), ("ssh", f"git@github.com:{slug}.git")]
+
+
+def _build_learned(rdir: Path, slug: str, first: Optional[Tuple[str, str]] = None) -> Tuple[Path, dict]:
+    """Build a learned repo's generation from the first source that works (*first*, then HTTPS, then SSH).
+    The error names the transports tried by word, never a URL."""
+    tried, seen = [], set()
+    for word, url in ([first] if first else []) + _learned_urls(slug):
+        if url in seen:
+            continue
+        seen.add(url)
+        try:
+            return _build_generation(rdir, slug, url)
+        except RuntimeError:
+            tried.append(word)
+    raise RuntimeError(f"template clone of {slug} failed over {', '.join(tried)}")
+
+
+def _fetch_learned(gen: Path, slug: str) -> Tuple[str, str]:
+    """Fetch a learned generation from its own origin, else HTTPS, else SSH; the first that works stays its
+    origin. Returns (word, url) of that source. On total failure the origin is restored and the error names
+    the transports tried by word, never a URL."""
+    old = _out(_git("config", "--get", "remote.origin.url", cwd=gen))
+    tried = []
+    for word, url in [("origin", old)] + _learned_urls(slug):
+        if not url or (word != "origin" and url == old):
+            continue
+        if word != "origin":
+            _must(_git("remote", "set-url", "origin", url, cwd=gen), f"template set-url of {slug}")
+        if _git("fetch", "--quiet", "origin", cwd=gen).returncode == 0:
+            return word, url
+        tried.append(word)
+    if old:
+        _git("remote", "set-url", "origin", old, cwd=gen)
+    raise RuntimeError(f"template fetch of {slug} failed over {', '.join(tried)}")
+
+
+def _log_rows(window_s: float, now: Optional[float] = None) -> Iterator[dict]:
+    """Rows of the per-create log (and its rotated ``.1``) newer than *window_s*."""
+    path = log_path()
+    if path is None:
+        return
+    cutoff = (now if now is not None else time.time()) - window_s
+    for p in (Path(str(path) + ".1"), path):
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            try:
+                ts = float(row.get("ts") or 0)
+            except (TypeError, ValueError):       # one bad row must not abort refresh --all (Prism 193e68b548d4)
+                continue
+            if ts >= cutoff:
+                yield row
+
+
+def learned_repos(s: Optional[Settings] = None, *, now: Optional[float] = None) -> list:
+    """Fleet repos cloned here in the last LEARN_WINDOW_S that ``worktree_cache.repos`` does not list,
+    most-cloned first, at most LEARN_MAX (t_d153df52)."""
+    s = s or settings()
+    counts: dict = {}
+    for row in _log_rows(LEARN_WINDOW_S, now):
+        slug = row.get("repo")
+        if not isinstance(slug, str) or slug in s.repos or repo_slug(_default_url(slug)) != slug:
+            continue
+        counts[slug] = counts.get(slug, 0) + 1
+    return sorted(counts, key=lambda k: (-counts[k], k))[:LEARN_MAX]
+
+
+def is_learned(rdir: Path) -> bool:
+    """A regular-file marker only: a symlink named ``learned`` never opts a repo in. Any OSError (a
+    templates root that cannot be traversed raises PermissionError on Python 3.11-3.13) is not-learned:
+    the create falls back to plain git instead of raising."""
+    try:
+        st = os.lstat(rdir / LEARNED_MARKER)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _mark_learned(rdir: Path) -> None:
+    """Publish the marker by a same-directory rename, which replaces a ``learned`` symlink itself
+    instead of writing through it into its target. The staging file is uniquely created
+    (mkstemp, O_EXCL), so only a path this call made is ever cleaned up."""
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(prefix=f".{LEARNED_MARKER}.", suffix=".tmp", dir=rdir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"{time.time():.0f}\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, rdir / LEARNED_MARKER)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRESH_LOCK_TIMEOUT_S,
-            root: Optional[Path] = None) -> dict:
+            root: Optional[Path] = None, learned: bool = False) -> dict:
     """Bring the template of *slug* under *root* (default: the default root) to origin's default
     branch (spec 3.2), building a new generation when there is none or the current one is
-    dirty/moved (3.5)."""
+    dirty/moved (3.5). *learned*: the repo is not configured but was cloned here this week; it is
+    marked eligible for creates (``LEARNED_MARKER``) once a generation exists."""
     url = url or _default_url(slug)
     rdir = repo_dir(slug, root)
     rdir.mkdir(parents=True, exist_ok=True)
+    out = _refresh_locked(slug, url, rdir, lock_timeout, learned)
+    if current_gen(rdir) is not None:       # a template exists: a later no_template is news again
+        with contextlib.suppress(OSError):
+            _inbox_marker(slug).unlink()
+    if learned:
+        out["learned"] = True
+        if current_gen(rdir) is not None:
+            with contextlib.suppress(OSError):
+                _mark_learned(rdir)
+    return out
+
+
+def _refresh_locked(slug: str, url: str, rdir: Path, lock_timeout: float, learned: bool = False) -> dict:
     import fcntl
 
     with _flock(rdir / ".lock", fcntl.LOCK_EX, lock_timeout) as got:
@@ -598,17 +745,21 @@ def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRE
                 retired = {"gen": str(mark_bad(gen, problem)), "reason": problem}
                 gen = None
         if gen is None:
-            gen, meta = _build_generation(rdir, slug, url)
+            gen, meta = _build_learned(rdir, slug) if learned else _build_generation(rdir, slug, url)
             return {"repo": slug, "status": "built", "gen": str(gen), "head": meta.get("head"), "retired": retired}
         drift = _assert_template_config(gen)
-        _must(_git("fetch", "--quiet", "origin", cwd=gen), f"template fetch of {slug}")
+        source = None
+        if learned:
+            source = _fetch_learned(gen, slug)
+        else:
+            _must(_git("fetch", "--quiet", "origin", cwd=gen), f"template fetch of {slug}")
         target = _origin_head(gen)
         before = _out(_git("rev-parse", "HEAD", cwd=gen))
         if target != before and _attributes_changed(gen, before, target):
             # git leaves unchanged blobs alone on a move, so an eol/text rule change
             # would not reach the files: write the new commit fresh instead.
             retired = {"gen": str(mark_bad(gen, "attributes_changed")), "reason": "attributes_changed"}
-            gen, meta = _build_generation(rdir, slug, url)
+            gen, meta = _build_learned(rdir, slug, source) if learned else _build_generation(rdir, slug, url)
             return {"repo": slug, "status": "built", "gen": str(gen), "head": meta.get("head"), "retired": retired}
         if target != before:
             _must(_git("checkout", "-q", "--detach", target, cwd=gen), "template checkout")
@@ -746,6 +897,102 @@ def verify_staging(gen: Path, staging: Path, rev: str, index: Path) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------- no_template -> agent inbox
+
+
+def _host() -> str:
+    return socket.gethostname().split(".")[0].lower()
+
+
+def _inbox_marker(slug: str) -> Path:
+    env = os.environ.get(ENV_INBOX_STATE, "").strip()
+    if env:
+        d = Path(env)
+    else:
+        lp = log_path()
+        d = (lp.parent if lp is not None else Path.home() / ".hermes" / "state") / "worktree-cache-inbox"
+    owner, repo = slug.split("/", 1)
+    return d / f"{owner}__{repo}"
+
+
+def _inbox_argv() -> Optional[list]:
+    """argv that files one item (message on stdin), or None when this host has no route."""
+    import shlex
+
+    producer = f"{_host()}:{INBOX_PRODUCER}"
+    tail = ["add", "--producer", producer, "--sev", "warn"]
+    env = os.environ.get(ENV_INBOX_CMD)
+    if env is not None and env.strip():
+        return None if env.strip() == "0" else shlex.split(env) + tail
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        local = get_default_hermes_root() / "scripts" / "agent-inbox.py"
+        if local.is_file():
+            return [sys.executable, str(local), *tail]
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        kv = dict(ln.strip().split("=", 1) for ln in WEBHOOKS_ENV.read_text(encoding="utf-8-sig").splitlines() if "=" in ln)
+    except OSError:
+        return None
+    host = (kv.get("AGENT_INBOX_SSH") or "").strip()
+    if not host:
+        return None
+    cmd = (kv.get("AGENT_INBOX_CMD") or "python3 ~/.hermes/scripts/agent-inbox.py").strip()
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host,
+            " ".join([cmd] + [shlex.quote(t) for t in tail])]
+
+
+def report_no_template(slug: str, caller: str, s: Settings, now: Optional[float] = None) -> str:
+    """File one agent-inbox item for a repo that falls back ``no_template`` on this host. Returns what
+    happened (logged as the create row's ``inbox``): filed | already_filed | held_back | no_route |
+    not_filed: <why>. Never raises."""
+    try:
+        now = time.time() if now is None else now
+        marker = _inbox_marker(slug)
+        if marker.exists():
+            return "already_filed"
+        first = min([now] + [float(r["ts"]) for r in _log_rows(LEARN_WINDOW_S, now)
+                             if r.get("repo") == slug and r.get("reason") == "no_template"])
+        if now - first < s.inbox_after_s:
+            return "held_back"
+        argv = _inbox_argv()
+        if argv is None:
+            return "no_route"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(marker), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)   # claim: one item per repo
+        except FileExistsError:
+            return "already_filed"
+        host = _host()
+        configured = "configured in worktree_cache.repos" if slug in s.repos else "not configured, not learned"
+        msg = (f"worktree-cache: no template for {slug} on {host} ({configured}); every checkout of it here is a "
+               f"full copy (fallback no_template, caller {caller}, falling back since "
+               f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(first))}). Fix: on {host} run "
+               f"`hermes worktree-cache refresh --repo {slug} --force` and read its error (learning builds a "
+               f"template for a repo cloned through the helper this week), or add {slug} to worktree_cache.repos "
+               f"in {host}'s root config.yaml; `hermes worktree-cache status` shows the templates.")
+        try:
+            r = subprocess.run(argv, input=msg, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=INBOX_TIMEOUT_S)
+            out = ((r.stdout or "") + (r.stderr or "")).strip().replace("\n", " ")
+            ok = r.returncode == 0 and "held:" not in (r.stdout or "")
+        except Exception as exc:  # noqa: BLE001
+            ok, out = False, f"{type(exc).__name__}: {exc}"
+        if ok:
+            os.write(fd, (json.dumps({"ts": round(now, 3), "repo": slug, "host": host, "out": out[:200]}) + "\n")
+                     .encode())
+            os.close(fd)
+            return "filed"
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            marker.unlink()                                  # not filed: the next fallback tries again
+        return f"not_filed: {out[:160]}"
+    except Exception as exc:  # noqa: BLE001 - accounting only, never break the clone
+        return f"not_filed: {type(exc).__name__}: {exc}"[:200]
+
+
 # --------------------------------------------------------------------------- clone mode
 
 
@@ -810,15 +1057,19 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
         record_fallback(caller, reason, slug, gen, dest_p, err=err, nbytes=nbytes)
         rc = plain_clone(url, dest, branch, rev, quiet, plain_opts)
         row.update(reason=reason, bytes_logical=nbytes, rc=rc, ms=round((time.monotonic() - t0) * 1000))
+        if reason == "no_template" and slug:
+            row["inbox"] = report_no_template(slug, caller, s)
         _log(row)
         return rc
 
     if dest_p.exists() and (not dest_p.is_dir() or any(dest_p.iterdir())):
         return plain_clone(url, dest, branch, rev, quiet, plain_opts)      # git reports the real error
-    if slug is None or slug not in s.repos:
+    if slug is None:
         return fallback("no_template")
     troot = templates_root(dest_p.parent)       # the root on the destination's volume (t_259301d7)
     rdir = repo_dir(slug, troot)
+    if slug not in s.repos and not is_learned(rdir):
+        return fallback("no_template")
     meta: dict = {}
     T = ""
 
@@ -1062,11 +1313,18 @@ def cmd_refresh(args) -> int:
               file=sys.stderr)
         return 0
     slugs = list(s.repos) if args.all else [args.repo]
+    learned = set()
+    if args.all:                            # t_d153df52: plus the repos cloned here this week
+        for slug in learned_repos(s):
+            if slug not in slugs:
+                slugs.append(slug)
+                learned.add(slug)
     rc = 0
     for root in templates_roots():          # one template per root: each volume its checkouts land on
         for slug in slugs:
             try:
-                print(json.dumps(dict(refresh(slug, root=root), root=str(root)), sort_keys=True))
+                print(json.dumps(dict(refresh(slug, root=root, learned=slug in learned), root=str(root)),
+                                 sort_keys=True))
             except Exception as exc:  # noqa: BLE001 - report and continue with the next repo
                 print(json.dumps({"repo": slug, "root": str(root), "status": "error", "error": str(exc)}),
                       file=sys.stderr)
@@ -1117,7 +1375,8 @@ def add_arguments(parser) -> None:
     r = sub.add_parser("refresh", help="Build or refresh templates (the timers call this)")
     g = r.add_mutually_exclusive_group(required=True)
     g.add_argument("--repo", help="owner/repo")
-    g.add_argument("--all", action="store_true", help="every repo in worktree_cache.repos")
+    g.add_argument("--all", action="store_true",
+                   help="every repo in worktree_cache.repos, plus every fleet repo cloned here in the last 7 days")
     r.add_argument("--force", action="store_true", help="run even when worktree_cache.enabled is false")
     r.set_defaults(func=cmd_refresh)
     st = sub.add_parser("status", help="Templates, generations, lag, last fallbacks")

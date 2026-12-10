@@ -84,6 +84,7 @@ PIN_COOLDOWN_BRANCH = "pin_cooldown"
 
 MIN = 60.0
 HOUR = 3600.0
+# Not the fork warm bound (tools/delegate_tool_fork.fork_warm_bound_s): another feature, same figure.
 WARM_SEAT_MAX_AGE_S = 55 * MIN
 FALLBACK_COLD_S = 60 * MIN
 BOUND_EXPIRES_MIN_S = 60.0

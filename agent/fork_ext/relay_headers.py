@@ -112,6 +112,49 @@ _POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs",
 _AFFINITY_ORIGIN_TTL_S = 60.0
 _origins_cache: "dict[frozenset, tuple[float, frozenset[str]]]" = {}
 
+# t_ffb9bf3e (owner: forks on every Claude lane; probe t_e28fcebd; rulings 2026-12-09 18:33): two lanes
+# off the affinity relays whose fork reads the parent's cache. claude-apx-N is a direct seat proxy: ONE
+# seat, the box, which sends no x-pool-served-by, so the seat is the lane name. claude-elr is the credit
+# relay: it names its key ``credit:<persona>``, and a fork child dials the relay's own pinned face for
+# that key (``/pin/<persona>/anthropic``, a HARD pin: the relay serves that key or answers 503).
+_APX_LANE_RE = re.compile(r"^claude-apx-(0|[1-9][0-9]*)$")   # no leading zero: claude-apx-00 is no lane
+_CREDIT_LANE = "claude-elr"
+_CREDIT_SEAT_RE = re.compile(r"^credit:(local|sub-vps-[1-9][0-9]*)$")
+_CREDIT_FACE_PATH = "/face/claude-elr/anthropic"
+_CREDIT_PIN_PATH_RE = re.compile(r"^(.*)/pin/(local|sub-vps-[1-9][0-9]*)/anthropic$")
+
+
+def fork_seat_lane(provider) -> str:
+    """``"apx"`` / ``"elr"`` for a lane whose fork reads the parent's cache off the affinity relays, else ``""``."""
+    p = str(provider or "").strip().lower()
+    return "apx" if _APX_LANE_RE.fullmatch(p) else "elr" if p == _CREDIT_LANE else ""
+
+
+def fork_lane_seat_ok(provider, seat) -> bool:
+    """A seat a fork may name on ``provider``'s lane: a pool sub key, or ``credit:<persona>`` on claude-elr."""
+    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
+
+    if fork_seat_lane(provider) == "elr":
+        return isinstance(seat, str) and bool(_CREDIT_SEAT_RE.fullmatch(seat))
+    return isinstance(seat, str) and bool(_POOL_SUB_KEY_RE.fullmatch(seat))
+
+
+def credit_pin_url(base_url, seat):
+    """The credit relay's pinned face for ``seat`` on the relay ``base_url`` dials, or None."""
+    m = _CREDIT_SEAT_RE.fullmatch(seat) if isinstance(seat, str) else None
+    parts = urlsplit(base_url) if isinstance(base_url, str) else None
+    if not m or not parts or not parts.path.rstrip("/").endswith(_CREDIT_FACE_PATH):
+        return None
+    head = parts.path.rstrip("/")[: -len(_CREDIT_FACE_PATH)]
+    return parts._replace(path=f"{head}/pin/{m.group(1)}/anthropic").geturl()
+
+
+def credit_face_url(base_url):
+    """``base_url`` with a credit pin path read back as the pooled face (the cache does not key on the path)."""
+    parts = urlsplit(base_url) if isinstance(base_url, str) else None
+    m = _CREDIT_PIN_PATH_RE.fullmatch(parts.path.rstrip("/")) if parts else None
+    return parts._replace(path=m.group(1) + _CREDIT_FACE_PATH).geturl() if m else base_url
+
 
 def _provider_base_url(name):
     from hermes_cli.auth import PROVIDER_REGISTRY
@@ -639,6 +682,34 @@ async def anote_aux_http_response(response) -> None:
 # Routing-only, stripped by the relay; only ever stamped on a pool-affinity lane.
 POOL_PIN_SUB_HEADER = "x-hermes-pin-sub"
 
+# t_99d7ac4a: OpenAI-seat lanes have no seat pin. cliproxyapi (cpa) binds a conversation to one of its
+# accounts by the session id (X-Session-ID), and the cache bucket is prompt_cache_key; openai-codex is
+# one account. A fork child sends the PARENT's id and cache scope, so it lands on the parent's account
+# and reads its cache (probe t_80b9ebeb). 1h = cliproxyapi routing.session-affinity-ttl.
+OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex"})
+OPENAI_SEAT_AFFINITY_TTL_S = 3600
+
+
+def _fork_wire_binding(agent):
+    """``(parent session id, parent cache scope)`` while a fork child is on its parent's OpenAI-seat
+    lane, else None: off that provider NOTHING of the parent's rides a request (F91 property 3)."""
+    bound = getattr(agent, "_fork_wire_session_id", None)
+    if isinstance(bound, tuple) and len(bound) == 3 and bound[1] and bound[0] == _provider_of(agent):
+        return bound[1], bound[2]
+    return None
+
+
+def wire_session_id(agent):
+    """The session id this request carries: the parent's for a bound fork child, else the agent's own."""
+    bound = _fork_wire_binding(agent)
+    return bound[0] if bound else getattr(agent, "session_id", None)
+
+
+def wire_cache_scope(agent):
+    """The parent's cache scope (prompt_cache_key) for a bound fork child, else None (own scope)."""
+    bound = _fork_wire_binding(agent)
+    return bound[1] if bound else None
+
 
 def note_main_turn_served_by(agent, provider, headers) -> None:
     """Record the seat that served a successful MAIN-turn call on a pool lane.
@@ -649,14 +720,23 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
     (t_f2d7a918) records its seat too: fork_eligible's seat_known/warm read it (t_f53b9671),
     while the one-shot pin itself stays pooled-only (consume_first_request_headers).
     """
+    if provider in OPENAI_SEAT_PROVIDERS and provider == _provider_of(agent):
+        import time   # no seat header on these lanes: the serve time alone feeds fork_eligible's warm (t_99d7ac4a)
+
+        # last_served_on only: a Claude lane's fork_eligible reads last_served_at, which this serve must not touch
+        agent.last_served_on = (provider, time.time())   # warm = served on THIS provider (F91)
+        return
     if not isinstance(headers, dict):
         return
-    if provider not in _POOL_AFFINITY_PROVIDERS and not (provider == _provider_of(agent) and _on_affinity_relay(agent)):
+    lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
+    if (not lane and provider not in _POOL_AFFINITY_PROVIDERS
+            and not (provider == _provider_of(agent) and _on_affinity_relay(agent))):
         return
     served_by = headers.get(_POOL_SERVED_BY_HEADER)
-    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
-
-    if not (isinstance(served_by, str) and _POOL_SUB_KEY_RE.fullmatch(served_by)):
+    if lane == "apx":   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N)
+        n = _APX_LANE_RE.fullmatch(str(provider).strip().lower()).group(1)
+        served_by = "local" if n == "0" else f"sub-vps-{n}"
+    if not fork_lane_seat_ok(provider, served_by):
         return
     import time
 
@@ -712,22 +792,43 @@ def note_fork_first_response(agent, headers, usage) -> None:
 
 
 def consume_first_request_headers(agent) -> dict:
-    """Pop the one-shot first-request headers (fork seat pin) off ``agent``.
+    """The first-call headers (fork seat pin) for EVERY attempt of ``agent``'s first call.
 
-    Consumed on the first request build whatever the provider, so a later turn
-    can never carry it; returned only on a pool-affinity lane (INV-8).
+    t_855481e7: a retry of that call keeps the pin (it used to be popped on the first
+    attempt, so a retry after a 503 went out unpinned to another seat). Cleared by
+    :func:`note_first_request_served`, or here on a non-pool lane, so a later turn can never
+    carry it; returned only on a pool-affinity lane (INV-8).
     """
     agent._fork_pin_sent = False
     pending = getattr(agent, "_first_request_extra_headers", None)
     if not pending:
         return {}
-    agent._first_request_extra_headers = None
+    if fork_seat_lane(getattr(agent, "provider", "")) == "elr":
+        agent._fork_pin_sent = True   # t_ffb9bf3e: the pin rides the URL path (credit_pin_url), no header
+        return {}
     # Pooled names only, never the relay-origin rule (t_f2d7a918): a pinned relay face
     # carries its own standing x-hermes-pin-sub, which a fork's one-shot pin must not override.
     if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS:
+        agent._first_request_extra_headers = None
         return {}
     agent._fork_pin_sent = bool(pending.get(POOL_PIN_SUB_HEADER))
     return dict(pending)
+
+
+def note_first_request_served(agent) -> None:
+    """The turn loop accepted a response: the first-call pin is spent and a fork child may fall back as any child.
+    The first acceptance is provisional until the next one: an empty reply the loop rejects re-arms it."""
+    first = not getattr(agent, "_fork_first_served", False)
+    agent._fork_first_provisional = (getattr(agent, "_first_request_extra_headers", None),) if first else None
+    agent._first_request_extra_headers = None
+    agent._fork_first_served = True
+
+
+def rearm_first_request(agent) -> None:
+    """The loop rejected the reply it took as the first served one (empty): the pin and the fork guard return."""
+    held = getattr(agent, "_fork_first_provisional", None)
+    if held is not None:
+        agent._first_request_extra_headers, agent._fork_first_served, agent._fork_first_provisional = held[0], False, None
 
 
 def _pool_affinity_headers(agent, aux_task=None) -> dict:

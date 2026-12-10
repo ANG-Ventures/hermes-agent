@@ -1,8 +1,9 @@
 """Operator override of the model a kanban boomerang-wake child runs on (t_54bbaca0).
 
-Default (no override anywhere): the child runs exactly as before, on the home session's route
-(a fork when eligible, else a summary fold that inherits the parent's model and lane). Wakes are
-orchestration, so the parent's model is the deliberate default (Ace msg 1573512367600308385).
+Default (no override anywhere): the child runs on the home session's route: a fork of a live
+parent, else a fresh child on the written brief with the parent's model and lane (t_cbd87e59: the
+history fold is deleted). Wakes are orchestration, so the parent's model is the deliberate default
+(Ace msg 1573512367600308385).
 
 Precedence, first set wins:
 
@@ -18,12 +19,13 @@ whole, on the parent's lane unless ``wake_child.provider`` names one. ``inherit`
 An override that cannot be used (unknown slot or model, a lane that does not list it, an unreadable
 value; any MODEL override while a provider routing filter is configured or unreadable) is NOT
 dropped: the wake runs on the parent and its line says ``wake-model <x> not usable (<why>)``. An
-overridden child is a summary fold with no fallback chain; any non-success reruns it on the parent.
+overridden child is a fresh child (no history) with no fallback chain; any non-success reruns it on
+the parent.
 
 Effort: ``wake-effort: <level>`` on the card, ``wake_child.effort_sessions.<home sid>`` and
 ``wake_child.effort``, same precedence; ``none`` or a ``hermes_constants.VALID_REASONING_EFFORTS``
-level. Alone it keeps the parent's model and lane (a changed level runs as a summary fold: it
-changes the fork's request fingerprint); it reaches the child as ``delegate_task(reasoning_effort=)``.
+level. Alone it keeps the parent's model and lane (a changed level runs a fresh child: it changes
+the fork's request fingerprint); it reaches the child as ``delegate_task(reasoning_effort=)``.
 """
 from __future__ import annotations
 
@@ -196,14 +198,16 @@ def resolve_route(value: Any, parent_provider: Optional[str], *, source: str = "
 
 
 def delegate_kwargs(route: Optional[dict], mode: str) -> dict:
-    """``delegate_task`` kwargs: the parent's route and chain as before, or the override pinned as a
-    summary fold with NO fallback chain of its own (its failure falls back to the parent's route).
-    An effort override (``route["effort"]``) rides along either way, fork included."""
+    """``delegate_task`` kwargs. ``mode == "fork"`` with no model override: a fork on the parent's
+    route. Any other mode: a fresh child (none of the parent's history) on the parent's route and
+    chain, or on the model override pinned with NO fallback chain of its own (its failure falls back
+    to the parent's route). Never a fold of the parent (t_cbd87e59). An effort override
+    (``route["effort"]``) rides along either way."""
     effort = {"reasoning_effort": route["effort"]} if route and route.get("effort") else {}
     if not route or not route.get("model"):
-        return {"inherit_mode": mode, **effort}
-    # The wake-model override folds a live parent as on main; card t_cbd87e59 deletes it (ruling t_8e5ac5a5-r2 #5).
+        if mode == "fork":
+            return {"inherit_context": True, "inherit_mode": "fork", **effort}
+        return {"parent_route_only": True, **effort}
     creds = {"provider": route["provider"], "model": route["model"], "base_url": "", "api_key": "",
              "api_mode": "", "fallback_providers": []}
-    return {"inherit_mode": "summary", "model": route["model"], "provider": route["provider"],
-            "credentials_cfg": creds, **effort}
+    return {"model": route["model"], "provider": route["provider"], "credentials_cfg": creds, **effort}

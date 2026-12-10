@@ -188,6 +188,93 @@ def test_non_code_title_prefix_admits(kanban_home, title):
         assert kb.create_task(conn, title=title, body=FOS, created_by="apollo")
 
 
+TWO_FACTORY_CFG = ("kanban:\n  factory_first:\n    enabled: true\n"
+                   "    repos: [ANG-Ventures/fleet-ops-scripts, ANG-Ventures/claude-pool]\n")
+FOS_CP = {"ang-ventures/fleet-ops-scripts", "ang-ventures/claude-pool"}
+
+
+@pytest.mark.parametrize("body", [
+    "Repos: ANG-Ventures/fleet-ops-scripts, ANG-Ventures/claude-pool\n",
+    "Repo: ANG-Ventures/fleet-ops-scripts\nRepo: ANG-Ventures/claude-pool\n",
+    "Repos:\n- ANG-Ventures/fleet-ops-scripts\n- ANG-Ventures/claude-pool\n\nAsk: fix both.\n",
+    "Repos:\n  * ANG-Ventures/fleet-ops-scripts\n  1. ANG-Ventures/claude-pool\n",
+    "Repos: `ANG-Ventures/fleet-ops-scripts` / `ANG-Ventures/claude-pool`\n",
+    "Repos: ANG-Ventures/fleet-ops-scripts, ANG-Ventures/claude-pool (both on main)\n",
+    "Repos: ANG-Ventures/fleet-ops-scripts#12, ANG-Ventures/claude-pool#3\n",
+    "**Repos:**\n- ANG-Ventures/fleet-ops-scripts\n- ANG-Ventures/claude-pool\n",
+    "__Repos:__  \n* ANG-Ventures/fleet-ops-scripts\n* ANG-Ventures/claude-pool\n",
+], ids=["comma", "two-lines", "dash-list", "star-and-numbered-list", "slash", "both", "pr-refs", "bold-list",
+        "underscore-bold-list"])
+def test_two_factory_repos_refused(kanban_home, body):
+    """t_31ed38d1: a card whose Repo lines name two factory repos and nothing else is refused, no row."""
+    (kanban_home / "config.yaml").write_text(TWO_FACTORY_CFG)
+    assert kb.body_repos(body) == FOS_CP
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError) as ei:
+            kb.create_task(conn, title="x", body=body, created_by="apollo")
+        assert _count(conn) == 0
+    assert str(ei.value).startswith("factory first: ang-ventures/claude-pool, ang-ventures/fleet-ops-scripts ")
+
+
+@pytest.mark.parametrize("body", [
+    "Repos: ANG-Ventures/fleet-ops-scripts, ANG-Ventures/hermes-agent\n",
+    "Repos:\n- ANG-Ventures/fleet-ops-scripts\n- ANG-Ventures/hermes-agent\n",
+    "Repos:\n- ANG-Ventures/fleet-ops-scripts\n- ~/.hermes (hermes-home)\n",
+    "Repos:\n- ANG-Ventures/fleet-ops-scripts\n- ANG-Ventures/claude-pool\n"
+    "factory-fallback: the factory poller is down until the NAS is back\n",
+    "Repos: ANG-Ventures/fleet-ops-scripts, ./artifacts/fleet-ops-scripts#12\n",
+], ids=["comma-other", "list-other", "list-home-path", "list-fallback", "path-with-pr-suffix"])
+def test_one_factory_one_other_or_fallback_admitted(kanban_home, body):
+    """t_31ed38d1: one factory repo plus another repo is admitted; a fallback line admits two factory repos."""
+    (kanban_home / "config.yaml").write_text(TWO_FACTORY_CFG)
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="x", body=body, created_by="apollo")
+
+
+def test_list_after_repo_heading_stops_at_first_non_item(kanban_home):
+    """A bullet list later in the body is not read as the Repo list; only items directly under the heading."""
+    body = "Repos:\n- ANG-Ventures/fleet-ops-scripts\n\nSteps:\n- ANG-Ventures/hermes-agent is untouched\n"
+    assert kb.body_repos(body) == {"ang-ventures/fleet-ops-scripts"}
+
+
+@pytest.mark.parametrize("title", [
+    "Independent read: mem0 PR 365",
+    "Independent re-read: mem0 PR 365 at the new head",
+    "Narrow re-read: mem0 PR 366",
+    "Narrow independent read of mem0 PR 366",
+    "Reread the relay gate change",
+    "Operator: mem0 g21 release",
+    "operator: land fleet-ops-scripts#42",
+    "FAC-69: factory PR ANG-Ventures/fleet-ops-scripts#713",
+    "FAC-73 on kanban",
+    "fac-78 fix round 2",
+], ids=["Independent-read", "Independent-re-read", "Narrow-re-read", "Narrow-independent-read", "Reread",
+        "Operator", "operator-lower", "FAC-n-colon", "FAC-n-on-kanban", "fac-n-lower"])
+def test_independent_narrow_operator_and_fac_titles_admit(kanban_home, title):
+    """t_f199b25b: Independent / Narrow reads, Operator: and FAC-<n> titles need no fallback line."""
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title=title, body=FOS, created_by="apollo")
+
+
+@pytest.mark.parametrize("title", [
+    "Fix the relay gate",
+    "Readme typo fix",
+    "Independent fix for the relay gate",
+    "Narrow the relay gate retry window",
+    "Operator review tooling: add a column",
+    "FAC review lane: add a retry",
+    "FAC-: relay gate",
+    "FAC-12a relay gate",
+    "Fix FAC-69 relay gate",
+], ids=["Fix", "Readme", "Independent-fix", "Narrow-verb", "Operator-no-colon", "FAC-no-number", "FAC-dash-only",
+        "FAC-n-glued", "FAC-not-first"])
+def test_new_title_rules_do_not_admit_code_cards(kanban_home, title):
+    """t_f199b25b: the widened title rule still refuses code titles."""
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title=title, body=FOS, created_by="apollo")
+
+
 @pytest.mark.parametrize("body,title", [
     (FOS + "\nThis code change adds a kind: review line to the parser.\n", "relay gate flake"),
     (FOS + "\n  kind: review\n", "relay gate flake"),

@@ -736,19 +736,16 @@ def _try_dispatch_background_run(
 
     try:
         from tools.async_delegation import _current_origin_session_id, dispatch_async_delegation
+        from tools.delegate_tool import _get_max_async_children
         origin_session_id = _current_origin_session_id()
+        # Read here, after the claim: any lookup failure runs the claimed job inline below.
+        max_async_children = _get_max_async_children()
     except Exception as e:
         logger.warning(
             "cronjob run: async delegation registry unavailable (%s); running job '%s' inline.", e, job_name)
         result = _run_claimed_job(claimed_job, extra_prompt=extra_prompt)
         result["dispatched"] = False
         return result
-
-    try:
-        from tools.delegate_tool import _get_max_async_children
-        max_async = _get_max_async_children()
-    except Exception:
-        max_async = 3
 
     started_at = time.time()
     # Scheduler's own normalizer (falsy -> "local", list -> comma string) on the claimed snapshot.
@@ -766,7 +763,7 @@ def _try_dispatch_background_run(
         toolsets=None, role="cron_run", model=job.get("model"), session_key=session_key,
         parent_session_id=str(session_id) if session_id else None, runner=_runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
-        max_async_children=max_async)
+        max_async_children=max_async_children)
     if dispatch.get("status") == "dispatched":
         return {"claimed": True, "dispatched": True, "delegation_id": dispatch.get("delegation_id")}
 

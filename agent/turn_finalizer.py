@@ -729,6 +729,7 @@ def finalize_turn(
     # cleanup error, so a later prompt isn't sent with a pre-turn snapshot.
     with suppress(Exception):
         agent._session_messages = messages
+        agent._fork_turn_prefix = None   # t_e2e44436: a turn-tail fork reads the published final list
 
     _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_reason, interrupted, logger,
                    effective_task_id=effective_task_id)
@@ -1102,8 +1103,11 @@ def emit_session_end(
                 model=agent.model,
                 # The slot of the seat that served the turn (a fallback rung's, '' for a literal id); model is its id.
                 model_slot=served_slot(agent),
-                # fork | fold | fold_live_parent for an inheriting subagent (t_8e5ac5a5); None otherwise.
+                # fork | none for a delegated subagent (t_8e5ac5a5, t_cbd87e59); None otherwise.
                 inherit_route=getattr(agent, "_inherit_route", None),
+                inherit_route_requested=getattr(agent, "_inherit_route_requested", None),
+                fork_parent=(getattr(agent, "_fork_parent", None)
+                             if getattr(agent, "_inherit_route", None) == "fork" else None),
                 platform=getattr(agent, "platform", None) or "",
                 provider=getattr(agent, "provider", None) or "",
                 chat_id=getattr(agent, "_chat_id", None) or "",

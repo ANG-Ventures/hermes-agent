@@ -130,10 +130,14 @@ class TurnRecord:
     # resolved to and is what the turn is priced by. ``''`` when a literal id was asked for; None
     # on rows written before the column existed.
     model_slot: Optional[str] = None
-    # How an inheriting subagent got its parent's context (t_8e5ac5a5): ``fork`` (the parent's exact
-    # request prefix), ``fold`` (the v1 summary fold), ``fold_live_parent`` (a fold of a boomerang
-    # wake child whose parent was a live agent: a counted fault). None for a turn that inherited nothing.
+    # How a delegated subagent got its parent's context (t_8e5ac5a5): ``fork`` (the parent's exact
+    # request prefix) or ``none`` (a fresh child on its brief; t_cbd87e59 deleted the history fold).
+    # None for a turn that is not a delegated child.
     inherit_route: Optional[str] = None
+    # The route the child ASKED for (t_81c46ea5): ``fork`` | ``none``; None when not a delegated child.
+    inherit_route_requested: Optional[str] = None
+    # A fork child's parent call at the fork (fork_floor.parent_facts), persisted as turns.fork_parent_json.
+    fork_parent: Optional[Dict[str, Any]] = None
     # Not persisted on the main row — written to the side table:
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)  # {name,args_preview,result_preview}
 

@@ -75,6 +75,8 @@ from agent.fork_ext.relay_headers import (
     stamp_call_id,
     stamp_correlation_headers,
     stamp_bridge_lane,
+    wire_cache_scope,
+    wire_session_id,
 )
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from tools.terminal_tool_lifecycle import is_persistent_env
@@ -485,10 +487,16 @@ def _emit_api_call_record(
             agent._blackbox_prefix_reset = None
         from plugins.blackbox import record_api_call
 
+        ts = time.time()
+        # Before the recording, so a recording failure cannot change which call the floor measures
+        # (t_81c46ea5, Prism 9694c1b35811). observe_call never raises.
+        from plugins.blackbox.fork_floor import observe_call
+        observe_call(agent, ts=ts, provider=provider, seat=sub_key, model=model, usage=usage,
+                     api_mode=route["api_mode"])
         record_api_call(
             turn_id=turn_id,
             seq=seq,
-            ts=time.time(),
+            ts=ts,
             provider=provider,
             model=model,
             usage=usage,
@@ -1531,7 +1539,8 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         # callback for pooled providers, where the wire stamp is the contract.
         # The callback is call-scoped: swapping one onto the shared agent races
         # interrupt-abandoned workers and can transpose two calls' headers.
-        if str(getattr(agent, "provider", "") or "").strip().lower() in _POOLED_PROVIDERS:
+        _prov = str(getattr(agent, "provider", "") or "").strip().lower()
+        if _prov in _POOLED_PROVIDERS or _prov == "claude-elr":   # elr: the fork seat (t_ffb9bf3e)
             message = agent._anthropic_messages_create(
                 api_kwargs, client=request_client, on_response=_capture_with_pool_headers,
             )
@@ -2277,7 +2286,7 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
     # reset-weighted router can pin this conversation to one sub for the prompt
     # cache. Merges into any existing extra_headers (e.g. anthropic-beta).
     _aff = _pool_affinity_headers(agent)
-    _aff.update(consume_first_request_headers(agent))  # fork seat pin, first request only
+    _aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call
     if _aff:
         _eh = dict(anthropic_kwargs.get("extra_headers") or {})
         _eh.update(_aff)
@@ -2348,7 +2357,7 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
     ephemeral_out = _consume_ephemeral_max_output(agent)
     return agent._get_transport().build_kwargs(model=agent.model,
         messages=agent._prepare_messages_for_non_vision_model(api_messages), tools=tools_for_api,
-        reasoning_config=reasoning_config, session_id=getattr(agent, "session_id", None),
+        reasoning_config=reasoning_config, session_id=wire_session_id(agent),
         cache_scope_id=cache_scope_id, base_url=agent.base_url,
         max_tokens=ephemeral_out if ephemeral_out is not None else agent.max_tokens,
         timeout=agent._resolved_api_call_timeout(), request_overrides=request_overrides,
@@ -2394,7 +2403,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
         max_tokens_param_fn=agent._max_tokens_param, reasoning_config=reasoning_config,
-        request_overrides=request_overrides, session_id=getattr(agent, "session_id", None),
+        request_overrides=request_overrides, session_id=wire_session_id(agent),
         cache_scope_id=cache_scope_id, ollama_num_ctx=agent._ollama_num_ctx,
         provider_preferences=_prefs or None, openrouter_min_coding_score=agent.openrouter_min_coding_score,
         supports_reasoning=agent._supports_reasoning_extra_body(),
@@ -2439,6 +2448,7 @@ def _merge_pool_affinity_headers(agent, api_kwargs):
     provider-gated to the a-family pool names, so it is a no-op for every other
     chat_completions route; already-set headers win."""
     aff = _pool_affinity_headers(agent)
+    aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call (t_855481e7)
     if aff and isinstance(api_kwargs, dict):
         api_kwargs["extra_headers"] = {**aff, **dict(api_kwargs.get("extra_headers") or {})}
     return api_kwargs
@@ -2490,7 +2500,7 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
         return _build_bedrock_kwargs(agent, api_messages, tools_for_api)
     # Rotation-stable logical cache scope shared by every OpenAI-wire branch
     # (memoized on the agent); anthropic/bedrock above don't use it.
-    cache_scope_id = _prompt_cache_scope_for_agent(agent)
+    cache_scope_id = wire_cache_scope(agent) or _prompt_cache_scope_for_agent(agent)
     builder = _build_codex_kwargs if agent.api_mode == "codex_responses" else _build_chat_completions_kwargs
     return builder(agent, api_messages, tools_for_api, reasoning_config, request_overrides, cache_scope_id)
 
@@ -3895,6 +3905,9 @@ def try_activate_fallback(
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _provider_reset_delay, switch_deferred_by_reset,
     )
+    # t_855481e7: a fork child whose first call is unserved never falls over with the fork prefix.
+    from tools.delegate_tool_fork import raise_if_fork_unserved
+    raise_if_fork_unserved(agent, reason)
 
     _resuming = getattr(agent, "_sticky_resume_in_progress", False) is True
     if not _resuming:

@@ -43,7 +43,7 @@ from typing import Any, Callable, NamedTuple, Optional
 
 AUTO, SURFACE, NONE = "auto", "surface", "none"
 VERDICTS = frozenset({AUTO, SURFACE, NONE})
-MODE_FORK, MODE_SUMMARY = "fork", "summary"
+MODE_FORK = "fork"   # the only auto mode (t_cbd87e59: the history fold is deleted)
 
 # Tags whose authority is Ace's (spend / egress / irreversible effects, USER.md).
 SURFACE_TAGS = frozenset({"irreversible", "spend", "outbound"})
@@ -57,7 +57,7 @@ _BRACKET_TAG_RE = re.compile(r"\[\s*(?P<tag>[a-z][a-z0-9_-]*)\s*\]", re.I)
 
 class Disposition(NamedTuple):
     verdict: str            # AUTO | SURFACE | NONE
-    mode: Optional[str]     # MODE_FORK | MODE_SUMMARY on an AUTO row, else None
+    mode: Optional[str]     # MODE_FORK on an AUTO row, else None
     tier: int
     row: str                # the table row that matched (log/attribution)
 

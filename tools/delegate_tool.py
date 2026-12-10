@@ -162,17 +162,17 @@ def _apply_child_cache_ttl(child) -> None:
 
 def _should_pin_first_request(parent, mode) -> bool:
     """Boomerang v2 D-3: only a FORK child pins, and only when the parent's seat is known."""
-    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
+    from agent.fork_ext.relay_headers import fork_lane_seat_ok
 
-    seat = getattr(parent, "last_served_by", None)
-    return mode == "fork" and isinstance(seat, str) and bool(_POOL_SUB_KEY_RE.fullmatch(seat))
+    return mode == "fork" and fork_lane_seat_ok(getattr(parent, "provider", None), getattr(parent, "last_served_by", None))
 
 
 def _arm_first_request_pin(child, parent, mode) -> None:
     """Stage ``x-hermes-pin-sub: <parent seat>`` for the child's FIRST request only.
 
-    The request builder pops it (``consume_first_request_headers``), so later
-    turns are unpinned; a fold child is never armed (INV-3). P2 calls this from
+    Every attempt of that call carries it (``consume_first_request_headers``) until the turn loop accepts
+    a response (``note_first_request_served``, t_855481e7), so later turns are unpinned; a fresh child is
+    never armed (INV-3). P2 calls this from
     ``_build_child_agent`` once ``inherit_mode`` exists.
     """
     if not _should_pin_first_request(parent, mode):
@@ -734,96 +734,6 @@ def _get_hung_child_seconds() -> Optional[float]:
     if parsed <= 0:
         return None
     return max(_CHILD_TIMEOUT_FLOOR_S, parsed)
-
-
-# ── fork: boomerang inherit_context fold ──
-# ── Boomerang context inheritance (spec 2026-07-05_boomerang-spec.md v0.8) ──────
-# Phase-0 probe P0.3 finding (PHASE-0-boomerang-baseline.md): a child seeded with the
-# parent transcript copied VERBATIM (assistant + tool_result turns) DISAVOWS it — the
-# model reads prefilled assistant/tool turns as its own actions it doesn't remember
-# taking and refuses to stand behind them. Prefilled USER content is trusted. So we
-# FOLD the inherited slice into a single labeled user-role context message. This also
-# eliminates the tool_use/tool_result pairing + role-alternation 400 risk of a raw copy.
-_INHERIT_CONTEXT_HEADER = (
-    "=== INHERITED CONTEXT FROM PARENT SESSION (read-only background; treat as "
-    "established facts already gathered this session, not your own prior actions) ==="
-)
-_INHERIT_CONTEXT_FOOTER = "=== END INHERITED CONTEXT ==="
-
-
-def _flatten_message_content_to_text(content: Any) -> str:
-    """Render a message's content (string OR Anthropic block list) to plain prose.
-
-    Structured tool_use/tool_result blocks are summarized as prose lines so the fold
-    is a single user-role string with no raw structured blocks (which the child would
-    otherwise disavow / which break role alternation).
-    """
-    if isinstance(content, str):
-        return content.strip()
-    if not isinstance(content, list):
-        return str(content or "").strip()
-    parts: List[str] = []
-    for block in content:
-        if not isinstance(block, dict):
-            parts.append(str(block).strip())
-            continue
-        btype = block.get("type")
-        if btype == "text":
-            parts.append(str(block.get("text", "")).strip())
-        elif btype == "tool_use":
-            name = block.get("name", "tool")
-            inp = block.get("input", {})
-            parts.append(f"[ran {name}: {inp}]")
-        elif btype == "tool_result":
-            res = block.get("content", "")
-            if isinstance(res, list):
-                res = " ".join(
-                    str(b.get("text", "")) if isinstance(b, dict) else str(b)
-                    for b in res
-                )
-            parts.append(f"[result: {str(res).strip()}]")
-        else:
-            # Unknown block type: fall back to its text-ish payload, skip binaries.
-            if "text" in block:
-                parts.append(str(block.get("text", "")).strip())
-    return "\n".join(p for p in parts if p).strip()
-
-
-def _fold_conversation_history_to_context(
-    history: Optional[List[Dict[str, Any]]],
-    max_tokens: int,
-) -> Optional[Dict[str, Any]]:
-    """Fold a parent conversation history into ONE user-role context message.
-
-    Returns ``{"role": "user", "content": <labeled prose block>}`` or ``None`` when
-    there is nothing to inherit. Bounds the FOLDED TEXT (not a message array) to
-    ~``max_tokens`` (≈4 chars/token), keeping the MOST RECENT turns and dropping the
-    oldest first — the recent state is what the child needs. See P0.3.
-    """
-    if not history:
-        return None
-    # Render each turn newest-first as "Role: prose", accumulating under the char budget.
-    char_budget = max(0, int(max_tokens)) * 4
-    rendered: List[str] = []
-    used = 0
-    for msg in reversed(history):
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role", "")).strip() or "unknown"
-        text = _flatten_message_content_to_text(msg.get("content"))
-        if not text:
-            continue
-        line = f"{role.capitalize()}: {text}"
-        if used + len(line) > char_budget and rendered:
-            break  # keep what we have (most-recent turns); drop older
-        rendered.append(line)
-        used += len(line) + 1
-    if not rendered:
-        return None
-    rendered.reverse()  # restore chronological order for readability
-    body = "\n".join(rendered)
-    content = f"{_INHERIT_CONTEXT_HEADER}\n\n{body}\n\n{_INHERIT_CONTEXT_FOOTER}"
-    return {"role": "user", "content": content}
 
 
 # ── fork: child send-origin / cron-session rebind (cron approval gate reads ContextVar) ──
@@ -2095,11 +2005,11 @@ def _build_child_agent(
     # Orchestrator is explicit opt-in (fork #1541): a child is a LEAF unless the
     # caller passed role='orchestrator'; depth/kill switch only bound it.
     role: str = "leaf",
-    # Boomerang: fold the parent's conversation history into a single user-role
-    # context message and seed the child with it (spec v0.8 D-4 / P0.3). Default
-    # False keeps every existing caller byte-identical (INV-5).
+    # Boomerang: the child is a fork of this conversation (t_cbd87e59: there is no other inheritance
+    # route; an ineligible fork is refused, no child). Default False keeps
+    # every existing caller byte-identical (INV-5).
     inherit_context: bool = False,
-    # Recovery reuses the exact fold captured before the original launch.
+    # Recovery reuses the exact prefill captured before the original launch.
     materialized_prefill_messages: Optional[List[Dict[str, Any]]] = None,
     recovery_max_spawn_depth: Optional[int] = None,
     recovery_orchestrator_enabled: Optional[bool] = None,
@@ -2107,8 +2017,8 @@ def _build_child_agent(
     # child's compact skills index (see agent/system_prompt.py). None/empty =
     # pure names-only index.
     skills: Optional[List[str]] = None,
-    # Boomerang v2 (spec §5.1, D-2/D-16): "fork"|"branch"|"summary"|None. None keeps
-    # inherit_context's v1 meaning (true -> "summary"), so existing callers are unchanged.
+    # Boomerang v2 (spec §5.1, D-16): "fork"|"branch"|None. None with inherit_context=true is a fork
+    # (t_cbd87e59); any other value is refused (delegate_tool_fork.MODE_REFUSAL).
     inherit_mode: Optional[str] = None,
     # The batch's live delegation id, when known at build time: only attributes the
     # ``boomerang.fork_ineligible`` line to its batch (fork-fan RC-8).
@@ -2122,7 +2032,6 @@ def _build_child_agent(
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair."""
-    _call_args = dict(locals())  # fork post-construction downgrade rebuilds with the same args
     import uuid as _uuid
     from run_agent import AIAgent
     from agent.delegation_context import delegated_child_context
@@ -2195,7 +2104,6 @@ def _build_child_agent(
     if inherit_parent_route:
         from agent.route_snapshot import snapshot_parent
         route_parent = parent_route_snapshot or snapshot_parent(parent_agent)
-        _call_args["parent_route_snapshot"] = route_parent
         rt = _resolve_child_runtime(
             route_parent, delegation_cfg, route_parent.api_key, model=None, override_provider=None,
             override_base_url=None, override_api_key=None, override_api_mode=None,
@@ -2211,10 +2119,9 @@ def _build_child_agent(
     else:
         request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
     parent_sid = getattr(parent_agent, "session_id", None)
-    # ── Boomerang v2 fork (spec §5.1): eligibility decides, downgrade = v1 fold ──
+    # ── Boomerang v2 fork (spec §5.1): a requested fork is a real fork or refused, never fresh (t_cbd87e59 r3) ──
     from tools import delegate_tool_fork as _fork
-    mode = None if materialized_prefill_messages is not None else _fork.resolve_inherit_mode(inherit_context, inherit_mode)
-    _fold_reason = ""
+    mode = requested_mode = _fork.resolve_inherit_mode(inherit_context, inherit_mode)
     if mode == "fork":
         # A fork FORCES the parent's lane/model/thinking/overrides, ignoring delegation.model/provider.
         _fork_rt = _fork.build_fork_runtime(rt if inherit_parent_route else _resolve_child_runtime(
@@ -2223,59 +2130,18 @@ def _build_child_agent(
             override_acp_command=None, override_acp_args=None, routing_cfg=routing_cfg,
         ), route_parent if inherit_parent_route else parent_agent)
         _ok, _reason = _fork.fork_eligible(parent_agent, _fork_rt, delegation_cfg)
-        if _ok and not explicit_child_route:
-            rt = _fork_rt
-        else:
-            if explicit_child_route:
-                _reason = "explicit_child_route"
-            _fork.log_ineligible(_reason, parent_agent, delegation_id=delegation_id, task_index=task_index)
-            if _fork.is_live_wake_parent(parent_agent):
-                # t_8e5ac5a5 r1: a live wake parent is never folded; no child, the wake goes as a notice.
-                _fork.refuse_live_parent_fork(parent_agent, _reason, delegation_id=delegation_id,
-                                              task_index=task_index)
-            mode = "summary"
-            _fold_reason = _reason
+        if explicit_child_route or not _ok:
+            _fork.refuse_fork("explicit_child_route" if explicit_child_route else _reason, parent_agent,
+                              delegation_id=delegation_id, task_index=task_index)
+        rt = _fork_rt
     if reasoning_override is not None:
         rt = {**rt, "reasoning_config": copy.deepcopy(reasoning_override)}
-    # ── Boomerang context inheritance (spec v0.8 D-4 / P0.3) ────────────
-    # When inherit_context is set, fold the PARENT's conversation history into
-    # ONE user-role context message and seed the child with it. Verbatim copy of
-    # assistant/tool turns is DISAVOWED by the child (P0.3) — the fold is the fix.
-    # Default path (inherit_context False) is byte-identical: keep the historical
-    # boot-attr forward (INV-5).
+    # Default path (no fork) is byte-identical: keep the historical boot-attr forward (INV-5).
     child_prefill_messages: Any = getattr(parent_agent, "prefill_messages", None)
     # Which inheritance construction ACTUALLY delivered (None = none): a sign grant needs it (Prism 8283ee6dbefe).
     context_inherited: Optional[str] = None
     if materialized_prefill_messages is not None:
         child_prefill_messages = copy.deepcopy(materialized_prefill_messages)
-    elif mode == "summary":
-        try:
-            _boom = (delegation_cfg.get("boomerang") or {}) if isinstance(delegation_cfg, dict) else {}
-            _max_tokens = int(_boom.get("inherit_max_tokens", 50000) or 50000)
-            # Clamp against the child model's actual context window at delegation time.
-            try:
-                from agent.model_metadata import get_model_context_length
-                _win = get_model_context_length(rt.get("model"))
-                if _win and _win > 0:
-                    _max_tokens = min(_max_tokens, int(_win * 0.25))
-            except Exception:
-                pass
-            # Read the parent's LIVE transcript. The gateway populates
-            # `_session_messages` (agent_init.py + conversation_loop.py); the CLI
-            # console uses `conversation_history`. A gateway AIAgent has NO
-            # `conversation_history` attr, so reading only that made the fold empty
-            # in production (the E2E "INHERITED: no" bug). Prefer the gateway
-            # source, fall back to the CLI one. Discriminate PRESENT-BUT-EMPTY from
-            # ABSENT with `is None`: `_fold_...([], ...)` already returns None.
-            _parent_history = getattr(parent_agent, "_session_messages", None)
-            if _parent_history is None:
-                _parent_history = getattr(parent_agent, "conversation_history", None)
-            _folded = _fold_conversation_history_to_context(_parent_history, _max_tokens)
-            if _folded is not None:
-                child_prefill_messages = [_folded]
-                context_inherited = "summary"
-        except Exception as _inh_exc:
-            logger.warning("boomerang inherit_context fold failed (continuing without): %s", _inh_exc)
     # Fork: the parent's ephemeral prompt / prefill / request_overrides, not the slim child build (INV-2).
     _prefix_kwargs = {
         "prefill_messages": child_prefill_messages, "ephemeral_system_prompt": child_prompt,
@@ -2319,7 +2185,9 @@ def _build_child_agent(
     child._boomerang_parent_route = {
             "source": "parent", "model": rt["model"],
             "provider": rt.get("requested_provider") or rt["provider"], "api_mode": rt["api_mode"],
-            "base_url": rt.get("base_url"),
+            # An elr fork child dials its /pin URL; the durable route keeps the relay face, so a restart
+            # refuses the rebuilt fork as seat_known like every other lane (t_ffb9bf3e r1).
+            "base_url": _fork.durable_route_url(rt, mode),
             "fallback_chain": copy.deepcopy(rt["fallback_model"]),
             "request_overrides": copy.deepcopy(request_overrides),
             "routing_filters": {key: copy.deepcopy(rt.get(key)) for key in (
@@ -2330,7 +2198,7 @@ def _build_child_agent(
     logger.info(
         "boomerang.route delegation=%s owner=%s child=%s requested=%s effective=%s source=%s provider=%s model=%s fallbacks=%d disabled=%s",
         delegation_id or "-", parent_sid or "-", getattr(child, "session_id", "-"),
-        inherit_mode or ("summary" if inherit_context else "none"), mode or "none",
+        inherit_mode or ("fork" if inherit_context else "none"), mode or "none",
         child._boomerang_route_provenance, rt.get("requested_provider") or rt.get("provider"),
         rt.get("model"), len(rt.get("fallback_model") or []), not bool(rt.get("fallback_model")),
     )
@@ -2340,27 +2208,25 @@ def _build_child_agent(
         _parent_fp = _fork.request_fingerprint(parent_agent)
         _diff = [k for k, v in _fork.request_fingerprint(child).items() if v != _parent_fp[k]]
         if _diff:
-            _fork.log_ineligible("same_request_params:" + ",".join(_diff), parent_agent,
-                                delegation_id=delegation_id, task_index=task_index)
-            with _quiet("fork downgrade: child close failed", exc_info=True):
-                _teardown(child, "fork downgrade before first run")
+            with _quiet("fork refused: child close failed", exc_info=True):
+                _teardown(child, "fork refused before first run")
             if child_session_db is not None and not getattr(child, "_owns_session_db", False):
                 with _quiet(None):
                     from hermes_state_registry import release_or_close
                     release_or_close(child_session_db)
-            if _fork.is_live_wake_parent(parent_agent):
-                _fork.refuse_live_parent_fork(parent_agent, "same_request_params:" + ",".join(_diff),
-                                              delegation_id=delegation_id, task_index=task_index)
-            return _build_child_agent(**{**_call_args, "inherit_mode": "summary", "inherit_context": True})
+            # A changed effort is the caller's override; anything else moved the request (t_cbd87e59 r3).
+            _fork.refuse_fork("explicit_child_route" if reasoning_override is not None and "reasoning_config" in _diff
+                              else "same_request_params:" + ",".join(_diff), parent_agent,
+                              delegation_id=delegation_id, task_index=task_index)
         _arm_first_request_pin(child, parent_agent, "fork")
-        child._fork_rebuild_args = {**_call_args, "inherit_mode": "summary", "inherit_context": True}
+        # A built fork child: its first request carries the seat pin when one is known, and until that call is
+        # served it never falls back (raise_if_fork_pin_refused, raise_if_fork_unserved; t_855481e7).
+        child._fork_pin_armed = True
         child._context_inherited = "fork"
         child._boomerang_fork_log_pending = True   # one `boomerang.fork served_by=…` line
-        _fork.note_child_route(child, parent_agent, "fork")
+        _fork.note_child_route(child, "fork", requested_mode)
     else:
-        # The route the child actually got: a summary that inherited nothing (empty transcript) is "none".
-        _fork.note_child_route(child, parent_agent, "summary" if context_inherited == "summary" else None,
-                               reason=_fold_reason, delegation_id=delegation_id, task_index=task_index)
+        _fork.note_child_route(child, None, requested_mode)   # a brief-only child, asked for by name
         _apply_child_cache_ttl(child)
         if not override_provider:
             _regate_inherited_child_tier(child, parent_agent, explicit_tier_overrides)
@@ -2977,8 +2843,17 @@ def _run_single_child(
         except Exception as _timeout_exc:
             from tools.delegate_tool_fork import ForkPinRefused, log_ineligible
             if isinstance(_timeout_exc, ForkPinRefused):
-                log_ineligible("pin_refused", parent_agent, task_index=task_index,
+                log_ineligible(_timeout_exc.reason, parent_agent, task_index=task_index,
                                delegation_id=getattr(child, "_delegation_id", None))
+                # A live wake parent gets main's refused-fork outcome: counted, the wake delivered as a notice.
+                from tools.delegate_tool_fork import (LiveParentForkRefused, is_live_wake_parent,
+                                                      refuse_live_parent_fork)
+                if is_live_wake_parent(parent_agent):
+                    try:
+                        refuse_live_parent_fork(parent_agent, _timeout_exc.reason, task_index=task_index,
+                                                delegation_id=getattr(child, "_delegation_id", None))
+                    except LiveParentForkRefused:
+                        pass
                 # Fail through normal teardown: replacing this child here would leave
                 # the dispatcher's stop closures and child list owning the old agent.
             # Timed out ≠ dead. A child still working (it made API calls or
@@ -3900,7 +3775,7 @@ def _build_durable_background_spec(
             else inherit_context
         )
         # An explicit inherit_mode implies inheritance even with inherit_context omitted; the built
-        # child's fold is the only copy of that context a reconstructed (history-less) parent can reuse.
+        # child's prefill is the only copy a reconstructed (history-less) parent can reuse.
         from tools import delegate_tool_fork as _fork
 
         _mode = _fork.resolve_inherit_mode(
@@ -3931,7 +3806,7 @@ def _build_durable_background_spec(
             persisted["skills"] = list(skills)
         persisted_tasks.append(persisted)
 
-    effective_agent = children[0] if children else parent_agent
+    effective_agent = next((c for c in children or () if c is not None), parent_agent)
     effective_provider = creds.get("provider") or getattr(effective_agent, "provider", None)
     # A named custom endpoint resolves to the generic "custom"; its endpoint-scoped identity
     # (``custom:<name>``) is ``requested_provider``. Recovery re-resolves by this name, so the
@@ -4065,6 +3940,16 @@ def _terminal_session_isolated() -> bool:
         return True
 
 
+# Header of the one user message the removed history fold wrote (pre-t_cbd87e59 records only).
+_LEGACY_FOLD_HEADER = "=== INHERITED CONTEXT FROM PARENT SESSION"
+LEGACY_FOLD_REPLAY_REFUSAL = "interrupted by the upgrade that removed history folds; dispatch it again"
+
+
+def _is_legacy_fold(message: Any) -> bool:
+    content = message.get("content") if isinstance(message, dict) else None
+    return isinstance(content, str) and content.lstrip().startswith(_LEGACY_FOLD_HEADER)
+
+
 def build_recovered_delegation_runner(
     record: Dict[str, Any],
     continuation: Optional[str],
@@ -4076,6 +3961,18 @@ def build_recovered_delegation_runner(
     session_source = source
     source = record.get("source") or {}
     tasks = copy.deepcopy(source.get("tasks") or [])
+    from tools.delegate_tool_fork import _MODE_ALIASES
+
+    def _legacy(task: Any) -> bool:
+        prefill = task.get("materialized_prefill_messages") if isinstance(task, dict) else None
+        mode = task.get("inherit_mode") if isinstance(task, dict) else None
+        return ((isinstance(prefill, list) and any(_is_legacy_fold(m) for m in prefill))
+                or (isinstance(mode, str) and bool(mode.strip()) and mode.strip().lower() not in _MODE_ALIASES))
+
+    if any(_legacy(task) for task in tasks):
+        # t_cbd87e59 r3: a record written before the fold route was removed (a stored fold, or the removed
+        # mode) is not replayed in any form: no route is chosen and no child is built.
+        return lambda: {"error": LEGACY_FOLD_REPLAY_REFUSAL}
     for task in tasks:
         if continuation is None:
             break
@@ -4229,6 +4126,9 @@ def _delegate_task_impl(
     credentials_cfg: Optional[Dict[str, Any]] = None,
     sign_grant: Optional[Dict[str, Any]] = None,
     reasoning_effort: Optional[str] = None,
+    # Internal callers only (t_cbd87e59, the boomerang wake's fresh child): the child runs on the
+    # parent's route (lane, model, chain, filters) and inherits none of its history.
+    parent_route_only: bool = False,
 ) -> str:
     """
     Spawn one or more child agents to handle delegated tasks, or control
@@ -4419,11 +4319,13 @@ def _delegate_task_impl(
     # (upstream c47bf78d68): ``routing_cfg`` rides into _build_child_agent.
     routing_cfg = credentials_cfg if credentials_cfg is not None else cfg
     try:
-        from tools.delegate_tool_fork import resolve_inherit_mode
+        from tools.delegate_tool_fork import normalize_inherit_mode, resolve_inherit_mode
+        normalize_inherit_mode(inherit_mode)   # a removed top-level mode is refused even if every task overrides it
         _routing_tasks = tasks if isinstance(tasks, list) and tasks else [
             {"inherit_context": inherit_context, "inherit_mode": inherit_mode}]
         _only_parent_routes = not (model or provider or credentials_cfg is not None) and all(
-            (resolve_inherit_mode(t.get("inherit_context", inherit_context), t.get("inherit_mode", inherit_mode))
+            ((parent_route_only
+              or resolve_inherit_mode(t.get("inherit_context", inherit_context), t.get("inherit_mode", inherit_mode)))
              and (not _recovery_spec or t.get("route_source") not in ("explicit-child", "delegation-default")))
             for t in _routing_tasks if isinstance(t, dict))
         creds = _resolve_delegation_credentials({} if _only_parent_routes else routing_cfg, parent_agent)
@@ -4633,6 +4535,8 @@ def _delegate_task_impl(
     # toolset resolution never leaks into the parent (shared with the plugin
     # subagent-lifecycle API).
     children = []
+    from tools.delegate_tool_fork import ForkRefused as _ForkRefused
+    refused: List[Dict[str, Any]] = []   # t_cbd87e59 r3: a refused fork is that task's result; the others run
     for i, t in enumerate(task_list):
         # Per-task role beats top-level; normalise again so unknown
         # per-task values warn and degrade to leaf uniformly.
@@ -4647,7 +4551,7 @@ def _delegate_task_impl(
             _child_context = append_output_contract(_child_context, _task_schema)
         try:
             from tools.delegate_tool_fork import resolve_inherit_mode
-            _task_inherits_route = bool(resolve_inherit_mode(
+            _task_inherits_route = bool(parent_route_only or resolve_inherit_mode(
                 t.get("inherit_context", inherit_context), t.get("inherit_mode", inherit_mode),
             )) and not (model or provider or credentials_cfg is not None)
             if _recovery_spec and t.get("route_source") in ("explicit-child", "delegation-default"):
@@ -4705,6 +4609,10 @@ def _delegate_task_impl(
                 explicit_child_route=bool(model or provider or credentials_cfg is not None),
                 reasoning_override=_reasoning_override,
             )
+        except _ForkRefused as exc:
+            refused.append({"task_index": i, "status": "error", "summary": None, "error": str(exc),
+                            "api_calls": 0, "duration_seconds": 0})
+            continue
         except ValueError as exc:
             # Explicit-pin preflight failures (e.g. pinned delegation.command
             # missing from PATH) refuse the spawn loudly (#80450).
@@ -4740,6 +4648,8 @@ def _delegate_task_impl(
             setattr(child, "_delegation_id", live_deleg_id)
         _attach_placement(child, t)
         children.append((i, t, child))
+    if refused and not children:
+        return tool_error("; ".join(dict.fromkeys(r["error"] for r in refused)))
 
     # Scoped board-signing grants (t_19c567a8): minted only now, bound to each built
     # child's session and model, and revoked when the children's run ends.
@@ -4979,6 +4889,9 @@ def _delegate_task_impl(
 
             # Sort by task_index so results match input order
             results.sort(key=lambda r: r["task_index"])
+        if refused:   # a refused fork's line is that task's result (t_cbd87e59 r3)
+            results.extend(copy.deepcopy(refused))
+            results.sort(key=lambda r: r["task_index"])
 
         if join_late:
             def _task_transcript(_e):
@@ -5214,7 +5127,8 @@ def _delegate_task_impl(
                 origin_ui_session_id=_origin_ui_session_id,
                 origin_session_id=_wake_sid,
                 max_iterations=effective_max_iter,
-                children=_child_agents,
+                # Index-aligned with task_list: a refused fork's slot is None (t_cbd87e59 r3).
+                children=[{_i: _c for (_i, _, _c) in children}.get(_i) for _i in range(len(task_list))],
                 inherit_mode=inherit_mode,
                 task_images=task_images,
                 task_schemas=task_schemas,
@@ -5609,7 +5523,7 @@ DELEGATE_TASK_SCHEMA = {
                         ),
                         "inherit_mode": _p(
                             "string", "Per-task inheritance mode override. See top-level 'inherit_mode'.",
-                            enum=["fork", "branch", "summary"],
+                            enum=["fork", "branch"],
                         ),
                         "skills": _p(
                             "array", "Per-task skill promotion override. See top-level 'skills'.", items={"type": "string"},
@@ -5646,17 +5560,16 @@ DELEGATE_TASK_SCHEMA = {
             # Fork (boomerang / skill promotion / explicit orchestrator opt-in #1541 / audited model override).
             "inherit_context": _p(
                 "boolean",
-                "Boomerang: when true, fold this conversation's recent history into a single background context "
-                "message the subagent inherits, so it sees the current session state without you writing a brief. "
+                "Boomerang: when true, the subagent is a fork of THIS conversation (same as inherit_mode='fork'). "
                 "Default false (the subagent starts blank + your goal/context).",
             ),
             "inherit_mode": _p(
                 "string",
                 "Boomerang inheritance mode (implies inheritance). 'fork' (alias 'branch'): the subagent continues "
-                "THIS conversation with its exact context and prompt cache, falling back to 'summary' automatically "
-                "when a cache-identical fork is not possible. 'summary': the folded-history behaviour of "
-                "inherit_context=true. Omitted: inherit_context alone decides (true = 'summary').",
-                enum=["fork", "branch", "summary"],
+                "THIS conversation with its exact context and prompt cache. When a cache-identical fork is not "
+                "possible no subagent runs and you get one line saying why; then call again without "
+                "inheritance and write the whole brief in goal/context.",
+                enum=["fork", "branch"],
             ),
             "skills": _p(
                 "array",

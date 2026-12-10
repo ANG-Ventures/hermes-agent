@@ -286,7 +286,7 @@ def test_cli_claim_refuses_with_rc2(home, capsys):
 
 def _matrix_tick(home, monkeypatch, *, l1, l2, plan):
     if not l1:   # layer 1 = the pre-route pass AND the post-route pass
-        monkeypatch.setattr(kph, "held_routes", lambda rows, cache: {})
+        monkeypatch.setattr(kph, "held_routes", lambda rows, cache, conn=None: {})
         monkeypatch.setattr(kph, "gate_rows",
                             lambda conn, rows, *a, lane, **k: rows)
     if not l2:

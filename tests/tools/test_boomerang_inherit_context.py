@@ -1,14 +1,13 @@
-"""Tests for boomerang context-inheritance: the fold helper + delegate_task inherit_context param.
+"""Tests for boomerang context inheritance: the delegate_task ``inherit_context`` param.
 
-Phase 1 of the /boomerang spec (2026-07-05_boomerang-spec.md, v0.8).
-Load-bearing correction from Phase-0 probe P0.3: the parent transcript is FOLDED into a
-single user-role context message (NOT copied verbatim as assistant/tool turns, which the
-child disavows). See PHASE-0-boomerang-baseline.md.
+t_cbd87e59 (owner ruling 2026-12-08): the history fold is DELETED. ``inherit_context=true`` asks for a
+fork; a parent that cannot fork (here: an openrouter lane, no pool affinity) gets a FRESH child that
+carries none of the parent's history, only its own goal/context.
 """
 import inspect
+import json
 
 from tools.delegate_tool import (
-    _fold_conversation_history_to_context,
     delegate_task,
     _build_child_agent,
     DELEGATE_TASK_SCHEMA,
@@ -17,57 +16,6 @@ from tools.delegate_tool import (
 
 def _msg(role, content):
     return {"role": role, "content": content}
-
-
-class TestFoldConversationHistory:
-    def test_empty_history_returns_none(self):
-        assert _fold_conversation_history_to_context([], max_tokens=1000) is None
-        assert _fold_conversation_history_to_context(None, max_tokens=1000) is None
-
-    def test_returns_single_user_role_message(self):
-        history = [_msg("user", "Hello"), _msg("assistant", "Hi there")]
-        out = _fold_conversation_history_to_context(history, max_tokens=1000)
-        assert isinstance(out, dict)
-        assert out["role"] == "user", "P0.3: folded context MUST be user-role or the child disavows it"
-        assert isinstance(out["content"], str)
-
-    def test_content_is_labeled_inherited_context_block(self):
-        history = [_msg("user", "Deploy meridian"), _msg("assistant", "On it")]
-        out = _fold_conversation_history_to_context(history, max_tokens=1000)
-        assert "INHERITED CONTEXT FROM PARENT SESSION" in out["content"]
-
-    def test_no_raw_tool_use_or_tool_result_blocks_in_output(self):
-        history = [
-            _msg("user", "read the manifest"),
-            {"role": "assistant", "content": [
-                {"type": "text", "text": "reading"},
-                {"type": "tool_use", "id": "t1", "name": "terminal", "input": {"command": "cat x"}},
-            ]},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "content": "region=ap-southeast-2"},
-            ]},
-        ]
-        out = _fold_conversation_history_to_context(history, max_tokens=2000)
-        assert out["role"] == "user"
-        assert isinstance(out["content"], str)  # prose, never a structured content-block list
-        assert "ap-southeast-2" in out["content"]
-
-    def test_preserves_recent_content_over_oldest_when_over_budget(self):
-        history = [_msg("user", "OLDEST_MARKER " + "x " * 400)]
-        history += [_msg("assistant", "y " * 400) for _ in range(3)]
-        history += [_msg("user", "NEWEST_MARKER important recent fact")]
-        out = _fold_conversation_history_to_context(history, max_tokens=200)
-        assert "NEWEST_MARKER" in out["content"]
-        assert "OLDEST_MARKER" not in out["content"]
-
-    def test_string_and_block_content_both_handled(self):
-        history = [
-            _msg("user", "plain string content"),
-            {"role": "assistant", "content": [{"type": "text", "text": "block-form text"}]},
-        ]
-        out = _fold_conversation_history_to_context(history, max_tokens=1000)
-        assert "plain string content" in out["content"]
-        assert "block-form text" in out["content"]
 
 
 class TestInheritContextWiring:
@@ -104,19 +52,11 @@ class TestInv5DefaultPathByteIdentical:
         assert child_prefill == [{"role": "user", "content": "boot seed"}]
         assert "SECRET_SHOULD_NOT_LEAK" not in str(child_prefill)
 
-    def test_inherit_path_folds_conversation_history(self):
-        history = [{"role": "user", "content": "SECRET_MARKER established fact"}]
-        folded = _fold_conversation_history_to_context(history, 50000)
-        assert folded["role"] == "user"
-        assert "SECRET_MARKER" in folded["content"]
-
 
 class TestInheritContextIntegration:
     """Integration: drive the REAL delegate_task wiring (signature -> task-list ->
-    _build_child_agent -> AIAgent construction) with a mocked AIAgent, and assert the
-    child is constructed with the folded conversation_history as prefill_messages.
-
-    This exercises the whole thread, not just the fold helper (AC-4 / INV-4)."""
+    _build_child_agent -> AIAgent construction) with a mocked AIAgent, and assert a parent
+    that cannot fork hands the child NONE of its history (t_cbd87e59: no fold)."""
 
     def _make_parent(self, conversation_history):
         import threading
@@ -146,6 +86,7 @@ class TestInheritContextIntegration:
         parent.tool_progress_callback = None
         parent.thinking_callback = None
         parent.prefill_messages = None
+        parent.reasoning_config = None   # a fork attempt copies it (t_cbd87e59: inherit_context asks for a fork)
         # The GATEWAY populates _session_messages (not conversation_history) — mirror
         # the real production attribute so the fold reads the same source it does live.
         parent._session_messages = conversation_history
@@ -202,63 +143,33 @@ class TestInheritContextIntegration:
             return child
 
         with patch("run_agent.AIAgent", side_effect=_fake_aiagent):
-            delegate_task(**delegate_kwargs)
+            self.out = json.loads(delegate_task(**delegate_kwargs))
         return captured
 
-    def test_inherit_true_seeds_child_with_folded_context(self):
+    def test_inherit_true_on_a_parent_that_cannot_fork_is_refused(self):
         history = [
             {"role": "user", "content": "Deploy region is ap-southeast-2"},
-            {"role": "assistant", "content": [
-                {"type": "text", "text": "checking health"},
-                {"type": "tool_use", "id": "t1", "name": "terminal", "input": {"command": "health"}},
-            ]},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "content": "replica-4 CrashLooping"},
-            ]},
+            {"role": "assistant", "content": "checking health"},
         ]
         parent = self._make_parent(history)
         captured = self._capture_child_kwargs(
             goal="investigate the failing replica", inherit_context=True, parent_agent=parent,
         )
-        pf = captured.get("prefill_messages")
-        assert isinstance(pf, list) and len(pf) == 1, f"expected one folded msg, got {pf!r}"
-        assert pf[0]["role"] == "user"
-        assert "INHERITED CONTEXT FROM PARENT SESSION" in pf[0]["content"]
-        assert "ap-southeast-2" in pf[0]["content"]
-        assert "replica-4 CrashLooping" in pf[0]["content"]
+        # t_cbd87e59 r3: a requested fork that cannot run builds no child; the caller gets one line.
+        assert captured == {}
+        assert self.out["error"].startswith("fork refused: ") and "\n" not in self.out["error"]
+        assert "ap-southeast-2" not in str(self.out)
 
-    def test_gateway_parent_with_only_session_messages_still_inherits(self):
-        """REGRESSION for the live 'INHERITED: no' bug (2026-07-05): a gateway
-        AIAgent has NO conversation_history attribute — its live transcript is on
-        _session_messages. The fold must read _session_messages, or production
-        inheritance silently yields nothing while unit tests (which set
-        conversation_history) pass. Uses a plain gateway-shaped object with only
-        _session_messages set."""
+    def test_gateway_parent_that_cannot_fork_is_refused(self):
         session_messages = [
             {"role": "user", "content": "The Meridian canary is at 12 percent"},
             {"role": "assistant", "content": "Noted, 12% canary."},
         ]
         parent = self._make_gateway_parent(session_messages)
-        assert not hasattr(parent, "conversation_history"), "fixture must mirror gateway (no conversation_history)"
         captured = self._capture_child_kwargs(
             goal="what is the canary percent", inherit_context=True, parent_agent=parent,
         )
-        pf = captured.get("prefill_messages")
-        assert isinstance(pf, list) and len(pf) == 1, f"gateway parent did not inherit: {pf!r}"
-        assert pf[0]["role"] == "user"
-        assert "12 percent" in pf[0]["content"]
-
-    def test_empty_session_messages_does_not_fall_through_to_conversation_history(self):
-        """Greptile P2: a gateway parent with _session_messages == [] (fresh/closed
-        turn) has genuinely nothing to inherit. The `is None` (not truthiness) check
-        must NOT fall through to conversation_history — and the fold of [] yields
-        None, so the child gets no prefill (correct: nothing to inherit)."""
-        parent = self._make_gateway_parent([])  # present but EMPTY
-        captured = self._capture_child_kwargs(
-            goal="do a scoped task", inherit_context=True, parent_agent=parent,
-        )
-        pf = captured.get("prefill_messages")
-        assert pf is None, f"empty transcript should fold to no prefill, got {pf!r}"
+        assert captured == {} and self.out["error"].startswith("fork refused: ")
 
     def test_inherit_false_default_does_not_seed_conversation_history(self):
         history = [{"role": "user", "content": "SECRET_SHOULD_NOT_LEAK to the child"}]
@@ -287,39 +198,24 @@ class TestInheritContextIntegration:
             return child
 
         with patch("run_agent.AIAgent", side_effect=_fake_aiagent):
-            delegate_task(**delegate_kwargs)
+            self.out = json.loads(delegate_task(**delegate_kwargs))
         return captured
 
-    def test_batch_top_level_inherit_context_propagates_to_each_task(self):
-        # Greptile P1 regression: tasks=[...] + top-level inherit_context=True must
-        # fold the parent context into EVERY batch child (was silently dropped).
+    def test_batch_refused_fork_is_that_tasks_result_and_the_others_run(self):
         history = [{"role": "user", "content": "BATCH_MARKER established fact"}]
         parent = self._make_parent(history)
         kids = self._capture_all_child_kwargs(
-            tasks=[{"goal": "summarize task A fully"}, {"goal": "summarize task B fully"}],
+            tasks=[{"goal": "summarize task A fully"}, {"goal": "summarize task B fully", "inherit_context": False}],
             inherit_context=True,
             parent_agent=parent,
         )
-        assert len(kids) == 2, f"expected 2 batch children, got {len(kids)}"
-        for k in kids:
-            pf = k.get("prefill_messages")
-            assert isinstance(pf, list) and len(pf) == 1, f"batch child missing folded context: {pf!r}"
-            assert pf[0]["role"] == "user"
-            assert "BATCH_MARKER" in pf[0]["content"]
-
-    def test_batch_per_task_override_wins_over_top_level(self):
-        # Per-task inherit_context=False overrides top-level True for that task only.
-        history = [{"role": "user", "content": "OVERRIDE_MARKER fact"}]
-        parent = self._make_parent(history)
-        kids = self._capture_all_child_kwargs(
-            tasks=[{"goal": "inherits parent context"}, {"goal": "opts out of context", "inherit_context": False}],
-            inherit_context=True,
-            parent_agent=parent,
-        )
-        assert len(kids) == 2
-        pf0, pf1 = kids[0].get("prefill_messages"), kids[1].get("prefill_messages")
-        assert isinstance(pf0, list) and "OVERRIDE_MARKER" in pf0[0]["content"]
-        assert pf1 is None or "OVERRIDE_MARKER" not in str(pf1)
+        # t_cbd87e59 r3: task A asked for a fork that cannot run: no child, its line is its result.
+        assert len(kids) == 1, f"expected 1 batch child, got {len(kids)}"
+        assert "BATCH_MARKER" not in str(kids[0].get("prefill_messages"))
+        results = sorted(self.out["results"], key=lambda r: r["task_index"])
+        assert [r["task_index"] for r in results] == [0, 1]
+        assert results[0]["status"] == "error" and results[0]["error"].startswith("fork refused: ")
+        assert results[1]["status"] == "completed", results[1]
 
     def test_schema_batch_task_item_advertises_inherit_context(self):
         item_props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]

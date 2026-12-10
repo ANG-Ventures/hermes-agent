@@ -72,10 +72,10 @@ def test_operator_home_without_a_live_route_session_dead_letters_on_first_attemp
 
 def test_resolve_parent_on_operator_home_uses_the_route_chat_session(env, monkeypatch):  # noqa: F811
     monkeypatch.setattr(ah, "_db_parent", lambda _r, home: ("db-parent", home.session_key))
-    entry = {"home_sid": "operator:apollo", "mode": "summary",
+    entry = {"home_sid": "operator:apollo", "mode": "fork",
              "route": {"platform": "discord", "chat_id": CHAT, "session_id": "", "profile": None}}
     parent, mode = asyncio.run(ah.resolve_parent(env["runner"], entry, wait_s=0.0))
-    assert parent == ("db-parent", env["group"].session_key) and mode == "summary"
+    assert parent == ("db-parent", env["group"].session_key) and mode == ah.MODE_FRESH   # t_cbd87e59
 
 
 def test_run_entry_on_operator_home_runs_the_child_instead_of_failing_the_claim(env, monkeypatch):  # noqa: F811

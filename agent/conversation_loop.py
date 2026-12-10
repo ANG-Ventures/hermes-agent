@@ -39,7 +39,9 @@ from hermes_cli.observability.shared_metrics_efficiency import record_cache_brea
 from agent.turn_retry_state import TurnRetryState
 # Phase helpers of the turn loop, bound at import so a source-tree swap cannot load a
 # skewed phase mid-turn.
-from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call
+from agent.turn_api_call import (
+    handle_api_interrupt, nous_rate_limit_guard, perform_api_call, refusal_breaker_guard,
+)
 from agent.turn_api_error import handle_api_error
 from agent.turn_api_request import build_api_request
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, failed_turn_notice, site_copy
@@ -1491,6 +1493,7 @@ class _LoopState:
     # Routes a rebuilt-for-fallback restart already moved to this turn: a new route gets a
     # fresh ``restart_count`` allowance (t_5e3d611f), a repeat keeps counting.
     restart_routes: set = field(default_factory=set)
+    refusal_breaker_pass: bool = False  # let through at half-open: the rest of the turn goes up
     _outer_error_count: int = 0  # outer-loop exceptions this turn (#92450), see _MAX_OUTER_LOOP_ERRORS
     truncated_tool_call_retries: int = 0
     truncated_response_parts: List[tuple[str, bool]] = field(default_factory=list)
@@ -2227,6 +2230,7 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+    from agent import refusal_breaker as _refusal_breaker
     from agent import route_identity as _route
     while s.retry_count < s.max_retries:
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
@@ -2234,6 +2238,9 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             return _ng.result
         if _ng.action == "break":
             return None
+        _rb = _run_phase(refusal_breaker_guard, agent, s)
+        if _rb.action == "return":
+            return _rb.result
         # Route note: computed per rung against the route about to be tried; it rides this
         # request only and is committed (transcript, then Known) only when the rung succeeds.
         _route_call = _route.prepare_call(agent, s)
@@ -2244,6 +2251,10 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             if _run_phase(perform_api_call, agent, s).action == "break":
                 return None
             _rc = _run_phase(check_api_response, agent, s)
+            if _route.call_succeeded(s, _rc.action):  # a validated answer from this route only
+                _refusal_breaker.note_upstream_answer(
+                    getattr(agent, "session_id", None), getattr(agent, "provider", None),
+                    getattr(agent, "model", None))
             if _route_call is not None and _route.call_succeeded(s, _rc.action):
                 _route_call = _route.commit_call_safely(agent, s, _route_call)
             if _rc.action == "return":
@@ -2490,42 +2501,42 @@ def run_conversation(
     _open_steer = getattr(agent, "_open_steer", None)   # a new turn accepts steers (t_2b16f0e6)
     if callable(_open_steer):
         _open_steer()
-    # The turn tags this thread's log lines with its session; pooled threads then run background work
-    # (wake forks, outbox acks) that would log under it. Hand back the tag the thread had (t_ad30510c).
-    from hermes_logging import get_session_context
-    _prior_log_session = get_session_context()
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
-    with native_turn_images(user_message):
-        try:
-            result = _run_conversation_turn(
-                agent,
-                user_message,
-                system_message=system_message,
-                conversation_history=conversation_history,
-                task_id=task_id,
-                stream_callback=stream_callback,
-                persist_user_message=persist_user_message,
-                persist_user_timestamp=persist_user_timestamp,
-                persist_user_display_kind=persist_user_display_kind,
-                persist_user_display_metadata=persist_user_display_metadata,
-                persist_user_platform_id=persist_user_platform_id,
-                moa_config=moa_config,
-                turn_author=turn_author,
-                title_user_message=title_user_message,
-            )
-        finally:
-            # Exit paths that skip finalize_turn (which drains and closes) still close steering
-            # (t_2b16f0e6). No drain here: anything already buffered keeps main's behaviour.
-            _close_steer = getattr(agent, "_close_steer", None)
-            if callable(_close_steer):
-                _close_steer()
-            # t_634b4ddf: a fallback line held for same-cause collapse posts by
-            # turn end at the latest (chain exhausted, terminal error, interrupt).
-            from agent.fallback_cause import flush_banner
-            flush_banner(agent)
-            set_session_context(_prior_log_session)
-    result = export_current_turn_boundary(agent, result, user_message)
+    try:   # t_b83a6cf7: the export is the anchor's last reader; the anchor never outlives the turn, raised or not
+        with native_turn_images(user_message):
+            try:
+                result = _run_conversation_turn(
+                    agent,
+                    user_message,
+                    system_message=system_message,
+                    conversation_history=conversation_history,
+                    task_id=task_id,
+                    stream_callback=stream_callback,
+                    persist_user_message=persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                    persist_user_display_kind=persist_user_display_kind,
+                    persist_user_display_metadata=persist_user_display_metadata,
+                    persist_user_platform_id=persist_user_platform_id,
+                    moa_config=moa_config,
+                    turn_author=turn_author,
+                    title_user_message=title_user_message,
+                )
+            finally:
+                # t_e2e44436: every exit drops the turn's fork capture; a later fork takes main's path.
+                agent._fork_turn_prefix = None
+                # Exit paths that skip finalize_turn (which drains and closes) still close steering
+                # (t_2b16f0e6). No drain here: anything already buffered keeps main's behaviour.
+                _close_steer = getattr(agent, "_close_steer", None)
+                if callable(_close_steer):
+                    _close_steer()
+                # t_634b4ddf: a fallback line held for same-cause collapse posts by
+                # turn end at the latest (chain exhausted, terminal error, interrupt).
+                from agent.fallback_cause import flush_banner
+                flush_banner(agent)
+        result = export_current_turn_boundary(agent, result, user_message)
+    finally:
+        agent._turn_user_row = None
     _close_durable_failed_turn(agent, result)
     return result
 

@@ -14,7 +14,7 @@ tool: `tools/dev_probes/` has no `__init__.py`, so tool discovery never imports 
 | Step | Acceptance | What it does | Needs Apollo |
 |---|---|---|---|
 | 1 | AC-7, blocked_assess, INV-6 | Mints 3 cards on the scratch board (level `boomerang wake`, origin chat subscribed `notify+wake`, set by `edit --boomerang-wake`), forces `completed` / `blocked --kind needs_input` / (optional) a forced child failure through the kanban CLI, then reads the handled receipt (see *Handled receipt* below) for `boomerang handled <card> (<kind>): <summary>` (the gateway's handback line), the gateway log for `kanban notifier: boomerang-wake <card> disposition=auto`, for the needs_input card a `boomerang handled <card> (blocked_assess): ...` receipt and `disposition=auto row=blocked_assess` and its claim (state file or `.terminal.jsonl` archive under `BV2_WAKE_STATE`) terminal with an outcome in the gateway's `HANDLED_OUTCOMES` (a failed assessment logs the same row and receipt; since #104/#309 every `blocked` event is boomerang-woken to assess the block, `gateway/kanban_wake_disposition.py` row 1; the old INV-5 "needs_input must surface" no longer holds), and (fault) a `boomerang-wake superseded <card>: card moved to <status> before the wake ran` log line with NO `warning boomerang-wake failed <card>` line in the origin chat (INCOMPLETE when the fault-card claim closed handled instead: that row cannot pass since #425, see *Before the live run*). | no |
-| 2 | AC-8, INV-7 | Kill switches. Precondition: no `<root>/state/boomerang-wake.disabled` stop file and `fork_enabled: true` (or unset). Prints the one-line change, waits for the ack, re-reads config / the stop file, forces an event, asserts `boomerang.fork_ineligible reason=fork_enabled` (fork off) and no boomerang wake within one tick (stop file present). Then asks for the restore. | **yes: 3 changes** (`fork_enabled=false`, `boomerang_wake=disabled` = touch the stop file, `restore`) |
+| 2 | AC-8, INV-7 | Kill switch. Precondition: no `<root>/state/boomerang-wake.disabled` stop file. Prints the one-line change, waits for the ack, re-reads the stop file, forces an event, asserts no boomerang wake within one tick (stop file present). Then asks for the restore. (The `fork_enabled` switch was removed with the fold route, t_cbd87e59.) | **yes: 2 changes** (`boomerang_wake=disabled` = touch the stop file, `restore`) |
 | 3 | AC-9, INV-8 | Sends a canary request (positive control, below), forces one fork turn (or observes one with `--no-trigger`), waits for `boomerang.fork served_by=<seat>`, then scans the relay wire capture (relay-wire-forensics JSONL, `req.headers` / `req.headerOrder`) for any `x-hermes-*` header. Zero captured records is INCOMPLETE, never PASS. | no |
 | 4 | AC-11, 5.7 | Restart drill observer, two arms, one gateway restart each. **Redispatch arm** (retry unspent, t_870c1fba): forces an event, waits for the boomerang-wake dispatch, asks for the restart, then waits for a fresh boot line after the dispatch, the old boot's INFO `kanban boomerang-wake: <card> child interrupted by gateway shutdown; claim left open` line (the drain timed out with the child mid-call, t_abf5cae7; absent = INCOMPLETE; see *Step 4: making the drain interrupt the child* below) with ZERO `warning boomerang-wake failed <card>` lines, the INFO `kanban boomerang-wake: <card> redispatched after gateway restart (retry 1/1) delegation=<new>` line within the first-tick window, the `<key>#restartN` claim of delegation `<new>` terminal in `BV2_WAKE_STATE` with an outcome in the gateway's own `HANDLED_OUTCOMES` (imported from `gateway/kanban_boomerang_wake.py`; `surfaced` counts, `failed`/`lost`/none in the window FAIL; the evidence names the outcome), the handled receipt `boomerang handled <card> (<kind>): <summary>` or the chat's `[boomerang-wake] child surfaced <card> (...)` after the restart, and ZERO `warning boomerang-wake lost <card>` lines. **Fallback arm** (retry pre-spent: the harness writes `restart_spent[<card>]=1` (the restart retry; `retries` is untouched) into `BV2_WAKE_STATE` once the child is `running`): `lost reason=gateway restart, retry spent resurfaced delivered=True` in the log within the first tick, `warning boomerang-wake lost <card> (reason: gateway restart, retry spent)` in the origin chat, no redispatch, no late `boomerang handled <card>` line. It never restarts anything. | **yes: 2 gateway restarts** (`restart`, once per arm) |
 
@@ -92,14 +92,14 @@ When a step needs Apollo it prints:
 
 ```text
 >>> APOLLO ACTION (...):
-    config.yaml: delegation.boomerang.fork_enabled: true -> false
->>> then: echo fork_enabled=false >> $TMPDIR/bv2-smoke.ack
+    touch <root>/state/boomerang-wake.disabled
+>>> then: echo boomerang_wake=disabled >> $TMPDIR/bv2-smoke.ack
 ```
 
 Apollo makes the change (config via the normal config writer; restart via `safe-gateway-restart`
 with its single-use approval), then appends the token as a whole line to the ack file. The
 harness polls the file (default `$TMPDIR/bv2-smoke.ack`, override `BV2_ACK_FILE`,
-`--ack-timeout` default 1800 s). Tokens, in order: `fork_enabled=false`,
+`--ack-timeout` default 1800 s). Tokens, in order:
 `boomerang_wake=disabled`, `restore` (step 2), `restart` twice (step 4). Live, an ack counts only
 when it is a NEW line since the request, so arm 1's `restart` never answers arm 2.
 
