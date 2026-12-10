@@ -242,28 +242,24 @@ jobs:
           fi
           python scripts/lints/slots-vocabulary-lint.py "$@"
 
-      # t_4b8a830d (owner rule, Discord 1580410091767865436): a limit a PR adds carries its written reason where it is set.
-      # An ADDED line under gateway/ tools/ config_defaults.py that sets a max/limit/cap/concurren/slot/budget/ttl name
-      # to a number needs `# limit-reason: <why>`. Base on pull_request = the checked-out merge commit's FIRST PARENT
-      # (as lint-diff's "Determine base ref": parent 1 is the base tip GitHub merged into), never the event's
-      # base.sha, which can be behind the tip and would bill main's own rows to this PR. This job's checkout is depth 1,
-      # so the merge commit is re-fetched at depth 2 to read its parents; no merge commit = rc 2 (cannot scan).
-      # merge_group / push: no base, nothing graded, rc 0.
-      # Same lint bytes as hermes-home scripts/lints/limit-reason-lint.py (the source copy). Kill: state/limit-reason.off.
-      - name: Every limit a PR adds carries its reason
+      # t_4b8a830d (owner rule, Discord 1580410091767865436): REPORT-ONLY (main session ruling 2026-12-10 01:53), so
+      # this step can never red the job: the lint exits 0 on findings, and its only other exit (rc 2, it cannot read
+      # the base) and a failed fetch become a ::warning::. It names each line the PR ADDS under gateway/ tools/
+      # config_defaults.py that sets a max/limit/cap/concurren/slot/budget/ttl name to a number with no
+      # `# limit-reason: <why>`, in the log and the job summary. Base on pull_request = the checked-out merge commit's
+      # FIRST PARENT (as "Determine base ref": parent 1 is the base tip GitHub merged into); merge_group / push: no
+      # base, nothing read. Its tests (tests/scripts/test_limit_reason_lint.py) run in the normal test matrix.
+      # Same lint bytes as hermes-home scripts/lints/limit-reason-lint.py (the source copy).
+      - name: Name each limit a PR adds with no written reason (report only)
         env:
           EVENT_NAME: ${{ inputs.event_name }}
         run: |
-          python -m unittest tests/scripts/test_limit_reason_lint.py
           set --
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)"
-            if ! git rev-parse -q --verify 'HEAD^2' >/dev/null; then
-              echo "limit-reason: cannot scan: HEAD is not the PR merge commit" >&2; exit 2
-            fi
-            set -- --base "$(git rev-parse 'HEAD^1')"
+            git fetch -q --no-tags --depth=2 origin "$(git rev-parse HEAD)" || true
+            if git rev-parse -q --verify 'HEAD^2' >/dev/null; then set -- --base "$(git rev-parse 'HEAD^1')"; fi
           fi
-          GITHUB_EVENT_NAME=push python scripts/lints/limit-reason-lint.py "$@"
+          python scripts/lints/limit-reason-lint.py "$@" || echo "::warning::limit-reason: the report-only lint could not run (rc $?); nothing read"
 
       # PRD-portability AC5 (t_c0586226): the mem0 store is reached by name (mem0.json host / https://mem0.ace),
       # never a loopback/LAN literal; a host move leaves a literal client writing to the retired box.
