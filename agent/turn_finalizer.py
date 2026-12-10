@@ -1104,6 +1104,7 @@ def emit_session_end(
                 model_slot=served_slot(agent),
                 # fork | none for a delegated subagent (t_8e5ac5a5, t_cbd87e59); None otherwise.
                 inherit_route=getattr(agent, "_inherit_route", None),
+                inherit_route_requested=getattr(agent, "_inherit_route_requested", None),
                 platform=getattr(agent, "platform", None) or "",
                 provider=getattr(agent, "provider", None) or "",
                 chat_id=getattr(agent, "_chat_id", None) or "",

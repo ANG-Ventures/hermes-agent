@@ -134,6 +134,8 @@ class TurnRecord:
     # request prefix) or ``none`` (a fresh child on its brief; t_cbd87e59 deleted the history fold).
     # None for a turn that is not a delegated child.
     inherit_route: Optional[str] = None
+    # The route the child ASKED for (t_81c46ea5): ``fork`` | ``none``; None when not a delegated child.
+    inherit_route_requested: Optional[str] = None
     # Not persisted on the main row — written to the side table:
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)  # {name,args_preview,result_preview}
 

@@ -485,10 +485,11 @@ def _emit_api_call_record(
             agent._blackbox_prefix_reset = None
         from plugins.blackbox import record_api_call
 
+        ts = time.time()
         record_api_call(
             turn_id=turn_id,
             seq=seq,
-            ts=time.time(),
+            ts=ts,
             provider=provider,
             model=model,
             usage=usage,
@@ -506,6 +507,11 @@ def _emit_api_call_record(
             prefix_reset=str(prefix_reset) if prefix_reset else None,
             prefix_compare_across_turns=not is_review_fork,
         )
+        with contextlib.suppress(Exception):   # the fork first-call floor (t_81c46ea5); log-only
+            from agent.usage_pricing import CanonicalUsage, normalize_usage
+            from plugins.blackbox.fork_floor import observe_call
+            observe_call(agent, ts=ts, seat=sub_key, model=model, usage=usage if isinstance(usage, CanonicalUsage)
+                         else normalize_usage(usage, provider=provider, api_mode=route["api_mode"]))
         return seq
     except Exception:
         _note_api_call_recording_failure(agent)

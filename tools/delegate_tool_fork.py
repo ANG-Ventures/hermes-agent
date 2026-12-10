@@ -298,6 +298,8 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     # ... -> build_prompt_cache_plan), the same chain the parent's request took (P0.3).
     child._fork_history = copy.deepcopy(fork_prefix_messages(_parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
+    # The parent's last call (blackbox fork_floor): what the child's first call should read from cache.
+    child._fork_parent_last_call = dict(getattr(parent, "_blackbox_last_call", None) or {})
     child._fork_turn_in_flight = getattr(parent, "_fork_turn_in_flight", False) is True
     child._inherit_mode = "fork"
     return undo
