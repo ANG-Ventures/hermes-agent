@@ -1809,12 +1809,13 @@ class Mem0MemoryProvider(MemoryProvider):
         return inside + extra + outside
 
     def _temporal_deep_leg(self, client, query: str, deep_k: int):
-        """The un-reranked deep fetch, sent unlogged; [] when the store would log it."""
+        """The un-reranked deep fetch, sent unlogged and forgotten-filtered; [] when the store would log it."""
         if not client.recall_log_suppressible():
             return []
-        return client.search(query=query, filters=self._read_filters(), rerank=False,
-                             keyword_search=self._keyword_search, top_k=deep_k,
-                             no_recall_log=True)
+        return self._drop_forgotten(self._unwrap_results(client.search(
+            query=query, filters=self._read_filters(), rerank=False,
+            keyword_search=self._keyword_search, top_k=deep_k,
+            no_recall_log=True)))
 
     def _temporal_pool(self) -> ThreadPoolExecutor:
         with self._client_lock:
@@ -2493,8 +2494,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._record_success()
                 if deep is not None:
                     try:
-                        pool = self._drop_forgotten(self._unwrap_results(
-                            deep.result(timeout=_TEMPORAL_DEEP_GRACE_S)))
+                        pool = deep.result(timeout=_TEMPORAL_DEEP_GRACE_S)
                     except Exception as e:  # late or failed: the reranked list stands alone
                         logger.debug("Mem0 temporal deep fetch dropped (%s)", type(e).__name__)
                         pool = []
