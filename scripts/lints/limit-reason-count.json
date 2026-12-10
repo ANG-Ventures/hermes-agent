@@ -1,0 +1,10 @@
+{
+  "_doc": "scripts/lints/limit-reason-lint.py (t_4b8a830d, owner rule: every limit of ours has a written reason or is removed; the same bytes as hermes-home scripts/lints/limit-reason-lint.py, which is the source copy). count = limit rows under scope with no `limit-reason:` marker, upstream NousResearch rows included (orchestrator ruling b: no blame logic). Lower it whenever a row gets its reason or is deleted. Raising it (a parity merge that brings upstream rows) needs a new count_reason sentence in the same PR.",
+  "scope": [
+    "gateway",
+    "tools",
+    "hermes_cli/config_defaults.py"
+  ],
+  "count": 865,
+  "count_reason": "the starting count: every limit row on main at the lint's first PR (2026-12-09), ours and upstream, has no marker yet (orchestrator ruling d)"
+}
