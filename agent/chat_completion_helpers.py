@@ -2283,7 +2283,7 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
     # reset-weighted router can pin this conversation to one sub for the prompt
     # cache. Merges into any existing extra_headers (e.g. anthropic-beta).
     _aff = _pool_affinity_headers(agent)
-    _aff.update(consume_first_request_headers(agent))  # fork seat pin, first request only
+    _aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call
     if _aff:
         _eh = dict(anthropic_kwargs.get("extra_headers") or {})
         _eh.update(_aff)
@@ -2445,6 +2445,7 @@ def _merge_pool_affinity_headers(agent, api_kwargs):
     provider-gated to the a-family pool names, so it is a no-op for every other
     chat_completions route; already-set headers win."""
     aff = _pool_affinity_headers(agent)
+    aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call (t_855481e7)
     if aff and isinstance(api_kwargs, dict):
         api_kwargs["extra_headers"] = {**aff, **dict(api_kwargs.get("extra_headers") or {})}
     return api_kwargs
@@ -3901,6 +3902,9 @@ def try_activate_fallback(
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _provider_reset_delay, switch_deferred_by_reset,
     )
+    # t_855481e7: a fork child whose first call is unserved never falls over with the fork prefix.
+    from tools.delegate_tool_fork import raise_if_fork_unserved
+    raise_if_fork_unserved(agent, reason)
 
     _resuming = getattr(agent, "_sticky_resume_in_progress", False) is True
     if not _resuming:

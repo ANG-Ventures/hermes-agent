@@ -171,8 +171,9 @@ def _should_pin_first_request(parent, mode) -> bool:
 def _arm_first_request_pin(child, parent, mode) -> None:
     """Stage ``x-hermes-pin-sub: <parent seat>`` for the child's FIRST request only.
 
-    The request builder pops it (``consume_first_request_headers``), so later
-    turns are unpinned; a fresh child is never armed (INV-3). P2 calls this from
+    Every attempt of that call carries it (``consume_first_request_headers``) until the turn loop accepts
+    a response (``note_first_request_served``, t_855481e7), so later turns are unpinned; a fresh child is
+    never armed (INV-3). P2 calls this from
     ``_build_child_agent`` once ``inherit_mode`` exists.
     """
     if not _should_pin_first_request(parent, mode):
@@ -2217,7 +2218,8 @@ def _build_child_agent(
                               else "same_request_params:" + ",".join(_diff), parent_agent,
                               delegation_id=delegation_id, task_index=task_index)
         _arm_first_request_pin(child, parent_agent, "fork")
-        # Marks a fork child whose first request carries the seat pin (raise_if_fork_pin_refused).
+        # A built fork child: its first request carries the seat pin when one is known, and until that call is
+        # served it never falls back (raise_if_fork_pin_refused, raise_if_fork_unserved; t_855481e7).
         child._fork_pin_armed = True
         child._context_inherited = "fork"
         child._boomerang_fork_log_pending = True   # one `boomerang.fork served_by=…` line
@@ -2840,8 +2842,17 @@ def _run_single_child(
         except Exception as _timeout_exc:
             from tools.delegate_tool_fork import ForkPinRefused, log_ineligible
             if isinstance(_timeout_exc, ForkPinRefused):
-                log_ineligible("pin_refused", parent_agent, task_index=task_index,
+                log_ineligible(_timeout_exc.reason, parent_agent, task_index=task_index,
                                delegation_id=getattr(child, "_delegation_id", None))
+                # A live wake parent gets main's refused-fork outcome: counted, the wake delivered as a notice.
+                from tools.delegate_tool_fork import (LiveParentForkRefused, is_live_wake_parent,
+                                                      refuse_live_parent_fork)
+                if is_live_wake_parent(parent_agent):
+                    try:
+                        refuse_live_parent_fork(parent_agent, _timeout_exc.reason, task_index=task_index,
+                                                delegation_id=getattr(child, "_delegation_id", None))
+                    except LiveParentForkRefused:
+                        pass
                 # Fail through normal teardown: replacing this child here would leave
                 # the dispatcher's stop closures and child list owning the old agent.
             # Timed out ≠ dead. A child still working (it made API calls or

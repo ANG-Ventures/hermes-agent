@@ -68,21 +68,53 @@ class ForkRefused(ValueError):
         self.reason = reason
 
 
+_PIN_CAUSES = {"quota_model": "the parent's seat is out of quota for this model",
+               "quota_seat": "the parent's seat is out of quota"}
+
+
 class ForkPinRefused(RuntimeError):
-    """The first fork request was refused before any upstream work was accepted."""
+    """The fork's first call could not be served on the parent's seat; no other seat or model gets
+    the fork prefix (t_855481e7). ``reason`` is ``pin_refused:<cause>`` for the fork_ineligible line."""
+
+    def __init__(self, cause: str, *, unserved: bool = False):
+        why = _PIN_CAUSES.get(cause, cause)
+        what = ("the fork's first call failed on the parent's lane and a fork never falls back to another model"
+                if unserved else REFUSAL_REASONS["pin_refused"])
+        super().__init__(f"fork refused: {what} ({why}); {_REPLACEMENT}")
+        self.reason = f"pin_refused:{cause}"
 
 
 def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
-    """Only a relay's explicit 503 refusal ends a fork child as ``pin_refused`` (no rebuild)."""
+    """A 503 the relay states as a refusal of the pinned seat (``x-pool-pin-refused``, error class
+    ``quota_seat``/``quota_model``, or ``pinned sub unavailable:`` text) ends the fork, no fallback."""
+    if isinstance(error, ForkPinRefused):
+        raise error  # a refusal raised inside the call path (an invalid 200's fallback step) is not retried
     if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_pin_armed", False)
-            or not getattr(agent, "_fork_pin_sent", False)):
+            or not getattr(agent, "_fork_pin_sent", False)):   # sent = this attempt carried the first-call pin
         return
     from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS
-    if getattr(agent, "provider", None) not in _POOL_AFFINITY_PROVIDERS:
+    if getattr(agent, "provider", None) not in _POOL_AFFINITY_PROVIDERS or getattr(error, "status_code", None) != 503:
         return
+    from agent.error_classifier import pin_refusal_reason
+    from agent.fallback_events import relay_error_class
     headers = getattr(getattr(error, "response", None), "headers", {}) or {}
-    if getattr(error, "status_code", None) == 503 and headers.get("x-pool-pin-refused"):
-        raise ForkPinRefused(refusal_line("pin_refused"))
+    stated = relay_error_class(error)[0]
+    cause = headers.get("x-pool-pin-refused") or (stated if stated in _PIN_CAUSES else None)
+    if cause is None:
+        cause = pin_refusal_reason(getattr(error, "body", None))
+        cause = pin_refusal_reason(str(error)) if cause is None else cause
+    if cause is not None:
+        raise ForkPinRefused(cause or "pinned")
+
+
+def raise_if_fork_unserved(agent: Any, reason: Any = None) -> None:
+    """Called before any fallback step: a fork child whose first call is unserved never sends its prefix to
+    another model, whatever the parent's lane (one path for a pooled Claude seat, a GPT seat, any lane).
+    With no fallback left the step is a no-op today, so the same retries run on and nothing changes."""
+    has_chain = getattr(agent, "_has_pending_fallback", None)
+    if (getattr(agent, "_inherit_mode", None) == "fork" and getattr(agent, "_fork_pin_armed", False) is True
+            and not getattr(agent, "_fork_first_served", False) and (not callable(has_chain) or has_chain())):
+        raise ForkPinRefused(str(getattr(reason, "value", reason) or "retries_spent"), unserved=True)
 
 
 def normalize_inherit_mode(value: Any) -> Optional[str]:
