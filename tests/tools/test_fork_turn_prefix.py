@@ -26,6 +26,7 @@ from gateway import kanban_boomerang_wake as ah
 from run_agent import AIAgent
 from tools import delegate_tool_fork as fork
 from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+from tests.tools import test_delegate_tool_fork_mode as _fork_mode
 from tests.tools.test_delegate_tool_fork_mode import (
     _SEAT, _anthropic_response, _build, _child_first_request, _patches, _wire_agent,
 )
@@ -101,7 +102,8 @@ def _parent(tmp_path, case, db=True):
     return parent
 
 
-def _drive(parent, history, seq, *, user=_GOAL_TEXT, on_tool=None, compact_after_round=None):
+def _drive(parent, history, seq, *, user=_GOAL_TEXT, on_tool=None, compact_after_round=None,
+           tool_result="no such file"):
     """Run one parent turn. ``seq`` is the list of provider responses (callables). At every tool round a
     delegate fork child and a busy-wake view are cut from the live parent. Returns a record."""
     rec = {"sent": [], "rounds": [], "captures": [], "first_capture_hashes": None, "hash_checks": []}
@@ -147,7 +149,7 @@ def _drive(parent, history, seq, *, user=_GOAL_TEXT, on_tool=None, compact_after
         rec["rounds"].append(snap)
         if on_tool:
             on_tool(parent, rnd)
-        return "no such file"
+        return tool_result
 
     cc = parent.context_compressor
     real_should = cc.should_compress
@@ -649,3 +651,158 @@ def test_parent_sent_stored_and_published_rows_are_mains(tmp_path, case, shutdow
     assert with_capture["stored"] == without["stored"]
     assert with_capture["published"] == without["published"]
     assert len(with_capture["stored"]) >= 4
+
+
+
+# ── last round (main ruling C item 3): Prism 6ed414290700 after hermes-agent#848 (turn row by identity) ─────
+
+
+_PROMPT = "Check status"
+_DELIVERY = {"role": "user", "content": "[Delegation deleg_ab12cd34 completed]\nrow-4 result: green.",
+             "display_kind": "async_delegation_complete", "display_metadata": {"delegation_id": "deleg_ab12cd34"}}
+_REPEAT = {
+    # Prism's own case: the delivery row absorbs the new prompt, and an OLDER row has the prompt's exact text.
+    "case_a": [{"role": "user", "content": _PROMPT}, {"role": "assistant", "content": "All green"}, dict(_DELIVERY)],
+    # the general form: one more finished exchange in front, so the older same-text row is not at index 0.
+    "case_b": [{"role": "user", "content": "The Kestrel canary is at 12 percent."},
+               {"role": "assistant", "content": "Noted."},
+               {"role": "user", "content": _PROMPT}, {"role": "assistant", "content": "All green"}, dict(_DELIVERY)],
+}
+
+
+def _mains_child(record):
+    """``on_tool`` hook: in the same tool round, also cut a fork on main's path (no capture: ``_parent_history``
+    reads the published list, the code main runs). A refusal is recorded as its message."""
+    def on_tool(p, rnd):
+        saved = getattr(p, "_fork_turn_prefix", None)
+        p._fork_turn_prefix = None
+        try:
+            record.append(_fork_mode._build(p))   # the module's own, never a test's patch of ``_build``
+        except fork.ForkRefused as exc:
+            record.append(str(exc))
+        finally:
+            p._fork_turn_prefix = saved
+    return on_tool
+
+
+def _repeat_round_1(tmp_path, case):
+    parent = _parent(tmp_path, f"repeat_{case}")
+    mains = []
+    rec = _drive(parent, _REPEAT[case], [lambda: _tool_use(1), lambda: _anthropic_response("done")], user=_PROMPT,
+                 on_tool=_mains_child(mains))
+    return parent, rec, mains
+
+
+def _rows(prefix):
+    return [(m["role"], m["content"] if isinstance(m["content"], str) else m["content"][0]["text"]) for m in prefix]
+
+
+def test_repeated_prompt_after_a_delivery_merge_case_a_fork_is_built(tmp_path):
+    """Prism 6ed414290700 case A, the capture of run 106506 (attachment 34232). At c199bbed722e the index
+    anchored the older "Check status" row (0): capture 0 rows, fork REFUSED (turn_complete). With #848 the
+    index is the merge survivor (2): the fork is BUILT from the finished turn, the rows main forks.
+    revert-fails: yes -- at c199bbed722e (this branch before main was merged) the round is refused."""
+    parent, rec, mains = _repeat_round_1(tmp_path, "case_a")
+    try:
+        assert len(rec["rounds"]) == 1, "the fork was refused"
+        rnd = rec["rounds"][0]
+        assert rnd["capture_is_list"] and rnd["child_mode"] == "fork"
+        assert [len(c) for c in rec["captures"] if isinstance(c, list)][:1] == [2]
+        prefix, _ = _child_prefix(rnd["child"])
+        assert _rows(prefix) == [("user", _PROMPT), ("assistant", "All green")]
+        assert _bytes_equal_to_parent_request(prefix, rec["sent"][0])[0]
+        assert not isinstance(mains[0], str)
+        assert prefix == _child_prefix(mains[0])[0]          # main's fork, byte for byte
+    finally:
+        for c in mains:
+            if not isinstance(c, str):
+                c.close()
+        _close(rec, parent)
+
+
+def test_repeated_prompt_after_a_delivery_merge_case_b_fork_equals_mains(tmp_path):
+    """Prism 6ed414290700 case B. At c199bbed722e the index was the older copy (2): the fork held 2 rows
+    and silently lacked the finished turn "Check status"/"All green". With #848 (index 4) the child's prefix
+    EQUALS main's 4-row fork. revert-fails: yes -- at c199bbed722e the prefix is the 2 Kestrel rows."""
+    parent, rec, mains = _repeat_round_1(tmp_path, "case_b")
+    try:
+        assert len(rec["rounds"]) == 1
+        rnd = rec["rounds"][0]
+        assert rnd["capture_is_list"] and rnd["child_mode"] == "fork"
+        prefix, _ = _child_prefix(rnd["child"])
+        assert _rows(prefix) == [("user", "The Kestrel canary is at 12 percent."), ("assistant", "Noted."),
+                                 ("user", _PROMPT), ("assistant", "All green")]
+        assert not isinstance(mains[0], str)
+        assert prefix == _child_prefix(mains[0])[0]          # main's 4-row fork, byte for byte
+        assert _bytes_equal_to_parent_request(prefix, rec["sent"][0])[0]
+    finally:
+        for c in mains:
+            if not isinstance(c, str):
+                c.close()
+        _close(rec, parent)
+
+
+@pytest.mark.parametrize("arm", ["new_text", "repeated_text"])
+@pytest.mark.parametrize("protect_first_n", [1, 3])
+def test_first_compaction_split_without_the_original_prompt_forks_as_main(tmp_path, arm, protect_first_n):
+    """#848's named limit as it meets a fork (t_b83a6cf7 comment 591472): the NATIVE compressor, its FIRST
+    compaction, splits the oversized active turn; the original prompt row is removed and only a standalone
+    restatement (replay header, appended after the retained tool pair) carries the turn. Compaction runs
+    after tool round 10; forks are cut in rounds 10, 11 and 12. In every round the fork takes exactly what
+    main's path takes from the same parent: the same prefix bytes, or the same refusal.
+    Measured (head and main 39415164cb): protect_first_n=3 -> 4 rows before, 2 rows ([older user, older
+    answer]) after; protect_first_n=1 -> 2 rows before, REFUSED (turn_complete) after, on both paths: the
+    repair folds the summary row into the retained tool-call row, so no finished assistant row is left."""
+    from agent.context_compressor import _INFLIGHT_TASK_REPLAY_HEADER
+
+    first = (_PROMPT if arm == "repeated_text" else "Earlier question",
+             "All green" if arm == "repeated_text" else "Earlier answer")
+    hist = [{"role": "user", "content": first[0]}, {"role": "assistant", "content": first[1]}]
+    if protect_first_n == 3:   # the protected head ends on a user row: the restatement is a standalone row
+        hist += [{"role": "user", "content": "Second question"}, {"role": "assistant", "content": "Second answer"}]
+    parent = _parent(tmp_path, f"split_{arm}_{protect_first_n}")
+    parent.compression_in_place = True
+    cc = parent.context_compressor
+    cc.protect_first_n, cc.protect_last_n = protect_first_n, 2
+    real_compress = cc.compress
+
+    def compress(*a, **k):
+        cc.tail_token_budget = 500   # small enough to split the active turn (the threshold auto-lower resets it)
+        return real_compress(*a, **k)
+
+    mains = []
+
+    def build_or_refusal(p):
+        try:
+            return _fork_mode._build(p)
+        except fork.ForkRefused as exc:
+            return SimpleNamespace(_inherit_mode=str(exc), close=lambda: None)
+
+    seq = [(lambda i=i: _tool_use(i)) for i in range(1, 13)] + [lambda: _anthropic_response("done")]
+    with patch.object(cc, "compress", compress), patch(f"{__name__}._build", build_or_refusal):
+        rec = _drive(parent, hist, seq, user=_PROMPT, compact_after_round=10, on_tool=_mains_child(mains),
+                     tool_result="tool output " * 1500)
+    try:
+        assert rec.get("compacted") and len(rec["rounds"]) == 12 and len(mains) == 12
+        after = rec["rounds"][10]["published"]
+        assert [m["content"] for m in after if m["role"] == "user"].count(_PROMPT) == int(arm == "repeated_text")
+        restated = [i for i, m in enumerate(after) if m["role"] == "user"
+                    and _INFLIGHT_TASK_REPLAY_HEADER in str(m["content"])]
+        assert len(restated) == 1 and after[restated[0] - 1]["role"] == "tool"   # standalone, after the tool pair
+        shapes = []
+        for rnd, main in zip(rec["rounds"][9:], mains[9:]):
+            mine = rnd["child"]
+            if isinstance(main, str) or mine._inherit_mode != "fork":
+                assert isinstance(main, str) and mine._inherit_mode == main, rnd["round"]   # the same refusal
+                shapes.append("refused")
+                continue
+            prefix = _child_prefix(mine)[0]
+            assert prefix == _child_prefix(main)[0], rnd["round"]
+            shapes.append(len(prefix))
+        expected = {3: [4, 2, 2], 1: [2, "refused", "refused"]}[protect_first_n]
+        assert shapes == expected
+    finally:
+        for c in mains:
+            if not isinstance(c, str):
+                c.close()
+        _close(rec, parent)
