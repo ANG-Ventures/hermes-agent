@@ -2776,6 +2776,14 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None) -> boo
 _SUPERSEDE_REASONS = frozenset({"state moved", "write refused: state moved"})
 # t_f53b9671: the live parent's fork was refused (LiveParentForkRefused) and no child ran.
 _NO_FORK = "no_fork"
+#: t_7ad272f2: a pre_tool_call hook refused the wake child's start; no child ran, the claim ends terminal.
+HOOK_REFUSED = "hook_refused"
+
+
+class WakeHookRefused(Exception):
+    def __init__(self, line: str):
+        super().__init__(line)
+        self.line = line
 
 
 def _card_status(entry: dict) -> str:
@@ -2819,7 +2827,7 @@ async def _complete_wakes_home(runner: Any, entry: dict) -> bool:
 
 async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState,
                 text: Optional[str] = None, *, fork_died: bool = False, tried: Optional[str] = None,
-                no_fork: bool = False) -> None:
+                no_fork: bool = False, outcome: Optional[str] = None) -> None:
     """Commit the original wake obligation before any best-effort delivery. A freshness refusal
     (the card moved under the claim) is a supersede, not a fault (t_ce8bd439): the handback keeps
     only the re-delivered wake, the origin chat gets no line, and one #logs line records it.
@@ -2827,12 +2835,16 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     ``fork_died``: the child died (context_length_exceeded, crash) before a verdict, so the wake it
     replaced was never handled; its ORIGINAL wake skips the "owner comment newer than handback"
     rule at delivery (t_525de3f0). Every other stale rule still applies."""
+    # t_7ad272f2 (F132 P4.1): a hook-refused wake is delivered like a refused fork's original wake (fork_died on the row).
+    refused = outcome == HOOK_REFUSED
     if entry.get("row") == "blocked_assess":
         result = {"summary": reason, "action": "surface", "detail": reason}
+        handback = handback_row(entry, result, turn_text=text or finding_text(entry, result, "owner assessment required"))
+        if refused:
+            handback[1]["fork_died"] = True
         await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
-                                outcome="failed", reason=reason, resurfaced=True, resurface_delivered=False,
-                                handback=handback_row(entry, result,
-                                    turn_text=text or finding_text(entry, result, "owner assessment required")))
+                                outcome=outcome or "failed", reason=reason, resurfaced=True, resurface_delivered=False,
+                                handback=handback)
         try:
             await asyncio.to_thread(record_surface, entry, reason)
         except Exception as exc:
@@ -2849,7 +2861,7 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
         text = f"{MARKER} {entry['wake_model_fallback']}; {reason}\n---\n{entry.get('wake_text') or ''}"
     handback = handback_row(entry, {"summary": reason, **({"action": SUPERSEDED_READ} if read else {})},
                             turn_text=text if text is not None else str(entry.get("wake_text") or ""))
-    if fork_died and no_text:
+    if (fork_died and no_text) or refused:
         handback[1]["fork_died"] = True
     status = await asyncio.to_thread(_card_status, entry) if superseded else ""
     # Quiet only when the re-delivered wake has somewhere to land. With no live home the turn part
@@ -2870,7 +2882,7 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     else:
         handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
-                            outcome="superseded" if superseded else "stopped" if stopped else "failed",
+                            outcome="superseded" if superseded else "stopped" if stopped else outcome or "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,
                             **({"tried_action": tried} if tried else {}))
     await deliver_handbacks(runner, state, delegation_id=entry["delegation_id"])
@@ -3083,7 +3095,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
 
     try:
         status, final = _run_child_once(parent, goal, mode, route)
-    except LiveParentForkRefused:
+    except (LiveParentForkRefused, WakeHookRefused):
         raise   # no child at all: never a rerun or a fold; _run_entry_scoped re-delivers the original wake via _fail
     except Exception as exc:
         status, final = "error", f"{type(exc).__name__}: {exc}"
@@ -3127,10 +3139,18 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     # child of that session: the 12-06 21:42:55 /stop killed four, 0.2-3 s later.
     from tools.delegate_tool_fork import FORK_REFUSAL, LiveParentForkRefused
 
+    fresh = {"context": FRESH_BRIEF} if mode != "fork" else {}
+    # t_7ad272f2: the start is seen by every pre_tool_call hook, once, through invoke_tool's own hook pass.
+    # A hook's MODIFIED args are ignored here: the gateway wrote this brief, and the call below is unchanged.
+    from agent.agent_runtime_helpers import _pre_tool_block_message
+
+    seen = {"goal": goal, **(fresh or {"inherit_context": True, "inherit_mode": "fork"})}
+    block, _ = _pre_tool_block_message(parent, "delegate_task", seen, "", f"boomerang-wake-{secrets.token_hex(6)}", [])
+    if block is not None:
+        raise WakeHookRefused(str(block))
     token = DETACHED_FROM_PARENT_TURN.set(parent)
     refusal: list = []
     refusal_token = FORK_REFUSAL.set(refusal)
-    fresh = {"context": FRESH_BRIEF} if mode != "fork" else {}
     try:
         raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode))
     finally:
@@ -3450,6 +3470,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         status, final = "interrupted", str(exc)   # _gateway_stopping holds: the claim is left open below
     except LiveParentForkRefused as exc:
         status, final = _NO_FORK, exc.reason   # t_f53b9671: no child; the original wake goes to the parent
+    except WakeHookRefused as exc:
+        status, final = HOOK_REFUSED, exc.line   # no child, no override rerun: one plain notice below
     except Exception as exc:
         status, final = "failed", f"dispatch failed: {exc}"
     live = await asyncio.to_thread(state.get_claim, key) or entry
@@ -3479,6 +3501,11 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             reason = _refused_reason(live, await asyncio.to_thread(_card_status, live))
         elif status == _NO_FORK:
             reason = f"no fork ({_first_line(final, 80)}); the original wake went to the parent"
+        elif status == HOOK_REFUSED:
+            reason = f"hook refused the wake child: {_first_line(final, 200)}"
+            await _fail(runner, live, reason, state, outcome=HOOK_REFUSED, no_fork=True,
+                        text=f"{MARKER} {reason}; no child ran\n---\n{live.get('wake_text') or ''}")
+            return
         else:
             reason = "stopped by /stop" if status == "stopped" else f"child {status}: {_first_line(final, 200)}"
         await _fail(runner, live, reason, state, fork_died=status != "stopped", no_fork=status == _NO_FORK)
