@@ -184,6 +184,26 @@ def test_identical_resend_does_not_count_twice(agent):
     assert (c3, c4, c5) == (1, 1, 0)
 
 
+
+def test_identical_resend_with_per_turn_wire_prefix_does_not_count_twice(agent):
+    # Prism c28760041849: the gateway prefixes each Discord turn with a fresh message id (and
+    # optionally a send timestamp) but passes the clean text as persist_user_message. The resend
+    # identity is the clean text, so two refusals of one message never arm.
+    _setup(agent)
+    with _cfg():
+        for mid in ("101", "102"):
+            agent.client.chat.completions.create.reset_mock()
+            agent.client.chat.completions.create.side_effect = [_refusal()]
+            with (
+                patch.object(agent, "_persist_session"),
+                patch.object(agent, "_save_trajectory"),
+                patch.object(agent, "_cleanup_task_resources"),
+            ):
+                agent.run_conversation(f"[Discord message id {mid}]\n\none", conversation_history=list(HISTORY),
+                                       persist_user_message="one")
+        _, c3 = _turn(agent, "unrelated", HISTORY, [_mock_response(content="ok", finish_reason="stop")])
+    assert c3 == 1
+
 def _arm(agent, now):
     _turn(agent, "one", HISTORY, [_refusal()])
     _turn(agent, "two", HISTORY, [_refusal()])

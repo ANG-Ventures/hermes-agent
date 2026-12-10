@@ -104,14 +104,21 @@ def _starts_with(entry: _Entry, history: Sequence[Any]) -> bool:
 
 def record_refusal(
     session_id: Any, provider: Any, model: Any, history: Optional[Sequence[Any]],
-    messages: Optional[Sequence[Any]] = None,
+    messages: Optional[Sequence[Any]] = None, user_text: Any = None,
 ) -> None:
-    """Count a ``safeguard_refusal`` for this key (``messages``: the request that was refused)."""
+    """Count a ``safeguard_refusal`` for this key (``messages``: the request that was refused).
+
+    ``user_text``: the clean submitted message (the gateway's persist override). When given it is
+    the resend identity, so per-turn wire prefixes (Discord message id, send timestamp) do not make
+    an identical resend look like a different message."""
     key = _key(session_id, provider, model)
     history = list(history or [])
     if key is None or not history or not enabled():
         return
-    msg = _current_user_message(messages, len(history))
+    if user_text is not None:
+        msg = _digest([{"role": "user", "content": user_text}], 1)
+    else:
+        msg = _current_user_message(messages, len(history))
     now = _clock()
     with _lock:
         prev = _entries.get(key)
