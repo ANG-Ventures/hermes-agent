@@ -51,8 +51,7 @@ def _parent(provider, *, idle_s=60.0):
     parent._cached_system_prompt = "SYS"
     parent._session_messages = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
     rh.note_main_turn_served_by(parent, provider, None)   # the real recorder: no seat header on these lanes
-    parent.last_served_at -= idle_s
-    parent.last_served_on = (provider, parent.last_served_at)
+    parent.last_served_on = (provider, parent.last_served_on[1] - idle_s)
     return parent
 
 
@@ -105,7 +104,7 @@ def test_warm_window_is_the_proxy_affinity_ttl(provider, idle_s, ok):
 @pytest.mark.parametrize("provider", sorted(_LANES))
 def test_openai_seat_parent_never_served_is_cold(provider):
     parent = _parent(provider)
-    parent.last_served_at = parent.last_served_on = None
+    parent.last_served_on = None
     assert fork.fork_eligible(parent, _rt(provider), {}) == (False, "warm")
 
 
@@ -268,6 +267,26 @@ def test_claude_fork_child_is_not_bound_to_the_parent_session_id():
         assert child._fallback_chain == parent._fallback_chain
     finally:
         child.close()
+        parent.close()
+
+
+@pytest.mark.parametrize("provider", sorted(_LANES))
+def test_openai_seat_serve_does_not_warm_a_claude_seat(provider):
+    """Prism c936227da938: a serve on an OpenAI-seat lane writes nothing a Claude lane's fork decision
+    reads. A Claude parent with an old serve time, served on cpa/openai-codex and back on its Claude lane
+    before any Claude serve, is refused warm, as on main."""
+    parent = _claude_parent()
+    try:
+        claude_provider, claude_url = parent.provider, parent.base_url
+        rt = {"provider": claude_provider, "base_url": claude_url, "api_mode": parent.api_mode, "model": parent.model}
+        parent.last_served_at = time.time() - 2 * 3600
+        assert fork.fork_eligible(parent, rt, {}) == (False, "warm")
+        parent.provider, parent.base_url = provider, _LANES[provider][0]
+        rh.note_main_turn_served_by(parent, provider, None)
+        assert parent.last_served_on[0] == provider
+        parent.provider, parent.base_url = claude_provider, claude_url
+        assert fork.fork_eligible(parent, rt, {}) == (False, "warm")
+    finally:
         parent.close()
 
 

@@ -723,8 +723,8 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
     if provider in OPENAI_SEAT_PROVIDERS and provider == _provider_of(agent):
         import time   # no seat header on these lanes: the serve time alone feeds fork_eligible's warm (t_99d7ac4a)
 
-        agent.last_served_at = time.time()
-        agent.last_served_on = (provider, agent.last_served_at)   # warm = served on THIS provider (F91)
+        # last_served_on only: a Claude lane's fork_eligible reads last_served_at, which this serve must not touch
+        agent.last_served_on = (provider, time.time())   # warm = served on THIS provider (F91)
         return
     if not isinstance(headers, dict):
         return
