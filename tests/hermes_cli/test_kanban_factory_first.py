@@ -188,6 +188,44 @@ def test_non_code_title_prefix_admits(kanban_home, title):
         assert kb.create_task(conn, title=title, body=FOS, created_by="apollo")
 
 
+@pytest.mark.parametrize("title", [
+    "Independent read: mem0 PR 365",
+    "Independent re-read: mem0 PR 365 at the new head",
+    "Narrow re-read: mem0 PR 366",
+    "Narrow independent read of mem0 PR 366",
+    "Reread the relay gate change",
+    "Operator: mem0 g21 release",
+    "operator: land fleet-ops-scripts#42",
+    "FAC-69: factory PR ANG-Ventures/fleet-ops-scripts#713",
+    "FAC-73 on kanban",
+    "fac-78 fix round 2",
+], ids=["Independent-read", "Independent-re-read", "Narrow-re-read", "Narrow-independent-read", "Reread",
+        "Operator", "operator-lower", "FAC-n-colon", "FAC-n-on-kanban", "fac-n-lower"])
+def test_independent_narrow_operator_and_fac_titles_admit(kanban_home, title):
+    """t_f199b25b: Independent / Narrow reads, Operator: and FAC-<n> titles need no fallback line."""
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title=title, body=FOS, created_by="apollo")
+
+
+@pytest.mark.parametrize("title", [
+    "Fix the relay gate",
+    "Readme typo fix",
+    "Independent fix for the relay gate",
+    "Narrow the relay gate retry window",
+    "Operator review tooling: add a column",
+    "FAC review lane: add a retry",
+    "FAC-: relay gate",
+    "FAC-12a relay gate",
+    "Fix FAC-69 relay gate",
+], ids=["Fix", "Readme", "Independent-fix", "Narrow-verb", "Operator-no-colon", "FAC-no-number", "FAC-dash-only",
+        "FAC-n-glued", "FAC-not-first"])
+def test_new_title_rules_do_not_admit_code_cards(kanban_home, title):
+    """t_f199b25b: the widened title rule still refuses code titles."""
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title=title, body=FOS, created_by="apollo")
+
+
 @pytest.mark.parametrize("body,title", [
     (FOS + "\nThis code change adds a kind: review line to the parser.\n", "relay gate flake"),
     (FOS + "\n  kind: review\n", "relay gate flake"),
