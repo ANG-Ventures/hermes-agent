@@ -34,6 +34,14 @@ MODE_REFUSAL = ("inherit_mode must be 'fork' (or 'branch'); the history-fold mod
 _WARM_MARGIN_S = 300
 _TTL_SECONDS = {"1h": 3600, "5m": 300}
 
+
+def fork_warm_bound_s(ttl_s: int = _TTL_SECONDS["1h"]) -> int:
+    """Seconds since the parent's last call within which it may fork: its cache lifetime minus
+    ``_WARM_MARGIN_S``, the time left for the child's first call to reach the provider before the
+    cache expires. Our limit, not the provider's. Default: the 1h tier the fleet asks for
+    (agent/prompt_caching.py), 55 min. fork_eligible and the blackbox fork telemetry both read it."""
+    return ttl_s - _WARM_MARGIN_S
+
 # Above any live registry generation, so a compaction-boundary tool refresh cannot
 # rebuild the fork's tools[] and break the prefix (same rule as the review fork).
 _FROZEN_TOOL_SNAPSHOT_GENERATION = 2_147_483_647
@@ -193,7 +201,7 @@ def fork_eligible(
     # a machine-paced 5m source's fork is refused. Do not "fix" the margin.
     ttl_s = parent_cache_ttl_seconds(parent)
     now = time.time() if now is None else now
-    if not isinstance(served_at, (int, float)) or now - served_at >= ttl_s - _WARM_MARGIN_S:
+    if not isinstance(served_at, (int, float)) or now - served_at >= fork_warm_bound_s(ttl_s):
         return False, "warm"
     prefix = fork_prefix_messages(_parent_history(parent))
     if not prefix or _has_orphan_tool_calls(prefix):
