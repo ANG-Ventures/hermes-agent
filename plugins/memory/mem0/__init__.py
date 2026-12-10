@@ -102,6 +102,14 @@ _CAPTURE_MAX_TURN_CHARS = 16000
 # top_k semantic cut, so we need a deeper pool to surface them — spec §2.1).
 _TEMPORAL_DEFAULT_TZ = "America/Los_Angeles"
 _TEMPORAL_DEFAULT_OVERFETCH = 50
+# A windowed query must cost no more than an unwindowed one. Reranking the 50-row pool is
+# what cost the time (t_d8fba4f2, 40 windowed questions: top-10 reranked 0.66 s median,
+# top-50 reranked 2.01 s, top-50 un-reranked 0.30 s). So the reranked top_k search runs
+# unchanged and the un-reranked deep pool runs beside it; once the reranked list is back,
+# the pool gets this much longer, then it is dropped and the reranked list is used alone.
+_TEMPORAL_DEEP_GRACE_S = 0.15
+# One PT day each side: a row written 22:07 PT on the 20th is the 21st in UTC.
+_TEMPORAL_PAD_DAYS = 1
 
 
 def resolve_capture(env_value: Optional[str], config_value: Optional[str]) -> tuple:
@@ -618,6 +626,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread = None
         self._prefetch_executor: Optional[ThreadPoolExecutor] = None
+        self._temporal_executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_future: Optional[Future] = None
         self._prefetch_submit_lock = threading.Lock()
         self._prefetch_pending: Optional[str] = None
@@ -1726,6 +1735,33 @@ class Mem0MemoryProvider(MemoryProvider):
             key=lambda r: 0 if created_at_in_window(r.get("created_at"), window) else 1,
         )
 
+    @staticmethod
+    def _merge_temporal(ranked: list, deep: list, window) -> list:
+        """Windowed order without reranking the deep pool (t_d8fba4f2).
+
+        ``ranked`` is the reranked top_k list, exactly what the search returns with the
+        feature off; ``deep`` is the un-reranked over-fetched pool. Order: in-window rows of
+        ``ranked`` (reranked order), then in-window rows only ``deep`` found (its order),
+        then the out-of-window rows of ``ranked``. With no in-window row anywhere the
+        result is ``ranked`` unchanged.
+        """
+        def key(r):
+            return r.get("id") or r.get("memory")
+
+        seen = {key(r) for r in ranked}
+        inside = [r for r in ranked if created_at_in_window(r.get("created_at"), window)]
+        extra = [r for r in deep
+                 if key(r) not in seen and created_at_in_window(r.get("created_at"), window)]
+        outside = [r for r in ranked if not created_at_in_window(r.get("created_at"), window)]
+        return inside + extra + outside
+
+    def _temporal_pool(self) -> ThreadPoolExecutor:
+        with self._client_lock:
+            if self._temporal_executor is None:
+                self._temporal_executor = _DaemonThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="mem0-temporal")
+            return self._temporal_executor
+
     def system_prompt_block(self) -> str:
         return (
             "# Mem0 Memory\n"
@@ -2365,11 +2401,23 @@ class Mem0MemoryProvider(MemoryProvider):
             window = None
             if self._temporal_search:
                 try:
-                    window = parse_temporal_window(query, tz_name=self._temporal_tz)
+                    window = parse_temporal_window(
+                        query, tz_name=self._temporal_tz, pad_days=_TEMPORAL_PAD_DAYS)
                 except Exception as e:  # never let a parse bug break recall
                     logger.debug("Mem0 temporal parse failed (%s); ignoring window", e)
                     window = None
-            fetch_k = max(top_k, self._temporal_overfetch) if window else top_k
+            # Reranked: never rerank the deep pool (that tripled latency). The reranked
+            # top_k search is unchanged and an un-reranked deep fetch runs beside it.
+            deep_k = max(top_k, self._temporal_overfetch) if window else top_k
+            deep = None
+            if window is not None and rerank and deep_k > top_k:
+                try:
+                    deep = self._temporal_pool().submit(
+                        client.search, query=query, filters=self._read_filters(),
+                        rerank=False, keyword_search=self._keyword_search, top_k=deep_k)
+                except Exception as e:
+                    logger.debug("Mem0 temporal deep fetch not started (%s)", e)
+            fetch_k = top_k if rerank else deep_k  # un-reranked: one deep fetch is cheap
             try:
                 response = client.search(
                     query=query, filters=self._read_filters(), rerank=rerank,
@@ -2378,7 +2426,15 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._observe_rerank_response(response, requested=rerank)
                 results = self._drop_forgotten(self._unwrap_results(response))
                 self._record_success()
-                if window is not None:
+                if deep is not None:
+                    try:
+                        pool = self._drop_forgotten(self._unwrap_results(
+                            deep.result(timeout=_TEMPORAL_DEEP_GRACE_S)))
+                    except Exception as e:  # late or failed: the reranked list stands alone
+                        logger.debug("Mem0 temporal deep fetch dropped (%s)", type(e).__name__)
+                        pool = []
+                    results = self._merge_temporal(results, pool, window)
+                elif window is not None:
                     results = self._apply_temporal_boost(results, window)
                 results = results[:top_k]
                 # INV-7/AC4: explicit search fans out to the gbrain document leg
@@ -2911,6 +2967,9 @@ class Mem0MemoryProvider(MemoryProvider):
         if self._prefetch_executor is not None:
             self._prefetch_executor.shutdown(wait=False, cancel_futures=True)
         self._prefetch_executor = None
+        if self._temporal_executor is not None:
+            self._temporal_executor.shutdown(wait=False, cancel_futures=True)
+        self._temporal_executor = None
         self._prefetch_future = None
         self._prefetch_thread = None
         with self._client_lock:
