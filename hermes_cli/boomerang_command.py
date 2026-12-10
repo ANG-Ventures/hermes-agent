@@ -13,14 +13,14 @@ USAGE = (
     "Usage: /boomerang [--fork|--branch] <task>\n"
     "Runs the task autonomously in a subagent forked from this session (warm cache); its result "
     "returns here when it finishes. When a fork is not possible it is refused with one line and no "
-    "subagent runs; to run it anyway, use delegate_task without inherit_context and write the whole brief."
+    "subagent runs; to run it anyway, use delegate_task without inherit_context or inherit_mode and write the whole brief."
 )
 
 _MODE_FLAGS = {"--fork": "fork", "--branch": "fork"}
 #: t_cbd87e59: the history-fold flag is gone; one line names the replacement.
 _REMOVED_FLAGS = {"--summary": ("/boomerang: --summary was removed (the history fold is deleted); use "
                                 "/boomerang <task> (a fork of this session), or delegate_task without "
-                                "inherit_context and write the whole brief in the task.")}
+                                "inherit_context or inherit_mode and write the whole brief in the task.")}
 
 
 def parse_boomerang_args(raw: str) -> Tuple[str, str]:

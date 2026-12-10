@@ -26,11 +26,11 @@ fresh child (owner, Discord 1580367785169526917).
   with no `inherit_mode` is a fork request.
 - When any eligibility check fails, the fork is refused: the gateway logs
   `boomerang.fork_ineligible reason=<reason>`, the caller gets one line, and no child is built.
-  To run the task anyway, call `delegate_task` without `inherit_context` and write the whole
+  To run the task anyway, call `delegate_task` without `inherit_context` and without `inherit_mode` (an explicit mode alone still requests a fork) and write the whole
   brief in `goal`/`context`.
 
 The only automatic path that runs a child without the parent's conversation is the kanban wake:
-a wake with no live parent, or with a model or effort override, runs a fresh child on the fixed
+a wake with no live parent, or with a model override or an effort override that differs from the live parent's, runs a fresh child on the fixed
 brief. Nothing else turns a fork request into a fresh child.
 
 ### Routing is independent of context mode
@@ -82,7 +82,7 @@ See [build receipts and remaining limits](build-review-status.md) before landing
 | raw `delegate_task(...)`, `inherit_mode="fork"` or `inherit_mode="branch"` | `true` | `fork` requested; refused with one line on any failed check. |
 | skill `boomerang` or `/boomerang <task>` | `true` | `fork` requested (D-1); refused with one line on any failed check. |
 | `/boomerang --fork <task>` ≡ `/boomerang --branch <task>` | `true` | `fork` requested (explicit; same as the default). |
-| kanban boomerang-wake dispatch (§4 below) | `true` | `fork` from a live parent; a live parent that cannot fork gets no child, one line to the home. No live parent, or a model or effort override: a fresh child on the fixed brief. |
+| kanban boomerang-wake dispatch (§4 below) | `true` for a fork; not passed for a fresh child | `fork` from a live parent; a live parent that cannot fork gets no child, one line to the home. A fresh child on the fixed brief when there is no live parent, a model override, or an effort override that differs from the live parent's effort (the same effort keeps the fork). An override that cannot be used does not force a fresh child: the parent's route runs it and the home is told why. |
 
 Rules that follow from the table:
 
@@ -100,8 +100,10 @@ Rules that follow from the table:
 
 ## 2. `boomerang.fork_ineligible reason=<reason>` — what each reason means and what to do
 
-Every reason is a refusal: no child was built and the caller got one line. To run the task
-anyway, call `delegate_task` without `inherit_context` and write the whole brief. The one
+Every reason is a refusal: the task did not run and the caller got one line. (For
+`same_request_params` and `pin_refused` a child object was built and torn down, before its first
+request or when the relay refused that request; for the other reasons none was built.) To run the task
+anyway, call `delegate_task` without `inherit_context` and without `inherit_mode` (an explicit mode alone still requests a fork) and write the whole brief. The one
 exception is the kanban wake with no live parent (`reason=no_live_parent`), which runs a fresh
 child on the fixed brief (see the opening section).
 
@@ -112,7 +114,7 @@ child on the fixed brief (see the opening section).
 | `same_request_params` | Something in the prefix differs: tool list or schemas, thinking/effort config, system prompt bytes, or cache-control TTL. | If you changed tools/effort/skills mid-session, expect it. Otherwise file a bug: a near-fork was caught. |
 | `turn_complete` | The parent's last turn had in-flight tool calls at dispatch (D-8). | Retry after the parent's turn ends. |
 | `seat_known` | The parent has no `last_served_by` (no seat recorded for its last turn, e.g. a fresh session or a non-pool response). | Nothing; the next fork after one served parent turn can pin. |
-| `warm` | `now − parent.last_served_at ≥ ttl_s − 300 s`. The parent's cache has expired or is about to. | Nothing. A cold fork would write the whole prefix; dispatch a fresh child with the whole brief instead. |
+| `warm` | `now − parent.last_served_at ≥ ttl_s − 300 s`. The parent's cache has expired or is about to. | Nothing. A cold fork would write the whole prefix; nothing runs in its place, so the caller dispatches a brief-only child itself if the task must run. |
 | `fork_enabled` | No longer logged: the switch was removed (t_cbd87e59, §4 below). | None. |
 | `fork_depth` | The caller is itself a forked child (D-17). | Nothing; recursion is closed on purpose. |
 | `pin_refused` | The relay refused the pinned seat (draining or cooling). The relay serves a pinned request or refuses it; it never reroutes (INV-3). | Nothing. No child ran; never a cold fork on another seat. |
@@ -128,8 +130,9 @@ Reason: on `claude-alr`, apx bills a 1h TTL on every request unless the seat is 
 `_cache_ttl` alone is wrong there (Phase 0, P0.4).
 
 **5m-TTL parents never fork, by design.** For `ttl_s = 300`, `ttl_s − 300 = 0`, so `warm` always
-fails. Forks are for human-paced (1h) sessions; machine-paced 5m sessions dispatch a fresh child
-with the whole brief. Do not
+fails. Forks are for human-paced (1h) sessions. A fork requested from a machine-paced 5m session is
+refused (`warm`) and nothing runs in its place: the caller must dispatch a brief-only child itself
+(`delegate_task` without `inherit_context` or `inherit_mode`). Do not
 "fix" the 300 s margin.
 
 ## 3. Wake dispositions (spec §5.4)
