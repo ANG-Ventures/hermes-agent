@@ -295,13 +295,14 @@ def start_deferred_title_upgrade(agent: Any) -> None:
 
 def turn_user_row_idx(messages: List[Any], anchor: Any) -> int:
     """t_b83a6cf7: this turn's user row by identity: the row that IS *anchor* (the dict staged at turn start),
-    carries its uid (a compaction copy), or absorbed it (a merge survivor); -1 when none does."""
+    carries its uid (a compaction copy), or absorbed it (a merge survivor); -1 when none does.
+    The FIRST such row: a compaction restatement of the turn is always appended after the row it restates."""
     from agent.message_metadata import ABSORBED_MESSAGE_UIDS, message_uid_or_none, uid_list
 
     if not isinstance(anchor, dict):
         return -1
     uid = message_uid_or_none(anchor)
-    for i in range(len(messages) - 1, -1, -1):
+    for i in range(len(messages)):
         msg = messages[i]
         if msg is anchor or (uid and isinstance(msg, dict) and msg.get("role") == "user" and (
                 message_uid_or_none(msg) == uid or uid in uid_list(msg.get(ABSORBED_MESSAGE_UIDS)))):
@@ -334,10 +335,9 @@ def reanchor_current_turn_user_idx(
 
     if (hit := turn_user_row_idx(messages, anchor)) >= 0:
         return hit
-    logger.info("current turn user row found by text, not identity (session=%s)", session_id or "-")
     # E11: the live row carries the relabelled text; callers (API server, export) pass raw input.
     user_message = relabel_route_note_content(user_message)
-    fallback = -1
+    idx = fallback = -1
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
@@ -345,17 +345,21 @@ def reanchor_current_turn_user_idx(
         # Typed synthetic current events keep their persistence anchor when raw
         # content is unchanged; not eligible for the human-only fallback below.
         if msg.get("content") == user_message:
-            return i
+            idx = i
+            break
         live_view = user_originated_turn_view(msg)
         if live_view is None:
             continue
         if live_view.get("content") == user_message:
-            return i
+            idx = i
+            break
         # Prefer a real human turn over a synthetic handoff / continuation marker
         # when the exact content was rewritten by merge-into-tail.
         if fallback < 0:
             fallback = i
-    return fallback
+    idx = idx if idx >= 0 else fallback
+    logger.info("current turn user row: no identity match, text lookup gave %s (session=%s)", idx, session_id or "-")
+    return idx
 
 
 def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> Any:

@@ -136,7 +136,7 @@ def test_merge_survivor_is_the_turn_row_for_every_reader(tmp_path, case, uids, c
         # The stale check accepts the survivor; no text fallback was needed.
         logs = [r.getMessage() for r in caplog.records]
         assert not [m for m in logs if "Re-anchored stale" in m], logs
-        assert not [m for m in logs if "found by text" in m], logs
+        assert not [m for m in logs if "no identity match" in m], logs
     finally:
         parent.close()
 
@@ -167,8 +167,62 @@ def test_without_object_or_uid_text_is_the_fallback_and_logs(caplog):
     agent = SimpleNamespace(_turn_user_row=anchor, session_id="s-nodb", _persist_user_message_idx=None)
     with caplog.at_level(logging.INFO, logger="agent.turn_context"):
         assert _reanchor(agent, rebuilt, PROMPT) == 2
-    lines = [r.getMessage() for r in caplog.records if "found by text" in r.getMessage()]
-    assert lines == ["current turn user row found by text, not identity (session=s-nodb)"]
+    lines = [r.getMessage() for r in caplog.records if "no identity match" in r.getMessage()]
+    assert lines == ["current turn user row: no identity match, text lookup gave 2 (session=s-nodb)"]
+
+
+def test_text_fallback_log_states_its_outcome(caplog):   # Prism a9435099a7f6: logged after the search
+    with caplog.at_level(logging.INFO, logger="agent.turn_context"):
+        assert TC.reanchor_current_turn_user_idx([{"role": "assistant", "content": "x"}], PROMPT, None, "s-none") == -1
+    assert [r.getMessage() for r in caplog.records if "no identity match" in r.getMessage()] == [
+        "current turn user row: no identity match, text lookup gave -1 (session=s-none)"]
+
+
+# ── a compaction restatement carries the turn's uid: the ORIGINAL row stays the anchor (Prism d572f92617b1) ──
+
+
+def test_prism_repro_restatement_after_tool_rows_is_not_the_boundary():
+    from agent.context_compressor import _INFLIGHT_TASK_REPLAY_HEADER
+
+    orig = {"role": "user", "content": PROMPT, "message_uid": "q" * 26}
+    msgs = [orig, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "result"},
+            {"role": "user", "content": _INFLIGHT_TASK_REPLAY_HEADER + "\n" + PROMPT, "message_uid": "q" * 26},
+            {"role": "assistant", "content": "done"}]
+    for anchor in (orig, dict(orig)):   # the staged object, and a uid-only copy of it
+        res = TC.export_current_turn_boundary(
+            SimpleNamespace(_current_turn_id="t", _turn_user_row=anchor, session_id="s"), {"messages": msgs}, PROMPT)
+        assert res["current_turn_user_idx"] == 0
+        assert response_turn_start_index([], PROMPT, res) == 1   # call c and its result stay in the response
+
+
+def test_real_compressor_restatement_keeps_the_original_as_the_anchor():
+    from agent.context_compressor import _INFLIGHT_TASK_REPLAY_HEADER, ContextCompressor
+
+    orig = {"role": "user", "content": PROMPT, "message_uid": "q" * 26}
+    pairs = []
+    for i in range(40):
+        pairs += [{"role": "assistant", "content": f"step {i}",
+                   "tool_calls": [{"id": f"c{i}", "function": {"name": "terminal", "arguments": "{}"}}]},
+                  {"role": "tool", "tool_call_id": f"c{i}", "content": ("tool output " * 200) + f" {i}"}]
+    resp = MagicMock()
+    resp.choices = [MagicMock()]
+    resp.choices[0].message.content = "## Summary\nRan terminal steps for: " + PROMPT
+    with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
+        comp = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+    comp.tail_token_budget = 500
+    with patch("agent.context_compressor.call_llm", return_value=resp):
+        out = comp.compress([{"role": "system", "content": "sys"}, orig, *pairs], current_tokens=200_000, force=True)
+    replay = [i for i, m in enumerate(out) if _INFLIGHT_TASK_REPLAY_HEADER in str(m.get("content"))]
+    assert len(replay) == 1 and out[replay[0]].get("message_uid") == orig["message_uid"]   # the shape Prism names
+    first = next(i for i, m in enumerate(out) if m.get("message_uid") == orig["message_uid"])
+    assert first < replay[0] and any(m.get("role") == "tool" for m in out[first + 1:replay[0]])
+    agent = SimpleNamespace(_current_turn_id="t", _turn_user_row=orig, session_id="s", _persist_user_message_idx=None)
+    assert _reanchor(agent, out, PROMPT) == first
+    res = TC.export_current_turn_boundary(agent, {"messages": out}, PROMPT)
+    assert res["current_turn_user_idx"] == first   # main's text lookup picks the same row
+    assert response_turn_start_index([], PROMPT, res) == first + 1   # this turn's retained tool rows are kept
 
 
 # ── the anchor is set for the turn and cleared on every exit; turn N never serves turn N+1 ──
@@ -208,6 +262,17 @@ def test_anchor_cleared_on_truncation(tmp_path):
         rec = _run(parent, _history("A", False), [lambda: _tool_use(1)] + [trunc] * 8 + [_TWO_ROUNDS[1]])
         assert rec["result"].get("partial") and not rec["result"].get("completed")   # the truncation return
         assert _anchor_is_this_turns(rec) and parent._turn_user_row is None
+    finally:
+        parent.close()
+
+
+def test_anchor_cleared_when_teardown_raises_after_the_turn_returned(tmp_path):   # Prism e77267c60495
+    parent = _parent(tmp_path, "teardown")
+    try:
+        with patch("agent.fallback_cause.flush_banner", side_effect=RuntimeError("banner")):
+            with pytest.raises(RuntimeError, match="banner"):
+                _run(parent, _history("A", False), _TWO_ROUNDS)
+        assert parent._turn_user_row is None
     finally:
         parent.close()
 

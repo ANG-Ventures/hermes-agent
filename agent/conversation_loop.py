@@ -2492,38 +2492,35 @@ def run_conversation(
         _open_steer()
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
-    with native_turn_images(user_message):
-        try:
-            result = _run_conversation_turn(
-                agent,
-                user_message,
-                system_message=system_message,
-                conversation_history=conversation_history,
-                task_id=task_id,
-                stream_callback=stream_callback,
-                persist_user_message=persist_user_message,
-                persist_user_timestamp=persist_user_timestamp,
-                persist_user_display_kind=persist_user_display_kind,
-                persist_user_display_metadata=persist_user_display_metadata,
-                persist_user_platform_id=persist_user_platform_id,
-                moa_config=moa_config,
-                turn_author=turn_author,
-                title_user_message=title_user_message,
-            )
-        except BaseException:
-            agent._turn_user_row = None   # t_b83a6cf7: a raised turn leaves no anchor behind
-            raise
-        finally:
-            # Exit paths that skip finalize_turn (which drains and closes) still close steering
-            # (t_2b16f0e6). No drain here: anything already buffered keeps main's behaviour.
-            _close_steer = getattr(agent, "_close_steer", None)
-            if callable(_close_steer):
-                _close_steer()
-            # t_634b4ddf: a fallback line held for same-cause collapse posts by
-            # turn end at the latest (chain exhausted, terminal error, interrupt).
-            from agent.fallback_cause import flush_banner
-            flush_banner(agent)
-    try:   # t_b83a6cf7: this turn's export is the anchor's last reader; it never outlives the turn
+    try:   # t_b83a6cf7: the export is the anchor's last reader; the anchor never outlives the turn, raised or not
+        with native_turn_images(user_message):
+            try:
+                result = _run_conversation_turn(
+                    agent,
+                    user_message,
+                    system_message=system_message,
+                    conversation_history=conversation_history,
+                    task_id=task_id,
+                    stream_callback=stream_callback,
+                    persist_user_message=persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                    persist_user_display_kind=persist_user_display_kind,
+                    persist_user_display_metadata=persist_user_display_metadata,
+                    persist_user_platform_id=persist_user_platform_id,
+                    moa_config=moa_config,
+                    turn_author=turn_author,
+                    title_user_message=title_user_message,
+                )
+            finally:
+                # Exit paths that skip finalize_turn (which drains and closes) still close steering
+                # (t_2b16f0e6). No drain here: anything already buffered keeps main's behaviour.
+                _close_steer = getattr(agent, "_close_steer", None)
+                if callable(_close_steer):
+                    _close_steer()
+                # t_634b4ddf: a fallback line held for same-cause collapse posts by
+                # turn end at the latest (chain exhausted, terminal error, interrupt).
+                from agent.fallback_cause import flush_banner
+                flush_banner(agent)
         result = export_current_turn_boundary(agent, result, user_message)
     finally:
         agent._turn_user_row = None
