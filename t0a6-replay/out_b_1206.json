@@ -1,0 +1,62 @@
+{
+ "day": "2026-12-06",
+ "router_files": 1233,
+ "unreadable_files": 255,
+ "unreadable_pct": 20.7,
+ "by_cause": {
+  "only_on_pages_over_500KB": 255
+ },
+ "examples": {
+  "only_on_pages_over_500KB": [
+   "2026-12-06/00034e7f6236e1de",
+   "2026-12-06/0009a21dd4e2ad94",
+   "2026-12-06/010226baa152c184"
+  ]
+ },
+ "facts_of_unreadable_files": {
+  "fact_text_in_a_chunk": 338,
+  "fact_chunk_embedded": 338
+ },
+ "pages_of_unreadable_files": [
+  {
+   "slug": "hermes-home",
+   "file_bytes": 1405348,
+   "files": 80,
+   "chunks": 349,
+   "embedded": 349,
+   "db_bytes": 1358766,
+   "embed_skip": "",
+   "flag": ""
+  },
+  {
+   "slug": "service-hermes-agent",
+   "file_bytes": 1703227,
+   "files": 70,
+   "chunks": 414,
+   "embedded": 414,
+   "db_bytes": 1597594,
+   "embed_skip": "",
+   "flag": ""
+  },
+  {
+   "slug": "service-pipecat-house-voice",
+   "file_bytes": 583188,
+   "files": 62,
+   "chunks": 150,
+   "embedded": 150,
+   "db_bytes": 570264,
+   "embed_skip": "",
+   "flag": ""
+  },
+  {
+   "slug": "person-ace",
+   "file_bytes": 802795,
+   "files": 51,
+   "chunks": 208,
+   "embedded": 208,
+   "db_bytes": 783254,
+   "embed_skip": "",
+   "flag": ""
+  }
+ ]
+}
