@@ -2397,6 +2397,8 @@ class GatewayTurnMixin:
         # ``(context, redact_pii)`` when this human turn carries the /branch correction note on an
         # inherited pin; the sentinel is adopted only once the turn's transcript has persisted.
         branch_pin_commit: Optional[tuple] = None
+        # t_ea7c2b64: the pending facts this turn's note claimed (kanban_pending_facts.stage_for_turn).
+        pending_facts: Optional[dict] = None
 
     async def _hmwa_prepare_turn(self, event, source, session_entry, session_key, _quick_key, run_generation):
         """Everything between session resolution and the agent run: session open, task-local env,
@@ -2497,6 +2499,12 @@ class GatewayTurnMixin:
             if not event.internal:
                 _branch_pin_commit = (context, _redact_pii, _branch_context_note)
 
+        # t_ea7c2b64: the session's pending facts ride THIS turn as ONE note at the end of its user row (the
+        # api_content copy only), merged into the list (the setter below replaces it). A photo turn takes none.
+        _pending_facts = await self._hmwa_stage_pending_facts(event, session_key)
+        if _pending_facts:
+            turn_sidecar_notes.append(_pending_facts["note"])
+
         # Stage the notes (one-shot; consumed in run_sync) AFTER the early-out so an aborted turn
         # cannot leak them into the next turn.
         if turn_sidecar_notes and session_key:
@@ -2516,7 +2524,37 @@ class GatewayTurnMixin:
             history, context_prompt, message_text, persist_user_message, persist_user_timestamp,
             persist_user_display_kind, session_entry.session_id, owner,
             title_user_message=title_user_message, branch_pin_commit=_branch_pin_commit,
+            pending_facts=_pending_facts,
         ), _session_env_tokens
+
+    async def _hmwa_stage_pending_facts(self, event, session_key) -> Optional[dict]:
+        """Claim the session's pending facts (gateway/kanban_pending_facts.py) for this turn. None for a
+        multimodal message (media attached, or native image paths buffered for this session): its note would be
+        a durable text part of the person's stored message, so those facts wait for a text turn or the digest."""
+        if not session_key:
+            return None
+        try:
+            from gateway import kanban_pending_facts as _pf
+
+            native = (getattr(self, "_pending_native_image_paths_by_session", None) or {}).get(session_key)
+            multimodal = bool(getattr(event, "media_urls", None) or native)
+            return await asyncio.to_thread(_pf.stage_for_turn, session_key, multimodal=multimodal)
+        except Exception as exc:
+            logger.warning("pending facts not staged for %s: %s", session_key, exc)
+            return None
+
+    async def _hmwa_settle_pending_facts(self, prepared, session_key, *, persisted_user_rows, failed) -> None:
+        """Remove the facts a persisted user row of this turn carries; release the rest (t_ea7c2b64)."""
+        staged = getattr(prepared, "pending_facts", None)
+        try:
+            from gateway import kanban_pending_facts as _pf
+
+            await asyncio.to_thread(_pf.settle_turn, session_key, staged, persisted_user_rows, failed=failed)
+        except Exception as exc:
+            logger.warning("pending facts not settled for %s: %s", session_key, exc)
+        finally:
+            if prepared is not None:
+                prepared.pending_facts = None
 
     async def _hmwa_commit_branch_pin(self, prepared, session_key, session_id, *, persisted_user_rows) -> None:
         """Adopt the inherited /branch sentinel after the turn that carried the correction note
@@ -2748,6 +2786,10 @@ class GatewayTurnMixin:
             await self._hmwa_commit_branch_pin(
                 prepared, session_key, _run_start_session_id, persisted_user_rows=_persisted_user_rows,
             )
+            await self._hmwa_settle_pending_facts(
+                prepared, session_key, persisted_user_rows=_persisted_user_rows,
+                failed=bool(agent_failed_early or hidden_reasoning_incomplete or is_context_overflow_failure),
+            )
             _stages.lap("branch")
             _delivered = await self._hmwa_deliver_turn_response(
                 event, source, session_entry, session_key, run_generation,
@@ -2763,6 +2805,15 @@ class GatewayTurnMixin:
         finally:
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
+            # t_ea7c2b64: a turn that ended before settling (discarded, cancelled, raised) leaves its facts owed.
+            if getattr(prepared, "pending_facts", None):
+                try:
+                    from gateway import kanban_pending_facts as _pf
+
+                    await asyncio.to_thread(_pf.release, prepared.pending_facts)
+                except Exception as _pf_exc:
+                    logger.warning("pending facts not released for %s: %s", session_key, _pf_exc)
+                prepared.pending_facts = None
             # Fork D-6 defense: a turn that ended via an exception/early-return BEFORE the clean-turn
             # gate ran would leave its restart-initiator breadcrumb on disk for a later same-session
             # turn to read. Consume (unlink) it here without recording a mark — a crashed turn made no

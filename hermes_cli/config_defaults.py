@@ -2557,7 +2557,21 @@ DEFAULT_CONFIG = {
         # review_deadman: a review-deadman tier-1 event on a boomerang-wake card
         # forks a child for the attended read (why-waits comment or surface);
         # false = the owner-wake delivers it as a plain turn (t_1e0ffee4).
-        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True},
+        # t_ea7c2b64: each row takes fork (= true), turn (= false) or fact, read every
+        # tick. fact (review_deadman tier 1, review_park_return only) = no child and no
+        # turn: the chat line now, the fact on the home session's next turn or in one
+        # digest after kanban.pending_facts.bound_minutes. review_park_return's stop file
+        # (state/boomerang-wake-park-return.disabled) still overrides its key. An older
+        # gateway reads the string "fact" as not-false, i.e. fork.
+        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": "fact",
+                                "review_park_return": "fact"},
+        "pending_facts": {
+            # A limit of ours (owner rule on limits, Discord 1580410091767865436): measured on
+            # card t_4204167a, at 30 minutes 79% of facts ride a turn the session takes
+            # anyway (64% at 15, 41% at 5); the owner-facing cost is a fact reaching the
+            # session at most 30 minutes after its chat line.
+            "bound_minutes": 30,
+        },
         # "platform:chat_id" (e.g. "discord:1480525090331561984"). When set,
         # the notifier posts done / ready-for-review / blocked lines there
         # instead of the subscriber's chat; the wake still goes to the

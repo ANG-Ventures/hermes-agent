@@ -69,7 +69,7 @@ def _config(on: bool) -> None:
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HERMES_STATE_DELETED_WAL_CHECK", "registry")
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
     for var in ("HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_SESSION_ID",
@@ -112,6 +112,14 @@ def env(tmp_path, monkeypatch):
     # (10 s doubling) is exercised in test_kanban_boomerang_wake_backoff.py.
     monkeypatch.setattr(ah, "BACKOFF_BASE_S", 0.0, raising=False)
     _config(True)
+    if not getattr(request.module, "FACT_ROWS_DEFAULT", False):
+        # t_ea7c2b64: the shipped default of review_deadman / review_park_return is ``fact``; these tests are
+        # about the child those rows fork, so they pin ``fork`` (tests/gateway/test_pending_facts.py: ``fact``).
+        from hermes_constants import get_hermes_home
+
+        (get_hermes_home() / "config.yaml").write_text(
+            "kanban:\n  boomerang_wake_rows:\n    review_deadman: fork\n    review_park_return: fork\n",
+            encoding="utf-8")
     return {"group": group, "adapter": adapter, "runner": runner, "health": health,
             "monkeypatch": monkeypatch, "dispatched": dispatched, "alive": alive}
 

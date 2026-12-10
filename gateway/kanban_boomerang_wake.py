@@ -857,7 +857,8 @@ def park_return(payload: Optional[dict], task: Any) -> bool:
         return False
     if not kb.is_human_reviewer((payload or {}).get("reviewer") or _field(task, "assignee")):
         return False
-    return not park_return_stop_file_path().exists()
+    # t_ea7c2b64: row mode ``turn`` (``false``) is the stop file's behaviour; the stop file stays an override.
+    return not park_return_stop_file_path().exists() and row_mode(ROW_PARK_RETURN) != MODE_ROW_TURN
 
 
 def human_reviewer(payload: Optional[dict], task: Any) -> bool:
@@ -938,17 +939,35 @@ def _episode_claims(state: "BoomerangWakeState", board: Optional[str], task_id: 
             if (key == base or key.startswith(base + "#")) and c.get("row") in _EPISODE_ROWS]
 
 
-def row_enabled(name: str) -> bool:
-    """Per-row kill switch ``kanban.boomerang_wake_rows.<name>`` (default True), read every tick.
-    Only an explicit ``false`` turns a row off; an unreadable config leaves it on (the
+#: t_ea7c2b64: the row modes of ``kanban.boomerang_wake_rows.<row>``. ``fork`` = a child (``true``), ``turn`` = no
+#: child, the home session's own turn (``false``), ``fact`` = no child and no turn: a chat line now and a pending
+#: fact (gateway/kanban_pending_facts.py). An old gateway reads the string ``fact`` as "not false", i.e. fork.
+MODE_ROW_FORK, MODE_ROW_TURN, MODE_ROW_FACT = "fork", "turn", "fact"
+#: The rows that take ``fact``; on any other row ``fact`` reads as fork.
+FACT_ROWS = frozenset({ROW_REVIEW_DEADMAN, ROW_PARK_RETURN})
+
+
+def row_mode(name: str) -> str:
+    """``kanban.boomerang_wake_rows.<name>``, read every tick (no restart): ``fork`` / ``turn`` / ``fact``.
+    ``true`` or a missing key is fork, ``false`` is turn; an unknown value or an unreadable config is fork (the
     process-wide stop is the ``state/boomerang-wake.disabled`` file, see ``enabled()``)."""
     try:
         from hermes_cli.config import load_config_readonly
 
         rows = ((load_config_readonly() or {}).get("kanban") or {}).get("boomerang_wake_rows") or {}
-        return not (isinstance(rows, dict) and rows.get(name) is False)
+        value = rows.get(name, True) if isinstance(rows, dict) else True
     except Exception:
-        return True
+        return MODE_ROW_FORK
+    if value is False or (isinstance(value, str) and value.strip().lower() == MODE_ROW_TURN):
+        return MODE_ROW_TURN
+    if isinstance(value, str) and value.strip().lower() == MODE_ROW_FACT and name in FACT_ROWS:
+        return MODE_ROW_FACT
+    return MODE_ROW_FORK
+
+
+def row_enabled(name: str) -> bool:
+    """Per-row kill switch: False only in mode ``turn`` (``false``); fork and fact keep the row."""
+    return row_mode(name) != MODE_ROW_TURN
 
 
 def claim_key(board: Optional[str], task_id: str, event_id: Any) -> str:
@@ -3576,6 +3595,10 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s path=%s deferred: the review "
                     "first-read child of this episode is still running", task_id, disposition.row, path)
         return True
+    if disposition.row in FACT_ROWS and await asyncio.to_thread(row_mode, disposition.row) == MODE_ROW_FACT:
+        return await _dispatch_fact(runner, board=board, task=task, event_id=event_id, kind=kind, event_ts=event_ts,
+                                    row=disposition.row, home_sid=home_sid, route=route, path=path, state=state,
+                                    key=key)
     from gateway.kanban_wake_child_route import card_wake_effort, card_wake_model
 
     snap = await asyncio.to_thread(card_snapshot, board, task_id)
@@ -3612,6 +3635,80 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
     except Exception:
         await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="dispatch_failed")
         raise
+    return True
+
+
+def fact_snapshot(board: Optional[str], task_id: str) -> dict:
+    """Blocking. Status, title and the card's own PR with its head and state, read when a fact is written (one
+    REST read of the PR, never GraphQL): the deadman event carries no PR, so it comes from the card's handback."""
+    from hermes_cli import kanban_db as kb
+
+    conn = _readonly(kb, board)
+    try:
+        task = kb.get_task(conn, task_id)
+        pr = _card_pr(kb, conn, task_id)
+    finally:
+        conn.close()
+    health: dict = {}
+    if pr is not None:
+        try:
+            fn = _health_fn()
+            health = (fn(pr[0], pr[1]) if fn is not None else None) or {}
+        except Exception as exc:
+            logger.debug("kanban boomerang-wake: fact PR read for %s failed: %s", task_id, exc)
+    merged = health.get("state") == "merged" or bool(health.get("merged") or health.get("merged_at"))
+    return {"status": getattr(task, "status", None), "title": getattr(task, "title", None),
+            "pr": f"{pr[0]}#{pr[1]}" if pr else None, "head": str(health.get("head") or "") or None,
+            "pr_state": "merged" if merged else str(health.get("state") or "")}
+
+
+def fact_text(row: str, task_id: str, snap: dict) -> str:
+    """The one line of a fact: what happened and the card's PR at its head (design note section 2)."""
+    title = _first_line(snap.get("title"), 120)
+    if row == ROW_PARK_RETURN:
+        what, no_pr = f"{task_id} came back into review from a park ({title})", "no PR"
+    else:
+        what, no_pr = f"review deadman tier 1: {task_id} waits in review with no operator action ({title})", \
+            "no PR on the card"
+    pr = snap.get("pr")
+    if not pr:
+        return f"{what}; {no_pr}"
+    head = snap.get("head") or "unknown head"
+    if snap.get("pr_state") == "merged":
+        return f"{what}; PR {pr} merged {head}"
+    if snap.get("pr_state") == "closed":
+        return f"{what}; PR {pr} closed at {head}"
+    return f"{what}; PR {pr} at {head}"
+
+
+async def _dispatch_fact(runner: Any, *, board: Optional[str], task: Any, event_id: int, kind: str, event_ts: Any,
+                         row: str, home_sid: Optional[str], route: dict, path: str, state: BoomerangWakeState,
+                         key: str) -> bool:
+    """t_ea7c2b64: row mode ``fact``. One terminal claim (outcome ``fact``: the other wake path finds it and does
+    nothing), one pending row for the home session (kanban_pending_facts), the chat line at once. No child, no turn.
+    A failed pending write marks the claim ``dispatch_failed`` and raises: the caller surfaces the wake (INV-6)."""
+    from gateway import kanban_pending_facts as _pf
+
+    task_id = _field(task, "id")
+    snap = await asyncio.to_thread(fact_snapshot, board, task_id)
+    text = fact_text(row, task_id, snap)
+    now = _time.time()
+    entry = {"key": key, "board": board, "task_id": task_id, "event_id": int(event_id), "kind": kind,
+             "event_ts": event_ts, "row": row, "state": STATE_TERMINAL, "outcome": "fact", "claimed_at": now,
+             "finished_at": now, "home_sid": home_sid or "", "route": dict(route or {}), "path": path,
+             "status": snap["status"], "pr": snap["pr"], "head": snap["head"],
+             "title": str(_field(task, "title") or snap.get("title") or "")[:160]}
+    if not await asyncio.to_thread(state.claim, key, entry):
+        return False
+    try:
+        await asyncio.to_thread(_pf.add, board=board, task_id=task_id, row=row, event_id=int(event_id), kind=kind,
+                                text=text, home_sid=home_sid or "", route=route, status=snap["status"], now=now)
+    except Exception:
+        await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="dispatch_failed")
+        raise
+    posted = await post_line(runner, entry, f"{MARKER} fact: {text}")
+    logger.info("kanban notifier: boomerang-wake %s row=%s path=%s fact: no child, no turn; pending for the home "
+                "session (chat line %s)", task_id, row, path, "posted" if posted else "NOT posted")
     return True
 
 
@@ -3837,6 +3934,12 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     if _gateway_stopping(runner):
         return 0   # a draining gateway's open claims belong to the next boot (t_abf5cae7)
     now = _time.time() if now is None else now
+    try:   # t_ea7c2b64: pending facts past the bound get ONE digest turn per home session
+        from gateway import kanban_pending_facts as _pf
+
+        await _pf.tick(runner, now)
+    except Exception as exc:
+        logger.warning("kanban boomerang-wake: pending-facts tick failed: %s", exc)
     await _maybe_prune_claims(state, now)
     handled = 0
     claims = await asyncio.to_thread(state.claims)
