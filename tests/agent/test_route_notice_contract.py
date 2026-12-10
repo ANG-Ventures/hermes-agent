@@ -35,6 +35,7 @@ _CAUSE_TEXT = {
     "provider_invalid_response": None,
     "lane_incapable": "interactive mode on this box serves tool-less turns only; tools[] must be empty (52 tools)",
     "no_first_byte_budget": None,
+    "payload_too_large": "prompt exceeds agy's verified safe limit of 160000 bytes",
     "unclassified": "weird thing",
 }
 _CAUSE_RE = re.compile(r"[a-zA-Z]{3,}")

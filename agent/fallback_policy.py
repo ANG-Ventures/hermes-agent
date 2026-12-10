@@ -46,9 +46,12 @@ logger = logging.getLogger(__name__)
 TRIGGER_CLASSES = (
     "conn", "pool_pressure", "quota_model", "quota_seat", "rate_upstream",
     "refusal", "auth", "provider_invalid_response", "lane_incapable",
-    "no_first_byte_budget", "unclassified",
+    "no_first_byte_budget", "payload_too_large", "unclassified",
 )
 LANE_INCAPABLE_CLASS = "lane_incapable"
+# Too large for the route: compacted and retried on the same provider (t_fdacd530).
+PAYLOAD_TOO_LARGE_CLASS = "payload_too_large"
+PAYLOAD_TOO_LARGE_CAUSE = "prompt too large"
 NO_FIRST_BYTE_BUDGET_CLASS = "no_first_byte_budget"
 INVALID_RESPONSE_CLASS = "provider_invalid_response"
 # Classes the sticky writer arms (one clock: _sticky.until_epoch).
@@ -1724,6 +1727,7 @@ def _cause_phrase(row: Mapping[str, Any]) -> str:
         "rate_upstream": "account rate limit",
         "refusal": "content policy refusal",
         "auth": "OAuth revoked (401)",
+        PAYLOAD_TOO_LARGE_CLASS: PAYLOAD_TOO_LARGE_CAUSE,
     }.get(cls, UNCLASSIFIED_CAUSE)
 
 
