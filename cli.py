@@ -1514,7 +1514,7 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
                 lambda instr: build_skill_invocation_message(cmd_key, instr) if cmd_key else None,
             )
             self._pending_agent_seed = seed
-            _cprint("  🔁 Boomerang queued — it runs as a fork of this session and its result returns when it finishes, or the fork is refused with one line and no subagent runs.")
+            _cprint("  🔁 Boomerang queued — it runs as a fork of this session and its result returns when it finishes, or the fork is refused with one line and nothing runs in its place.")
         except Exception as _boom_exc:
             _cprint(f"  Failed to prepare the boomerang turn: {_boom_exc}")
         return True
