@@ -234,6 +234,11 @@ def clear_session_context() -> None:
     _session_context.session_id = None
 
 
+def get_session_context() -> str | None:
+    """The session ID tagged on this thread's log lines, or None."""
+    return getattr(_session_context, "session_id", None)
+
+
 @functools.lru_cache(maxsize=64)
 def _resolved_home_str(raw: str) -> str:
     """``str(Path(raw).resolve())``, computed once per unresolved home string.

@@ -2490,6 +2490,10 @@ def run_conversation(
     _open_steer = getattr(agent, "_open_steer", None)   # a new turn accepts steers (t_2b16f0e6)
     if callable(_open_steer):
         _open_steer()
+    # The turn tags this thread's log lines with its session; pooled threads then run background work
+    # (wake forks, outbox acks) that would log under it. Hand back the tag the thread had (t_ad30510c).
+    from hermes_logging import get_session_context
+    _prior_log_session = get_session_context()
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
     with native_turn_images(user_message):
@@ -2520,6 +2524,7 @@ def run_conversation(
             # turn end at the latest (chain exhausted, terminal error, interrupt).
             from agent.fallback_cause import flush_banner
             flush_banner(agent)
+            set_session_context(_prior_log_session)
     result = export_current_turn_boundary(agent, result, user_message)
     _close_durable_failed_turn(agent, result)
     return result
