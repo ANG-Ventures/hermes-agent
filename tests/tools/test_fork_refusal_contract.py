@@ -22,6 +22,8 @@ _TAIL = "; call delegate_task without inherit_context and write the brief"
 ROWS = {
     "fork_depth": "fork refused: a fork cannot fork again" + _TAIL,
     "same_lane": "fork refused: forks are not available on this lane yet" + _TAIL,
+    "bridge_fork_key": ("fork refused: forks are not possible on this lane: the bridge has one fork key per parent "
+                        "(<parent>-review, shared with the background review), not one per child" + _TAIL),
     "same_model": "fork refused: a fork cannot change model" + _TAIL,
     "seat_known": "fork refused: the parent's seat is unknown, so the fork cannot read its cache" + _TAIL,
     "warm": "fork refused: the parent's cache is cold" + _TAIL,

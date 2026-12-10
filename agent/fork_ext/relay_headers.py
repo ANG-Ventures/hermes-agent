@@ -110,6 +110,29 @@ _POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs",
 # therefore the request's relay origin, read from the registry entries of the pooled names
 # above; a direct seat proxy (claude-apx-N, its own box) never shares one.
 _AFFINITY_ORIGIN_TTL_S = 60.0
+
+# t_ffb9bf3e (owner: forks on every Claude lane; probe t_e28fcebd): two lanes off the affinity relays
+# whose fork reads the parent's cache by construction of the lane. claude-apx-N is a direct seat
+# proxy: ONE seat, the box, which sends no x-pool-served-by, so the seat is the lane name.
+# claude-elr is the credit relay: it names its key ``credit:<persona>`` and serves a session from
+# the key bound to x-hermes-session (credit_lane.candidates), so both sides send a session id.
+_APX_LANE_RE = re.compile(r"^claude-apx-(\d+)$")
+_CREDIT_LANE = "claude-elr"
+_CREDIT_SEAT_RE = re.compile(r"^credit:(local|sub-vps-\d+)$")
+
+
+def fork_seat_lane(provider) -> str:
+    """``"apx"`` / ``"elr"`` for a lane whose fork reads the parent's cache off the affinity relays, else ``""``."""
+    p = str(provider or "").strip().lower()
+    return "apx" if _APX_LANE_RE.fullmatch(p) else "elr" if p == _CREDIT_LANE else ""
+
+
+def fork_lane_seat_ok(provider, seat) -> bool:
+    """A seat a fork may name on ``provider``'s lane: a pool sub key, or ``credit:<persona>`` on claude-elr."""
+    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
+
+    return isinstance(seat, str) and bool(
+        _POOL_SUB_KEY_RE.fullmatch(seat) or (fork_seat_lane(provider) == "elr" and _CREDIT_SEAT_RE.fullmatch(seat)))
 _origins_cache: "dict[frozenset, tuple[float, frozenset[str]]]" = {}
 
 
@@ -651,12 +674,15 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
     """
     if not isinstance(headers, dict):
         return
-    if provider not in _POOL_AFFINITY_PROVIDERS and not (provider == _provider_of(agent) and _on_affinity_relay(agent)):
+    lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
+    if (not lane and provider not in _POOL_AFFINITY_PROVIDERS
+            and not (provider == _provider_of(agent) and _on_affinity_relay(agent))):
         return
     served_by = headers.get(_POOL_SERVED_BY_HEADER)
-    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
-
-    if not (isinstance(served_by, str) and _POOL_SUB_KEY_RE.fullmatch(served_by)):
+    if lane == "apx":   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N)
+        n = _APX_LANE_RE.fullmatch(str(provider).strip().lower()).group(1)
+        served_by = "local" if n == "0" else f"sub-vps-{n}"
+    if not fork_lane_seat_ok(provider, served_by):
         return
     import time
 
@@ -767,6 +793,12 @@ def _pool_affinity_headers(agent, aux_task=None) -> dict:
             out["x-hermes-session"] = sid
     elif _on_lane_relay(agent):
         out = {}   # lane only: no x-hermes-session (t_b86e96e1, see _POOL_LANE_PROVIDERS)
+    elif fork_seat_lane(_provider_of(agent)) == "elr":
+        # t_ffb9bf3e: session only, the credit relay's key affinity. A fork child sends its PARENT's id,
+        # so it is served by the key that holds the parent's cache (and keeps its own turns there).
+        fork = getattr(agent, "_context_inherited", None) == "fork"
+        sid = getattr(agent, "_parent_session_id" if fork else "session_id", None)
+        return {"x-hermes-session": sid} if sid and isinstance(sid, str) else {}
     else:
         return {}
     out["x-hermes-lane"] = _pool_lane(agent, aux_task)

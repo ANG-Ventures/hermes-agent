@@ -44,6 +44,8 @@ _REPLACEMENT = "call delegate_task without inherit_context and write the brief"
 REFUSAL_REASONS = {
     "fork_depth": "a fork cannot fork again",
     "same_lane": "forks are not available on this lane yet",
+    "bridge_fork_key": ("forks are not possible on this lane: the bridge has one fork key per parent "
+                        "(<parent>-review, shared with the background review), not one per child"),
     "same_model": "a fork cannot change model",
     "seat_known": "the parent's seat is unknown, so the fork cannot read its cache",
     "warm": "the parent's cache is cold",
@@ -164,8 +166,9 @@ def fork_eligible(
     (``request_fingerprint``) because only the built child carries the wire attributes."""
     from types import SimpleNamespace
 
-    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
-    from agent.fork_ext.relay_headers import _active_origin, _on_affinity_relay
+    from agent.fork_ext.relay_headers import (
+        _active_origin, _on_affinity_relay, _on_lane_relay, fork_lane_seat_ok, fork_seat_lane,
+    )
 
     # D-17: a fork (any delegated child) may not fork again; it holds the parent's full schema.
     if (getattr(parent, "_delegate_depth", 0) or 0) > 0 or getattr(parent, "side_agent", False) is True:
@@ -177,15 +180,18 @@ def fork_eligible(
     # a missing or unparsable base_url on either side fails closed, pooled names included.
     rt_view = SimpleNamespace(provider=rt.get("provider"), base_url=rt.get("base_url"), api_mode=rt.get("api_mode"))
     origin = _active_origin(parent)
-    if ((rt.get("provider") or "").strip().lower() != provider
-            or not origin or origin != _active_origin(rt_view)
-            or not (_on_affinity_relay(parent) and _on_affinity_relay(rt_view))):
+    if (rt.get("provider") or "").strip().lower() != provider or not origin or origin != _active_origin(rt_view):
+        return False, "same_lane"
+    # t_ffb9bf3e: claude-apx-N and claude-elr fork by their lane's own seat rule (fork_seat_lane).
+    if not (fork_seat_lane(provider) or (_on_affinity_relay(parent) and _on_affinity_relay(rt_view))):
+        if _on_lane_relay(parent):   # dlr / bpr tui bridge: a per-child fork key needs claude-bpx (t_ffb9bf3e)
+            return False, "bridge_fork_key"
         return False, "same_lane"
     # An assertion, not a choice: build_fork_runtime forced the parent's model.
     if rt.get("model") != getattr(parent, "model", None):
         return False, "same_model"
     seat = getattr(parent, "last_served_by", None)
-    if not (isinstance(seat, str) and _POOL_SUB_KEY_RE.fullmatch(seat)):
+    if not fork_lane_seat_ok(provider, seat):
         return False, "seat_known"
     served_at = getattr(parent, "last_served_at", None)
     # warm: now - last_served_at < ttl - 300. A 5m parent gets a negative window and NEVER
