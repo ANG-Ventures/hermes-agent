@@ -5708,8 +5708,14 @@ class _StreamingCall(StreamingWaitMonitor):
                         repaired = _repair_tool_call_arguments(arguments, tc["function"]["name"] or "?")
                         if repaired != "{}":
                             arguments = repaired
-                        else:
+                        elif finish_reason == "length" or not arguments.rstrip().endswith(("}", "]")):
+                            # A real output cap, or a cut the router relabelled: the
+                            # boosted-budget retry can complete it.
                             has_truncated_tool_args = True
+                        # else: the provider finished and the arguments are complete but
+                        # invalid (bad escapes). A larger max_tokens re-sends the same
+                        # request for the same reply; keep them raw so validate_tool_calls
+                        # returns the parse error to the model as the tool result.
                 # Parseable JSON does not prove that a dropped stream completed its
                 # action. Treat degenerate argument loops as partial calls too.
                 # A provider-confirmed call may legitimately write repetitive data.

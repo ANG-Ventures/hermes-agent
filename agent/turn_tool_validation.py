@@ -203,18 +203,15 @@ def validate_tool_calls(
                 agent, messages, conversation_history, api_call_count, _copy,
             ))
 
-        agent._invalid_json_retries += 1
         tool_name, error_msg = invalid_json_args[0]
         agent._buffer_vprint(f"⚠️  Invalid JSON in tool call arguments for '{tool_name}': {error_msg}")
 
-        if agent._invalid_json_retries < 3:
-            agent._buffer_vprint(f"🔄 Retrying API call ({agent._invalid_json_retries}/3)...")
-            # Don't add anything to messages, just retry the API call
-            return _verdict("continue")
-        # Instead of returning partial, inject tool error results so the model can recover.
-        # Using tool results (not user messages) preserves role alternation.
-        agent._buffer_vprint("⚠️  Injecting recovery tool results for invalid JSON...")
-        agent._invalid_json_retries = 0  # Reset for next attempt
+        # The reply is complete (the truncated shape returned above), so re-sending the
+        # same request only buys the same reply at full prompt cost, and resets a
+        # provider's kept-alive context (gemini-bridge, t_4ba331a3). Return the parse
+        # error as the tool result instead: the next request extends the history.
+        agent._buffer_vprint("⚠️  Returning the JSON parse error to the model as the tool result...")
+        agent._invalid_json_retries = 0
         # Append the assistant message with its (broken) tool_calls, then one
         # error result per call.
         append_message(messages, agent._build_assistant_message(assistant_message, finish_reason))
