@@ -345,3 +345,45 @@ def nous_rate_limit_guard(
         except Exception:
             pass  # Never let rate guard break the agent loop
     return _verdict("fallthrough")
+
+
+@dataclass
+class RefusalBreakerVerdict:
+    """``action``: ``"fallthrough"`` (make the call) or ``"return"`` (``result``: the local notice)."""
+
+    action: str
+    result: Optional[Dict[str, Any]] = None
+
+
+def refusal_breaker_guard(
+    agent: Any, *, conversation_history: Any, messages: Any, api_call_count: Any,
+) -> RefusalBreakerVerdict:
+    """No upstream call once this provider/model refused this session's history twice
+    (``agent/refusal_breaker.py``, t_fd224746). Never falls back; never breaks the loop on error."""
+    try:
+        from agent import refusal_breaker
+
+        if not refusal_breaker.blocked(
+            getattr(agent, "session_id", None), getattr(agent, "provider", None),
+            getattr(agent, "model", None), conversation_history,
+        ):
+            return RefusalBreakerVerdict("fallthrough")
+        logger.warning(
+            "%srefusal breaker: %s/%s refused session %s twice; no upstream call this turn",
+            getattr(agent, "log_prefix", ""), agent.provider, agent.model, agent.session_id,
+        )
+        result = stamp_failure({
+            "final_response": refusal_breaker.NOTICE,
+            "messages": messages,
+            "api_calls": api_call_count,
+            "completed": False,
+            "failed": True,
+            "error": "safeguard_refusal: refusal breaker open (no upstream call)",
+            "error_code": "safeguard_refusal",
+            "refusal_breaker": True,
+            "context_overflow": False,
+        }, FailoverReason.content_policy_blocked.value, False)
+        return RefusalBreakerVerdict("return", result)
+    except Exception:
+        logger.debug("refusal breaker guard failed", exc_info=True)
+        return RefusalBreakerVerdict("fallthrough")
