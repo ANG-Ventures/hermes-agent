@@ -52,6 +52,7 @@ def _parent(provider, *, idle_s=60.0):
     parent._session_messages = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
     rh.note_main_turn_served_by(parent, provider, None)   # the real recorder: no seat header on these lanes
     parent.last_served_at -= idle_s
+    parent.last_served_on = (provider, parent.last_served_at)
     return parent
 
 
@@ -104,8 +105,28 @@ def test_warm_window_is_the_proxy_affinity_ttl(provider, idle_s, ok):
 @pytest.mark.parametrize("provider", sorted(_LANES))
 def test_openai_seat_parent_never_served_is_cold(provider):
     parent = _parent(provider)
-    parent.last_served_at = None
+    parent.last_served_at = parent.last_served_on = None
     assert fork.fork_eligible(parent, _rt(provider), {}) == (False, "warm")
+
+
+@pytest.mark.parametrize("provider", sorted(_LANES))
+def test_warm_needs_the_last_serve_on_this_provider(provider):
+    """F91 low: a parent last served on a Claude lane (fresh last_served_at) and then switched to an
+    OpenAI-seat lane with no call served there is cold; a serve on the lane makes it warm again."""
+    parent = _parent(provider, idle_s=2 * 3600)
+    claude = _claude_parent()
+    try:
+        claude_headers = {rh._POOL_SERVED_BY_HEADER: "sub-vps-16"}
+        parent.base_url, parent.provider = claude.base_url, claude.provider
+        rh.note_main_turn_served_by(parent, claude.provider, claude_headers)   # the real Claude-lane recorder
+        assert time.time() - parent.last_served_at < 5
+        parent.provider, parent.base_url = provider, _LANES[provider][0]
+        assert fork.fork_eligible(parent, _rt(provider), {}) == (False, "warm")
+        rh.note_main_turn_served_by(parent, provider, None)
+        assert fork.fork_eligible(parent, _rt(provider), {}) == (True, "")
+    finally:
+        claude.close()
+        parent.close()
 
 
 @pytest.mark.parametrize("provider,rt", [
@@ -182,10 +203,14 @@ def test_another_provider_never_gets_the_parent_id(provider):
     parent = _parent(provider)
     child = _build(parent)
     try:
+        p_sid, p_scope, _ = _wire(parent)
+        assert _wire(child)[:2] == (_PARENT_SID, p_scope)     # on the fork provider: the parent's
         child.provider = "openrouter"
-        assert rh.wire_session_id(child) == child.session_id
+        c_sid, c_scope, _ = _wire(child)                       # F91 property 3: nothing of the parent's
+        assert c_sid == rh.wire_session_id(child) == child.session_id != _PARENT_SID
+        assert c_scope and c_scope != p_scope and rh.wire_cache_scope(child) is None
         child.provider = provider
-        assert rh.wire_session_id(child) == _PARENT_SID
+        assert rh.wire_session_id(child) == _PARENT_SID and rh.wire_cache_scope(child) == p_scope
     finally:
         child.close()
         parent.close()
@@ -195,9 +220,9 @@ def test_revert_fork_overlay_drops_the_binding():
     parent = _parent("cpa")
     child = _build(parent)
     try:
-        undo = {"_fork_wire_session_id": None, "_inherited_cache_scope": None}
+        undo = {"_fork_wire_session_id": None}
         fork.revert_fork_overlay(child, undo)
-        assert rh.wire_session_id(child) == child.session_id
+        assert rh.wire_session_id(child) == child.session_id and rh.wire_cache_scope(child) is None
     finally:
         child.close()
         parent.close()

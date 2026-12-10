@@ -647,13 +647,25 @@ OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex"})
 OPENAI_SEAT_AFFINITY_TTL_S = 3600
 
 
-def wire_session_id(agent):
-    """The session id this request carries: the parent's for a fork child still on the parent's
-    OpenAI-seat lane, else the agent's own. A fallback to any other provider sends its own id."""
+def _fork_wire_binding(agent):
+    """``(parent session id, parent cache scope)`` while a fork child is on its parent's OpenAI-seat
+    lane, else None: off that provider NOTHING of the parent's rides a request (F91 property 3)."""
     bound = getattr(agent, "_fork_wire_session_id", None)
-    if isinstance(bound, tuple) and len(bound) == 2 and bound[1] and bound[0] == _provider_of(agent):
-        return bound[1]
-    return getattr(agent, "session_id", None)
+    if isinstance(bound, tuple) and len(bound) == 3 and bound[1] and bound[0] == _provider_of(agent):
+        return bound[1], bound[2]
+    return None
+
+
+def wire_session_id(agent):
+    """The session id this request carries: the parent's for a bound fork child, else the agent's own."""
+    bound = _fork_wire_binding(agent)
+    return bound[0] if bound else getattr(agent, "session_id", None)
+
+
+def wire_cache_scope(agent):
+    """The parent's cache scope (prompt_cache_key) for a bound fork child, else None (own scope)."""
+    bound = _fork_wire_binding(agent)
+    return bound[1] if bound else None
 
 
 def note_main_turn_served_by(agent, provider, headers) -> None:
@@ -669,6 +681,7 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
         import time   # no seat header on these lanes: the serve time alone feeds fork_eligible's warm (t_99d7ac4a)
 
         agent.last_served_at = time.time()
+        agent.last_served_on = (provider, agent.last_served_at)   # warm = served on THIS provider (F91)
         return
     if not isinstance(headers, dict):
         return

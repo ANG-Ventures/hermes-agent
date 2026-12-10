@@ -192,6 +192,9 @@ def fork_eligible(
     if not openai_seat and not (isinstance(seat, str) and _POOL_SUB_KEY_RE.fullmatch(seat)):
         return False, "seat_known"   # an OpenAI-seat lane reports no seat; its account rides the session id
     served_at = getattr(parent, "last_served_at", None)
+    if openai_seat:   # warm only if the parent's last served call was on THIS provider (F91 low)
+        on = getattr(parent, "last_served_on", None)
+        served_at = on[1] if isinstance(on, tuple) and len(on) == 2 and on[0] == provider else None
     # warm: now - last_served_at < ttl - 300. A 5m parent gets a negative window and NEVER
     # forks. INTENTIONAL (spec pass-2 RC-2): forks are for human-paced 1h sessions;
     # a machine-paced 5m source's fork is refused. Do not "fix" the margin.
@@ -287,7 +290,6 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         "_tool_snapshot_generation": getattr(child, "_tool_snapshot_generation", 0),
         "_cache_ttl": getattr(child, "_cache_ttl", None),
         "_fork_wire_session_id": getattr(child, "_fork_wire_session_id", None),
-        "_inherited_cache_scope": getattr(child, "_inherited_cache_scope", None),
     }
     child._cached_system_prompt = parent._cached_system_prompt
     child._cached_system_prompt_static = getattr(parent, "_cached_system_prompt_static", None)
@@ -309,10 +311,10 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     if provider in OPENAI_SEAT_PROVIDERS and child._fork_parent_session_id:
         # t_99d7ac4a: the parent's session id (cpa account affinity, codex session_id) and cache scope
         # (prompt_cache_key) for the WHOLE child run: a later call on its own id would let cpa pick another
-        # account cold. Bound to this provider only (relay_headers.wire_session_id).
+        # account cold. Both are bound to this provider only (relay_headers._fork_wire_binding).
         from agent.prompt_cache_scope import resolve_prompt_cache_scope_safe
-        child._fork_wire_session_id = (provider, child._fork_parent_session_id)
-        child._inherited_cache_scope = resolve_prompt_cache_scope_safe(parent) or child._fork_parent_session_id
+        scope = resolve_prompt_cache_scope_safe(parent) or child._fork_parent_session_id
+        child._fork_wire_session_id = (provider, child._fork_parent_session_id, scope)
     child._fork_turn_in_flight = getattr(parent, "_fork_turn_in_flight", False) is True
     child._inherit_mode = "fork"
     return undo

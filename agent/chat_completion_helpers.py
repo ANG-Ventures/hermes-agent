@@ -75,6 +75,7 @@ from agent.fork_ext.relay_headers import (
     stamp_call_id,
     stamp_correlation_headers,
     stamp_bridge_lane,
+    wire_cache_scope,
     wire_session_id,
 )
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
@@ -2491,7 +2492,7 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
         return _build_bedrock_kwargs(agent, api_messages, tools_for_api)
     # Rotation-stable logical cache scope shared by every OpenAI-wire branch
     # (memoized on the agent); anthropic/bedrock above don't use it.
-    cache_scope_id = _prompt_cache_scope_for_agent(agent)
+    cache_scope_id = wire_cache_scope(agent) or _prompt_cache_scope_for_agent(agent)
     builder = _build_codex_kwargs if agent.api_mode == "codex_responses" else _build_chat_completions_kwargs
     return builder(agent, api_messages, tools_for_api, reasoning_config, request_overrides, cache_scope_id)
 
