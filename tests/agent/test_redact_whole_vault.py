@@ -93,22 +93,50 @@ def test_guard_off_switch_turns_it_off(fleet):
     assert PW in redact_registered_vault_values(f"pw {PW}")
 
 
-def test_no_class_table_fails_closed(fleet):
-    """Prism 9872f6754eda: with no class table every field is a password, so the value is masked."""
-    _record(fleet, PW, field="server")
+USER = "TESTONLYuser0005@example.test"  # made up, a username field: printable, never a needle
+
+
+def test_no_class_table_ever_loads_no_field(fleet):
+    """Operator F1: with no good table ever loaded no field is a needle, so usernames and emails stay."""
+    _record(fleet, USER, field="username")
     (fleet / "config" / "secret-classes.json").unlink()
-    assert PW not in redact_registered_vault_values(f"pw {PW}")
+    assert USER in redact_registered_vault_values(f"user {USER}")
 
 
-def test_malformed_class_rule_fails_closed(fleet):
-    """Prism b0ab121ac398: a rule of the wrong shape must not drop the password needles with it."""
-    (fleet / "config" / "secret-classes.json").write_text(
-        json.dumps({"never_print_names": {"password": "password"}, "label_patterns": None,
-                    "printable_names": "username"}), encoding="utf-8")
+@pytest.mark.parametrize("broken", ["{not json", json.dumps({"never_print_names": {"password": "password"},
+                                                             "label_patterns": None, "printable_names": "username"})])
+def test_failed_class_table_load_keeps_the_last_good_table(fleet, broken):
+    """Operator F1: a good load, then a failed one (malformed, read mid-write): usernames and emails stay
+    unmasked, passwords stay masked."""
     _record(fleet, PW)
-    _record(fleet, PW2, field="server")
-    out = redact_registered_vault_values(f"{PW} {PW2}")
-    assert PW not in out and PW2 not in out
+    _record(fleet, USER, field="username")
+    assert redact_registered_vault_values(f"{PW} {USER}") == f"{_ss().VAULT_MASK} {USER}"
+    (fleet / "config" / "secret-classes.json").write_text(broken, encoding="utf-8")
+    with _ss()._LOCK:
+        _ss()._VAULT.clear()
+    assert redact_registered_vault_values(f"{PW} {USER}") == f"{_ss().VAULT_MASK} {USER}"
+
+
+def test_oversized_record_is_skipped_fast_and_counted(fleet):
+    """Operator F2: a record over the 1 MB record cap is never read; the first load stays well under 1 s."""
+    big = " ".join(f"TESTONLYbig{i:09d}" for i in range(1_000_000))  # made up, ~21 MB
+    _record(fleet, big)
+    _record(fleet, PW)
+    before = _ss().WARNINGS.get("vault_record_unreadable", 0)
+    t0 = time.monotonic()
+    out = redact_registered_vault_values(f"pw {PW} big TESTONLYbig000000007")
+    assert time.monotonic() - t0 < 1.0
+    assert PW not in out and "TESTONLYbig000000007" in out
+    assert _ss().WARNINGS.get("vault_record_unreadable", 0) == before + 1
+
+
+def test_needle_inside_the_mask_text_never_grows_the_output(fleet):
+    """Operator F3: a cached value that occurs inside the mask text is dropped, so passes are idempotent."""
+    _record(fleet, "vault-secret")  # made up; a substring of «redacted-vault-secret»
+    _record(fleet, PW)
+    once = redact_registered_vault_values(f"pw {PW}")
+    assert once == f"pw {_ss().VAULT_MASK}"
+    assert redact_registered_vault_values(redact_registered_vault_values(once)) == once
 
 
 def test_paged_class_wins_over_unknown_for_one_token(fleet):
@@ -321,14 +349,19 @@ def test_masked_key_never_takes_a_later_unmasked_key_name(fleet):
         clear_vault_redaction_values()
 
 
-def test_null_class_table_member_fails_closed(fleet):
-    """Prism 5ec982ae2aca: an explicit null member must not skip the cache dir; the table fails closed."""
-    (fleet / "config" / "secret-classes.json").write_text(
-        json.dumps({"never_print_names": {"password": "password"}, "sweep_ignore_names": None}), encoding="utf-8")
+def test_null_class_table_member_keeps_the_last_good_table(fleet):
+    """Prism 5ec982ae2aca: an explicit null member must not skip the cache dir; the last good table is used."""
     _record(fleet, PW)
     _record(fleet, PW2, field="server")
+    assert redact_registered_vault_values(f"value {PW} {PW2}") == f"value {_ss().VAULT_MASK} {PW2}"
+    (fleet / "config" / "secret-classes.json").write_text(
+        json.dumps({"never_print_names": {"password": "password"}, "sweep_ignore_names": None}), encoding="utf-8")
+    with _ss()._LOCK:
+        _ss()._VAULT.clear()
+    failed = _ss().WARNINGS.get("vault_build_failed", 0)
     out = redact_registered_vault_values(f"value {PW} {PW2}")
-    assert PW not in out and PW2 not in out
+    assert out == f"value {_ss().VAULT_MASK} {PW2}"
+    assert _ss().WARNINGS.get("vault_build_failed", 0) == failed
 
 
 def test_routed_entry_keeps_forms_the_launch_entry_learned(fleet, monkeypatch, tmp_path):

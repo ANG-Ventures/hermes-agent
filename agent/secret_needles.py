@@ -4,8 +4,8 @@ A port of hermes-home's ``scripts/lib/secret_classes.py`` (field classes) and ``
 ``scripts/secret-leak-sweep.py``, so the live mask and the weekly sweep look for the same tokens. It lives
 here, in installed code, because loading the sweep script by path ran Python from a path an agent can
 write (Prism 7f16f503bbc6). The only thing read from the fleet root is data: the class table
-``<root>/config/secret-classes.json``. A missing, unreadable or malformed table classes every field a
-password (fail closed). Keep this file and those two in step; nothing here logs a value.
+``<root>/config/secret-classes.json``. A missing, unreadable or malformed table keeps the last good one; with
+none ever loaded no field is a needle. Keep this file and those two in step; nothing here logs a value.
 """
 
 from __future__ import annotations
@@ -32,11 +32,14 @@ NOISE = re.compile("|".join((
     r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}",  # a UUID
 )))
 RECORD = re.compile(r"[0-9a-f]{64}\.json")  # op-cached-read's record name (sha256 of the ref)
+MAX_RECORD_BYTES = 1024 * 1024  # secret_served._MAX_RECORD_BYTES: a larger record is skipped and counted
 
 
-# A missing, unreadable or malformed table: every field is a password (fail closed). An empty table would
-# class every field ``unknown``, which the mask leaves out (Prism 9872f6754eda, b0ab121ac398).
-FAIL_CLOSED = {"unknown_class": "password"}
+# A missing, unreadable or malformed table (read mid-write too): keep the last good table of that root. With
+# none ever loaded, every field is ``unknown``, which the mask leaves out: a failed load never turns
+# usernames and emails into needles (operator read of PR 852, F1).
+NO_TABLE: dict = {}
+_LAST_GOOD: dict = {}
 _NAME_LISTS = ("otp_names", "printable_names", "sweep_ignore_names")
 
 
@@ -64,13 +67,17 @@ def _valid(cfg) -> bool:
     return uc is None or isinstance(uc, str)
 
 
-def load_classes(root: Path) -> dict:
-    """The class table under the fleet root; ``FAIL_CLOSED`` when missing, unreadable or malformed."""
+def load_classes(root: Path) -> tuple:
+    """(class table under the fleet root, read ok). When missing, unreadable or malformed: the last good
+    table of that root, else ``NO_TABLE``."""
     try:
         cfg = json.loads((Path(root) / "config" / "secret-classes.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return dict(FAIL_CLOSED)
-    return cfg if _valid(cfg) else dict(FAIL_CLOSED)
+        cfg = None
+    if _valid(cfg):
+        _LAST_GOOD[str(root)] = cfg
+        return cfg, True
+    return _LAST_GOOD.get(str(root), NO_TABLE), False
 
 
 def _words(name: str) -> str:
@@ -137,6 +144,9 @@ def build_needles(cache_dir: Path, cfg: dict) -> tuple:
         if not RECORD.fullmatch(p.name):
             continue
         try:
+            if p.stat().st_size > MAX_RECORD_BYTES:  # never read: a 20 MB record cost a 68 s load (F2)
+                bad += 1
+                continue
             rec = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             bad += 1

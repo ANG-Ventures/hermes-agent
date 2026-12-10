@@ -585,9 +585,9 @@ def _vault_needles(root: Path, dirs: tuple) -> dict:
     could be scanned. The needle policy is installed code (agent.secret_needles); only the class table is
     read from the fleet root, as data."""
     from agent import secret_needles as sn
-    cfg = sn.load_classes(root)
-    if cfg == sn.FAIL_CLOSED:  # counted, not logged: a pool host has no class table and no cache
-        WARNINGS["vault_classes_fail_closed"] = WARNINGS.get("vault_classes_fail_closed", 0) + 1
+    cfg, ok = sn.load_classes(root)
+    if not ok:  # counted, not logged: a pool host has no class table and no cache
+        WARNINGS["vault_classes_unreadable"] = WARNINGS.get("vault_classes_unreadable", 0) + 1
     out: dict = {}
     for d in dirs:
         try:
@@ -636,7 +636,9 @@ def _vault_reload(key, root: Path) -> None:
     prev = getattr(_LOCAL, "vault_busy", False)
     _LOCAL.vault_busy = True
     try:
-        scanned = {d: {f for tok in toks for f in _forms(tok, tokens=False) if len(f) >= _VAULT_MIN_LEN}
+        # A form inside a mask's own text would re-mask that mask on every later pass (F3): never a needle.
+        scanned = {d: {f for tok in toks for f in _forms(tok, tokens=False)
+                       if len(f) >= _VAULT_MIN_LEN and not any(f in m for m in (VAULT_MASK, MASK))}
                    for d, toks in _vault_needles(root, key).items()}
         with _LOCK:
             for d, forms in scanned.items():  # grow-only per directory, shared by every entry that reads it
