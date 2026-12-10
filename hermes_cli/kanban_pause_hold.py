@@ -440,20 +440,21 @@ def hard_need(body: Optional[str], host: str, cache: dict, conn=None, task_id: s
     ``--workspace-of X`` (the card works in X's directory); a ``--continues`` transfer of state on ``host``. The two
     state needs are read from ``conn`` only; with no ``conn`` only the pin counts."""
     if pinned_to(body, host, cache):
-        return f"host: pin {host}"
+        return f"the host: pin {host}"
     if conn is None or not task_id:
         return None
+    names = _host_names(host, cache)
     row = conn.execute("SELECT workspace_of FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is not None and row[0]:
-        return f"the workspace of {row[0]}"
+        from hermes_cli import kanban_db_workspace as _kbw
+        _owner, where = _kbw.resolve_bind(conn, task_id)     # the directory's host, not ours (Prism ba0152838c77)
+        if where and str(where).lower() in names:
+            return f"the workspace of {row[0]}"
     ev = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = 'continues' "
                       "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
     if ev is not None:
-        try:
-            p = json.loads(ev[0] or "{}")
-        except (TypeError, ValueError):
-            p = {}
-        if isinstance(p, dict) and str(p.get("host") or "").lower() in _host_names(host, cache):
+        p = json.loads(ev[0] or "{}")
+        if str(p.get("host") or "").lower() in names:
             return f"the state of {p.get('parent') or '?'} (--continues)"
     return None
 
@@ -775,17 +776,17 @@ def _row(r, key):
         return None
 
 
-def held_routes(rows, cache: dict) -> dict:
+def held_routes(rows, cache: dict, conn=None) -> dict:
     """Ready-lane PRE-ROUTE pass (Prism 76b7233abe29): ``{task_id: ("wait", reason)}`` for every row the hold
     keeps. The dispatcher routes only the rows NOT in this dict, so ``origin_route`` (which can persist
     ``origin_host=NULL`` under continuation=enforce) never sees a held card. Empty when the switch is off.
-    No ``conn`` here, so a soft-release hard need is the ``host:`` pin only; :func:`gate_rows` (post-route, with
-    ``conn``) holds a ``--continues`` / ``--workspace-of`` card (t_05d03cc4)."""
+    ``conn`` lets a soft-release hard need (``--continues`` / ``--workspace-of``) hold the card HERE, before
+    ``origin_route`` can clear its origin (t_05d03cc4, Prism 37ede440ea93); without it only a ``host:`` pin holds."""
     if not rows or not enabled():
         return {}
     out = {}
     for r in rows:
-        verdict = decide(_row(r, "origin_host"), r["id"], cache, body=_row(r, "body"))
+        verdict = decide(_row(r, "origin_host"), r["id"], cache, body=_row(r, "body"), conn=conn)
         if verdict is not None and verdict[0] == "wait":
             out[r["id"]] = verdict
     return out
@@ -1063,7 +1064,8 @@ def refuse_if_held(conn, task_id: str) -> None:
     scoped = row[1] != "review" or soft_release_on()
     verdict = decide(origin, task_id, {}, body=(row[2] or "") if scoped else None, conn=conn)
     if verdict is not None and verdict[0] == "wait":
-        manifest_id = verdict[1].split(":", 1)[1].rstrip(")")
+        # A soft-release hold appends `` needs <what>)``; the id is what precedes it (Prism aa3d4ed90b2c).
+        manifest_id = verdict[1].split(" needs ", 1)[0].split(":", 1)[1].rstrip(")")
         raise PauseHeld(str(origin), manifest_id, task_id)
 
 

@@ -28,6 +28,15 @@ def _card(conn, body="do the thing", status="ready"):
     return tid
 
 
+def _ran_on(conn, tid, host):
+    """``tid``'s last run was placed on ``host`` (where its directory lives: kanban_db_workspace.bind_host)."""
+    from hermes_cli import kanban_placement_reasons as pr
+    with kb.write_txn(conn):
+        run_id = conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at) "
+                              "VALUES (?, 'alpha', 'done', 1)", (tid,)).lastrowid
+        kb._append_event(conn, tid, pr.WORKER_PLACED_EVENT, {"host": host}, run_id=run_id)
+
+
 def _paused(home):
     """The 12-08 shape: fleet-pause wrote BOTH the legacy manifest and the fwa hold for ci-box."""
     _manifest(home)
@@ -57,7 +66,7 @@ def test_pinned_card_keeps_the_hold_and_names_its_need(home):
         _paused(home)
         res, spawned = _tick(conn, _plan())
         assert tid not in {t for t, _ in spawned}
-        assert res.placement_waits[tid] == f"pause_hold (ci-box:{MID} needs host: pin ci-box)"
+        assert res.placement_waits[tid] == f"pause_hold (ci-box:{MID} needs the host: pin ci-box)"
         assert _runs(conn, tid) == 0
 
 
@@ -71,6 +80,7 @@ def test_card_carrying_state_on_the_host_keeps_the_hold(home, state):
                 kb._append_event(conn, tid, "continues", {"parent": parent, "host": "ci-box"})
             want = f"needs the state of {parent} (--continues))"
         else:
+            _ran_on(conn, parent, "ci-box")
             _set(conn, tid, workspace_of=parent)
             want = f"needs the workspace of {parent})"
         _paused(home)
@@ -93,7 +103,7 @@ def test_fwa_only_hold_also_names_the_need(home):
         tid = _card(conn, "host: ci-box\nx")
         _hold(home)
         verdict = kph.decide("ci-box", tid, {}, body="host: ci-box\nx", conn=conn)
-        assert verdict[0] == "wait" and verdict[1].endswith(" needs host: pin ci-box)"), verdict
+        assert verdict[0] == "wait" and verdict[1].endswith(" needs the host: pin ci-box)"), verdict
 
 
 def test_manifest_only_pause_keeps_the_origin_hold(home):
@@ -140,3 +150,38 @@ def test_kill_switch_restores_the_origin_keyed_hold(home, monkeypatch):
         _set(conn, tid, status="ready", claim_lock=None)
         with pytest.raises(kph.PauseHeld):
             kb.claim_task(conn, tid)
+
+
+@pytest.mark.parametrize("where", [None, "nas-fleet"])
+def test_workspace_of_a_directory_elsewhere_is_soft(home, where):
+    """Prism ba0152838c77: --workspace-of binds the card to the directory's host, not to the paused one."""
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="alpha", body="x")
+        if where:
+            _ran_on(conn, parent, where)
+        tid = _card(conn)
+        _set(conn, tid, workspace_of=parent)
+        _paused(home)
+        assert kph.decide("ci-box", tid, {}, body="do the thing", conn=conn) is None
+
+
+def test_pre_route_pass_holds_a_continues_card(home):
+    """Prism 37ede440ea93: the pre-route pass reads the state need, so origin_route never sees the held card."""
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "continues", {"parent": "t_00000000", "host": "ci-box"})
+        _paused(home)
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+        assert tid in kph.held_routes([row], {}, conn)
+        assert tid not in kph.held_routes([row], {})          # no conn: only a host: pin holds
+
+
+def test_layer2_refusal_carries_the_bare_manifest_id(home):
+    """Prism aa3d4ed90b2c: the ``needs <what>`` suffix is not part of the manifest id."""
+    with kb.connect_closing() as conn:
+        tid = _card(conn, "host: ci-box\nx")
+        _paused(home)
+        with pytest.raises(kph.PauseHeld) as exc:
+            kb.claim_task(conn, tid)
+        assert exc.value.manifest_id == MID, exc.value.manifest_id

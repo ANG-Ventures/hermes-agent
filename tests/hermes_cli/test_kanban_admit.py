@@ -873,7 +873,7 @@ def _site_triggers():
         return "studio", "admit", "status is todo"
 
     def pause_pre(m, ctx):
-        m.setattr(kph, "held_routes", lambda rows, cache: {r["id"]: ("wait", "pause_hold (test)") for r in rows})
+        m.setattr(kph, "held_routes", lambda rows, cache, conn=None: {r["id"]: ("wait", "pause_hold (test)") for r in rows})
         return "studio", "twin", "pause_hold"
 
     def pause_post(m, ctx):
