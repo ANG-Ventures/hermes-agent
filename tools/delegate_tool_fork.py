@@ -217,11 +217,6 @@ def build_fork_runtime(rt: Dict[str, Any], parent: Any) -> Dict[str, Any]:
     forced["reasoning_config"] = copy.deepcopy(getattr(parent, "reasoning_config", None))
     if isinstance(getattr(parent, "max_tokens", None), int):
         forced["max_tokens"] = parent.max_tokens
-    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS
-    if (getattr(parent, "provider", "") or "").strip().lower() in OPENAI_SEAT_PROVIDERS:
-        # t_99d7ac4a: no failover. Another provider or model would take the whole prefix cold, and this
-        # lane has no pin to refuse with: a request that cannot be served ends the child with its error.
-        forced["fallback_model"] = []
     return forced
 
 

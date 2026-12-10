@@ -175,14 +175,13 @@ def test_fresh_child_of_an_openai_seat_parent_sends_its_own_session_id(provider)
 
 
 @pytest.mark.parametrize("provider", sorted(_LANES))
-def test_fork_child_has_no_failover_and_another_provider_never_gets_the_parent_id(provider):
-    """MUST HOLD 4 + 3: no fallback chain (another provider would take the prefix cold), and the bound id
-    is keyed to the lane, so even a provider switch sends the child's own id."""
+def test_another_provider_never_gets_the_parent_id(provider):
+    """MUST HOLD 3: the bound id is keyed to the lane, so a fallback activation (which switches
+    ``provider``) sends the child's own id. Whether a fork's first call may fall back at all is
+    t_855481e7's one code path for every fork child (MUST HOLD 4), not a second rule here."""
     parent = _parent(provider)
-    parent._fallback_chain = [{"provider": "openrouter", "model": "x/y"}]
     child = _build(parent)
     try:
-        assert child._fallback_chain == []
         child.provider = "openrouter"
         assert rh.wire_session_id(child) == child.session_id
         child.provider = provider
