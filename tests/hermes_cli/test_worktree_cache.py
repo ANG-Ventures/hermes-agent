@@ -1245,7 +1245,8 @@ def test_refresh_all_refreshes_a_learned_repo_over_the_transport_its_clone_used(
     s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/other",))
     monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
     assert wc.clone(SSH_URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
-    assert log(env)[-1]["url"] == SSH_URL and log(env)[-1]["reason"] == "no_template"
+    assert log(env)[-1]["transport"] == "ssh" and log(env)[-1]["reason"] == "no_template"
+    assert "url" not in log(env)[-1]
     rc, out, err = _refresh_all(capsys)
     assert any(r["repo"] == SLUG and r["status"] == "built" and r.get("learned") for r in out), (out, err)
     assert not [r for r in err if r.get("repo") == SLUG], err
@@ -1253,15 +1254,17 @@ def test_refresh_all_refreshes_a_learned_repo_over_the_transport_its_clone_used(
     assert log(env)[-1]["cow"] is True
 
 
-def test_learned_url_falls_back_to_the_mirror_origin_for_a_row_without_url(env, monkeypatch):
-    """A log row written before rows carried a URL: the fleet mirror's credential-free origin is used."""
+def test_learned_transport_falls_back_to_the_mirror_origin_for_a_row_without_transport(env, monkeypatch):
+    """A log row with no transport (written before rows carried one, or a failed clone): the fleet mirror's
+    origin decides."""
     _log_row(env, SLUG, "no_template")
-    assert wc.learned_url(SLUG) == URL                                    # no mirror yet: HTTPS
+    assert wc.learned_transport(SLUG) == "https"                          # no mirror yet: HTTPS
     mirror = kc.mirror_path("Kyzcreig", "demo")
     mirror.parent.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
     subprocess.run(["git", "--git-dir", str(mirror), "config", "remote.origin.url", SSH_URL], check=True)
-    assert wc.learned_url(SLUG) == SSH_URL
+    assert wc.learned_transport(SLUG) == "ssh"
+    assert wc.transport_url(SLUG, "ssh") == SSH_URL and wc.transport_url(SLUG, "https") == URL
 
 
 def test_a_failed_learned_refresh_names_the_transport_it_tried(env, cow, monkeypatch, capsys):
@@ -1269,11 +1272,58 @@ def test_a_failed_learned_refresh_names_the_transport_it_tried(env, cow, monkeyp
     s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=())
     monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
     with open(env["base"] / "worktree-cache.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"ts": time.time(), "repo": SLUG, "url": SSH_URL, "reason": "no_template"}) + "\n")
+        f.write(json.dumps({"ts": time.time(), "repo": SLUG, "transport": "ssh", "rc": 0,
+                            "reason": "no_template"}) + "\n")
     rc, out, err = _refresh_all(capsys)
     assert rc == 1
     errs = [r for r in err if r.get("repo") == SLUG and r.get("status") == "error"]
     assert errs and all(r["transport"] == "ssh" and r["url"] == SSH_URL for r in errs), err
+
+
+def test_a_token_in_a_clone_url_reaches_neither_the_log_nor_a_refresh_error(env, cow, monkeypatch, capsys):
+    """Leading whitespace plus userinfo: the log records no URL, only a transport, so no token is written
+    to it or printed by refresh --all (Prism 22f6db130f5b)."""
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=())
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    secret = "ghp_S3CR3TT0K3N"
+    wc.clone(f" https://x-access-token:{secret}@github.com/{SLUG}.git", str(env["base"] / "ws" / "a"),
+             caller="kanban_clone", s=s)
+    capsys.readouterr()
+    _log_row(env, SLUG, "no_template")                                    # learned even if that clone failed
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://nowhere.invalid/")  # HTTPS now fails: an error row
+    rc, out, err = _refresh_all(capsys)
+    assert secret not in (env["base"] / "worktree-cache.jsonl").read_text(encoding="utf-8")
+    assert secret not in json.dumps(out) + json.dumps(err)
+    assert [r for r in err if r.get("repo") == SLUG and r.get("status") == "error"], (out, err)
+
+
+def test_a_failed_https_clone_does_not_override_a_working_ssh_one(env, cow, monkeypatch, capsys):
+    """ssh clone succeeds, a later https clone fails: refresh --all still uses ssh (Prism c988fb3465ce)."""
+    _ssh_only(env, monkeypatch)
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=())
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    assert wc.clone(SSH_URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
+    assert wc.clone(URL, str(env["base"] / "ws" / "b"), caller="kanban_clone", s=s) != 0
+    assert "transport" not in log(env)[-1]
+    assert wc.learned_transport(SLUG) == "ssh"
+    rc, out, err = _refresh_all(capsys)
+    assert rc == 0 and any(r["repo"] == SLUG and r["status"] == "built" for r in out), (out, err)
+
+
+def test_an_https_built_learned_template_refreshes_after_clones_move_to_ssh(env, cow, monkeypatch, capsys):
+    """A clean generation built over HTTPS gets its origin set to the SSH URL before the fetch
+    (Prism 904137b42195)."""
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=())
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    assert wc.refresh(SLUG, learned=True)["status"] == "built"            # HTTPS reachable here
+    _ssh_only(env, monkeypatch)                                           # the host now reaches GitHub over SSH only
+    assert wc.clone(SSH_URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
+    assert log(env)[-1]["transport"] == "ssh"
+    rc, out, err = _refresh_all(capsys)
+    assert rc == 0, err
+    assert any(r["repo"] == SLUG and r["status"] == "refreshed" for r in out), (out, err)
+    gen = wc.current_gen(wc.repo_dir(SLUG))
+    assert _git("config", "--get", "remote.origin.url", cwd=gen) == SSH_URL
 
 
 def test_a_bad_log_ts_does_not_abort_refresh_all(env, cow, monkeypatch, capsys):
