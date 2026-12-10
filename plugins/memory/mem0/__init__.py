@@ -244,6 +244,14 @@ def _url_origin(url: str) -> str:
         return "<unparsed>"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect (it surfaces as the 3xx HTTPError), so a header set on the
+    request is never re-sent to the redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class _DirectRestMem0Client:
     """Small stdlib client for the self-hosted OSS Mem0 server."""
 
@@ -326,7 +334,8 @@ class _DirectRestMem0Client:
 
     def _request_once(self, method: str, path: str, *, body: Optional[dict] = None,
                       params: Optional[dict] = None,
-                      headers: Optional[Dict[str, str]] = None) -> Any:
+                      headers: Optional[Dict[str, str]] = None,
+                      follow_redirects: bool = True) -> Any:
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
         query = urllib.parse.urlencode(clean_params)
@@ -347,7 +356,13 @@ class _DirectRestMem0Client:
             req.add_header(name, value)
 
         try:
-            with urllib.request.urlopen(req, timeout=30, context=self._ssl_context) as resp:
+            if follow_redirects:
+                opened = urllib.request.urlopen(req, timeout=30, context=self._ssl_context)
+            else:  # a redirect is an HTTPError: the X-API-Key never goes to another URL
+                opened = urllib.request.build_opener(
+                    urllib.request.HTTPSHandler(context=self._ssl_context),
+                    _NoRedirectHandler()).open(req, timeout=30)
+            with opened as resp:
                 raw = resp.read()
         except urllib.error.URLError as e:
             if isinstance(e, urllib.error.HTTPError):
@@ -398,7 +413,7 @@ class _DirectRestMem0Client:
             self._recall_log_probe = (key, False)
             return False
         try:
-            self._request_once("GET", "/pages")
+            self._request_once("GET", "/pages", follow_redirects=False)
             verdict = True
         except urllib.error.HTTPError as e:
             if e.code == 401:  # rotated key: no verdict for the old one; ask again next time

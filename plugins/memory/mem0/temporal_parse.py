@@ -192,14 +192,15 @@ def _month_match(rex: "re.Pattern", query: str, group: int,
 def _named_month(query: str) -> Optional[Tuple[int, Optional[str]]]:
     """(month, written year or None) for the first month the question names, else None.
 
-    A month with an early / mid / late qualifier counts first ("late May it rained,
-    around the 27th"), then any month word, a bare "may" checked for the verb.
+    The earliest valid month in the question wins. A month with an early / mid / late
+    qualifier is valid even as "May" followed by a pronoun ("late May it rained, around
+    the 27th"); any other month word is valid unless it is the verb "may".
     """
-    m = _month_match(_RE_PART_MONTH, query, 2, qualifier=1)
-    if m:
-        return _MONTHS[m.group(2).lower()], m.group(3)
-    m = _month_match(_RE_ANY_MONTH, query, 1, qualifier=2)
-    return (_MONTHS[m.group(1).lower()], m.group(2)) if m else None
+    part = _month_match(_RE_PART_MONTH, query, 2, qualifier=1)
+    word = _month_match(_RE_ANY_MONTH, query, 1, qualifier=2)
+    if part and (word is None or part.start(2) <= word.start(1)):
+        return _MONTHS[part.group(2).lower()], part.group(3)
+    return (_MONTHS[word.group(1).lower()], word.group(2)) if word else None
 
 
 def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:

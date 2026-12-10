@@ -1138,6 +1138,12 @@ def _rest_client_with_server(statuses):
                 self.rfile.read(n)
             seen.append((self.command, self.path, self.headers.get_all("X-Mem0-No-Recall-Log")))
             code = statuses.get(self.path, 200)
+            if code in (301, 302, 307, 308):
+                self.send_response(code)
+                self.send_header("Location", "/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             body = b'{"results": []}' if code == 200 else b'{"detail": "no"}'
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
@@ -1178,6 +1184,16 @@ def test_rest_client_recall_log_probe_is_get_pages_and_cached(status, verdict):
     finally:
         server.shutdown()
     assert seen == [("GET", "/pages", None)]                 # one probe per key
+
+
+def test_rest_client_recall_log_probe_never_follows_a_redirect():
+    """Prism 09991063b8c0: the probe does not re-send X-API-Key to a redirect target; a redirect is 'no'."""
+    client, seen, server = _rest_client_with_server({"/pages": 302})
+    try:
+        assert client.recall_log_suppressible() is False
+    finally:
+        server.shutdown()
+    assert [s[1] for s in seen] == ["/pages"]                # /elsewhere never requested
 
 
 def test_rest_client_recall_log_probe_network_error_is_no_and_not_cached():

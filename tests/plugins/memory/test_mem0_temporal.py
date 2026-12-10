@@ -269,6 +269,14 @@ def test_qualified_may_is_always_the_month(query, first, last):
     assert _pt_days(parse_temporal_window(query, reference_date=DEC9)) == (first, last)
 
 
+def test_earliest_month_anchors_the_bare_day_over_a_later_qualified_month():
+    """Prism 78d174f98fae: a later 'late July' must not steal the bare day from 'June 2025'."""
+    win = parse_temporal_window(
+        "In June 2025, around the 3rd, what did we decide about the late July rollout?",
+        reference_date=DEC9)
+    assert _pt_days(win) == (date(2025, 6, 3), date(2025, 6, 3))
+
+
 @pytest.mark.parametrize("query", [
     "May I see the notes?",              # bare modal May, no other date word
     "May we talk about the 3rd item?",
