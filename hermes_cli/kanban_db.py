@@ -6066,7 +6066,9 @@ def body_repos(body: Optional[str]) -> set[str]:
     repos: set[str] = set()
     for m in _FACTORY_REPO_LINE_RE.finditer(body or ""):
         text = m.group(1)
-        if not text.strip():  # bare heading: the list items directly under it, up to the first non-item line
+        # Bare heading: the list items directly under it, up to the first non-item line. ``**Repos:**`` leaves the
+        # closing ``**`` after the colon, which is still a bare heading (Prism aed033c87256).
+        if not text.strip(" \t*_`"):
             items = []
             for line in (body or "")[m.end():].splitlines()[1:]:
                 im = _FACTORY_LIST_ITEM_RE.match(line)
@@ -6079,7 +6081,9 @@ def body_repos(body: Optional[str]) -> set[str]:
         line_repos: dict[str, str] = {}
         rest: list[str] = []
         for w in words:
-            w = re.sub(r"#\d+$", "", w)  # ``owner/name#12`` is a PR ref in that repo (t_31ed38d1)
+            # ``owner/name#12`` is a PR ref in that repo; a path keeps its ``#N``, unresolved (Prism 7d52c0ce4d83)
+            if re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+#\d+", w):
+                w = w.rsplit("#", 1)[0]
             om = _FACTORY_OWNER_NAME_RE.match(w) if not w.startswith((".", "~", "/")) else None
             if om:
                 name = om.group(2).lower()

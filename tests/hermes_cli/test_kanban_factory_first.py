@@ -201,7 +201,10 @@ FOS_CP = {"ang-ventures/fleet-ops-scripts", "ang-ventures/claude-pool"}
     "Repos: `ANG-Ventures/fleet-ops-scripts` / `ANG-Ventures/claude-pool`\n",
     "Repos: ANG-Ventures/fleet-ops-scripts, ANG-Ventures/claude-pool (both on main)\n",
     "Repos: ANG-Ventures/fleet-ops-scripts#12, ANG-Ventures/claude-pool#3\n",
-], ids=["comma", "two-lines", "dash-list", "star-and-numbered-list", "slash", "both", "pr-refs"])
+    "**Repos:**\n- ANG-Ventures/fleet-ops-scripts\n- ANG-Ventures/claude-pool\n",
+    "__Repos:__  \n* ANG-Ventures/fleet-ops-scripts\n* ANG-Ventures/claude-pool\n",
+], ids=["comma", "two-lines", "dash-list", "star-and-numbered-list", "slash", "both", "pr-refs", "bold-list",
+        "underscore-bold-list"])
 def test_two_factory_repos_refused(kanban_home, body):
     """t_31ed38d1: a card whose Repo lines name two factory repos and nothing else is refused, no row."""
     (kanban_home / "config.yaml").write_text(TWO_FACTORY_CFG)
@@ -219,7 +222,8 @@ def test_two_factory_repos_refused(kanban_home, body):
     "Repos:\n- ANG-Ventures/fleet-ops-scripts\n- ~/.hermes (hermes-home)\n",
     "Repos:\n- ANG-Ventures/fleet-ops-scripts\n- ANG-Ventures/claude-pool\n"
     "factory-fallback: the factory poller is down until the NAS is back\n",
-], ids=["comma-other", "list-other", "list-home-path", "list-fallback"])
+    "Repos: ANG-Ventures/fleet-ops-scripts, ./artifacts/fleet-ops-scripts#12\n",
+], ids=["comma-other", "list-other", "list-home-path", "list-fallback", "path-with-pr-suffix"])
 def test_one_factory_one_other_or_fallback_admitted(kanban_home, body):
     """t_31ed38d1: one factory repo plus another repo is admitted; a fallback line admits two factory repos."""
     (kanban_home / "config.yaml").write_text(TWO_FACTORY_CFG)
