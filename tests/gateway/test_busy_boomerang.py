@@ -166,6 +166,52 @@ async def test_pool_full_is_refused_not_joined(rig, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_failed_dispatch_logs_the_exception_and_the_reply_carries_none_of_it(rig, monkeypatch, caplog):
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = parent
+    secret = "/Users/someone/.hermes/profiles/private/config.yaml"
+
+    def _boom(**_kw):
+        raise PermissionError(f"[Errno 13] Permission denied: '{secret}'")
+
+    monkeypatch.setattr("tools.delegate_tool.delegate_task", _boom)
+    try:
+        with caplog.at_level("ERROR", logger="gateway.busy_boomerang"):
+            reply = await _boomerang(runner)
+    finally:
+        parent.close()
+    assert reply == "/boomerang: not started; the dispatch failed. The running turn is unchanged."
+    assert secret not in reply and "PermissionError" not in reply
+    [rec] = [r for r in caplog.records if r.name == "gateway.busy_boomerang"]
+    assert SK in rec.getMessage() and rec.exc_info and secret in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_reply_does_not_wait_on_a_full_turn_pool(rig, monkeypatch):
+    """Every turn-pool worker is held by a running turn (an operator-capped pool); the dispatch must not
+    queue behind them."""
+    import concurrent.futures
+
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = parent
+    fake = _fake(monkeypatch, build=False)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="hermes-gateway")
+    hold = threading.Event()
+    pool.submit(hold.wait, 30)
+    runner._executor = pool
+    try:
+        reply = await asyncio.wait_for(_boomerang(runner), timeout=5)
+    finally:
+        hold.set()
+        pool.shutdown(wait=True)
+        parent.close()
+    assert reply.startswith("/boomerang started from the last finished turn")
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("text,expected", [
     ("/boomerang", "Usage: /boomerang"),
     ("/boomerang --summary do it", "/boomerang: --summary was removed"),

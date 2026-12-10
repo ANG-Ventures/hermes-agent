@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _STARTED = "/boomerang started from the last finished turn{hidden}; its result returns here when it finishes. delegation {did}"
 _HIDDEN = " (the turn in flight is not visible to it)"
@@ -22,8 +25,9 @@ def refusal(why: str) -> str:
 
 
 def _dispatch(runner: Any, parent: Any, task: str, event: Any, source: Any, quick_key: str) -> tuple:
-    """``(raw_result | None, refusal_reason | None)``. Blocking; runs on the turn pool with the same
-    session binding a turn makes, so delegate_task routes the result to this session."""
+    """``(raw_result | None, refusal_reason | None)``. Blocking; runs off the turn pool (asyncio.to_thread,
+    which copies the context) with the same session binding a turn makes, so delegate_task routes the
+    result to this session."""
     from gateway.session_context import clear_session_vars, session_history_delivery_supported
     from tools.approval_context import reset_current_session_key, set_current_session_key
     from tools.async_delegation import _current_origin_session_id
@@ -76,10 +80,12 @@ async def busy_boomerang(runner: Any, event: Any, quick_key: str, source: Any) -
     if parent is None:
         return refusal(no_turn)
     try:
-        raw, reason = await runner._run_in_executor_with_context(  # noqa: SLF001
-            _dispatch, runner, parent, task, event, source, quick_key)
-    except Exception as exc:
-        return refusal(f"the dispatch failed ({type(exc).__name__}: {exc})")
+        # Off the turn pool: a capped turn pool full of running turns must not hold this reply.
+        raw, reason = await asyncio.to_thread(_dispatch, runner, parent, task, event, source, quick_key)
+    except Exception:
+        # The exception text can name local paths; it goes to the log, never to the chat.
+        logger.exception("busy /boomerang dispatch failed (session %s)", quick_key)
+        return refusal("the dispatch failed")
     if reason:
         return refusal(REFUSAL_REASONS.get(str(reason).split(":", 1)[0], reason))
     try:
