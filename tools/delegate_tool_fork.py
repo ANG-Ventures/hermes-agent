@@ -136,8 +136,30 @@ def fork_prefix_messages(history: Any) -> Optional[List[Dict[str, Any]]]:
         # not a completed turn: the cut goes before it and its user message (t_8e5ac5a5 r2, F54 #4).
         if (isinstance(msg, dict) and msg.get("role") == "assistant" and not msg.get("tool_calls")
                 and msg.get("finish_reason") != "incomplete"):
-            return history[: idx + 1]
+            return _drop_folded_user_rows(history[: idx + 1])
     return None
+
+
+def _drop_folded_user_rows(prefix: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop the user rows the parent's alternation repair already folded into the user row before them.
+
+    Mid-turn the parent's history list still holds the absorbed rows while their survivor dict carries the
+    merged text (t_b3f81064): the child's own repair would fold them a second time. Read-only on the rows."""
+    from agent.message_metadata import MERGED_TURN_PREFIX
+
+    def _text_user(m: Any) -> bool:
+        return isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+
+    out, i = [], 0
+    while i < len(prefix):
+        msg, i, run = prefix[i], i + 1, []
+        out.append(msg)
+        while _text_user(msg) and MERGED_TURN_PREFIX in msg and i + len(run) < len(prefix) and _text_user(prefix[i + len(run)]):
+            run.append(prefix[i + len(run)])
+        tail = "\n\n".join(m["content"] for m in run if m["content"])
+        if tail and msg["content"].endswith("\n\n" + tail):
+            i += len(run)
+    return out
 
 
 def _has_orphan_tool_calls(messages: List[Dict[str, Any]]) -> bool:

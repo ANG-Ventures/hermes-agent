@@ -143,6 +143,76 @@ def test_fork_first_request_prefix_byte_identical_to_parent_next_request():
     assert child_req["extra_headers"][_PIN] == _SEAT
 
 
+def test_mid_turn_fork_over_merged_user_pair_matches_parent_wire():
+    """t_b3f81064: an async delegation result row followed by the next user turn is a durable
+    user;user pair the per-request repair merges in place. A fork dispatched during that turn
+    copies ``_session_messages``; it must hold the repaired rows the parent sent, not the
+    pre-repair list whose shared dict already carries the merged text (the child re-merged it
+    and duplicated the absorbed turn: live read_share 0.716)."""
+    parent = _make_parent()
+    history = [
+        {"role": "user", "content": "The Kestrel canary is at 12 percent."},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "[Delegation deleg_fd0433aa completed]\nrow-4 result: green.",
+         "display_kind": "async_delegation_complete", "display_metadata": {"delegation_id": "deleg_fd0433aa"}},
+        {"role": "user", "content": "Good. What about the Heron?"},
+        {"role": "assistant", "content": "Heron is fine."},
+    ]
+    tool_use = SimpleNamespace(
+        content=[SimpleNamespace(type="tool_use", id="toolu_01", name="read_file", input={"path": "/nonexistent"})],
+        stop_reason="tool_use", stop_sequence=None, model="claude-fable-5-1", usage=None)
+    captured, snap = [], {}
+
+    def _create(kwargs, **_kw):
+        captured.append(copy.deepcopy(kwargs))
+        if len(captured) == 1:  # the delegate_task of this response runs before the tool round ends
+            snap["session_messages"] = copy.deepcopy(parent._session_messages)
+            return tool_use
+        return _anthropic_response("done")
+
+    with ExitStack() as stack:
+        _patches(stack)
+        stack.enter_context(patch.object(parent, "_create_request_anthropic_client", return_value=MagicMock()))
+        stack.enter_context(patch.object(parent, "_anthropic_messages_create", side_effect=_create))
+        stack.enter_context(patch.object(parent, "_save_trajectory"))
+        stack.enter_context(patch.object(parent, "_cleanup_task_resources"))
+        stack.enter_context(patch("model_tools.handle_function_call", return_value="no such file"))
+        parent.run_conversation("Fork a child to verify the canary.", conversation_history=copy.deepcopy(history))
+    parent._session_messages = snap["session_messages"]
+    parent._fork_turn_in_flight = True
+    child = _build(parent)
+    assert child._inherit_mode == "fork"
+    child_req = _child_first_request(child)
+    parent_msgs, child_msgs = captured[0]["messages"], child_req["messages"]
+    cut = len(child_msgs) - 1  # everything before the frame turn is the inherited prefix
+
+    def _bytes(msgs):  # cache breakpoints sit on each request's own tail; compare everything else
+        def _strip(o):
+            if isinstance(o, dict):
+                return {k: _strip(v) for k, v in o.items() if k != "cache_control"}
+            return [_strip(v) for v in o] if isinstance(o, list) else o
+        return json.dumps(_strip(msgs), sort_keys=True, default=str)
+
+    assert _bytes(child_msgs[:cut]) == _bytes(parent_msgs[:cut])
+    assert json.dumps(child_msgs).count("What about the Heron?") == 1
+
+
+def test_fork_prefix_drops_only_rows_the_survivor_already_folded():
+    """t_a8bd8222: read-only on the parent's rows; a pair the repair has not merged stays as it is."""
+    from agent.message_metadata import MERGED_TURN_PREFIX
+
+    done = {"role": "assistant", "content": "ok"}
+    a, b = {"role": "user", "content": "A"}, {"role": "user", "content": "B"}
+    c = {"role": "user", "content": "C"}
+    assert fork.fork_prefix_messages([a, b, done]) == [a, b, done]  # not merged yet: the child repairs it
+    s = {"role": "user", "content": "A\n\nB\n\nC", MERGED_TURN_PREFIX: "A\n\nB"}  # survivor that folded b and c
+    before = copy.deepcopy([s, b, c, done])
+    assert fork.fork_prefix_messages([s, b, c, done]) == [s, done]
+    assert [s, b, c, done] == before
+    other = {"role": "user", "content": "D"}  # text the survivor never absorbed stays
+    assert fork.fork_prefix_messages([s, other, done]) == [s, other, done]
+
+
 @pytest.mark.parametrize("mode", ["fork", None])
 def test_parent_route_policy_survives_eligible_fork_and_fresh(mode):
     parent = _warm_parent()
