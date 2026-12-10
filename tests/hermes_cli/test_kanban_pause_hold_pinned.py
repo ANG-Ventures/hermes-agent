@@ -243,7 +243,9 @@ def test_kill_switch_restores_the_origin_keyed_hold(home, enforce, monkeypatch):
             kb.claim_task(conn, tid)
 
 
-def test_review_card_keeps_the_origin_keyed_hold(home):
+def test_review_card_keeps_the_origin_keyed_hold(home, monkeypatch):
+    # soft release off: the review lane is origin-keyed as before (on, see test_kanban_pause_hold_soft.py)
+    monkeypatch.setenv(kph.SOFT_ENV, "0")
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="r", assignee="alpha", body="host: any\nx")
         _set(conn, tid, status="review", origin_host="ci-box")
