@@ -4423,7 +4423,7 @@ def test_shutdown_during_wait_leaves_the_claim_open_and_logs_no_child(env, monke
     assert env["adapter"].sent == [] and env["adapter"].handled == []
 
 
-def test_kill_at_minute_20_of_a_wait_is_redispatched_once_by_mains_reconcile(env):
+def test_kill_at_minute_20_of_a_wait_is_redispatched_once_by_mains_reconcile(env):  # noqa: source-proxy structural: the card asks for no reconciler diff against main; the redispatch is exercised above it
     """A waiting claim is CLAIMED with main's 45 min: a restart 20 min in redispatches it as any young claim;
     the reconciler and the restart check carry no wait code."""
     import inspect
@@ -4474,6 +4474,17 @@ def test_busy_parent_mode_config_cases(monkeypatch, caplog, cfg, entry, want, wa
     with caplog.at_level("WARNING", logger="gateway.kanban_boomerang_wake"):
         assert ah.busy_parent_mode(entry) == want
     assert len([r for r in caplog.records if "busy-parent mode" in r.getMessage()]) == warns
+
+
+def test_busy_parent_mode_warning_never_logs_the_value(monkeypatch, caplog):
+    """The read expands ${VAR}: an invalid value may be a secret, so the warning names its type only."""
+    from hermes_cli import config as vc
+
+    monkeypatch.setattr(vc, "load_config_readonly", lambda: {"kanban": {"boomerang_busy_parent": "cedar-plum-violet-lake"}})
+    with caplog.at_level("WARNING", logger="gateway.kanban_boomerang_wake"):
+        assert ah.busy_parent_mode({}) == "wait"
+    msgs = [r.getMessage() for r in caplog.records if "busy-parent mode" in r.getMessage()]
+    assert len(msgs) == 1 and "cedar-plum-violet-lake" not in msgs[0] and "a str value" in msgs[0]
 
 
 def test_busy_parent_default_is_wait():

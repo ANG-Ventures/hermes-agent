@@ -3022,13 +3022,14 @@ def busy_parent_mode(entry: dict) -> str:
         value, rows = kanban.get("boomerang_busy_parent", BUSY_WAIT), kanban.get("boomerang_busy_parent_rows")
         if isinstance(rows, dict) and entry.get("row") in rows:
             value = rows[entry.get("row")]
-        elif rows is not None and not isinstance(rows, dict):
-            value = f"rows not a mapping ({type(rows).__name__})"
+        why = None if rows is None or isinstance(rows, dict) else f"rows not a mapping ({type(rows).__name__})"
     except Exception as exc:
-        value = f"unreadable config ({type(exc).__name__})"
-    if value in (BUSY_WAIT, BUSY_INSTANT):
+        why = f"unreadable config ({type(exc).__name__})"
+    if why is None and value in (BUSY_WAIT, BUSY_INSTANT):
         return value
-    logger.warning("kanban boomerang-wake: busy-parent mode %r is not wait|instant; using wait", value)
+    # never the value itself: the read expands ${VAR} references, so it may be a secret (Prism 78b7e704ec30)
+    logger.warning("kanban boomerang-wake: busy-parent mode is not wait|instant (%s); using wait",
+                   why or f"a {type(value).__name__} value")
     return BUSY_WAIT
 
 
