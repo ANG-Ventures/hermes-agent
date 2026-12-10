@@ -1281,8 +1281,14 @@ _OTP_SEED_LABELED_RE = re.compile(
 )
 
 
-# Off only for the structural guard's backstop over a rebuild of already-masked pattern output (Prism 42f2bb1d2fe4).
-_SSN_LABEL_OFF = contextvars.ContextVar("_redact_ssn_label_off", default=False)
+# Set only for the structural guard's backstop over a rebuild: a labelled-SSN match whose label-to-digits gap holds a
+# mask (`"ssn":"*********","id":[9d]`) reaches across an already-masked value into the next field, and is left alone
+# (Prism 42f2bb1d2fe4, 136c07439e4c).
+_SSN_LABEL_SKIP_MASKED = contextvars.ContextVar("_redact_ssn_label_skip_masked", default=False)
+
+
+def _ssn_label_crosses_mask(m) -> bool:
+    return _SSN_LABEL_SKIP_MASKED.get() and "*" in m.group(1)
 
 
 def _ssn_otp_enabled() -> bool:
@@ -1306,7 +1312,8 @@ def _redact_ssn_and_otp_seeds(text: str) -> str:
     # Substring gates on one lowered copy (~0.1 ms / 200 KB) keep the label regexes off ordinary output.
     low = text.lower()
     ssn_dashed = "-" in text and any(_ssn_dashed_hit(text, m.start()) for m in _SSN_DASHED_RE.finditer(text))
-    ssn_labeled = ("ssn" in low or "social" in low) and not _SSN_LABEL_OFF.get() and _SSN_LABELED_RE.search(text)
+    ssn_labeled = ("ssn" in low or "social" in low) and any(
+        not _ssn_label_crosses_mask(m) for m in _SSN_LABELED_RE.finditer(text))
     otp_uri = "otpauth" in low and _OTPAUTH_SECRET_RE.search(text)
     otp_labeled = (("secret" in low or "setup" in low or "authenticator" in low or "manual" in low)
                    and _OTP_SEED_LABELED_RE.search(text))
@@ -1321,7 +1328,8 @@ def _redact_ssn_and_otp_seeds(text: str) -> str:
     if ssn_labeled:
         # A JSON/dict value (`"ssn": 123456789`) gets a quoted mask so the document still parses.
         text = _SSN_LABELED_RE.sub(
-            lambda m: m.group(1) + ('"*********"' if _QUOTED_KEY_TAIL_RE.search(m.group(1)) else "*********"), text)
+            lambda m: m.group(0) if _ssn_label_crosses_mask(m)
+            else m.group(1) + ('"*********"' if _QUOTED_KEY_TAIL_RE.search(m.group(1)) else "*********"), text)
     return text
 
 
@@ -1416,16 +1424,16 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
 _JSON_GUARD_OFF = contextvars.ContextVar("_redact_json_guard_off", default=False)
 
 
-def _pattern_pass(fn, text: str, ssn_label: bool = True) -> str:
+def _pattern_pass(fn, text: str, skip_masked_label: bool = False) -> str:
     """``fn`` (a redact entry point) with the structural guard switched off: the regex passes only.
-    ``ssn_label=False`` also switches off the labelled-SSN pattern."""
+    ``skip_masked_label``: a labelled-SSN match whose gap holds a mask is left alone."""
     token = _JSON_GUARD_OFF.set(True)
-    label_token = _SSN_LABEL_OFF.set(True) if not ssn_label else None
+    label_token = _SSN_LABEL_SKIP_MASKED.set(True) if skip_masked_label else None
     try:
         return fn(text)
     finally:
         if label_token is not None:
-            _SSN_LABEL_OFF.reset(label_token)
+            _SSN_LABEL_SKIP_MASKED.reset(label_token)
         _JSON_GUARD_OFF.reset(token)
 
 
@@ -1515,10 +1523,10 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
     rebuilt = lead + _json_dumps_literals(redacted, ensure_ascii=False, **_json_layout(doc, body)) + tail
     # Backstop: one pattern pass over the rebuild. A change that parses is taken; a change that does not means
     # the rebuild left something the patterns mask, so the pattern output of the input stands (masked beats
-    # parseable). Rebuilt from the pattern output (no ``pair``), every labelled SSN of the input is masked already;
-    # a new label match can only reach across a digit-free mask into the next field (``"ssn":"*********","id":[9d]``),
-    # so the labelled-SSN pattern stays off there (Prism 42f2bb1d2fe4). The walk masks SSNs under SSN keys.
-    again = _pattern_pass(leaf, rebuilt, ssn_label=pair is not None)
+    # parseable). On both routes the walk has masked the SSN keys' values; a label match whose gap crosses one of
+    # those masks reaches into the next field (``"ssn":"*********","id":[9d]``) and is skipped (Prism 42f2bb1d2fe4,
+    # 136c07439e4c). Label matches that cross no mask still run.
+    again = _pattern_pass(leaf, rebuilt, skip_masked_label=True)
     if again != rebuilt:
         try:
             parse(again.strip())

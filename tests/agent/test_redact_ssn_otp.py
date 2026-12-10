@@ -406,3 +406,18 @@ def test_backstop_does_not_reach_across_a_masked_ssn_into_a_sibling(id_value, la
     for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
         assert _NESTED_SSN not in out and nested not in out, out
         assert json.loads(out)["id"] == sid, out
+
+
+@pytest.mark.parametrize("layout", _NESTED_LAYOUTS, ids=["compact", "default", "indent2"])
+@pytest.mark.parametrize("id_value", ["list", "scalar"])
+def test_fallback_rebuild_does_not_reach_across_a_masked_ssn(id_value, layout):
+    # Prism 136c07439e4c: a numeric SSN in an array breaks the first pass, so the guard rebuilds from the input.
+    # Its backstop must not match from a masked ssn across into the id either, or the nested SSN came back.
+    import json
+    other, nested, backup = "9876" + "54321", "2345" + "67890", "3456" + "78901"
+    sid = [int(other)] if id_value == "list" else int(other)
+    raw = json.dumps({"ssn": _NESTED_SSN, "id": sid, "person": {"ssn": {"history": {"value": nested}}},
+                      "backup": {"ssn": [int(backup)]}}, **layout)
+    for out in (redact_sensitive_text(raw, force=True), redact_terminal_output(raw, "cat report.json")):
+        assert _NESTED_SSN not in out and nested not in out and backup not in out, out
+        assert json.loads(out)["id"] == sid, out
