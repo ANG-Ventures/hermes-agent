@@ -353,21 +353,28 @@ class RefusalBreakerVerdict:
 
     action: str
     result: Optional[Dict[str, Any]] = None
+    # This turn was let through at half-open: every later call of the same turn goes upstream,
+    # so a turn that was sent is never told it was not (Prism a3e314f25b5a).
+    refusal_breaker_pass: bool = False
 
 
 def refusal_breaker_guard(
     agent: Any, *, conversation_history: Any, messages: Any, api_call_count: Any,
+    refusal_breaker_pass: bool = False,
 ) -> RefusalBreakerVerdict:
     """No upstream call once this provider/model refused this session's history twice
     (``agent/refusal_breaker.py``, t_fd224746). Never falls back; never breaks the loop on error."""
+    if refusal_breaker_pass:
+        return RefusalBreakerVerdict("fallthrough", refusal_breaker_pass=True)
     try:
         from agent import refusal_breaker
 
-        if not refusal_breaker.blocked(
+        state = refusal_breaker.check(
             getattr(agent, "session_id", None), getattr(agent, "provider", None),
             getattr(agent, "model", None), conversation_history,
-        ):
-            return RefusalBreakerVerdict("fallthrough")
+        )
+        if state != refusal_breaker.BLOCK:
+            return RefusalBreakerVerdict("fallthrough", refusal_breaker_pass=state == refusal_breaker.PASS)
         logger.warning(
             "%srefusal breaker: %s/%s refused session %s twice; no upstream call this turn",
             getattr(agent, "log_prefix", ""), agent.provider, agent.model, agent.session_id,

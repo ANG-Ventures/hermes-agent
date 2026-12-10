@@ -1493,6 +1493,7 @@ class _LoopState:
     # Routes a rebuilt-for-fallback restart already moved to this turn: a new route gets a
     # fresh ``restart_count`` allowance (t_5e3d611f), a repeat keeps counting.
     restart_routes: set = field(default_factory=set)
+    refusal_breaker_pass: bool = False  # let through at half-open: the rest of the turn goes up
     _outer_error_count: int = 0  # outer-loop exceptions this turn (#92450), see _MAX_OUTER_LOOP_ERRORS
     truncated_tool_call_retries: int = 0
     truncated_response_parts: List[tuple[str, bool]] = field(default_factory=list)

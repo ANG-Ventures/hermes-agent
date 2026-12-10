@@ -371,3 +371,73 @@ def test_non_refusal_400_never_arms(agent):
         counts = [_turn(agent, m, HISTORY, [_plain()] * 5)[1] for m in ("one", "two", "three")]
     assert all(c >= 1 for c in counts)
     assert not refusal_breaker._entries
+
+
+def _server_error():
+    body = {"error": {"message": "upstream overloaded", "type": "server_error"}}
+    return _APIError("upstream overloaded", status_code=503, body=body)
+
+
+def test_half_open_turn_is_never_told_it_was_not_sent(agent, monkeypatch):
+    # Prism a3e314f25b5a (Apollo 13:10 ruling 1): the half-open pass is per TURN. The let-through
+    # turn's first call fails retryably; its retry still goes upstream and the turn returns the
+    # real provider error, not the "not sent" notice. A new turn a minute later is blocked.
+    _setup(agent)
+    now = [1000.0]
+    monkeypatch.setattr(refusal_breaker, "_clock", lambda: now[0])
+    monkeypatch.setattr("time.sleep", lambda *_a, **_k: None)
+    with _cfg():
+        _arm(agent, now)
+        r, probe = _turn(agent, "probe", HISTORY, [_server_error()] * 10)
+        now[0] += 60
+        r2, c2 = _turn(agent, "next", HISTORY, [_refusal()])
+    assert probe >= 2  # the retries of the let-through turn reached upstream (before the fix: 1)
+    assert r.get("error_code") != refusal_breaker.ERROR_CODE and not r.get("refusal_breaker")
+    assert refusal_breaker.NOTICE not in str(r.get("final_response") or "")
+    assert refusal_breaker.NOTICE not in str(r.get("error") or "")
+    assert "didn't answer after 3 attempts" in r["final_response"]  # the real retries-exhausted error
+    assert c2 == 0 and r2["final_response"] == refusal_breaker.NOTICE
+
+
+def _img(tag):
+    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tag}"}}
+
+
+def _image_turn(agent, caption, image, side_effect):
+    agent.client.chat.completions.create.reset_mock()
+    agent.client.chat.completions.create.side_effect = side_effect
+    with (
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        agent.run_conversation([{"type": "text", "text": caption}, image],
+                               conversation_history=list(HISTORY), persist_user_message=caption)
+    return agent.client.chat.completions.create.call_count
+
+
+def test_same_caption_different_images_arms(agent):
+    # Prism 948beca229b7 (Apollo 13:10 ruling 2): resend identity = clean text + a digest of the
+    # message's non-text parts, so two different images under one caption are two messages.
+    _setup(agent)
+    with _cfg():
+        _image_turn(agent, "what is this", _img("AAAA"), [_refusal()])
+        _image_turn(agent, "what is this", _img("BBBB"), [_refusal()])
+        _, c3 = _turn(agent, "three", HISTORY, [_refusal()])
+    assert c3 == 0
+
+
+def test_same_caption_same_image_twice_does_not_arm(agent):
+    _setup(agent)
+    with _cfg():
+        _image_turn(agent, "what is this", _img("AAAA"), [_refusal()])
+        _image_turn(agent, "what is this", _img("AAAA"), [_refusal()])
+        _, c3 = _turn(agent, "three", HISTORY, [_mock_response(content="ok", finish_reason="stop")])
+    assert c3 == 1
+
+
+def test_identity_without_non_text_parts_is_unchanged():
+    # No image/file parts: the identity is exactly the clean-text digest it was before.
+    msgs = HISTORY + [{"role": "user", "content": [{"type": "text", "text": "[id 1]\n\none"}]}]
+    assert refusal_breaker._resend_identity(msgs, len(HISTORY), "one") == refusal_breaker._digest(
+        [{"role": "user", "content": "one"}], 1)

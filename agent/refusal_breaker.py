@@ -14,7 +14,7 @@ of a false block instead:
   resend of one refused message does not count twice);
 * armed, a call whose history still starts with the refused prefix makes NO upstream call and
   the turn returns :data:`NOTICE` (error code :data:`ERROR_CODE`);
-* half-open: 30 min after arming exactly ONE call is let through; refused = armed for another
+* half-open: 30 min after arming exactly ONE turn is let through (every call of that turn); refused = armed for another
   30 min, a validated answer from the same provider/model = cleared;
 * a changed history prefix (/compress, /undo, /new) drops the entry; another provider/model has
   its own key; an entry with no refusal for 6 h is dropped;
@@ -92,6 +92,26 @@ def _current_user_message(messages: Optional[Sequence[Any]], history_len: int) -
     return ""
 
 
+_TEXT_PART_TYPES = ("text", "input_text")
+
+
+def _resend_identity(messages: Optional[Sequence[Any]], history_len: int, user_text: Any) -> str:
+    """Clean submitted text plus a digest of the current user message's non-text parts (image,
+    file) on the wire, when it has any; with none it is the clean-text digest alone."""
+    parts: list = []
+    for msg in reversed(list(messages or [])[history_len:]):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content")
+            if isinstance(content, list):
+                parts = [p for p in content
+                         if not (isinstance(p, dict) and p.get("type") in _TEXT_PART_TYPES)]
+            break
+    text = {"role": "user", "content": user_text}
+    if not parts:
+        return _digest([text], 1)
+    return _digest([text, {"role": "user", "content": parts}], 2)
+
+
 def _key(session_id: Any, provider: Any, model: Any) -> Optional[Tuple[str, str, str]]:
     if not session_id:
         return None
@@ -116,7 +136,7 @@ def record_refusal(
     if key is None or not history or not enabled():
         return
     if user_text is not None:
-        msg = _digest([{"role": "user", "content": user_text}], 1)
+        msg = _resend_identity(messages, len(history), user_text)
     else:
         msg = _current_user_message(messages, len(history))
     now = _clock()
@@ -137,28 +157,37 @@ def record_refusal(
             prev.armed_at = now
 
 
-def blocked(session_id: Any, provider: Any, model: Any, history: Optional[Sequence[Any]]) -> bool:
-    """True when this call must not go upstream. Drops an entry whose prefix changed or that
-    saw no refusal for 6 h; lets exactly one call through 30 min after (re)arming."""
+OPEN, PASS, BLOCK = "open", "pass", "block"
+
+
+def check(session_id: Any, provider: Any, model: Any, history: Optional[Sequence[Any]]) -> str:
+    """``BLOCK`` when this call must not go upstream; ``PASS`` when it is the one half-open call
+    let through (the caller lets the rest of that TURN through too); else ``OPEN``. Drops an
+    entry whose prefix changed or that saw no refusal for 6 h."""
     if not _entries:
-        return False
+        return OPEN
     key = _key(session_id, provider, model)
     if key is None or not enabled():
-        return False
+        return OPEN
     now = _clock()
     with _lock:
         entry = _entries.get(key)
         if entry is None:
-            return False
+            return OPEN
         if now - entry.last_at >= EXPIRY_S or not _starts_with(entry, list(history or [])):
             del _entries[key]
-            return False
+            return OPEN
         if entry.armed_at is None:
-            return False
+            return OPEN
         if now - entry.armed_at >= HALF_OPEN_S:
-            entry.armed_at = now  # this call is the one let through; the next waits 30 min more
-            return False
-        return True
+            entry.armed_at = now  # this turn is the one let through; the next waits 30 min more
+            return PASS
+        return BLOCK
+
+
+def blocked(session_id: Any, provider: Any, model: Any, history: Optional[Sequence[Any]]) -> bool:
+    """True when this call must not go upstream (:func:`check` is ``BLOCK``)."""
+    return check(session_id, provider, model, history) == BLOCK
 
 
 def note_upstream_answer(session_id: Any, provider: Any, model: Any) -> None:
