@@ -2569,3 +2569,67 @@ def test_prefetch_deploys_starved_refs_go_first_next_tick(monkeypatch):
         answered.update(g._prefetch_deploys(checks, payloads, slow_deploy))
     assert calls == ["sha0", "sha1", "sha2"]
     assert set(answered) == {("/tree", f"sha{n}") for n in range(3)}
+
+
+# ---------------------------------------------------------------------------
+# Explicit unblock_when outranks PR refs in the free text (t_47ee55d3)
+# ---------------------------------------------------------------------------
+
+# Shape of the t_4111f879 block (2026-12-10 15:25): a ruling wait whose reason
+# cites a merged PR as background and names ~/.hermes (which made that PR a
+# deploy check, so the history filter let it through).
+_RULING_REASON = (
+    "Need: choose A or B. The class began on 12-07 with ANG-Ventures/hermes-home#16313.\n"
+    "Why: the route fails every tick.\n"
+    "How to reply: 'A' or 'B'.\n"
+    "  A) The route presents ~/.hermes/kanban/operator-token for one call.\n"
+    "unblock_when: ruling:t_4111f879-sendback-A-or-B"
+)
+
+
+def test_ruling_wait_ignores_a_merged_pr_in_the_reason(kanban_home: Path) -> None:
+    oracle = _DeployOracle(live={("~/.hermes", _HOME_SHA)})
+    calls: list = []
+    with kb.connect() as conn:
+        tid = _blocked_card(conn, reason=_RULING_REASON)
+        outcomes = prg.reevaluate_pr_gates(
+            conn,
+            query_fn=_stub({("ANG-Ventures/hermes-home", 16313): _merged(_HOME_SHA)},
+                           calls=calls),
+            deploy_fn=oracle,
+        )
+        assert outcomes == []
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert not any(prg._SATISFIED_PREFIX in c for c in _comments(conn, tid))
+    assert calls == []
+
+
+def test_pr_merged_predicate_unblocks_on_its_merge_only(kanban_home: Path) -> None:
+    reason = (
+        "merge o/r#8 (o/r#7 is background)\n"
+        "unblock_when: pr_merged:o/r#8"
+    )
+    with kb.connect() as conn:
+        tid = _blocked_card(conn, reason=reason, kind="dependency")
+        held = prg.reevaluate_pr_gates(
+            conn, query_fn=_stub({("o/r", 7): _merged(), ("o/r", 8): _open_pr()}),
+        )
+        assert [(o.action, o.prs) for o in held] == [("held", ("o/r#8",))]
+        assert kb.get_task(conn, tid).status == "blocked"
+        prg.clear_cache()
+        done = prg.reevaluate_pr_gates(
+            conn, query_fn=_stub({("o/r", 7): _open_pr(), ("o/r", 8): _merged()}),
+        )
+        assert [(o.action, o.prs) for o in done] == [("unblocked", ("o/r#8",))]
+        assert kb.get_task(conn, tid).status == "ready"
+
+
+def test_gate_ref_text_truth_table() -> None:
+    assert prg._gate_ref_text("merge o/r#1") == "merge o/r#1"
+    assert prg._gate_ref_text("o/r#1\nunblock_when: ruling:x") is None
+    assert prg._gate_ref_text("o/r#1\nunblock_when: card_done:t_1") is None
+    assert prg._gate_ref_text("unblock_when: pr_merged:o/r#2") == "o/r#2"
+    # The last predicate wins, as in hermes-home scripts/lib/unblock_when.py.
+    assert prg._gate_ref_text(
+        "unblock_when: pr_merged:o/r#2\nunblock_when: ruling:y") is None
+    assert prg._gate_ref_text("`unblock_when: pr_merged:o/r#3`") == "o/r#3"
