@@ -67,7 +67,6 @@ from agent.fork_ext.relay_headers import (
     call_id_of,
     consume_first_request_headers,
     merge_pool_capability_headers,
-    note_first_request_served,
     note_fork_first_response,
     note_main_turn_cache_split,
     note_main_turn_served_by,
@@ -623,7 +622,6 @@ def _record_successful_api_call(
         pass  # a frozen response type cannot carry the stamp; recording still proceeds
     from agent.fallback_wall_budget import disarm
     disarm(agent)
-    note_first_request_served(agent)   # t_855481e7: the fork pin rides every attempt until here
     # Registered BEFORE the pooled-header guard below: a response whose ledger
     # row cannot be attributed was still billed and must still be counted.
     _note_billed_response(agent, response, dispatch)
@@ -2285,7 +2283,7 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
     # reset-weighted router can pin this conversation to one sub for the prompt
     # cache. Merges into any existing extra_headers (e.g. anthropic-beta).
     _aff = _pool_affinity_headers(agent)
-    _aff.update(consume_first_request_headers(agent))  # fork seat pin, first request only
+    _aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call
     if _aff:
         _eh = dict(anthropic_kwargs.get("extra_headers") or {})
         _eh.update(_aff)
@@ -2447,6 +2445,7 @@ def _merge_pool_affinity_headers(agent, api_kwargs):
     provider-gated to the a-family pool names, so it is a no-op for every other
     chat_completions route; already-set headers win."""
     aff = _pool_affinity_headers(agent)
+    aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call (t_855481e7)
     if aff and isinstance(api_kwargs, dict):
         api_kwargs["extra_headers"] = {**aff, **dict(api_kwargs.get("extra_headers") or {})}
     return api_kwargs

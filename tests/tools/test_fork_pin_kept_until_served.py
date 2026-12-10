@@ -8,6 +8,7 @@ call is served, the child behaves as before (no pin, normal fallback).
 from __future__ import annotations
 
 import copy
+import json
 import logging
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -45,7 +46,7 @@ def _run_fork(monkeypatch, answers, *, chain=True):
         item = next(answers)
         if isinstance(item, BaseException):
             raise item
-        return _anthropic_response(item)
+        return _anthropic_response(item) if isinstance(item, str) else item
 
     class CapturedAgent(AIAgent):
         def __init__(self, **kw):
@@ -143,3 +144,91 @@ def test_after_the_first_call_is_served_later_calls_are_unpinned_and_fall_back_a
     assert child._fork_pin_sent is False
     fork.raise_if_fork_pin_refused(child, _status_error(503, headers={"x-relay-error-class": "quota_model"}))
     fork.raise_if_fork_unserved(child)
+
+
+@pytest.mark.parametrize("content", [None, []], ids=["invalid-shape", "empty-reply"])
+def test_a_rejected_200_on_the_first_call_is_not_served_and_its_fallback_step_is_a_refusal(monkeypatch, caplog, content):
+    """Served means accepted by the turn loop: a 200 the loop rejects keeps the pin and the guard."""
+    from types import SimpleNamespace
+    bad = SimpleNamespace(content=content, stop_reason="end_turn", stop_sequence=None, model="claude-fable-5-1", usage=None)
+    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+        parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [bad] * 4)
+    assert results[0]["error"].startswith("fork refused: the fork's first call failed on the parent's lane"), results[0]
+    assert results[0]["error"].endswith(_TAIL)
+    assert len(fallbacks) == 1 and all(h.get(PIN) == parent.last_served_by for h in requests)
+    assert child.provider == "claude-alr" and child.model == parent.model
+    assert "boomerang.fork_ineligible reason=pin_refused:" in caplog.text
+
+
+def test_a_chat_completions_pool_lane_carries_the_pin_on_every_attempt_until_served():
+    """The pool lane in OpenAI mode (``_merge_pool_affinity_headers``) sends the same pin, same clearing rule."""
+    from types import SimpleNamespace
+    from agent.chat_completion_helpers import _merge_pool_affinity_headers
+    from agent.fork_ext.relay_headers import note_first_request_served
+    agent = SimpleNamespace(provider="claude-alr", api_mode="chat_completions", session_id="child-sid",
+                            _first_request_extra_headers={PIN: "sub-vps-16"})
+    assert _merge_pool_affinity_headers(agent, {})["extra_headers"][PIN] == "sub-vps-16"
+    assert _merge_pool_affinity_headers(agent, {})["extra_headers"][PIN] == "sub-vps-16"   # the retry
+    assert agent._fork_pin_sent is True
+    note_first_request_served(agent)
+    assert PIN not in (_merge_pool_affinity_headers(agent, {}).get("extra_headers") or {})
+
+
+def _durable_fork_record(monkeypatch):
+    """A real fork child of a claude-alr parent, persisted as gateway restart recovery does, then restored."""
+    import json
+    from gateway.session_context import restore_session_vars, set_session_vars
+    parent = _make_parent()
+    parent._session_messages = [{"role": "assistant", "content": "parent context"}]
+    monkeypatch.setattr(fork, "fork_eligible", lambda *a: (True, ""))
+    with ExitStack() as stack:
+        _patches(stack)
+        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={"model": "w", "fallback_providers": []}))
+        child = dt._build_child_agent(task_index=0, goal="verify", context=None, toolsets=None, model=None,
+                                      max_iterations=4, task_count=1, parent_agent=parent,
+                                      inherit_mode="fork", inherit_parent_route=True)
+    tokens = set_session_vars(platform="discord", source="gateway", chat_id="synthetic",
+                              session_key="agent:main:discord:group:synthetic", session_id=parent.session_id)
+    try:
+        record, _ = dt._build_durable_background_spec(
+            task_list=[{"goal": "verify", "inherit_mode": "fork"}], shared_context=None, top_role="leaf",
+            inherit_context=True, cfg={"model": "wrong-worker-default", "fallback_providers": []},
+            creds={"model": None, "provider": None, "base_url": None, "api_mode": None},
+            parent_agent=parent, children=[child], session_key="agent:main:discord:group:synthetic",
+            parent_session_id=parent.session_id, origin_ui_session_id="", max_iterations=4)
+    finally:
+        restore_session_vars(tokens)
+        parent.close()
+    monkeypatch.undo()
+    return json.loads(json.dumps(record))
+
+
+def test_the_restored_durable_record_of_a_fork_child_keeps_the_parent_route(monkeypatch):
+    restored = _durable_fork_record(monkeypatch)
+    assert restored["source"]["tasks"][0]["parent_route"]["source"] == "parent"
+
+
+def test_a_fork_child_rebuilt_after_a_restart_is_refused_at_build_as_seat_known(monkeypatch, caplog):
+    """The rebuilt parent has no served seat: the fork is refused before any request, never run unpinned."""
+    from tools.delegate_detached import build_parent_and_runner
+    restored = _durable_fork_record(monkeypatch)
+    requests = []
+
+    def runtime(*a, **kw):
+        return {"provider": "claude-alr", "api_mode": "anthropic_messages", "api_key": "test-key",
+                "base_url": "http://127.0.0.1:18810/anthropic"}
+
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", runtime)
+    with ExitStack() as stack, caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+        _patches(stack)
+        stack.enter_context(patch.object(AIAgent, "_anthropic_messages_create",
+                                         lambda self, kwargs, **kw: requests.append(kwargs)))
+        recovered, _, rebuilt = build_parent_and_runner(restored, None, {"model": "new-worker-default"},
+                                                        resolve_default=runtime, resolve_for_provider=runtime)
+        try:
+            data = recovered()
+        finally:
+            rebuilt.close()
+    assert requests == []
+    assert "boomerang.fork_ineligible reason=seat_known" in caplog.text, caplog.text[-2000:]
+    assert "seat is unknown" in json.dumps(data), data

@@ -733,9 +733,19 @@ def consume_first_request_headers(agent) -> dict:
 
 
 def note_first_request_served(agent) -> None:
-    """A call was served: the first-call pin is spent and a fork child may fall back as any child."""
+    """The turn loop accepted a response: the first-call pin is spent and a fork child may fall back as any child.
+    The first acceptance is provisional until the next one: an empty reply the loop rejects re-arms it."""
+    first = not getattr(agent, "_fork_first_served", False)
+    agent._fork_first_provisional = (getattr(agent, "_first_request_extra_headers", None),) if first else None
     agent._first_request_extra_headers = None
     agent._fork_first_served = True
+
+
+def rearm_first_request(agent) -> None:
+    """The loop rejected the reply it took as the first served one (empty): the pin and the fork guard return."""
+    held = getattr(agent, "_fork_first_provisional", None)
+    if held is not None:
+        agent._first_request_extra_headers, agent._fork_first_served, agent._fork_first_provisional = held[0], False, None
 
 
 def _pool_affinity_headers(agent, aux_task=None) -> dict:

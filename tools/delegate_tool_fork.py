@@ -87,6 +87,8 @@ class ForkPinRefused(RuntimeError):
 def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
     """A 503 the relay states as a refusal of the pinned seat (``x-pool-pin-refused``, error class
     ``quota_seat``/``quota_model``, or ``pinned sub unavailable:`` text) ends the fork, no fallback."""
+    if isinstance(error, ForkPinRefused):
+        raise error  # a refusal raised inside the call path (an invalid 200's fallback step) is not retried
     if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_pin_armed", False)
             or not getattr(agent, "_fork_pin_sent", False)):   # sent = this attempt carried the first-call pin
         return

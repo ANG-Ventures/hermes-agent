@@ -171,8 +171,9 @@ def _should_pin_first_request(parent, mode) -> bool:
 def _arm_first_request_pin(child, parent, mode) -> None:
     """Stage ``x-hermes-pin-sub: <parent seat>`` for the child's FIRST request only.
 
-    The request builder pops it (``consume_first_request_headers``), so later
-    turns are unpinned; a fresh child is never armed (INV-3). P2 calls this from
+    Every attempt of that call carries it (``consume_first_request_headers``) until the turn loop accepts
+    a response (``note_first_request_served``, t_855481e7), so later turns are unpinned; a fresh child is
+    never armed (INV-3). P2 calls this from
     ``_build_child_agent`` once ``inherit_mode`` exists.
     """
     if not _should_pin_first_request(parent, mode):
