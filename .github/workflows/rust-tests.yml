@@ -56,9 +56,27 @@ jobs:
 
       # Tauri links against the system webkit2gtk on Linux, so the crate does
       # not compile without these even for `cargo test --lib`.
+      #
+      # 2026-12-10 (t_d87d8682): some AWS-hosted ubuntu-latest runners on image
+      # ubuntu26/20261207.23.1 boot with an EMPTY
+      # /etc/apt/sources.list.d/ubuntu.sources, so apt sees only
+      # packages.microsoft.com and every package below "cannot be located"
+      # (actions/runner-images#15501, main run 48526784339). The names are
+      # right: the same list installs on 20261129.15. Rewrite the Ubuntu
+      # source only when it is empty; a healthy runner skips this. Remove once
+      # #15501 is closed.
       - name: Install Tauri system dependencies
         working-directory: .
         run: |
+          src=/etc/apt/sources.list.d/ubuntu.sources
+          if [ -e "$src" ] && [ ! -s "$src" ]; then
+            . /etc/os-release
+            uri=http://archive.ubuntu.com/ubuntu/
+            [ -s /etc/apt/apt-mirrors.txt ] && uri=mirror+file:/etc/apt/apt-mirrors.txt
+            echo "::warning::$src is empty (actions/runner-images#15501); rewriting it with $uri"
+            printf 'Types: deb\nURIs: %s\nSuites: %s %s-updates %s-backports %s-security\nComponents: main universe restricted multiverse\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+              "$uri" "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee "$src" >/dev/null
+          fi
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             libwebkit2gtk-4.1-dev \
