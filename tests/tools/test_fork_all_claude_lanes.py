@@ -265,3 +265,37 @@ def test_elr_nonstreaming_turn_records_the_seat_the_relay_named(monkeypatch):
     parent = _agent(*_ELR, seat=None, last_served_at=None)
     rh.note_main_turn_served_by(parent, "claude-elr", message.pool_headers)
     assert parent.last_served_by == "credit:sub-vps-6"
+
+
+def test_elr_nonstreaming_real_sdk_transport_keeps_the_seat_header():
+    """Prism 9026a31451e4: model.streaming:false runs the REAL ClientLifecycleMixin seam and the REAL
+    anthropic SDK messages.create() over the wire; the relay's x-pool-served-by must reach the dispatcher."""
+    anthropic = pytest.importorskip("anthropic")
+    httpx = pytest.importorskip("httpx")
+    import agent.chat_completion_helpers as cch
+    from agent.client_lifecycle import ClientLifecycleMixin
+
+    body = {"id": "msg_1", "type": "message", "role": "assistant", "model": _MODEL,
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 3, "output_tokens": 1}}
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json=body, headers={"x-pool-served-by": "credit:sub-vps-6"})
+
+    sdk = anthropic.Anthropic(api_key="sk-test", base_url="http://relay.test/face/claude-elr/anthropic",
+                              http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    class Agent(ClientLifecycleMixin):
+        api_mode, provider, log_prefix, _disable_streaming = "anthropic_messages", "claude-elr", "", True
+
+        def _capture_anthropic_response_headers(self, response):
+            pass
+
+    message = cch._dispatch_nonstreaming_api_request(
+        Agent(), {"model": _MODEL, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+        make_client=lambda *a, **k: sdk)
+    assert seen == ["/face/claude-elr/anthropic/v1/messages"]
+    assert message.content[0].text == "ok"
+    assert message.pool_headers.get("x-pool-served-by") == "credit:sub-vps-6"
