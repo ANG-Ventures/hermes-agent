@@ -954,6 +954,170 @@ class GatewayModelCommandsMixin:
             return guard_reply
         return await self._commit_model_switch_locked(result, ctx, source=source, picker=False)
 
+    # ------------------------------------- agent-requested route change (session_model tool)
+
+    def _agent_route_source(self, session_key: str):
+        """The routing origin (SessionSource) of ``session_key``, or None."""
+        store = getattr(self, "session_store", None)
+        entry = None
+        with contextlib.suppress(Exception):
+            entry = store.entry_for(session_key) if store is not None else None
+        return getattr(entry, "origin", None)
+
+    def _preview_agent_model_switch(self, session_key: str, model_args: str):
+        """Resolve ``/model <model_args>`` for ``session_key`` WITHOUT committing anything: the
+        same parser, route inputs and resolver (``hermes_cli.model_switch.switch_model``) the
+        typed handler uses. Returns ``(result, None)`` or ``(None, refusal_text)``, the refusal
+        being the exact line ``/model`` replies with. Sync: call it off the event loop."""
+        from gateway.run import _hermes_home
+        from hermes_cli.model_switch import parse_model_switch_args, switch_model
+
+        request = parse_model_switch_args(model_args)
+        if request.errors:
+            return None, f"❌ {request.error_messages()[0]}"
+        source = self._agent_route_source(session_key)
+        profile_home = None
+        if source is not None and getattr(getattr(self, "config", None), "multiplex_profiles", False):
+            profile_home = self._resolve_profile_home_for_source(source)
+        ctx = _ModelSwitchContext(session_key=session_key, source=source,
+                                  config_path=(profile_home or _hermes_home) / "config.yaml",
+                                  persist_global=False)
+        ctx.read_config()
+        channel = None
+        with contextlib.suppress(Exception):
+            channel = self._channel_override_for(source)
+        if channel is not None:
+            if channel.provider and channel.provider != ctx.current_provider:
+                ctx.current_provider, ctx.current_base_url = channel.provider, ""
+            ctx.current_model = channel.model or ctx.current_model
+        ctx.apply_override(self._session_model_overrides.get(session_key, {}))
+        live = None
+        with contextlib.suppress(Exception):
+            live = self._resident_agent_for(session_key)
+        if live is not None:  # the live agent is the ground truth for what we switch FROM
+            ctx.current_model = getattr(live, "model", None) or ctx.current_model
+            ctx.current_provider = getattr(live, "provider", None) or ctx.current_provider
+        skew_error = _model_switch_skew_guard()
+        if skew_error:
+            return None, skew_error
+        result = switch_model(
+            raw_input=request.target, current_provider=ctx.current_provider,
+            current_model=ctx.current_model, current_base_url=ctx.current_base_url,
+            current_api_key=ctx.current_api_key, is_global=False,
+            explicit_provider=request.explicit_provider, user_providers=ctx.user_provs,
+            custom_providers=ctx.custom_provs,
+        )
+        if not result.success:
+            return None, t("gateway.model.error_prefix", error=result.error_message)
+        return result, None
+
+    def _queue_agent_route_request(self, session_key: str, commands: list) -> Optional[str]:
+        """Run ``commands`` (``/model ... --session``, ``/reasoning <level>``) through the typed
+        handlers at this session's next turn boundary: as the adapter's post-delivery callback,
+        after the running turn's reply is sent and before the next message is taken. The running
+        turn keeps its model. Returns None when queued, else the refusal line. Call ON the loop.
+
+        One pending request per session: a later call in the same turn replaces the commands."""
+        from gateway.platforms.event import MessageEvent, MessageType
+
+        source = self._agent_route_source(session_key)
+        if source is None:
+            return "this session has no routing origin; ask the user to type /model instead"
+        adapter = None
+        with contextlib.suppress(Exception):
+            adapter = self._delivery_adapter_for(source)
+        if adapter is None or not hasattr(adapter, "register_post_delivery_callback"):
+            return "this chat surface has no turn-boundary hook; ask the user to type /model instead"
+        key = session_key
+        with contextlib.suppress(Exception):
+            key = adapter._source_session_key(source) or session_key
+        active = getattr(adapter, "_active_sessions", {}).get(key)
+        if active is None:
+            return "no running turn for this session; ask the user to type /model instead"
+        generation = getattr(active, "_hermes_run_generation", None)
+        pending = self.__dict__.setdefault("_agent_route_requests", {})
+        prior = pending.get(session_key)
+        pending[session_key] = {"commands": list(commands), "generation": generation}
+        if prior is not None and prior.get("generation") == generation:
+            return None  # the callback registered earlier this turn reads the new commands
+        ctx = contextvars.copy_context()
+
+        async def _apply() -> None:
+            request = pending.pop(session_key, None)
+            if not request:
+                return
+            for text in request["commands"]:
+                event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
+                handler = (self._handle_model_command if text.startswith("/model")
+                           else self._handle_reasoning_command)
+                try:
+                    reply = await handler(event)
+                except Exception as exc:
+                    logger.warning("agent-requested %s failed: %s", text.split()[0], exc, exc_info=True)
+                    reply = f"❌ {text.split()[0]} failed: {type(exc).__name__}"
+                if reply:
+                    await self._send_model_switch_followup(source, reply)
+
+        async def _after_delivery() -> None:
+            # A fresh task: never the adapter's session task, so /model saves before it returns
+            # instead of registering a second post-delivery callback that would never fire.
+            await asyncio.create_task(_apply(), context=ctx)
+
+        _after_delivery.post_delivery_timeout = 120.0  # a cold models.dev fetch can take 15 s
+        adapter.register_post_delivery_callback(key, _after_delivery, generation=generation)
+        return None
+
+    def _agent_route_status(self, session_key: str) -> dict:
+        """What ``session_key`` runs and where each part comes from (session override, channel
+        override, config default), plus any request queued for the next turn boundary."""
+        from gateway.run import _load_gateway_config
+
+        cfg: dict = {}
+        with contextlib.suppress(Exception):
+            cfg = _load_gateway_config() or {}
+        model_cfg = cfg.get("model", {}) if isinstance(cfg, dict) else {}
+        if isinstance(model_cfg, str):
+            model_cfg = {"default": model_cfg}
+        override = self._session_model_overrides.get(session_key) or {}
+        channel = None
+        with contextlib.suppress(Exception):
+            channel = self._channel_override_for(self._agent_route_source(session_key))
+        if override:
+            model = {"model": override.get("model"), "provider": override.get("provider"),
+                     "source": "session override (/model)"}
+        elif channel is not None and (channel.model or channel.provider):
+            model = {"model": channel.model or model_cfg.get("default"),
+                     "provider": channel.provider or model_cfg.get("provider"),
+                     "source": "channel_overrides"}
+        else:
+            model = {"model": model_cfg.get("default") or model_cfg.get("model"),
+                     "provider": model_cfg.get("provider"), "source": "config default (model.default)"}
+        live = None
+        with contextlib.suppress(Exception):
+            live = self._resident_agent_for(session_key)
+        if live is not None:
+            model["serving_now"] = {"model": getattr(live, "model", None), "provider": getattr(live, "provider", None)}
+        state = None
+        with contextlib.suppress(Exception):
+            state = self._peek_session_state(session_key)
+        rc = getattr(getattr(state, "conversation", None), "reasoning_override", None)
+        effort_source = "session override (/reasoning)"
+        if rc is None:
+            effort_source = "config (agent.reasoning_effort / agent.reasoning_overrides)"
+            with contextlib.suppress(Exception):
+                rc = self._load_reasoning_config(model.get("model") or "")
+        if rc is None:
+            effort = {"effort": "medium", "source": "built-in default"}
+        elif rc.get("enabled") is False:
+            effort = {"effort": "none", "source": effort_source}
+        else:
+            effort = {"effort": rc.get("effort", "medium"), "source": effort_source}
+        status = {"model": model, "effort": effort}
+        pending = (self.__dict__.get("_agent_route_requests") or {}).get(session_key)
+        if pending:
+            status["queued_for_next_turn"] = list(pending["commands"])
+        return status
+
     # -------------------------------------------------- /codex-runtime, /personality
 
     async def _handle_codex_runtime_command(self, event: MessageEvent) -> str:

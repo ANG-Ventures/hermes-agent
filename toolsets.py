@@ -31,6 +31,8 @@ _HERMES_CORE_TOOLS = [
     "mem0_remember",
     "session_search",
     "clarify",
+    # Gateway chat sessions only (its check_fn): the agent switches its own session's model/effort.
+    "session_model",
     "execute_code", "delegate_task",
     "cronjob_manage",
     "ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service",
@@ -169,6 +171,8 @@ TOOLSETS = {
         ["send_message"],
     ),
     "moa": _ts("Advanced reasoning and problem-solving tools", ["mixture_of_agents"]),
+    "session_model": _ts("Read or switch this chat session's own model and reasoning effort (gateway only)",
+                         ["session_model"]),
 
     # GUI-renderer affordances, enabled per desktop-sourced SESSION by the GUI
     # gateway (tui_gateway/server.py::_load_enabled_toolsets) — never by a
