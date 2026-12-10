@@ -67,6 +67,7 @@ from agent.fork_ext.relay_headers import (
     call_id_of,
     consume_first_request_headers,
     merge_pool_capability_headers,
+    note_first_request_served,
     note_fork_first_response,
     note_main_turn_cache_split,
     note_main_turn_served_by,
@@ -616,6 +617,7 @@ def _record_successful_api_call(
         pass  # a frozen response type cannot carry the stamp; recording still proceeds
     from agent.fallback_wall_budget import disarm
     disarm(agent)
+    note_first_request_served(agent)   # t_855481e7: the fork pin rides every attempt until here
     # Registered BEFORE the pooled-header guard below: a response whose ledger
     # row cannot be attributed was still billed and must still be counted.
     _note_billed_response(agent, response, dispatch)
@@ -3895,6 +3897,9 @@ def try_activate_fallback(
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _provider_reset_delay, switch_deferred_by_reset,
     )
+    # t_855481e7: a fork child whose first call is unserved never falls over with the fork prefix.
+    from tools.delegate_tool_fork import raise_if_fork_unserved
+    raise_if_fork_unserved(agent, reason)
 
     _resuming = getattr(agent, "_sticky_resume_in_progress", False) is True
     if not _resuming:

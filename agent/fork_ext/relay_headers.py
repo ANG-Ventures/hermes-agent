@@ -712,22 +712,30 @@ def note_fork_first_response(agent, headers, usage) -> None:
 
 
 def consume_first_request_headers(agent) -> dict:
-    """Pop the one-shot first-request headers (fork seat pin) off ``agent``.
+    """The first-call headers (fork seat pin) for EVERY attempt of ``agent``'s first call.
 
-    Consumed on the first request build whatever the provider, so a later turn
-    can never carry it; returned only on a pool-affinity lane (INV-8).
+    t_855481e7: a retry of that call keeps the pin (it used to be popped on the first
+    attempt, so a retry after a 503 went out unpinned to another seat). Cleared by
+    :func:`note_first_request_served`, or here on a non-pool lane, so a later turn can never
+    carry it; returned only on a pool-affinity lane (INV-8).
     """
     agent._fork_pin_sent = False
     pending = getattr(agent, "_first_request_extra_headers", None)
     if not pending:
         return {}
-    agent._first_request_extra_headers = None
     # Pooled names only, never the relay-origin rule (t_f2d7a918): a pinned relay face
     # carries its own standing x-hermes-pin-sub, which a fork's one-shot pin must not override.
     if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS:
+        agent._first_request_extra_headers = None
         return {}
     agent._fork_pin_sent = bool(pending.get(POOL_PIN_SUB_HEADER))
     return dict(pending)
+
+
+def note_first_request_served(agent) -> None:
+    """A call was served: the first-call pin is spent and a fork child may fall back as any child."""
+    agent._first_request_extra_headers = None
+    agent._fork_first_served = True
 
 
 def _pool_affinity_headers(agent, aux_task=None) -> dict:
