@@ -2835,12 +2835,16 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     ``fork_died``: the child died (context_length_exceeded, crash) before a verdict, so the wake it
     replaced was never handled; its ORIGINAL wake skips the "owner comment newer than handback"
     rule at delivery (t_525de3f0). Every other stale rule still applies."""
+    # t_7ad272f2 (F132 P4.1): a hook-refused wake is delivered like a refused fork's original wake (fork_died on the row).
+    refused = outcome == HOOK_REFUSED
     if entry.get("row") == "blocked_assess":
         result = {"summary": reason, "action": "surface", "detail": reason}
+        handback = handback_row(entry, result, turn_text=text or finding_text(entry, result, "owner assessment required"))
+        if refused:
+            handback[1]["fork_died"] = True
         await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
                                 outcome=outcome or "failed", reason=reason, resurfaced=True, resurface_delivered=False,
-                                handback=handback_row(entry, result,
-                                    turn_text=text or finding_text(entry, result, "owner assessment required")))
+                                handback=handback)
         try:
             await asyncio.to_thread(record_surface, entry, reason)
         except Exception as exc:
@@ -2857,7 +2861,7 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
         text = f"{MARKER} {entry['wake_model_fallback']}; {reason}\n---\n{entry.get('wake_text') or ''}"
     handback = handback_row(entry, {"summary": reason, **({"action": SUPERSEDED_READ} if read else {})},
                             turn_text=text if text is not None else str(entry.get("wake_text") or ""))
-    if fork_died and no_text:
+    if (fork_died and no_text) or refused:
         handback[1]["fork_died"] = True
     status = await asyncio.to_thread(_card_status, entry) if superseded else ""
     # Quiet only when the re-delivered wake has somewhere to land. With no live home the turn part
@@ -3499,7 +3503,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             reason = f"no fork ({_first_line(final, 80)}); the original wake went to the parent"
         elif status == HOOK_REFUSED:
             reason = f"hook refused the wake child: {_first_line(final, 200)}"
-            await _fail(runner, live, reason, state, outcome=HOOK_REFUSED,
+            await _fail(runner, live, reason, state, outcome=HOOK_REFUSED, no_fork=True,
                         text=f"{MARKER} {reason}; no child ran\n---\n{live.get('wake_text') or ''}")
             return
         else:

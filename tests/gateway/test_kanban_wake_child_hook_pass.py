@@ -169,6 +169,54 @@ def test_refused_start_with_override_has_no_rerun(env):
     assert LINE in turn.text and "ran on parent" not in turn.text
 
 
+# --- F132 P4.1/P4.2: the refusal reaches the parent as ONE turn on every branch of _fail ------------------
+
+
+@pytest.mark.parametrize("row", ["completed", "blocked_assess"])
+def test_refused_start_posts_no_failure_line_to_the_origin_chat(env, row):
+    mp = env["monkeypatch"]
+    _hooks(mp, refuse=True), _delegate(mp)
+    tid = _card(env, body="plain")
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid, row=row)
+    _run_entry(env, entry)
+    [turn] = env["adapter"].handled
+    assert LINE in turn.text and entry["wake_text"] in turn.text
+    assert env["adapter"].sent == []   # no "boomerang-wake failed" line beside the turn
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert len(env["adapter"].handled) == 1 and env["adapter"].sent == []
+
+
+@pytest.mark.parametrize("row", ["completed", "blocked_assess"])
+def test_refused_start_survives_the_stale_surface_drop(env, row):
+    """The first admission is refused; an owner comment newer than the handback then lands. The stale guard
+    would drop a surface here; the refusal turn is still delivered, once, like a refused fork's wake."""
+    from hermes_cli import kanban_db as kb
+
+    mp = env["monkeypatch"]
+    _hooks(mp, refuse=True), _delegate(mp)
+    tid = _card(env, body="plain")
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid, row=row)
+    env["adapter"].fail_turns = 1
+    _run_entry(env, entry)
+    state = ah.BoomerangWakeState()
+    assert ah.PART_TURN in state.handbacks()[entry["delegation_id"]]["parts"]
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        at = conn.execute("SELECT MAX(created_at) FROM task_events WHERE task_id = ? AND kind = 'completed'",
+                          (tid,)).fetchone()[0]
+        conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+                     (tid, "worker", "owner note", at + 60))
+    assert ah.stale_surface_reason(entry) == "owner comment newer than handback"
+    asyncio.run(ah.reconcile(env["runner"]))
+    [turn] = env["adapter"].handled
+    assert LINE in turn.text and entry["wake_text"] in turn.text
+    assert not any("failed" in t for t in env["adapter"].sent)
+    assert state.handbacks() == {} and state.get_claim(entry["key"])["outcome"] == ah.HOOK_REFUSED
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert len(env["adapter"].handled) == 1
+
+
 # --- the allow path's kwargs are main's ---------------------------------------------------------
 
 
