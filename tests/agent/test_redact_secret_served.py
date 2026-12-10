@@ -1,0 +1,319 @@
+"""t_14d686fc: values scripts/op-cached-read served this session are masked by exact match.
+
+The contract (hermes-home t_07e0f878): op-cached-read appends {"cache_file", "class", "ts"} to
+<fleet root>/state/secret-served/<session>.jsonl; the value is in <fleet root>/secrets/op-cache/<cache_file>.
+"""
+
+import json
+import logging
+import os
+import time
+
+import pytest
+
+from agent.redact import redact_sensitive_text, redact_terminal_output
+
+SID = "20261209_150000_abcdef"
+CODES = ["k7Qp2xRa", "m3Vt9LzB", "p8Wn4HcD", "r2Ys6JfE", "t5Xu1KgF", "w9Zb3MhG"]
+
+
+def _ss():
+    from agent import secret_served
+    return secret_served
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch):
+    root = tmp_path / "fleet"
+    (root / "state" / "secret-served").mkdir(parents=True)
+    (root / "secrets" / "op-cache").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "worker"))
+    (root / "profiles" / "worker").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_SESSION_ID", SID)
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+    monkeypatch.delenv("OP_CACHE_DIR", raising=False)
+    try:
+        _ss().clear_served_values()
+    except ImportError:
+        pass
+    yield root
+    try:
+        _ss().clear_served_values()
+    except ImportError:
+        pass
+
+
+def _record(root, name, value):
+    p = root / "secrets" / "op-cache" / name
+    p.write_text(json.dumps({"ref": "op://v/i/f", "value": value, "fetched_at": time.time()}))
+    os.chmod(p, 0o600)
+
+
+_TICK = [0]
+
+
+def _serve(root, name, cls="recovery"):
+    p = root / "state" / "secret-served" / f"{SID}.jsonl"
+    with open(p, "a") as f:
+        f.write(json.dumps({"cache_file": name, "class": cls, "ts": int(time.time())}) + "\n")
+    os.chmod(p, 0o600)
+    # Force a visible mtime change even on coarse-mtime filesystems.
+    _TICK[0] += 1
+    st = os.stat(p)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + _TICK[0] * 1_000_000_000))
+
+
+def test_backup_code_block_masked_code_by_code(fleet):
+    _record(fleet, "aaa.json", "\n".join(CODES))
+    _serve(fleet, "aaa.json")
+    out = redact_terminal_output(f"Your codes: blah {CODES[3]} and more text after it\n", "cat notes.txt")
+    assert CODES[3] not in out
+    assert "Your codes: blah" in out and "more text after it" in out
+    out2 = redact_sensitive_text(json.dumps({"stdout": " ".join(CODES)}))
+    assert not any(c in out2 for c in CODES)
+
+
+def test_printable_class_not_registered(fleet):
+    _record(fleet, "user.json", "ace.gierczyk")
+    _serve(fleet, "user.json", cls="printable")
+    assert redact_sensitive_text("login as ace.gierczyk now") == "login as ace.gierczyk now"
+
+
+def test_short_value_not_registered(fleet):
+    _record(fleet, "pin.json", "48213")
+    _serve(fleet, "pin.json", cls="pin")
+    _record(fleet, "ans.json", "abc 12345 qwertyu")  # tokens under 6 chars are never registered alone
+    _serve(fleet, "ans.json")
+    out = redact_sensitive_text("pin 48213 abc then 12345 then qwertyu")
+    assert out.startswith("pin 48213 abc then 12345 then ")
+    assert "qwertyu" not in out
+
+
+def test_list_gains_a_line_mid_session(fleet):
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    assert "Mothers-Maiden" in redact_sensitive_text("x Mothers-Maiden y")  # not served yet
+    _record(fleet, "two.json", "Mothers-Maiden")
+    _serve(fleet, "two.json")
+    out = redact_sensitive_text("x Mothers-Maiden y FirstSecret-1")
+    assert "Mothers-Maiden" not in out and "FirstSecret-1" not in out
+
+
+def test_off_switch_registers_nothing(fleet):
+    _record(fleet, "aaa.json", "\n".join(CODES))
+    _serve(fleet, "aaa.json")
+    (fleet / "state" / "secret-guard-off").write_text("")
+    assert redact_sensitive_text(f"code {CODES[0]}") == f"code {CODES[0]}"
+    assert _ss().served_values() == ()
+
+
+def test_missing_or_unreadable_list_and_record(fleet, caplog):
+    ss = _ss()
+    before = dict(ss.WARNINGS)
+    # no list at all
+    assert redact_sensitive_text("plain tool output 12345678") == "plain tool output 12345678"
+    assert ss.WARNINGS.get("list_missing", 0) == before.get("list_missing", 0) + 1
+    # list names a record that does not exist, and one that is not JSON
+    _serve(fleet, "gone.json")
+    (fleet / "secrets" / "op-cache" / "bad.json").write_text("{not json")
+    _serve(fleet, "bad.json")
+    with caplog.at_level(logging.WARNING, logger="agent.secret_served"):
+        assert redact_sensitive_text("still returns") == "still returns"
+    assert ss.WARNINGS.get("record_unreadable", 0) >= before.get("record_unreadable", 0) + 2
+    # unreadable list (a directory where the file should be)
+    ss.clear_served_values()
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    p.unlink()
+    p.mkdir()
+    assert redact_sensitive_text("still returns") == "still returns"
+    assert ss.WARNINGS.get("list_unreadable", 0) >= before.get("list_unreadable", 0) + 1
+
+
+def test_logs_never_carry_a_value(fleet, caplog):
+    _record(fleet, "aaa.json", "\n".join(CODES))
+    _serve(fleet, "aaa.json")
+    _serve(fleet, "missing.json")
+    with caplog.at_level(logging.DEBUG, logger="agent.secret_served"):
+        redact_sensitive_text("anything")
+    text = caplog.text
+    assert not any(c in text for c in CODES)
+    assert not any(c[:3] in text for c in CODES)
+
+
+def test_session_key_named_list(fleet, monkeypatch):
+    # op-cached-read prefers HERMES_SESSION_KEY and replaces non [\w.-] chars with "_".
+    monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:discord:123")
+    _record(fleet, "k.json", "KeyNamedSecret")
+    p = fleet / "state" / "secret-served" / "agent_main_discord_123.jsonl"
+    p.write_text(json.dumps({"cache_file": "k.json", "class": "recovery", "ts": 1}) + "\n")
+    assert "KeyNamedSecret" not in redact_sensitive_text("v KeyNamedSecret")
+
+
+def test_refreshed_record_keeps_earlier_value_masked(fleet):
+    # Prism 9b2db33e3cba: a cache record refreshed in place must not unmask what was served before.
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    _record(fleet, "one.json", "SecondSecret-2")
+    _serve(fleet, "one.json")
+    out = redact_sensitive_text("x FirstSecret-1 y SecondSecret-2 z")
+    assert "FirstSecret-1" not in out and "SecondSecret-2" not in out
+
+
+def test_removed_record_keeps_earlier_value_masked(fleet):
+    # Prism 2126fb6d83f0: a list refresh never drops a value already loaded.
+    _record(fleet, "gone.json", "GoneSecret-9")
+    _serve(fleet, "gone.json")
+    assert "GoneSecret-9" not in redact_sensitive_text("x GoneSecret-9 y")
+    (fleet / "secrets" / "op-cache" / "gone.json").unlink()
+    _record(fleet, "two.json", "OtherSecret-3")
+    _serve(fleet, "two.json")
+    out = redact_sensitive_text("x GoneSecret-9 y OtherSecret-3 z")
+    assert "GoneSecret-9" not in out and "OtherSecret-3" not in out
+
+
+def test_absolute_cache_path_from_routed_profile(fleet, tmp_path):
+    # Prism 8c143e00f8d9: a routed profile's own OP_CACHE_DIR; the row names the absolute record path.
+    other = tmp_path / "other-cache"
+    other.mkdir()
+    rec = other / "rt.json"
+    rec.write_text(json.dumps({"ref": "op://v/i/f", "value": "RoutedSecret-7", "fetched_at": time.time()}))
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    with open(p, "a") as f:
+        f.write(json.dumps({"cache_file": "rt.json", "cache_path": str(rec), "class": "recovery",
+                            "ts": int(time.time())}) + "\n")
+    assert "RoutedSecret-7" not in redact_sensitive_text("x RoutedSecret-7 y")
+
+
+def _row(root, row):
+    p = root / "state" / "secret-served" / f"{SID}.jsonl"
+    with open(p, "a") as f:
+        f.write(json.dumps(row) + "\n")
+    _TICK[0] += 1
+    st = os.stat(p)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + _TICK[0] * 1_000_000_000))
+
+
+@pytest.mark.parametrize("fault", ["list_is_directory", "list_read_oserror", "nul_cache_path_row"])
+def test_fail_keep_never_drops_loaded_values(fleet, monkeypatch, fault):
+    # Prism 1b710f846949 / 607fa50290f6 / 60b8c12d6c1d: grow-only AND fail-keep. An error reading the
+    # list or one bad row keeps every value already loaded; the other rows still load.
+    ss = _ss()
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    (fleet / "secrets" / "op-cache" / "one.json").unlink()  # the record is gone: memory is all that is left
+    _record(fleet, "two.json", "LaterSecret-2")
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    if fault == "list_is_directory":
+        p.unlink()
+        p.mkdir()
+    elif fault == "list_read_oserror":
+        _serve(fleet, "two.json")
+        real_open = open
+
+        def flaky(file, *a, **k):
+            if str(file) == str(p):
+                raise OSError("injected read failure")
+            return real_open(file, *a, **k)
+        monkeypatch.setattr("builtins.open", flaky)
+    else:
+        _row(fleet, {"cache_file": "x.json", "cache_path": "/tmp/a\u0000b", "class": "recovery", "ts": 1})
+        _serve(fleet, "two.json")
+    out = redact_sensitive_text("x FirstSecret-1 y LaterSecret-2 z")
+    assert "FirstSecret-1" not in out
+    if fault == "nul_cache_path_row":
+        assert "LaterSecret-2" not in out  # one bad row never stops the others
+    if fault == "list_read_oserror":
+        monkeypatch.setattr("builtins.open", real_open)
+        _record(fleet, "two.json", "LaterSecret-2")
+        out = redact_sensitive_text("x FirstSecret-1 y LaterSecret-2 z")  # retried on the next call
+        assert "FirstSecret-1" not in out and "LaterSecret-2" not in out
+    assert ss.WARNINGS
+
+
+def test_filename_only_row_tries_routed_profile_cache_dir(fleet, tmp_path, monkeypatch):
+    # Prism 8c143e00f8d9 (best effort until the writer carries cache_path): a bound profile scope's
+    # OP_CACHE_DIR is tried before the launch one.
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    routed = tmp_path / "routed-cache"
+    routed.mkdir()
+    (routed / "code.json").write_text(json.dumps({"ref": "op://v/i/f", "value": "RoutedSecret-7"}))
+    _serve(fleet, "code.json")
+    tok = set_secret_scope({"OP_CACHE_DIR": str(routed)})
+    try:
+        assert "RoutedSecret-7" not in redact_sensitive_text("code RoutedSecret-7")
+    finally:
+        reset_secret_scope(tok)
+
+
+def test_ledger_read_failure_logs_once_per_kind(fleet, caplog):
+    # Apollo send-back / Prism acc9ae1677ba: a persistent ledger read failure must not make every redactor
+    # call (including the one formatting the warning) log again. Each kind logs at most once per process.
+    ss = _ss()
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    p.mkdir()
+    before = ss.WARNINGS.get("list_unreadable", 0)
+    with caplog.at_level(logging.DEBUG, logger="agent.secret_served"):
+        for _ in range(1000):
+            assert redact_sensitive_text("still returns") == "still returns"
+    recs = [r for r in caplog.records if r.name == "agent.secret_served"]
+    assert len(recs) == 1, [r.getMessage() for r in recs]
+    assert ss.WARNINGS.get("list_unreadable", 0) >= before + 1000  # the counter keeps counting silently
+
+
+def test_json_escaped_value_masked_in_terminal_output(fleet):
+    # Apollo send-back / Prism 9e534fc8d623, 6f23aee92e80: a value as it appears inside JSON text.
+    _record(fleet, "q.json", 'north"gate')
+    _serve(fleet, "q.json")
+    out = redact_terminal_output(json.dumps({"stdout": 'north"gate'}), "cat result.json")
+    assert "north" not in json.loads(out)["stdout"]
+    _record(fleet, "u.json", "caf\u00e9-kodeword")
+    _serve(fleet, "u.json")
+    out = redact_terminal_output(json.dumps({"stdout": "caf\u00e9-kodeword"}), "cat result.json")
+    assert "kodeword" not in json.loads(out)["stdout"]
+
+
+def test_deeply_nested_row_is_skipped_and_known_values_kept(fleet):
+    # Apollo send-back / Prism 4e4a5be285c5: RecursionError on one row is a bad row, not a lost session.
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    (fleet / "secrets" / "op-cache" / "one.json").unlink()
+    p = fleet / "state" / "secret-served" / f"{SID}.jsonl"
+    with open(p, "a") as f:
+        f.write("[" * 200000 + "]" * 200000 + "\n")
+    _record(fleet, "two.json", "LaterSecret-2")
+    _serve(fleet, "two.json")
+    out = redact_sensitive_text("x FirstSecret-1 y LaterSecret-2 z")
+    assert "FirstSecret-1" not in out and "LaterSecret-2" not in out
+
+
+def test_sessions_without_a_list_take_no_slot(fleet, monkeypatch):
+    # Apollo send-back / Prism d4ca81a1f4d8: many list-less sessions must not evict the one holding values.
+    ss = _ss()
+    _record(fleet, "one.json", "FirstSecret-1")
+    _serve(fleet, "one.json")
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+    (fleet / "secrets" / "op-cache" / "one.json").unlink()  # memory is all that is left
+    for i in range(ss._MAX_SESSIONS + 50):
+        monkeypatch.setenv("HERMES_SESSION_ID", f"other_{i}")
+        redact_sensitive_text("x FirstSecret-1 y")
+    assert len(ss._SESSIONS) == 1
+    monkeypatch.setenv("HERMES_SESSION_ID", SID)
+    assert "FirstSecret-1" not in redact_sensitive_text("x FirstSecret-1 y")
+
+
+def test_eviction_never_drops_the_current_session(fleet, monkeypatch):
+    ss = _ss()
+    monkeypatch.setattr(ss, "_MAX_SESSIONS", 2)
+    for i in range(3):
+        sid = f"s{i}"
+        p = fleet / "state" / "secret-served" / f"{sid}.jsonl"
+        _record(fleet, f"{sid}.json", f"SessSecret-{i}")
+        p.write_text(json.dumps({"cache_file": f"{sid}.json", "class": "recovery", "ts": 1}) + "\n")
+        monkeypatch.setenv("HERMES_SESSION_ID", sid)
+        assert f"SessSecret-{i}" not in redact_sensitive_text(f"x SessSecret-{i} y")
+    assert len(ss._SESSIONS) == 2
+    assert any(k.endswith("s2.jsonl") for k in ss._SESSIONS)

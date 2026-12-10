@@ -17,6 +17,7 @@ from urllib.parse import unquote_plus
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
+from agent.secret_served import redact_served_values, served_max_len  # t_14d686fc: loaded once, never mid-turn
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,8 @@ def redact_registered_vault_values(text: str) -> str:
     for value in values:
         if value in text:
             text = text.replace(value, "«redacted-vault-secret»")
-    return text
+    # Values scripts/op-cached-read served this session (t_14d686fc): same exact-match boundary.
+    return redact_served_values(text)
 
 
 def registered_redaction_max_len() -> int:
@@ -122,7 +124,7 @@ def registered_redaction_max_len() -> int:
         scope = _vault_scope()
         lengths = [len(v) for v in (_VAULT_REDACTION_VALUES.get(scope) or ())]
         lengths += [len(v) for v in (_CREDENTIAL_REDACTION_VALUES.get(scope) or {}).values()]
-    return max(lengths, default=0)
+    return max([*lengths, served_max_len()])
 
 # Sensitive query-string param names (case-insensitive): opaque tokens / OAuth
 # codes / pre-signed signatures with no vendor prefix.
