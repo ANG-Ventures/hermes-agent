@@ -1228,3 +1228,94 @@ def test_a_bad_log_ts_does_not_abort_refresh_all(env, cow, monkeypatch, capsys):
     assert args.func(args) == 0
     out = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert any(r["repo"] == SLUG and r["status"] == "built" for r in out), out
+
+
+
+# --------------------------------------------------------------------------- learned transports (t_09f90805)
+
+
+SSH_URL = f"git@github.com:{SLUG}.git"
+
+
+def _reach(env, monkeypatch, *, https: bool, ssh: bool):
+    """GitHub over HTTPS and/or SSH reaches the local origins; a transport that is off goes nowhere."""
+    src, dead = env["base"] / "src", env["base"] / "unreachable"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{src if https else dead}/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.file://{src if ssh else dead}/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "git@github.com:")
+
+
+def _refresh_all_rows(capsys):
+    import argparse
+
+    p = argparse.ArgumentParser()
+    wc.add_arguments(p)
+    args = p.parse_args(["refresh", "--all"])
+    rc = args.func(args)
+    cap = capsys.readouterr()
+    return rc, [json.loads(x) for x in cap.out.splitlines()], [json.loads(x) for x in cap.err.splitlines()
+                                                                 if x.startswith("{")]
+
+
+def _learned_setup(monkeypatch):
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=())
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    return s
+
+
+def _origin(gen):
+    return subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=gen, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
+
+
+def test_learned_repo_is_built_over_ssh_when_https_fails(env, cow, monkeypatch, capsys):
+    """HTTPS unreachable, SSH works: refresh --all builds the learned template over SSH and leaves SSH as
+    its origin; the next create is CoW."""
+    s = _learned_setup(monkeypatch)
+    _reach(env, monkeypatch, https=False, ssh=True)
+    _log_row(env, SLUG, "no_template")
+    rc, out, err = _refresh_all_rows(capsys)
+    built = [r for r in out if r["repo"] == SLUG and r["status"] == "built"]
+    assert rc == 0 and built and not err, (out, err)
+    assert _origin(built[0]["gen"]) == SSH_URL
+    assert wc.clone(SSH_URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
+    assert log(env)[-1]["cow"] is True
+
+
+def test_an_https_built_learned_template_refreshes_over_ssh(env, cow, monkeypatch, capsys):
+    """A generation built over HTTPS, on a host where now only SSH works: refreshed over SSH, origin set."""
+    _learned_setup(monkeypatch)
+    _log_row(env, SLUG, "no_template")
+    rc, out, _ = _refresh_all_rows(capsys)
+    gen = next(r["gen"] for r in out if r["repo"] == SLUG and r["status"] == "built")
+    assert _origin(gen) == URL
+    _reach(env, monkeypatch, https=False, ssh=True)
+    rc, out, err = _refresh_all_rows(capsys)
+    assert rc == 0 and not err, (out, err)
+    assert [r["status"] for r in out if r["repo"] == SLUG] == ["refreshed"]
+    assert _origin(gen) == SSH_URL
+
+
+def test_a_learned_refresh_that_fails_everywhere_names_transports_not_urls(env, cow, monkeypatch, capsys):
+    _learned_setup(monkeypatch)
+    _log_row(env, SLUG, "no_template")
+    _reach(env, monkeypatch, https=False, ssh=False)
+    rc, out, err = _refresh_all_rows(capsys)
+    errs = [r for r in err if r.get("repo") == SLUG and r.get("status") == "error"]
+    assert rc == 1 and errs, (out, err)
+    for r in errs:
+        assert "https" in r["error"] and "ssh" in r["error"]
+        assert "github.com" not in json.dumps(r) and "://" not in json.dumps(r) and "unreachable" not in r["error"]
+
+
+def test_learned_refresh_adds_no_field_to_the_create_log(env, cow, monkeypatch, capsys):
+    s = _learned_setup(monkeypatch)
+    _reach(env, monkeypatch, https=False, ssh=True)
+    wc.clone(SSH_URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s)
+    _refresh_all_rows(capsys)
+    wc.clone(SSH_URL, str(env["base"] / "ws" / "b"), caller="kanban_clone", s=s)
+    rows = log(env)
+    assert len(rows) == 2 and rows[-1]["cow"] is True
+    assert all("url" not in r and "transport" not in r for r in rows), rows

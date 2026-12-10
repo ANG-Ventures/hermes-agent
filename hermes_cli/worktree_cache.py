@@ -602,6 +602,46 @@ def _build_generation(rdir: Path, slug: str, url: str) -> Tuple[Path, dict]:
     return gen, read_meta(gen) or {}
 
 
+def _learned_urls(slug: str) -> list:
+    """Where a learned repo is fetched from, in order: HTTPS, then SSH (ruling t_09f90805-try-in-order).
+    Nothing is learned from the create log, so no URL or token is ever read from or written to it."""
+    return [("https", _default_url(slug)), ("ssh", f"git@github.com:{slug}.git")]
+
+
+def _build_learned(rdir: Path, slug: str, first: Optional[Tuple[str, str]] = None) -> Tuple[Path, dict]:
+    """Build a learned repo's generation from the first source that works (*first*, then HTTPS, then SSH).
+    The error names the transports tried by word, never a URL."""
+    tried, seen = [], set()
+    for word, url in ([first] if first else []) + _learned_urls(slug):
+        if url in seen:
+            continue
+        seen.add(url)
+        try:
+            return _build_generation(rdir, slug, url)
+        except RuntimeError:
+            tried.append(word)
+    raise RuntimeError(f"template clone of {slug} failed over {', '.join(tried)}")
+
+
+def _fetch_learned(gen: Path, slug: str) -> Tuple[str, str]:
+    """Fetch a learned generation from its own origin, else HTTPS, else SSH; the first that works stays its
+    origin. Returns (word, url) of that source. On total failure the origin is restored and the error names
+    the transports tried by word, never a URL."""
+    old = _out(_git("config", "--get", "remote.origin.url", cwd=gen))
+    tried = []
+    for word, url in [("origin", old)] + _learned_urls(slug):
+        if not url or (word != "origin" and url == old):
+            continue
+        if word != "origin":
+            _must(_git("remote", "set-url", "origin", url, cwd=gen), f"template set-url of {slug}")
+        if _git("fetch", "--quiet", "origin", cwd=gen).returncode == 0:
+            return word, url
+        tried.append(word)
+    if old:
+        _git("remote", "set-url", "origin", old, cwd=gen)
+    raise RuntimeError(f"template fetch of {slug} failed over {', '.join(tried)}")
+
+
 def _log_rows(window_s: float, now: Optional[float] = None) -> Iterator[dict]:
     """Rows of the per-create log (and its rotated ``.1``) newer than *window_s*."""
     path = log_path()
@@ -679,7 +719,7 @@ def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRE
     url = url or _default_url(slug)
     rdir = repo_dir(slug, root)
     rdir.mkdir(parents=True, exist_ok=True)
-    out = _refresh_locked(slug, url, rdir, lock_timeout)
+    out = _refresh_locked(slug, url, rdir, lock_timeout, learned)
     if current_gen(rdir) is not None:       # a template exists: a later no_template is news again
         with contextlib.suppress(OSError):
             _inbox_marker(slug).unlink()
@@ -691,7 +731,7 @@ def refresh(slug: str, *, url: Optional[str] = None, lock_timeout: float = REFRE
     return out
 
 
-def _refresh_locked(slug: str, url: str, rdir: Path, lock_timeout: float) -> dict:
+def _refresh_locked(slug: str, url: str, rdir: Path, lock_timeout: float, learned: bool = False) -> dict:
     import fcntl
 
     with _flock(rdir / ".lock", fcntl.LOCK_EX, lock_timeout) as got:
@@ -705,17 +745,21 @@ def _refresh_locked(slug: str, url: str, rdir: Path, lock_timeout: float) -> dic
                 retired = {"gen": str(mark_bad(gen, problem)), "reason": problem}
                 gen = None
         if gen is None:
-            gen, meta = _build_generation(rdir, slug, url)
+            gen, meta = _build_learned(rdir, slug) if learned else _build_generation(rdir, slug, url)
             return {"repo": slug, "status": "built", "gen": str(gen), "head": meta.get("head"), "retired": retired}
         drift = _assert_template_config(gen)
-        _must(_git("fetch", "--quiet", "origin", cwd=gen), f"template fetch of {slug}")
+        source = None
+        if learned:
+            source = _fetch_learned(gen, slug)
+        else:
+            _must(_git("fetch", "--quiet", "origin", cwd=gen), f"template fetch of {slug}")
         target = _origin_head(gen)
         before = _out(_git("rev-parse", "HEAD", cwd=gen))
         if target != before and _attributes_changed(gen, before, target):
             # git leaves unchanged blobs alone on a move, so an eol/text rule change
             # would not reach the files: write the new commit fresh instead.
             retired = {"gen": str(mark_bad(gen, "attributes_changed")), "reason": "attributes_changed"}
-            gen, meta = _build_generation(rdir, slug, url)
+            gen, meta = _build_learned(rdir, slug, source) if learned else _build_generation(rdir, slug, url)
             return {"repo": slug, "status": "built", "gen": str(gen), "head": meta.get("head"), "retired": retired}
         if target != before:
             _must(_git("checkout", "-q", "--detach", target, cwd=gen), "template checkout")
