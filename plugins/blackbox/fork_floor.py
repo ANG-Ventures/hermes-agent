@@ -50,14 +50,17 @@ def parent_facts(parent: Any, *, cut: bool, now: float) -> dict:
     """``turns.fork_parent_json``: the parent call the fork's prefix was cut at. ``cut`` (a mid-turn
     parent): the last call of its last FINISHED turn, else its latest call. ``call`` says which.
     A turn that has made no call yet (busy cut right after its user row) leaves the latest call
-    on the finished turn, so that call is the one taken (Prism a1ac87e32448)."""
+    on the finished turn, so that call is the one taken (Prism a1ac87e32448). Known limit (ruled
+    by-design 2026-12-09): after an interrupted turn the record may name that turn's last call; the
+    field is descriptive, the cold line's decision reads the child's own first call.
+    Keys: call, provider, seat, model, ts, cached, warm_gap_s, warm_bound_s, warm."""
     in_turn = getattr(parent, "_blackbox_last_call_turn", None) == getattr(parent, "_current_turn_id", None)
     src = getattr(parent, "_blackbox_last_finished_call" if cut and in_turn else "_blackbox_last_call", None) or {}
-    idle = round(now - src["ts"]) if src.get("ts") is not None else None
+    gap = round(now - src["ts"]) if src.get("ts") is not None else None
     return {"call": ("last_finished_turn" if cut else "latest") if src else "none",
             "provider": src.get("provider") or getattr(parent, "provider", None), "seat": src.get("seat"),
-            "model": src.get("model"), "ts": src.get("ts"), "cached": src.get("cached"), "idle_s": idle,
-            "warm_bound_s": COLD_PARENT_S, "warm": None if idle is None else idle <= COLD_PARENT_S}
+            "model": src.get("model"), "ts": src.get("ts"), "cached": src.get("cached"), "warm_gap_s": gap,
+            "warm_bound_s": COLD_PARENT_S, "warm": None if gap is None else gap <= COLD_PARENT_S}
 
 
 def observe_call(agent: Any, *, ts: float, provider: Any, seat: Any, model: Any, usage: Any,

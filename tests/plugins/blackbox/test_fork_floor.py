@@ -51,8 +51,10 @@ def test_the_delegate_path_never_hands_the_recorder_requested_fork_without_a_for
 
     caplog.set_level(logging.WARNING)
     parent = _warm_parent()
-    parent._blackbox_last_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-vps-16",
-                                  "model": "m", "cached": 15_000}
+    # The parent's own delegate_task runs inside its turn: the prefix ends at its last FINISHED turn's call.
+    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-vps-16",
+                                           "model": "m", "cached": 15_000}
+    parent._blackbox_last_call = {**parent._blackbox_last_finished_call, "cached": 40_000}
     pairs = []
     for mode in ("fork", None):
         child = _build(parent, mode=mode)
@@ -61,7 +63,8 @@ def test_the_delegate_path_never_hands_the_recorder_requested_fork_without_a_for
             ff.check_route_pair(child._inherit_route_requested, child._inherit_route, child.session_id)
             if mode == "fork":   # the parent's last call rides to the child for the floor and the column
                 fp = child._fork_parent
-                assert (fp["call"], fp["seat"], fp["cached"], fp["warm"]) == ("latest", "sub-vps-16", 15_000, True)
+                assert (fp["call"], fp["seat"], fp["cached"], fp["warm"]) == ("last_finished_turn", "sub-vps-16", 15_000,
+                                                                              True)
         finally:
             child.close()
     parent.close()
@@ -203,9 +206,9 @@ def test_parent_facts_take_the_last_finished_turns_call_for_a_mid_turn_parent():
     _obs(parent, ts=_NOW - 10, seat="sub-c", usage=_usage(20_000, 25_000, write=4_000))
     mid = ff.parent_facts(parent, cut=True, now=_NOW)
     assert mid == {"call": "last_finished_turn", "provider": "claude-apr", "seat": "sub-b", "model": "m1",
-                   "ts": _NOW - 500, "cached": 12_700, "idle_s": 500, "warm_bound_s": 3300, "warm": True}
+                   "ts": _NOW - 500, "cached": 12_700, "warm_gap_s": 500, "warm_bound_s": 3300, "warm": True}
     idle = ff.parent_facts(parent, cut=False, now=_NOW)
-    assert (idle["call"], idle["seat"], idle["cached"], idle["idle_s"]) == ("latest", "sub-c", 24_000, 10)
+    assert (idle["call"], idle["seat"], idle["cached"], idle["warm_gap_s"]) == ("latest", "sub-c", 24_000, 10)
 
 
 def test_parent_facts_warm_bound_and_no_known_call():
@@ -215,14 +218,28 @@ def test_parent_facts_warm_bound_and_no_known_call():
     assert ff.parent_facts(parent, cut=False, now=_NOW - 1)["warm"] is True
     none = ff.parent_facts(SimpleNamespace(provider="cpa"), cut=False, now=_NOW)
     assert none == {"call": "none", "provider": "cpa", "seat": None, "model": None, "ts": None, "cached": None,
-                    "idle_s": None, "warm_bound_s": 3300, "warm": None}
+                    "warm_gap_s": None, "warm_bound_s": 3300, "warm": None}
 
 
-def test_the_overlay_cuts_at_the_finished_turn_when_the_parent_delegates_mid_turn():
-    """Real ``_build_child_agent`` from a parent whose history holds an in-flight tool round."""
+def _parent_history_841(parent):
+    """``_parent_history`` as hermes-agent PR 841 (t_e2e44436) makes it: the finished-turn rows mid-turn."""
+    turns = getattr(parent, "_fork_turn_prefix", None)
+    if isinstance(turns, list):
+        return turns
+    history = getattr(parent, "_session_messages", None)
+    return getattr(parent, "conversation_history", None) if history is None else history
+
+
+@pytest.mark.parametrize("shape", ["main", "pr841"])
+def test_the_overlay_cuts_at_the_finished_turn_when_the_parent_delegates_mid_turn(monkeypatch, shape):
+    """Real ``_build_child_agent`` from a parent whose history holds an in-flight tool round. ``pr841``:
+    ``_fork_turn_prefix`` holds the finished rows, so the fork history is as long as the parent's."""
     from tests.tools.test_delegate_tool_fork_mode import _build, _warm_parent
+    from tools import delegate_tool_fork as fork
 
     parent = _warm_parent()
+    if shape == "pr841":
+        monkeypatch.setattr(fork, "_parent_history", _parent_history_841)
     parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-a",
                                            "model": "m", "cached": 12_000}
     parent._blackbox_last_call = {**parent._blackbox_last_finished_call, "seat": "sub-z", "cached": 99_000}
@@ -231,6 +248,8 @@ def test_the_overlay_cuts_at_the_finished_turn_when_the_parent_delegates_mid_tur
     hist.append({"role": "user", "content": "go"})
     hist.append({"role": "assistant", "content": "", "tool_calls": [
         {"id": "c1", "type": "function", "function": {"name": "delegate_task", "arguments": "{}"}}]})
+    if shape == "pr841":
+        parent._fork_turn_prefix = list(hist[:-2])
     child = _build(parent, mode="fork")
     try:
         assert child._inherit_route == "fork"
@@ -260,6 +279,55 @@ def test_a_busy_cut_before_the_new_turns_first_call_takes_the_finished_turns_cal
     finally:
         child.close()
         parent.close()
+
+
+def test_an_idle_wake_parent_is_not_cut():
+    """A wake fork from an IDLE live parent (not its own tool call): its latest call is the prefix's."""
+    from tests.tools.test_boomerang_busy_parent_fork import _wake_build
+    from tests.tools.test_delegate_tool_fork_mode import _warm_parent
+
+    parent = _warm_parent()
+    parent._blackbox_last_finished_call = {"ts": time.time() - 900, "seat": "sub-old", "cached": 1}
+    parent._blackbox_last_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-a", "cached": 12_000}
+    child = _wake_build(parent, mode="fork")
+    try:
+        assert (child._fork_parent["call"], child._fork_parent["seat"]) == ("latest", "sub-a")
+    finally:
+        child.close()
+        parent.close()
+
+
+def test_a_raising_parent_facts_never_changes_the_fork(monkeypatch, caplog):
+    """The record never refuses or alters a fork: on any fault the child gets ``_fork_parent`` None,
+    one debug line, and every other overlay field is what it is with the record working."""
+    from tests.tools.test_delegate_tool_fork_mode import _build, _warm_parent
+
+    fields = ("_inherit_mode", "_inherit_route", "_fork_history", "_fork_parent_session_id", "_fork_turn_in_flight",
+              "_cached_system_prompt", "_cache_ttl", "tools", "_fork_denied_tool_names", "_tool_snapshot_generation")
+
+    parent = _warm_parent()
+
+    def build():
+        child = _build(parent, mode="fork")
+        try:
+            return {k: getattr(child, k, None) for k in fields}, child._fork_parent
+        finally:
+            child.close()
+
+    try:
+        good, facts = build()
+        assert isinstance(facts, dict)
+
+        def boom(*a, **k):
+            raise TypeError("ts is not a number")
+
+        monkeypatch.setattr(ff, "parent_facts", boom)
+        with caplog.at_level(logging.DEBUG, logger="tools.delegate_tool"):
+            bad, facts = build()
+    finally:
+        parent.close()
+    assert facts is None and bad == good and bad["_inherit_mode"] == "fork"
+    assert [r for r in caplog.records if "blackbox fork parent facts failed" in r.getMessage()]
 
 
 def test_fork_parent_json_on_the_row_and_null_otherwise(bb):  # noqa: F811
