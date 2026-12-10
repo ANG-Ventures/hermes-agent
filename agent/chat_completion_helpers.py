@@ -486,10 +486,16 @@ def _emit_api_call_record(
             agent._blackbox_prefix_reset = None
         from plugins.blackbox import record_api_call
 
+        ts = time.time()
+        # Before the recording, so a recording failure cannot change which call the floor measures
+        # (t_81c46ea5, Prism 9694c1b35811). observe_call never raises.
+        from plugins.blackbox.fork_floor import observe_call
+        observe_call(agent, ts=ts, provider=provider, seat=sub_key, model=model, usage=usage,
+                     api_mode=route["api_mode"])
         record_api_call(
             turn_id=turn_id,
             seq=seq,
-            ts=time.time(),
+            ts=ts,
             provider=provider,
             model=model,
             usage=usage,

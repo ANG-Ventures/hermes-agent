@@ -329,6 +329,17 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     child._fork_history = copy.deepcopy(fork_prefix_messages(_parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
     child._fork_turn_in_flight = getattr(parent, "_fork_turn_in_flight", False) is True
+    # blackbox turns.fork_parent_json (t_81c46ea5): the parent call the prefix was cut at. Cut = a busy
+    # parent's frozen view, or any fork that is not a wake's: the parent's own delegate_task tool call is
+    # always inside its turn, whichever rows _parent_history returns. A record never breaks a fork.
+    try:
+        from plugins.blackbox.fork_floor import parent_facts
+        from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+        cut = child._fork_turn_in_flight or DETACHED_FROM_PARENT_TURN.get() is not parent
+        child._fork_parent = parent_facts(parent, cut=cut, now=time.time())
+    except Exception:
+        child._fork_parent = None
+        logger.debug("blackbox fork parent facts failed", exc_info=True)
     child._inherit_mode = "fork"
     return undo
 

@@ -547,7 +547,7 @@ def refuse_command_prompt(text: str) -> Optional[str]:
 
 
 def cap_reply(runner: Any, key: str, adapter: Any) -> Optional[str]:
-    cap = getattr(runner, "_BUSY_QUEUE_MAX_PENDING", 32)
+    cap = runner._BUSY_QUEUE_MAX_PENDING  # the one cap: GatewayRunner class constant (gateway/run.py)
     if user_depth(runner, key, adapter) >= cap:
         logger.warning("queue_mgmt op=add session=%s refused: at cap (%d)", key, cap)
         return t("gateway.queue.cap_reached", cap=cap)
