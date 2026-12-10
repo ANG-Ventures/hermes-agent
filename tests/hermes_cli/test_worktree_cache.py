@@ -1213,6 +1213,69 @@ def test_unreadable_templates_root_falls_back_to_plain_git(env, monkeypatch):
     assert [r["reason"] for r in ledger(env)] == ["no_template"]
 
 
+def _ssh_only(env, monkeypatch, *, ssh_reaches=True):
+    """GitHub over SSH reaches the local origins; HTTPS (and, unless *ssh_reaches*, SSH) goes nowhere."""
+    src, dead = env["base"] / "src", env["base"] / "unreachable"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{src if ssh_reaches else dead}/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "git@github.com:")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.file://{dead}/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "https://github.com/")
+
+
+SSH_URL = f"git@github.com:{SLUG}.git"
+
+
+def _refresh_all(capsys):
+    import argparse
+
+    p = argparse.ArgumentParser()
+    wc.add_arguments(p)
+    args = p.parse_args(["refresh", "--all"])
+    rc = args.func(args)
+    cap = capsys.readouterr()
+    return rc, [json.loads(x) for x in cap.out.splitlines()], [json.loads(x) for x in cap.err.splitlines()
+                                                                 if x.startswith("{")]
+
+
+def test_refresh_all_refreshes_a_learned_repo_over_the_transport_its_clone_used(env, cow, monkeypatch, capsys):
+    """On a host that reaches GitHub only over SSH, a learned repo whose logged clone used an SSH URL is
+    refreshed over SSH, not rebuilt as HTTPS (Prism 7094117d833c)."""
+    _ssh_only(env, monkeypatch)
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=("Kyzcreig/other",))
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    assert wc.clone(SSH_URL, str(env["base"] / "ws" / "a"), caller="kanban_clone", s=s) == 0
+    assert log(env)[-1]["url"] == SSH_URL and log(env)[-1]["reason"] == "no_template"
+    rc, out, err = _refresh_all(capsys)
+    assert any(r["repo"] == SLUG and r["status"] == "built" and r.get("learned") for r in out), (out, err)
+    assert not [r for r in err if r.get("repo") == SLUG], err
+    assert wc.clone(SSH_URL, str(env["base"] / "ws" / "b"), caller="kanban_clone", s=s) == 0
+    assert log(env)[-1]["cow"] is True
+
+
+def test_learned_url_falls_back_to_the_mirror_origin_for_a_row_without_url(env, monkeypatch):
+    """A log row written before rows carried a URL: the fleet mirror's credential-free origin is used."""
+    _log_row(env, SLUG, "no_template")
+    assert wc.learned_url(SLUG) == URL                                    # no mirror yet: HTTPS
+    mirror = kc.mirror_path("Kyzcreig", "demo")
+    mirror.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
+    subprocess.run(["git", "--git-dir", str(mirror), "config", "remote.origin.url", SSH_URL], check=True)
+    assert wc.learned_url(SLUG) == SSH_URL
+
+
+def test_a_failed_learned_refresh_names_the_transport_it_tried(env, cow, monkeypatch, capsys):
+    _ssh_only(env, monkeypatch, ssh_reaches=False)
+    s = wc.Settings(enabled=True, scopes=("kanban_clone",), repos=())
+    monkeypatch.setattr(wc, "settings", lambda cfg=None: s)
+    with open(env["base"] / "worktree-cache.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": time.time(), "repo": SLUG, "url": SSH_URL, "reason": "no_template"}) + "\n")
+    rc, out, err = _refresh_all(capsys)
+    assert rc == 1
+    errs = [r for r in err if r.get("repo") == SLUG and r.get("status") == "error"]
+    assert errs and all(r["transport"] == "ssh" and r["url"] == SSH_URL for r in errs), err
+
+
 def test_a_bad_log_ts_does_not_abort_refresh_all(env, cow, monkeypatch, capsys):
     """One log row whose ts is not a number is skipped; refresh --all still refreshes the configured repos
     (Prism 193e68b548d4)."""

@@ -641,6 +641,33 @@ def learned_repos(s: Optional[Settings] = None, *, now: Optional[float] = None) 
     return sorted(counts, key=lambda k: (-counts[k], k))[:LEARN_MAX]
 
 
+def transport(url: str) -> str:
+    u = (url or "").strip()
+    if u.startswith(("git@", "ssh://")):
+        return "ssh"
+    return u.split("://", 1)[0] if "://" in u else "other"
+
+
+def learned_url(slug: str, *, now: Optional[float] = None) -> str:
+    """The URL a learned repo is refreshed from: its newest logged clone URL, else the fleet mirror's
+    (credential-free) origin, else HTTPS. A host that reaches GitHub only over SSH logs an SSH URL, so
+    its refresh must not be rebuilt as HTTPS (Prism 7094117d833c)."""
+    url = None
+    for row in _log_rows(LEARN_WINDOW_S, now):
+        u = row.get("url")
+        if row.get("repo") == slug and isinstance(u, str) and repo_slug(u) == slug:
+            url = u                               # rows are oldest first: keep the newest
+    if url:
+        return kanban_clone.strip_userinfo(url)
+    owner, repo = slug.split("/", 1)
+    mirror = kanban_clone.mirror_path(owner, repo)
+    if (mirror / "objects").is_dir():
+        origin = _out(_git("--git-dir", str(mirror), "config", "--get", "remote.origin.url"))
+        if origin and repo_slug(origin) == slug:
+            return kanban_clone.strip_userinfo(origin)
+    return _default_url(slug)
+
+
 def is_learned(rdir: Path) -> bool:
     """A regular-file marker only: a symlink named ``learned`` never opts a repo in. Any OSError (a
     templates root that cannot be traversed raises PermissionError on Python 3.11-3.13) is not-learned:
@@ -999,6 +1026,8 @@ def clone(url: str, dest: Optional[str] = None, *, caller: str, branch: Optional
     slug = repo_slug(url)
     row = {"ts": round(time.time(), 3), "caller": caller, "repo": slug, "mode": "clone", "dest": str(dest_p),
            "cow": False, "reason": None, "T": None, "C": None, "bytes_logical": None}
+    if slug:
+        row["url"] = kanban_clone.strip_userinfo(url)     # refresh --all reuses this transport
     if served_opts:
         row["opts_served"] = list(served_opts)
     if register_opts:
@@ -1275,14 +1304,17 @@ def cmd_refresh(args) -> int:
             if slug not in slugs:
                 slugs.append(slug)
                 learned.add(slug)
+    urls = {slug: learned_url(slug) if slug in learned else _default_url(slug) for slug in slugs}
     rc = 0
     for root in templates_roots():          # one template per root: each volume its checkouts land on
         for slug in slugs:
+            url = urls[slug]
             try:
-                print(json.dumps(dict(refresh(slug, root=root, learned=slug in learned), root=str(root)),
-                                 sort_keys=True))
+                print(json.dumps(dict(refresh(slug, url=url, root=root, learned=slug in learned),
+                                      root=str(root)), sort_keys=True))
             except Exception as exc:  # noqa: BLE001 - report and continue with the next repo
-                print(json.dumps({"repo": slug, "root": str(root), "status": "error", "error": str(exc)}),
+                print(json.dumps({"repo": slug, "root": str(root), "status": "error", "error": str(exc),
+                                  "url": url, "transport": transport(url)}),
                       file=sys.stderr)
                 rc = 1
     return rc
