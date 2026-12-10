@@ -288,6 +288,30 @@ def _content_words(text: str) -> set:
     return {w for w in _WORD_RE.findall((text or "").lower()) if len(w) >= 3 and w not in _STOPWORDS}
 
 
+def _fact_qualifies(fact_words: set, query_words: set) -> bool:
+    shared = len(fact_words & query_words)
+    return shared >= ROUTER_FACT_MIN_SHARED and shared >= ROUTER_FACT_MIN_COVER * len(fact_words)
+
+
+_RENDERED_FACT_RE = re.compile(r"^fact \d{4}-\d{2}-\d{2}: ")
+
+
+def recheck_router_facts(hits: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
+    """Pure: the prefetch picks facts against the turn that just ENDED; this re-applies the same
+    qualification against the turn that RECEIVES the block, dropping a fact that no longer
+    qualifies. Pointers are never dropped; hits without a fact come back unchanged."""
+    q = _content_words(query)
+    out = []
+    for h in hits or []:
+        fact = h.get("fact")
+        if fact:
+            text = _RENDERED_FACT_RE.sub("", fact).rstrip("…")
+            if not _fact_qualifies(_content_words(text), q):
+                h = {k: v for k, v in h.items() if k != "fact"}
+        out.append(h)
+    return out
+
+
 def router_fact_lines(chunk_text: str) -> List[Tuple[str, str]]:
     """Pure: the complete capture-router fact lines in one chunk, as (date, fact text) pairs. A chunk
     boundary can cut the last line; that line is kept only when it still ends in the confidence marker."""
@@ -309,8 +333,10 @@ def pick_router_facts(rows: List[Any], query: str, *, max_facts: int = ROUTER_FA
                       max_chars: int = ROUTER_FACT_CHARS) -> Dict[str, str]:
     """Pure: {page slug: rendered fact line} for at most `max_facts` pages, one line per page.
 
-    Only capture-router fact lines in a row's matched chunk qualify (router_fact_lines); the rest of
-    the chunk, and every other document, stays a pointer (INV-5). A timeline chunk holds several
+    Only capture-router fact lines in a row's matched chunk qualify (router_fact_lines), and only when
+    gbrain reports that chunk as timeline text (`chunk_source == "timeline"`, where the inbox filer
+    appends them); the rest of the chunk, and every other document, stays a pointer (INV-5). A
+    timeline chunk holds several
     facts: the one shown is the line sharing the most content words with the query (ties: newest
     date, then first in the chunk), and only when it shares >= ROUTER_FACT_MIN_SHARED words covering
     >= ROUTER_FACT_MIN_COVER of its own words. Pages are taken best match first, then search rank. A
@@ -320,7 +346,7 @@ def pick_router_facts(rows: List[Any], query: str, *, max_facts: int = ROUTER_FA
         return {}
     cands = []
     for rank, r in enumerate(rows or []):
-        if not isinstance(r, dict) or r.get("unconfirmed"):
+        if not isinstance(r, dict) or r.get("unconfirmed") or r.get("chunk_source") != "timeline":
             continue
         slug = str(r.get("slug", "") or "")
         text = r.get("chunk_text")
@@ -329,9 +355,9 @@ def pick_router_facts(rows: List[Any], query: str, *, max_facts: int = ROUTER_FA
         best = None
         for pos, (date, fact) in enumerate(router_fact_lines(text)):
             fw = _content_words(fact)
-            shared = len(fw & q)
-            if shared < ROUTER_FACT_MIN_SHARED or shared < ROUTER_FACT_MIN_COVER * len(fw):
+            if not _fact_qualifies(fw, q):
                 continue
+            shared = len(fw & q)
             key = (shared, date, -pos)
             if best is None or key > best[0]:
                 best = (key, date, fact)

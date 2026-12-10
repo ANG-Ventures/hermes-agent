@@ -676,6 +676,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._session_id = ""
         self._prefetch_result = ""
         self._prefetch_docs = ""
+        self._prefetch_docs_hits = None
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread = None
         self._prefetch_executor: Optional[ThreadPoolExecutor] = None
@@ -1914,8 +1915,14 @@ class Mem0MemoryProvider(MemoryProvider):
         with self._prefetch_lock:
             result = self._prefetch_result
             docs_block = self._prefetch_docs
+            docs_hits = getattr(self, "_prefetch_docs_hits", None)
             self._prefetch_result = ""
             self._prefetch_docs = ""
+            self._prefetch_docs_hits = None
+        if docs_hits:
+            # Router facts were picked for the turn that ended; keep only those that also fit this one.
+            docs_block = gbrain_recall.render_gbrain_block(
+                gbrain_recall.recheck_router_facts(docs_hits, query))
         # mem0 block is rendered EXACTLY as before (byte-identical when docs off, INV-6/AC1);
         # the document block is strictly additive and only joined when present (INV-3a/m2).
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
@@ -2066,6 +2073,9 @@ class Mem0MemoryProvider(MemoryProvider):
                             with self._prefetch_lock:
                                 if epoch == self._prefetch_epoch:
                                     self._prefetch_docs = gb_block
+                                    # facts are re-checked against the RECEIVING turn in prefetch()
+                                    self._prefetch_docs_hits = (
+                                        gb_hits if any(h.get("fact") for h in gb_hits) else None)
             except Exception as e:
                 logger.debug("gbrain prefetch leg failed: %s", e)
 

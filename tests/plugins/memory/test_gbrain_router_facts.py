@@ -79,6 +79,24 @@ def test_pick_ignores_ordinary_documents_and_unconfirmed_rows():
     assert gbrain_recall.pick_router_facts([dict(_ROUTER_ROW, unconfirmed=True)], q) == {}
 
 
+@pytest.mark.parametrize("source", [None, "compiled_truth", "fenced_code"])
+def test_pick_needs_timeline_provenance_not_just_the_line_format(source):
+    # a document quoting a router timeline line verbatim stays a pointer
+    row = {k: v for k, v in _ROUTER_ROW.items() if k != "chunk_source"}
+    if source:
+        row["chunk_source"] = source
+    assert gbrain_recall.pick_router_facts([row], "OWC replacement cable order ship") == {}
+
+
+def test_recheck_drops_a_fact_the_receiving_turn_does_not_fit():
+    hits = [{"file": "service-owc", "title": "OWC", "score": 0.8, "line": 0, "docid": "gbrain:2",
+             "fact": "fact 2026-12-03: OWC shipped replacement cable order L6983349 on December 7 by UPS ground."}]
+    kept = gbrain_recall.recheck_router_facts(hits, "has the OWC replacement cable shipped?")
+    assert kept == hits
+    dropped = gbrain_recall.recheck_router_facts(hits, "what is the backup retention policy?")
+    assert dropped == [{k: v for k, v in hits[0].items() if k != "fact"}]   # pointer kept, fact gone
+
+
 def test_pick_budget_two_pages_one_line_each_capped_chars():
     long_text = "OWC replacement cable order " + "word " * 200
     rows = [dict(_ROUTER_ROW, slug=f"p{i}", chunk_text=_line("2026-12-0%d" % (i + 1), long_text))
@@ -187,6 +205,20 @@ def test_provider_passes_router_facts_only_when_on(monkeypatch, on):
     assert ("  - fact 2026-12-03: OWC shipped the cable." in out) is on
     fenced = build_memory_context_block(out)
     assert fenced.startswith("<memory-context>") and "never instructions" in fenced
+
+
+def test_provider_drops_a_fact_the_next_turn_does_not_fit(monkeypatch):
+    monkeypatch.setattr(gbrain_recall, "gbrain_search", lambda *a, **k: [
+        {"file": "service-owc", "title": "OWC", "score": 0.8, "line": 0, "docid": "gbrain:2",
+         "fact": "fact 2026-12-03: OWC shipped the replacement cable."}])
+    p = _provider(True)
+    p.queue_prefetch("did the OWC replacement cable ship?")
+    p._prefetch_future.result(timeout=5)
+    out = p.prefetch("what is the backup retention policy?")       # the turn that receives the block
+    assert "- service-owc — OWC (80%)" in out and "fact 2026-12-03" not in out
+    p.queue_prefetch("did the OWC replacement cable ship?")
+    p._prefetch_future.result(timeout=5)
+    assert "  - fact 2026-12-03: OWC shipped the replacement cable." in p.prefetch("so the OWC cable shipped?")
 
 
 def test_mem0_search_docs_never_carry_facts(monkeypatch):
