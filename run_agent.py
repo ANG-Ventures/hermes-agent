@@ -332,6 +332,7 @@ class AIAgent(
         "[hermes-agent: tool call arguments were corrupted in this session and "
         "have been dropped to keep the conversation alive. See issue #15236.]"
     )
+    _fork_turn_prefix = None   # t_e2e44436: finished-turn rows of the turn in flight, set per iteration
 
     @property
     def base_url(self) -> str:

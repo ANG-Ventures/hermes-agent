@@ -2512,6 +2512,8 @@ def run_conversation(
                     title_user_message=title_user_message,
                 )
             finally:
+                # t_e2e44436: every exit drops the turn's fork capture; a later fork takes main's path.
+                agent._fork_turn_prefix = None
                 # Exit paths that skip finalize_turn (which drains and closes) still close steering
                 # (t_2b16f0e6). No drain here: anything already buffered keeps main's behaviour.
                 _close_steer = getattr(agent, "_close_steer", None)

@@ -262,6 +262,12 @@ def prepare_iteration(
             current_turn_user_idx, _reanchored_idx, agent.session_id or "-",
         )
         current_turn_user_idx = _reanchored_idx
+    # t_e2e44436: the finished turns this request is built from, for a fork cut mid-turn: a NEW list
+    # of the SAME repaired row objects before the loop's own turn boundary. Never the live list, never
+    # a copied row, nothing matched by text. Cleared at turn end (turn_finalizer, run_conversation). No
+    # anchor (None, or reanchor's -1 for "no user row") leaves the fork on main's path.
+    agent._fork_turn_prefix = (messages[:current_turn_user_idx]
+                               if isinstance(current_turn_user_idx, int) and current_turn_user_idx >= 0 else None)
     return IterationPrep(
         action="fallthrough", messages=messages, request_logger=request_logger,
         current_turn_user_idx=current_turn_user_idx,
