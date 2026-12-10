@@ -8466,7 +8466,9 @@ class GatewayRunner(
                     queued,
                     max_workers,
                 )
-            return ctx.run(func, *call_args)
+            from hermes_logging import session_context_handback
+            with session_context_handback():
+                return ctx.run(func, *call_args)
 
         if pool != "turn":
             return await loop.run_in_executor(executor, _timed, *args)

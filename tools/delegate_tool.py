@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb  # noqa: F401  (used via _ChildRun.await_child)
 from utils import is_truthy_value
+from hermes_logging import session_context_handback
 
 logger = logging.getLogger(__name__)
 
@@ -3566,11 +3567,16 @@ class _inline_turn:
         self.child = child
 
     def __enter__(self) -> None:
+        self._log_tag = session_context_handback()  # parent's log tag returns after the child's lines
+        self._log_tag.__enter__()
         with _door_lock:
             _door_slot(self.child)["turns"] += 1
 
     def __exit__(self, *exc: Any) -> None:
-        _release_hold(self.child, turn=True)
+        try:
+            _release_hold(self.child, turn=True)
+        finally:
+            self._log_tag.__exit__(None, None, None)
 
 
 def _teardown(child: Any, reason: str, *, owner: bool = False) -> bool:

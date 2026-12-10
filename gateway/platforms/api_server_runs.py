@@ -61,8 +61,10 @@ def _submit_api_worker(loop, fn):
         _API_WORKER_LIVE += 1
 
     def _counted():
+        from hermes_logging import session_context_handback
         try:
-            return fn()
+            with session_context_handback():
+                return fn()
         finally:
             global _API_WORKER_LIVE
             with _API_WORKER_LOCK:

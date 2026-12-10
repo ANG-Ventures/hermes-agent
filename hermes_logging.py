@@ -234,9 +234,14 @@ def clear_session_context() -> None:
     _session_context.session_id = None
 
 
-def get_session_context() -> str | None:
-    """The session ID tagged on this thread's log lines, or None."""
-    return getattr(_session_context, "session_id", None)
+@contextlib.contextmanager
+def session_context_handback():
+    """Give the thread back its prior log tag where a turn returns the thread (t_ad30510c)."""
+    prior = getattr(_session_context, "session_id", None)
+    try:
+        yield
+    finally:
+        _session_context.session_id = prior
 
 
 @functools.lru_cache(maxsize=64)
