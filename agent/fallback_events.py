@@ -43,8 +43,15 @@ logger = logging.getLogger(__name__)
 TRIGGER_CLASSES = (
     "conn", "pool_pressure", "quota_model", "quota_seat", "rate_upstream",
     "refusal", "auth", "provider_invalid_response", "lane_incapable",
-    "no_first_byte_budget", "unclassified",
+    "no_first_byte_budget", "payload_too_large", "unclassified",
 )
+# The request is too large for the route (HTTP 413, or the gemini bridge's 413
+# body code ``prompt_too_large``). The harness compacts and retries on the SAME
+# provider (turn_overflow._recover_payload_too_large); this is not a provider
+# fault, so the class is outside every sticky / quota-gate set (t_fdacd530:
+# the retry notice read "unclassified error (HTTP 413)").
+PAYLOAD_TOO_LARGE_CLASS = "payload_too_large"
+_PAYLOAD_TOO_LARGE_CODES = frozenset(("prompt_too_large",))
 # The harness cut the attempt itself: the turn's no-first-byte wall budget
 # (agent/fallback_wall_budget.py) was spent before any byte arrived. Named from
 # the exception, never from text: there is no error response (t_778185f3).
@@ -452,6 +459,22 @@ def classify_text(text: Optional[str], *, http_status: Optional[int] = None,
     return "unclassified"
 
 
+def prompt_too_large_code(body: Any) -> Optional[str]:
+    """``prompt_too_large`` when the error body carries it as its ``code`` (top
+    level, or inside ``error``: the gemini bridge's 413 is
+    ``{"error": {"type": "invalid_request_error", "code": "prompt_too_large"}}``
+    and the OpenAI SDK passes the inner object), else None. Never raises."""
+    if not isinstance(body, dict):
+        return None
+    for obj in (body, body.get("error")):
+        if isinstance(obj, dict):
+            for key in ("code", "error_code"):
+                c = str(obj.get(key) or "").strip().lower()
+                if c in _PAYLOAD_TOO_LARGE_CODES:
+                    return c
+    return None
+
+
 def classify_trigger(*, text: Optional[str] = None,
                      http_status: Optional[int] = None,
                      headers: Any = None,
@@ -491,6 +514,13 @@ def classify_trigger(*, text: Optional[str] = None,
                 return s, "relay_stream"
             if s != "upstream_passthrough":
                 return "unclassified", "relay_stream"
+    # Too large for the route: the error classifier's verdict (any 413 that is not a
+    # request-BODY byte cap) or the bridge's ``prompt_too_large`` code. Compact and
+    # retry on the same provider, never a provider fault (t_fdacd530).
+    if prompt_too_large_code(body):
+        return PAYLOAD_TOO_LARGE_CLASS, "relay_code"
+    if reason == PAYLOAD_TOO_LARGE_CLASS:
+        return PAYLOAD_TOO_LARGE_CLASS, "classifier"
     # A bridge machine code in the body is the lane refusing the request shape:
     # it beats the text table, whose rows describe upstream/relay capacity
     # (t_1ed37625: "tools[] must be empty (52 tools)" rendered "unclassified").

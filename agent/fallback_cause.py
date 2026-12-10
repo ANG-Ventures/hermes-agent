@@ -175,10 +175,6 @@ def note_error(agent: Any, pending: Dict[str, Any], api_error: Any, raw_headers:
             return
         from agent import fallback_events as fbe
 
-        cls, _src = fbe.classify_trigger(
-            text=pending.get("text"), http_status=pending.get("status"),
-            headers=pending.get("headers"), body=body, exc_name=exc,
-            floor=pending.get("floor"))
         reason = None
         try:
             from agent.error_classifier import classify_api_error
@@ -188,6 +184,13 @@ def note_error(agent: Any, pending: Dict[str, Any], api_error: Any, raw_headers:
                 model=str(getattr(agent, "model", "") or "")).reason.value
         except Exception:  # noqa: BLE001
             logger.debug("failover cause: classify failed", exc_info=True)
+        # Only the classifier's too-large verdict is passed through (t_fdacd530):
+        # every other class keeps its evidence-only classification.
+        cls, _src = fbe.classify_trigger(
+            text=pending.get("text"), http_status=pending.get("status"),
+            headers=pending.get("headers"), body=body, exc_name=exc,
+            reason=reason if reason == fbe.PAYLOAD_TOO_LARGE_CLASS else None,
+            floor=pending.get("floor"))
         attr = attribution(raw_headers, body)
         agent._failover_cause = FailoverCause(
             evidence=dict(pending), reason=reason, trigger_class=cls,
@@ -320,6 +323,11 @@ def wait_notice(agent: Any, now_mono: Optional[float] = None) -> Optional[str]:
         return (f"⏳ waiting {int(round(cause.extra.get('sleep_s') or (until - now)))} s: {why}, "
                 f"retrying then falling back")
     route = f"{lane or '?'}/{getattr(agent, 'model', '') or '?'}"
+    from agent.fallback_events import PAYLOAD_TOO_LARGE_CLASS
+
+    if cause.trigger_class == PAYLOAD_TOO_LARGE_CLASS:
+        # t_fdacd530: the harness compacts and retries on this same route; not a fault.
+        return f"⏳ {route}: {why}, compacting and retrying"
     if cause.slept_s > 0:
         return f"⏳ retrying {route} after a {int(round(cause.slept_s))} s wait: {why}"
     return f"⏳ retrying {route}: {why}"
