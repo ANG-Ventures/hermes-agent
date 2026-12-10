@@ -163,18 +163,23 @@ def _past_year(month: int, day: int, ref: date, year: Optional[str] = None) -> i
     return ref.year - 1 if d and d > ref else ref.year
 
 
-def _named_month(query: str) -> Optional[Tuple[int, Optional[str]]]:
-    """(month, written year or None) for the first month the question names, else None.
+def _month_match(rex: "re.Pattern", query: str, group: int) -> Optional["re.Match"]:
+    """First match of ``rex`` whose month word (``group``) is a month, not the verb "may".
 
-    A lowercase "may" is the verb, not the month ("the job may fail on the 21st"), so
-    only a capitalized "May" anchors.
+    A lowercase "may" is the verb ("the job may fail on the 21st"), so only a
+    capitalized "May" counts as the month in the rules added by t_d8fba4f2.
     """
-    for m in _RE_ANY_MONTH.finditer(query):
-        word = m.group(1)
-        if word.lower() == "may" and word != "May":
-            continue
-        return _MONTHS[word.lower()], m.group(2)
+    for m in rex.finditer(query):
+        word = m.group(group)
+        if word.lower() != "may" or word == "May":
+            return m
     return None
+
+
+def _named_month(query: str) -> Optional[Tuple[int, Optional[str]]]:
+    """(month, written year or None) for the first month the question names, else None."""
+    m = _month_match(_RE_ANY_MONTH, query, 1)
+    return (_MONTHS[m.group(1).lower()], m.group(2)) if m else None
 
 
 def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
@@ -219,7 +224,7 @@ def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
             return _day_window(d, tz)
 
     # 4. "early / mid / late <Month> [year]" — days 1..10 / 11..20 / 21..end
-    m = _RE_PART_MONTH.search(query)
+    m = _month_match(_RE_PART_MONTH, query, 2)
     if m:
         month = _MONTHS[m.group(2).lower()]
         year = _past_year(month, 1, ref, m.group(3))
@@ -228,7 +233,7 @@ def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
         return _span_window(date(year, month, first), date(year, month, last), tz)
 
     # 4b. "<Month> <year>" — the whole month
-    m = _RE_MONTH_YEAR.search(query)
+    m = _month_match(_RE_MONTH_YEAR, query, 1)
     if m:
         month, year = _MONTHS[m.group(1).lower()], int(m.group(2))
         last = date(year + (month == 12), (month % 12) + 1, 1) - timedelta(days=1)

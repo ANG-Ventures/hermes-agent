@@ -989,6 +989,116 @@ def test_temporal_parse_failure_is_non_fatal(monkeypatch, tmp_path):
     assert client.searches[-1]["top_k"] == 3         # fell back to plain fetch (no window)
 
 
+class _TwoLegClient:
+    """Reranked leg returns ``ranked``; the un-reranked deep leg returns ``deep`` (t_d8fba4f2)."""
+    def __init__(self, ranked, deep, deep_delay=0.0, deep_error=None):
+        self._ranked, self._deep = ranked, deep
+        self._deep_delay, self._deep_error = deep_delay, deep_error
+        self.searches = []
+        self._lock = threading.Lock()
+
+    def search(self, **kwargs):
+        with self._lock:
+            self.searches.append(kwargs)
+        if kwargs.get("rerank"):
+            return {"results": list(self._ranked)}
+        if self._deep_delay:
+            time.sleep(self._deep_delay)
+        if self._deep_error:
+            raise self._deep_error
+        return {"results": list(self._deep)}
+
+    def get_all(self, **kwargs):
+        return {"results": []}
+
+
+_RANKED = [
+    {"id": "r1", "memory": "ranked out-of-window", "score": 0.9, "created_at": "2026-05-01T12:00:00+00:00"},
+    {"id": "r2", "memory": "ranked in-window", "score": 0.8, "created_at": "2026-06-20T18:00:00+00:00"},
+    {"id": "r3", "memory": "ranked out-of-window 2", "score": 0.7, "created_at": "2026-06-01T12:00:00+00:00"},
+]
+_DEEP = [
+    {"id": "r1", "memory": "ranked out-of-window", "score": 0.5, "created_at": "2026-05-01T12:00:00+00:00"},
+    {"id": "d1", "memory": "deep in-window", "score": 0.3, "created_at": "2026-06-21T05:16:00+00:00"},
+    {"id": "d2", "memory": "deep out-of-window", "score": 0.2, "created_at": "2026-04-01T12:00:00+00:00"},
+]
+
+
+def _reranked_temporal_provider(monkeypatch, tmp_path, client):
+    provider = _temporal_provider(monkeypatch, tmp_path, client, temporal_search=True,
+                                  rerank="builtin")
+    monkeypatch.setattr(provider, "_rerank_killed", lambda: False)
+    monkeypatch.setattr(provider, "_observe_rerank_response", lambda *a, **k: None)
+    return provider
+
+
+def test_temporal_reranked_never_reranks_the_deep_pool(monkeypatch, tmp_path):
+    """t_d8fba4f2 latency: the reranked search keeps top_k (as with the feature off) and the
+    deep pool is a second, UN-reranked fetch; nothing ever reranks overfetch rows."""
+    client = _TwoLegClient(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    assert provider._temporal_overfetch == 20                       # default deep pool
+    provider.handle_tool_call("mem0_search", {"query": "what did we do on June 20th", "top_k": 3})
+    legs = sorted((bool(s["rerank"]), s["top_k"]) for s in client.searches)
+    assert legs == [(False, 20), (True, 3)]
+
+
+def test_temporal_reranked_merge_order(monkeypatch, tmp_path):
+    """In-window reranked rows first, then in-window rows only the deep pool found, then the
+    out-of-window reranked rows; the result is trimmed to top_k."""
+    client = _TwoLegClient(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+    assert [r["memory"] for r in out["results"]] == [
+        "ranked in-window", "deep in-window", "ranked out-of-window"]
+
+
+def test_temporal_reranked_late_deep_pool_is_dropped(monkeypatch, tmp_path):
+    """A deep leg slower than the reranked leg plus the grace is dropped, not waited for."""
+    import plugins.memory.mem0 as mod
+    client = _TwoLegClient(_RANKED, _DEEP, deep_delay=1.0)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    t0 = time.monotonic()
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+    assert time.monotonic() - t0 < 1.0 - mod._TEMPORAL_DEEP_GRACE_S / 2
+    assert [r["memory"] for r in out["results"]] == [
+        "ranked in-window", "ranked out-of-window", "ranked out-of-window 2"]
+    provider.shutdown()
+
+
+def test_temporal_reranked_failed_deep_pool_keeps_recall(monkeypatch, tmp_path):
+    client = _TwoLegClient(_RANKED, _DEEP, deep_error=RuntimeError("deep down"))
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 20th", "top_k": 3}))
+    assert out["count"] == 3
+    assert out["results"][0]["memory"] == "ranked in-window"
+
+
+def test_temporal_reranked_no_window_is_one_unchanged_search(monkeypatch, tmp_path):
+    client = _TwoLegClient(_RANKED, _DEEP)
+    provider = _reranked_temporal_provider(monkeypatch, tmp_path, client)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what is my postgres password", "top_k": 3}))
+    assert [(bool(s["rerank"]), s["top_k"]) for s in client.searches] == [(True, 3)]
+    assert [r["memory"] for r in out["results"]] == [r["memory"] for r in _RANKED]
+
+
+def test_temporal_window_is_padded_one_day(monkeypatch, tmp_path):
+    """'June 21st' reaches a row written 22:00 PT on 06-20 (06-21 05:00 UTC) and one on 06-22."""
+    rows = [
+        {"memory": "far", "score": 0.9, "created_at": "2026-05-01T12:00:00+00:00"},
+        {"memory": "day before, PT", "score": 0.5, "created_at": "2026-06-20T08:00:00+00:00"},
+    ]
+    client = _DatedSearchClient(rows)
+    provider = _temporal_provider(monkeypatch, tmp_path, client, temporal_search=True)
+    out = json.loads(provider.handle_tool_call(
+        "mem0_search", {"query": "what did we do on June 21st", "top_k": 2}))
+    assert out["results"][0]["memory"] == "day before, PT"
+
+
 def test_admin_api_key_is_scrubbed_from_tool_output_after_initialize(monkeypatch, tmp_path):
     """The admin key has no vendor prefix, so only exact-value registration masks it in a
     ``cat mem0.json`` result before state.db / blackbox persist it (t_9627c5fd)."""

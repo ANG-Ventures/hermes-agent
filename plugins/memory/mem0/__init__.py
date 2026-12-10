@@ -101,12 +101,14 @@ _CAPTURE_MAX_TURN_CHARS = 16000
 # /search before the in-window boost re-rank (the window can favour rows below the
 # top_k semantic cut, so we need a deeper pool to surface them — spec §2.1).
 _TEMPORAL_DEFAULT_TZ = "America/Los_Angeles"
-_TEMPORAL_DEFAULT_OVERFETCH = 50
 # A windowed query must cost no more than an unwindowed one. Reranking the 50-row pool is
 # what cost the time (t_d8fba4f2, 40 windowed questions: top-10 reranked 0.66 s median,
 # top-50 reranked 2.01 s, top-50 un-reranked 0.30 s). So the reranked top_k search runs
 # unchanged and the un-reranked deep pool runs beside it; once the reranked list is back,
 # the pool gets this much longer, then it is dropped and the reranked list is used alone.
+# A 50-row deep pool beside it still added +0.25 s at p90 (store contention); 20 rows
+# added +0.05 s at p90 with the same recall on the gold set, hence 20.
+_TEMPORAL_DEFAULT_OVERFETCH = 20
 _TEMPORAL_DEEP_GRACE_S = 0.15
 # One PT day each side: a row written 22:07 PT on the 20th is the 21st in UTC.
 _TEMPORAL_PAD_DAYS = 1
