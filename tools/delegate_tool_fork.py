@@ -44,8 +44,8 @@ _REPLACEMENT = "call delegate_task without inherit_context and write the brief"
 REFUSAL_REASONS = {
     "fork_depth": "a fork cannot fork again",
     "same_lane": "forks are not available on this lane yet",
-    "bridge_fork_key": ("forks are not possible on this lane: the bridge has one fork key per parent "
-                        "(<parent>-review, shared with the background review), not one per child"),
+    "bridge_fork_key": ("forks on this lane wait for per-child bridge fork keys (claude-bpx, card t_15ae78a5): "
+                        "the bridge has one fork key per parent, shared with the background review"),
     "same_model": "a fork cannot change model",
     "seat_known": "the parent's seat is unknown, so the fork cannot read its cache",
     "warm": "the parent's cache is cold",
@@ -56,17 +56,25 @@ REFUSAL_REASONS = {
 }
 
 
-def refusal_line(reason: str) -> str:
-    """The one line a caller gets for a refused fork: why, then what to call instead."""
-    why = REFUSAL_REASONS.get(str(reason).split(":", 1)[0], f"the fork cannot run ({reason})")
-    return f"fork refused: {why}; {_REPLACEMENT}"
+def refusal_line(reason: str, lane: Any = None) -> str:
+    """The one line a caller gets for a refused fork: why, then what to call instead. With ``lane``, a
+    ``[lane=<provider> reason=<token>]`` tail a pager keys on without parsing the prose (t_ffb9bf3e)."""
+    token = str(reason).split(":", 1)[0]
+    why = REFUSAL_REASONS.get(token, f"the fork cannot run ({reason})")
+    tail = f" [lane={_lane_of(lane)} reason={token}]" if lane is not None else ""
+    return f"fork refused: {why}; {_REPLACEMENT}{tail}"
+
+
+def _lane_of(agent_or_name: Any) -> str:
+    name = agent_or_name if isinstance(agent_or_name, str) else getattr(agent_or_name, "provider", None)
+    return (str(name or "").strip().lower() or "-").replace(" ", "_")
 
 
 class ForkRefused(ValueError):
     """A requested fork cannot run: no child is built (never a fold, never a fresh child)."""
 
-    def __init__(self, reason: str):
-        super().__init__(refusal_line(reason))
+    def __init__(self, reason: str, lane: Any = None):
+        super().__init__(refusal_line(reason, lane))
         self.reason = reason
 
 
@@ -79,12 +87,14 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
     if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_pin_armed", False)
             or not getattr(agent, "_fork_pin_sent", False)):
         return
-    from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS
-    if getattr(agent, "provider", None) not in _POOL_AFFINITY_PROVIDERS:
+    from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS, fork_seat_lane
+    elr = fork_seat_lane(getattr(agent, "provider", None)) == "elr"
+    if getattr(agent, "provider", None) not in _POOL_AFFINITY_PROVIDERS and not elr:
         return
     headers = getattr(getattr(error, "response", None), "headers", {}) or {}
-    if getattr(error, "status_code", None) == 503 and headers.get("x-pool-pin-refused"):
-        raise ForkPinRefused(refusal_line("pin_refused"))
+    # elr: the pinned key cannot serve -> the credit relay's 503 (x-pool-credit), before any upstream call.
+    if getattr(error, "status_code", None) == 503 and headers.get("x-pool-credit" if elr else "x-pool-pin-refused"):
+        raise ForkPinRefused(refusal_line("pin_refused", agent))
 
 
 def normalize_inherit_mode(value: Any) -> Optional[str]:
@@ -167,7 +177,7 @@ def fork_eligible(
     from types import SimpleNamespace
 
     from agent.fork_ext.relay_headers import (
-        _active_origin, _on_affinity_relay, _on_lane_relay, fork_lane_seat_ok, fork_seat_lane,
+        _active_origin, _on_affinity_relay, _on_lane_relay, credit_pin_url, fork_lane_seat_ok, fork_seat_lane,
     )
 
     # D-17: a fork (any delegated child) may not fork again; it holds the parent's full schema.
@@ -191,7 +201,8 @@ def fork_eligible(
     if rt.get("model") != getattr(parent, "model", None):
         return False, "same_model"
     seat = getattr(parent, "last_served_by", None)
-    if not fork_lane_seat_ok(provider, seat):
+    if not fork_lane_seat_ok(provider, seat) or (
+            fork_seat_lane(provider) == "elr" and not credit_pin_url(getattr(parent, "base_url", None), seat)):
         return False, "seat_known"
     served_at = getattr(parent, "last_served_at", None)
     # warm: now - last_served_at < ttl - 300. A 5m parent gets a negative window and NEVER
@@ -216,6 +227,11 @@ def build_fork_runtime(rt: Dict[str, Any], parent: Any) -> Dict[str, Any]:
     ignoring delegation.model/provider/reasoning_effort: anything else rewrites bytes."""
     forced = dict(rt)
     forced["model"] = getattr(parent, "model", None)
+    from agent.fork_ext.relay_headers import credit_pin_url, fork_seat_lane
+
+    if fork_seat_lane(getattr(parent, "provider", None)) == "elr":   # hard pin to the parent's key (t_ffb9bf3e)
+        forced["base_url"] = credit_pin_url(forced.get("base_url"), getattr(parent, "last_served_by", None)) \
+            or forced.get("base_url")
     forced["reasoning_config"] = copy.deepcopy(getattr(parent, "reasoning_config", None))
     if isinstance(getattr(parent, "max_tokens", None), int):
         forced["max_tokens"] = parent.max_tokens
@@ -240,6 +256,12 @@ def _endpoint_key(base_url: Any) -> Any:
     return urlunsplit(parts._replace(path=path))
 
 
+def _credit_face_url(base_url: Any) -> Any:
+    from agent.fork_ext.relay_headers import credit_face_url
+
+    return credit_face_url(base_url)
+
+
 def request_fingerprint(agent: Any) -> Dict[str, str]:
     """Every agent attribute that lands in the cached request prefix (spec §5.1
     ``same_request_params``). Compared parent vs child after construction."""
@@ -250,7 +272,7 @@ def request_fingerprint(agent: Any) -> Dict[str, str]:
         "provider": getattr(agent, "provider", None),
         # A trailing slash on the PATH is the same endpoint (an activated fallback stores ``.../v1/``, its
         # chain entry ``.../v1``); query and fragment are compared as written (t_8e5ac5a5 r2, F54 #6).
-        "base_url": _endpoint_key(getattr(agent, "base_url", None)),
+        "base_url": _endpoint_key(_credit_face_url(getattr(agent, "base_url", None))),
         "api_mode": getattr(agent, "api_mode", None),
         "reasoning_config": getattr(agent, "reasoning_config", None),
         "request_overrides": effective_request_overrides(agent),
@@ -361,10 +383,10 @@ def refuse_live_parent_fork(parent: Any, reason: str, *, delegation_id: Any = No
         _live_parent_no_forks += 1
         count = _live_parent_no_forks
     logger.warning(
-        "%s count=%d parent_session=%s delegation=%s task=%s reason=%s", LIVE_PARENT_NO_FORK_TOKEN, count,
+        "%s count=%d parent_session=%s delegation=%s task=%s reason=%s lane=%s", LIVE_PARENT_NO_FORK_TOKEN, count,
         str(getattr(parent, "session_id", "") or "-").replace(" ", "_"),
         str(delegation_id or "-").replace(" ", "_"), "-" if task_index is None else task_index,
-        str(reason or "-").replace(" ", "_"),
+        str(reason or "-").replace(" ", "_"), _lane_of(parent),
     )
     holder = FORK_REFUSAL.get()
     if holder is not None:
@@ -378,7 +400,7 @@ def refuse_fork(reason: str, parent: Any, *, delegation_id: Any = None, task_ind
     log_ineligible(reason, parent, delegation_id=delegation_id, task_index=task_index)
     if is_live_wake_parent(parent):
         refuse_live_parent_fork(parent, reason, delegation_id=delegation_id, task_index=task_index)
-    raise ForkRefused(reason)
+    raise ForkRefused(reason, parent)
 
 
 def note_child_route(child: Any, mode: Any, requested: Any) -> None:
@@ -399,8 +421,8 @@ def log_ineligible(reason: str, parent: Any, *, delegation_id: Any = None, task_
     if task_index is not None:
         extra += f" task={task_index}"
     logger.info(
-        "boomerang.fork_ineligible reason=%s parent_session=%s%s",
-        reason, str(getattr(parent, "session_id", "") or "-").replace(" ", "_"), extra,
+        "boomerang.fork_ineligible reason=%s parent_session=%s%s lane=%s",
+        reason, str(getattr(parent, "session_id", "") or "-").replace(" ", "_"), extra, _lane_of(parent),
     )
 
 

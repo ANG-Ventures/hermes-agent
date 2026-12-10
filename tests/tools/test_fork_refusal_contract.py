@@ -22,8 +22,8 @@ _TAIL = "; call delegate_task without inherit_context and write the brief"
 ROWS = {
     "fork_depth": "fork refused: a fork cannot fork again" + _TAIL,
     "same_lane": "fork refused: forks are not available on this lane yet" + _TAIL,
-    "bridge_fork_key": ("fork refused: forks are not possible on this lane: the bridge has one fork key per parent "
-                        "(<parent>-review, shared with the background review), not one per child" + _TAIL),
+    "bridge_fork_key": ("fork refused: forks on this lane wait for per-child bridge fork keys (claude-bpx, card "
+                        "t_15ae78a5): the bridge has one fork key per parent, shared with the background review" + _TAIL),
     "same_model": "fork refused: a fork cannot change model" + _TAIL,
     "seat_known": "fork refused: the parent's seat is unknown, so the fork cannot read its cache" + _TAIL,
     "warm": "fork refused: the parent's cache is cold" + _TAIL,
@@ -32,6 +32,11 @@ ROWS = {
     "explicit_child_route": "fork refused: a fork cannot change model, provider or effort" + _TAIL,
     "pin_refused": "fork refused: the relay refused the parent's seat for the fork" + _TAIL,
 }
+
+
+def _tail(reason, lane="claude-elr"):
+    """t_ffb9bf3e: the lane and a stable reason token ride at the end of every refusal a caller gets."""
+    return f" [lane={lane} reason={reason}]"
 
 
 def _parent():
@@ -60,7 +65,7 @@ def test_each_ineligible_reason_is_refused_with_its_line_and_no_child(monkeypatc
     monkeypatch.setattr(fork, "fork_eligible", lambda *a, **k: (False, reason))
     with pytest.raises(fork.ForkRefused) as exc:
         _build()
-    assert str(exc.value) == ROWS[reason] and exc.value.reason == reason
+    assert str(exc.value) == ROWS[reason] + _tail(reason) and exc.value.reason == reason
     assert built == []
 
 
@@ -68,7 +73,7 @@ def test_model_provider_override_is_refused_with_its_line_and_no_child(monkeypat
     monkeypatch.setattr(fork, "fork_eligible", lambda *a, **k: (True, ""))
     with pytest.raises(fork.ForkRefused) as exc:
         _build(explicit_child_route=True)
-    assert str(exc.value) == ROWS["explicit_child_route"]
+    assert str(exc.value) == ROWS["explicit_child_route"] + _tail("explicit_child_route")
     assert built == []
 
 
@@ -78,13 +83,13 @@ def test_refused_seat_pin_ends_the_child_with_its_line():
     error = SimpleNamespace(status_code=503, response=SimpleNamespace(headers={"x-pool-pin-refused": "drain"}))
     with pytest.raises(fork.ForkPinRefused) as exc:
         fork.raise_if_fork_pin_refused(agent, error)
-    assert str(exc.value) == ROWS["pin_refused"]
+    assert str(exc.value) == ROWS["pin_refused"] + " [lane=claude-alr reason=pin_refused]"
 
 
 def test_delegate_task_entry_point_returns_the_one_line(monkeypatch, built):
     monkeypatch.setattr(fork, "fork_eligible", lambda *a, **k: (False, "warm"))
     out = json.loads(dt.delegate_task(goal="g", inherit_mode="fork", parent_agent=_parent()))
-    assert out == {"error": ROWS["warm"]}
+    assert out == {"error": ROWS["warm"] + _tail("warm")}
     assert built == []
 
 

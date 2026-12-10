@@ -3,10 +3,11 @@
 Per lane: the eligibility verdict, the seat the parent records, and what the fork child sends.
 - claude-apx-N: a direct seat proxy is ONE seat (the box). It sends no x-pool-served-by, so the
   seat comes from the lane name; no pin header is ever sent (the box cannot serve another seat).
-- claude-elr: the credit relay names its key ``credit:<persona>`` and binds a key to
-  x-hermes-session; the parent sends its own session id, a fork child sends its PARENT's.
+- claude-elr: the credit relay names its key ``credit:<persona>``; a fork child is HARD pinned to
+  the parent's key by dialling the relay's ``/pin/<persona>/anthropic`` face (orchestrator ruling
+  2026-12-09 18:33), and the relay's 503 on that face ends the fork as pin_refused.
 - the bridge lanes (dlr / bpr tui: claude-dtlr, its faces, claude-dtlx-N, claude-btpr) stay
-  refused with their own reason: the bridge has one fork key per parent, not one per child.
+  refused with their own reason: they wait for per-child bridge fork keys (card t_15ae78a5).
 Regression arm: claude-alr, claude-apr and a pinned claude-alx face keep their verdict, seat and
 headers. URLs are the live PROVIDER_REGISTRY values (as in tests/agent/test_pool_affinity_call_site.py).
 """
@@ -40,8 +41,8 @@ _APR = ("claude-apr", _LIVE_URLS["claude-apr"])
 _ALX = ("claude-alx-0", _LIVE_URLS["claude-alr"])
 _MODEL = "claude-fable-5-2"
 _NOW = 1_000_000.0 + 60
-_BRIDGE_LINE = ("fork refused: forks are not possible on this lane: the bridge has one fork key per parent "
-                "(<parent>-review, shared with the background review), not one per child; "
+_BRIDGE_LINE = ("fork refused: forks on this lane wait for per-child bridge fork keys (claude-bpx, card t_15ae78a5): "
+                "the bridge has one fork key per parent, shared with the background review; "
                 "call delegate_task without inherit_context and write the brief")
 
 
@@ -107,6 +108,7 @@ def test_bridge_lane_is_refused_with_its_reason_and_line(provider, url):
     parent = _agent(provider, url, api_mode="chat_completions", seat="sub-vps-5")
     assert fork.fork_eligible(parent, _rt(provider, url, "chat_completions"), {}, now=_NOW) == (False, "bridge_fork_key")
     assert fork.refusal_line("bridge_fork_key") == _BRIDGE_LINE
+    assert fork.refusal_line("bridge_fork_key", parent) == _BRIDGE_LINE + f" [lane={provider} reason=bridge_fork_key]"
 
 
 def test_bpr_bridge_pool_keeps_same_lane():
@@ -152,13 +154,49 @@ def test_a_call_on_another_provider_does_not_record_an_apx_seat():
 
 # ── what goes on the wire ────────────────────────────────────────────────────────────────
 
-def test_elr_parent_sends_its_session_and_fork_child_sends_the_parents():
-    parent = _agent(*_ELR, session_id="sid-parent")
-    child = _agent(*_ELR, session_id="sid-child", _parent_session_id="sid-parent", _context_inherited="fork")
-    fresh = _agent(*_ELR, session_id="sid-fresh", _parent_session_id="sid-parent", _context_inherited=None)
-    assert rh._pool_affinity_headers(parent) == {"x-hermes-session": "sid-parent"}
-    assert rh._pool_affinity_headers(child) == {"x-hermes-session": "sid-parent"}
-    assert rh._pool_affinity_headers(fresh) == {"x-hermes-session": "sid-fresh"}   # a brief-only child: its own
+def test_elr_fork_runtime_dials_the_parents_key_and_keeps_the_fingerprint():
+    parent = _agent(*_ELR, seat="credit:sub-vps-6")
+    rt = fork.build_fork_runtime(_rt(*_ELR), parent)
+    assert rt["base_url"] == "http://127.0.0.1:18821/pin/sub-vps-6/anthropic"
+    assert fork.fork_eligible(parent, rt, {}, now=_NOW) == (True, "")   # same origin
+    child = _agent("claude-elr", rt["base_url"])
+    assert fork._credit_face_url(child.base_url) == parent.base_url   # the fingerprint reads them as one endpoint
+    assert rh.credit_pin_url(_ELR[1], "credit:local") == "http://127.0.0.1:18821/pin/local/anthropic"
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:18821/pin/sub-vps-6/anthropic",   # already a pin face
+                                 "http://127.0.0.1:18821/anthropic"])
+def test_elr_parent_off_the_pooled_face_cannot_be_pinned(url):
+    p = _agent("claude-elr", url, seat="credit:sub-vps-6")
+    assert fork.fork_eligible(p, _rt("claude-elr", url), {}, now=_NOW) == (False, "seat_known")
+
+
+def test_regression_pooled_fork_runtime_url_unchanged():
+    for lane in (_ALR, _APR, _ALX, _APX16):
+        assert fork.build_fork_runtime(_rt(*lane), _agent(*lane))["base_url"] == lane[1]
+
+
+def test_elr_fork_pin_is_armed_and_rides_the_path():
+    from tools import delegate_tool as dt
+    parent, child = _agent(*_ELR, seat="credit:sub-vps-6"), _agent(*_ELR)
+    dt._arm_first_request_pin(child, parent, "fork")
+    assert rh.consume_first_request_headers(child) == {} and child._fork_pin_sent is True
+    assert rh.consume_first_request_headers(child) == {} and child._fork_pin_sent is False   # first request only
+    assert rh._pool_affinity_headers(child) == {}   # no session header: a hard pin, not affinity
+
+
+@pytest.mark.parametrize("headers,refused", [
+    ({"x-pool-credit": "credit_lane_exhausted"}, True), ({"x-pool-credit": "off"}, True),
+    ({"retry-after": "15"}, False),   # draining-for-deploy: an ordinary retry
+])
+def test_elr_pinned_key_that_cannot_serve_ends_the_fork_as_pin_refused(headers, refused):
+    agent = SimpleNamespace(_inherit_mode="fork", provider="claude-elr", _fork_pin_armed=True, _fork_pin_sent=True)
+    error = SimpleNamespace(status_code=503, response=SimpleNamespace(headers=headers))
+    if refused:
+        with pytest.raises(fork.ForkPinRefused):
+            fork.raise_if_fork_pin_refused(agent, error)
+    else:
+        fork.raise_if_fork_pin_refused(agent, error)
 
 
 def test_apx_sends_no_routing_header_and_drops_the_fork_pin():
@@ -175,3 +213,18 @@ def test_regression_alr_headers_and_fork_pin_unchanged():
     assert hdr["x-hermes-session"] == "sid-child" and "x-hermes-lane" in hdr
     assert rh.consume_first_request_headers(child) == {rh.POOL_PIN_SUB_HEADER: "sub-vps-16"}
     assert child._fork_pin_sent is True
+
+
+def test_every_refusal_carries_the_lane_and_token_in_the_log_and_the_line(monkeypatch, caplog):
+    """The pager (card t_ffc0116d) keys on ``lane=`` + ``reason=`` in both places, never on the prose."""
+    import logging
+
+    parent = _agent("claude-dtlr", _LIVE_URLS["claude-dtlr"], api_mode="chat_completions")
+    monkeypatch.setattr(fork, "is_live_wake_parent", lambda p: False)
+    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"), pytest.raises(fork.ForkRefused) as exc:
+        fork.refuse_fork("bridge_fork_key", parent, delegation_id="d1", task_index=0)
+    assert str(exc.value).endswith(" [lane=claude-dtlr reason=bridge_fork_key]")
+    line = next(r.getMessage() for r in caplog.records if "fork_ineligible" in r.getMessage())
+    assert line == "boomerang.fork_ineligible reason=bridge_fork_key parent_session=sid-parent delegation=d1 task=0 lane=claude-dtlr"
+    assert fork.refusal_line("same_request_params:base_url", "claude-alr").endswith(
+        " [lane=claude-alr reason=same_request_params]")

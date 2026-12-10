@@ -162,10 +162,9 @@ def _apply_child_cache_ttl(child) -> None:
 
 def _should_pin_first_request(parent, mode) -> bool:
     """Boomerang v2 D-3: only a FORK child pins, and only when the parent's seat is known."""
-    from agent.chat_completion_helpers import _POOL_SUB_KEY_RE
+    from agent.fork_ext.relay_headers import fork_lane_seat_ok
 
-    seat = getattr(parent, "last_served_by", None)
-    return mode == "fork" and isinstance(seat, str) and bool(_POOL_SUB_KEY_RE.fullmatch(seat))
+    return mode == "fork" and fork_lane_seat_ok(getattr(parent, "provider", None), getattr(parent, "last_served_by", None))
 
 
 def _arm_first_request_pin(child, parent, mode) -> None:
