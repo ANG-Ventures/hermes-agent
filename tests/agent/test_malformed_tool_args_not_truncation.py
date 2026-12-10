@@ -60,11 +60,12 @@ def _text_stream(text):
 
 
 def _run(agent, streams):
-    sent = []
+    sent, caps = [], []
     mock_client = MagicMock()
 
     def _create(**kwargs):
         sent.append(json.loads(json.dumps(kwargs.get("messages"), default=str)))
+        caps.append(kwargs.get("max_tokens") or kwargs.get("max_completion_tokens"))
         return streams.pop(0)
 
     mock_client.chat.completions.create.side_effect = _create
@@ -77,6 +78,7 @@ def _run(agent, streams):
         patch.object(agent, "_cleanup_task_resources"),
     ):
         result = agent.run_conversation("count the matches")
+    agent._test_caps = caps
     return result, sent, hfc
 
 
@@ -92,7 +94,7 @@ def test_unrepairable_args_with_normal_finish_are_not_resent(agent, finish_reaso
     identical = sum(cur == prev for prev, cur in zip(sent, sent[1:]))
     assert identical == 0, f"{identical} identical re-sends after a {finish_reason!r} reply with malformed args"
     # No larger output budget was armed for a reply that was not truncated.
-    assert agent._ephemeral_max_output_tokens is None
+    assert len(set(agent._test_caps)) == 1, agent._test_caps
     # The parse error reached the model as the tool result of the broken call.
     second = sent[1]
     tool_rows = [m for m in second if m.get("role") == "tool"]
@@ -134,5 +136,6 @@ def test_true_truncation_with_length_finish_keeps_boosted_retry(agent):
 
     assert len(sent) == 3
     assert sent[1] == sent[0]  # same messages, re-sent with a boosted max_tokens
+    assert agent._test_caps[1] and agent._test_caps[1] > (agent._test_caps[0] or 0)
     hfc.assert_called_once()
     assert result["final_response"] == "Done."
