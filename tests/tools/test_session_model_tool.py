@@ -97,19 +97,32 @@ def test_preview_refuses_a_bad_flag_with_the_model_parser_text(tmp_path, monkeyp
 def test_effort_maps_to_the_level_reasoning_applies(value):
     from hermes_constants import parse_reasoning_effort
 
-    level, refusal = smt.normalize_effort(value, "")
+    level, refusal = smt.normalize_effort(value, f"{value} reasoning please")
     assert refusal is None
     assert parse_reasoning_effort(level) == parse_reasoning_effort(value)
 
 
 def test_none_maps_to_minimal():
-    assert smt.normalize_effort("none", "") == ("minimal", None)
+    assert smt.normalize_effort("none", "no reasoning, none at all") == ("minimal", None)
 
 
 def test_unknown_effort_gets_the_reasoning_refusal_text():
     from agent.i18n import t
 
     assert smt.normalize_effort("hgih", "") == (None, t("gateway.reasoning.unknown_arg", arg="hgih"))
+
+
+@pytest.mark.parametrize("value,declined", [
+    ("max", "Do not use max"), ("high", "don't go high"), ("xhigh", "never extra high effort"),
+])
+def test_a_negated_level_is_not_consent(value, declined):
+    level, refusal = smt.normalize_effort(value, declined)
+    assert level is None and "only when the user asks" in refusal
+
+
+def test_an_effort_the_user_did_not_name_is_refused():
+    level, refusal = smt.normalize_effort("high", "switch to neon")
+    assert level is None and "only when the user asks" in refusal
 
 
 @pytest.mark.parametrize("value,asked", [
@@ -142,6 +155,7 @@ async def test_queue_runs_nothing_until_the_turn_boundary(tmp_path, monkeypatch)
     runner, key = _runner(tmp_path, monkeypatch)
     adapter = _Adapter(key)
     runner._delivery_adapter_for = lambda source: adapter
+    runner._check_slash_access = lambda source, cmd: None
     seen = []
 
     async def _model(event):
@@ -173,6 +187,24 @@ async def test_queue_runs_nothing_until_the_turn_boundary(tmp_path, monkeypatch)
     assert "queued_for_next_turn" not in runner._agent_route_status(key)
 
 
+def test_queue_applies_the_slash_access_policy_to_the_turns_sender(tmp_path, monkeypatch):
+    """A sender denied /reasoning when typed is denied it through the tool too."""
+    runner, key = _runner(tmp_path, monkeypatch)
+    adapter = _Adapter(key)
+    runner._delivery_adapter_for = lambda source: adapter
+    checked = []
+
+    def _access(source, cmd):
+        checked.append((source.user_id, cmd))
+        return "admin only" if source.user_id == "not-admin" else None
+
+    runner._check_slash_access = _access
+    assert runner._queue_agent_route_request(key, ["/reasoning high"], user_id="not-admin") == "admin only"
+    assert adapter.callbacks == [] and checked == [("not-admin", "reasoning")]
+    assert runner._queue_agent_route_request(key, ["/model neon --session", "/reasoning high"], user_id="admin") is None
+    assert checked[1:] == [("admin", "model"), ("admin", "reasoning")]
+
+
 @pytest.mark.asyncio
 async def test_boundary_runs_the_real_reasoning_handler(tmp_path, monkeypatch):
     """On a real adapter: the queued /reasoning fires from the adapter's own post-delivery step
@@ -200,6 +232,7 @@ async def test_boundary_runs_the_real_reasoning_handler(tmp_path, monkeypatch):
     running._hermes_run_generation = 3
     adapter._active_sessions[adapter_key] = running
     runner._delivery_adapter_for = lambda source: adapter
+    runner._check_slash_access = lambda source, cmd: None
     runner._send_model_switch_followup = AsyncMock()
     runner._announce_switch = AsyncMock()
     applied = []
@@ -241,6 +274,11 @@ def test_status_names_where_each_part_comes_from(tmp_path, monkeypatch):
     assert status["model"] == {"model": "gemini-3.5-pro", "provider": "gemini-bridge",
                                "source": "session override (/model)"}
     assert status["effort"] == {"effort": "high", "source": "session override (/reasoning)"}
+
+    # The resident agent's effort is reported beside the preference.
+    runner._resident_agent_for = lambda k: SimpleNamespace(
+        model="gemini-3.5-pro", provider="gemini-bridge", reasoning_config={"enabled": True, "effort": "low"})
+    assert runner._agent_route_status(key)["effort"]["serving_now"] == "low"
 
 
 # ---------------------------------------------------------------- the tool, through the registry
@@ -290,7 +328,7 @@ class _FakeRunner:
         return SimpleNamespace(target_provider="gemini-bridge", new_model="gemini-3.5-pro",
                                warning_message=None), None
 
-    def _queue_agent_route_request(self, key, commands):
+    def _queue_agent_route_request(self, key, commands, user_id=""):
         self.queued.append((key, commands))
         return None
 
@@ -318,7 +356,7 @@ def test_set_queues_the_typed_commands_and_names_what_resolved(monkeypatch):
 
 def test_set_returns_the_model_refusal_and_queues_nothing(monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    runner = _FakeRunner(refusal="❌ Model `zzz` was not found")
+    runner = _FakeRunner(user_text="switch to zzz, high effort", refusal="❌ Model `zzz` was not found")
     with patch("gateway.run._gateway_runner_ref", return_value=runner):
         out = _with_session(lambda: _dispatch(action="set", model="zzz", effort="high"))
     assert out["error"] == "❌ Model `zzz` was not found"
@@ -331,6 +369,14 @@ def test_set_refuses_max_effort_the_user_did_not_ask_for(monkeypatch):
     with patch("gateway.run._gateway_runner_ref", return_value=runner):
         out = _with_session(lambda: _dispatch(action="set", effort="max"))
     assert "only when the user asks" in out["error"] and runner.queued == []
+
+
+def test_set_refuses_a_model_the_user_did_not_name(monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    runner = _FakeRunner(user_text="what's the weather, high effort")
+    with patch("gateway.run._gateway_runner_ref", return_value=runner):
+        out = _with_session(lambda: _dispatch(action="set", model="opus"))
+    assert "not named in the user's message" in out["error"] and runner.queued == []
 
 
 def test_set_refuses_global_scope(monkeypatch):

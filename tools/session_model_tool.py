@@ -13,7 +13,6 @@ routing and are refused.
 """
 
 import concurrent.futures
-import contextvars
 import json
 import os
 import re
@@ -21,13 +20,14 @@ import sys
 
 from tools.registry import registry, tool_error
 
-# Effort levels that need the user's own words in THIS turn's message (skill
-# reasoning-effort-controls: xhigh/max only on request); ``ultra`` sits above max.
-_GATED_EFFORTS = {
-    "xhigh": re.compile(r"\bx-?high\b|\bextra[- ]?high\b", re.I),
-    "max": re.compile(r"\bmax(?:imum)?\b", re.I),
-    "ultra": re.compile(r"\bultra\b", re.I),
+# Consent: every change needs the user's own words in THIS turn's message, not negated. The words
+# for each effort level (skill reasoning-effort-controls: xhigh/max only on request).
+_EFFORT_WORDS = {
+    "minimal": r"minimal|min|none|off|no reasoning", "low": r"low", "medium": r"medium|med|mid",
+    "high": r"high", "xhigh": r"x-?high|extra[- ]?high", "max": r"max(?:imum)?", "ultra": r"ultra",
 }
+# A negation shortly before the word in the same clause ("do not use max", "no opus") withdraws it.
+_NEGATION = re.compile(r"\b(?:no|not|never|don'?t|do not|without|avoid|instead of|stop)\b[^.!?;,]{0,24}$", re.I)
 _LOOP_WAIT_S = 15.0
 
 
@@ -54,11 +54,6 @@ def _refusal() -> str | None:
     return None
 
 
-def _session_key() -> str:
-    from gateway.session_context import get_session_env
-    return get_session_env("HERMES_SESSION_KEY", "") or ""
-
-
 def _current_user_text(runner, session_key: str) -> str:
     """Text of the user message that opened the running turn ('' when unknown)."""
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
@@ -69,9 +64,28 @@ def _current_user_text(runner, session_key: str) -> str:
     return str(content or "")
 
 
+def user_asked_for(words: str, user_text: str) -> bool:
+    """True when ``user_text`` names one of ``words`` (a regex alternation) without a negation
+    right before it."""
+    for m in re.finditer(rf"(?<![\w-])(?:{words})(?![\w-])", user_text or "", re.I):
+        if not _NEGATION.search(user_text[max(0, m.start() - 40):m.start()]):
+            return True
+    return False
+
+
+def _model_words(model: str) -> str:
+    """The names in a /model argument the user would have said: the target and its parts
+    (``provider:model``, ``vendor/model``) and any ``--provider`` slug."""
+    tokens = (model or "").split()
+    names = [tok for i, tok in enumerate(tokens) if not tok.startswith("--")
+             and (i == 0 or tokens[i - 1] != "--reasoning")]
+    parts = {p for n in names for p in [n, *re.split(r"[:/]", n)] if len(p) >= 3}
+    return "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True)) or r"(?!)"
+
+
 def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | None]:
     """``(level, None)`` to pass to ``/reasoning``, or ``(None, refusal)``. ``none`` maps to
-    ``minimal``; xhigh/max/ultra need the user's own words in this turn's message."""
+    ``minimal``; the level must be named (not negated) in this turn's user message."""
     from hermes_constants import REASONING_EFFORT_SYNONYMS, parse_reasoning_effort
 
     raw = (effort or "").strip().lower()
@@ -83,36 +97,42 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
         from agent.i18n import t
         return None, t("gateway.reasoning.unknown_arg", arg=effort)
     level = parsed["effort"]
-    gate = _GATED_EFFORTS.get(level)
-    if gate is not None and not gate.search(user_text or ""):
-        return None, (f"effort '{level}' is used only when the user asks for it in this message; "
-                      "pick high or lower, or ask the user.")
+    if not user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text):
+        return None, (f"effort '{level}' is set only when the user asks for it in this message; "
+                      "ask the user.")
     return level, None
 
 
 def _call_on_loop(runner, fn):
-    """Run sync ``fn`` on the gateway loop with this thread's context and return its result."""
+    """Run sync ``fn`` on the gateway loop (in this thread's context) and return its result.
+    On a timeout ``fn`` is cancelled if it has not started, so a refused call never queues late."""
     loop = getattr(runner, "_gateway_loop", None)
     if loop is None or not loop.is_running():
         return fn()
     fut: concurrent.futures.Future = concurrent.futures.Future()
-    ctx = contextvars.copy_context()
 
     def _run():
+        if not fut.set_running_or_notify_cancel():
+            return  # the caller already gave up
         try:
-            fut.set_result(ctx.run(fn))
+            fut.set_result(fn())
         except BaseException as exc:  # noqa: BLE001 - surfaced to the caller below
             fut.set_exception(exc)
 
-    loop.call_soon_threadsafe(_run)
-    return fut.result(timeout=_LOOP_WAIT_S)
+    loop.call_soon_threadsafe(_run)  # runs in a copy of this thread's context (session vars)
+    try:
+        return fut.result(timeout=_LOOP_WAIT_S)
+    except concurrent.futures.TimeoutError:
+        fut.cancel()
+        raise
 
 
 def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
     refusal = _refusal()
     if refusal:
         return tool_error(refusal)
-    session_key = _session_key()
+    from gateway.session_context import get_session_env
+    session_key = get_session_env("HERMES_SESSION_KEY", "")
     if not session_key:
         return tool_error("No gateway session is bound to this turn.")
     runner = _runner()
@@ -131,6 +151,9 @@ def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
+        if not user_asked_for(_model_words(model), _current_user_text(runner, session_key)):
+            return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
+                              "to a model the user asked for, or ask the user.")
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
@@ -145,7 +168,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
         commands.append(f"/reasoning {level}")
         out["effort"] = {"requested": effort, "level": level}
     try:
-        refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(session_key, commands))
+        user_id = get_session_env("HERMES_SESSION_USER_ID", "")
+        refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(session_key, commands, user_id=user_id))
     except Exception as exc:
         return tool_error(f"could not queue the switch: {type(exc).__name__}: {exc}")
     if refused:

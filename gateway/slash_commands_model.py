@@ -262,6 +262,8 @@ class _ModelSwitchContext:
                 self.current_provider = model_cfg.get("provider", self.current_provider)
                 self.route_provider = model_cfg.get("provider")
                 self.current_base_url = model_cfg.get("base_url", "")
+            elif isinstance(model_cfg, str):  # flat ``model: <id>``, as the typed /model reads it
+                self.current_model = model_cfg
             self.user_provs = cfg.get("providers")
             try:
                 from hermes_cli.config import get_compatible_custom_providers
@@ -1011,11 +1013,14 @@ class GatewayModelCommandsMixin:
             return None, t("gateway.model.error_prefix", error=result.error_message)
         return result, None
 
-    def _queue_agent_route_request(self, session_key: str, commands: list) -> Optional[str]:
+    def _queue_agent_route_request(self, session_key: str, commands: list, *, user_id: str = "") -> Optional[str]:
         """Run ``commands`` (``/model ... --session``, ``/reasoning <level>``) through the typed
         handlers at this session's next turn boundary: as the adapter's post-delivery callback,
         after the running turn's reply is sent and before the next message is taken. The running
         turn keeps its model. Returns None when queued, else the refusal line. Call ON the loop.
+
+        ``user_id`` is the user whose message opened this turn: the commands run as that user, under
+        the same slash-command access policy as if they had typed them.
 
         One pending request per session: a later call in the same turn replaces the commands."""
         from gateway.platforms.event import MessageEvent, MessageType
@@ -1023,6 +1028,12 @@ class GatewayModelCommandsMixin:
         source = self._agent_route_source(session_key)
         if source is None:
             return "this session has no routing origin; ask the user to type /model instead"
+        if user_id and str(getattr(source, "user_id", "") or "") != str(user_id):
+            source = dataclasses.replace(source, user_id=str(user_id))
+        for text in commands:
+            denied = self._check_slash_access(source, text.split()[0].lstrip("/"))
+            if denied:
+                return denied
         adapter = None
         with contextlib.suppress(Exception):
             adapter = self._delivery_adapter_for(source)
@@ -1112,6 +1123,9 @@ class GatewayModelCommandsMixin:
             effort = {"effort": "none", "source": effort_source}
         else:
             effort = {"effort": rc.get("effort", "medium"), "source": effort_source}
+        live_rc = getattr(live, "reasoning_config", None) if live is not None else None
+        if isinstance(live_rc, dict):  # what the live agent object sends now
+            effort["serving_now"] = "none" if live_rc.get("enabled") is False else live_rc.get("effort", "medium")
         status = {"model": model, "effort": effort}
         pending = (self.__dict__.get("_agent_route_requests") or {}).get(session_key)
         if pending:
