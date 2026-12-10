@@ -30,9 +30,8 @@ no completed child, and the original wake is re-delivered as a turn.
   To run the task anyway, call `delegate_task` without `inherit_context` and without `inherit_mode` (an explicit mode alone still requests a fork) and write the whole
   brief in `goal`/`context`.
 
-The only automatic path that runs a child without the parent's conversation is the kanban wake:
-a wake with no live parent, or with a usable model override or a usable effort override that differs from the live parent's, runs a fresh child on the fixed
-brief. Nothing else turns a fork request into a fresh child.
+The only automatic path that runs a child without the parent's conversation is the kanban wake.
+What the wake path does when a model or effort override is set or unusable, when an override child fails, and when a wake is redispatched after a gateway restart is defined by `gateway/kanban_boomerang_wake.py` and its tests and is not restated here.
 
 ### Routing is independent of context mode
 
@@ -83,7 +82,7 @@ See [build receipts and remaining limits](build-review-status.md) before landing
 | raw `delegate_task(...)`, `inherit_mode="fork"` or `inherit_mode="branch"` | `true` | `fork` requested; refused with one line on any failed check. |
 | skill `boomerang` or `/boomerang <task>` | `true` | `fork` requested (D-1); refused with one line on any failed check. |
 | `/boomerang --fork <task>` ≡ `/boomerang --branch <task>` | `true` | `fork` requested (explicit; same as the default). |
-| kanban boomerang-wake dispatch (§4 below) | `true` for a fork; not passed for a fresh child | `fork` from a live parent; a live parent whose fork is refused gets no child, and the original wake is re-delivered to the parent as a turn. A fresh child on the fixed brief when there is no live parent, a usable model override, or a usable effort override that differs from the live parent's effort (the same effort keeps the fork). An override that cannot be used does not force a fresh child: the parent's route runs it (the reason appears in a surfaced, failed or completed turn text, not in a quiet handled receipt). |
+| kanban boomerang-wake dispatch (§4 below) | `true` for a fork; not passed for a fresh child | `fork` from a live parent; a live parent whose fork is refused gets no child, and the original wake is re-delivered to the parent as a turn. A fresh child on the fixed brief when there is no live parent. |
 
 Rules that follow from the table:
 
@@ -168,17 +167,15 @@ What each return value does downstream:
 
 | Value | Effect |
 |---|---|
-| `auto` | The passive line posts as today, tagged `[boomerang-waking…]`. The gateway takes a single-owner claim on `(board, task_id, event_id)` (if the other wake path already holds it, stop). It snapshots the home session, dispatches a boomerang child (a fork only from a live parent with no usable model override and no usable effort override that differs; see below this table) whose goal is a fixed instruction with the wake text quoted as DATA, writes a ledger entry, and advances the cursor only after dispatch is accepted. The parent's live turn is never interrupted. |
+| `auto` | The passive line posts as today, tagged `[boomerang-waking…]`. The gateway takes a single-owner claim on `(board, task_id, event_id)` (if the other wake path already holds it, stop). It snapshots the home session, dispatches a boomerang child (a fork only from a live parent; see below this table) whose goal is a fixed instruction with the wake text quoted as DATA, writes a ledger entry, and advances the cursor only after dispatch is accepted. The parent's live turn is never interrupted. |
 | `surface` | Existing path, unchanged: passive line + wake turn in the live session. Ace sees it exactly as today (INV-5). |
 | `none` | Existing path, unchanged. No child, no claim. The merge pass owns the event. |
 
 The dispatcher dispatches a child only on an explicit `auto`. Any other string, or an exception
 in `wake_disposition`, is treated as `surface` (fail-safe).
 
-Each `auto` row requests a fork only when the parent is live, no usable model override is set, and any usable effort override
-equals the parent's effort (subject to §2 eligibility; a live parent that cannot fork gets no child and the original
-wake is re-delivered to it as a turn). With no live parent, a usable model override, or a usable effort different from the
-parent's, a fresh child runs on the brief.
+Each `auto` row requests a fork only when the parent is live (subject to §2 eligibility; a live parent that cannot fork gets no child and the original
+wake is re-delivered to it as a turn). With no live parent, a fresh child runs on the brief.
 
 Retries (D-13): a crash-class event gets one automatic retry. The count is persisted per card in
 `kanban_boomerang_wake.json` (`retries[task_id]`), survives restarts, and resets when the card
@@ -262,8 +259,8 @@ path: every wake surfaces to the home session as a plain `wake`.
 | `delegation.boomerang.fork_enabled` | removed (t_cbd87e59) | No longer read: setting it does nothing. There is no fork kill switch; to stop boomerang children use the stop file above. A delegate_task fork that cannot run is refused with one line and nothing runs in its place. A boomerang-wake of a live parent that cannot fork does not leave a running child (a child object may be built and torn down for `pin_refused`, `same_request_params` or a reasoning-override `explicit_child_route`) and the wake is re-delivered to the parent (`boomerang.live_parent_no_fork`). |
 | card body line `wake-model: <slot>` | absent (the parent's model) | Overrides the wake child's model for that card (t_54bbaca0). A model-routing slot name only (a worker can edit a card body). Wins over the two keys below. |
 | `delegation.boomerang.wake_child.sessions.<home session id>` | unset | Same override for every wake homed to that (resolved) session; a slot, a bare id or `provider/model`. |
-| `delegation.boomerang.wake_child.model` / `.provider` | unset (the parent's model and lane) | Global override. A slot or bare id keeps the parent's lane unless `provider` is set. An overridden child runs fresh on a written brief (no fork: a different model cannot read the parent's cache; never a fold, t_cbd87e59) and its surfaced line names the model. Any non-success outcome (failed, timeout, error, interrupted, refused, empty final, an exception) attempts one rerun on the parent's model and chain, except an explicit stop of that child or a /stop (neither starts a second child), a gateway restart, any other gateway stop (the rerun gate refuses while the gateway is stopping) or a claim cancelled for its budget (no second child; a restart or other gateway stop leaves the claim open for the next boot). That rerun is a fork when the parent is live; if the fork is refused, no second child runs and the original wake is re-delivered. The note `wake-model <x> failed (<why>), ran on parent <provider/model>` is written to the claim before the rerun starts. An override that cannot be used (unknown, not on the lane, unreadable, a `wake_child` section that is not a mapping, or any model override while any `provider_routing` filter is configured (`models` included, or a filter on the parent) or the routing config cannot be read) runs on the parent and the line says `wake-model <x> not usable (<why>)`. |
-| card body line `wake-effort: <level>`, `wake_child.effort_sessions.<home session id>`, `wake_child.effort` | unset (the home's effort) | Reasoning effort of the wake child, same precedence. `none` or a `VALID_REASONING_EFFORTS` level; anything else is `not usable` and runs at the parent's effort. Alone it keeps the parent's model and lane; a level different from the parent's runs fresh on a written brief (a changed effort changes the request fingerprint, so it cannot fork; never a fold, t_cbd87e59); the parent's own level keeps the fork. With `wake-model` it rides the same fresh child. The surfaced line names the effort. |
+| `delegation.boomerang.wake_child.model` / `.provider` | unset (the parent's model and lane) | Global override. A slot or bare id keeps the parent's lane unless `provider` is set. |
+| card body line `wake-effort: <level>`, `wake_child.effort_sessions.<home session id>`, `wake_child.effort` | unset (the home's effort) | Reasoning effort of the wake child, same precedence. `none` or a `VALID_REASONING_EFFORTS` level; anything else is `not usable`. |
 
 Scope: boomerang wake is armed for the `default` (Apollo) profile only (spec §2).
 
@@ -308,8 +305,8 @@ boot the reconciler spends the wake's restart retry on it instead of surfacing: 
 status still equals the status recorded at claim time, `restart_spent[task_id] < MAX_AUTO_RETRIES` and
 the claim is within `max_minutes` of `claimed_at`, it bumps the retry, marks the old claim
 `terminal` with `outcome: redispatched_after_restart` (`redispatched_as` names the new claim key,
-`<old key>#restart<n>`), and dispatches a fresh child for the same card and wake (new delegation
-id and nonce, the same row; fork or fresh is decided again the same way as any wake: a fork only when the parent is live, no usable model override is set, and any usable effort override equals the parent's effort; otherwise a fresh child runs on the brief. A live parent whose fork is refused gets no child, and the original wake is re-delivered). It posts nothing to chat; the gateway log
+`<old key>#restart<n>`), and dispatches a child for the same card and wake (new delegation
+id and nonce, the same row). It posts nothing to chat; the gateway log
 gets one INFO line `kanban boomerang-wake: <card> redispatched after gateway restart (retry 1/1)
 delegation=<new>`. Otherwise the entry is lost as above, with the reason saying which condition
 failed. The restart spent the wake's restart budget, so the redispatched child's own failure or a
