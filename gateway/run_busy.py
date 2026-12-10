@@ -2237,7 +2237,7 @@ class GatewayBusySessionMixin:
 
     # busy_handler key (hermes_cli/commands.py CommandDef) → mid-run variant ``_busy_<key>_command``.
     _BUSY_SPECIAL_HANDLERS: Dict[str, str] = {
-        k: f"_busy_{k}_command" for k in ("start", "stop", "new", "queue", "steer", "egress", "goal", "loop", "boomerang")
+        k: f"_busy_{k}_command" for k in ("start", "stop", "new", "queue", "steer", "egress", "goal", "loop")
     }
 
     def _busy_slash_would_reject(self, cmd_def) -> bool:
@@ -2491,11 +2491,6 @@ class GatewayBusySessionMixin:
         if not _loop_arg or _loop_arg in {"status", "pause", "resume", "stop", "clear", "cancel", "help", "--help", "-h"}:
             return await self._handle_loop_command(event)
         return t("gateway.busy.reject_loop")
-
-    async def _busy_boomerang_command(self, event: MessageEvent, quick_key: str, source):
-        # Mid-turn /boomerang: a fork of the last finished turn, at once (t_26333472).
-        from gateway.busy_boomerang import busy_boomerang
-        return await busy_boomerang(self, event, quick_key, source)
 
     def _check_slash_access(self, source: SessionSource, canonical_cmd: str) -> Optional[str]:
         """Denial message if ``source`` cannot run ``canonical_cmd``, else None (both dispatch paths
