@@ -6048,9 +6048,14 @@ _FACTORY_FALLBACK_RE = re.compile(r"^[ \t>*_`-]*factory-fallback:[ \t]*(.*?)[ \t
 FACTORY_FALLBACK_MIN_CHARS = 10
 FACTORY_EXEMPT_TITLE_PREFIXES = ("main-red:", "main-tip red:")
 # Not code work (t_99429437): a column-0 ``kind: review|measure|operator`` body line, or a title that starts with
-# Review / Read / Measure / Outside read. A ``kind:`` mention mid-line in prose does not count.
+# Review / Read / Re-read / Measure / Outside read, optionally after Independent / Narrow (t_f199b25b), or with
+# ``Operator:``. A ``kind:`` mention mid-line in prose does not count.
+# A title that starts with ``FAC-<n>`` is about a Linear issue or factory PR that already exists (factory/pr-cards
+# cards, fix rounds, an issue moved to kanban): there is nothing to file (t_f199b25b).
 _FACTORY_NONCODE_KIND_RE = re.compile(r"^kind:[ \t]*(?:review|measure|operator)[ \t\r]*$", re.IGNORECASE | re.MULTILINE)
-_FACTORY_NONCODE_TITLE_RE = re.compile(r"^(?:outside read|review|read|measure)\b", re.IGNORECASE)
+_FACTORY_NONCODE_TITLE_RE = re.compile(
+    r"^(?:(?:independent|narrow)\s+)*(?:outside read|review|re-?read|read|measure)\b|^operator:|^FAC-\d+\b",
+    re.IGNORECASE)
 
 
 class FactoryFirstError(ValueError):
