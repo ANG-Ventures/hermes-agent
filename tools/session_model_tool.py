@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""``session_model``: the agent reads or changes ITS OWN gateway session's model and reasoning
+effort when the user asks for it in chat ("switch yourself to neon, high effort").
+
+The change goes through the user's own ``/model`` and ``/reasoning`` handlers, unchanged: the tool
+resolves the target with the same resolver (so an unknown name gets the exact ``/model`` refusal
+now), then queues ``/model <target> --session`` and ``/reasoning <level>`` to run at this session's
+next turn boundary, after the current reply is delivered. The running turn never changes model;
+the handlers post their usual confirmation lines to the chat when they run.
+
+Gateway sessions only: cron jobs, kanban workers and delegate children have their own model
+routing and are refused.
+"""
+
+import concurrent.futures
+import json
+import os
+import re
+import sys
+
+from tools.registry import registry, tool_error
+
+# Consent: every change needs the user's own words in THIS turn's message, not negated. The words
+# for each effort level (skill reasoning-effort-controls: xhigh/max only on request).
+_EFFORT_WORDS = {
+    "minimal": r"minimal|min|none|off|no reasoning", "low": r"low", "medium": r"medium|med|mid",
+    # "extra high" / "x high" name xhigh, so their second word is not consent to plain high.
+    "high": r"(?<!extra )(?<!\bx )high", "xhigh": r"x[- ]?high|extra[- ]?high", "max": r"max(?:imum)?",
+    "ultra": r"ultra",
+}
+# A negation shortly before the word in the same clause ("do not use max", "no opus") withdraws it.
+# Contractions take either apostrophe (smart keyboards send U+2019): don't, don’t, won’t, dont.
+_NEGATION = re.compile(
+    r"\b(?:no|not|never|\w*n['\u2019]t|dont|do not|without|avoid|instead of|stop)\b[^.!?;,]{0,24}$", re.I)
+_LOOP_WAIT_S = 15.0
+
+
+def _runner():
+    ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
+    return ref() if callable(ref) else None
+
+
+def _refusal() -> str | None:
+    """Why this call is not a gateway chat session's own request, or None."""
+    from gateway.session_context import get_session_env
+    try:
+        from agent.delegation_context import is_delegated_child_context
+        if is_delegated_child_context():
+            return "session_model is not available to delegate children: they run on the route the parent gave them."
+    except Exception:
+        pass
+    if get_session_env("HERMES_CRON_SESSION", "") == "1":
+        return "session_model is not available to cron jobs: a job's model is set on the job (cronjob model field)."
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return "session_model is not available to kanban workers: the card's model routing decides the worker's model."
+    if _runner() is None:
+        return "session_model works only in a gateway chat session; in the CLI use /model and /reasoning."
+    return None
+
+
+def _current_user_text(runner, session_key: str) -> str:
+    """Text the sender wrote in the message that opened the running turn ('' when unknown).
+
+    The persisted override is the sender's own text whenever the gateway wrapped the API copy
+    (observed group chatter, recovery notes); the turn row is the API copy, read only without one."""
+    agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+    content = getattr(agent, "_persist_user_message_override", None)
+    if content is None:
+        row = getattr(agent, "_turn_user_row", None) or {}
+        content = row.get("content") if isinstance(row, dict) else None
+    if isinstance(content, list):
+        content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+    return _strip_reply_quote(str(content or ""))
+
+
+# gateway/run_inbound.py _prepend_inbound_reply_context: '[Replying to<who>: "<quoted>"]\n\n<text>',
+# outermost but for a timestamp / Discord note. The quote is someone else's words, never consent.
+_REPLY_QUOTE = re.compile(r"\s*(?:\[[^\]\n]*\]\s*)*\[Replying to[^\n:]*: \"")
+
+
+def _strip_reply_quote(text: str) -> str:
+    """The sender's text without a leading reply quote. The quote may itself hold '"]\\n\\n', so
+    cut at the LAST one: an ambiguous split drops sender words (refuses), never keeps quoted ones."""
+    if not _REPLY_QUOTE.match(text):
+        return text
+    end = text.rfind('"]\n\n')
+    return text[end + 4:] if end >= 0 else ""
+
+
+def user_asked_for(words: str, user_text: str) -> bool:
+    """True when ``user_text`` names one of ``words`` (a regex alternation) without a negation
+    right before it."""
+    # A dot inside a name is part of it ("gpt-4.1" does not name "gpt-4"); a full stop is not.
+    for m in re.finditer(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", user_text or "", re.I):
+        if not _NEGATION.search(user_text[max(0, m.start() - 40):m.start()]):
+            return True
+    return False
+
+
+def _is_provider_prefix(left: str) -> bool:
+    """True when ``left`` is an explicit provider id, by the same test /model's inline
+    ``provider:model`` parser uses (hermes_cli.model_switch._parse_inline_provider_model)."""
+    try:
+        from hermes_cli.model_switch import _inline_provider_matches_exact_id, resolve_provider_full
+        pdef = resolve_provider_full(left)
+        return pdef is not None and _inline_provider_matches_exact_id(left, pdef.id)
+    except Exception:
+        return False
+
+
+def _model_words(model: str) -> str:
+    """The names in a /model argument that say WHICH model: the target as written and its model
+    part with only the qualifiers stripped (a ``provider:`` prefix that is a real provider id, a
+    ``vendor/`` namespace). A variant suffix stays on the model (``glm-5.2:free``, never ``free``),
+    and a provider (prefix or ``--provider`` slug) alone is not consent: "sonnet on anthropic"
+    does not name opus."""
+    tokens = (model or "").split()
+    targets = [tok for i, tok in enumerate(tokens)
+               if not tok.startswith("--") and (i == 0 or not tokens[i - 1].startswith("--"))]
+    parts = set()
+    for name in targets[:1]:
+        parts.add(name)
+        left, colon, right = name.partition(":")
+        if colon and right and "/" not in left and _is_provider_prefix(left):
+            name = right
+            parts.add(name)
+        base, colon, variant = name.partition(":")
+        if "/" in base:
+            parts.add(base.rsplit("/", 1)[1] + colon + variant)
+    parts = {p for p in parts if len(p) >= 2}
+    return "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True)) or r"(?!)"
+
+
+def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | None]:
+    """``(level, None)`` to pass to ``/reasoning``, or ``(None, refusal)``. ``none`` maps to
+    ``minimal``; the level must be named (not negated) in this turn's user message."""
+    from hermes_constants import REASONING_EFFORT_SYNONYMS, parse_reasoning_effort
+
+    raw = (effort or "").strip().lower()
+    if raw in {"none", "off", "disabled", "false"}:
+        raw = "minimal"
+    raw = REASONING_EFFORT_SYNONYMS.get(raw, raw)
+    parsed = parse_reasoning_effort(raw)
+    if parsed is None or parsed.get("enabled") is False:
+        from agent.i18n import t
+        return None, t("gateway.reasoning.unknown_arg", arg=effort)
+    level = parsed["effort"]
+    if not user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text):
+        return None, (f"effort '{level}' is set only when the user asks for it in this message; "
+                      "ask the user.")
+    return level, None
+
+
+def _call_on_loop(runner, fn):
+    """Run sync ``fn`` on the gateway loop (in this thread's context) and return its result.
+    On a timeout ``fn`` is cancelled if it has not started, so a refused call never queues late."""
+    loop = getattr(runner, "_gateway_loop", None)
+    if loop is None or not loop.is_running():
+        return fn()
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+
+    def _run():
+        if not fut.set_running_or_notify_cancel():
+            return  # the caller already gave up
+        try:
+            fut.set_result(fn())
+        except BaseException as exc:  # noqa: BLE001 - surfaced to the caller below
+            fut.set_exception(exc)
+
+    loop.call_soon_threadsafe(_run)  # runs in a copy of this thread's context (session vars)
+    try:
+        return fut.result(timeout=_LOOP_WAIT_S)
+    except concurrent.futures.TimeoutError:
+        fut.cancel()
+        raise
+
+
+def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
+    refusal = _refusal()
+    if refusal:
+        return tool_error(refusal)
+    from gateway.session_context import get_session_env
+    session_key = get_session_env("HERMES_SESSION_KEY", "")
+    if not session_key:
+        return tool_error("No gateway session is bound to this turn.")
+    runner = _runner()
+    action = (action or "").strip().lower()
+    if action == "get":
+        return json.dumps({"success": True, **runner._agent_route_status(session_key)}, ensure_ascii=False)
+    if action != "set":
+        return tool_error("action must be 'get' or 'set'.")
+    model, effort = (model or "").strip(), (effort or "").strip()
+    if not model and not effort:
+        return tool_error("set needs a model, an effort, or both.")
+
+    commands, out = [], {"success": True, "status": "queued",
+                         "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
+    if model:
+        tokens = model.split()
+        if "--global" in tokens or "--once" in tokens:
+            return tool_error("session_model changes this session only; drop --global/--once.")
+        if not user_asked_for(_model_words(model), _current_user_text(runner, session_key)):
+            return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
+                              "to a model the user asked for, or ask the user.")
+        result, error = runner._preview_agent_model_switch(session_key, model)
+        if error is not None:
+            return tool_error(error)
+        commands.append(f"/model {model} --session")
+        out["model"] = {"requested": model, "provider": result.target_provider, "model": result.new_model}
+        if getattr(result, "warning_message", None):
+            out["model"]["warning"] = result.warning_message
+    if effort:
+        level, error = normalize_effort(effort, _current_user_text(runner, session_key))
+        if error is not None:
+            return tool_error(error)
+        commands.append(f"/reasoning {level}")
+        out["effort"] = {"requested": effort, "level": level}
+    try:
+        user_id = get_session_env("HERMES_SESSION_USER_ID", "")
+        refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(session_key, commands, user_id=user_id))
+    except Exception as exc:
+        return tool_error(f"could not queue the switch: {type(exc).__name__}: {exc}")
+    if refused:
+        return tool_error(refused)
+    out["note"] = ("/model and /reasoning post their confirmation lines to the chat when they run; "
+                   "call action=get on the next turn to read back what landed.")
+    return json.dumps(out, ensure_ascii=False)
+
+
+def check_session_model_requirements() -> bool:
+    """Only a gateway process has a session to switch."""
+    return _runner() is not None
+
+
+SESSION_MODEL_SCHEMA = {
+    "name": "session_model",
+    "description": (
+        "Read or change the model and reasoning effort of THIS chat session, when the user asks "
+        "for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning'). 'set' "
+        "takes effect after your current reply, through the same path as the user's /model and "
+        "/reasoning, for this session only; your current turn keeps its model. Report the "
+        "resolved provider/model/effort from the result, or its refusal text verbatim. 'get' "
+        "returns the effective route and where each part comes from. Effort xhigh/max/ultra only "
+        "when the user asked for it in this message."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["get", "set"]},
+            "model": {
+                "type": "string",
+                "description": "For set: anything /model accepts (alias like neon, opus, sol; a model id; "
+                               "'provider:model'; or 'model --provider <slug>').",
+            },
+            "effort": {
+                "type": "string",
+                "description": "For set: anything /reasoning accepts (minimal, low, medium, high, xhigh, max). "
+                               "'none' maps to minimal.",
+            },
+        },
+        "required": ["action"],
+    },
+}
+
+
+registry.register(
+    name="session_model", toolset="session_model", schema=SESSION_MODEL_SCHEMA,
+    handler=lambda args, **kw: session_model_tool(
+        action=args.get("action", ""), model=args.get("model", ""), effort=args.get("effort", "")),
+    check_fn=check_session_model_requirements, emoji="🔀",
+)

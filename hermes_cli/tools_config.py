@@ -96,6 +96,7 @@ CONFIGURABLE_TOOLSETS = [
     # Fork-custom (Kyzcreig) — preserve across upstream parity merges.
     ("messaging",       "📨 Cross-Platform Messaging",  "send_message"),
     ("moa",             "🧠 Mixture of Agents",         "mixture_of_agents"),
+    ("session_model",   "🔀 Session Model Switch",      "switch this chat's own model/effort (gateway)"),
     ("file_read",       "📖 File Read-Only",            "read, search (no write/patch)"),
     ("skills_read",     "📘 Skills Read-Only",          "list, view (no manage)"),
 ]
