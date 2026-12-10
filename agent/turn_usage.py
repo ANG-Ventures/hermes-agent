@@ -222,6 +222,11 @@ def record_response_usage(
             # stamp it as occupancy. Consume a pending compaction verdict like a usage-less reply.
             if getattr(compressor, "awaiting_real_usage_after_compression", False):
                 compressor.update_from_response({})
+            # A discarded reading is no reading: until a plausible one arrives the local estimate
+            # decides, else preflight defers to a figure that is discarded every time (t_9bf08779).
+            _note_usage_less = getattr(compressor, "note_usage_less_response", None)
+            if callable(_note_usage_less):
+                _note_usage_less()
         elif _prompt_measured:
             compressor.update_from_response(
                 usage_dict if aggregator_usage is canonical_usage
