@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SCHEDULE: manual (CI suite limit_reason_lint on every PR that changes config/, fleet/ or scripts/; by hand)
+# ci-pr-only: off a pull_request (a main train, a hand run with no --base) it prints the count and exits 0; nothing graded
 """limit-reason-lint -- every limit of ours carries its written reason where it is set (owner rule, t_4b8a830d).
 
 A ROW is one line under the count file's `scope` dirs (read from git, tests/fixtures/baselines skipped) that sets a
@@ -7,10 +8,12 @@ NAME to a non-zero number (`NAME = 8`, `def f(max_x=3)`, `"max_x": 3`, `MAX_X=${
 max / maximum / limit / cap / concurren / slot / budget / ttl. It is MARKED when `limit-reason: <why this number>`
 is on the line or the line above (JSON: a sibling key `"<name>_reason": "<why>"` on the line above or below); the
 why must be 20+ characters besides card ids (a measurement, an external ceiling, an owner ruling with its date).
-FAILS (rc 1) when the unmarked count at HEAD is above the stored `count` (or above the base's own count on a PR),
-or an unmarked row's value changed vs the base (same file and name). Lower `count` freely; raising it needs a new
-`count_reason` sentence in the same PR. A generated table (one stated formula sets every number) is listed under the
-count file's `skip` with that reason. Kill switch: state/limit-reason.off.
+A PR FAILS (rc 1) only for a row it adds or changes itself: an unmarked row no base row of the same file, name and
+value accounts for (named with file:line), or a raise of the stored `count` without a new `count_reason`, or a lower
+of it by more than the PR's own marked/removed rows. A row already on the base never fails a PR. No base (a main
+train, a hand run): print the count, exit 0. Unmarked total vs stored `count` is a notice that says the number to
+write; above it, it names the rows merged without a reason. Skip: a generated table, listed under the count file's
+`skip` with its formula. Kill switch: state/limit-reason.off.
   python3 scripts/lints/limit-reason-lint.py [--base REF] [--head REF] [--root DIR]
 """
 import argparse, json, os, re, subprocess, sys
@@ -23,18 +26,13 @@ def fmt(path, name):
     if path.endswith(".json"):
         return 'add a sibling key "%s_reason": "<why THIS number: a measurement, an external ceiling, or an owner ruling + date>"' % name
     return "add `# limit-reason: <why THIS number: a measurement, an external ceiling, or an owner ruling + date>` on the line or the line above"
-
 def git(root, *a):
     return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, errors="replace", check=True).stdout
-
 def why_ok(text):
     return len(re.sub(r"\bt_[0-9a-f]{6,}\b|#\d+|[\s\W]+", " ", text).strip()) >= 20
-
-def marked(lines, i, name):
-    near = lines[max(i - 1, 0):i + 2]
-    if any((m := re.search(r"limit-reason:(.*)", s)) and why_ok(m.group(1)) for s in lines[max(i - 1, 0):i + 1]):
-        return True
-    return any((m := re.search(r'"%s_reason"\s*:\s*"(.*)"' % re.escape(name), s)) and why_ok(m.group(1)) for s in near)
+def marked(lines, i, name):   # the marker on the line or the one above; JSON: the sibling key above or below
+    return any((m := re.search(r"limit-reason:(.*)", s)) and why_ok(m.group(1)) for s in lines[max(i - 1, 0):i + 1]) or any(
+        (m := re.search(r'"%s_reason"\s*:\s*"(.*)"' % re.escape(name), s)) and why_ok(m.group(1)) for s in lines[max(i - 1, 0):i + 2])
 
 def rows(root, rev, scope, skip=()):
     """[(path, line, name, value, marked)] for every row in the scope at rev."""
@@ -54,6 +52,15 @@ def rows(root, rev, scope, skip=()):
                 if re.search(NAME, name, re.I) and name != "maxsplit" and re.sub(r"[0._]", "", val) not in ("", "-"):
                     out.append((path, i + 1, name, val, marked(lines, i, name)))
     return out
+def unaccounted(new, old):
+    """Rows of `new` that no row of `old` with the same file, name and value accounts for."""
+    left, out = {}, []
+    for r in old:
+        left.setdefault((r[0], r[2]), []).append(r[3])
+    for r in new:
+        vals = left.get((r[0], r[2]), [])
+        vals.remove(r[3]) if r[3] in vals else out.append(r)
+    return out
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -70,33 +77,39 @@ def main(argv=None):
         a.base = os.environ.get("LINT_SCOPE_BASE") or lint_scope.pr_base(a.root) or sys.exit("limit-reason: a pull_request run with no PR base: could not grade")
         lint_scope.ensure_commit(a.root, a.base)
     skip = {p for p, why in cfg.get("skip", {}).items() if why_ok(why)}   # a generated table: one stated formula sets every number
-    head = [r for r in rows(a.root, a.head, cfg["scope"], skip) if not r[4]]
-    allowed, bad = cfg["count"], []
-    if a.base:
+    unmarked = lambda rev: [r for r in rows(a.root, rev, cfg["scope"], skip) if not r[4]]
+    head, bad, ref, n = unmarked(a.head), [], None, cfg["count"]
+    if not a.base:
+        print("limit-reason: no PR base (a main train or a run by hand): nothing graded")
+    else:   # grade only what this PR adds or changes; a row already on the base never fails a PR
         has = subprocess.run(["git", "-C", str(a.root), "cat-file", "-e", "%s:%s" % (a.base, COUNT_FILE)], capture_output=True).returncode == 0
-        bcfg = json.loads(git(a.root, "show", "%s:%s" % (a.base, COUNT_FILE))) if has else {}   # {} = this lint's first PR
-        base = [r for r in rows(a.root, a.base, cfg["scope"], skip) if not r[4]]
-        raised = bcfg and cfg["count"] > bcfg["count"]
-        if raised and (cfg.get("count_reason") == bcfg.get("count_reason") or not why_ok(cfg.get("count_reason", ""))):
-            bad.append("%s: count raised %d -> %d without a new count_reason sentence (20+ characters)" % (COUNT_FILE, bcfg["count"], cfg["count"]))
-        allowed = cfg["count"] if raised or not bcfg else min(cfg["count"], len(base))
-        was, now = {}, {}
-        for side, rs in ((was, base), (now, head)):
-            for p, _, n, v, _ in rs:
-                side.setdefault((p, n), []).append(v)
-        left = {k: list(v) for k, v in was.items()}
-        for p, ln, n, v, _ in head:   # a row no base row of the same file, name and value accounts for
-            if v in left.get((p, n), ()):
-                left[(p, n)].remove(v)
-            elif len(now[(p, n)]) == len(was.get((p, n), ())):   # as many rows of this name as before: a changed value
-                bad.append("%s:%d: %s changed %s -> %s with no reason; %s" % (p, ln, n, "/".join(sorted(set(was[(p, n)]))), v, fmt(p, n)))
-            else:
-                print("%s:%d: %s = %s is a new limit with no reason; %s" % (p, ln, n, v, fmt(p, n)))
-    if len(head) > allowed:
-        bad.append("%d unmarked limit rows, allowed %d: mark the new ones above (or delete them)" % (len(head), allowed))
-    elif len(head) < cfg["count"]:
-        print("limit-reason: %d unmarked < stored %d: lower `count` in %s to %d" % (len(head), cfg["count"], COUNT_FILE, len(head)))
-    print("\n".join(bad + ["limit-reason: %d unmarked (stored %d, allowed %d): %s" % (len(head), cfg["count"], allowed, "FAIL" if bad else "ok")]))
+        bcfg = json.loads(git(a.root, "show", "%s:%s" % (a.base, COUNT_FILE))) if has else cfg   # no count file = the lint's first PR
+        bn, bwhy = bcfg["count"], bcfg.get("count_reason")
+        ref = base = unmarked(a.base)
+        raise_ok = n > bn and cfg.get("count_reason") != bwhy and why_ok(cfg.get("count_reason", ""))
+        if n > bn and not raise_ok:
+            bad.append("%s: count raised %d -> %d without a new count_reason sentence (20+ characters)" % (COUNT_FILE, bn, n))
+        gone = len(unaccounted(base, head))   # base rows this PR marks or removes
+        if n < bn - gone:
+            bad.append("%s: count lowered to %d but this PR marks or removes only %d rows: write %d" % (COUNT_FILE, n, gone, bn - gone))
+        found = []
+        for p, ln, k, v, _ in unaccounted(head, base):
+            was = [r[3] for r in base if r[0] == p and r[2] == k]
+            same = len(was) == sum(1 for r in head if r[0] == p and r[2] == k)   # as many rows of this name as before: a changed value
+            found.append("%s:%d: %s %s with no reason; %s" % (p, ln, k, ("changed %s -> %s" % ("/".join(sorted(set(was))), v)) if same else "= %s is a new limit" % v, fmt(p, k)))
+        if raise_ok and len(found) <= n - bn:   # a parity merge: the count raise with its sentence admits these rows
+            print("".join("limit-reason: admitted by the count raise: %s\n" % f for f in found), end="")
+        else:
+            bad += found
+    if len(head) < n:
+        print("limit-reason: notice: %d unmarked < stored %d: write \"count\": %d in %s" % (len(head), n, len(head), COUNT_FILE))
+    elif len(head) > n:   # unmarked rows merged without this check (landings do not wait for CI)
+        at = git(a.root, "log", "-1", "--format=%H", a.base or a.head, "--", COUNT_FILE).strip()
+        slip = unaccounted(head if ref is None else ref, unmarked(at)) if at else []
+        print("limit-reason: notice: %d unmarked > stored %d: mark the rows below, merged with no reason since %s (the count stays %d), "
+              "or write \"count\": %d with a new count_reason" % (len(head), n, at[:10] or "?", n, len(head)))
+        print("".join("  %s:%d: %s = %s; %s\n" % (p, ln, k, v, fmt(p, k)) for p, ln, k, v, _ in slip), end="")
+    print("\n".join(bad + ["limit-reason: %d unmarked (stored %d): %s" % (len(head), n, "FAIL" if bad else "ok")]))
     return 1 if bad else 0
 
 if __name__ == "__main__":

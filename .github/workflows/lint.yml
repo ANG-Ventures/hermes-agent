@@ -244,8 +244,9 @@ jobs:
 
       # t_4b8a830d (owner rule, Discord 1580410091767865436): every limit of ours carries its written reason where it is set.
       # A new or changed max/limit/cap/concurren/slot/budget/ttl number in gateway/ tools/ config_defaults.py needs
-      # `# limit-reason: <why>`; the unmarked count in scripts/lints/limit-reason-count.json only shrinks. Same lint bytes
-      # as hermes-home scripts/lints/limit-reason-lint.py (the source copy). Kill switch: state/limit-reason.off.
+      # `# limit-reason: <why>`. A PR fails only for a row it adds or changes (a row already on its base never fails
+      # it); with no BASE_SHA (push) the lint prints the count against scripts/lints/limit-reason-count.json and exits 0.
+      # Same lint bytes as hermes-home scripts/lints/limit-reason-lint.py (the source copy). Kill: state/limit-reason.off.
       - name: Every limit carries its reason
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

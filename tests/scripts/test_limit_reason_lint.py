@@ -56,7 +56,7 @@ class Repo:
         os.environ.update(ENV)
         try:
             with contextlib.redirect_stdout(out):
-                rc = lrl.main(["--root", str(self.root), "--base", base])
+                rc = lrl.main(["--root", str(self.root)] + (["--base", base] if base else []))
         finally:
             os.environ.clear()
             os.environ.update(old)
@@ -106,11 +106,17 @@ class LimitReasonLint(unittest.TestCase):
         self.r.commit({}, count=0)
         rc, out = self.r.lint(self.base)
         self.assertEqual(rc, 1, out)
-        self.assertIn("1 unmarked limit rows, allowed 0", out)
+        self.assertIn("count lowered to 0 but this PR marks or removes only 0 rows: write 1", out)
 
     def test_marking_a_row_and_lowering_the_count_passes(self):
         self.r.commit({"scripts/a.py": REASON + "\nMAX_WORKERS = 4\n"}, count=0)
         self.assertEqual(self.r.lint(self.base)[0], 0)
+        # the lower is graded on the rows this PR marks, not on the net count: a new unmarked row fails by itself
+        self.r.commit({"scripts/b.py": "QUEUE_CAP = 32\n"})
+        rc, out = self.r.lint(self.base)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("QUEUE_CAP = 32 is a new limit", out)
+        self.assertNotIn("count lowered", out)
 
     def test_changed_value_on_baselined_row_fails_until_it_has_a_reason(self):
         self.r.commit({"scripts/a.py": "MAX_WORKERS = 8\n"})
@@ -135,13 +141,37 @@ class LimitReasonLint(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("count raised 1 -> 2 without a new count_reason", out)
         self.r.commit({}, count=2, count_reason="parity merge of upstream main brings its QUEUE_CAP row (not ours)")
-        self.assertEqual(self.r.lint(self.base)[0], 0)
+        rc, out = self.r.lint(self.base)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("admitted by the count raise: scripts/b.py:1: QUEUE_CAP = 32 is a new limit", out)
+        # a raise of 1 does not admit 2 new rows
+        self.r.commit({"scripts/b.py": "QUEUE_CAP = 32\nSLOT_MAX = 2\n"})
+        self.assertEqual(self.r.lint(self.base)[0], 1)
 
     def test_slack_in_the_stored_count_does_not_admit_a_new_row(self):
         self.r.commit({"scripts/a.py": REASON + "\nMAX_WORKERS = 4\n"})   # 0 unmarked, stored still 1
         mid = self.r.git("rev-parse", "HEAD")
         self.r.commit({"scripts/b.py": "QUEUE_CAP = 32\n"})
         self.assertEqual(self.r.lint(mid)[0], 1)
+
+    def test_a_row_that_merged_without_ci_never_fails_a_later_pr(self):
+        # an operator landing did not wait for CI: base holds 2 unmarked rows, stored count still 1
+        slip = self.r.commit({"scripts/s.py": "x = 1\nSLOT_COUNT = 6\n"})
+        self.r.commit({"scripts/e.py": "print('unrelated')\n"})
+        rc, out = self.r.lint(slip)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 unmarked > stored 1: mark the rows below", out)
+        self.assertIn("  scripts/s.py:2: SLOT_COUNT = 6; add `# limit-reason:", out)
+        # a later PR that marks one row and lowers the count by that one row passes on the same base
+        self.r.commit({"scripts/a.py": REASON + "\nMAX_WORKERS = 4\n"}, count=0)
+        self.assertEqual(self.r.lint(slip)[0], 0)
+
+    def test_no_base_grades_nothing(self):
+        self.r.commit({"scripts/b.py": "QUEUE_CAP = 32\n"})
+        rc, out = self.r.lint("")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("no PR base (a main train or a run by hand): nothing graded", out)
+        self.assertIn("2 unmarked > stored 1", out)
 
     def test_tests_zero_values_and_non_limit_names_are_not_rows(self):
         self.r.commit({"scripts/tests/test_x.py": "MAX_X = 3\n", "scripts/d.py": "MAX_SEEN = 0\nretries = 3\nmaxsplit = 1\n"})
