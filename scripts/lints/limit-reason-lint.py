@@ -71,7 +71,7 @@ def main(argv=None):
     try:   # the PR's job summary; a summary it cannot write changes nothing
         if bad and os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-                fh.write("### limit-reason (report only)\n" + "".join("- `%s`\n" % b for b in bad) + tail + "\n")
+                fh.write("### limit-reason (report only)\n" + "".join("- %s\n" % b for b in bad) + tail + "\n")
     except OSError as e:
         print("limit-reason: job summary not written: %s" % e, file=sys.stderr)
     return 0
