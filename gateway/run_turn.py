@@ -2538,7 +2538,11 @@ class GatewayTurnMixin:
 
             native = (getattr(self, "_pending_native_image_paths_by_session", None) or {}).get(session_key)
             multimodal = bool(getattr(event, "media_urls", None) or native)
-            return await asyncio.to_thread(_pf.stage_for_turn, session_key, multimodal=multimodal)
+            # The claim lives while this turn's task does (F105: a long turn is not digested a second time); a task
+            # that ended without settling or releasing gives its rows back.
+            task = asyncio.current_task()
+            alive = (lambda: not task.done()) if task is not None else None
+            return await asyncio.to_thread(_pf.stage_for_turn, session_key, multimodal=multimodal, alive=alive)
         except Exception as exc:
             logger.warning("pending facts not staged for %s: %s", session_key, exc)
             return None

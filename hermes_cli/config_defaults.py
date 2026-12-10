@@ -2563,13 +2563,22 @@ DEFAULT_CONFIG = {
         # digest after kanban.pending_facts.bound_minutes. review_park_return's stop file
         # (state/boomerang-wake-park-return.disabled) still overrides its key. An older
         # gateway reads the string "fact" as not-false, i.e. fork.
-        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": "fact",
+        # review_deadman stays fork by default: in fact mode no why-waits comment answers
+        # the tier-1 page, and in the 7 days to 2026-12-09 40 pages (2-8 a day) were
+        # answered ONLY by a child's why-waits comment; each would become an owner-facing
+        # tier-2 FAILSAFE line (t_ea7c2b64 fix round).
+        # ROLLBACK: a gateway without this code never reads state/pending-facts.json and
+        # the terminal "fact" claims withhold both wake paths, so after a code rollback
+        # a pending fact is not delivered (only its chat line survives). The undo is
+        # this switch (fork or turn) with the new code still loaded.
+        "boomerang_wake_rows": {"review_all_answered": True, "review_deadman": True,
                                 "review_park_return": "fact"},
         "pending_facts": {
             # A limit of ours (owner rule on limits, Discord 1580410091767865436): measured on
             # card t_4204167a, at 30 minutes 79% of facts ride a turn the session takes
             # anyway (64% at 15, 41% at 5); the owner-facing cost is a fact reaching the
-            # session at most 30 minutes after its chat line.
+            # session at most 30 minutes after its chat line. A value under 5 (the smallest
+            # bound measured) is the default: below it digests come nearly every tick.
             "bound_minutes": 30,
         },
         # "platform:chat_id" (e.g. "discord:1480525090331561984"). When set,

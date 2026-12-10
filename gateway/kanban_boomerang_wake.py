@@ -942,6 +942,9 @@ def _episode_claims(state: "BoomerangWakeState", board: Optional[str], task_id: 
 #: t_ea7c2b64: the row modes of ``kanban.boomerang_wake_rows.<row>``. ``fork`` = a child (``true``), ``turn`` = no
 #: child, the home session's own turn (``false``), ``fact`` = no child and no turn: a chat line now and a pending
 #: fact (gateway/kanban_pending_facts.py). An old gateway reads the string ``fact`` as "not false", i.e. fork.
+#: ROLLBACK: an old gateway never reads state/pending-facts.json, and the terminal ``fact`` claims withhold both wake
+#: paths, so after a code rollback a pending fact is not delivered (only its chat line, if it posted, survives). The
+#: undo is this switch (``fork`` or ``turn``) with the new code still loaded, not a code rollback.
 MODE_ROW_FORK, MODE_ROW_TURN, MODE_ROW_FACT = "fork", "turn", "fact"
 #: The rows that take ``fact``; on any other row ``fact`` reads as fork.
 FACT_ROWS = frozenset({ROW_REVIEW_DEADMAN, ROW_PARK_RETURN})
@@ -3707,6 +3710,10 @@ async def _dispatch_fact(runner: Any, *, board: Optional[str], task: Any, event_
         await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="dispatch_failed")
         raise
     posted = await post_line(runner, entry, f"{MARKER} fact: {text}")
+    try:   # an operator home with no live session drops the row only when this line really posted (F105)
+        await asyncio.to_thread(_pf.mark_posted, board, task_id, bool(posted))
+    except Exception as exc:
+        logger.warning("kanban boomerang-wake: %s fact line state not recorded: %s", task_id, exc)
     logger.info("kanban notifier: boomerang-wake %s row=%s path=%s fact: no child, no turn; pending for the home "
                 "session (chat line %s)", task_id, row, path, "posted" if posted else "NOT posted")
     return True

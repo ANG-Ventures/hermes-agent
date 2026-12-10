@@ -30,8 +30,9 @@ from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401  (
 )
 from tests.gateway.test_internal_event_pin_wiring import KEY, _human_source, _make_runner
 
-#: The dispatch fixture (``env``) pins fork on both rows unless the module ships the default (``fact``).
-FACT_ROWS_DEFAULT = True
+#: The dispatch fixture (``env``) writes these rows. review_park_return ships ``fact``; review_deadman ships fork
+#: (its fact mode is opted into here).
+BOOMERANG_ROWS_CONFIG = "    review_deadman: fact\n"
 
 PERSON = "can you look at the PR again? — line two\nwith ünïcode"
 
@@ -47,6 +48,16 @@ def _rows_mode(**modes) -> None:
 def _seed(session_key=KEY, task_id="t_0000aaaa", *, row="review_deadman", written_at=None, text=None):
     return pf.add(board=None, task_id=task_id, row=row, event_id=1, kind=row, text=text or f"fact about {task_id}",
                   home_sid="sid-home", route={}, status="review", session_key=session_key, now=written_at)
+
+
+@pytest.fixture(autouse=True)
+def _no_claims_across_tests():
+    """Claims and render drops live in this process's memory (as in one gateway boot): each test is its own boot."""
+    pf._CLAIMS.clear()
+    pf._DROPPED.clear()
+    yield
+    pf._CLAIMS.clear()
+    pf._DROPPED.clear()
 
 
 @pytest.fixture
@@ -70,6 +81,7 @@ def test_deadman_tier1_fact_starts_no_child_and_no_turn_and_posts_the_line_now(e
     rows = pf.pending()
     assert [(r["task_id"], r["row"], r["session_key"]) for r in rows] == [
         (tid, "review_deadman", env["group"].session_key)]
+    assert rows[0]["line_posted"] is True    # recorded after post_line: an operator home drops only a posted row
 
 
 def test_park_return_fact_names_the_merged_pr(env):
@@ -133,7 +145,15 @@ def test_fact_on_any_other_row_reads_as_fork():
     _rows_mode(review_all_answered="fact", mechanical_wake="fact")
     assert ah.row_mode("review_all_answered") == ah.MODE_ROW_FORK
     assert ah.row_mode("mechanical_wake") == ah.MODE_ROW_FORK
-    assert ah.row_mode("review_deadman") == ah.MODE_ROW_FACT   # the default
+    assert ah.row_mode("review_park_return") == ah.MODE_ROW_FACT   # the default
+
+
+def test_review_deadman_ships_fork_and_park_return_ships_fact():
+    """Fix round (t_ea7c2b64): in fact mode no why-waits comment answers a tier-1 page; 40 pages in 7 days were
+    answered only by one, so review_deadman keeps fork by default and fact is an opt-in."""
+    _config("")
+    assert ah.row_mode("review_deadman") == ah.MODE_ROW_FORK
+    assert ah.row_mode("review_park_return") == ah.MODE_ROW_FACT
 
 
 def test_an_old_gateway_reads_the_string_fact_as_fork():
@@ -148,7 +168,8 @@ def test_an_old_gateway_reads_the_string_fact_as_fork():
         except Exception:
             return True
 
-    assert main_row_enabled("review_deadman") is True            # the shipped default "fact"
+    _config("")
+    assert main_row_enabled("review_park_return") is True        # the shipped default "fact"
     _rows_mode(review_deadman="fact", review_park_return="fact")
     assert main_row_enabled("review_deadman") is True and main_row_enabled("review_park_return") is True
 
@@ -480,7 +501,145 @@ def test_no_live_home(monkeypatch, fresh):
            home_sid="sid-gone", route={}, now=time.time() - 3600)
     pf.add(board=None, task_id="t_0000dddd", row="review_deadman", event_id=2, kind="review_deadman", text="y",
            home_sid="operator:apollo", route={}, now=time.time() - 3600)
+    pf.mark_posted(None, "t_0000dddd", True)
+    # F105 MEDIUM: an operator home whose chat line did NOT post is not dropped; it pages like a chat home
+    pf.add(board=None, task_id="t_0000eeee", row="review_deadman", event_id=3, kind="review_deadman", text="z",
+           home_sid="operator:apollo", route={}, now=time.time() - 3600)
+    pf.mark_posted(None, "t_0000eeee", False)
     for _ in range(pf.NOTICE_AFTER_ATTEMPTS + 2):
         assert asyncio.run(pf.tick(object())) == 0
-    assert [r["task_id"] for r in pf.pending()] == ["t_0000cccc"]
+    assert [r["task_id"] for r in pf.pending()] == ["t_0000cccc", "t_0000eeee"]
     assert len(alerts) == 1 and "t_0000cccc" in alerts[0]
+    assert "t_0000eeee (chat line NOT posted)" in alerts[0] and "t_0000dddd" not in alerts[0]
+
+
+# --- fix round after the outside read F105 ----------------------------------------------------------------
+
+def test_a_corrupt_file_is_never_written_over_and_the_new_fact_goes_the_old_way(caplog, fresh):
+    """F105 HIGH 1: a truncated file plus an add. The bytes are kept aside, add raises (the caller wakes as today),
+    one warning names the file; staging, settle and pending read it as no rows and write nothing."""
+    _seed()
+    _seed(task_id="t_0000bbbb")
+    p = pf.path()
+    bad = p.read_bytes()[:-7]
+    p.write_bytes(bad)
+    assert pf.stage_for_turn(KEY) is None and pf.pending() == []
+    assert pf.settle_turn(KEY, None, [{"role": "user", "content": "x"}]) == 0
+    assert p.read_bytes() == bad, "a consuming path wrote over the corrupt file"
+    with caplog.at_level(logging.WARNING, logger="gateway.kanban_pending_facts"):
+        with pytest.raises(pf.CorruptState):
+            _seed(task_id="t_0000cccc")
+    [aside] = list(p.parent.glob(pf.FILENAME + ".bad-*"))
+    assert aside.read_bytes() == bad and not p.exists()
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warns) == 1 and str(aside) in warns[0]
+    _seed(task_id="t_0000dddd")                  # the next fact starts a new file
+    assert [r["task_id"] for r in pf.pending()] == ["t_0000dddd"]
+
+
+def test_a_fact_whose_pending_write_meets_a_corrupt_file_is_delivered_as_a_wake(env):
+    p = pf.path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text('{"rows": {"x|t_1": {"task_id"', encoding="utf-8")
+    tid = _deadman_card(env)
+    turns = _tick(env)
+    claim = next(c for c in _claims().values() if c["task_id"] == tid)
+    assert claim["outcome"] == "dispatch_failed"
+    assert any(tid in t.text for t in turns), "the fact must reach the session the old way"
+    assert list(p.parent.glob(pf.FILENAME + ".bad-*"))
+
+
+def test_staging_takes_no_file_lock_and_writes_nothing(fresh):
+    """F105 HIGH 2: a settle holding the file lock (its fsync) never stalls a turn start; staging writes nothing."""
+    _seed()
+    before = pf.path().read_bytes()
+    with pf._FILE_LOCK:                                    # e.g. another session's settle in its fsync
+        t0 = time.monotonic()
+        got = pf.stage_for_turn(KEY)
+        assert time.monotonic() - t0 < 0.5
+    assert got and pf.path().read_bytes() == before
+
+
+def test_a_board_that_blocks_bounds_the_turn_start_and_stalls_no_other_session(monkeypatch):
+    """F105 HIGH 2: freshness reads run off-lock with a deadline; on timeout the row is delivered unchecked, and a
+    second session's staging runs while the first one's board read is still blocked."""
+    monkeypatch.setattr(pf, "FRESH_READ_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(pf, "STAGE_BOUND_S", 1.0)
+    gate = threading.Event()
+
+    def fresh(row):
+        if row["task_id"] == "t_0000aaaa":
+            gate.wait(10)                                  # a board that blocks
+        return None
+
+    monkeypatch.setattr(pf, "fresh_fn", fresh)
+    _seed()
+    _seed(session_key="other-session", task_id="t_0000bbbb")
+    out: dict = {}
+
+    def stage_a():
+        t0 = time.monotonic()
+        out["a"] = pf.stage_for_turn(KEY)
+        out["a_s"] = time.monotonic() - t0
+
+    th = threading.Thread(target=stage_a)
+    th.start()
+    time.sleep(0.05)
+    t0 = time.monotonic()
+    out["b"] = pf.stage_for_turn("other-session")
+    b_s = time.monotonic() - t0
+    th.join(5)
+    gate.set()
+    assert b_s < 0.25 and out["b"] and "t_0000bbbb" in out["b"]["note"]
+    assert out["a_s"] < pf.STAGE_BOUND_S and out["a"] and "t_0000aaaa" in out["a"]["note"]   # delivered unchecked
+
+
+def test_staging_past_its_total_bound_starts_the_turn_with_no_note(monkeypatch):
+    monkeypatch.setattr(pf, "FRESH_READ_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(pf, "STAGE_BOUND_S", 0.2)
+    gate = threading.Event()
+    monkeypatch.setattr(pf, "fresh_fn", lambda row: gate.wait(10) and None)
+    _seed()
+    t0 = time.monotonic()
+    assert pf.stage_for_turn(KEY) is None
+    assert time.monotonic() - t0 < 0.5
+    gate.set()
+    rows = pf.pending()
+    assert len(rows) == 1 and rows[0]["claim"] is None     # still owed
+
+
+def test_a_running_turn_keeps_its_claim_past_the_digest_ttl(fresh):
+    """F105 MEDIUM: a turn longer than the TTL that carries the note is not digested again; once its task is done
+    without settling, the digest takes the rows."""
+    now = time.time()
+    _seed(written_at=now - 31 * 60)
+    running = {"alive": True}
+    staged = pf.stage_for_turn(KEY, now=now, alive=lambda: running["alive"])
+    assert staged
+    late = now + pf.DIGEST_CLAIM_TTL_BOUNDS * 30 * 60 + 60
+    assert pf._claim_digest(KEY, late, 30 * 60) is None
+    running["alive"] = False
+    got = pf._claim_digest(KEY, late, 30 * 60)
+    assert got and got[2] == [pf.row_key(None, "t_0000aaaa")]
+
+
+@pytest.mark.asyncio
+async def test_the_turn_path_claims_with_its_own_task_liveness(monkeypatch, fresh):
+    _seed()
+    runner = _make_runner(monkeypatch)
+    seen: dict = {}
+    real = pf.stage_for_turn
+
+    def spy(*a, **kw):
+        seen["alive"] = kw.get("alive")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(pf, "stage_for_turn", spy)
+    got = await runner._hmwa_stage_pending_facts(MessageEvent(text="hi", source=_human_source()), KEY)
+    assert got and seen["alive"] is not None and seen["alive"]() is True
+
+
+@pytest.mark.parametrize("value,want", [(1, 30.0), (4.9, 30.0), (0, 30.0), (5, 5.0), (45, 45.0)])
+def test_bound_minutes_below_the_floor_is_the_default(value, want):
+    _config(f"kanban:\n  pending_facts:\n    bound_minutes: {value}\n")
+    assert pf.bound_minutes() == want

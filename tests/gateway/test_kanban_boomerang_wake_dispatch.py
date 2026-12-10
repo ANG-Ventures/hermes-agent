@@ -112,14 +112,14 @@ def env(tmp_path, monkeypatch, request):
     # (10 s doubling) is exercised in test_kanban_boomerang_wake_backoff.py.
     monkeypatch.setattr(ah, "BACKOFF_BASE_S", 0.0, raising=False)
     _config(True)
-    if not getattr(request.module, "FACT_ROWS_DEFAULT", False):
-        # t_ea7c2b64: the shipped default of review_deadman / review_park_return is ``fact``; these tests are
-        # about the child those rows fork, so they pin ``fork`` (tests/gateway/test_pending_facts.py: ``fact``).
-        from hermes_constants import get_hermes_home
+    # t_ea7c2b64: the shipped default of review_park_return is ``fact``; these tests are about the child the rows
+    # fork, so they pin ``fork``. A module sets BOOMERANG_ROWS_CONFIG to pin its own (tests/gateway/test_pending_facts.py).
+    from hermes_constants import get_hermes_home
 
-        (get_hermes_home() / "config.yaml").write_text(
-            "kanban:\n  boomerang_wake_rows:\n    review_deadman: fork\n    review_park_return: fork\n",
-            encoding="utf-8")
+    (get_hermes_home() / "config.yaml").write_text(
+        "kanban:\n  boomerang_wake_rows:\n" + getattr(
+            request.module, "BOOMERANG_ROWS_CONFIG", "    review_deadman: fork\n    review_park_return: fork\n"),
+        encoding="utf-8")
     return {"group": group, "adapter": adapter, "runner": runner, "health": health,
             "monkeypatch": monkeypatch, "dispatched": dispatched, "alive": alive}
 
