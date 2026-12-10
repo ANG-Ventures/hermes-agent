@@ -201,6 +201,10 @@ def _has_orphan_tool_calls(messages: List[Dict[str, Any]]) -> bool:
 
 
 def _parent_history(parent: Any) -> Any:
+    # t_e2e44436: mid-turn, the finished-turn rows the parent's own request is built from (by identity).
+    turns = getattr(parent, "_fork_turn_prefix", None)
+    if isinstance(turns, list):
+        return turns
     history = getattr(parent, "_session_messages", None)
     return getattr(parent, "conversation_history", None) if history is None else history
 
@@ -371,9 +375,12 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     child._tool_snapshot_generation = _FROZEN_TOOL_SNAPSHOT_GENERATION
     # Runs as conversation_history through the live send path (canonicalize_replay_history ->
     # ... -> build_prompt_cache_plan), the same chain the parent's request took (P0.3).
-    child._fork_history = copy.deepcopy(fork_prefix_messages(_parent_history(parent)))
+    # t_e2e44436: read the capture once (the finalizer may clear it); a fork cut from it hides the turn in
+    # flight, so its frame says so (#816). The sentence is in the frame, never the cached prefix.
+    turns = getattr(parent, "_fork_turn_prefix", None)
+    child._fork_history = copy.deepcopy(fork_prefix_messages(turns if isinstance(turns, list) else _parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
-    child._fork_turn_in_flight = getattr(parent, "_fork_turn_in_flight", False) is True
+    child._fork_turn_in_flight = isinstance(turns, list) or getattr(parent, "_fork_turn_in_flight", False) is True
     # blackbox turns.fork_parent_json (t_81c46ea5): the parent call the prefix was cut at. Cut = a busy
     # parent's frozen view, or any fork that is not a wake's: the parent's own delegate_task tool call is
     # always inside its turn, whichever rows _parent_history returns. A record never breaks a fork.

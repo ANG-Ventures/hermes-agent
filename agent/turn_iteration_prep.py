@@ -24,10 +24,14 @@ from agent.turn_truncation import boosted_output_cap
 logger = logging.getLogger("agent.conversation_loop")
 
 
-def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
-    """True when ``messages[idx]`` is this turn's user row (verbatim, or its user-originated view)."""
+def _anchors_current_turn(messages: Any, idx: Any, user_message: Any, anchor: Any = None) -> bool:
+    """True when ``messages[idx]`` is this turn's user row (by identity, else verbatim or its user-originated view)."""
     if not isinstance(idx, int) or not 0 <= idx < len(messages):
         return False
+    from agent.turn_context import turn_user_row_idx
+
+    if (hit := turn_user_row_idx(messages, anchor)) >= 0:   # t_b83a6cf7
+        return idx == hit
     msg = messages[idx]
     if not (isinstance(msg, dict) and msg.get("role") == "user"):
         return False
@@ -250,13 +254,20 @@ def prepare_iteration(
     # tool rows: prefix canonicalization then drops the assistant tool_call whose result fell past the
     # split, the orphaned result is sanitized away, and the model silently loses tool output that
     # state.db still holds. A valid index always lands on this turn's user row; re-anchor otherwise.
-    if user_message is not None and not _anchors_current_turn(messages, current_turn_user_idx, user_message):
+    if user_message is not None and not _anchors_current_turn(
+            messages, current_turn_user_idx, user_message, getattr(agent, "_turn_user_row", None)):
         _reanchored_idx = _reanchor(agent, messages, user_message)
         request_logger.info(
             "Re-anchored stale current_turn_user_idx %s -> %s (session=%s)",
             current_turn_user_idx, _reanchored_idx, agent.session_id or "-",
         )
         current_turn_user_idx = _reanchored_idx
+    # t_e2e44436: the finished turns this request is built from, for a fork cut mid-turn: a NEW list
+    # of the SAME repaired row objects before the loop's own turn boundary. Never the live list, never
+    # a copied row, nothing matched by text. Cleared at turn end (turn_finalizer, run_conversation). No
+    # anchor (None, or reanchor's -1 for "no user row") leaves the fork on main's path.
+    agent._fork_turn_prefix = (messages[:current_turn_user_idx]
+                               if isinstance(current_turn_user_idx, int) and current_turn_user_idx >= 0 else None)
     return IterationPrep(
         action="fallthrough", messages=messages, request_logger=request_logger,
         current_turn_user_idx=current_turn_user_idx,

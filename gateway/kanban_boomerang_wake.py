@@ -2985,7 +2985,8 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     from tools.delegate_tool_fork import _parent_history, fork_prefix_messages
 
     try:
-        captured = list(_parent_history(live_parent) or [])
+        turns = getattr(live_parent, "_fork_turn_prefix", None)   # t_e2e44436: read once (finalizer clears it)
+        captured = list(turns if isinstance(turns, list) else (_parent_history(live_parent) or []))
         prefix = fork_prefix_messages(captured)
         if not prefix:
             return None
@@ -2996,9 +2997,11 @@ def _busy_fork_parent(live_parent: Any) -> Any:
         # (snapshot_parent's timeout): one more reason to wait; resolve_parent polls again.
         return None
     view._session_messages = frozen   # never the live list: the parent keeps appending to it
+    view._fork_turn_prefix = None     # the view's history is the frozen copy, never the live capture
     # t_b32a173f: the frame says a turn is hidden only when rows were actually cut. In the turn tail
     # the final answer is already the last row while the slot is still held: nothing is hidden.
-    view._fork_turn_in_flight = len(prefix) < len(captured)
+    # t_e2e44436: the capture holds finished turns only, so the turn in flight is always cut.
+    view._fork_turn_in_flight = isinstance(turns, list) or len(prefix) < len(captured)
     return view
 
 

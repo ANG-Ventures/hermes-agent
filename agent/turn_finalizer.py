@@ -729,6 +729,7 @@ def finalize_turn(
     # cleanup error, so a later prompt isn't sent with a pre-turn snapshot.
     with suppress(Exception):
         agent._session_messages = messages
+        agent._fork_turn_prefix = None   # t_e2e44436: a turn-tail fork reads the published final list
 
     _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_reason, interrupted, logger,
                    effective_task_id=effective_task_id)
