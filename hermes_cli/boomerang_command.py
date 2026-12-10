@@ -12,8 +12,8 @@ from typing import Callable, Optional, Tuple
 USAGE = (
     "Usage: /boomerang [--fork|--branch] <task>\n"
     "Runs the task autonomously in a subagent forked from this session (warm cache); its result "
-    "returns here when it finishes. When a fork is not possible the subagent starts fresh on the task "
-    "text alone, so write the task in full."
+    "returns here when it finishes. When a fork is not possible it is refused with one line and no "
+    "subagent runs; to run it anyway, use delegate_task without inherit_context and write the whole brief."
 )
 
 _MODE_FLAGS = {"--fork": "fork", "--branch": "fork"}

@@ -14,30 +14,34 @@ Source of truth: `~/.hermes/plans/2026-10-18_boomerang-fork-autowake-spec.md` (v
 Phase 0 measurements: `docs/boomerang-v2/phase0-probes.md`. Where this file and the spec disagree,
 the spec wins; fix this file.
 
-## The two modes, in one paragraph
+## Fork, or a one-line refusal
 
-A boomerang child inherits the parent conversation in one of two modes (D-14):
+A requested fork is a real fork or a refusal with one line; never a fold and never silently a
+fresh child (owner, Discord 1580367785169526917).
 
 - **`fork`** (alias **`branch`**, D-16): the child's first request is byte-identical to the
   parent's (same system prompt, same message array, same tools, same model, same cache TTL) with
   one framing user turn appended, and it is pinned to the seat that served the parent's last turn.
-  It reads the parent's warm prompt cache instead of writing a new one.
-- **`summary`** (the v1 fold): the parent's recent turns are compressed into one labelled
-  "INHERITED CONTEXT" message (≤ `inherit_max_tokens`, ~50k). Shares no cache with the parent.
+  It reads the parent's warm prompt cache instead of writing a new one. `inherit_context=true`
+  with no `inherit_mode` is a fork request.
+- When any eligibility check fails, the fork is refused: the gateway logs
+  `boomerang.fork_ineligible reason=<reason>`, the caller gets one line, and no child is built.
+  To run the task anyway, call `delegate_task` without `inherit_context` and write the whole
+  brief in `goal`/`context`.
 
-`fork` is requested; eligibility decides. When any eligibility check fails, the child runs
-`summary` instead and the gateway logs `boomerang.fork_ineligible reason=<reason>` (INV-2).
-A forked child never ships a near-fork that silently writes cold.
+The only automatic path that runs a child without the parent's conversation is the kanban wake:
+a wake with no live parent, or with a model or effort override, runs a fresh child on the fixed
+brief. Nothing else turns a fork request into a fresh child.
 
 ### Routing is independent of context mode
 
-The [parent-routing contract](parent-routing-inheritance-spec.md) applies to fork,
-branch, explicit summary and automatic summary downgrade. Without an explicit
+The [parent-routing contract](parent-routing-inheritance-spec.md) applies to fork and
+branch. Without an explicit
 call-level child model/provider/credential override, a boomerang takes its parent's
 active route and effective fallback chain, not `delegation.model/provider` defaults.
 An explicit empty parent chain remains disabled. Ordinary delegations retain their
-existing configuration precedence. A deliberately different child route uses summary
-context rather than claiming a byte-identical fork.
+existing configuration precedence. A fork request with a deliberately different child
+route is refused (`explicit_child_route`), not run on another route.
 
 A busy parent's route is snapshotted separately from its database transcript; it is
 not reset to its configured primary. With no live parent, the gateway restores the
