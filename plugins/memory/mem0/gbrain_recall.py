@@ -305,9 +305,9 @@ def recheck_router_facts(hits: List[Dict[str, Any]], query: str) -> List[Dict[st
     for h in hits or []:
         fact = h.get("fact")
         if fact:
-            text = _RENDERED_FACT_RE.sub("", fact).rstrip("…")
+            text = h.get("fact_text") or _RENDERED_FACT_RE.sub("", fact).rstrip("…")
             if not _fact_qualifies(_content_words(text), q):
-                h = {k: v for k, v in h.items() if k != "fact"}
+                h = {k: v for k, v in h.items() if k not in ("fact", "fact_text")}
         out.append(h)
     return out
 
@@ -330,7 +330,8 @@ def router_fact_lines(chunk_text: str) -> List[Tuple[str, str]]:
 
 
 def pick_router_facts(rows: List[Any], query: str, *, max_facts: int = ROUTER_FACTS_MAX,
-                      max_chars: int = ROUTER_FACT_CHARS) -> Dict[str, str]:
+                      max_chars: int = ROUTER_FACT_CHARS,
+                      full_text: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Pure: {page slug: rendered fact line} for at most `max_facts` pages, one line per page.
 
     Only capture-router fact lines in a row's matched chunk qualify (router_fact_lines), and only when
@@ -367,6 +368,8 @@ def pick_router_facts(rows: List[Any], query: str, *, max_facts: int = ROUTER_FA
     for _neg, _rank, slug, date, fact in sorted(cands):
         if slug in out:
             continue
+        if full_text is not None:
+            full_text[slug] = fact          # the uncut line, for recheck_router_facts
         if len(fact) > max_chars:
             fact = fact[:max(1, max_chars - 1)].rstrip() + "…"
         out[slug] = f"fact {date}: {fact}"
@@ -533,12 +536,14 @@ def gbrain_search(query: str, *, limit: int, min_score: float, deadline_s: float
         if router_facts and hits:
             try:  # a fact failure keeps the pointers
                 shown = {h["file"] for h in hits}
+                full: Dict[str, str] = {}
                 facts = pick_router_facts(
                     [r for r in _payload_rows(payload) if isinstance(r, dict) and r.get("slug") in shown],
-                    query)
+                    query, full_text=full)
                 for h in hits:
                     if h["file"] in facts:
                         h["fact"] = facts.pop(h["file"])
+                        h["fact_text"] = full[h["file"]]   # uncut, for the receiving-turn recheck
             except Exception as e:
                 logger.debug("gbrain router facts skipped: %s", e)
         return hits

@@ -97,6 +97,16 @@ def test_recheck_drops_a_fact_the_receiving_turn_does_not_fit():
     assert dropped == [{k: v for k, v in hits[0].items() if k != "fact"}]   # pointer kept, fact gone
 
 
+def test_recheck_uses_the_full_fact_not_its_cut_preview(monkeypatch):
+    # Prism 2bd2a2a930a4: the preview passes the 20% floor, the full line does not
+    text = ("OWC replacement cable " * 12) + "adapter bench bracket chassis dock enclosure fiber gigabit heatsink inverter"
+    _mock(monkeypatch, [dict(_ROUTER_ROW, chunk_text=_line("2026-12-03", text))])
+    hits = gbrain_recall.gbrain_search("OWC replacement cable", limit=3, min_score=0.5, deadline_s=4.0,
+                                       router_facts=True, **EP)
+    assert hits[0]["fact"].endswith("…") and hits[0]["fact_text"] == text
+    assert "fact" not in gbrain_recall.recheck_router_facts(hits, "Did the OWC cable ship?")[0]
+
+
 def test_pick_budget_two_pages_one_line_each_capped_chars():
     long_text = "OWC replacement cable order " + "word " * 200
     rows = [dict(_ROUTER_ROW, slug=f"p{i}", chunk_text=_line("2026-12-0%d" % (i + 1), long_text))
