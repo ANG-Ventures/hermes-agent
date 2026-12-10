@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import threading
 import time
@@ -62,7 +63,19 @@ GBRAIN_DEFAULTS: Dict[str, Any] = {
     "prefetch_limit": 3,
     "search_limit": 5,
     "intent_min_tokens": 1,    # floor for is_lookup_intent; the leader-word set is the real gate
+    # Prefetch only: deliver the matched capture-router fact line under its page pointer (see
+    # pick_router_facts). Off -> the block is exactly the pointer list (INV-5 for every page).
+    "router_facts_enabled": False,
 }
+
+# Router-fact delivery budget (fixed, not config): at most ROUTER_FACTS_MAX fact lines per turn, one
+# per page, each cut to ROUTER_FACT_CHARS characters of fact text.
+ROUTER_FACTS_MAX = 2
+ROUTER_FACT_CHARS = 240
+# A fact line qualifies only when it shares >= ROUTER_FACT_MIN_SHARED content words with the query
+# AND those cover >= ROUTER_FACT_MIN_COVER of the fact's own content words.
+ROUTER_FACT_MIN_SHARED = 2
+ROUTER_FACT_MIN_COVER = 0.2
 
 # leading tokens that mark a NON-lookup turn (affirmation / imperative-action) — D-9/INV-7
 _NON_LOOKUP_LEADERS = {
@@ -240,14 +253,8 @@ def gate_score(row: Dict[str, Any]) -> float:
     return float((fused if fused is not None else row.get("score", 0)) or 0)
 
 
-def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]:
-    """Pure: map a `search` tools/call response to the pointer shape.
-
-    GROUND-TRUTHED response shape (v0.42.x, 2026-07-08): the MCP result carries
-    result.content[0].text = a JSON ARRAY of rows, each with slug / page_id /
-    title / score (float) / chunk_text / ... . Pointers only — chunk_text is
-    DROPPED (INV-5: never inject document bodies).
-    """
+def _payload_rows(payload: Any) -> List[Any]:
+    """The row list of a `search` tools/call response (result.content[0].text, a JSON array), else []."""
     try:
         result = (payload or {}).get("result", {})
         if result.get("isError"):
@@ -257,10 +264,101 @@ def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]
         rows = json.loads(text) if text else []
     except (AttributeError, IndexError, ValueError, TypeError):
         return []
-    if not isinstance(rows, list):
-        return []
+    return rows if isinstance(rows, list) else []
+
+
+# One capture-router fact as the gbrain inbox filer writes it on an entity, topic or capture-journal
+# timeline: `- **<date>** (source: `brain/inbox/<day>/<16 hex>.md`; ...; fact_id: `...`): <text>`.
+# The 16-hex file name is the router's (its turn id); other inbox writers (etd-*, ...) never match.
+_ROUTER_FACT_RE = re.compile(
+    r"^- \*\*(\d{4}-\d{2}-\d{2})\*\* \(source: `brain/inbox/\d{4}-\d{2}-\d{2}/[0-9a-f]{16}\.md`;"
+    r"[^)\n]*\): (.+)$")
+_CONFIDENCE_RE = re.compile(r"\s*_\(confidence:\s*[0-9.]+\)_\s*$")
+_WORD_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset("""
+the and for are was were you your our its not but how why when where which who whom does did has had have
+been being into out than then them they their there these those some any all more most very here now yes okay
+let get got see use one two this that with from about would could should please just also like need want make
+know think really going will can what over under after before while again still only even much many such each
+other same both into onto upon per via http https www com org net html
+""".split())
+
+
+def _content_words(text: str) -> set:
+    return {w for w in _WORD_RE.findall((text or "").lower()) if len(w) >= 3 and w not in _STOPWORDS}
+
+
+def router_fact_lines(chunk_text: str) -> List[Tuple[str, str]]:
+    """Pure: the complete capture-router fact lines in one chunk, as (date, fact text) pairs. A chunk
+    boundary can cut the last line; that line is kept only when it still ends in the confidence marker."""
+    lines = (chunk_text or "").split("\n")
+    out: List[Tuple[str, str]] = []
+    for i, line in enumerate(lines):
+        m = _ROUTER_FACT_RE.match(line.strip())
+        if not m:
+            continue
+        if i == len(lines) - 1 and not _CONFIDENCE_RE.search(line):
+            continue
+        text = " ".join(_CONFIDENCE_RE.sub("", m.group(2)).split())
+        if text:
+            out.append((m.group(1), text))
+    return out
+
+
+def pick_router_facts(rows: List[Any], query: str, *, max_facts: int = ROUTER_FACTS_MAX,
+                      max_chars: int = ROUTER_FACT_CHARS) -> Dict[str, str]:
+    """Pure: {page slug: rendered fact line} for at most `max_facts` pages, one line per page.
+
+    Only capture-router fact lines in a row's matched chunk qualify (router_fact_lines); the rest of
+    the chunk, and every other document, stays a pointer (INV-5). A timeline chunk holds several
+    facts: the one shown is the line sharing the most content words with the query (ties: newest
+    date, then first in the chunk), and only when it shares >= ROUTER_FACT_MIN_SHARED words covering
+    >= ROUTER_FACT_MIN_COVER of its own words. Pages are taken best match first, then search rank. A
+    row gbrain marks `unconfirmed` (agent-written text its instruction gate flagged) gives none."""
+    q = _content_words(query)
+    if not q or max_facts <= 0:
+        return {}
+    cands = []
+    for rank, r in enumerate(rows or []):
+        if not isinstance(r, dict) or r.get("unconfirmed"):
+            continue
+        slug = str(r.get("slug", "") or "")
+        text = r.get("chunk_text")
+        if not slug or not isinstance(text, str):
+            continue
+        best = None
+        for pos, (date, fact) in enumerate(router_fact_lines(text)):
+            fw = _content_words(fact)
+            shared = len(fw & q)
+            if shared < ROUTER_FACT_MIN_SHARED or shared < ROUTER_FACT_MIN_COVER * len(fw):
+                continue
+            key = (shared, date, -pos)
+            if best is None or key > best[0]:
+                best = (key, date, fact)
+        if best is not None:
+            cands.append((-best[0][0], rank, slug, best[1], best[2]))
+    out: Dict[str, str] = {}
+    for _neg, _rank, slug, date, fact in sorted(cands):
+        if slug in out:
+            continue
+        if len(fact) > max_chars:
+            fact = fact[:max(1, max_chars - 1)].rstrip() + "…"
+        out[slug] = f"fact {date}: {fact}"
+        if len(out) >= max_facts:
+            break
+    return out
+
+
+def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]:
+    """Pure: map a `search` tools/call response to the pointer shape.
+
+    GROUND-TRUTHED response shape (v0.42.x, 2026-07-08): the MCP result carries
+    result.content[0].text = a JSON ARRAY of rows, each with slug / page_id /
+    title / score (float) / chunk_text / ... . Pointers only — chunk_text is
+    DROPPED (INV-5: never inject document bodies).
+    """
     out: List[Dict[str, Any]] = []
-    for r in rows:
+    for r in _payload_rows(payload):
         if not isinstance(r, dict):
             continue
         try:
@@ -287,7 +385,8 @@ def parse_gbrain_results(payload: Any, min_score: float) -> List[Dict[str, Any]]
 def render_gbrain_block(hits: List[Dict[str, Any]]) -> str:
     """Pure renderer: empty -> ""
     (no header). The header names the backend so a transcript reader can tell
-    which leg served the turn."""
+    which leg served the turn. A hit carrying a `fact` (router facts on) gets it on the
+    line under its pointer; a hit without one renders exactly as before."""
     if not hits:
         return ""
     lines = ["## Local Docs (gbrain)"]
@@ -295,6 +394,8 @@ def render_gbrain_block(hits: List[Dict[str, Any]]) -> str:
         pct = f"{round(float(h.get('score', 0)) * 100)}%"
         title = h.get("title") or h.get("file", "")
         lines.append(f"- {h.get('file','')} — {title} ({pct})")
+        if h.get("fact"):
+            lines.append(f"  - {h['fact']}")
     return "\n".join(lines)
 
 
@@ -323,7 +424,7 @@ def join_blocks(mem0_block: str, docs_block: str) -> str:
 
 
 def gbrain_search(query: str, *, limit: int, min_score: float, deadline_s: float,
-                  url: str, creds_path: str,
+                  url: str, creds_path: str, router_facts: bool = False,
                   ) -> List[Dict[str, Any]]:
     """Hard-cancellable `search` op against the warm gbrain serve. ANY failure -> [].
 
@@ -332,6 +433,8 @@ def gbrain_search(query: str, *, limit: int, min_score: float, deadline_s: float
     at `deadline_s` and shuts down the live socket so a blocked read — including an
     SSE keepalive trickle — raises immediately instead of hanging the turn.
     Degraded-safe: never raises; the watchdog is always cancelled.
+    `router_facts`: also set `fact` on hits whose matched chunk holds a capture-router fact
+    for `query` (pick_router_facts); the request is the same either way.
     """
     t0 = time.monotonic()
     deadline_s = max(0.05, float(deadline_s))
@@ -400,7 +503,19 @@ def gbrain_search(query: str, *, limit: int, min_score: float, deadline_s: float
         payload = _extract_json(data)
         if payload is None:
             return []
-        return parse_gbrain_results(payload, min_score)
+        hits = parse_gbrain_results(payload, min_score)
+        if router_facts and hits:
+            try:  # a fact failure keeps the pointers
+                shown = {h["file"] for h in hits}
+                facts = pick_router_facts(
+                    [r for r in _payload_rows(payload) if isinstance(r, dict) and r.get("slug") in shown],
+                    query)
+                for h in hits:
+                    if h["file"] in facts:
+                        h["fact"] = facts.pop(h["file"])
+            except Exception as e:
+                logger.debug("gbrain router facts skipped: %s", e)
+        return hits
     except Exception as e:  # degraded-safe: ANY failure -> []
         logger.debug("gbrain_search degraded: %s", e)
         return []

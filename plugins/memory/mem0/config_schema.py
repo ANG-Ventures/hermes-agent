@@ -99,7 +99,8 @@ BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
     "mem0_gbrain": {"enabled": _BOOL + _STR, "prefetch_enabled": _BOOL + _STR,
                     "search_enabled": _BOOL + _STR, "url": _STR, "creds_path": _STR,
                     "total_deadline_s": _NUM, "mem0_budget_s": _NUM, "min_score": _NUM,
-                    "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM},
+                    "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM,
+                    "router_facts_enabled": _BOOL + _STR},
     "mem0_history_hint": {"enabled": _BOOL + _STR, "max_terms": _NUM},
     "graph": {"ssh_host": _STR, "container": _STR},
 }

@@ -696,6 +696,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_enabled = False
         self._gbrain_prefetch_enabled = False
         self._gbrain_search_enabled = False
+        self._gbrain_router_facts = False
         # lcm_grep hint for identifier queries (default off; t_1d8d5081).
         self._history_hint_cfg = history_hint.load_history_hint_config(None)
         self._history_hint_enabled = False
@@ -1407,6 +1408,10 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_search_enabled = self._gbrain_enabled and self._truthy(
             self._gbrain_cfg.get("search_enabled", True)
         )
+        # Default OFF: prefetch hits whose matched chunk is a capture-router fact also show the fact.
+        self._gbrain_router_facts = self._gbrain_prefetch_enabled and self._truthy(
+            self._gbrain_cfg.get("router_facts_enabled", False)
+        )
         # `mem0_history_hint` block (default OFF): an identifier-shaped mem0_search query gets an
         # additive `history_hint` key pointing the model at lcm_grep. Off -> byte-identical reply.
         self._history_hint_cfg = history_hint.load_history_hint_config(
@@ -1836,11 +1841,13 @@ class Mem0MemoryProvider(MemoryProvider):
             "without being asked. Do NOT save work-narration, status, or transient state."
         )
 
-    def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float) -> list:
+    def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float,
+                         router_facts: bool = False) -> list:
         """Run the read-only gbrain document leg (Phase 2b). Returns
         [{file,title,score,line,docid}] pointers, and is
         degraded-safe — ANY failure (serve down, auth broken, deadline hit) -> []
-        so a down gbrain never breaks a turn and never falls back to blocking."""
+        so a down gbrain never breaks a turn and never falls back to blocking.
+        `router_facts` (prefetch, mem0_gbrain.router_facts_enabled): hits may also carry `fact`."""
         if not self._gbrain_enabled:
             return []
         cfg = self._gbrain_cfg
@@ -1860,6 +1867,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 deadline_s=float(deadline_s),
                 url=url,
                 creds_path=creds_path,
+                **({"router_facts": True} if router_facts else {}),
             )
         except Exception as e:  # belt-and-suspenders; gbrain_search already swallows
             logger.debug("gbrain prefetch leg failed: %s", e)
@@ -2051,6 +2059,7 @@ class Mem0MemoryProvider(MemoryProvider):
                             run_query,
                             limit=int(self._gbrain_cfg.get("prefetch_limit", 3)),
                             deadline_s=gb_eff_deadline,
+                            router_facts=getattr(self, "_gbrain_router_facts", False),
                         )
                         gb_block = gbrain_recall.render_gbrain_block(gb_hits)
                         if gb_block:
