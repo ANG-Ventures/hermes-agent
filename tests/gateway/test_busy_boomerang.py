@@ -13,7 +13,7 @@ import asyncio
 import json
 import queue as _queue
 import threading
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -676,3 +676,270 @@ async def test_result_queued_behind_a_busy_parent_survives_a_second_internal_eve
     order = await _drain(runner, adapter, {"final_response": "ok"})
     assert order.count("BOOMERANG_RESULT") == 1
     assert order[:2] == ["BOOMERANG_RESULT", "OTHER_DELEGATION_RESULT"]
+
+
+# ---- the fix round (t_3ad2af5a, Prism de1964ef945a / e5705935172c / 1077684e20e5 on #861): every gate the
+# same message meets at idle, the turn the hooks judged, one child per platform message ----
+
+@pytest.fixture(autouse=True)
+def _no_real_skill_tree(monkeypatch):
+    """The skill-disabled gate scans the skill tree; these tests never read the host's."""
+    monkeypatch.setattr("agent.skill_bundles.resolve_bundle_command_key", lambda _c: None)
+    monkeypatch.setattr("agent.skill_commands.resolve_skill_command_key", lambda _c: None)
+
+
+_PAUSED = "⏸️ Hermes is paused (drill). New work is on hold; run `hermes resume` to pick things back up."
+
+
+def _gate_pause(runner, monkeypatch):
+    monkeypatch.setattr("agent.estop.paused_reply", lambda: _PAUSED)
+    return f"/boomerang: not started; {_PAUSED.rstrip('.')}. The running turn is unchanged."
+
+
+def _gate_command_deny(runner, monkeypatch):
+    monkeypatch.setattr(runner.hooks, "emit_collect", _collect([{"decision": "deny", "message": "no forks here"}]))
+    return "/boomerang: not started; no forks here. The running turn is unchanged."
+
+
+def _gate_command_handled(runner, monkeypatch):
+    monkeypatch.setattr(runner.hooks, "emit_collect", _collect([{"decision": "handled"}]))
+    return "/boomerang: not started; a command:boomerang hook handled it. The running turn is unchanged."
+
+
+def _gate_restart_drain(runner, monkeypatch):
+    runner._draining, runner._restart_requested = True, True
+    return ("/boomerang: not started; ⏳ Gateway is restarting and is not accepting new work right now. "
+            "The running turn is unchanged.")
+
+
+def _gate_skill_disabled(runner, monkeypatch):
+    monkeypatch.setattr("agent.skill_commands.resolve_skill_command_key", lambda c: "/boomerang" if c == "boomerang" else None)
+    monkeypatch.setattr("agent.skill_commands.get_skill_commands", lambda: {"/boomerang": {"name": "boomerang"}})
+    monkeypatch.setattr("agent.skill_utils.get_disabled_skill_names", lambda platform=None: {"boomerang"})
+    return ("/boomerang: not started; The **boomerang** skill is disabled for discord.\n"
+            "Enable it with: `hermes skills config`. The running turn is unchanged.")
+
+
+def _gate_topic_lobby(runner, monkeypatch):
+    monkeypatch.setattr(runner, "_is_telegram_topic_root_lobby", lambda _s: True)
+    return f"/boomerang: not started; {runner._telegram_topic_root_lobby_message().rstrip('.')}. The running turn is unchanged."
+
+
+def _collect(results):
+    calls: list = []
+
+    async def _emit(event_type, ctx=None):
+        calls.append((event_type, dict(ctx or {})))
+        return list(results)
+
+    _emit.calls = calls
+    return _emit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", [_gate_pause, _gate_command_deny, _gate_command_handled, _gate_restart_drain,
+                                  _gate_skill_disabled, _gate_topic_lobby],
+                         ids=["emergency_pause_de1964ef945a", "command_hook_deny_e5705935172c",
+                              "command_hook_handled_e5705935172c", "restart_drain_de1964ef945a",
+                              "skill_disabled_for_platform", "telegram_topic_lobby"])
+async def test_a_gate_the_idle_path_meets_refuses_the_midturn_boomerang(rig, monkeypatch, pre_tool_hook, gate):
+    """The invariant: a child starts only if the same message, sent idle, would have started its turn.
+    Each gate is one the busy fast path skips; each refuses with one line, no child, no tool-hook call."""
+    seen, _ = pre_tool_hook
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = _live(parent)
+    expected = gate(runner, monkeypatch)
+    fake = _fake(monkeypatch)
+    try:
+        reply = await _boomerang(runner)
+    finally:
+        parent.close()
+    assert reply == expected
+    assert fake.calls == [] and _delegate_calls(seen) == []
+
+
+@pytest.mark.asyncio
+async def test_command_hooks_run_once_and_a_rewrite_is_ignored_e5705935172c(rig, monkeypatch, pre_tool_hook):
+    """A command hook's rewrite never reaches the event or the child; the hooks see the message once."""
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = _live(parent)
+    emit = _collect([{"decision": "rewrite", "command_name": "model", "raw_args": "fable"}])
+    monkeypatch.setattr(runner.hooks, "emit_collect", emit)
+    fake = _fake(monkeypatch, build=False)
+    event = _cmd()
+    try:
+        reply = await runner._dispatch_busy_slash_command(event, resolve_command("boomerang"), SK, _source())
+    finally:
+        parent.close()
+    assert reply == _STARTED
+    [call] = fake.calls
+    assert call["kwargs"]["goal"] == _TASK and event.text == f"/boomerang {_TASK}"
+    assert [c[0] for c in emit.calls] == ["command:boomerang"]
+    assert emit.calls[0][1]["user_id"] == _source().user_id and emit.calls[0][1]["args"] == _TASK
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flip", ["pause_on", "restart_drain_on"])
+async def test_new_gates_are_read_again_after_the_hook_pass(rig, monkeypatch, pre_tool_hook, flip):
+    seen, verdict = pre_tool_hook
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = _live(parent)
+    expected: list = []
+
+    def _during_hooks():
+        expected.append((_gate_pause if flip == "pause_on" else _gate_restart_drain)(runner, monkeypatch))
+
+    verdict["during"] = _during_hooks
+    fake = _fake(monkeypatch)
+    try:
+        reply = await _boomerang(runner)
+    finally:
+        parent.close()
+    assert reply == expected[0]
+    assert fake.calls == [] and len(_delegate_calls(seen)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["new_turn_id", "new_agent", "new_generation"])
+async def test_a_turn_that_changed_while_the_hooks_ran_is_refused_1077684e20e5(rig, monkeypatch, pre_tool_hook, change):
+    """Prism 1077684e20e5: the hooks judged turn A; turn B started before they returned. No child from
+    B on A's allow: one line, send it again."""
+    seen, verdict = pre_tool_hook
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    parent._current_turn_id = "turn-A"
+    runner._session_state(SK).turn.agent = _live(parent)
+    other, _ = _busy_parent()
+
+    def _turn_b_starts():
+        if change == "new_turn_id":
+            parent._current_turn_id = "turn-B"
+        elif change == "new_agent":
+            runner._session_state(SK).turn.agent = _live(other)
+        else:
+            runner._begin_turn_run_generation(SK)
+
+    verdict["during"] = _turn_b_starts
+    fake = _fake(monkeypatch)
+    try:
+        reply = await _boomerang(runner)
+    finally:
+        parent.close()
+        other.close()
+    assert reply == ("/boomerang: not started; the turn changed before the child could start; send it again. "
+                     "The running turn is unchanged.")
+    assert fake.calls == [] and len(_delegate_calls(seen)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_changed_while_the_cut_was_taken_is_refused_1077684e20e5(rig, monkeypatch, pre_tool_hook):
+    """The cut runs off the loop after the re-read; a turn B starting during it is refused too."""
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    parent._current_turn_id = "turn-A"
+    runner._session_state(SK).turn.agent = _live(parent)
+    real_cut = ah._busy_fork_parent
+
+    def _cut_then_turn_b(agent):
+        view = real_cut(agent)
+        parent._current_turn_id = "turn-B"
+        return view
+
+    monkeypatch.setattr("gateway.kanban_boomerang_wake._busy_fork_parent", _cut_then_turn_b)
+    fake = _fake(monkeypatch)
+    try:
+        reply = await _boomerang(runner)
+    finally:
+        parent.close()
+    assert reply == ("/boomerang: not started; the turn changed before the child could start; send it again. "
+                     "The running turn is unchanged.")
+    assert fake.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_redelivered_message_gets_the_first_reply_and_starts_nothing(rig, monkeypatch, pre_tool_hook):
+    """F136 medium: the same platform message id again starts no second child; a NEW message does."""
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = _live(parent)
+    fake = _fake(monkeypatch, build=False)
+    try:
+        first = await _boomerang(runner)
+        again = await _boomerang(runner)
+        fresh = await runner._dispatch_busy_slash_command(
+            MessageEvent(text=f"/boomerang {_TASK}", source=_source(), message_id="b2", message_type=MessageType.TEXT),
+            resolve_command("boomerang"), SK, _source())
+    finally:
+        parent.close()
+    assert first == again == fresh == _STARTED
+    assert len(fake.calls) == 2   # b1 once, b2 once
+
+
+@pytest.mark.asyncio
+async def test_concurrent_duplicates_of_one_message_start_one_child(rig, monkeypatch, pre_tool_hook):
+    seen, _ = pre_tool_hook
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = _live(parent)
+    fake = _fake(monkeypatch, build=False)
+    try:
+        replies = await asyncio.gather(_boomerang(runner), _boomerang(runner), _boomerang(runner))
+    finally:
+        parent.close()
+    assert replies == [_STARTED] * 3
+    assert len(fake.calls) == 1 and len(_delegate_calls(seen)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_message_redelivered_after_the_hold_lifts_is_judged_afresh(rig, monkeypatch, pre_tool_hook):
+    runner, *_ = rig
+    parent, _ = _busy_parent()
+    runner._session_state(SK).turn.agent = _live(parent)
+    fake = _fake(monkeypatch, build=False)
+    try:
+        runner._external_drain_active = True
+        refused = await _boomerang(runner)
+        runner._external_drain_active = False
+        started = await _boomerang(runner)
+    finally:
+        parent.close()
+    assert refused == _DRAINING and started == _STARTED and len(fake.calls) == 1
+
+
+# ---- the control verbs are untouched: they still pass a restart drain and an emergency pause ----
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold", ["restart_drain", "emergency_pause"])
+@pytest.mark.parametrize("verb", ["stop", "new", "steer"])
+async def test_control_verbs_still_pass_while_boomerang_is_refused(monkeypatch, hold, verb):
+    """Through the real _handle_message on a running session: /stop, /new and /steer reach their busy
+    handlers under both holds; /boomerang in the same state is refused and starts nothing."""
+    from tests.gateway.test_busy_slash_after_stop import _event, _make_runner, _start_running_turn
+    from gateway.session import build_session_key
+
+    runner = _make_runner()
+    runner.hooks.emit_collect = AsyncMock(return_value=[])
+    if hold == "restart_drain":
+        runner._draining, runner._restart_requested = True, True
+    else:
+        monkeypatch.setattr("agent.estop.paused_reply", lambda: _PAUSED)
+    reached: list = []
+
+    async def _handler(event, quick_key, source):
+        reached.append(event.get_command())
+        return f"{event.get_command()} ran"
+
+    monkeypatch.setattr(runner, f"_busy_{verb}_command", _handler, raising=False)
+    ev = _event(f"/{verb} now")
+    key = build_session_key(ev.source)
+    agent = _start_running_turn(runner, key)
+    _live(agent)
+    fake = _fake(monkeypatch, build=False)
+    assert await runner._handle_message(ev) == f"{verb} ran" and reached == [verb]
+    boom = await runner._handle_message(_event(f"/boomerang {_TASK}"))
+    hold_line = "Gateway is restarting" if hold == "restart_drain" else "Hermes is paused (drill)"
+    assert isinstance(boom, str) and boom.startswith("/boomerang: not started;") and hold_line in boom
+    assert fake.calls == []
