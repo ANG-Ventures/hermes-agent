@@ -41,3 +41,18 @@ def test_hint_redacts_credentials_in_the_args_preview():
     assert decision.code == "same_tool_failure_warning"
     assert "@e3" in decision.message
     assert "ABCD1234567890EFGH" not in decision.message
+
+
+def test_hint_redacts_a_key_that_follows_a_newline():
+    """Prism 4b07062f056e repro: JSON turns the newline into a literal backslash-n, which glues to the
+    key prefix and defeats the prefix match when only the serialised preview is redacted."""
+    tail = "ABCD1234567890EFGH"
+    secret = "\n" + "sk-" + "proj-" + tail
+    ctl = ToolCallGuardrailController(ToolCallGuardrailConfig())
+    for ref in ("@e1", "@e2"):
+        ctl.after_call("browser_type", {"ref": ref, "text": secret}, json.dumps({"error": "no element"}), failed=True)
+    decision = ctl.after_call("browser_type", {"ref": "@e3", "text": secret},
+                              json.dumps({"error": "no element"}), failed=True)
+    assert decision.code == "same_tool_failure_warning"
+    assert "@e3" in decision.message
+    assert tail not in decision.message

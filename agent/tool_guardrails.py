@@ -589,12 +589,29 @@ def append_toolguard_guidance(result: str, decision: ToolGuardrailDecision) -> s
     return (result or "") + f"\n\n[{label}: {decision.code}; count={decision.count}; {decision.message}]"
 
 
-def _tool_failure_recovery_hint(tool_name: str, count: int, args: Mapping[str, Any] | None = None) -> str:
+def _redact_arg_values(value: Any) -> Any:
+    """Redact every decoded string value. JSON escapes a newline to a literal backslash-n, which glues
+    to a key prefix and defeats the prefix match, so values are redacted before serialisation."""
+    from agent.redact import redact_sensitive_text
+
+    if isinstance(value, str):
+        return redact_sensitive_text(value, force=True)
+    if isinstance(value, Mapping):
+        return {k: _redact_arg_values(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_arg_values(v) for v in value]
+    return value
+
+
+def _tool_failure_recovery_hint(tool_name: str, count: int, args: Mapping[str, Any] | None) -> str:
     """Guidance after repeated failures of one tool: name the latest call, ask for a different approach."""
     from agent.redact import redact_sensitive_text
 
-    # Redact BEFORE truncating, so the cap cannot leave a partial secret that later masking misses.
-    args_preview = redact_sensitive_text(canonical_tool_args(_coerce_args(args)), force=True)
+    # Values first (decoded), then the serialised form (key-aware: ``"password": "..."``), and only
+    # then the cap, so truncation cannot leave a partial secret that later masking misses.
+    args_preview = redact_sensitive_text(
+        canonical_tool_args(_redact_arg_values(_coerce_args(args))), force=True,
+    )
     if len(args_preview) > _RESULT_STUB_ARGS_PREVIEW_CHARS:
         args_preview = args_preview[:_RESULT_STUB_ARGS_PREVIEW_CHARS] + "…"
     common = (
