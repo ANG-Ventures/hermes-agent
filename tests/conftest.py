@@ -204,6 +204,32 @@ def _hermes_home_points_at_production(value: str) -> bool:
     return resolved.parent.name == "profiles" and resolved.parent.parent == real_root
 
 
+def _hermes_home_is_pool_worker_root(value: str) -> bool:
+    """True for the pool worker's live home, ``<account home>/.hermes-worker``.
+
+    Pool-host workers run with HERMES_HOME set to it (owner-worker-setup.sh), so
+    pytest inherited it as a "custom" home and wrote the worker's real
+    gateway_state.json (ci-box, t_207f9afc). It is a real home: sandbox it. It is
+    still guarded as a pre-sandbox custom root below (kanban, state.db, file I/O).
+    """
+    if not value:
+        return False
+    try:
+        from hermes_state_roots import account_home
+
+        home = account_home()
+        return home is not None and (
+            Path(value).expanduser().resolve() == (home / ".hermes-worker").resolve()
+        )
+    except Exception:
+        return False
+
+
+def _hermes_home_needs_sandbox(value: str) -> bool:
+    """True when the inherited HERMES_HOME is a live home tests must not use."""
+    return _hermes_home_points_at_production(value) or _hermes_home_is_pool_worker_root(value)
+
+
 # ``import hermes_bootstrap`` (transitively: any entry-point module) runs
 # ``export_scratch_tmp_env()``, which points TMPDIR/TMP/TEMP at
 # ``<HERMES_HOME>/cache/scratch`` unless a temp var is already set — and a
@@ -241,7 +267,7 @@ for _key in SCRATCH_TMP_ENV_VARS:
 tempfile.tempdir = None  # re-resolve after stripping guarded temp directories
 os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 
-if _hermes_home_points_at_production(os.environ.get("HERMES_HOME", "")):
+if _hermes_home_needs_sandbox(os.environ.get("HERMES_HOME", "")):
     _SESSION_HERMES_HOME = tempfile.mkdtemp(prefix="hermes-test-home-")
     os.environ["HERMES_HOME"] = _SESSION_HERMES_HOME
     # Marker for re-imported conftest module bodies (xdist workers exec this
@@ -1238,6 +1264,9 @@ def _capture_real_kanban_root() -> Path:
     """
     if _PRE_SANDBOX_KANBAN_OVERRIDE:
         return Path(_PRE_SANDBOX_KANBAN_OVERRIDE).expanduser().resolve()
+    if _hermes_home_is_pool_worker_root(_PRE_SANDBOX_HERMES_HOME):
+        # Sandboxed away above, so the env resolver would return the tempdir.
+        return Path(_PRE_SANDBOX_HERMES_HOME).expanduser().resolve()
     if _PRE_SANDBOX_HERMES_HOME and not _hermes_home_points_at_production(
         _PRE_SANDBOX_HERMES_HOME
     ):
