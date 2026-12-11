@@ -173,7 +173,12 @@ class TestMemoSemantics:
         assert canon == json.dumps(json.loads(raw), separators=(",", ":"),
                                    sort_keys=True)
         assert canon == canon.encode().decode()  # pure ASCII wire form
-
+        # keep-order form (Claude relay lanes, t_3b409d8a): same bytes but the stored key order,
+        # memoized apart from the sorted form, idempotent too
+        kept = cl._canonicalize_tool_call_arguments(raw, sort_keys=False)
+        assert kept == json.dumps(json.loads(raw), separators=(",", ":"))
+        assert cl._canonicalize_tool_call_arguments(kept, sort_keys=False) == kept
+        assert cl._canonicalize_tool_call_arguments(raw) == canon
 
     def test_malformed_never_memoized(self):
         with pytest.raises(Exception):
