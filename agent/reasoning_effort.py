@@ -147,12 +147,51 @@ def gemini_thinking_config(model: Optional[str], reasoning_config: object) -> Op
 def is_astra_model(model: Optional[str]) -> bool:
     """An ``ASTRA_BASE_IDS`` slug or its Hermes-side ``-900k`` picker alias, with or without a ``vendor/``
     prefix. The single home for the slug set: picker gating, effort vocabulary and the request sanitizer
-    all key off it, so a new Astra is one edit to ``ASTRA_BASE_IDS``."""
-    return (model or "").strip().lower().rsplit("/", 1)[-1] in ASTRA_MODEL_IDS
+    all key off it, so a new Astra is one edit to ``ASTRA_BASE_IDS``, or a ``family: astra`` row in the
+    model facts view (``config/model-meta.json``) with no runtime edit at all."""
+    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    return bare in ASTRA_MODEL_IDS or (bool(bare) and _registry_read("registry_family", bare) == "astra")
+
+
+def _registry_read(name: str, model: str):
+    """``hermes_cli.model_registry.<name>(model)``; None when the view cannot be read (fail open)."""
+    try:
+        from hermes_cli import model_registry
+
+        return getattr(model_registry, name)(model)
+    except Exception:
+        return None
+
+
+#: Levels a view row's ``efforts`` may put on a ladder: every ``EFFORT_LADDER`` level except the
+#: Hermes-internal ``ultra``, which no wire accepts. Anything else the row lists is ignored.
+_VIEW_WIRE_EFFORTS: tuple[str, ...] = tuple(level for level in EFFORT_LADDER if level != "ultra")
+
+
+def registry_effort_ladder(model: Optional[str]) -> Optional[tuple[str, ...]]:
+    """The effort ladder of ``model``'s view row (``efforts``), low->high, unknown levels dropped;
+    None when the row has no usable ``efforts``."""
+    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    listed = _registry_read("registry_efforts", bare) if bare else None
+    if not listed:
+        return None
+    ladder = tuple(level for level in _VIEW_WIRE_EFFORTS if level in listed)
+    return ladder or None
+
+
+def registry_effort_default(model: Optional[str]) -> Optional[str]:
+    """``model``'s view-row ``default_effort`` when it is on the row's ladder, else None."""
+    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    default = _registry_read("registry_default_effort", bare) if bare else None
+    ladder = registry_effort_ladder(bare) or ()
+    return default if default in ladder else None
 
 
 def codex_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
-    """Supported effort set for an OpenAI/Codex Responses model."""
+    """Supported effort set for an OpenAI/Codex Responses model (a view row's ``efforts`` first)."""
+    row_ladder = registry_effort_ladder(model)
+    if row_ladder is not None:
+        return row_ladder
     bare = (model or "").strip().lower().rsplit("/", 1)[-1]
     if is_astra_model(model) or bare.startswith(NO_DISABLE_TIER_PREFIXES):
         return CODEX_ASTRA_EFFORTS

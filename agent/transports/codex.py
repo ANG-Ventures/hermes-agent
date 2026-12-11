@@ -15,7 +15,7 @@ from agent.reasoning_effort import (
     XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, is_astra_model,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
-    codex_supported_efforts,
+    codex_supported_efforts, registry_effort_default, registry_effort_ladder,
 )
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall
@@ -309,7 +309,8 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     resolves to ``("none", False)`` so the disable goes on the wire instead of being omitted — omitting
     it re-enables the model's default effort (gpt-5.6 defaults to ``medium``, #75227).
     """
-    reasoning_effort, reasoning_enabled = "medium", True
+    # Unset effort: the model's view-row ``default_effort`` when it has one, else medium.
+    reasoning_effort, reasoning_enabled = registry_effort_default(model) or "medium", True
     reasoning_config = params.get("reasoning_config")
     if reasoning_config and isinstance(reasoning_config, dict):
         if reasoning_config.get("enabled") is False:
@@ -411,8 +412,11 @@ def _codex_efforts_for_route(model: Any, base_url: Any, *, is_codex_backend: boo
             return ()
     # An id in NO_DISABLE_TIER_PREFIXES (gpt-6.2-astra, gpt-6.3-astra) keeps its own ladder on a relay: the legacy set
     # carries ``none``, which both origins 400 for it (measured 2026-11-18, t_eb830c20).
+    # A view row whose ``efforts`` omit ``none`` is the same no-disable case.
     bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
-    if is_astra_model(model) and not bare.startswith(NO_DISABLE_TIER_PREFIXES) and not (
+    row_ladder = registry_effort_ladder(model)
+    no_disable = bare.startswith(NO_DISABLE_TIER_PREFIXES) or (row_ladder is not None and "none" not in row_ladder)
+    if is_astra_model(model) and not no_disable and not (
         is_codex_backend or _is_official_openai_responses_route(model, base_url)
     ):
         return CODEX_LEGACY_EFFORTS

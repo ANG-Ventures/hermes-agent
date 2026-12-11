@@ -1388,6 +1388,27 @@ def _fast_model_base(model_id: Optional[str]) -> str:
     return normalize_fast_model_id(model_id)
 
 
+#: Model facts view ``speed_tiers`` words for the Priority / Codex Fast tier.
+_VIEW_FAST_TIERS = frozenset({"priority", "fast"})
+
+
+def _view_speed_tiers(model_id: Optional[str]) -> Optional[frozenset[str]]:
+    """``model_id``'s view-row ``speed_tiers`` (``config/model-meta.json``), else None. When a row lists
+    them they ARE the id's Fast contract: the built-in lists below are not consulted for it."""
+    try:
+        from hermes_cli.model_registry import registry_speed_tiers
+
+        return registry_speed_tiers(str(model_id or ""))
+    except Exception:
+        return None
+
+
+def _fast_tier_listed(model_id: Optional[str], builtin: bool) -> bool:
+    """The view row's Priority/Fast answer for ``model_id`` when it has ``speed_tiers``, else ``builtin``."""
+    tiers = _view_speed_tiers(model_id)
+    return builtin if tiers is None else bool(tiers & _VIEW_FAST_TIERS)
+
+
 def _resolve_ultrafast_capability(
     *, provider: str, api_mode: str, model: Optional[str], route: str
 ) -> FastModeCapability:
@@ -1485,7 +1506,7 @@ def resolve_fast_mode_capability(
         "codex_responses",
     }:
         models = openai_contract["models"]
-        supported = base in models
+        supported = _fast_tier_listed(model, base in models)
         return FastModeCapability(
             supported=supported,
             family="openai_priority",
@@ -1501,7 +1522,7 @@ def resolve_fast_mode_capability(
         and normalized_mode == "codex_responses"
     ):
         models = codex_contract["models"]
-        supported = base in models
+        supported = _fast_tier_listed(model, base in models)
         return FastModeCapability(
             supported=supported,
             family="codex_fast",
@@ -1664,6 +1685,9 @@ def model_supports_fast_mode(model_id: Optional[str]) -> bool:
     """Return whether Hermes should expose the /fast toggle for this model."""
     from agent.model_metadata import is_grok_46_family
 
+    tiers = _view_speed_tiers(model_id)
+    if tiers is not None:
+        return bool(tiers & (_VIEW_FAST_TIERS | {"ultrafast"}))
     return (
         _is_anthropic_fast_model(model_id)
         or _is_openai_fast_model(model_id)
@@ -1706,7 +1730,8 @@ def model_supports_ultrafast(model_id: Optional[str]) -> bool:
     from agent.model_metadata import strip_codex_context_variant_suffix
 
     base = _strip_vendor_prefix(strip_codex_context_variant_suffix(str(model_id or ""))).split(":")[0]
-    return base in _OPENAI_ULTRAFAST_MODELS
+    tiers = _view_speed_tiers(model_id)
+    return base in _OPENAI_ULTRAFAST_MODELS if tiers is None else "ultrafast" in tiers
 
 
 def resolve_fast_mode_overrides(
@@ -1732,6 +1757,8 @@ def resolve_fast_mode_overrides(
         return None
     if normalized_tier == "ultrafast":
         return {"service_tier": "ultrafast"} if model_supports_ultrafast(model_id) else None
+    if not _fast_tier_listed(model_id, True):  # a view row that lists only ``ultrafast``
+        return None
     return {"speed": "fast"} if _is_anthropic_fast_model(model_id) else {"service_tier": "priority"}
 
 

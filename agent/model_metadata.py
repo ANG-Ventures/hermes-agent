@@ -2120,11 +2120,25 @@ def _bare_codex_slug(model: Optional[str]) -> str:
     return (model or "").strip().lower().rsplit("/", 1)[-1]
 
 
+def _registry_codex_window(slug: str) -> Dict[str, int]:
+    """``{"advertised", "verified"}`` from the model facts view row's ``lane_context["codex-oauth"]``
+    (each optional); ``{}`` with no row or no readable view. Read before the Codex tables below."""
+    try:
+        from hermes_cli.model_registry import registry_lane_context
+
+        return registry_lane_context(slug, "codex-oauth")
+    except Exception:
+        return {}
+
+
 def is_codex_900k_base(model: Optional[str]) -> bool:
-    """Single source of truth for ``-900k`` eligibility (picker, resolution, /model validation, wire stripping)."""
+    """Single source of truth for ``-900k`` eligibility (picker, resolution, /model validation, wire stripping).
+    A view row with a ``codex-oauth`` ``verified`` window is eligible too."""
     slug = _bare_codex_slug(model)
     if not slug or slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX):
         return False
+    if "verified" in _registry_codex_window(slug):
+        return True
     # Dated snapshots of the routable tier bases (gpt-5.6-sol-2026-07-09, gpt-6-sol-2026-09-22) also qualify.
     return slug in _CODEX_900K_ELIGIBLE_BASES or any(
         slug.startswith(base + "-") and _CODEX_900K_SNAPSHOT_RE.match(slug[len(base) + 1:]) for base in _CODEX_900K_SNAPSHOT_BASES
@@ -2255,6 +2269,9 @@ def _verified_codex_ctx_for_slug(model_bare: str) -> Optional[int]:
             base = slug
         else:
             return None
+    row_verified = _registry_codex_window(base).get("verified")
+    if row_verified is not None:
+        return row_verified
     exact = _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT.get(base)
     if exact is not None:
         return exact
@@ -2395,7 +2412,8 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         ``advertised``), never above the catalog's own ``max_context_window`` when it publishes one (#105443)."""
         bumped = _verified_codex_ctx_for_slug(model_bare)
         stale = _CODEX_OAUTH_STALE_ADVERTISED_EXACT.get(lookup_bare.lower(), _CODEX_OAUTH_STALE_ADVERTISED_CTX)
-        if bumped is not None and ctx in (_CODEX_OAUTH_STALE_ADVERTISED_CTX, stale):
+        row_advertised = row_window.get("advertised")  # the view row's advertised window is stale the same way
+        if bumped is not None and ctx in (_CODEX_OAUTH_STALE_ADVERTISED_CTX, stale, row_advertised):
             bumped = min(bumped, catalog_max) if catalog_max else bumped
             logger.debug("Codex OAuth context for %s: advertised %d raised to live-verified %d", model_bare, ctx, bumped)
             return bumped, source
@@ -2406,6 +2424,7 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
     # main-agent path normalizes it away before reaching here, but display/auxiliary callers pass it through
     # (#92797 review).
     lookup_bare = _bare_codex_slug(strip_codex_context_variant_suffix(model_bare))
+    row_window = _registry_codex_window(lookup_bare)
     if access_token:
         live, fresh_probe = _fetch_codex_oauth_context_lengths_with_source(access_token, base_url=base_url)
         live_max = _codex_oauth_max_context_cache.get(_codex_oauth_token_fingerprint(access_token, base_url), {})
@@ -2413,6 +2432,9 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         slug = lookup_bare if lookup_bare in live else next((s for s in live if s.lower() == lookup_bare.lower()), None)
         if slug is not None:
             return _apply_verified_bump(live[slug], "live" if fresh_probe else "memory", live_max.get(slug))
+    # The view row's advertised window is read before the static table.
+    if "advertised" in row_window:
+        return _apply_verified_bump(row_window["advertised"], "fallback")
     hit = _longest_key_match(_CODEX_OAUTH_CONTEXT_FALLBACK, lookup_bare.lower())
     return _apply_verified_bump(hit[1], "fallback") if hit else (None, "")
 

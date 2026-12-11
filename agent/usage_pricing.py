@@ -3216,11 +3216,14 @@ def _effective_pricing_entry(
 def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     """Slot aliases P7 (t_efde9d1a): the registry row's price (config/model-meta.json), read
     before the built-in snapshot tables; None (no view, no row, no input+output) falls back."""
-    from hermes_cli.model_registry import registry_pricing
+    from hermes_cli.model_registry import registry_pricing, registry_pricing_tier
 
     rates = registry_pricing(route.model)
     if rates is None:
         return None
+    # ``pricing.tiers``: the row's above-threshold rates (one tier; see registry_pricing_tier).
+    tier = registry_pricing_tier(route.model)
+    above = tier[1] if tier else {}
     return PricingEntry(
         input_cost_per_million=Decimal(rates["input"]),
         output_cost_per_million=Decimal(rates["output"]),
@@ -3228,6 +3231,11 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
         cache_write_cost_per_million=Decimal(rates["cache_write"]) if "cache_write" in rates else None,
         source="official_docs_snapshot",
         pricing_version="model-registry",
+        tier_threshold_tokens=tier[0] if tier else None,
+        input_cost_per_million_above=Decimal(above["input"]) if "input" in above else None,
+        output_cost_per_million_above=Decimal(above["output"]) if "output" in above else None,
+        cache_read_cost_per_million_above=Decimal(above["cache_read"]) if "cache_read" in above else None,
+        cache_write_cost_per_million_above=Decimal(above["cache_write"]) if "cache_write" in above else None,
     )
 
 
