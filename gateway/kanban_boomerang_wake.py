@@ -1819,7 +1819,8 @@ def owner_comment_card_read_enabled() -> bool:
     return os.environ.get("BOOMERANG_OWNER_COMMENT_CARD_READ") != "0"
 
 
-def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool = False) -> Optional[str]:
+def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool = False,
+                         no_fork: bool = False) -> Optional[str]:
     """Re-read the summarized handback, owner comments and PRs, never the child snapshot.
 
     Keep the original event cursor across retries/restarts: a deadman event's timestamp
@@ -1832,6 +1833,9 @@ def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool
 
     ``surfaced`` (t_2db728c5): the child's verdict is ``surface``; the merged-PR rule then refuses nothing while the
     card is in review or blocked on a human.
+
+    ``no_fork`` (t_fbf0002d): the fork was refused, so the ORIGINAL wake is the only delivery. For a ``completed``
+    row the merged-PR rule refuses nothing: a completion names the PR it shipped, which has normally merged.
     """
     if os.environ.get("BOOMERANG_STALE_GUARD") == "0":
         return None
@@ -1912,6 +1916,9 @@ def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool
                 and str(_field(task, "status") or "") in MERGED_OPEN_STATUSES
                 and kb.is_human_reviewer(str(_field(task, "assignee") or ""))):
             refs = []
+        # t_fbf0002d: a refused fork's original `completed` wake (13 of 24 dropped in 7 days as "summarized PR merged").
+        if no_fork and row == "completed":
+            refs = []
     finally:
         conn.close()
     health_fn = _health_fn()
@@ -1934,9 +1941,10 @@ def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool
     return None
 
 
-def _stale_refusal(entry: dict, stage: str, *, fork_died: bool = False, surfaced: bool = False) -> Optional[str]:
+def _stale_refusal(entry: dict, stage: str, *, fork_died: bool = False, surfaced: bool = False,
+                   no_fork: bool = False) -> Optional[str]:
     try:
-        reason = stale_surface_reason(entry, fork_died=fork_died, surfaced=surfaced)
+        reason = stale_surface_reason(entry, fork_died=fork_died, surfaced=surfaced, no_fork=no_fork)
     except Exception as exc:
         # An unavailable read is not evidence that a card is stale. Keep the existing
         # visible failure path, rather than silently losing an actionable wake.
@@ -2318,7 +2326,8 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                     guard_entry[field] = claim.get(field)
             # t_525de3f0: a dead fork's ORIGINAL wake skips the owner-comment rule only.
             why = await asyncio.to_thread(_stale_refusal, guard_entry, "deliver_one",
-                                          fork_died=bool(row.get("fork_died")), surfaced=bool(row.get("merged_open")))
+                                          fork_died=bool(row.get("fork_died")), surfaced=bool(row.get("merged_open")),
+                                          no_fork=bool(row.get("no_fork")))
             if why:
                 if why == _OWNER_COMMENT_NEWER:
                     # t_53549b28 R4: the read goes to the card (no chat turn) before its row is dropped.
@@ -2879,6 +2888,8 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
                             turn_text=text if text is not None else str(entry.get("wake_text") or ""))
     if (fork_died and no_text) or refused:
         handback[1]["fork_died"] = True
+    if no_fork:
+        handback[1]["no_fork"] = True   # t_fbf0002d: the delivery guard spares a `completed` row's merged PR
     status = await asyncio.to_thread(_card_status, entry) if superseded else ""
     # Quiet only when the re-delivered wake has somewhere to land. With no live home the turn part
     # retries silently forever, so the origin chat keeps ONE plain line (Prism c-4e2273b5aa3cb68a).
