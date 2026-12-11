@@ -529,21 +529,27 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
     return t("gateway.queue.help")
 
 
-def refuse_command_prompt(text: str) -> Optional[str]:
-    """A queued slash command is discarded at dequeue (run_turn safety net); refuse it up front."""
-    stripped = (text or "").strip()
-    if not stripped.startswith("/"):
+def command_word(text: str) -> Optional[str]:
+    """The gateway command *text* names, or None. The one queue-side check: the command word is
+    normalised as the idle dispatch does (``MessageEvent.get_command``: leading whitespace, case,
+    an ``@botname`` suffix), then resolved by name or alias, so "/new@Bot" is "new" here too."""
+    parts = (text or "").split(None, 1)
+    if not parts or not parts[0].startswith("/"):
         return None
-    word = stripped.split(None, 1)[0][1:].lower()
+    word = parts[0][1:].lower().split("@", 1)[0]
     if not word:
         return None
     try:
         from hermes_cli.commands import resolve_command
-        if resolve_command(word):
-            return t("gateway.queue.refused_command", command=word)
+        return word if resolve_command(word) else None
     except Exception:
         return None
-    return None
+
+
+def refuse_command_prompt(text: str) -> Optional[str]:
+    """A queued slash command is discarded at dequeue (run_turn safety net); refuse it up front."""
+    word = command_word(text)
+    return t("gateway.queue.refused_command", command=word) if word else None
 
 
 def cap_reply(runner: Any, key: str, adapter: Any) -> Optional[str]:

@@ -300,6 +300,35 @@ def test_refuse_command_prompt():
     assert qm.refuse_command_prompt("model opus") is None
 
 
+# t_bbc96808: the queue-side check reads the command word as the idle dispatch does
+# (MessageEvent.get_command), so "/new@Bot" is the command /new here as it is there.
+def test_refuse_command_prompt_reads_botname_suffix_as_the_idle_dispatch_does():
+    assert qm.refuse_command_prompt("/new@Bot") == qm.refuse_command_prompt("/new") is not None
+    assert qm.refuse_command_prompt("  /Model@Bot opus") == qm.refuse_command_prompt("/model opus")
+    for text in ("/Users/x/file", "/notacommand@Bot hello", "plain text", "hi /new@Bot", ""):
+        assert qm.refuse_command_prompt(text) is None, text
+    for text in ("/new@Bot", "/NEW@Bot x", "/reset@Bot", "/new"):
+        assert qm.command_word(text) == MessageEvent(text=text).get_command(), text
+
+
+@pytest.mark.asyncio
+async def test_busy_queue_add_refuses_a_command_with_a_botname(rig):
+    runner, adapter = rig
+    runner._BUSY_QUEUE_MAX_PENDING = 50
+    _seed(runner, adapter, "a")
+    plain = await runner._busy_queue_command(_cmd("/queue /new"), KEY, _source())
+    suffixed = await runner._busy_queue_command(_cmd("/queue /new@Bot"), KEY, _source())
+    assert suffixed == plain and "/new is a command" in plain
+    assert _active(runner, adapter) == ["a"]
+
+
+def test_edit_refuses_a_command_with_a_botname(rig):
+    runner, adapter = rig
+    _seed(runner, adapter, "a")
+    reply = qm.apply_management(runner, qm.QueueOp("edit", index=1, text="/new@Bot"), KEY, adapter)
+    assert "/new is a command" in reply and _active(runner, adapter) == ["a"]
+
+
 def test_media_only_queue_still_enqueues():
     ev = _cmd("/queue", media_urls=["/tmp/p.jpg"], media_types=["image/jpeg"], message_type=MessageType.PHOTO)
     assert qm.classify(ev).kind == "add"
