@@ -89,6 +89,25 @@ def test_short_value_not_registered(fleet):
     assert "qwertyu" not in out
 
 
+def test_page_secret_prose_tokens_not_masked(fleet):
+    # Ace 2026-12-11: a page-secret with no digits (a name, a price label, button text) must not
+    # explode into per-word masks for the rest of the session. Whole-value masking still applies.
+    _record(fleet, "page.json", "Alex Gierczyk")
+    _serve(fleet, "page.json", cls="page-secret")
+    out = redact_sensitive_text("surname Gierczyk appears")
+    assert "Gierczyk" in out  # the surname alone is never a mask needle
+    out2 = redact_sensitive_text("Alex Gierczyk")
+    assert "Alex Gierczyk" not in out2  # the whole value is still masked when it reappears verbatim
+
+
+def test_page_secret_digit_value_still_tokenized(fleet):
+    # Backup codes and other digit-bearing page secrets keep per-token masking.
+    _record(fleet, "code.json", "AB12CD EF34GH")
+    _serve(fleet, "code.json", cls="page-secret")
+    out = redact_sensitive_text("code AB12CD here")
+    assert "AB12CD" not in out
+
+
 def test_list_gains_a_line_mid_session(fleet):
     _record(fleet, "one.json", "FirstSecret-1")
     _serve(fleet, "one.json")
