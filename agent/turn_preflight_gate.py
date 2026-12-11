@@ -79,10 +79,9 @@ def run_preflight_gate(
     _basis = getattr(agent, "_last_preflight_basis", None)
     _rough_now = getattr(agent, "_request_pressure_rough", None)
     if (
-        _last_preflight_pressure is not None
-        and isinstance(_basis, tuple) and len(_basis) == 2
+        _basis is not None
         and not (_basis[0] and getattr(agent, "_request_pressure_anchored", False))
-        and isinstance(_basis[1], int) and isinstance(_rough_now, int)
+        and _rough_now is not None
     ):
         _progress_before, _progress_after = _basis[1], _rough_now
     if (

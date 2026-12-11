@@ -908,9 +908,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # _assemble_context also serves tests and recovery paths directly, so
         # keep anchoring opt-in rather than changing its public behavior.
         self._pending_context_anchor_messages: Optional[List[Dict[str, Any]]] = None
-        # (session id, message) of the newest real user message an anchor scan saw.
-        # Later compactions of the same turn re-carry it (t_4fe02f89).
-        self._last_objective_source: Optional[tuple[str, Dict[str, Any]]] = None
+        # The objective scaffold text this engine last built from a real user message.
+        # A later compaction that meets that same scaffold re-carries it (t_4fe02f89).
+        self._last_objective_part: Optional[str] = None
         self._current_compress_store_ids_by_message_id: dict[int, int] = {}
         self._current_compress_placeholder_identity_counts: dict[tuple[str, str, str, str], int] = {}
         self._last_active_replay_source_identities: list[tuple[Any, ...]] = []
@@ -7628,12 +7628,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """
         selected_tail_messages = [msg for msg in selected_tail if isinstance(msg, dict)]
         # t_4fe02f89: in a long tool turn the request lives only in the scaffold this
-        # method built on an earlier compaction. Re-carry the REAL message it came from
-        # (remembered below), never the scaffold or a summary row.
-        remembered = getattr(self, "_last_objective_source", None)
-        remembered_message = (
-            remembered[1] if remembered and remembered[0] == self._session_id else None
-        )
+        # method built on an earlier compaction. Re-carry the text built then (kept
+        # below), never a rebuild (inline payloads re-externalise under a new name),
+        # never the replayed scaffold body, and never a summary row.
+        remembered_part = self._last_objective_part
         for message in reversed(messages):
             if not isinstance(message, dict):
                 continue
@@ -7658,24 +7656,25 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             # hole — re-anchoring replayed the carried block's untrusted
             # `active_memory` body back into the active context.
             if self._preserved_objective_context_content(message):
-                # Re-carry only when this scaffold is the one built from the
-                # remembered real message; anything else stays a stop.
-                if remembered_message is not None:
-                    part = self._build_preserved_objective_summary_part(remembered_message)
-                    if content_text.lstrip().startswith(part):
-                        return part
+                # Re-carry only the scaffold this engine built itself; any other
+                # scaffold stays a stop. The returned text is already in this context,
+                # so a session rotation at compaction needs no separate check.
+                if remembered_part is not None and content_text.lstrip().startswith(remembered_part):
+                    return remembered_part
                 return None
             if message.get("role") != "user":
                 continue
             if self._is_preserved_todo_context_message(message):
                 continue
-            # A summary row (role=user when it leads the context) is not a request.
-            if self._is_summary_node_replay_message(message):
+            # A summary row (role=user when it leads the context) is not a request:
+            # the structural marker, or a row made only of summary blocks of any depth.
+            if message.get("_lcm_summary") or self._looks_like_active_summary_blob(content_text):
                 continue
-            self._last_objective_source = (self._session_id, dict(message))
             if any(message == selected for selected in selected_tail_messages):
+                self._last_objective_part = None
                 return None
-            return self._build_preserved_objective_summary_part(message)
+            self._last_objective_part = self._build_preserved_objective_summary_part(message)
+            return self._last_objective_part
         return None
 
     @staticmethod

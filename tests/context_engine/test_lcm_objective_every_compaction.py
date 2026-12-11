@@ -118,3 +118,74 @@ def test_a_new_user_turn_replaces_the_objective(tmp_path: Path) -> None:
     assert eng._last_compression_status == "compacted"
     assert _objectives(out2) == [second]
     assert count_messages_tokens(out2) < count_messages_tokens(out)
+
+
+# --- Operator round 2 (Prism f25681bc7d4f, d70eccd0612a, 9dc708faefbe) ---------------------------
+
+_B64 = "iVBORw0KGgo" + ("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123456789" * 400)
+PAYLOAD_REQUEST = f"READMORE with screenshot: data:image/png;base64,{_B64} then read the files."
+PART_REQUEST = [
+    {"type": "text", "text": "READMORE with image part: read the next batch."},
+    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_B64}"}},
+]
+
+
+def _run(tmp_path: Path, request, *, compactions: int = 4, rotate: bool = False) -> list[list[dict]]:
+    eng = _engine(tmp_path)
+    sid = "objective_payload"
+    eng.on_session_start(sid)
+    msgs = [{"role": "system", "content": "system prompt"}, {"role": "user", "content": request}]
+    n = 0
+    outs = []
+    while len(outs) < compactions:
+        for _ in range(6):
+            msgs.extend(_round(n, 40_000))
+            n += 1
+        out = eng.compress(msgs)
+        if eng._last_compression_status != "compacted":
+            continue
+        outs.append(out)
+        msgs = [dict(m) for m in out]
+        for m in msgs:
+            m.pop("_src_idx", None)
+        if rotate:
+            # A compaction that mints a child session (non-in-place mode) rebinds the engine.
+            child = f"{sid}_c{len(outs)}"
+            eng.on_session_start(child, boundary_reason="compression", old_session_id=sid)
+            sid = child
+    return outs
+
+
+def _assert_carried(outs: list[list[dict]], marker: str) -> None:
+    for i, out in enumerate(outs):
+        objectives = _objectives(out)
+        assert len(objectives) == 1 and marker in objectives[0], (
+            f"compaction {i + 1}: request missing (objectives={[o[:80] for o in objectives]})"
+        )
+
+
+def test_request_with_inline_payload_is_carried_on_every_compaction(tmp_path: Path) -> None:
+    outs = _run(tmp_path, PAYLOAD_REQUEST)
+    _assert_carried(outs, "READMORE with screenshot")
+    # The payload is externalised once, not re-written on every compaction.
+    assert all(_B64 not in o for out in outs for o in _objectives(out))
+    assert len({o for out in outs for o in _objectives(out)}) == 1
+
+
+def test_request_with_image_part_is_carried_on_every_compaction(tmp_path: Path) -> None:
+    _assert_carried(_run(tmp_path, PART_REQUEST), "READMORE with image part")
+
+
+def test_request_survives_a_session_rotation_at_compaction(tmp_path: Path) -> None:
+    _assert_carried(_run(tmp_path, REQUEST, rotate=True), REQUEST)
+
+
+def test_summary_rows_of_any_depth_are_not_requests_and_lookalike_user_text_is(tmp_path: Path) -> None:
+    eng = _engine(tmp_path)
+    eng.on_session_start("objective_summary_rows")
+    for depth, label in ((0, "Recent"), (1, "Session Arc"), (2, "Durable"), (3, "Depth-3")):
+        row = {"role": "user", "content": f"[{label} Summary (d{depth}, node 7)]\nstuff\n[Expand for details: lcm_expand 7]"}
+        assert eng._latest_user_context_anchor([row], []) is None, label
+    for text in ("[Recent Summary of my week] please read it", "[Depth-3 Summary] notes from the meeting"):
+        part = eng._latest_user_context_anchor([{"role": "user", "content": text}], [])
+        assert part is not None and text in part, text
