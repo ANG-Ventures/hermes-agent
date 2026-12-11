@@ -674,7 +674,7 @@ class GatewayInboundMixin:
                 # (a photo whose download failed), where main's slot holds the next item. Queue behind
                 # it instead, which refuses a leftover head as a merge target (read 3 P2-1).
                 _depth, _cap = self._queue_budget(_quick_key, adapter, event)
-                if _depth < _cap or getattr(event, "internal", False):
+                if _depth < _cap or getattr(event, "internal", False) or _command_head:
                     self._queue_or_replace_pending_event(_quick_key, event)
                     return
                 # At the queue cap a new slot is refused, where main merges into or replaces its head

@@ -831,6 +831,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from gateway.config import Platform, PlatformConfig
 from gateway import inbound_record
 from gateway import inbox_log
+from gateway.queue_mgmt import is_command_item
 from gateway.platforms.helpers import fence_state_after
 from gateway.platforms.base_exec_approval import (
     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
@@ -4915,8 +4916,8 @@ class BasePlatformAdapter(ABC):
             if getattr(source, "chat_type", None) in {"dm", "private"} and getattr(source, "chat_id", None):
                 return (platform, "dm", str(source.chat_id))
             return None
-        existing_sender = _identity(existing)
-        return existing_sender is not None and existing_sender == _identity(event)
+        existing_sender = _identity(existing)   # a command item is never a merge target (t_a8df7897)
+        return existing_sender is not None and existing_sender == _identity(event) and not is_command_item(existing)
 
     def _text_debounce_delay(self, session_key: str) -> float:
         """Return bounded busy-text debounce delay for ``session_key``."""
@@ -5000,16 +5001,22 @@ class BasePlatformAdapter(ABC):
     def _command_item_queued(self, session_key: str, event: MessageEvent) -> bool:
         """A command item waits in the runner's queue (t_a8df7897): it is never a merge target and
         nothing merges past it, so *event* takes its own FIFO place behind it, below the queue cap
-        *event* draws on (F159 L3). At the cap: main's path."""
+        *event* draws on (F159 L3). At the cap: main's path, never a merge into a command head."""
         runner = getattr(self, "gateway_runner", None)
         if runner is None or not hasattr(runner, "_enqueue_fifo"):
             return False
-        from gateway.queue_mgmt import is_command_item
         queued = [self._pending_messages.get(session_key), *(runner._overflow_queue(session_key) or ())]
         if not any(is_command_item(e) for e in queued):
             return False
         depth, cap = runner._queue_budget(session_key, self, event)
         return depth < cap
+
+    def _command_head_at_cap(self, session_key: str, event: MessageEvent) -> bool:
+        """At the cap a command head is no merge target either: the runner's cap path takes *event*."""
+        if not is_command_item(self._pending_messages.get(session_key)):
+            return False
+        self.gateway_runner._queue_or_replace_pending_event(session_key, event)
+        return True
 
     def _discard_text_debounce(self, session_key: str) -> None:
         """Cancel and drop pending text debounce state for control commands."""
@@ -5282,6 +5289,8 @@ class BasePlatformAdapter(ABC):
             _head = self._pending_messages.get(session_key)
             if self._command_item_queued(session_key, event):
                 self.gateway_runner._enqueue_fifo(session_key, event, self)
+            elif self._command_head_at_cap(session_key, event):
+                return
             else:
                 merge_pending_message_event(self._pending_messages, session_key, event)
             event._gateway_accepted = True
@@ -5298,6 +5307,8 @@ class BasePlatformAdapter(ABC):
             _head = self._pending_messages.get(session_key)
             if self._command_item_queued(session_key, event):
                 self.gateway_runner._enqueue_fifo(session_key, event, self)
+            elif self._command_head_at_cap(session_key, event):
+                return
             else:
                 merge_pending_message_event(self._pending_messages, session_key, event,
                                             merge_text=event.message_type == MessageType.TEXT)

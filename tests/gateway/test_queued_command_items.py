@@ -754,18 +754,38 @@ async def test_behind_a_command_item_below_the_cap_a_fifo_place_at_the_cap_mains
             mp.undo()
 
 
-def test_at_the_cap_a_follow_up_behind_a_command_head_is_merged_as_on_main_not_dropped(monkeypatch, tmp_path):
-    # Prism da5e1333bc56: at the cap the run_inbound arm takes main's merge into the head; it never
-    # hands the event to the capped FIFO, which drops it.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arm", ["debounce_flush", "photo", "default", "merge_for_source"])
+async def test_at_the_cap_a_command_head_is_never_a_merge_target(monkeypatch, tmp_path, arm):
+    # Prism da5e1333bc56 / 06a60c8d2a42 / 2c28463a09bf: a full queue with a command item at the head; a
+    # follow-up arrives. The command later runs with its own arguments; the follow-up is not folded in.
+    # It gets main's handling for a head it cannot merge into: debounced text stays buffered and runs
+    # after the command; the other three arms take the runner's cap path (refused, logged, no reply).
     rig = _Rig(monkeypatch, tmp_path)
+    rig.adapter.gateway_runner = rig.runner
     rig.runner._BUSY_QUEUE_MAX_PENDING = 1
+    await rig.start_first_turn()
     rig.runner._enqueue_fifo(KEY, _msg("/model fable"), rig.adapter)
     photo = MessageEvent(text="look", message_type=MessageType.PHOTO, source=_source(), message_id="p1",
                          media_urls=["/tmp/p.jpg"], media_types=["image/jpeg"])
-    rig.runner._hm_merge_pending_for_source(_source(), KEY, photo)
+    if arm == "debounce_flush":
+        rig.adapter._busy_text_debounce_seconds = 60.0
+        await rig.adapter._queue_text_debounce(KEY, _msg("look"))
+        assert await rig.adapter._flush_text_debounce_now(KEY) is False
+    elif arm == "photo":
+        await rig.adapter.handle_message(photo)
+    elif arm == "default":
+        await rig.adapter.handle_message(_msg("look"))
+    else:
+        rig.runner._hm_merge_pending_for_source(_source(), KEY, photo)
     head = rig.adapter._pending_messages[KEY]
-    assert head.media_urls == ["/tmp/p.jpg"] and "look" in head.text
-    assert len(qm.active_items(rig.runner, KEY, rig.adapter)) == 1
+    assert (head.text, head.media_urls) == ("/model fable", [])
+    assert _active_texts(rig) == ["/model fable"]
+    rig.gate.set()
+    await rig.settle(expect=3 if arm == "debounce_flush" else 2)
+    await asyncio.sleep(0.2)
+    expected = ["first", ("model", "fable", False)] + (["look"] if arm == "debounce_flush" else [])
+    assert rig.timeline == expected, rig.timeline
 
 
 @pytest.mark.asyncio
