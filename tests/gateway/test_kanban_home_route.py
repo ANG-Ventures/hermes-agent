@@ -381,6 +381,42 @@ def test_rehome_stamps_session_and_subscribes_its_chat(tmp_path, monkeypatch, ca
     assert "Re-homed" in capsys.readouterr().out
 
 
+def _rehome_modes(tmp_path, monkeypatch, start_mode):
+    """Card homed in #apollo with one ``start_mode`` sub; rehome to #kanban-cc
+    and back. Returns the (chat, mode) rows after each move (t_0060c051)."""
+    from hermes_cli import kanban as kc
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "rhm.db"))
+    # card_home_chat reads state.db; resolve the stamped session from SESSIONS.
+    def home_chat(conn, task_id, profile=None):
+        sid = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
+        o = json.loads(SESSIONS[sid]["origin_json"])
+        return o["platform"], o["chat_id"]
+
+    monkeypatch.setattr(kbn, "card_home_chat", home_chat)
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="moved", assignee="w", session_id=S_APOLLO)
+        kbn.add_notify_sub(conn, task_id=tid, platform="discord", chat_id=APOLLO,
+                           chat_type="group", delivery_mode=start_mode)
+    seen = []
+    for sid in (S_CC, S_APOLLO):
+        assert kc._cmd_rehome(argparse.Namespace(task_id=tid, session=sid)) == 0
+        with kb.connect_closing() as conn:
+            seen.append([(s["chat_id"], s["delivery_mode"]) for s in kbn.list_notify_subs(conn, tid)])
+    return seen
+
+
+def test_rehome_keeps_notify_wake_both_directions(tmp_path, monkeypatch):
+    assert _rehome_modes(tmp_path, monkeypatch, "notify+wake") == [
+        [(KANBAN_CC, "notify+wake")], [(APOLLO, "notify+wake")]]
+
+
+def test_rehome_keeps_notify_as_notify(tmp_path, monkeypatch):
+    assert _rehome_modes(tmp_path, monkeypatch, "notify") == [
+        [(KANBAN_CC, "notify")], [(APOLLO, "notify")]]
+
+
 def test_rehome_refuses_a_session_without_a_chat(tmp_path, monkeypatch, capsys):
     from hermes_cli import kanban as kc
 
