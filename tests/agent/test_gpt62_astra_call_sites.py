@@ -92,6 +92,34 @@ def test_official_api_sanitizer_negatives():
     assert kwargs == {"reasoning": {"effort": "high"}, "temperature": 0.5}
 
 
+# agent/transports/codex.py build_kwargs: the sanitizer follows the model the request is SENT to, so a
+# request_overrides model swap carries the wire model's contract, not the configured model's.
+@pytest.mark.parametrize("configured", ["gpt-6.2-astra", "gpt-6.3-astra"])
+def test_sanitizer_skips_non_astra_wire_model(configured):
+    from agent.transports import get_transport
+
+    kw = get_transport("codex_responses").build_kwargs(
+        model=configured, messages=[{"role": "user", "content": "Hi"}], tools=[], base_url=OPENAI_URL,
+        request_overrides={"model": "gpt-5.6-sol", "reasoning": {"effort": "none"}, "temperature": 0.3},
+    )
+    assert kw["model"] == "gpt-5.6-sol"
+    assert kw["reasoning"] == {"effort": "none"}
+    assert kw["temperature"] == 0.3
+
+
+@pytest.mark.parametrize("wire", ["gpt-6.2-astra", "gpt-6.3-astra"])
+def test_sanitizer_applies_to_astra_wire_model(wire):
+    from agent.transports import get_transport
+
+    kw = get_transport("codex_responses").build_kwargs(
+        model="gpt-5.6-sol", messages=[{"role": "user", "content": "Hi"}], tools=[], base_url=OPENAI_URL,
+        request_overrides={"model": wire, "reasoning": {"effort": "none"}, "temperature": 0.3},
+    )
+    assert kw["model"] == wire
+    assert kw["reasoning"] == {"effort": "low"}
+    assert "temperature" not in kw
+
+
 # agent/transports/codex.py:390: deliberately NOT applied to gpt-6.2-astra. The branch downgrades an
 # Astra on an undeclared relay to the legacy none..xhigh ladder; both origins 400 ``none`` for
 # gpt-6.2-astra, so it keeps its own low..max ladder there (same as gpt-6.2-sol).

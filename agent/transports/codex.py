@@ -815,7 +815,8 @@ class ResponsesApiTransport(ProviderTransport):
                     "(use request_overrides={'extra_body': ...} for wire-only fields)."
                 )
 
-        _sanitize_astra_request_kwargs(kwargs, model, params.get("base_url"))
+        # The contract of the model that RECEIVES the request: an override may swap it in either direction.
+        _sanitize_astra_request_kwargs(kwargs, wire_model, params.get("base_url"))
 
         _bound_prompt_cache_key_field(kwargs)
 

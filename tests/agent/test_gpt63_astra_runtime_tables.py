@@ -7,7 +7,9 @@ Measured facts the tables encode (2026-12-11):
 - models.dev: context 1,050,000; $8 / $40 / $0.40 / $10 per 1M, above 272K $16 / $60 / $0.80 / $20.
 """
 
+import base64
 import importlib
+import json
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -56,6 +58,29 @@ def _codex_ctx(model: str) -> int:
         )
 
 
+def _jwt(claims: dict) -> str:
+    """Unsigned token shaped like a ChatGPT OAuth JWT: the catalog probe guard only decodes the claims."""
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"e30.{body}.sig"
+
+
+def _codex_ctx_live(model: str) -> int:
+    """Context length on the Codex OAuth route read from an authenticated catalog response."""
+    fake = MagicMock()
+    fake.status_code = 200
+    fake.json.return_value = {"models": [{"slug": ID, "context_window": 272_000, "max_context_window": 872_000}]}
+    mm._codex_oauth_context_cache = {}
+    with patch("agent.model_metadata.model_metadata_http.get", return_value=fake) as get, \
+         patch("agent.model_metadata.get_cached_context_length", return_value=None), \
+         patch("agent.model_metadata.save_context_length"):
+        ctx = mm.get_model_context_length(
+            model=model, base_url=CODEX_URL, api_key=_jwt({"sub": "user-1", "exp": 4_102_444_800}),
+            provider="openai-codex",
+        )
+    assert get.called, "catalog probe never sent: the token was refused before the request"
+    return ctx
+
+
 @pytest.mark.parametrize("model", [ID, "cpa/gpt-6.3-astra", "gpt-6.3-astra-900k", "openai-codex/GPT-6.3-ASTRA-900K"])
 def test_is_astra_model(model):
     assert is_astra_model(model)
@@ -85,6 +110,19 @@ def test_bare_slug_resolves_to_verified_window_under_large(large):
 def test_900k_alias_resolves_to_verified_window(advertised):
     assert mm.is_codex_context_variant(f"openai-codex/{ID}-900k") is True
     assert _codex_ctx(f"{ID}-900k") == 900_000
+
+
+def test_live_catalog_caps_the_large_window(large):
+    """The catalog's own max_context_window (872,000) caps the verified 900,000 bump (#105443)."""
+    assert _codex_ctx_live(ID) == 872_000
+
+
+def test_live_catalog_caps_the_900k_alias(advertised):
+    assert _codex_ctx_live(f"{ID}-900k") == 872_000
+
+
+def test_live_catalog_keeps_advertised_window(advertised):
+    assert _codex_ctx_live(ID) == 272_000
 
 
 @pytest.mark.parametrize("slug", ["gpt-6.3-astra-pro", "gpt-6.3-astra-fast", "gpt-6.3", "gpt-6.3-sol"])
