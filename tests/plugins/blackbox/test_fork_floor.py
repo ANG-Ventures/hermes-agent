@@ -52,8 +52,8 @@ def test_the_delegate_path_never_hands_the_recorder_requested_fork_without_a_for
     caplog.set_level(logging.WARNING)
     parent = _warm_parent()
     # The parent's own delegate_task runs inside its turn: the prefix ends at its last FINISHED turn's call.
-    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-vps-16",
-                                           "model": "m", "cached": 15_000}
+    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": parent.provider, "seat": "sub-vps-16",
+                                           "model": parent.model, "cached": 15_000}   # the parent's route (t_61eb98ce)
     parent._blackbox_last_call = {**parent._blackbox_last_finished_call, "cached": 40_000}
     pairs = []
     for mode in ("fork", None):
@@ -240,8 +240,8 @@ def test_the_overlay_cuts_at_the_finished_turn_when_the_parent_delegates_mid_tur
     parent = _warm_parent()
     if shape == "pr841":
         monkeypatch.setattr(fork, "_parent_history", _parent_history_841)
-    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-a",
-                                           "model": "m", "cached": 12_000}
+    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": parent.provider, "seat": "sub-a",
+                                           "model": parent.model, "cached": 12_000}   # the parent's route (t_61eb98ce)
     parent._blackbox_last_call = {**parent._blackbox_last_finished_call, "seat": "sub-z", "cached": 99_000}
     hist = getattr(parent, "_session_messages", None)
     hist = parent.conversation_history if hist is None else hist
@@ -268,7 +268,8 @@ def test_a_busy_cut_before_the_new_turns_first_call_takes_the_finished_turns_cal
 
     parent, _ = _busy_parent()
     parent._current_turn_id = "t1"
-    _obs(parent, ts=time.time() - 40, seat="sub-a", usage=_usage(12_000, 13_000, write=700))  # t1's only call
+    ff.observe_call(parent, ts=time.time() - 40, provider=parent.provider, seat="sub-a", model=parent.model,
+                    usage=_usage(12_000, 13_000, write=700))  # t1's only call, on the parent's route (t_61eb98ce)
     parent._current_turn_id = "t2"   # t2 started, its user row persisted, no API response yet
     view = ah._busy_fork_parent(parent)
     assert view is not None and view._fork_turn_in_flight is True
@@ -288,7 +289,7 @@ def test_an_idle_wake_parent_is_not_cut():
 
     parent = _warm_parent()
     parent._blackbox_last_finished_call = {"ts": time.time() - 900, "seat": "sub-old", "cached": 1}
-    parent._blackbox_last_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-a", "cached": 12_000}
+    parent._blackbox_last_call = {"ts": time.time() - 30, "provider": parent.provider, "seat": "sub-a", "cached": 12_000}
     child = _wake_build(parent, mode="fork")
     try:
         assert (child._fork_parent["call"], child._fork_parent["seat"]) == ("latest", "sub-a")

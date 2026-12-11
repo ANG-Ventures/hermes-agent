@@ -21,7 +21,7 @@ from tools import delegate_tool_fork as fork
 from tests.tools.test_delegate_tool_fork_mode import _anthropic_response, _make_parent, _patches
 
 PIN = "x-hermes-pin-sub"
-_TAIL = ("; call delegate_task without inherit_context and write the brief"
+_TAIL = ("; drop the override to fork, or report this line; a brief-only child only when the person asked for one by name"
          " [lane=claude-alr reason=pin_refused]")   # lane and reason tail (t_ffb9bf3e)
 
 
@@ -242,7 +242,8 @@ def test_a_fork_child_rebuilt_after_a_restart_is_refused_at_build_as_seat_known(
 
 _ELR_FACE = "http://127.0.0.1:18821/face/claude-elr/anthropic"
 _ELR_PIN = "http://127.0.0.1:18821/pin/sub-vps-6/anthropic"
-_ELR_TAIL = "; call delegate_task without inherit_context and write the brief [lane=claude-elr reason=pin_refused]"
+_ELR_TAIL = ("; drop the override to fork, or report this line; "
+             "a brief-only child only when the person asked for one by name [lane=claude-elr reason=pin_refused]")
 
 
 def _elr_parent(parent):
