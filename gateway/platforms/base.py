@@ -5103,7 +5103,7 @@ class BasePlatformAdapter(ABC):
 
     def _take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
         """Pop one mid-turn /model, /reasoning, /fast the runner kept for the next idle moment; none
-        while the runner drains for a restart (the shutdown spool owns it, after the queued items)."""
+        while the runner drains for a restart (a pending setting is dropped at shutdown, never replayed)."""
         runner = self.gateway_runner
         if getattr(runner, "_draining", False) is not False or not hasattr(runner, "take_deferred_setting"):
             return None

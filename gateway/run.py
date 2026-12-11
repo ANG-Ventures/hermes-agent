@@ -6877,7 +6877,6 @@ class GatewayRunner(
         source: Any = None,
         *,
         reason: Optional[str] = None,
-        now: Optional[float] = None,
     ) -> bool:
         """Spool a follow-up the draining gateway cannot run; next boot replays it.
 
@@ -6954,7 +6953,6 @@ class GatewayRunner(
                     src_dict,
                     reason=reason or self._status_action_label(),
                     event=fields,
-                    now=now,  # None: the write time
                     # Adapter-granted admission (is_bot / role_authorized /
                     # relay) that SessionSource.to_dict never serialises;
                     # MAC-bound so a forged record cannot assert it (t_43e058b7).
@@ -9673,15 +9671,6 @@ class GatewayRunner(
                     seen.add(id(event))
                     if await self._preserve_followup_across_restart(key, event, None):
                         spooled += 1
-        # Kept mid-turn settings replay after every item spooled above (boot replays by timestamp).
-        _after = time.time() + 1.0
-        for key in list(self.__dict__.get("_sessions") or {}):
-            pending = s.conversation.deferred_settings if (s := self._peek_session_state(key)) else []
-            for deferred in list(pending):   # typed order
-                _after += 0.001   # removed only once durably spooled, as the slot loop above
-                if await self._preserve_followup_across_restart(key, deferred, None, now=_after):
-                    spooled += 1
-                    pending[:] = [e for e in pending if e is not deferred]
         spooled += await self._spool_held_queues_for_restart(seen)
         return spooled
 

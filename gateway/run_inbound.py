@@ -174,7 +174,8 @@ class GatewayInboundMixin:
             if _action == "rewrite":
                 _new_text = _result.get("text")
                 if isinstance(_new_text, str):
-                    event = dataclasses.replace(event, text=_new_text)
+                    event = dataclasses.replace(_was := event, text=_new_text)
+                    event._deferred_released = getattr(_was, "_deferred_released", False)  # a taken setting stays taken
                 break
             if _action == "allow":
                 break

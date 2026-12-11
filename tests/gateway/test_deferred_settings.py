@@ -484,33 +484,6 @@ async def test_t8_a_native_slash_events_reply_at_application_is_a_plain_send(mon
     assert "switched fable" in rig.adapter.sent
 
 
-# --------------------------------------------------------------------------------------------- T9
-
-
-@pytest.mark.asyncio
-async def test_t9_restart_spools_it_after_the_queued_items(monkeypatch, tmp_path):
-    rig = _Rig(monkeypatch, tmp_path)
-    runner = rig.runner
-    runner._session_state(KEY).conversation.queued_events.extend([_msg("a"), _msg("b")])
-    _pending(rig).extend([_msg("/model fable"), _msg("/fast on")])
-    written = []
-
-    def spool(session_key, text, source, *, now=None, **kw):   # the real wrapper calls this
-        written.append((text, time.time() if now is None else float(now)))
-        return tmp_path / f"{len(written)}.json"
-
-    from gateway.fork_ext import restart_followups
-    monkeypatch.setattr(restart_followups, "spool_followup", spool)
-    monkeypatch.setattr(time, "time", lambda: 1_800_000_000.0)   # every write in the same microsecond
-    runner._spool_one_adapter_pending = AsyncMock(return_value=0)
-    runner._spool_held_queues_for_restart = AsyncMock(return_value=0)
-    assert await runner._spool_adapter_pending_for_restart() == 4
-    assert [text for text, _ts in written] == ["a", "b", "/model fable", "/fast on"]
-    stamps = [int(ts * 1e6) for _text, ts in written]   # the spool file name's sort key
-    assert stamps[2] > max(stamps[:2]) and stamps[3] > stamps[2]
-    assert _pending(rig) == []
-
-
 # -------------------------------------------------------------------------------------------- T10
 
 
@@ -599,40 +572,92 @@ async def test_f165_a5_stop_with_a_late_message_one_task_and_the_setting_runs_on
     assert _pending(rig) == []
 
 
-@pytest.mark.asyncio
-async def test_prism_afaef50016a5_a_failing_spool_leaves_the_setting(monkeypatch, tmp_path):
-    rig = _Rig(monkeypatch, tmp_path)
-    _pending(rig).append(kept := _msg("/model fable"))
-    rig.runner._preserve_followup_across_restart = AsyncMock(return_value=False)
-    rig.runner._spool_one_adapter_pending = AsyncMock(return_value=0)
-    rig.runner._spool_held_queues_for_restart = AsyncMock(return_value=0)
-    assert await rig.runner._spool_adapter_pending_for_restart() == 0
-    assert _pending(rig) == [kept] and _pending(rig)[0] is kept
+class _AfterSweep(Exception):
+    pass
+
+
+class _StopAtClear(dict):
+    def clear(self):   # the line after the shutdown sweep: stop the teardown there
+        raise _AfterSweep
 
 
 @pytest.mark.asyncio
-async def test_prism_e9a4c9b41e1e_draining_the_turn_end_starts_nothing_and_the_spool_owns_it(
-        monkeypatch, tmp_path):
+async def test_prism_e9a4c9b41e1e_draining_nothing_starts_nothing_is_spooled_and_the_drop_is_logged(
+        monkeypatch, tmp_path, caplog):
+    # A restart drain began during the turn: the turn's end starts nothing, the restart spool never
+    # writes the setting (a pending setting is dropped, not replayed), and shutdown logs key + count.
     rig = _Rig(monkeypatch, tmp_path)
     await rig.start_first_turn()
     assert await rig.busy("/model fable") == _ack("model")
-    rig.runner._draining = True                # a restart drain began during the turn
+    assert await rig.busy("/fast on") == _ack("fast")
+    rig.runner._draining = True
     rig.gate.set()
     await rig.settle(expect=1)
     await _quiet(rig)
-    assert rig.timeline == ["first"] and [e.text for e in _pending(rig)] == ["/model fable"]  # nothing started
-    rig.runner._session_state(KEY).conversation.queued_events.extend([_msg("a")])
+    assert rig.timeline == ["first"] and [e.text for e in _pending(rig)] == ["/model fable", "/fast on"]
+    runner = rig.runner
+    runner._session_state(KEY).conversation.queued_events.append(_msg("a"))
     written = []
 
-    async def preserve(key, event, source, *, now=None, **kw):
+    async def preserve(key, event, source, **kw):
         written.append(event.text)
         return True
 
-    rig.runner._preserve_followup_across_restart = preserve
-    rig.runner._spool_one_adapter_pending = AsyncMock(return_value=0)
-    rig.runner._spool_held_queues_for_restart = AsyncMock(return_value=0)
-    assert await rig.runner._spool_adapter_pending_for_restart() == 2
-    assert written == ["a", "/model fable"] and _pending(rig) == []
+    runner._preserve_followup_across_restart = preserve
+    runner._spool_one_adapter_pending = AsyncMock(return_value=0)
+    runner._spool_held_queues_for_restart = AsyncMock(return_value=0)
+    runner._preserve_pending_session_claims = AsyncMock()
+    runner._drain_active_session_releases = AsyncMock()
+    runner._active_api_run_count = lambda: 0
+    runner._stop_task = runner._restart_task = None
+    runner.adapters = _StopAtClear(runner.adapters)
+    caplog.set_level("INFO", logger="gateway.run")
+    with pytest.raises(_AfterSweep):
+        await runner._stop_release_runtime_state(SimpleNamespace())
+    assert written == ["a"]                                   # the real spool: queued item only
+    drops = [r.getMessage() for r in caplog.records if "pending setting" in r.getMessage()]
+    assert drops == [f"Shutdown: dropping 2 pending setting(s) for {KEY}"]
+    assert "fable" not in drops[0] and rig.timeline == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_no_pending_setting_no_shutdown_drop_line(monkeypatch, tmp_path, caplog):
+    rig = _Rig(monkeypatch, tmp_path)
+    runner = rig.runner
+    runner._session_state(KEY)
+    runner._spool_adapter_pending_for_restart = AsyncMock(return_value=0)
+    runner._preserve_pending_session_claims = AsyncMock()
+    runner._drain_active_session_releases = AsyncMock()
+    runner._active_api_run_count = lambda: 0
+    runner._stop_task = runner._restart_task = None
+    runner.adapters = _StopAtClear(runner.adapters)
+    caplog.set_level("INFO", logger="gateway.run")
+    with pytest.raises(_AfterSweep):
+        await runner._stop_release_runtime_state(SimpleNamespace())
+    assert not [r for r in caplog.records if "pending setting" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_f167_a_rewritten_released_event_runs_and_is_not_appended_again(monkeypatch, tmp_path):
+    # A pre_gateway_dispatch "rewrite" replaces the event; the replacement keeps the released mark, so
+    # the first taken setting RUNS while the second is still pending (no loop, no reorder).
+    rig = _Rig(monkeypatch, tmp_path)
+    import hermes_cli.lifecycle as lifecycle
+
+    async def rewrite(name, event=None, **kw):
+        if name == "pre_gateway_dispatch" and event is not None and (event.text or "").startswith("/model"):
+            return [{"action": "rewrite", "text": event.text}]
+        return []
+
+    monkeypatch.setattr(lifecycle, "ainvoke_hook", rewrite)
+    await rig.start_first_turn()
+    await rig.busy("/model a")
+    await rig.busy("/model b")
+    rig.gate.set()
+    await rig.settle(expect=3)
+    await _quiet(rig)
+    assert rig.timeline == ["first", ("model", "a", False), ("model", "b", False)], rig.timeline
+    assert _pending(rig) == []
 
 
 @pytest.mark.asyncio
