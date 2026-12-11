@@ -162,6 +162,8 @@ def log_session_ids() -> tuple:
 
 def _forms(value: str, tokens: bool = True, notes: bool = False):
     """The whole value, each line, each whitespace token (``tokens``); only those of MIN_LEN or more chars.
+    Callers pass tokens only for digit-bearing values: prose (a name, a price, button text) never explodes
+    into per-word masks for the rest of the session (Ace 2026-12-11 false-positive class).
     ``notes``: only code-shaped tokens (``_code_token``). Each also as it reads inside JSON text when
     that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
     seen = set()
@@ -292,12 +294,13 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = (), known_reply: tu
         if value is None:
             continue
         # A note's words are never a mask form on any path; its codes are (t_0c30bfb4, Prism 97f116dfe0c6).
-        for form in _forms(value, notes=cls == _NOTES_CLASS):
+        toks = cls != 'page-secret' or any(ch.isdigit() for ch in value)
+        for form in _forms(value, tokens=toks, notes=cls == _NOTES_CLASS):
             if len(values) >= _MAX_VALUES_PER_SESSION:
                 _count("cap_reached")
                 break
             values[form] = None
-        for form in _forms(value, notes=cls == _NOTES_CLASS):
+        for form in _forms(value, tokens=toks, notes=cls == _NOTES_CLASS):
             if form in values:
                 reply[form] = None
     return (tuple(sorted(values, key=len, reverse=True)), tuple(sorted(reply, key=len, reverse=True)))
