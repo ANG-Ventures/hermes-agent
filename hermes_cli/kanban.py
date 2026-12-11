@@ -4867,17 +4867,20 @@ def rehome_apply(conn, task_id: str, sid: str, row: Optional[dict], target) -> b
     # Carry the wake across the move (t_0060c051): the rows this subscribe
     # replaces (same platform, another chat) are dropped, so a card whose waker
     # is among them would otherwise come back notify-only. None keeps a notify
-    # card notify and leaves an existing row in the new chat untouched.
+    # card notify and leaves an existing row in the new chat untouched. The
+    # platform compares exactly, as card_waker's exclude does: a waker stored
+    # under another spelling takes the old call (None).
     waker = kbn.card_waker(conn, task_id, exclude=(
         target.platform, target.chat_id, target.thread_id or ""))
     carried = (waker["delivery_mode"] if waker is not None
-               and str(waker["platform"]).lower() == str(target.platform).lower() else None)
+               and waker["platform"] == target.platform else None)
     kbn.add_notify_sub(
         conn, task_id=task_id,
         platform=target.platform, chat_id=target.chat_id,
         thread_id=target.thread_id or None,
         chat_type=origin.get("chat_type") or None,
         user_id=origin.get("user_id") or None,
+        user_id_alt=origin.get("user_id_alt") or None,
         scope_id=origin.get("scope_id") or None,
         notifier_profile=origin.get("profile") or _profile_identity(),
         delivery_mode=carried,
