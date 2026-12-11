@@ -61,6 +61,9 @@ class ConversationState:
     # User /queue items held by /stop: no drain/rescue/promotion reads this; only /queue run|clear
     # or a session boundary empties it (gateway/queue_mgmt.py, spec 2026-10-12 D14).
     held_queue: List[Any] = field(default_factory=list)
+    # Mid-turn /model X, /reasoning X, /fast X by canonical name (last wins): each runs as the command
+    # at the session's next idle moment (run_busy.take_deferred_setting); a field so clear() drops it.
+    deferred_settings: Dict[str, Any] = field(default_factory=dict)
     # Follow-up the drain popped that no turn has claimed yet (queue_mgmt.mark_inflight).
     inflight_followup: Any = None
     # A person steer was accepted since the last drain and its place is marked on the items ahead

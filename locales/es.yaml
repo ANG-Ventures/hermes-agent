@@ -780,6 +780,7 @@ gateway:
     interrupting_head: "⚡ Interrumpiendo la tarea actual"
     interrupting_tail: ". Responderé a tu mensaje en breve."
     slash_rejected: "⏳ El agente está en ejecución — `/{command}` no puede ejecutarse a mitad de turno. Espera la respuesta actual o usa `/stop` primero."
+    setting_deferred: "⏳ `/{command}` aceptado: se aplica cuando la sesión quede inactiva, después de este turno y de los mensajes que ejecute a continuación."
     reject_goal: "El agente está en ejecución — usa /goal status / pause / clear / wait durante la ejecución, o /stop antes de definir un nuevo objetivo."
     reject_loop: "El agente está en ejecución — usa /loop status / pause / stop durante la ejecución, o /stop antes de definir un nuevo bucle."
     draining_maintenance: "⏳ Este agente se está vaciando para una acción de mantenimiento y ahora mismo no acepta turnos nuevos. Volverá en un momento — reenvía tu mensaje en breve."

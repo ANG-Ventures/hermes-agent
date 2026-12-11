@@ -11,6 +11,7 @@ import logging
 from typing import TYPE_CHECKING
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import threading
@@ -2247,6 +2248,18 @@ class GatewayBusySessionMixin:
             return False
         return getattr(cmd_def, "busy_policy", "reject") not in ("dispatch", "interrupt_then_dispatch")
 
+    _DEFERRED_SETTINGS = ("model", "reasoning", "fast")  # also the order take_deferred_setting pops them
+
+    def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
+        """Pop ONE mid-turn setting kept for the session's next idle moment (order model, reasoning,
+        fast), or None. Synchronous: the adapter starts it with no await in between."""
+        state = self._peek_session_state(session_key)
+        pending = state.conversation.deferred_settings if state is not None else None
+        for name in self._DEFERRED_SETTINGS:
+            if pending and name in pending:
+                return pending.pop(name)
+        return None
+
     def _busy_turn_is_stopping(self, quick_key: str) -> bool:
         state = self._peek_session_state(quick_key)
         return bool(state is not None and getattr(state.turn, "stopping", False))
@@ -2268,6 +2281,11 @@ class GatewayBusySessionMixin:
         name = cmd_def.name
         policy = getattr(cmd_def, "busy_policy", "reject")
         handler_key = getattr(cmd_def, "busy_handler", None)
+        if name in self._DEFERRED_SETTINGS and (event.get_command_args() or "").strip():
+            # Kept (last wins) and run as the command at the session's next idle moment (t_a8df7897).
+            pending = self._session_state(quick_key).conversation.deferred_settings
+            pending[name] = dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None)
+            return t("gateway.busy.setting_deferred", command=name)
         if handler_key:
             special = self._BUSY_SPECIAL_HANDLERS.get(handler_key)
             if special is not None:

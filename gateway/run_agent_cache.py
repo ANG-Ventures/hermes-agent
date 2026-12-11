@@ -520,7 +520,11 @@ class GatewayAgentCacheMixin:
         except Exception:
             logger.warning("queue carry skipped for %s (%s)", session_key, reason, exc_info=True)
         if state is not None:
+            from gateway.queue_mgmt import AUTO_RESET_REASONS
+            # An automatic reset keeps mid-turn settings (no reply target); a person's reset drops them.
+            _carry_settings = state.conversation.deferred_settings if reason in AUTO_RESET_REASONS else {}
             state.conversation.clear()
+            state.conversation.deferred_settings.update(_carry_settings)
             if _carry_held:
                 state.conversation.held_queue.extend(_carry_held)
         # Legacy plain-dict stores still in _CONVERSATION_SCOPED_STATE (not yet folded into
