@@ -1897,7 +1897,11 @@ class GatewayShutdownMixin:
         # the boundary from the moment new turns are refused, not only once stop() begins (#115133).
         self._mark_api_runs_shutdown_requested()
 
+        # Fork (t_889c49cd): set immediately before the await of stop(); read by _on_restart_done.
+        entered_stop = False
+
         async def _run_restart() -> None:
+            nonlocal entered_stop
             await self._await_active_work_before_restart()
             # Detached helper only AFTER the after-turn wait, or its drain_timeout+5 deadline fires mid-turn.
             if detached:
@@ -1913,7 +1917,43 @@ class GatewayShutdownMixin:
             except Exception:
                 logger.debug("in-band restart ledger row failed", exc_info=True)
             await asyncio.sleep(0.05)
+            entered_stop = True
             await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+
+        def _stop_owns_shutdown() -> bool:
+            return entered_stop or self._stop_task is not None or not self._running
+
+        def _on_restart_done(task: asyncio.Task) -> None:
+            # Fork (t_889c49cd): a restart task that ends before stop() (raised, or cancelled, even
+            # before its first step) must not leave the gateway refusing every turn and every further
+            # in-band restart for the life of the process. No retry. Hands off when stop() was entered
+            # here, or when another stop owns the shutdown (it reads _restart_requested for its exit code).
+            # The reset runs one loop step LATER and re-checks: a signal handler's
+            # create_task(runner.stop()) queued before this callback has run its first step by then, and
+            # stop() assigns _stop_task with no await before it, so the re-check sees that stop.
+            if _stop_owns_shutdown():
+                return
+            exc = None if task.cancelled() else task.exception()
+            task.get_loop().call_soon(_reset_after_early_end, task, exc, context=Context())
+
+        def _reset_after_early_end(task: asyncio.Task, exc: BaseException | None) -> None:
+            if _stop_owns_shutdown():
+                return
+            logger.warning(
+                "Restart task ended before stop() (%s); clearing drain so new turns are accepted; "
+                "follow-ups spooled during the drain replay at the next boot",
+                "cancelled" if task.cancelled() else type(exc).__name__,
+                exc_info=exc,
+            )
+            self._draining = False
+            self._restart_task_started = False
+            self._restart_requested = False
+            # Else a later planned stop exits 75 (service restart) or launches the detached helper.
+            self._restart_via_service = False
+            self._restart_detached = False
+            # The after-turn wait persists gateway_state=draining through this writer; put it back.
+            if not getattr(self, "_external_drain_active", False):
+                self._scale_to_zero_status(self._serving_state(), "restart rollback: status restore failed")
 
         # NOT in _background_tasks: _stop_impl cancels those, which would skip _shutdown_event.set() / exit 75.
         # _run_restart is a short-lived self-terminating task (calls stop() then returns). Don't add it to
@@ -1926,6 +1966,7 @@ class GatewayShutdownMixin:
         # Empty Context: /restart is handled inside the requester's profile scope, and a copied context
         # would run the HOST restart as that profile (watcher HERMES_HOME, stop()'s flushes).
         self._restart_task = Context().run(lambda: asyncio.create_task(_run_restart()))
+        self._restart_task.add_done_callback(_on_restart_done, context=Context())
         return True
 
     def _start_systemd_watchdog(self) -> bool:
