@@ -530,8 +530,8 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
 
 
 def refuse_command_prompt(text: str) -> Optional[str]:
-    """Text the idle dispatch would not run as a prompt is discarded at dequeue (run_turn safety net);
-    refuse it up front."""
+    """Refuse text the idle dispatch would not run as a prompt: queued, it would reach that dispatch at
+    dequeue and run as a command (the run_turn safety net only catches an exact registry word)."""
     from gateway.platforms.event import idle_command_word
     word = idle_command_word(text)
     return t("gateway.queue.refused_command", command=word) if word else None

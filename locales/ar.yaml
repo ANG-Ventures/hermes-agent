@@ -831,7 +831,6 @@ gateway:
     move_out_of_range: "النقل خارج نطاق قائمة الانتظار. الحجم الحالي: {size}"
     moved: "نُقل عنصر قائمة الانتظار من {source} إلى {destination}."
     refused_command: "لم تُضف إلى قائمة الانتظار: /{command} أمر، ولم يُضف أي شيء أُرسل معه إلى قائمة الانتظار. أرسله بمفرده."
-    refused_busy_command: "لم يُرسل: لا يمكن تشغيل /{command} أثناء الدور، ولم يُضف أي شيء أُرسل معه إلى قائمة الانتظار. أعد إرسال النص بدون سطر الشرطة المائلة، أو أرسل /{command} عند انتهاء الدور."
     cap_reached: "لم تُضف إلى قائمة الانتظار: القائمة ممتلئة ({cap} عنصرًا). استخدم /queue list أو /queue rm N أو /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "أُطلقت {count} مطالبة من قائمة الانتظار؛ ستُنفَّذ تاليًا، بالترتيب."

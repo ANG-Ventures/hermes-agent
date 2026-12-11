@@ -831,7 +831,6 @@ gateway:
     move_out_of_range: "Kuyruk taşıma aralık dışında. Geçerli boyut: {size}"
     moved: "Kuyruk öğesi {source}, {destination} konumuna taşındı."
     refused_command: "Kuyruğa alınmadı: /{command} bir komut ve onunla birlikte gönderilen hiçbir şey kuyruğa alınmadı. Tek başına gönder."
-    refused_busy_command: "Gönderilmedi: /{command} tur ortasında çalışamaz ve onunla birlikte gönderilen hiçbir şey kuyruğa alınmadı. Metni eğik çizgili satır olmadan yeniden gönder ya da tur bitince /{command} gönder."
     cap_reached: "Kuyruğa alınmadı: kuyruk dolu ({cap} öğe). /queue list, /queue rm N veya /queue clear kullan."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "Kuyruktaki {count} istem serbest bırakıldı; sırayla bir sonraki olarak çalışacaklar."

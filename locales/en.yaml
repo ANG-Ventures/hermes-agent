@@ -841,7 +841,6 @@ gateway:
     move_out_of_range: "Queue move out of range. Current size: {size}"
     moved: "Moved queue item {source} to {destination}."
     refused_command: "Not queued: /{command} is a command, and nothing sent together with it was queued. Send it on its own."
-    refused_busy_command: "Not sent: /{command} can't run mid-turn, and nothing sent together with it was queued. Send the text again without the slash line, or send /{command} when the turn is done."
     cap_reached: "Not queued: the queue is full ({cap} items). Use /queue list, /queue rm N or /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "Released {count} queued prompt(s); they run next, in order."

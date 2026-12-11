@@ -831,7 +831,6 @@ gateway:
     move_out_of_range: "Movimento na fila fora do intervalo. Tamanho atual: {size}"
     moved: "Item {source} da fila movido para {destination}."
     refused_command: "Não enfileirado: /{command} é um comando, e nada do que foi enviado junto com ele foi enfileirado. Envia-o sozinho."
-    refused_busy_command: "Não enviado: /{command} não pode correr a meio do turno, e nada do que foi enviado junto com ele foi enfileirado. Envia o texto de novo sem a linha com a barra, ou envia /{command} quando o turno terminar."
     cap_reached: "Não enfileirado: a fila está cheia ({cap} itens). Usa /queue list, /queue rm N ou /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "{count} prompt(s) da fila libertado(s); são executados a seguir, por ordem."

@@ -2073,24 +2073,11 @@ class GatewayBusySessionMixin:
             logger.debug("Failed to apply busy-input onboarding hint: %s", _onb_err)
         return message
 
-    @staticmethod
-    def _busy_slash_refusal(event: MessageEvent) -> Optional[str]:
-        """Ruling t_bbc96808 (B): mid-turn text the idle dispatch would not run as a prompt, and that has no
-        busy handler (skill, plugin, quick command, unknown word), gets this reply instead of the queue."""
-        word = event.get_command()
-        if not word:
-            return None
-        logger.info("Refusing busy command '/%s': not a prompt, and it has no mid-run handler", word)
-        return t("gateway.queue.refused_busy_command", command=word)
-
-    async def _send_busy_ack_reply(self, event: MessageEvent, adapter, message: str) -> bool:
-        """Send a busy ack; True when the send did not raise."""
+    async def _send_busy_ack_reply(self, event: MessageEvent, adapter, message: str) -> None:
         try:
             await self._send_busy_reply(event, adapter, message)
-            return True
         except Exception as e:
             logger.debug("Failed to send busy-ack: %s", e)
-            return False
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
@@ -2120,19 +2107,6 @@ class GatewayBusySessionMixin:
         if not self._admit_bot_message_for_source(event.source):
             return True
         event._bot_loop_admitted = True
-        # Adapter ingress: registry commands bypassed this handler (base.py); any other slash word that is
-        # not a prompt at idle is refused here too, never queued, steered or interrupted (Prism c4bcac42eae4),
-        # and before the drain notice, which would promise an item the drain safety net discards (698513ddfc92).
-        # The event is consumed only when the reply was handed over; with no adapter or a failed send it
-        # continues exactly as main (F156 H3).
-        _refusal = self._busy_slash_refusal(event)
-        if _refusal:
-            if getattr(event, "suppress_public_echo", False):
-                event.deferred_reply_text = _refusal   # the deferred interaction answers (Prism c8d041024114)
-                return True
-            _adapter = self._delivery_adapter_for(event.source)
-            if _adapter and await self._send_busy_ack_reply(event, _adapter, _refusal):
-                return True
 
         effective_mode = self._effective_busy_input_mode(event.source)
         if self._draining:  # gateway restarting/stopping
@@ -2464,7 +2438,7 @@ class GatewayBusySessionMixin:
         if not steer_text:
             return t("gateway.steer.usage")
         # Text that is not a prompt at idle is refused before agent.steer() and before the queue fallback:
-        # a leftover would be discarded with a log line only, a queued one run as a command at dequeue.
+        # a leftover or queued payload can reach the idle dispatch and run there as a command.
         from gateway import queue_mgmt
         refused = queue_mgmt.refuse_command_prompt(steer_text)
         if refused:

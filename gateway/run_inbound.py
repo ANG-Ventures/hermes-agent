@@ -711,9 +711,6 @@ class GatewayInboundMixin:
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
             return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
-        _refusal = self._busy_slash_refusal(event)  # not a registry command, still not text at idle
-        if _refusal:
-            return True, _refusal
 
         # Telegram photo bursts arrive as near-simultaneous updates — never interrupt for a
         # photo-only follow-up; adapter-level batching absorbs them. Steer mode is exempt: an image
