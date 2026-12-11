@@ -75,3 +75,88 @@ def test_inplace_preflight_with_persist_override_replays_sent_bytes(tmp_path):
         assert reloaded["content"] == sent["api_content"]
     finally:
         db.close()
+
+
+def test_inplace_preflight_positional_branch_replays_sent_bytes(tmp_path):
+    """Same, when the compacted copy carries no ``_row_id`` (positional set_latest_user_api_content)."""
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "sess-inplace-positional"
+    db.create_session(sid, source="discord")
+    try:
+        big = "x" * 4000
+        db.append_message(sid, "user", content=big)
+        db.append_message(sid, "assistant", content=big)
+        history = db.get_messages_as_conversation(sid)
+        agent = _in_place_preflight_agent(db, sid)
+        _compress = agent._compress_context
+
+        def _compress_no_row_id(*args, **kwargs):
+            compacted, system = _compress(*args, **kwargs)
+            compacted[-1].pop("_row_id", None)
+            return compacted, system
+
+        agent._compress_context = _compress_no_row_id
+        with patch("hermes_cli.plugins.invoke_hook", return_value=[{"context": "PLUGIN-CTX"}]), \
+                patch.object(db, "set_latest_user_api_content", wraps=db.set_latest_user_api_content) as spy:
+            ctx = _build(agent, user_message=SENT, persist_user_message=CLEAN,
+                         conversation_history=history)
+        assert spy.call_count == 1, "positional branch was not exercised"
+        sent = ctx.messages[ctx.current_turn_user_idx]
+        reloaded = [m for m in db.get_messages_as_conversation(sid) if m.get("role") == "user"][-1]
+        substitute_api_content(reloaded)
+        assert reloaded["content"] == sent["api_content"] == SENT + "\n\nPLUGIN-CTX"
+    finally:
+        db.close()
+
+
+def _stamp_agent(db, sid, *, in_place):
+    return types.SimpleNamespace(
+        session_id=sid, _session_db=db, _persist_user_message_override=CLEAN,
+        _last_compaction_in_place=in_place,
+    )
+
+
+def test_no_inplace_compaction_stamps_the_clean_flushed_row(tmp_path):
+    """No in-place compaction: the guard still matches the flushed (clean, override) row, as on main."""
+    from agent.turn_context import _stamp_api_content_sidecar
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "sess-no-compaction"
+    db.create_session(sid, source="discord")
+    try:
+        row_id = db.append_message(sid, "user", content=CLEAN)
+        msg = {"role": "user", "content": SENT, "_row_id": row_id}
+        _stamp_api_content_sidecar(_stamp_agent(db, sid, in_place=False), [msg], 0, "", "PLUGIN-CTX",
+                                   preflight_compressed=False)
+        reloaded = db.get_messages_as_conversation(sid)[-1]
+        assert reloaded["content"] == CLEAN
+        assert reloaded["api_content"] == SENT + "\n\nPLUGIN-CTX"
+    finally:
+        db.close()
+
+
+def test_zero_row_sidecar_update_logs_one_warning(tmp_path, caplog):
+    """A sidecar update that matches no row is never silent (either branch)."""
+    import logging
+
+    from agent.turn_context import _stamp_api_content_sidecar
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "sess-zero-row"
+    db.create_session(sid, source="discord")
+    try:
+        row_id = db.append_message(sid, "user", content="racing rewrite changed this row")
+        for msg, in_place in (({"role": "user", "content": SENT, "_row_id": row_id}, False),
+                              ({"role": "user", "content": SENT}, True)):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="agent.turn_context"):
+                _stamp_api_content_sidecar(_stamp_agent(db, sid, in_place=in_place), [msg], 0, "",
+                                           "PLUGIN-CTX", preflight_compressed=in_place)
+            hits = [r for r in caplog.records if "matched 0 rows" in r.getMessage()]
+            assert len(hits) == 1, [r.getMessage() for r in caplog.records]
+            assert sid in hits[0].getMessage()
+            assert (str(row_id) if not in_place else "latest-active-user") in hits[0].getMessage()
+            assert "PLUGIN-CTX" not in hits[0].getMessage()
+        assert db.get_messages_as_conversation(sid)[-1].get("api_content") is None
+    finally:
+        db.close()
