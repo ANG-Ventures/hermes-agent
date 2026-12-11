@@ -258,7 +258,7 @@ async def test_t1_intake_stores_acknowledges_touches_no_queue_and_does_not_inter
     await rig.start_first_turn()
     reply = await rig.busy(text)
     assert reply == _ack(name)                         # /model too: fails if the branch sits after 2271
-    assert list(_pending(rig)) == [name] and _pending(rig)[name].text == text
+    assert [e.text for e in _pending(rig)] == [text]
     assert _queues_empty(rig)
     assert not rig.gate.is_set() and rig.timeline == ["first"]   # no interrupt, nothing applied yet
     rig.gate.set()
@@ -272,7 +272,7 @@ async def test_t1_bare_model_and_fast_keep_mains_reply(monkeypatch, tmp_path):
     for text in ("/model", "/fast", "/reasoning   "):
         reply = await rig.busy(text)
         assert reply != _ack(text.split()[0][1:]) and "/stop" in str(reply), reply
-    assert _pending(rig) == {}
+    assert _pending(rig) == []
     rig.gate.set()
     await rig.settle(expect=1)
     await _quiet(rig)
@@ -293,7 +293,7 @@ async def test_t2_empty_queue_the_command_runs_once_in_its_own_task_via_the_idle
     await _quiet(rig)
     assert rig.timeline == ["first", ("model", "fable", False)]   # once, idle (not running)
     assert rig.command_tasks[0] is not rig.first_task
-    assert "switched fable" in rig.adapter.sent and _pending(rig) == {}
+    assert "switched fable" in rig.adapter.sent and _pending(rig) == []
 
 
 # --------------------------------------------------------------------------------------------- T3
@@ -325,7 +325,7 @@ async def test_t3_the_queues_outcome_is_identical_with_a_setting_pending_then_th
     pending = await _scenario(monkeypatch, tmp_path, kind, with_setting=True)
     assert len(plain.timeline) > 1, plain.timeline           # the scenario ran something after "first"
     assert pending.timeline == plain.timeline + [("model", "fable", False)]
-    assert pending.max_live == 1 and _pending(pending) == {}
+    assert pending.max_live == 1 and _pending(pending) == []
 
 
 # --------------------------------------------------------------------------------------------- T4
@@ -342,7 +342,7 @@ async def test_t4_a_reset_mid_turn_drops_and_counts_it_and_never_applies_it(monk
     await _quiet(rig, 0.5)
     assert "model" not in [e[0] for e in rig.timeline if isinstance(e, tuple)]
     assert not any(isinstance(e, tuple) for e in rig.timeline)
-    assert _pending(rig) == {}
+    assert _pending(rig) == []
     drop_line = _t("gateway.queue.dropped_on_reset", count=2)
     assert any(drop_line in s for s in rig.adapter.sent), rig.adapter.sent
 
@@ -394,7 +394,7 @@ async def test_t4b_t5b_a_reset_or_stop_while_the_turn_task_is_past_site_1(monkey
     assert ("reset" in rig.timeline) is (cmd == "/new")        # the command really ran
     if "reset" in rig.timeline:
         assert models[0] < rig.timeline.index("reset")         # never applied after the clear
-    assert _pending(rig) == {}
+    assert _pending(rig) == []
 
 
 # --------------------------------------------------------------------------------------------- T5
@@ -412,7 +412,7 @@ async def test_t5_stop_mid_turn_the_setting_starts_after_the_stop_once_and_held_
     await _quiet(rig, 0.5)
     assert rig.timeline == ["first", ("model", "fable", False)]
     held = rig.runner._session_state(KEY).conversation.held_queue
-    assert [e.text for e in held] == ["a"] and _pending(rig) == {}
+    assert [e.text for e in held] == ["a"] and _pending(rig) == []
 
 
 # --------------------------------------------------------------------------------------------- T6
@@ -429,7 +429,7 @@ async def test_t6_an_automatic_reset_mid_turn_carries_it(monkeypatch, tmp_path, 
     await rig.start_first_turn()
     await rig.busy("/model fable")
     rig.runner._clear_conversation_scope(KEY, reason="compression_exhausted_reset")
-    assert list(_pending(rig)) == ["model"]
+    assert [e.text for e in _pending(rig)] == ["/model fable"]
     rig.gate.set()
     await rig.settle(expect=2)
     await _quiet(rig)
@@ -440,16 +440,17 @@ async def test_t6_an_automatic_reset_mid_turn_carries_it(monkeypatch, tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_t7_three_names_last_wins_order_model_reasoning_fast(monkeypatch, tmp_path):
+async def test_t7_all_run_in_typed_order_nothing_replaced(monkeypatch, tmp_path):
     rig = _Rig(monkeypatch, tmp_path)
     await rig.start_first_turn()
     for text in ("/fast on", "/model a", "/reasoning high", "/model b"):
         await rig.busy(text)
     rig.gate.set()
-    await rig.settle(expect=4)
+    await rig.settle(expect=5)
     await _quiet(rig)
-    assert rig.timeline == ["first", ("model", "b", False), ("reasoning", "high", False), ("fast", "on", False)]
-    assert len(set(rig.command_tasks)) == 3 and rig.max_live == 1
+    assert rig.timeline == ["first", ("fast", "on", False), ("model", "a", False), ("reasoning", "high", False),
+                            ("model", "b", False)]
+    assert len(set(rig.command_tasks)) == 4 and rig.max_live == 1
 
 
 # --------------------------------------------------------------------------------------------- T8
@@ -464,7 +465,7 @@ async def test_t8_access_refused_at_application_and_nothing_stalls(monkeypatch, 
     rig.gate.set()
     await rig.settle(expect=1)
     await _quiet(rig)
-    assert rig.timeline == ["first"] and _pending(rig) == {}
+    assert rig.timeline == ["first"] and _pending(rig) == []
     assert KEY not in rig.adapter._active_sessions          # the session is idle, not wedged
 
 
@@ -475,7 +476,7 @@ async def test_t8_a_native_slash_events_reply_at_application_is_a_plain_send(mon
     native = _msg("/model fable", suppress_public_echo=True)
     native.deferred_reply_text = "stale"
     assert await rig.runner._handle_message(native) == _ack("model")
-    kept = _pending(rig)["model"]
+    kept, = _pending(rig)
     assert kept is not native and kept.suppress_public_echo is False and kept.deferred_reply_text is None
     rig.gate.set()
     await rig.settle(expect=2)
@@ -491,8 +492,7 @@ async def test_t9_restart_spools_it_after_the_queued_items(monkeypatch, tmp_path
     rig = _Rig(monkeypatch, tmp_path)
     runner = rig.runner
     runner._session_state(KEY).conversation.queued_events.extend([_msg("a"), _msg("b")])
-    _pending(rig)["model"] = _msg("/model fable")
-    _pending(rig)["fast"] = _msg("/fast on")
+    _pending(rig).extend([_msg("/model fable"), _msg("/fast on")])
     written = []
 
     def spool(session_key, text, source, *, now=None, **kw):   # the real wrapper calls this
@@ -508,7 +508,7 @@ async def test_t9_restart_spools_it_after_the_queued_items(monkeypatch, tmp_path
     assert [text for text, _ts in written] == ["a", "b", "/model fable", "/fast on"]
     stamps = [int(ts * 1e6) for _text, ts in written]   # the spool file name's sort key
     assert stamps[2] > max(stamps[:2]) and stamps[3] > stamps[2]
-    assert _pending(rig) == {}
+    assert _pending(rig) == []
 
 
 # -------------------------------------------------------------------------------------------- T10
@@ -517,9 +517,9 @@ async def test_t9_restart_spools_it_after_the_queued_items(monkeypatch, tmp_path
 def test_t10_with_nothing_kept_the_take_is_none_and_clear_drops_the_field(monkeypatch, tmp_path):
     rig = _Rig(monkeypatch, tmp_path)
     assert rig.runner.take_deferred_setting(KEY) is None       # no state for the session at all
-    _pending(rig)["model"] = _msg("/model fable")
+    _pending(rig).append(_msg("/model fable"))
     rig.runner._session_state(KEY).conversation.clear()
-    assert _pending(rig) == {} and rig.runner.take_deferred_setting(KEY) is None
+    assert _pending(rig) == [] and rig.runner.take_deferred_setting(KEY) is None
 
 
 # --------------------------------------------------------------------------------------------- B5
@@ -551,7 +551,7 @@ async def test_b5_a_turn_that_ends_by_an_error_still_starts_the_setting(monkeypa
     release.set()
     await rig.settle(expect=1)
     await _quiet(rig)
-    assert rig.timeline == [("model", "fable", False)] and _pending(rig) == {}
+    assert rig.timeline == [("model", "fable", False)] and _pending(rig) == []
     assert KEY not in rig.adapter._active_sessions
 
 
@@ -596,18 +596,18 @@ async def test_f165_a5_stop_with_a_late_message_one_task_and_the_setting_runs_on
     await _quiet(rig, 0.5)
     assert peak[0] == 1, rig.timeline
     assert rig.timeline.count(("model", "fable", False)) == 1, rig.timeline
-    assert _pending(rig) == {}
+    assert _pending(rig) == []
 
 
 @pytest.mark.asyncio
 async def test_prism_afaef50016a5_a_failing_spool_leaves_the_setting(monkeypatch, tmp_path):
     rig = _Rig(monkeypatch, tmp_path)
-    _pending(rig)["model"] = kept = _msg("/model fable")
+    _pending(rig).append(kept := _msg("/model fable"))
     rig.runner._preserve_followup_across_restart = AsyncMock(return_value=False)
     rig.runner._spool_one_adapter_pending = AsyncMock(return_value=0)
     rig.runner._spool_held_queues_for_restart = AsyncMock(return_value=0)
     assert await rig.runner._spool_adapter_pending_for_restart() == 0
-    assert _pending(rig) == {"model": kept}
+    assert _pending(rig) == [kept] and _pending(rig)[0] is kept
 
 
 @pytest.mark.asyncio
@@ -620,7 +620,7 @@ async def test_prism_e9a4c9b41e1e_draining_the_turn_end_starts_nothing_and_the_s
     rig.gate.set()
     await rig.settle(expect=1)
     await _quiet(rig)
-    assert rig.timeline == ["first"] and list(_pending(rig)) == ["model"]   # nothing started
+    assert rig.timeline == ["first"] and [e.text for e in _pending(rig)] == ["/model fable"]  # nothing started
     rig.runner._session_state(KEY).conversation.queued_events.extend([_msg("a")])
     written = []
 
@@ -632,13 +632,14 @@ async def test_prism_e9a4c9b41e1e_draining_the_turn_end_starts_nothing_and_the_s
     rig.runner._spool_one_adapter_pending = AsyncMock(return_value=0)
     rig.runner._spool_held_queues_for_restart = AsyncMock(return_value=0)
     assert await rig.runner._spool_adapter_pending_for_restart() == 2
-    assert written == ["a", "/model fable"] and _pending(rig) == {}
+    assert written == ["a", "/model fable"] and _pending(rig) == []
 
 
 @pytest.mark.asyncio
-async def test_prism_9225d1aaadcc_a_newer_idle_command_wins_over_the_kept_one(monkeypatch, tmp_path):
+async def test_prism_9225d1aaadcc_a_newer_idle_command_runs_after_the_kept_one(monkeypatch, tmp_path):
     # The runner released its slot; the adapter's hand-off has not run yet. A newer /reasoning in
-    # that window takes the idle path and applies; the older kept one must not run after it.
+    # that window reaches the idle dispatch with one pending: it joins the line, so it runs AFTER the
+    # older one and is the end state. B(ii): fails with the idle-dispatch append removed.
     rig = _Rig(monkeypatch, tmp_path)
     await rig.start_first_turn()
     assert await rig.busy("/reasoning high") == _ack("reasoning")
@@ -655,26 +656,90 @@ async def test_prism_9225d1aaadcc_a_newer_idle_command_wins_over_the_kept_one(mo
     rig.gate.set()
     assert await _wait_for(held.is_set)
     assert not rig.runner._is_session_running(KEY)
-    await rig.runner._handle_message(_msg("/reasoning low"))     # the adapter's inline dispatch
+    reply = await rig.runner._handle_message(_msg("/reasoning low"))
     release.set()
+    assert reply == _ack("reasoning")                     # appended behind the pending one
     await _quiet(rig, 0.5)
     ran = [e for e in rig.timeline if isinstance(e, tuple)]
-    assert ran == [("reasoning", "low", False)], rig.timeline
-    assert _pending(rig) == {}
+    assert ran == [("reasoning", "high", False), ("reasoning", "low", False)], rig.timeline
+    assert _pending(rig) == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("write, read", [("/fast on", "/fast status"), ("/fast on", "/fast --global"),
-                                         ("/model fable", "/model --refresh"),
-                                         ("/reasoning high", "/reasoning --global")])
-async def test_f165_a_read_form_is_not_stored_and_gets_mains_answer(monkeypatch, tmp_path, write, read):
+@pytest.mark.parametrize("first, second, ran_args", [
+    ("/reasoning high", "/reasoning definitely-invalid", ["high", "definitely-invalid"]),  # c2bf42f0bea4
+    ("/fast on", '/fast "status"', ["on", '"status"']),                                    # 34dff72eec31
+    ("/fast on", "/fast status", ["on", "status"]),
+    ("/model fable", "/model --refresh", ["fable", "--refresh"])])
+async def test_prism_c2bf42f0bea4_34dff72eec31_each_runs_as_typed_in_order(
+        monkeypatch, tmp_path, first, second, ran_args):
+    # Nothing is replaced and nothing is classified: the first applies, the second runs after it (a
+    # refusal or a status read) and cannot drop it.
     rig = _Rig(monkeypatch, tmp_path)
     await rig.start_first_turn()
-    name = write.split()[0][1:]
-    assert await rig.busy(write) == _ack(name)
-    reply = await rig.busy(read)
-    assert reply != _ack(name) and "/stop" in str(reply), reply     # main's busy answer
-    assert _pending(rig)[name].text == write                         # the kept write is untouched
+    name = first.split()[0][1:]
+    assert await rig.busy(first) == _ack(name)
+    assert await rig.busy(second) == _ack(name)
     rig.gate.set()
-    await rig.settle(expect=2)
+    await rig.settle(expect=3)
     await _quiet(rig)
+    assert rig.timeline == ["first"] + [(name, a, False) for a in ran_args]
+    assert _pending(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_b_ii_a_setting_typed_at_idle_with_settings_pending_joins_the_line(monkeypatch, tmp_path):
+    rig = _Rig(monkeypatch, tmp_path)
+    _pending(rig).append(_msg("/model a"))          # pending, nothing running (e.g. after a drain)
+    assert await rig.runner._handle_message(_msg("/fast on")) == _ack("fast")
+    assert [e.text for e in _pending(rig)] == ["/model a", "/fast on"] and rig.timeline == []
+    await rig.start_first_turn()                     # the next idle moment runs both, in order
+    rig.gate.set()
+    await rig.settle(expect=3)
+    await _quiet(rig)
+    assert rig.timeline == ["first", ("model", "a", False), ("fast", "on", False)]
+
+
+@pytest.mark.asyncio
+async def test_b_ii_with_nothing_pending_an_idle_setting_runs_now_as_on_main(monkeypatch, tmp_path):
+    rig = _Rig(monkeypatch, tmp_path)
+    assert await rig.runner._handle_message(_msg("/fast on")) == "fast on"
+    assert rig.timeline == [("fast", "on", False)] and _pending(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_c_a_released_entry_runs_and_is_not_appended_again(monkeypatch, tmp_path):
+    # Two pending: the first is taken (released) and reaches the idle dispatch while the second is
+    # still pending. It must RUN, not rejoin the line (a loop). Fails with the released check removed.
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    await rig.busy("/model a")
+    await rig.busy("/model b")
+    rig.gate.set()
+    await rig.settle(expect=3)
+    await _quiet(rig)
+    assert rig.timeline == ["first", ("model", "a", False), ("model", "b", False)]
+    assert _pending(rig) == [] and "switched a" in rig.adapter.sent and "switched b" in rig.adapter.sent
+
+
+@pytest.mark.asyncio
+async def test_three_pending_across_three_hand_offs_with_a_message_in_between(monkeypatch, tmp_path):
+    # A person's message arriving while the first setting runs lands where main puts it (the slot):
+    # it runs at that setting's hand-off, before the next setting; nothing is lost or doubled.
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    for text in ("/model a", "/reasoning high", "/fast on"):
+        await rig.busy(text)
+    real_model = rig.runner._handle_model_command
+
+    async def model(event):
+        await rig.adapter.handle_message(_msg("hello"))   # typed while /model a is being handled
+        return await real_model(event)
+
+    rig.runner._handle_model_command = model
+    rig.gate.set()
+    await rig.settle(expect=5)
+    await _quiet(rig, 0.5)
+    assert rig.timeline == ["first", ("model", "a", False), "hello", ("reasoning", "high", False),
+                            ("fast", "on", False)], rig.timeline
+    assert rig.max_live == 1 and _pending(rig) == []

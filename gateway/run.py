@@ -9676,13 +9676,12 @@ class GatewayRunner(
         # Kept mid-turn settings replay after every item spooled above (boot replays by timestamp).
         _after = time.time() + 1.0
         for key in list(self.__dict__.get("_sessions") or {}):
-            pending = s.conversation.deferred_settings if (s := self._peek_session_state(key)) else {}
-            for name, deferred in [(n, pending[n]) for n in self._DEFERRED_SETTINGS if n in pending]:
+            pending = s.conversation.deferred_settings if (s := self._peek_session_state(key)) else []
+            for deferred in list(pending):   # typed order
                 _after += 0.001   # removed only once durably spooled, as the slot loop above
                 if await self._preserve_followup_across_restart(key, deferred, None, now=_after):
                     spooled += 1
-                    if pending.get(name) is deferred:
-                        pending.pop(name)
+                    pending[:] = [e for e in pending if e is not deferred]
         spooled += await self._spool_held_queues_for_restart(seen)
         return spooled
 

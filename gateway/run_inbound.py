@@ -1526,9 +1526,9 @@ class GatewayInboundMixin:
     ) -> Tuple[bool, Optional[str]]:
         """Idle path: resolve + dispatch slash commands; rewriting commands fall through to the agent."""
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
-        if not _handled and self._is_deferred_setting(canonical, event):
-            if (_state := self._peek_session_state(_quick_key)) is not None:  # newer than a kept one:
-                _state.conversation.deferred_settings.pop(canonical, None)     # it wins
+        if not _handled and self._is_deferred_setting(canonical, event) and (   # settings pending:
+                (_state := self._peek_session_state(_quick_key)) and _state.conversation.deferred_settings):
+            return True, self._defer_setting(_quick_key, canonical, event)                 # join the line behind them
         if not _handled:
             _handled, _result = await self._hm_dispatch_canonical_command(event, source, _quick_key, canonical)
         if not _handled:

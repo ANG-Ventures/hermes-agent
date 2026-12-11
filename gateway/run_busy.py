@@ -2248,25 +2248,28 @@ class GatewayBusySessionMixin:
             return False
         return getattr(cmd_def, "busy_policy", "reject") not in ("dispatch", "interrupt_then_dispatch")
 
-    _DEFERRED_SETTINGS = ("model", "reasoning", "fast")  # also the order take_deferred_setting pops them
-    # Argument values (flags dropped) each handler only READS: no target is the picker/status for all
-    # three (slash_commands.py 3245, 3479; slash_commands_model.py 1517), and /fast "status" (1517).
-    _DEFERRED_READS = {"model": ("",), "reasoning": ("",), "fast": ("", "status")}
+    _DEFERRED_SETTINGS = ("model", "reasoning", "fast")
 
     def _is_deferred_setting(self, name: Optional[str], event: MessageEvent) -> bool:
-        """Is /name one of the three AND do its args CHANGE it (a read form gets main's answer)?"""
-        words = (event.get_command_args() or "").lower().split() if name in self._DEFERRED_READS else None
-        return words is not None and " ".join(w for w in words if w[:2] != "--") not in self._DEFERRED_READS[name]
+        """/model, /reasoning or /fast with a non-empty argument string, not itself a released entry."""
+        return (name in self._DEFERRED_SETTINGS and bool((event.get_command_args() or "").strip())
+                and not getattr(event, "_deferred_released", False))
+
+    def _defer_setting(self, quick_key: str, name: str, event: MessageEvent) -> str:
+        """Append (typed order, nothing replaced); it runs as the command at the next idle moment."""
+        self._session_state(quick_key).conversation.deferred_settings.append(
+            dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None))
+        return t("gateway.busy.setting_deferred", command=name)
 
     def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
-        """Pop ONE mid-turn setting kept for the session's next idle moment (order model, reasoning,
-        fast), or None. Synchronous: the adapter starts it with no await in between."""
+        """Pop the FIRST kept setting, marked released (never appended again), or None.
+        Synchronous: the adapter starts it with no await in between."""
         state = self._peek_session_state(session_key)
-        pending = state.conversation.deferred_settings if state is not None else None
-        for name in self._DEFERRED_SETTINGS:
-            if pending and name in pending:
-                return pending.pop(name)
-        return None
+        if state is None or not state.conversation.deferred_settings:
+            return None
+        event = state.conversation.deferred_settings.pop(0)
+        event._deferred_released = True
+        return event
 
     def _busy_turn_is_stopping(self, quick_key: str) -> bool:
         state = self._peek_session_state(quick_key)
@@ -2289,11 +2292,8 @@ class GatewayBusySessionMixin:
         name = cmd_def.name
         policy = getattr(cmd_def, "busy_policy", "reject")
         handler_key = getattr(cmd_def, "busy_handler", None)
-        if self._is_deferred_setting(name, event):
-            # Kept (last wins) and run as the command at the session's next idle moment (t_a8df7897).
-            pending = self._session_state(quick_key).conversation.deferred_settings
-            pending[name] = dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None)
-            return t("gateway.busy.setting_deferred", command=name)
+        if self._is_deferred_setting(name, event):   # kept in typed order for the next idle moment
+            return self._defer_setting(quick_key, name, event)
         if handler_key:
             special = self._BUSY_SPECIAL_HANDLERS.get(handler_key)
             if special is not None:
