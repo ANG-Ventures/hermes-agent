@@ -592,9 +592,13 @@ class TestConfabNoticeEndToEnd:
         if engine == "lcm":
             from plugins.context_engine.lcm.config import LCMConfig
             from plugins.context_engine.lcm.engine import LCMEngine
+            # The 0.01 threshold (2,000 tokens) only forces a compaction; the
+            # 8-row tail alone is over it, so #882's shrink would cut it to 4
+            # and leave too few kept rows for the ordering check below.
             cc = LCMEngine(config=LCMConfig(
                 database_path=str(tmp_path / "lcm.db"), fresh_tail_count=8,
-                leaf_chunk_tokens=1, context_threshold=0.01), hermes_home=str(tmp_path))
+                leaf_chunk_tokens=1, context_threshold=0.01,
+                fresh_tail_shrink_over_threshold=False), hermes_home=str(tmp_path))
             cc.update_model("test-model", 200_000, provider="unit-test")
             cc.on_session_start(agent.session_id, hermes_home=str(tmp_path), model="test-model",
                                 provider="unit-test", context_length=200_000, platform="pytest")
