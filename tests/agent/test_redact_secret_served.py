@@ -317,3 +317,22 @@ def test_eviction_never_drops_the_current_session(fleet, monkeypatch):
         assert f"SessSecret-{i}" not in redact_sensitive_text(f"x SessSecret-{i} y")
     assert len(ss._SESSIONS) == 2
     assert any(k.endswith("s2.jsonl") for k in ss._SESSIONS)
+
+
+def test_notes_tokens_never_masked_on_any_path_but_the_whole_note_is(fleet):
+    """t_0c30bfb4: a served ``notes`` value's whitespace tokens are ordinary words. They reached the general
+    exact pass (replies sent to the platform, every tool result) and masked words like a brand name for the
+    rest of the session. Only the whole note and each full line are mask forms, on every path."""
+    note = "alpha-brand tablets changes living room"
+    _record(fleet, "note.json", note)
+    _serve(fleet, "note.json", cls="notes")
+    reply = "The alpha-brand app changes the tablets in the living room."
+    assert redact_sensitive_text(reply) == reply  # outbound reply / general exact pass
+    tool = "lights: alpha-brand tablets\nscene changes\n"
+    assert redact_terminal_output(tool, "ha list") == tool  # model-facing tool result
+    ss = _ss()
+    assert ss.redact_served_in_stored(reply, SID, str(fleet / "profiles" / "worker")) == reply
+    for word in ("alpha-brand", "tablets", "changes"):
+        assert word not in ss.served_values()
+    assert ss.MASK in redact_sensitive_text(f"note: {note}")
+    assert note not in redact_terminal_output(f"note: {note}\n", "cat note")

@@ -11,7 +11,9 @@ reads that list, loads the named values and masks them exactly.
 
 * One ``stat`` per served-list candidate per call; the list is re-read only when its mtime/size moves.
 * Each value registers itself, each of its lines and each whitespace-separated token, all >= 6 chars,
-  so a block of backup codes is masked code by code. Shorter fragments are never registered.
+  so a block of backup codes is masked code by code. Shorter fragments are never registered. A
+  ``notes`` value registers no tokens, only itself and its lines: its tokens are ordinary words, and
+  as tokens they masked words in tool results and sent replies (t_0c30bfb4).
 * Memory only, per (profile home, list file), bounded at ``_MAX_VALUES_PER_SESSION``. Grow-only: a
   refresh adds what the records hold now and never drops a form already loaded, so a value served
   earlier stays masked after its cache record is refreshed or removed. Fail-keep: an error reading the
@@ -19,13 +21,13 @@ reads that list, loads the named values and masks them exactly.
 * Logs counts only: never a value, a length or a prefix.
 * ``<fleet root>/state/secret-guard-off`` turns it off.
 
-Stored assistant replies and gateway log lines (t_6561e4ed, ``security.redact_served_in_replies_and_logs``,
-default on) use a narrower set: whitespace tokens of a ``notes`` value are left out. A free-text note's
-tokens are ordinary words; with them, 1,973 of 50,610 assistant replies in the 7 days to 2026-12-09
-would have changed, without them 0. The log formatter uses only what is already in memory (a dictionary
-miss when nothing was served). The session store loads a session that is not in memory from its ledger
-(one stat when it has none). What a platform already showed is never changed: the session store masks
-what it STORES, the formatter what it LOGS.
+Stored assistant replies and gateway log lines (t_6561e4ed,
+``security.redact_served_in_replies_and_logs``, default on) use the same set (``notes`` tokens are left
+out everywhere since t_0c30bfb4). With them, 1,973 of 50,610 assistant replies in the 7 days to
+2026-12-09 would have changed, without them 0. The log formatter uses only what is already in memory (a
+dictionary miss when nothing was served). The session store loads a session that is not in memory from
+its ledger (one stat when it has none). What a platform already showed is never changed: the session
+store masks what it STORES, the formatter what it LOGS.
 """
 
 from __future__ import annotations
@@ -45,7 +47,7 @@ logger = logging.getLogger(__name__)
 MASK = "«redacted-served-secret»"
 MIN_LEN = 6
 _PRINTABLE_CLASS = "printable"
-_NOTES_CLASS = "notes"  # free text: its tokens are words, so replies/logs skip them (module docstring)
+_NOTES_CLASS = "notes"  # free text: its tokens are words, never registered (module docstring)
 _SWITCH = "redact_served_in_replies_and_logs"
 _MAX_VALUES_PER_SESSION = 4096
 _MAX_SESSIONS = 256  # a multi-session gateway keeps at most this many lists in memory
@@ -264,7 +266,8 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = (), known_reply: tu
             continue
         if value is None:
             continue
-        for form in _forms(value):
+        # A note's whitespace tokens are ordinary words: never a mask form on any path (t_0c30bfb4).
+        for form in _forms(value, tokens=cls != _NOTES_CLASS):
             if len(values) >= _MAX_VALUES_PER_SESSION:
                 _count("cap_reached")
                 break
