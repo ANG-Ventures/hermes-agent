@@ -2437,6 +2437,12 @@ class GatewayBusySessionMixin:
         steer_text = event.get_command_args().strip()
         if not steer_text:
             return t("gateway.steer.usage")
+        # Text that is not a prompt at idle is refused before agent.steer() and before the queue fallback:
+        # a leftover or queued payload can reach the idle dispatch and run there as a command.
+        from gateway import queue_mgmt
+        refused = queue_mgmt.refuse_command_prompt(steer_text)
+        if refused:
+            return refused
         _steer_state = self._peek_session_state(quick_key)
         running_agent = _steer_state.turn.agent if _steer_state else None
 
@@ -2466,9 +2472,7 @@ class GatewayBusySessionMixin:
         if not accepted:
             # The payload is not empty (checked above): the turn has returned and closed steering
             # (t_2b16f0e6), so queue it as the next turn instead of dropping it (Prism ed7e5f5d5936).
-            # A queued slash command would run as a command at dequeue: refuse it (Prism 028df965e393).
-            from gateway import queue_mgmt
-            return queue_mgmt.refuse_command_prompt(steer_text) or _queue_fallback(t("gateway.queue.queued"))
+            return _queue_fallback(t("gateway.queue.queued"))
         self._fold_into_running_turn(running_agent, quick_key, event)
         inbox_log.log_disposition("steered", quick_key, event, path="steer_command")
         preview = steer_text[:60] + ("..." if len(steer_text) > 60 else "")

@@ -840,7 +840,7 @@ gateway:
     usage_move: "Használat: /queue move <from> <to>"
     move_out_of_range: "A mozgatás kívül esik a soron. Jelenlegi méret: {size}"
     moved: "A(z) {source}. sorelem áthelyezve ide: {destination}."
-    refused_command: "Nincs sorba állítva: a /{command} parancs, és parancsok nem állíthatók sorba promptként. Küldd el külön."
+    refused_command: "Nincs sorba állítva: a /{command} parancs, és semmi, amit vele együtt küldtél, nem került sorba. Küldd el külön."
     cap_reached: "Nincs sorba állítva: a sor megtelt ({cap} elem). Használd a /queue list, /queue rm N vagy /queue clear parancsot."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "{count} sorban álló prompt elindítva; következőként futnak, sorrendben."

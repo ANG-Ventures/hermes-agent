@@ -830,7 +830,7 @@ gateway:
     usage_move: "用法：/queue move <from> <to>"
     move_out_of_range: "佇列移動超出範圍。目前佇列長度：{size}"
     moved: "已將佇列項目 {source} 移至 {destination}。"
-    refused_command: "未排入佇列：/{command} 是指令，指令無法作為提示排入佇列。請單獨傳送。"
+    refused_command: "未排入佇列：/{command} 是指令，與它一起傳送的內容也都沒有排入佇列。請單獨傳送。"
     cap_reached: "未排入佇列：佇列已滿（{cap} 個項目）。請使用 /queue list、/queue rm N 或 /queue clear。"
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "已釋放 {count} 則排入佇列的提示；接下來將依序執行。"

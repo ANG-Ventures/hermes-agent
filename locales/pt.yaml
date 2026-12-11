@@ -830,7 +830,7 @@ gateway:
     usage_move: "Uso: /queue move <origem> <destino>"
     move_out_of_range: "Movimento na fila fora do intervalo. Tamanho atual: {size}"
     moved: "Item {source} da fila movido para {destination}."
-    refused_command: "Não enfileirado: /{command} é um comando, e comandos não podem ser enfileirados como prompts. Envia-o sozinho."
+    refused_command: "Não enfileirado: /{command} é um comando, e nada do que foi enviado junto com ele foi enfileirado. Envia-o sozinho."
     cap_reached: "Não enfileirado: a fila está cheia ({cap} itens). Usa /queue list, /queue rm N ou /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "{count} prompt(s) da fila libertado(s); são executados a seguir, por ordem."

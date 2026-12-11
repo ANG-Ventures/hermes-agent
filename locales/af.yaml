@@ -830,7 +830,7 @@ gateway:
     usage_move: "Gebruik: /queue move <from> <to>"
     move_out_of_range: "Tou-verplasing buite bereik. Huidige grootte: {size}"
     moved: "Tou-item {source} na {destination} verplaas."
-    refused_command: "Nie in die tou geplaas nie: /{command} is 'n opdrag, en opdragte kan nie as prompts in die tou geplaas word nie. Stuur dit op sy eie."
+    refused_command: "Nie in die tou geplaas nie: /{command} is 'n opdrag, en niks wat saam daarmee gestuur is, is in die tou geplaas nie. Stuur dit op sy eie."
     cap_reached: "Nie in die tou geplaas nie: die tou is vol ({cap} items). Gebruik /queue list, /queue rm N of /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "{count} prompt(s) in die tou vrygestel; hulle loop volgende, in volgorde."

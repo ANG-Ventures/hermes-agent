@@ -620,3 +620,35 @@ def test_no_sort_or_creation_counter_in_queue_code():
     assert hits == []
     for rel in ("gateway/queue_mgmt.py",):
         assert not re.search(r"\bsort(ed)?\(", (root / rel).read_text(encoding="utf-8"))
+
+
+# ------------------------------------------------------------------ t_bbc96808: "/new@Bot" is "/new"
+
+TOGETHER = "nothing sent together with it was queued"   # ruling t_bbc96808-item2-merged: every refusal says it
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_slot", ["starting", "none"])
+@pytest.mark.parametrize("text", ["/new", "/new@Bot"])
+async def test_steer_fallback_refuses_a_command_before_the_agent_runs(rig, agent_slot, text):
+    """Prism 058221f14b4c: the startup and no-agent /steer fallbacks queued the payload raw, so a
+    second "/new@Bot" behind a discarded one reached the idle dispatch. They refuse it as /queue does."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    runner, adapter, *_ = rig
+    runner._session_state(SK).turn.agent = _AGENT_PENDING_SENTINEL if agent_slot == "starting" else None
+    reply = await runner._busy_steer_command(_text(f"/steer {text}", "s"), SK, _source())
+    assert reply == qm.refuse_command_prompt("/new") is not None and TOGETHER in reply
+    assert qm.active_items(runner, SK, adapter) == []
+    plain = await runner._busy_steer_command(_text("/steer hello", "h"), SK, _source())
+    assert plain != reply and [e.text for e in qm.active_items(runner, SK, adapter)] == ["hello"]
+
+
+@pytest.mark.asyncio
+async def test_steer_to_a_running_agent_refuses_a_command_before_agent_steer(rig):
+    """Ruling t_bbc96808-item2-merged (2): "/steer /new@Bot" to a RUNNING agent is refused with the fallback's
+    reply before agent.steer(), so it can never become a leftover steer that reaches the idle dispatch."""
+    runner, adapter, agent, *_ = rig
+    reply = await runner._busy_steer_command(_text("/steer /new@Bot", "s"), SK, _source())
+    assert reply == qm.refuse_command_prompt("/new") is not None and TOGETHER in reply
+    assert agent.steered == [] and qm.active_items(runner, SK, adapter) == []
+    await runner._busy_steer_command(_text("/steer /Users/x/file look", "u"), SK, _source())
+    assert len(agent.steered) == 1 and agent.steered[0].endswith("/Users/x/file look")

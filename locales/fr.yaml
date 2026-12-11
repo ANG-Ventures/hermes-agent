@@ -956,7 +956,7 @@ gateway:
     usage_move: "Usage : /queue move <from> <to>"
     move_out_of_range: "Déplacement hors limites de la file. Taille actuelle : {size}"
     moved: "Élément {source} de la file déplacé vers {destination}."
-    refused_command: "Non mis en file : /{command} est une commande, et les commandes ne peuvent pas être mises en file comme prompts. Envoyez-la seule."
+    refused_command: "Non mis en file : /{command} est une commande, et rien de ce qui a été envoyé avec elle n'a été mis en file. Envoyez-la seule."
     cap_reached: "Non mis en file : la file est pleine ({cap} éléments). Utilisez /queue list, /queue rm N ou /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "{count} prompt(s) en file libéré(s) ; ils s'exécutent ensuite, dans l'ordre."

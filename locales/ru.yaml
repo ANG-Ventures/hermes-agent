@@ -830,7 +830,7 @@ gateway:
     usage_move: "Использование: /queue move <откуда> <куда>"
     move_out_of_range: "Перемещение выходит за границы очереди. Текущий размер: {size}"
     moved: "Элемент очереди {source} перемещён на {destination}."
-    refused_command: "Не поставлено в очередь: /{command} — это команда, а команды нельзя ставить в очередь как промпты. Отправьте её отдельно."
+    refused_command: "Не поставлено в очередь: /{command} — это команда, и ничего из отправленного вместе с ней в очередь не поставлено. Отправьте её отдельно."
     cap_reached: "Не поставлено в очередь: очередь заполнена ({cap} элементов). Используйте /queue list, /queue rm N или /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "Выпущено промптов из очереди: {count}; они выполнятся следующими, по порядку."

@@ -296,8 +296,38 @@ def test_cap_counts_held_and_active(rig):
 
 def test_refuse_command_prompt():
     assert "/model is a command" in qm.refuse_command_prompt("/model opus")
-    assert qm.refuse_command_prompt("/notarealcommandxyz hi") is None
+    # t_bbc96808: an unknown word gets the unknown-command reply at idle, never a turn: refused here too.
+    assert "/notarealcommandxyz is a command" in qm.refuse_command_prompt("/notarealcommandxyz hi")
+    assert qm.refuse_command_prompt("/Users/x/file") is None
     assert qm.refuse_command_prompt("model opus") is None
+
+
+# t_bbc96808: the queue-side check is the idle dispatch's own get_command, so "/new@Bot" is /new here too.
+def test_refuse_command_prompt_reads_botname_suffix_as_the_idle_dispatch_does():
+    assert qm.refuse_command_prompt("/new@Bot") == qm.refuse_command_prompt("/new") is not None
+    assert qm.refuse_command_prompt("  /Model@Bot opus") == qm.refuse_command_prompt("/model opus")
+    for text in ("/Users/x/file", "//new", "plain text", "hi /new@Bot", ""):
+        assert qm.refuse_command_prompt(text) is None, text
+
+
+@pytest.mark.asyncio
+async def test_busy_queue_add_refuses_a_command_with_a_botname(rig):
+    runner, adapter = rig
+    runner._BUSY_QUEUE_MAX_PENDING = 50
+    _seed(runner, adapter, "a")
+    plain = await runner._busy_queue_command(_cmd("/queue /new"), KEY, _source())
+    suffixed = await runner._busy_queue_command(_cmd("/queue /new@Bot"), KEY, _source())
+    assert suffixed == plain and "/new is a command" in plain
+    assert "nothing sent together with it was queued" in plain   # ruling t_bbc96808-item2-merged
+    assert _active(runner, adapter) == ["a"]
+
+
+def test_edit_refuses_a_command_with_a_botname(rig):
+    runner, adapter = rig
+    _seed(runner, adapter, "a")
+    reply = qm.apply_management(runner, qm.QueueOp("edit", index=1, text="/new@Bot"), KEY, adapter)
+    assert "/new is a command" in reply and _active(runner, adapter) == ["a"]
+    assert "nothing sent together with it was queued" in reply   # ruling t_bbc96808-item2-merged
 
 
 def test_media_only_queue_still_enqueues():
