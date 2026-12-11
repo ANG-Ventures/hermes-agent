@@ -11,7 +11,10 @@ reads that list, loads the named values and masks them exactly.
 
 * One ``stat`` per served-list candidate per call; the list is re-read only when its mtime/size moves.
 * Each value registers itself, each of its lines and each whitespace-separated token, all >= 6 chars,
-  so a block of backup codes is masked code by code. Shorter fragments are never registered.
+  so a block of backup codes is masked code by code. Shorter fragments are never registered. A
+  ``notes`` value registers only its code-shaped tokens (backup codes, PINs): its other tokens are
+  words, model numbers, dates, and as tokens they masked them in tool results and sent replies
+  (t_0c30bfb4).
 * Memory only, per (profile home, list file), bounded at ``_MAX_VALUES_PER_SESSION``. Grow-only: a
   refresh adds what the records hold now and never drops a form already loaded, so a value served
   earlier stays masked after its cache record is refreshed or removed. Fail-keep: an error reading the
@@ -19,13 +22,13 @@ reads that list, loads the named values and masks them exactly.
 * Logs counts only: never a value, a length or a prefix.
 * ``<fleet root>/state/secret-guard-off`` turns it off.
 
-Stored assistant replies and gateway log lines (t_6561e4ed, ``security.redact_served_in_replies_and_logs``,
-default on) use a narrower set: whitespace tokens of a ``notes`` value are left out. A free-text note's
-tokens are ordinary words; with them, 1,973 of 50,610 assistant replies in the 7 days to 2026-12-09
-would have changed, without them 0. The log formatter uses only what is already in memory (a dictionary
-miss when nothing was served). The session store loads a session that is not in memory from its ledger
-(one stat when it has none). What a platform already showed is never changed: the session store masks
-what it STORES, the formatter what it LOGS.
+Stored assistant replies and gateway log lines (t_6561e4ed,
+``security.redact_served_in_replies_and_logs``, default on) use the same set (a ``notes`` value's word
+tokens are left out everywhere since t_0c30bfb4; its code-shaped tokens stay). With the words, 1,973 of
+50,610 assistant replies in the 7 days to 2026-12-09 would have changed, without them 0. The log
+formatter uses only what is already in memory (a dictionary miss when nothing was served). The session
+store loads a session that is not in memory from its ledger (one stat when it has none). What a platform
+already showed is never changed: the session store masks what it STORES, the formatter what it LOGS.
 """
 
 from __future__ import annotations
@@ -45,7 +48,44 @@ logger = logging.getLogger(__name__)
 MASK = "«redacted-served-secret»"
 MIN_LEN = 6
 _PRINTABLE_CLASS = "printable"
-_NOTES_CLASS = "notes"  # free text: its tokens are words, so replies/logs skip them (module docstring)
+_NOTES_CLASS = "notes"  # free text: only its code-shaped tokens are registered (module docstring)
+_ALNUM_RUN = re.compile(r"[A-Za-z]+|\d+")
+_DIGIT_GROUPS = re.compile(r"\d+(?:-\d+)+")  # 8246-1953: a grouped numeric code
+_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt].*)?|(\d{1,2})-(\d{1,2})-(\d{4})")  # 2026-12-10[T22:41:00Z]
+
+
+def _is_date(t: str) -> bool:
+    """A token that can be a calendar date: year 1900-2199, month 1-12, day 1-31 (either order in the
+    year-last form). ``8246-19-53`` has a date's widths and is not one (Prism f3464d0550d0)."""
+    m = _DATE.fullmatch(t)
+    if not m:
+        return False
+    if m.group(1):
+        y, a, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        ok = 1 <= a <= 12 and 1 <= b <= 31
+    else:
+        a, b, y = int(m.group(4)), int(m.group(5)), int(m.group(6))
+        ok = (1 <= a <= 12 and 1 <= b <= 31) or (1 <= a <= 31 and 1 <= b <= 12)
+    return ok and 1900 <= y <= 2199
+
+
+def _code_token(tok: str) -> bool:
+    """A note token that reads as a code (backup code, PIN), not a word, model number, date or address:
+    all digits or hyphen-joined digit groups, or letters and digits in 3+ runs that mix case, or in 4+ runs
+    (Prism 97f116dfe0c6, f3464d0550d0). A date or ISO timestamp is never a code (Prism 1dba6ce8cd3c)."""
+    t = tok.strip(".,;:!?()[]{}<>\"'`")
+    if _is_date(t):
+        return False
+    if t.isdigit() or _DIGIT_GROUPS.fullmatch(t):
+        return True
+    if not (any(c.isdigit() for c in t) and any(c.isalpha() for c in t)):
+        return False
+    runs = len(_ALNUM_RUN.findall(t))
+    if runs >= 3 and any(c.islower() for c in t) and any(c.isupper() for c in t):
+        return True  # k7Qp2xRa; a capitalised word plus digits (Windows11, iPhone16) is a word
+    return runs >= 4
+
+
 _SWITCH = "redact_served_in_replies_and_logs"
 _MAX_VALUES_PER_SESSION = 4096
 _MAX_SESSIONS = 256  # a multi-session gateway keeps at most this many lists in memory
@@ -136,14 +176,17 @@ def log_session_ids() -> tuple:
     return tuple(v for v in _raw_session_ids() if v)
 
 
-def _forms(value: str, tokens: bool = True):
+def _forms(value: str, tokens: bool = True, notes: bool = False):
     """The whole value, each line, each whitespace token (``tokens``); only those of MIN_LEN or more chars.
     Callers pass tokens only for digit-bearing values: prose (a name, a price, button text) never explodes
     into per-word masks for the rest of the session (Ace 2026-12-11 false-positive class).
-    Each also as it reads inside JSON text when that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
+    ``notes``: only code-shaped tokens (``_code_token``). Each also as it reads inside JSON text when
+    that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
     seen = set()
-    for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()),
-                 *(value.split() if tokens else ())):
+    toks = value.split() if tokens else ()
+    if notes:
+        toks = [t for t in toks if _code_token(t)]
+    for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()), *toks):
         if len(cand) < MIN_LEN:
             continue
         for form in (cand, json.dumps(cand)[1:-1], json.dumps(cand, ensure_ascii=False)[1:-1]):
@@ -266,12 +309,14 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = (), known_reply: tu
             continue
         if value is None:
             continue
-        for form in _forms(value, tokens=(cls != 'page-secret' or any(ch.isdigit() for ch in value))):
+        # A note's words are never a mask form on any path; its codes are (t_0c30bfb4, Prism 97f116dfe0c6).
+        toks = cls != 'page-secret' or any(ch.isdigit() for ch in value)
+        for form in _forms(value, tokens=toks, notes=cls == _NOTES_CLASS):
             if len(values) >= _MAX_VALUES_PER_SESSION:
                 _count("cap_reached")
                 break
             values[form] = None
-        for form in _forms(value, tokens=(cls != _NOTES_CLASS and (cls != 'page-secret' or any(ch.isdigit() for ch in value)))):
+        for form in _forms(value, tokens=toks, notes=cls == _NOTES_CLASS):
             if form in values:
                 reply[form] = None
     return (tuple(sorted(values, key=len, reverse=True)), tuple(sorted(reply, key=len, reverse=True)))

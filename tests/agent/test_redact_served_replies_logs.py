@@ -321,7 +321,7 @@ def test_notes_tokens_are_left_out_of_replies_but_the_whole_note_is_masked(fleet
     note = "Account recovery: question answer Wombat-77"
     _serve(fleet, note, cls="notes")
     _serve(fleet, "k7Qp2xRa m3Vt9LzB", cls="otp")
-    assert "recovery:" in secret_served.served_values()  # tool-result set (t_14d686fc) unchanged
+    assert "recovery:" not in secret_served.served_values()  # nor in tool results (t_0c30bfb4)
     out = secret_served.redact_served_in_stored(f"The account recovery steps. Code m3Vt9LzB. Note: {note}", SID,
                                                 str(fleet / "profiles" / "worker"))
     assert out == f"The account recovery steps. Code {MASK}. Note: {MASK}"
