@@ -3270,8 +3270,9 @@ def _record_task_failure(
     expected_run_id: Optional[int] = None,
     precondition: Optional[Callable[[sqlite3.Connection], bool]] = None,
     restore_origin: Optional[tuple] = None,
+    count_failure: bool = True,
 ) -> bool:
-    """Record a non-success outcome (spawn_failed / crashed / timed_out)
+    """Record a non-success outcome (spawn_failed / crashed / timed_out / capped)
     and maybe trip the circuit breaker.
 
     Unified replacement for the old spawn-only ``_record_spawn_failure``.
@@ -3347,7 +3348,9 @@ def _record_task_failure(
         # ``infrastructure=True``: the host refused the spawn (no restart-safe
         # scope, #114720) — the run is closed with ``infrastructure: true`` but
         # ``consecutive_failures`` is left alone and the breaker never trips.
-        failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
+        # ``count_failure=False``: a run that ended on its own cap (``capped``) is not a fault, so it is
+        # recorded like ``infrastructure`` (run closed, counter unchanged, breaker never trips).
+        failures = int(row["consecutive_failures"]) + (0 if infrastructure or not count_failure else 1)
 
         # Per-task override wins over both caller-supplied and default
         # thresholds. None (the common case) falls through.
@@ -3361,7 +3364,7 @@ def _record_task_failure(
             effective_limit = int(failure_limit)
             limit_source = "dispatcher"
 
-        if not infrastructure and (force_trip or failures >= effective_limit):
+        if not infrastructure and count_failure and (force_trip or failures >= effective_limit):
             # Trip the breaker.
             # ``block_kind`` types the resulting block when the caller knows
             # WHY it is unrecoverable (e.g. an unusable workspace anchor is a

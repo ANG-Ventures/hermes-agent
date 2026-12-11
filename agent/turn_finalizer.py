@@ -124,10 +124,11 @@ def _assistant_row_missing_visible_text(msg: dict) -> bool:
 def _record_kanban_budget_exhausted(
     kanban_task: str, api_call_count: int, max_iterations: int, logger: logging.Logger
 ) -> None:
-    """Record a terminal ``timed_out`` outcome for a kanban worker out of budget.
+    """Record a terminal ``capped`` outcome for a kanban worker out of iteration budget.
 
-    Routed via ``_record_task_failure`` (not ``kanban_block``) so it counts toward the
-    consecutive-failure circuit breaker. Idempotent via the ``_end_run`` CAS
+    A cap is not a failure: routed via ``_record_task_failure(count_failure=False)`` so the run is
+    closed and the claim released, but ``consecutive_failures`` is unchanged and the circuit
+    breaker never trips on it. Idempotent via the ``_end_run`` CAS
     (``WHERE ended_at IS NULL``), so safe from multiple exit paths.
 
     This is a bounded fallback (#87096): the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``)
@@ -145,9 +146,10 @@ def _record_kanban_budget_exhausted(
                 kanban_task,
                 error=(
                     f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
-                    "task could not complete within the allowed iterations"
+                    "run capped before the task completed"
                 ),
-                outcome="timed_out",
+                outcome="capped",
+                count_failure=False,
                 release_claim=True,
                 end_run=True,
                 event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},

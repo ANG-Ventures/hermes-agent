@@ -152,7 +152,7 @@ def test_background_review_fork_does_not_fail_parent_task():
 
 
 def test_real_worker_still_records_failure():
-    """Negative control: a genuine worker must still trip the circuit."""
+    """Negative control: a genuine worker still records its capped run (not counted as a failure)."""
     agent = _BudgetAgent(max_iterations=300)
 
     # Upstream split kanban_db; finalize_turn reads connect/_record_task_failure from the
@@ -162,7 +162,7 @@ def test_real_worker_still_records_failure():
         _finalize(agent, api_call_count=300)
 
     assert rec.call_count == 1, (
-        "real worker budget exhaustion must still advance the dispatcher's "
-        "consecutive-failure circuit"
+        "real worker budget exhaustion must still close its kanban run"
     )
-    assert rec.call_args.kwargs.get("outcome") == "timed_out"
+    assert rec.call_args.kwargs.get("outcome") == "capped"
+    assert rec.call_args.kwargs.get("count_failure") is False

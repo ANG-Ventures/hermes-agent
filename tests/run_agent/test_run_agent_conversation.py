@@ -1901,7 +1901,7 @@ class TestRunConversation:
         assert result["completed"] is False
 
         # _record_task_failure should have been called exactly once for
-        # the exhaustion event, with outcome="timed_out".
+        # the exhaustion event, with outcome="capped" (not counted as a failure).
         assert mock_record_failure.call_count == 1, (
             f"Expected exactly 1 _record_task_failure call, "
             f"got {mock_record_failure.call_count}. "
@@ -1910,7 +1910,8 @@ class TestRunConversation:
         call = mock_record_failure.call_args_list[0]
         # Positional: (conn, task_id, ...)
         assert call.args[1] == "t_test_task_123"
-        assert call.kwargs.get("outcome") == "timed_out"
+        assert call.kwargs.get("outcome") == "capped"
+        assert call.kwargs.get("count_failure") is False
         assert call.kwargs.get("release_claim") is True
         assert call.kwargs.get("end_run") is True
 

@@ -24,7 +24,7 @@ Retry authority is POSITIVE and TYPED — never inferred from an outcome shape:
   the model would resurrect explicitly cancelled work);
 * a turn that ended through the bounded terminal settlement is never retried
   (``agent/turn_finalizer.py::_record_kanban_budget_exhausted`` already recorded
-  ``outcome="timed_out"`` and released the claim — #87096);
+  ``outcome="capped"`` and released the claim — #87096);
 * before EVERY attempt the worker proves it still owns the exact live run and
   unexpired claim lease (``worker_claim_is_live``). The proof is the carrier the
   dispatcher pinned at spawn — ``HERMES_KANBAN_DB`` + ``HERMES_KANBAN_RUN_ID`` +
