@@ -1850,5 +1850,27 @@
       "cli",
       "tui"
     ]
+  },
+  {
+    "feature": "Claude relay lanes replay tool-call arguments in the provider's generated key order (send-path canonicalization keeps compact separators, drops sort_keys there); every other lane keeps upstream's sorted bytes; prompt_caching.keep_tool_arg_order: false sorts everywhere",
+    "tests": [
+      "tests/agent/test_tool_args_key_order.py",
+      "tests/agent/test_canon_args_memo_parity.py"
+    ],
+    "paths": [
+      "agent/conversation_loop.py",
+      "agent/turn_request_assembly.py",
+      "agent/chat_completion_helpers.py",
+      "agent/chat_completion_helpers_*.py"
+    ],
+    "why": "Diverges upstream d99e2a29d6 (_canonicalize_tool_call_arguments, sort_keys=True). The claude-apx seat proxy splices the generated tool_use bytes back only on the instance holding the record, so a sorted caller sent different bytes from each instance of one seat and split the prompt cache (t_0299a988: 92.8% of replaced blocks differ by key order only; t_bcf59edc: 126 of 725 calls read under 20% after a door switch). The stored arguments are provider bytes on every path and json.loads keeps their order, so the unsorted form is still a pure function of the stored string. On a parity merge keep the sort_keys parameter, the keep-order memo key and both call sites (t_3b409d8a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli",
+      "tui"
+    ]
   }
 ]

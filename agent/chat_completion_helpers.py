@@ -4563,8 +4563,8 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
     for api_msg in api_messages:
         if isinstance(api_msg.get("content"), str):
             api_msg["content"] = api_msg["content"].strip()
-    from agent.conversation_loop import _canonicalize_api_tool_calls, _clone_message_for_send
-    _canonicalize_api_tool_calls(api_messages)
+    from agent.conversation_loop import _canonicalize_api_tool_calls, _clone_message_for_send, _tool_args_sort_keys
+    _canonicalize_api_tool_calls(api_messages, _tool_args_sort_keys(getattr(agent, "provider", None)))
     # Third closing pass of the main path: lone surrogates -> U+FFFD (else the SDK's utf-8
     # wire encode raises and burns the summary retries). The sanitizer is in-place and these
     # rows still share nested dicts with history, so clone first like the main path does.
