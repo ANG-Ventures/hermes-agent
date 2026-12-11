@@ -409,7 +409,7 @@ def _codex_efforts_for_route(model: Any, base_url: Any, *, is_codex_backend: boo
 
         if openai_model_rejects_reasoning(str(model or "")):
             return ()
-    # An id in NO_DISABLE_TIER_PREFIXES (gpt-6.2-astra) keeps its own ladder on a relay: the legacy set
+    # An id in NO_DISABLE_TIER_PREFIXES (gpt-6.2-astra, gpt-6.3-astra) keeps its own ladder on a relay: the legacy set
     # carries ``none``, which both origins 400 for it (measured 2026-11-18, t_eb830c20).
     bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
     if is_astra_model(model) and not bare.startswith(NO_DISABLE_TIER_PREFIXES) and not (
