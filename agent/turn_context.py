@@ -1187,14 +1187,24 @@ def _stamp_api_content_sidecar(
         _db = getattr(agent, "_session_db", None)
         if _db is None or not (isinstance(_row_id, int) or _in_place_compacted):
             return
+        # In-place compaction wrote the row from the LIVE dict, not through the persist override, so
+        # the content guard must match the bytes it wrote (t_1bd794a7: guarding on the clean override
+        # matched 0 rows and left the row with no sidecar).
+        _row_content = live_content if _in_place_compacted else durable_content
+        if _api_content == _row_content:
+            return
         try:
             if isinstance(_row_id, int):
-                write_user_row_content(agent, _turn_user_msg, agent.session_id, _row_id, durable_content,
-                                       api_content=_api_content)
+                _written = write_user_row_content(agent, _turn_user_msg, agent.session_id, _row_id, _row_content,
+                                                  api_content=_api_content)
             else:
                 # Compacted copies carry no row id; positional is safe only because
                 # archive_and_compact just made this message the newest active user row.
-                _db.set_latest_user_api_content(agent.session_id, durable_content, _api_content)
+                _written = _db.set_latest_user_api_content(agent.session_id, _row_content, _api_content)
+            if not _written:
+                logger.warning("api_content backfill matched 0 rows for session=%s row=%s",
+                               agent.session_id or "none",
+                               _row_id if isinstance(_row_id, int) else "latest-active-user")
         except Exception:
             logger.warning("api_content backfill failed for session=%s", agent.session_id or "none", exc_info=True)
 
