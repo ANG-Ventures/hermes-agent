@@ -1920,14 +1920,25 @@ class GatewayShutdownMixin:
             entered_stop = True
             await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
 
+        def _stop_owns_shutdown() -> bool:
+            return entered_stop or self._stop_task is not None or not self._running
+
         def _on_restart_done(task: asyncio.Task) -> None:
             # Fork (t_889c49cd): a restart task that ends before stop() (raised, or cancelled, even
             # before its first step) must not leave the gateway refusing every turn and every further
             # in-band restart for the life of the process. No retry. Hands off when stop() was entered
             # here, or when another stop owns the shutdown (it reads _restart_requested for its exit code).
-            if entered_stop or self._stop_task is not None or not self._running:
+            # The reset runs one loop step LATER and re-checks: a signal handler's
+            # create_task(runner.stop()) queued before this callback has run its first step by then, and
+            # stop() assigns _stop_task with no await before it, so the re-check sees that stop.
+            if _stop_owns_shutdown():
                 return
             exc = None if task.cancelled() else task.exception()
+            task.get_loop().call_soon(_reset_after_early_end, task, exc, context=Context())
+
+        def _reset_after_early_end(task: asyncio.Task, exc: BaseException | None) -> None:
+            if _stop_owns_shutdown():
+                return
             logger.warning(
                 "Restart task ended before stop() (%s); clearing drain so new turns are accepted; "
                 "follow-ups spooled during the drain replay at the next boot",
@@ -1937,6 +1948,9 @@ class GatewayShutdownMixin:
             self._draining = False
             self._restart_task_started = False
             self._restart_requested = False
+            # Else a later planned stop exits 75 (service restart) or launches the detached helper.
+            self._restart_via_service = False
+            self._restart_detached = False
             # The after-turn wait persists gateway_state=draining through this writer; put it back.
             if not getattr(self, "_external_drain_active", False):
                 self._scale_to_zero_status(self._serving_state(), "restart rollback: status restore failed")
