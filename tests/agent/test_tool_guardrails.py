@@ -265,9 +265,12 @@ def test_web_search_cap_blocks_after_limit_regardless_of_hard_stop():
     for i in range(3):
         assert controller.before_call("web_search", {"query": f"q{i}"}).action == "allow"
     decision = controller.before_call("web_search", {"query": "q4"})
-    assert decision.action == "block"
+    assert decision.action == "deny"  # this call refused; the turn continues
     assert decision.code == "loop_web_search_cap"
-    assert decision.should_halt is True
+    assert decision.should_halt is False
+    again = controller.before_call("web_search", {"query": "q5"})
+    assert again.action == "block" and again.code == "loop_web_search_cap"
+    assert again.should_halt is True
 
 
 
