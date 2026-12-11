@@ -184,7 +184,7 @@ class ToolCallSignature:
 class ToolGuardrailDecision:
     """Decision returned by the tool-call guardrail controller."""
 
-    action: str = "allow"  # allow | warn | block | halt
+    action: str = "allow"  # allow | warn | deny | block | halt  (deny: this call refused, turn continues)
     code: str = "allow"
     message: str = ""
     tool_name: str = ""
@@ -277,13 +277,20 @@ _DECISION_MESSAGES: dict[str, str] = {
     ),
     "loop_web_search_cap": (
         "Blocked web_search: this turn has already made {cap} web searches, the per-turn limit. "
-        "This looks like a runaway search loop. Work with the results you already have and give the user your answer."
+        "web_search is capped for the rest of this turn; your other tools remain available. "
+        "Calling web_search again this turn ends the turn."
     ),
     "loop_subagent_cap": (
         "Blocked delegate_task: this turn has already spawned {count} subagents (limit {cap}). "
-        "This looks like a runaway delegation loop. Finish the work with the results you have and answer the user."
+        "Spawning subagents is capped for the rest of this turn; delegate_task control actions and your "
+        "other tools remain available. Spawning again this turn ends the turn."
     ),
 }
+
+# A second over-cap call to the same capped tool in one turn halts the turn (runaway guard).
+_LOOP_CAP_REPEAT_MESSAGE = (
+    "Stopped {tool_name}: called again after its per-turn cap ({cap}) was reported this turn."
+)
 
 _IDENTICAL_CALL_NOTICE = (
     "[hermes note: this is the {ordinal} consecutive identical call to "
@@ -339,6 +346,7 @@ class ToolCallGuardrailController:
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
+        self._loop_cap_denied: set[str] = set()
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -549,8 +557,8 @@ class ToolCallGuardrailController:
     def _check_loop_cap(
         self, tool_name: str, args: Mapping[str, Any], signature: ToolCallSignature,
     ) -> ToolGuardrailDecision | None:
-        """Block once a per-turn cap is reached (BEFORE the call, so the (cap+1)-th is refused), else advance
-        the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
+        """Refuse once a per-turn cap is reached (BEFORE the call: the (cap+1)-th is denied and the turn
+        continues; a further over-cap call halts it), else advance the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
         spec = _LOOP_CAPS.get(tool_name)
         if spec is None:
             return None
@@ -558,7 +566,12 @@ class ToolCallGuardrailController:
         cap, count = getattr(self.config.loop_caps, cap_field), getattr(self, count_attr)
         increment = 1 if tool_name == "web_search" else (_subagent_spawn_count(args) if cap else 0)
         if increment and cap and count >= cap:
-            return self._decide("block", code, tool_name, count, signature, cap=cap)
+            # First over-cap call: refuse only this tool, the turn continues. A repeat halts the turn.
+            if tool_name in self._loop_cap_denied:
+                return self._decide("block", code, tool_name, count, signature,
+                                    message=_LOOP_CAP_REPEAT_MESSAGE.format(tool_name=tool_name, cap=cap))
+            self._loop_cap_denied.add(tool_name)
+            return self._decide("deny", code, tool_name, count, signature, cap=cap)
         setattr(self, count_attr, count + increment)
         return None
 
