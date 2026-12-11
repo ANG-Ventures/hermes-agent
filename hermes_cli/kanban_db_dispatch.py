@@ -3491,19 +3491,23 @@ def _record_task_failure(
             # Below threshold.
             if release_claim:
                 # Spawn path: restore the claimed source phase + clear claim.
+                # A ``count_failure=False`` (capped) run is not a failure: it leaves the previous
+                # ``last_failure_error`` in the task diagnostics as it was.
                 conn.execute(
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                    "consecutive_failures = ?, last_failure_error = ? "
+                    "consecutive_failures = ?, "
+                    "last_failure_error = CASE WHEN ? THEN ? ELSE last_failure_error END "
                     "WHERE id = ? AND status = 'running'",
-                    (_kdb.requeue_status(conn, retry_status), failures, error[:500], task_id),
+                    (_kdb.requeue_status(conn, retry_status), failures,
+                     int(count_failure), error[:500], task_id),
                 )
             else:
                 # Timeout/crash path: caller already restored the source phase.
                 conn.execute(
                     "UPDATE tasks SET consecutive_failures = ?, "
-                    "last_failure_error = ? WHERE id = ?",
-                    (failures, error[:500], task_id),
+                    "last_failure_error = CASE WHEN ? THEN ? ELSE last_failure_error END WHERE id = ?",
+                    (failures, int(count_failure), error[:500], task_id),
                 )
             if end_run:
                 # Spawn path: close the open run with outcome.
