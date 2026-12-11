@@ -114,11 +114,14 @@ ULTRAFAST_CAPABILITY_CONTRACT: Mapping[str, Any] = MappingProxyType(
 #: silently drop ``agent.service_tier: ultrafast``.
 ULTRAFAST_NOT_SUPPORTED: Mapping[str, str] = MappingProxyType(
     {
-        model: "not listed in the Ultrafast guide (checked 2026-11-19)"
-        for model in (
-            "gpt-6-sol", "gpt-6-sol-pro", "gpt-6-luna", "gpt-6-luna-pro",
-            "gpt-6.1-sol-pro", "gpt-6.1-terra", "gpt-6.1-terra-pro",
-        )
+        **{
+            model: "not listed in the Ultrafast guide (checked 2026-11-19)"
+            for model in (
+                "gpt-6-sol", "gpt-6-sol-pro", "gpt-6-luna", "gpt-6-luna-pro",
+                "gpt-6.1-sol-pro", "gpt-6.1-terra", "gpt-6.1-terra-pro",
+            )
+        },
+        "gpt-6.3-astra": "codex catalog lists only the priority (Fast) tier; no Ultrafast turn measured (2026-12-11)",
     }
 )
 

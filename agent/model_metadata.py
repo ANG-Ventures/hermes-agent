@@ -465,6 +465,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     "gpt-6.1-sol": 1050000,  # -pro too (OpenAI model page + OpenRouter live 2026-09-29)
     # models.dev limit.context 1,050,000 (input 922,000 / output 128,000), read 2026-11-17.
     "gpt-6.2-sol": 1050000, "gpt-6.2-astra": 1050000,
+    "gpt-6.3-astra": 1050000,  # models.dev limit.context 1,050,000 (input 922,000 / output 128,000), 2026-12-11
     "gpt-6.1-terra": 1050000,  # -pro too (models.dev limit.context 1,050,000; OpenRouter lists -pro, 2026-11-06)
     "gpt-6-sol": 1050000, "gpt-6-luna": 1050000,  # -pro too (OpenRouter live 2026-09-22)
     "gpt-5.6-luna": 1050000, "gpt-5.6-terra": 1050000, "gpt-5.6-sol": 1050000, "gpt-5.5": 1050000,
@@ -2038,6 +2039,8 @@ _CODEX_OAUTH_CONTEXT_FALLBACK: Dict[str, int] = {
     "gpt-6.1-terra": 500_000,
     # GPT-6.2 (2026-11-17, client_version 0.169.0): sol advertises 500,000, astra 272,000.
     "gpt-6.2-sol": 500_000, "gpt-6.2-astra": 272_000,
+    # GPT-6.3 Astra (2026-12-11, listed at client_version >= 0.177.1): context_window 272,000.
+    "gpt-6.3-astra": 272_000,
     "gpt-5.1-codex-max": 272_000, "gpt-5.1-codex-mini": 272_000, "gpt-5.3-codex": 272_000,
     "gpt-5.3-codex-spark": 128_000, "gpt-5.2-codex": 272_000, "gpt-5.4-mini": 272_000,
     "gpt-5.6-sol": 272_000, "gpt-5.6-terra": 272_000, "gpt-5.6-luna": 272_000, "gpt-daybreak-blue-latest": 272_000,
@@ -2080,6 +2083,9 @@ _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT: Dict[str, int] = {
     # the same ~922,000 ceiling as gpt-6.1-sol. 900K keeps the >=11K margin. EXACT entries. A live catalog
     # that still publishes max_context_window 872,000 caps the bump there (#105443).
     "gpt-6.2-sol": 900_000, "gpt-6.2-astra": 900_000,
+    # GPT-6.3 Astra: catalog context_window 272,000, max_context_window 872,000 (2026-12-11). Request
+    # bisection on the codex responses endpoint: 918,028 accepted, 925,028 rejected. 900K, EXACT.
+    "gpt-6.3-astra": 900_000,
 }
 _CODEX_OAUTH_STALE_ADVERTISED_CTX = 272_000  # the only advertised value the bump may override
 # Slugs whose catalog advertises a NON-272K value that is still below the verified cap. Measured
@@ -2100,6 +2106,7 @@ _CODEX_900K_ELIGIBLE_BASES = frozenset({
     "gpt-6.1-sol",  # measured ceiling 922,000 (2026-09-30 bisection)
     "gpt-6.1-terra",  # catalog max_context_window 872,000; 832,408-token request OK (2026-11-06)
     "gpt-6.2-sol", "gpt-6.2-astra",  # 918,028-token request OK, 925,028 rejected (2026-11-17)
+    "gpt-6.3-astra",  # 918,028-token request OK, 925,028 rejected (2026-12-11)
 })
 _CODEX_900K_SNAPSHOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
