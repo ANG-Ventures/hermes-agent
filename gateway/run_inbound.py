@@ -1569,9 +1569,15 @@ class GatewayInboundMixin:
             _rescued = self._rescue_orphaned_overflow(_quick_key, _orphan_adapter)
             if _rescued is None:
                 return event, source, is_internal
+            from gateway import queue_mgmt
+            _command = queue_mgmt.is_command_item(_rescued)
+            if _command:   # never run as text (t_77ff55e8): back in the slot, the rest behind it in order
+                self._put_back_at_head(_quick_key, _orphan_adapter, _rescued)
             # Into the slot when the chain was a single orphan (post-turn drain picks it up),
             # otherwise into overflow behind the already-staged next orphan.
             self._enqueue_fifo(_quick_key, event, _orphan_adapter)
+            if _command:   # no turn here: base.py's drain hands the command to _handle_message
+                return None, source, is_internal
             # Same session key by construction; carry the orphan's own source so reply anchors /
             # thread metadata point at the message actually being answered.
             _rescued_source = getattr(_rescued, "source", None)
@@ -1585,8 +1591,7 @@ class GatewayInboundMixin:
         """A released command item (t_77ff55e8) runs through this handler as if typed at idle. When it
         starts no turn (handled, refused, emergency stop, hook deny, exception), nothing promotes the
         item behind it: promote the overflow head into the empty slot, once, for base.py to dispatch."""
-        from gateway import queue_mgmt
-        event._queue_released = False   # this item is taken once
+        event._command_release_taken = True   # one-shot; the release mark stays for the orphan rescue
         key = self._session_key_for_source(event.source)
         generation = getattr(self._session_state(key).persistent, "run_generation", None)
         try:
@@ -1598,17 +1603,16 @@ class GatewayInboundMixin:
                 if (isinstance(slot, dict) and slot.get(key) is None
                         and getattr(self._session_state(key).persistent, "run_generation", None) == generation):
                     head = self._select_and_dequeue(key, adapter)
-                    if head is not None:
-                        head._queue_released = True
-                        slot[key] = head
-                        queue_mgmt.log_items(self, "promote_after_command", key, [head])
+                    if head is not None:   # keeps a successor the dequeue staged (Prism 44c035aeea76)
+                        self._put_back_at_head(key, adapter, head)
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
         interrupt → get/create session → build context → run agent → return response."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         from gateway import queue_mgmt
-        if getattr(event, "_queue_released", False) is True and queue_mgmt.is_command_item(event):
+        if (getattr(event, "_queue_released", False) is True and not getattr(event, "_command_release_taken", False)
+                and queue_mgmt.is_command_item(event)):
             return await self._hm_released_command(event)
         _admitted = await self._hm_admit_event(event)
         if _admitted is None:
@@ -1752,7 +1756,10 @@ class GatewayInboundMixin:
                 return _limit_message
             _claim_state.turn.lease = _active_session_lease
             # Registry refusal must leave the orphan FIFO untouched.
-            event, source, is_internal = self._hm_rescue_orphaned_fifo(event, source, is_internal, _quick_key)
+            _rescued, source, is_internal = self._hm_rescue_orphaned_fifo(event, source, is_internal, _quick_key)
+            if _rescued is None:   # an orphaned command item went back to the slot (t_77ff55e8)
+                return None
+            event = _rescued
             _claim_state.turn.event = event
             from hermes_cli.observability.shared_metrics_gateway import start_reply_clock
             start_reply_clock(source, internal=is_internal)

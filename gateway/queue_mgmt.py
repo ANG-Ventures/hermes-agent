@@ -57,17 +57,12 @@ def is_person_item(runner: Any, event: Any) -> bool:
 
 
 def is_command_item(event: Any) -> bool:
-    """THE one predicate for "this queue item is a command item" (t_77ff55e8): a person's item whose
-    text resolves to a gateway slash command. At release it goes to ``_handle_message`` through the
-    adapter slot, never into a turn as text; nothing merges into it and it merges into nothing."""
-    if event is None or getattr(event, "internal", False):
-        return False
-    try:
-        name = event.get_command()
-        from hermes_cli.commands import resolve_command
-        return bool(name) and resolve_command(name) is not None
-    except Exception:
-        return False
+    """THE one predicate for "this queue item is a command item" (t_77ff55e8): a person's item that is
+    one of the four queueable commands with arguments (``queueable_command``). At release it goes to
+    ``_handle_message`` through the adapter slot, never into a turn as text; nothing merges into it and
+    it merges into nothing. Every other slash text in the queue is handled as on main."""
+    return event is not None and not getattr(event, "internal", False) and queueable_command(
+        getattr(event, "text", None) or "")
 
 
 QUEUED_COMMANDS = frozenset({"model", "reasoning", "fast", "boomerang"})

@@ -169,6 +169,8 @@ class _Rig:
                 return await runner._handle_message(event)   # the REAL handler, busy or idle
             # A plain turn, as the queue-release rig runs it (the real handler's claim, rescue, gate).
             event, _src, _internal = runner._hm_rescue_orphaned_fifo(event, _source(), False, KEY)
+            if event is None:                  # an orphaned command item went back to the slot
+                return None
             if await qm.gate_stopped_event(runner, KEY, event, adapter):
                 return None
             generation = runner._begin_turn_run_generation(KEY)
@@ -214,15 +216,16 @@ def _active_texts(rig):
 
 # ---------------------------------------------------------------------------------------- predicate
 
-@pytest.mark.parametrize("text, item, queueable", [
-    ("/model fable", True, True), ("/m fable", True, True), ("/reasoning high", True, True),
-    ("/fast on", True, True), ("/fast status", True, False), ("/boomerang fix it", True, True),
-    ("/model", True, False), ("/fast", True, False), ("/new", True, False), ("/stop", True, False),
-    ("hello", False, False), ("/not-a-command x", False, False),
+@pytest.mark.parametrize("text, item", [
+    ("/model fable", True), ("/m fable", True), ("/reasoning high", True), ("/model@Bot fable", True),
+    ("/fast on", True), ("/fast status", False), ("/boomerang fix it", True),
+    ("/model", False), ("/fast", False), ("/new", False), ("/stop", False), ("/new@Bot", False),
+    ("/new@Bot now", False), ("/reset x", False), ("hello", False), ("/not-a-command x", False),
 ])
-def test_the_one_predicate(text, item, queueable):
+def test_the_one_predicate(text, item):
+    # A command item is ONLY one of the four with arguments (F149 H1): every other slash text as on main.
     assert qm.is_command_item(_msg(text)) is item
-    assert qm.queueable_command(text) is queueable
+    assert qm.queueable_command(text) is item
     assert qm.is_command_item(_msg(text, internal=True)) is False   # a wake is never a command item
 
 
@@ -428,8 +431,105 @@ async def test_debounced_text_never_merges_into_or_past_a_command_item(monkeypat
     assert _active_texts(rig) == ["a", "/model fable", "b"]
 
 
-def test_orphan_rescue_never_runs_a_command_item_as_text(monkeypatch, tmp_path):
+@pytest.mark.asyncio
+async def test_orphaned_command_head_runs_first_then_the_plain_item_then_the_new_message(monkeypatch, tmp_path):
+    # F149 H2: an orphaned [command, plain] and a new message run command, plain, new; each once.
     rig = _Rig(monkeypatch, tmp_path)
+    rig.adapter.gateway_runner = rig.runner
     rig.runner._session_state(KEY).conversation.queued_events.extend([_msg("/model fable"), _msg("b")])
-    assert rig.runner._rescue_orphaned_overflow(KEY, rig.adapter) is None
-    assert _active_texts(rig) == ["/model fable", "b"]
+    await rig.adapter.handle_message(_msg("new"))
+    await rig.settle(expect=3)
+    await asyncio.sleep(0.2)
+    assert rig.timeline == [("model", "fable", False), "b", "new"]
+    assert _active_texts(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_queued_new_at_bot_never_resets_and_ends_as_on_main(monkeypatch, tmp_path):
+    # F149 H1: "/queue /new@Bot" and a leftover steer "/new@Bot" are not command items. On main
+    # refuse_command_prompt and the safety net both miss "new@bot", so the text is a turn's input.
+    rig = _Rig(monkeypatch, tmp_path)
+    resets = []
+    rig.runner._handle_reset_command = AsyncMock(side_effect=lambda *a, **k: resets.append(a))
+    await rig.start_first_turn()
+    assert await rig.busy("/queue /new@Bot") != COMMAND_QUEUED_REPLY
+    rig.runner._queue_leftover_steer("/new@Bot", _source(), KEY, display_metadata={})
+    rig.gate.set()
+    await rig.settle(expect=3)
+    await asyncio.sleep(0.2)
+    assert resets == []
+    assert rig.timeline == ["first", "/new@Bot", "/new@Bot"]
+
+
+@pytest.mark.asyncio
+async def test_model_at_bot_mid_turn_queues_and_runs_as_model(monkeypatch, tmp_path):
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    assert await rig.busy("/model@Bot fable") == COMMAND_QUEUED_REPLY
+    rig.gate.set()
+    await rig.settle(expect=2)
+    assert rig.timeline == ["first", ("model", "fable", False)]
+
+
+@pytest.mark.asyncio
+async def test_released_boomerang_turn_runs_before_the_plain_item_behind_it(monkeypatch, tmp_path):
+    # Prism 64ce1945e51b: a released command that falls through to a turn keeps the release mark, so
+    # the orphan rescue does not run the overflow item behind it first.
+    rig = _Rig(monkeypatch, tmp_path)
+    turns = []
+
+    async def boomerang_seed(event, source, key):   # the real handler rewrites the text and falls through
+        event.text = "BOOM seed"
+        return False, None
+
+    async def agent_turn(event, source, key, generation):
+        turns.append(event.text)
+        return None
+
+    rig.runner._hm_cmd_boomerang = boomerang_seed
+    rig.runner._handle_message_with_agent = agent_turn
+    await rig.start_first_turn()
+    await rig.busy("/boomerang summarize this")
+    await rig.busy("/queue later")
+    rig.gate.set()
+    await rig.settle(expect=1)
+    for _ in range(200):
+        if turns:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.2)
+    assert turns[:1] == ["BOOM seed"], (turns, rig.timeline)
+    assert "later" not in rig.timeline[:2]
+
+
+@pytest.mark.asyncio
+async def test_handled_command_with_a_wake_and_a_person_item_behind_loses_neither(monkeypatch, tmp_path):
+    # Prism 44c035aeea76: the stall promotion keeps any successor the dequeue staged in the slot.
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    await rig.busy("/model fable")
+    rig.runner._enqueue_fifo(KEY, _msg("wake", internal=True), rig.adapter)
+    await rig.busy("/queue p")
+    rig.gate.set()
+    await rig.settle(expect=4)
+    await asyncio.sleep(0.3)
+    assert rig.timeline[:2] == ["first", ("model", "fable", False)]
+    assert sorted(rig.timeline[2:]) == ["p", "wake"] and len(rig.timeline) == 4
+    assert _active_texts(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_debounced_text_that_cannot_merge_into_the_head_goes_before_the_command(monkeypatch, tmp_path):
+    # Prism b6610d349568: order head, text, command.
+    rig = _Rig(monkeypatch, tmp_path)
+    rig.adapter.gateway_runner = rig.runner
+    await rig.start_first_turn()
+    other = SessionSource(platform=Platform.TELEGRAM, chat_id="777", chat_type="dm", user_id="u2")
+    rig.runner._enqueue_fifo(KEY, MessageEvent(text="head", message_type=MessageType.TEXT, source=other,
+                                               message_id="h"), rig.adapter)
+    rig.adapter._busy_text_debounce_seconds = 60.0
+    await rig.adapter._queue_text_debounce(KEY, _msg("text"))
+    assert await rig.busy("/model fable") == COMMAND_QUEUED_REPLY
+    assert _active_texts(rig) == ["head", "text", "/model fable"]
+    rig.gate.set()
+    await rig.settle(expect=1)

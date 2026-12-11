@@ -612,9 +612,6 @@ class GatewayBusySessionMixin:
             pending_slot = getattr(adapter, "_pending_messages", None)
             if not isinstance(pending_slot, dict) or pending_slot.get(session_key):
                 return None  # slot occupied (busy) or no slot storage — promotion owns this
-            from gateway.queue_mgmt import is_command_item
-            if is_command_item(overflow[0]):
-                return None  # never run as text: the next drain hands it to _handle_message (t_77ff55e8)
             head = overflow.pop(0)
             # Keep the slot occupied so the drain promotes in order and a mid-chain arrival routes
             # to overflow instead of jumping the queue (same invariant as _promote_queued_event).
@@ -2283,7 +2280,7 @@ class GatewayBusySessionMixin:
             # when the stop outlived _hm_wait_for_stop_to_settle's bound.
             return t("gateway.busy.stop_settling", command=name)
         from gateway import queue_mgmt
-        if queue_mgmt.queueable_command(event.text):
+        if name in queue_mgmt.QUEUED_COMMANDS and queue_mgmt.queueable_command(event.text):
             return await self._busy_queue_command_item(event, event.text, quick_key, source)
         if handler_key:
             reject_key = self._BUSY_REJECT_TEXT.get(handler_key)
@@ -2424,8 +2421,10 @@ class GatewayBusySessionMixin:
         if refused:
             return refused
         flush = getattr(adapter, "_flush_text_debounce_now", None)
-        if callable(flush):   # text typed before the command takes its place first (typed order)
-            await flush(quick_key)
+        if callable(flush) and not await flush(quick_key):   # text typed before the command goes first
+            state = adapter._text_debounce_store().pop(quick_key, None)   # it could not merge into the head:
+            if state is not None:                                          # its own FIFO item (Prism b6610d349568)
+                self._enqueue_fifo(quick_key, state.event, adapter)
         item = self._busy_queued_copy(event, text)
         self._enqueue_fifo(quick_key, item, adapter)
         queue_mgmt.log_items(self, "add", quick_key, [item])
