@@ -978,7 +978,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
         from hermes_cli import kanban_operator_read as _kor
         if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
             problems.append(f"body: {operator_read}")
-        if (factory := kb.factory_first_refusal(args.title, args.body, creator_task_id)):
+        # The body the write checks: create_task may first mint a worktree as scratch with a `Repo:` line.
+        _scratch = kb.mint_scratch_rewrite(ws_kind, ws_path, branch_name, args.body,
+                                           project_id=getattr(args, "project", None),
+                                           workspace_of=getattr(args, "workspace_of", None),
+                                           continues=getattr(args, "continues", None))
+        if (factory := kb.factory_first_refusal(args.title, _scratch[0] if _scratch else args.body,
+                                                creator_task_id)):
             problems.append(f"body: {factory}")
         with kbc.connect_closing() as conn:
             print(kvi.why_report(conn, "create", None, problems))

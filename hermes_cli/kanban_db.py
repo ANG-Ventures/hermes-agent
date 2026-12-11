@@ -6170,6 +6170,24 @@ def factory_first_refusal(title: Optional[str], body: Optional[str],
     return None
 
 
+def mint_scratch_rewrite(workspace_kind: Optional[str], workspace_path: Optional[str], branch_name: Optional[str],
+                         body: Optional[str], *, project_id: Optional[str] = None, workspace_of: Optional[str] = None,
+                         continues: Optional[str] = None, board: Optional[str] = None):
+    """``(new body, notice)`` when :func:`create_task` would mint this worktree as scratch with an added ``Repo:``
+    line, else None. Writes nothing; ``create --why`` runs the factory-first check on this body (t_0cc370de)."""
+    if workspace_of is not None or continues:
+        return None
+    if project_id is None and workspace_kind not in (None, "scratch"):
+        try:
+            project_id = (_board_meta_for(board).get("project_id") or "").strip() or None
+        except Exception:
+            pass
+    if project_id:
+        return None
+    from hermes_cli import kanban_mint_scratch as _kms
+    return _kms.rewrite(workspace_kind, workspace_path, branch_name, body)
+
+
 def mint_cap_ledger_path(conn: sqlite3.Connection) -> Optional[Path]:
     """``<board db>.mint-cap.jsonl`` beside the connection's own db file; None for an in-memory/unnamed db.
 
@@ -6770,8 +6788,8 @@ def create_task(
     if workspace_of is None and not continues and not project_id:
         # A worktree on a checkout whose origin is an upstream we do not own can never rerun off the Studio:
         # mint scratch + `Repo:` + `Branch:` lines instead (t_efd1497a).
-        from hermes_cli import kanban_mint_scratch as _kms
-        _scratch = _kms.rewrite(workspace_kind, workspace_path, branch_name, body)
+        _scratch = mint_scratch_rewrite(workspace_kind, workspace_path, branch_name, body, project_id=project_id,
+                                        workspace_of=workspace_of, continues=continues, board=board)
         if _scratch is not None:
             body, _notice = _scratch
             workspace_kind, workspace_path, branch_name = "scratch", None, None

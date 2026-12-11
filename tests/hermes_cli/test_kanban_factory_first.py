@@ -338,7 +338,7 @@ def cli_board(tmp_path, monkeypatch):
     return home
 
 
-def _why(body):
+def _why(body, *extra):
     import argparse
 
     from hermes_cli import kanban as kc
@@ -346,7 +346,7 @@ def _why(body):
     root = argparse.ArgumentParser(prog="hermes")
     kc.build_parser(root.add_subparsers())
     args = root.parse_args(["kanban", "create", "relay gate flake", "--body", body, "--unhomed",
-                            "--assignee", "daedalus", "--why"])
+                            "--assignee", "daedalus", "--why", *extra])
     return kc._cmd_create(args)
 
 
@@ -366,3 +366,25 @@ def test_why_no_factory_problem_with_fallback_or_exempt_kind(cli_board, capsys, 
     out = capsys.readouterr().out
     assert "factory first" not in out
     assert "no refusal predicted" in out
+
+
+def test_why_sees_repo_line_the_scratch_rewrite_adds(cli_board, tmp_path, capsys):
+    """Prism 72276d12c496: a worktree on a foreign-fetch, own-push checkout mints scratch with ``Repo:`` added;
+    --why checks that body, as the write does."""
+    import subprocess
+
+    co = tmp_path / "fos"
+    subprocess.run(["git", "init", "-q", str(co)], check=True)
+    subprocess.run(["git", "-C", str(co), "remote", "add", "origin",
+                    "https://github.com/OtherOrg/fleet-ops-scripts.git"], check=True)
+    subprocess.run(["git", "-C", str(co), "remote", "set-url", "--push", "origin",
+                    "https://github.com/ANG-Ventures/fleet-ops-scripts.git"], check=True)
+    body = "Ask: fix the flaky relay gate test."
+    assert _why(body, "--workspace", f"worktree:{co}") == 0
+    out = capsys.readouterr().out
+    assert "factory first: ang-ventures/fleet-ops-scripts is a factory repo" in out
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title="relay gate flake", body=body, created_by="apollo",
+                           workspace_kind="worktree", workspace_path=str(co))
+        assert _count(conn) == 0
