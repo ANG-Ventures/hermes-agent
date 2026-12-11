@@ -512,15 +512,22 @@ def _held(rig):
     return [e.text for e in rig.runner._session_state(KEY).conversation.held_queue]
 
 
+async def _wait_stopped_task(task, timeout=10.0):
+    """Wait for the drain task /stop left running (the rig swallows its cancel), not a fixed sleep."""
+    done, _ = await asyncio.wait({task}, timeout=timeout)
+    if not done:
+        raise AssertionError(f"stopped drain task still running after {timeout}s")
+
+
 @pytest.mark.asyncio
 async def test_stop_while_drain_awaits_after_pop_holds_once_and_never_runs(monkeypatch, tmp_path):
     """Apollo send-back on fa32b6eb (1): /stop reclaims `a` while the drain still awaits; the drain's
     return must not re-mark it, so the uncancelled chain never runs it and held is exactly [a]."""
     rig = _Rig(monkeypatch, tmp_path)
-    gate, _task = await _queue_a_then_block_drain(rig, monkeypatch)
+    gate, task = await _queue_a_then_block_drain(rig, monkeypatch)
     gate.set()
     await rig.settle(expect=1)
-    await asyncio.sleep(0.3)
+    await _wait_stopped_task(task)
     assert rig.calls == ["ping"]
     assert _held(rig) == ["a"]
     state = rig.runner._session_state(KEY).conversation
@@ -547,7 +554,7 @@ async def test_stop_while_drain_awaits_then_cancel_after_drain_holds_once(monkey
     task.cancel()
     rig.adapter.send_gate.set()
     await rig.settle(expect=1)
-    await asyncio.sleep(0.3)
+    await _wait_stopped_task(task)
     assert rig.calls == ["ping"]
     assert _held(rig) == ["a"]
 
@@ -583,10 +590,10 @@ async def test_reclaimed_item_released_again_with_a_later_prompt_runs(monkeypatc
     recursion cap, put back in the slot once, and runs once."""
     rig = _Rig(monkeypatch, tmp_path)
     rig.runner._queue_release_mode = mode
-    gate, _task = await _queue_a_then_block_drain(rig, monkeypatch)
+    gate, task = await _queue_a_then_block_drain(rig, monkeypatch)
     gate.set()
     await rig.settle(expect=1)
-    await asyncio.sleep(0.3)
+    await _wait_stopped_task(task)
     assert _held(rig) == ["a"]
     if cap is not None:
         rig.runner._MAX_INTERRUPT_DEPTH = cap
@@ -611,10 +618,10 @@ async def test_reclaimed_event_at_the_recursion_cap_is_not_put_back(monkeypatch,
     not put the reclaimed event back in the slot (it is in held already)."""
     rig = _Rig(monkeypatch, tmp_path)
     rig.runner._MAX_INTERRUPT_DEPTH = 0
-    gate, _task = await _queue_a_then_block_drain(rig, monkeypatch)
+    gate, task = await _queue_a_then_block_drain(rig, monkeypatch)
     gate.set()
     await rig.settle(expect=1)
-    await asyncio.sleep(0.3)
+    await _wait_stopped_task(task)
     assert rig.calls == ["ping"]
     assert _held(rig) == ["a"]
     assert rig.adapter._pending_messages.get(KEY) is None
