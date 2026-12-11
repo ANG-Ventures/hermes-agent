@@ -2653,3 +2653,21 @@ def test_prose_unblock_when_mention_does_not_hide_the_predicate(
         )
         assert [(o.action, o.prs) for o in done] == [("unblocked", ("o/r#8",))]
         assert kb.get_task(conn, tid).status == "ready"
+
+
+def test_bare_line_start_unblock_when_overrides_an_earlier_predicate(
+    kanban_home: Path,
+) -> None:
+    # Prism b19e1766fad2 r2 (hermes-home grammar, Prism ed7411c110b4): a
+    # bare `unblock_when:` that starts its line is a declaration. It wins as
+    # the latest and is invalid, so the superseded PR gate stays off.
+    reason = "unblock_when: pr_merged:o/r#8\nunblock_when:"
+    assert prg._gate_ref_text(reason) is None
+    assert prg._gate_ref_text(
+        "unblock_when: pr_merged:o/r#8\n**unblock_when:** see thread") is None
+    with kb.connect() as conn:
+        tid = _blocked_card(conn, reason=reason)
+        prg.reevaluate_pr_gates(
+            conn, query_fn=_stub({("o/r", 8): _merged()}),
+        )
+        assert kb.get_task(conn, tid).status == "blocked"

@@ -1576,13 +1576,18 @@ _DEPLOY_PROBE_STARVED: list[tuple[str, str]] = []
 
 
 # ``unblock_when: <kind>:<arg>`` in a block reason (grammar owner:
-# hermes-home scripts/lib/unblock_when.py; the last one wins). Only a
-# ``kind:arg`` predicate counts, so a prose mention ("an unblock_when:
-# field") never overrides a real one.
+# hermes-home scripts/lib/unblock_when.py; the last one wins). A marker that
+# starts its line is a declaration even when its predicate is empty or not
+# ``kind:arg``: it overrides an earlier predicate and reads as invalid, so the
+# card stays blocked (Prism ed7411c110b4 / b19e1766fad2 r2). A marker inside a
+# sentence counts only with a ``kind:arg`` predicate, so a prose mention ("an
+# unblock_when: field") never overrides a real one (Prism b19e1766fad2 r1).
 _UNBLOCK_WHEN_RE = re.compile(
-    r"(?<![\w-])unblock_when[ \t]*:[*_]*[ \t]*`?([A-Za-z_]+:[^\s`]+)",
+    r"(?<![\w-])unblock_when[ \t]*:[*_]*[ \t]*`?([^\s`]*)",
     re.IGNORECASE,
 )
+_PREDICATE_RE = re.compile(r"[A-Za-z_]+:\S+")
+_LINE_LEAD = " \t`*>-"
 
 
 def _gate_ref_text(reason: Optional[str]) -> Optional[str]:
@@ -1591,15 +1596,21 @@ def _gate_ref_text(reason: Optional[str]) -> Optional[str]:
     An explicit ``unblock_when`` predicate is the card's gate: only a
     ``pr_merged:<o/r#n>`` predicate is this gate's to clear, and only its PR.
     A ruling, card or time predicate is never cleared by a PR named in the
-    prose around it (t_4111f879, t_47ee55d3). With no predicate the whole
-    reason is read, as before.
+    prose around it (t_4111f879, t_47ee55d3), and neither is an empty or
+    malformed line-start declaration. With no declaration the whole reason is
+    read, as before.
     """
     if not isinstance(reason, str):
         return reason
-    preds = _UNBLOCK_WHEN_RE.findall(reason)
-    if not preds:
+    last: Optional[str] = None
+    for m in _UNBLOCK_WHEN_RE.finditer(reason):
+        pred = m.group(1)
+        line_head = reason[reason.rfind("\n", 0, m.start()) + 1:m.start()]
+        if _PREDICATE_RE.fullmatch(pred) or not line_head.strip(_LINE_LEAD):
+            last = pred
+    if last is None:
         return reason
-    kind, _, arg = preds[-1].partition(":")
+    kind, _, arg = last.partition(":")
     arg = arg.rstrip(".,;")
     return arg if kind.lower() == "pr_merged" and arg else None
 
