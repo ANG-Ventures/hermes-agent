@@ -4985,6 +4985,10 @@ class BasePlatformAdapter(ABC):
         state.cancel_timer(unless=asyncio.current_task())
         state.task = None
         pending = self._pending_messages.get(session_key)
+        if pending is not None and self._command_item_queued(session_key):
+            store.pop(session_key, None)   # nothing merges into or past a queued command item
+            self.gateway_runner._enqueue_fifo(session_key, state.event, self)
+            return True
         if pending is not None and not self._can_merge_text_debounce_events(pending, state.event):
             return False
         store.pop(session_key, None)
@@ -4992,6 +4996,16 @@ class BasePlatformAdapter(ABC):
         inbox_log.log_slot_write(session_key, state.event, pending, self._pending_messages,
                                  path="adapter_debounce_flush")
         return True
+
+    def _command_item_queued(self, session_key: str) -> bool:
+        """A command item waits in the runner's queue (t_a8df7897): it is never a merge target and
+        nothing merges past it, so a follow-up takes its own FIFO place behind it."""
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None or not hasattr(runner, "_enqueue_fifo"):
+            return False
+        from gateway.queue_mgmt import is_command_item
+        queued = [self._pending_messages.get(session_key), *(runner._overflow_queue(session_key) or ())]
+        return any(is_command_item(e) for e in queued)
 
     def _discard_text_debounce(self, session_key: str) -> None:
         """Cancel and drop pending text debounce state for control commands."""
@@ -5262,7 +5276,10 @@ class BasePlatformAdapter(ABC):
         if event.message_type == MessageType.PHOTO:
             logger.debug("[%s] Queuing photo follow-up for session %s without interrupt", self.name, session_key)
             _head = self._pending_messages.get(session_key)
-            merge_pending_message_event(self._pending_messages, session_key, event)
+            if self._command_item_queued(session_key):
+                self.gateway_runner._enqueue_fifo(session_key, event, self)
+            else:
+                merge_pending_message_event(self._pending_messages, session_key, event)
             event._gateway_accepted = True
             inbox_log.log_slot_write(session_key, event, _head, self._pending_messages, path="adapter_photo")
             return
@@ -5275,8 +5292,11 @@ class BasePlatformAdapter(ABC):
             logger.debug("[%s] New message while session %s is active — queuing follow-up "
                          "(no interrupt, will cascade after current turn)", self.name, session_key)
             _head = self._pending_messages.get(session_key)
-            merge_pending_message_event(self._pending_messages, session_key, event,
-                                        merge_text=event.message_type == MessageType.TEXT)
+            if self._command_item_queued(session_key):
+                self.gateway_runner._enqueue_fifo(session_key, event, self)
+            else:
+                merge_pending_message_event(self._pending_messages, session_key, event,
+                                            merge_text=event.message_type == MessageType.TEXT)
             event._gateway_accepted = True
             inbox_log.log_slot_write(session_key, event, _head, self._pending_messages, path="adapter_default")
 

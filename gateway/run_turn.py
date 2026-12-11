@@ -4378,6 +4378,22 @@ class GatewayTurnMixin:
         # recursive drain sees it (a mid-chain /queue can't jump the queue).
         return self._promote_queued_event(session_key, adapter, _dequeue_pending_event(adapter, session_key))
 
+    def _put_back_at_head(self, session_key: str, adapter: Any, event: Any) -> None:
+        """Put a dequeued *event* back in the adapter slot; base.py's end-of-task drain hands it to a
+        fresh _handle_message with the rest still in overflow (the depth cap, a command item)."""
+        from gateway import queue_mgmt
+        # The drain already promoted the overflow head into the slot; merging would REPLACE it
+        # (two internal TEXT wakes never merge), losing an accepted wake (t_f36d21e8). Put the
+        # dequeued event back at the head and the slot's occupant back on the overflow front.
+        occupant = adapter._pending_messages.get(session_key)
+        if occupant is not None and occupant is not event:
+            self._session_state(session_key).conversation.queued_events.insert(0, occupant)
+        # The release mark keeps the orphan rescue from running item N+1 first
+        # (Prism 4f2cff4414e2: z1, z2, z3, z5, z4).
+        event._queue_released = True
+        adapter._pending_messages[session_key] = event
+        queue_mgmt.log_items(self, "put_back", session_key, [event])
+
     async def _run_agent_drain_pending(
         self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str],
         session_id: Optional[str] = None, *, channel_prompt: Optional[str] = None,
@@ -4471,8 +4487,15 @@ class GatewayTurnMixin:
             self._queue_leftover_steer(result["pending_steer"], source, session_key, internal=_steer_internal,
                                        display_metadata=result.get(_LEFTOVER_STEER_META) or {})
 
+        # A command item (t_a8df7897) goes back into the slot: base.py's end-of-task drain hands it to a
+        # fresh _handle_message after this turn ends, exactly as if typed at idle. Draining: spooled below.
+        if pending_event is not None and queue_mgmt.is_command_item(pending_event) and not self._draining:
+            if queue_mgmt.claim_inflight(self, session_key, pending_event):   # a reclaimed one is held
+                self._put_back_at_head(session_key, adapter, pending_event)
+            return None, None
+
         # Safety net: a pending slash command is never passed to the agent as user input.
-        if pending and pending.strip().startswith("/"):
+        if pending and pending.strip().startswith("/") and not queue_mgmt.is_command_item(pending_event):
             _pending_cmd_word = pending.strip().split(None, 1)[0][1:].lower()
             if _pending_cmd_word:
                 with suppress(Exception):

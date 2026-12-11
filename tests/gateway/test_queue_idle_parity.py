@@ -50,7 +50,17 @@ ROWS = (
     # F156 rows 26-29 and 32: tab or newline after the word; the word then only whitespace; a leading
     # non-breaking or zero-width space; a full-width slash; "/" and "/@Bot"
     "/new\tx", "/new\nx", "/new   ", "\u00a0/new", "\u200b/new", "\uff0fnew", "/", "/@Bot",
+    # t_a8df7897 step 1 rows 44-49: bare forms and status queries of the four queueable commands
+    "/reasoning", "/fast", "/m", "/fast STATUS", "/reasoning status", "/model status",
 )
+# t_a8df7897: the rows that are a command item (queue_mgmt.is_command_item), each with the command the idle
+# dispatch runs it as. Literal: a row that becomes or stops being a command item fails here.
+COMMAND_ITEMS = {
+    "/model x": "model", "/MODEL x": "model", " /model x": "model", "/model@Bot x": "model",
+    "/model@OtherBot x": "model", "/m x": "model", "/reasoning high": "reasoning", "/fast on": "fast",
+    "/fast status": "fast", "/boomerang do it": "boomerang", "/fast STATUS": "fast",
+    "/reasoning status": "reasoning", "/model status": "model",
+}
 
 # Half (2): the queue side refuses these, the idle dispatch starts a turn with the same text. A literal list,
 # one line of why per row; a row that appears or disappears without this list changing fails the tests below.
@@ -169,6 +179,26 @@ async def test_no_command_enters_the_queue_as_text(monkeypatch, wrap, text):
         assert queue == "gateway", (payload, idle, queue)
     # (2) queue refuses while idle starts a same-text turn: exactly the named list
     assert (queue == "gateway" and idle == "prompt") == (payload in QUEUE_ONLY), (payload, idle, queue)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap", ["{}", "/queue {}", "/queue edit 1 {}"])
+@pytest.mark.parametrize("text", ROWS)
+async def test_a_command_item_is_what_the_idle_dispatch_runs_as_that_command(monkeypatch, wrap, text):
+    """t_a8df7897 step 1, one-sided: a row the queue makes a command item reaches exactly that command at idle;
+    the rows that are command items are the literal COMMAND_ITEMS (a quick-command alias of /model is not)."""
+    runner, turns = _runner(monkeypatch)
+    payload = text if wrap == "{}" else qm.classify(MessageEvent(text=wrap.format(text), source=_source())).text
+    item = qm.is_command_item(MessageEvent(text=payload, source=_source()))
+    assert item == (text in COMMAND_ITEMS), (payload, item)
+    if not item:
+        return
+    turns.clear()
+    result = await runner._handle_message(MessageEvent(text=payload, source=_source(), message_id="m1"))
+    if COMMAND_ITEMS[text] == "boomerang":   # the idle handler rewrites the turn to the boomerang seed
+        assert len(turns) == 1 and turns[0] != payload and "delegate_task" in turns[0], turns
+    else:
+        assert result == f"handled:{COMMAND_ITEMS[text]}" and turns == [], (result, turns)
 
 
 @pytest.mark.asyncio

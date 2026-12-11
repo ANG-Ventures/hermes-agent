@@ -998,7 +998,8 @@ class GatewayBusySessionMixin:
         # refused; the merge clears the as-is flag, so the merged copy is prepared and the photo is seen.
         budget_depth, budget_cap = self._queue_budget(session_key, adapter, event)
         leftover_head = bool(getattr(existing, "_leftover_steer", False)) and budget_depth < budget_cap
-        same_security_context = existing is not None and not leftover_head and (
+        from gateway.queue_mgmt import is_command_item   # a command item is never a merge target
+        same_security_context = existing is not None and not leftover_head and not is_command_item(existing) and (
             getattr(existing, "internal", False) == getattr(event, "internal", False)
             and getattr(existing, "allow_gateway_control", True)
             == getattr(event, "allow_gateway_control", True)
@@ -2276,6 +2277,11 @@ class GatewayBusySessionMixin:
             # The user already stopped this turn; "wait or /stop first" would be false. Reached only
             # when the stop outlived _hm_wait_for_stop_to_settle's bound.
             return t("gateway.busy.stop_settling", command=name)
+        from gateway import queue_mgmt
+        if name in queue_mgmt.QUEUED_COMMANDS and queue_mgmt.queueable_command(event.text):
+            item = await self._busy_queue_command_item(event, event.text, quick_key, source)
+            if item is not None:   # else (no adapter slot, queue cap): handled as on main
+                return self._busy_command_item_ack(event, quick_key, source, item)
         if handler_key:
             reject_key = self._BUSY_REJECT_TEXT.get(handler_key)
             if reject_key is not None:
@@ -2365,27 +2371,29 @@ class GatewayBusySessionMixin:
         has_media = bool(getattr(event, "media_urls", None))
         if not queued_text and not has_media:
             return t("gateway.queue.usage")
+        if not has_media and queue_mgmt.queueable_command(queued_text):
+            item = await self._busy_queue_command_item(event, queued_text, quick_key, source)
+            if item is not None:   # else (no adapter slot, queue cap): refused below as on main
+                return self._busy_command_item_ack(event, quick_key, source, item)
         refused = queue_mgmt.refuse_command_prompt(queued_text) or queue_mgmt.cap_reply(self, quick_key, adapter)
         if refused:
             return refused
         _queued_event = None
         if adapter:
-            _queued_event = MessageEvent(
-                text=queued_text, message_type=event.message_type if has_media else MessageType.TEXT,
-                source=event.source, raw_message=event.raw_message, message_id=event.message_id,
-                media_urls=list(getattr(event, "media_urls", []) or []),
-                media_types=list(getattr(event, "media_types", []) or []),
-                media_text_inlined=list(getattr(event, "media_text_inlined", []) or []),
-                reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
-                reply_to_author_id=event.reply_to_author_id,
-                reply_to_author_name=event.reply_to_author_name,
-                reply_to_is_own_message=event.reply_to_is_own_message, auto_skill=event.auto_skill,
-                channel_prompt=event.channel_prompt, channel_context=event.channel_context,
-                internal=event.internal, timestamp=event.timestamp,
-                wake_kind=getattr(event, "wake_kind", None),
-            )
+            _queued_event = self._busy_queued_copy(event, queued_text)
             self._enqueue_fifo(quick_key, _queued_event, adapter)
             queue_mgmt.log_items(self, "add", quick_key, [_queued_event])
+        return self._busy_queue_ack(quick_key, source, _queued_event)
+
+    def _busy_command_item_ack(self, event: MessageEvent, quick_key: str, source, item) -> Optional[str]:
+        if getattr(event, "_hermes_startup_restore_replay", False):
+            return None   # a restart replay re-queues in order without a second ack (ruling Q2)
+        return self._busy_queue_ack(quick_key, source, item)
+
+    def _busy_queue_ack(self, quick_key: str, source, _queued_event) -> Optional[str]:
+        """The busy /queue ack; a queued command item gets the same one (t_a8df7897)."""
+        from gateway import queue_mgmt
+        adapter = self._delivery_adapter_for(source)
         depth = self._queue_depth(quick_key, adapter=adapter)
         held = queue_mgmt.held_note(self, quick_key)
         if not held and self._queue_ack_muted(source):
@@ -2394,6 +2402,45 @@ class GatewayBusySessionMixin:
             return self._queue_person_ack(quick_key, adapter, source, _queued_event) + held
         return (t("gateway.queue.queued") + (t("gateway.queue.queued_depth", depth=depth) if depth > 1 else "")
                 + held)
+
+    @staticmethod
+    def _busy_queued_copy(event: MessageEvent, text: str) -> MessageEvent:
+        """The queue item a busy ``/queue`` (or a queued command) makes of *event*, with *text*."""
+        has_media = bool(getattr(event, "media_urls", None))
+        return MessageEvent(
+            text=text, message_type=event.message_type if has_media else MessageType.TEXT,
+            source=event.source, raw_message=event.raw_message, message_id=event.message_id,
+            media_urls=list(getattr(event, "media_urls", []) or []),
+            media_types=list(getattr(event, "media_types", []) or []),
+            media_text_inlined=list(getattr(event, "media_text_inlined", []) or []),
+            reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
+            reply_to_author_id=event.reply_to_author_id,
+            reply_to_author_name=event.reply_to_author_name,
+            reply_to_is_own_message=event.reply_to_is_own_message, auto_skill=event.auto_skill,
+            channel_prompt=event.channel_prompt, channel_context=event.channel_context,
+            internal=event.internal, timestamp=event.timestamp,
+            wake_kind=getattr(event, "wake_kind", None),
+        )
+
+    async def _busy_queue_command_item(self, event: MessageEvent, text: str, quick_key: str, source):
+        """Mid-turn /model, /reasoning, /fast and /boomerang with arguments (t_a8df7897): one queue item,
+        handed to ``_handle_message`` when its turn in the queue comes (the drain puts it in the adapter
+        slot). The running turn is untouched. None: not queued (no adapter slot, queue cap)."""
+        from gateway import queue_mgmt
+        adapter = self._delivery_adapter_for(source)
+        if adapter is None or not isinstance(getattr(adapter, "_pending_messages", None), dict):
+            return None
+        if queue_mgmt.cap_reply(self, quick_key, adapter):
+            return None
+        flush = getattr(adapter, "_flush_text_debounce_now", None)
+        if callable(flush) and not await flush(quick_key):   # text typed before the command goes first
+            state = adapter._text_debounce_store().pop(quick_key, None)   # it could not merge into the head:
+            if state is not None:                                          # its own FIFO item (Prism b6610d349568)
+                self._enqueue_fifo(quick_key, state.event, adapter)
+        item = self._busy_queued_copy(event, text)
+        self._enqueue_fifo(quick_key, item, adapter)
+        queue_mgmt.log_items(self, "add", quick_key, [item])
+        return item
 
     def _queue_person_ack(self, quick_key: str, adapter: Any, source, queued_event) -> str:
         """The busy /queue ack, from the person's side (t_85d6a430): where HE stands and why it waits.

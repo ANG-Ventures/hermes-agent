@@ -118,7 +118,8 @@ async def test_model_sent_during_stop_runs_after_the_slot_frees():
 @pytest.mark.asyncio
 async def test_reject_command_without_a_stop_still_rejects_immediately():
     runner = _make_runner()
-    model_event = _event("/model fable")
+    # Bare /model keeps main's busy reply; "/model <name>" is queued since t_77ff55e8.
+    model_event = _event("/model")
     key = build_session_key(model_event.source)
     _start_running_turn(runner, key)
     calls = []
