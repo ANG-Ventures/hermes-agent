@@ -631,7 +631,7 @@ async def test_a_leftover_steer_naming_a_command_is_discarded_with_or_without_bo
     does: "/new@Bot" is discarded and logged as "/new" is, never run as the next turn."""
     runner, adapter, *_ = rig
     adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
-    assert runner._leftover_steer_names_a_command(text)
+    assert runner._held_steer_is_a_command(text)
     with caplog.at_level("INFO"):
         event, pending = await runner._run_agent_drain_pending(
             {"final_response": "ok", "pending_steer": text}, adapter, _source(), SK)
@@ -663,7 +663,7 @@ def test_a_leftover_steer_behind_a_follow_up_naming_a_command_is_discarded(rig, 
 @pytest.mark.parametrize("text", ["/Users/x/file", "//new", "plain text"])
 def test_text_that_names_no_command_still_passes(rig, text):
     runner, *_ = rig
-    assert not runner._leftover_steer_names_a_command(text)
+    assert not runner._held_steer_is_a_command(text)
     runner._queue_leftover_steer(text, _source(), SK, display_metadata={})
     assert [e.text for e in runner._session_state(SK).conversation.queued_events] == [text]
 
@@ -754,3 +754,36 @@ async def test_adapter_busy_ingress_refuses_slash_text_that_is_not_a_prompt_at_i
     assert sent == [runner._busy_slash_refusal(event)] and sent[0].startswith(f"Not sent: /{word} can't run mid-turn.")
     assert adapter._pending_messages == {} and not runner._overflow_queue(SK)
     assert agent.interrupted == [] and agent.steered == [] and agent.redirected == []
+
+
+@pytest.mark.asyncio
+async def test_busy_refusal_for_a_deferred_discord_interaction_is_handed_back_not_sent(rig, monkeypatch):
+    """Prism c8d041024114: a native interaction the adapter deferred (suppress_public_echo) answers itself;
+    the refusal goes back on event.deferred_reply_text and nothing is sent publicly."""
+    runner, adapter, agent, *_ = rig
+    adapter._send_with_retry = AsyncMock()
+    monkeypatch.setattr(runner, "_is_user_authorized_for_source", lambda source: True)
+    monkeypatch.setattr(runner, "_admit_bot_message_for_source", lambda source: True)
+    event = MessageEvent(text="/my-skill do X", source=_source(), message_id="s", message_type=MessageType.COMMAND)
+    event.suppress_public_echo = True
+    assert await runner._handle_active_session_busy_message(event, SK) is True
+    assert event.deferred_reply_text == runner._busy_slash_refusal(event) is not None
+    adapter._send_with_retry.assert_not_called()
+    assert adapter._pending_messages == {} and not runner._overflow_queue(SK)
+
+
+@pytest.mark.asyncio
+async def test_busy_slash_text_during_a_restart_drain_is_refused_not_queued(rig, monkeypatch):
+    """Prism 698513ddfc92: the drain notice said "queued for after restart" and the safety net then discarded
+    the item. Slash text that is not a prompt at idle is refused before the drain branch; nothing is queued."""
+    runner, adapter, agent, *_ = rig
+    sent = []
+    adapter._send_with_retry = AsyncMock(side_effect=lambda **kw: sent.append(kw["content"]))
+    monkeypatch.setattr(runner, "_is_user_authorized_for_source", lambda source: True)
+    monkeypatch.setattr(runner, "_admit_bot_message_for_source", lambda source: True)
+    monkeypatch.setattr(runner, "_queue_during_drain_enabled", lambda mode: True)
+    runner._draining = True
+    event = MessageEvent(text="/my-skill do X", source=_source(), message_id="s")
+    assert await runner._handle_active_session_busy_message(event, SK) is True
+    assert sent == [runner._busy_slash_refusal(event)] and sent[0].startswith("Not sent: /my-skill")
+    assert adapter._pending_messages == {} and not runner._overflow_queue(SK)

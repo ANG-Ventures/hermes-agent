@@ -4298,18 +4298,11 @@ class GatewayTurnMixin:
                                       path="leftover_steer")
 
     @staticmethod
-    def _leftover_steer_names_a_command(text: str) -> bool:
-        """True when the idle dispatch would not run a leftover steer as a prompt (``idle_command_word``).
-        Such a leftover takes main's path (``_queue_leftover_steer``), which discards and logs it;
-        ``/Users/x`` and other text are prompts."""
-        return bool(idle_command_word(text))
-
-    @staticmethod
     def _held_steer_is_a_command(text: str) -> bool:
-        """True when the gateway reads a held steer as a command (``MessageEvent.get_command`` on the text as
-        stored). Such a steer is discarded at the hold, as ea07 drops the leftover of a stopped turn. A steer a
-        person sends carries the origin header in front, so this is False for it: it is held and later runs
-        once as text."""
+        """True when the idle dispatch would not run a held or leftover steer as a prompt (``idle_command_word``
+        on the text as stored). A held one is discarded at the hold, as ea07 drops the leftover of a stopped
+        turn; a leftover takes main's path (``_queue_leftover_steer``), which discards and logs it. A steer a
+        person sends carries the origin header in front, so this is False for it; ``/Users/x`` is text."""
         return bool(idle_command_word(text))
 
     @staticmethod
@@ -4341,7 +4334,7 @@ class GatewayTurnMixin:
         if result.get("interrupted") and result.get("interrupt_message"):
             return False
         items = queue_mgmt.active_items(self, session_key, adapter)
-        if (not items and getattr(self, "_draining", False)) or self._leftover_steer_names_a_command(text):
+        if (not items and getattr(self, "_draining", False)) or self._held_steer_is_a_command(text):
             return False
         leftover = self._leftover_steer_event(text, result.get(_LEFTOVER_STEER_META), source, channel_prompt)
         place = queue_mgmt.leftover_steer_index(self, session_key, items, generation=generation)

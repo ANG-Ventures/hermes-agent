@@ -20,7 +20,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbox_log
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType, idle_command_word
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.wake_kind import DEADMAN_WAKE_NAME
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
@@ -2077,7 +2077,7 @@ class GatewayBusySessionMixin:
     def _busy_slash_refusal(event: MessageEvent) -> Optional[str]:
         """Ruling t_bbc96808 (B): mid-turn text the idle dispatch would not run as a prompt, and that has no
         busy handler (skill, plugin, quick command, unknown word), gets this reply instead of the queue."""
-        word = idle_command_word(event.text, event.allow_gateway_control)
+        word = event.get_command()
         if not word:
             return None
         logger.info("Refusing busy command '/%s': not a prompt, and it has no mid-run handler", word)
@@ -2117,6 +2117,17 @@ class GatewayBusySessionMixin:
         if not self._admit_bot_message_for_source(event.source):
             return True
         event._bot_loop_admitted = True
+        # Adapter ingress: registry commands bypassed this handler (base.py); any other slash word that is
+        # not a prompt at idle is refused here too, never queued, steered or interrupted (Prism c4bcac42eae4),
+        # and before the drain notice, which would promise an item the drain safety net discards (698513ddfc92).
+        _refusal = self._busy_slash_refusal(event)
+        if _refusal:
+            _adapter = self._delivery_adapter_for(event.source)
+            if getattr(event, "suppress_public_echo", False):
+                event.deferred_reply_text = _refusal   # the deferred interaction answers (Prism c8d041024114)
+            elif _adapter:
+                await self._send_busy_ack_reply(event, _adapter, _refusal)
+            return True
 
         effective_mode = self._effective_busy_input_mode(event.source)
         if self._draining:  # gateway restarting/stopping
@@ -2132,12 +2143,6 @@ class GatewayBusySessionMixin:
         # queue them through the FIFO (security metadata kept apart).
         if getattr(event, "internal", False):
             self._queue_or_replace_pending_event(session_key, event)
-            return True
-        # Adapter ingress: registry commands bypassed this handler (base.py); any other slash word that is
-        # not a prompt at idle is refused here too, never queued, steered or interrupted (Prism c4bcac42eae4).
-        _refusal = self._busy_slash_refusal(event)
-        if _refusal:
-            await self._send_busy_ack_reply(event, adapter, _refusal)
             return True
         if (
             event.message_type == MessageType.TEXT

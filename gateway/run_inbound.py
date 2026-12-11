@@ -24,7 +24,7 @@ from pathlib import Path
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType, idle_command_word
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_busy import approval_input_words
 from gateway import inbound_record
 from gateway import inbox_log
@@ -1043,11 +1043,12 @@ class GatewayInboundMixin:
         from hermes_cli.commands import is_gateway_known_command, resolve_command as _resolve_cmd
 
         def _canon(cmd):
-            # Aliases resolve to the canonical name so dispatch and hook names don't depend on them.
-            _def = _resolve_cmd(cmd) if cmd else None
+            # Aliases resolve to the canonical name so dispatch and hook names don't depend on them. The
+            # underscore spelling (Telegram autocomplete) is the hyphen name, as in the plugin lookup.
+            _def = (_resolve_cmd(cmd) or _resolve_cmd(cmd.replace("_", "-"))) if cmd else None
             return _def, (_def.name if _def else cmd)
 
-        command = idle_command_word(event.text, event.allow_gateway_control)
+        command = event.get_command()
         _cmd_def, canonical = _canon(command)
 
         # Expand alias quick commands before built-in dispatch so targets like /model openai/gpt-5.5
@@ -1528,6 +1529,7 @@ class GatewayInboundMixin:
         self, event: "MessageEvent", source: SessionSource, _quick_key: str
     ) -> Tuple[bool, Optional[str]]:
         """Idle path: resolve + dispatch slash commands; rewriting commands fall through to the agent."""
+        _text_in = event.text
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
         if not _handled:
             _handled, _result = await self._hm_dispatch_canonical_command(event, source, _quick_key, canonical)
@@ -1541,6 +1543,11 @@ class GatewayInboundMixin:
             _result = await self._run_in_executor_with_context(
                 self._hm_skill_slash_rewrite, event, source, _quick_key, command)
             _handled = _result is not None
+        if not _handled and command and event.text == _text_in:
+            # A slash word never starts a turn with its own text: nothing ran, replied or rewrote it (a
+            # skill that failed to load included), so answer as for an unknown word (Prism 7bb7d5a30aad).
+            logger.warning("Slash command /%s was not dispatched; replying with unknown-command notice", command)
+            return True, t("gateway.unknown_command", command=command)
         return _handled, _result
 
     def _hm_rescue_orphaned_fifo(
@@ -1559,7 +1566,7 @@ class GatewayInboundMixin:
             # behind them, so arrival order (#28503) holds: oldest orphan runs as this turn, the rest drain
             # in order, the new message last.
             _orphan_adapter = self._delivery_adapter_for(source)
-            if _orphan_adapter is None or getattr(event, "internal", False) or idle_command_word(event.text, event.allow_gateway_control):
+            if _orphan_adapter is None or getattr(event, "internal", False) or event.get_command():
                 return event, source, is_internal
             if getattr(event, "_queue_released", False) is True:
                 # /queue run armed this event as item 1 and the adapter drain is dispatching it; the

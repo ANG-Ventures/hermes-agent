@@ -50,9 +50,10 @@ async def test_unavailable_skill_scan_skips_known_commands_and_runs_off_loop():
         return None
 
     with patch.object(gateway_run, "_check_unavailable_skill", _slow_scan):
-        # A registered gateway command returns before any filesystem walk.
+        # A registered gateway command returns before any filesystem walk. Nothing handled it in this rig,
+        # so the fall-through guard answers it rather than sending "/x" as a turn (t_bbc96808).
         handled, reply = await _runner("steer")._hm_dispatch_idle_commands(event, source, "qk")
-        assert (handled, reply, scanned) == (False, None, [])
+        assert (handled, scanned) == (True, [])
 
         # An unknown command still consults the hint, but the scan runs off the loop.
         task = asyncio.create_task(_runner("no-such-skill")._hm_dispatch_idle_commands(event, source, "qk"))

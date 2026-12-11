@@ -153,7 +153,7 @@ class MessageEvent:
 
 
 def idle_command_word(text: Optional[str], allow_gateway_control: bool = True) -> Optional[str]:
-    """What the idle dispatch makes of *text* (run_inbound._hm_resolve_command calls this). None: it starts
-    a turn with this text. A word: it does not; it runs, replies or rewrites (built-in, alias, quick command,
+    """What the idle dispatch makes of *text* (it reads ``MessageEvent.get_command``, as this does). None: it
+    starts a turn with this text. A word: it does not; it runs, replies or rewrites (built-in, alias, quick command,
     plugin, skill, unknown-command reply). Queue-side code asks this one function; the word is for the log."""
     return MessageEvent(text=text or "", allow_gateway_control=allow_gateway_control).get_command() or None

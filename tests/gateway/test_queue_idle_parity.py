@@ -7,7 +7,7 @@ rewritten). Only the leaves are stubbed (built-in handlers, the exec runner, the
 store), never a decision the dispatch makes.
 
 "Queue says" is what the queue-side sites answer: queue_mgmt.refuse_command_prompt (/queue, /queue edit,
-the steer fallback) and run_turn._leftover_steer_names_a_command (the leftover steer and the drain net
+the steer fallback) and run_turn._held_steer_is_a_command (the leftover steer and the drain net
 call the same function, gateway.platforms.event.idle_command_word).
 """
 from __future__ import annotations
@@ -40,6 +40,8 @@ ROWS = (
     "/clear", "/history", "/exit", "/notacommand@Bot hello",
     # skill slash and plain text with a slash later on
     f"/{_SKILL} do X", "hi /new@Bot",
+    # Prism 7bb7d5a30aad: the underscore spelling of a hyphen built-in
+    "/set_home check this",
 )
 
 
@@ -125,7 +127,7 @@ async def _idle_says(runner, turns, text):
 
 def _queue_says(runner, text):
     refused = qm.refuse_command_prompt(text) is not None
-    assert refused == runner._leftover_steer_names_a_command(text), text   # one function behind both
+    assert refused == runner._held_steer_is_a_command(text), text   # one function behind both
     return "gateway" if refused else "prompt"
 
 
@@ -156,3 +158,33 @@ async def test_the_rig_reaches_a_turn_and_a_leaf():
         assert turns[-1] == f"[skill /{_SKILL}] do X"   # rewritten: a turn, but not with the same text
     finally:
         mp.undo()
+
+
+def _hyphen_registry_names():
+    from hermes_cli.commands import GATEWAY_KNOWN_COMMANDS
+    return sorted(n for n in GATEWAY_KNOWN_COMMANDS if "-" in n)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _hyphen_registry_names())
+async def test_the_underscore_spelling_of_every_hyphen_command_starts_no_same_text_turn(monkeypatch, name):
+    """Prism 7bb7d5a30aad: "/set_home x" missed resolve and went to the agent as raw text. The idle path
+    resolves the underscore spelling as the hyphen name (as the plugin lookup does), and a slash word that
+    nothing handled or rewrote is answered, never sent as a turn with its own text."""
+    runner, turns = _runner(monkeypatch)
+    text = f"/{name.replace('-', '_')} check this"
+    turns.clear()
+    result = await runner._handle_message(MessageEvent(text=text, source=_source(), message_id="m1"))
+    assert text not in turns, (text, result)
+    assert qm.refuse_command_prompt(text) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_slash_word_nothing_handled_gets_the_unknown_reply(monkeypatch):
+    """The fall-through guard: a skill whose prompt fails to load leaves the text unchanged; it is answered."""
+    import agent.skill_commands as skill_commands
+    runner, turns = _runner(monkeypatch)
+    monkeypatch.setattr(skill_commands, "build_skill_invocation_message", lambda *a, **k: None)
+    text = f"/{_SKILL} do X"
+    result = await runner._handle_message(MessageEvent(text=text, source=_source(), message_id="m1"))
+    assert turns == [] and f"/{_SKILL}" in str(result), result
