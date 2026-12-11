@@ -56,7 +56,8 @@ def test_timed_out_still_counts_toward_the_breaker(kanban_home: Path) -> None:
         assert kb.get_task(conn, tid).consecutive_failures == 1
 
 
-def _finalize_at_limit(monkeypatch, tid: str, *, failed: bool, exit_reason: str) -> None:
+def _finalize_at_limit(monkeypatch, tid: str, *, failed: bool, exit_reason: str,
+                       last_round_rejected: bool = False) -> None:
     """Drive the real finalizer's budget path at 60/60 against the real board."""
     from types import SimpleNamespace
 
@@ -66,7 +67,7 @@ def _finalize_at_limit(monkeypatch, tid: str, *, failed: bool, exit_reason: str)
     monkeypatch.setattr(tf, "is_dispatcher_owned_worker_context", lambda: True)
     agent = SimpleNamespace(
         max_iterations=60, iteration_budget=SimpleNamespace(remaining=0),
-        _memory_write_origin=None,
+        _memory_write_origin=None, _last_tool_round_rejected=last_round_rejected,
     )
     tf._resolve_budget_fallback(
         agent, final_response="x", api_call_count=60, interrupted=False, failed=failed,
@@ -123,3 +124,21 @@ def test_capped_run_keeps_the_previous_failure_in_diagnostics(kanban_home: Path)
                            (tid,)).fetchone()
         assert row["last_failure_error"] == "real crash: boom"
         assert row["consecutive_failures"] == 1
+
+
+def test_rejected_tool_batch_on_the_last_iteration_still_trips_the_breaker(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prism edc811d29505: an invalid-JSON / unknown-tool batch on the last iteration is not a clean cap."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="bad tool call on the last iteration")
+        conn.execute("UPDATE tasks SET max_retries = 2 WHERE id = ?", (tid,))
+        conn.commit()
+        for _ in range(2):
+            assert kb.claim_task(conn, tid) is not None
+            _finalize_at_limit(monkeypatch, tid, failed=False,
+                               exit_reason="max_iterations_reached(60/60)", last_round_rejected=True)
+        task = kb.get_task(conn, tid)
+        assert task.consecutive_failures == 2
+        assert task.status == "blocked"
+

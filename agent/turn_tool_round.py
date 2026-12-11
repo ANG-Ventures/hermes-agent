@@ -78,6 +78,9 @@ def run_tool_round(
         conversation_history=conversation_history, api_call_count=api_call_count,
         effective_task_id=effective_task_id,
     )
+    # A rejected batch (unknown tool / invalid JSON) asks for another iteration without failing the
+    # turn; if that was the last allowed iteration, settlement must not book it as a clean cap.
+    agent._last_tool_round_rejected = _tvv.action == "continue"
     if _tvv.action == "return":
         return _verdict("return", _tvv.result)
     if _tvv.action == "continue":

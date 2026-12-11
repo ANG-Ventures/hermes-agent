@@ -278,14 +278,19 @@ def _resolve_budget_fallback(
     # terminal outcome so the task does not remain in an ambiguous lifecycle state. The worker's run is
     # closed via ``_record_task_failure`` (compare-and-swap receipt path) which is a no-op if another path
     # closed it — the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``) guarantees idempotence.
+    _last_round_rejected = getattr(agent, "_last_tool_round_rejected", False) is True
+    agent._last_tool_round_rejected = False  # per-turn: never leaks into the next turn's settlement
     if _kanban_task:
         # Booked ``capped`` only when the turn ended BECAUSE it reached the cap with no error in it:
         # the loop spends the iteration before it processes the response, so reaching the number alone
         # does not prove the cap stopped the turn. A failed or interrupted final turn, or one that
         # ended for another reason, is still a failure and counts toward the breaker.
+        # A tool batch rejected on the last iteration (unknown tool / invalid JSON) never ran:
+        # that is a failed final turn too, or a provider repeating a bad reply retries forever.
         _capped = (
             not failed and not interrupted
             and str(_turn_exit_reason).startswith("max_iterations_reached(")
+            and not _last_round_rejected
         )
         _record_kanban_budget_exhausted(
             _kanban_task, api_call_count, agent.max_iterations, logger, capped=_capped,
