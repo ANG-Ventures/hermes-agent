@@ -232,7 +232,8 @@ def test_wedged_store_trips_the_breaker_and_turns_stop_paying_the_join_budget(ho
     turn no longer blocks at all."""
     hole = _Blackhole()
     try:
-        (home / "mem0.json").write_text(json.dumps({"rerank": "off", "prefetch_join_timeout_s": 0.3}))
+        (home / "mem0.json").write_text(json.dumps({"rerank": "off", "prefetch_join_timeout_s": 0.3,
+                                                    "prefetch_on_current_turn": False}))
         p = _provider(monkeypatch, f"http://127.0.0.1:{hole.port}")
         blocked = []
         for i in range(mem0_mod._BREAKER_THRESHOLD + 2):

@@ -92,7 +92,7 @@ from plugins.memory.honcho import HonchoMemoryProvider  # noqa: E402
 from plugins.memory.honcho.client import HonchoClientConfig  # noqa: E402
 from plugins.memory.honcho.session import HonchoSession, HonchoSessionManager  # noqa: E402
 from agent.memory_manager import MemoryManager  # noqa: E402
-from agent.turn_context import _memory_turn_start_and_prefetch, compose_user_api_content  # noqa: E402
+from agent.turn_context import _memory_prefetch, _memory_turn_start, compose_user_api_content  # noqa: E402
 from run_agent import AIAgent  # noqa: E402
 
 
@@ -120,7 +120,7 @@ def prepared(sync):
 def begin(a, turn, query):
     a._user_turn_count = turn
     started = time.monotonic()
-    context = _memory_turn_start_and_prefetch(a, query)
+    context = _memory_prefetch(a, _memory_turn_start(a, query))
     return {"query": query, "context": context, "elapsed": time.monotonic() - started,
             "api_content": compose_user_api_content(query, context, "")}
 

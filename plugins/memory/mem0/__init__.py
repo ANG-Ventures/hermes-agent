@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-from agent.memory_provider import MemoryProvider
+from agent.memory_provider import MemoryProvider, is_trivial_prompt, spawn_context_thread
 from agent.secret_scope import UnscopedSecretError, get_secret
 from tools.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
@@ -112,6 +112,38 @@ _TEMPORAL_DEFAULT_OVERFETCH = 20
 _TEMPORAL_DEEP_GRACE_S = 0.15
 # One PT day each side: a row written 22:07 PT on the 20th is the 21st in UTC.
 _TEMPORAL_PAD_DAYS = 1
+
+# Query cap (t_0b8b363a): a 62k-256k char paste went over the embedder's 8,192-token limit and the
+# store answered 502. A longer query is sent as its first and last _QUERY_CAP_HALF characters.
+_QUERY_CAP_CHARS = 4000
+_QUERY_CAP_HALF = 2000
+
+# Current-turn recall (t_0b8b363a): the turn waits at most this long, from the moment the search
+# starts, for its own mem0 search (search plus the Gate B cosine step). mem0.json prefetch_wait_s.
+_PREFETCH_WAIT_DEFAULT_S = 1.5
+# The document block is warmed from the previous message; one line says so to the model.
+_DOCS_PREVIOUS_LABEL = "(Matched to an earlier message, not this one.)"
+
+
+def _cap_query(query: str) -> str:
+    """First and last _QUERY_CAP_HALF chars of a query over _QUERY_CAP_CHARS; others unchanged."""
+    if isinstance(query, str) and len(query) > _QUERY_CAP_CHARS:
+        return query[:_QUERY_CAP_HALF] + query[-_QUERY_CAP_HALF:]
+    return query
+
+
+class _TurnSearch:
+    """One turn's mem0 search, keyed by the query it was started for. A late result lands on this
+    object only; the next turn starts a new one, so it is never injected anywhere."""
+
+    __slots__ = ("query", "started", "deadline", "done", "result")
+
+    def __init__(self, query: str, started: float, wait_s: float):
+        self.query = query
+        self.started = started
+        self.deadline = started + wait_s
+        self.done = threading.Event()
+        self.result = ""
 
 
 def resolve_capture(env_value: Optional[str], config_value: Optional[str]) -> tuple:
@@ -690,6 +722,11 @@ class Mem0MemoryProvider(MemoryProvider):
         # the epoch has moved on (Greptile P1: zombie overwrites fresh results).
         self._prefetch_epoch = 0
         self._prefetch_join_timeout_s = 10.0
+        # t_0b8b363a current-turn recall (read at initialize; a flip needs a restart).
+        self._prefetch_current_turn = True
+        self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
+        self._turn_search: Optional[_TurnSearch] = None
+        self._docs_warm_query: Optional[str] = None
         # Phase 2b: gbrain document-leg state (default off).
         self._gbrain_cfg = gbrain_recall.load_gbrain_config(None)
         self._gbrain_block = "mem0_gbrain"
@@ -1329,6 +1366,14 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_join_timeout_s = float(self._config.get("prefetch_join_timeout_s", 10.0) or 10.0)
         except (TypeError, ValueError):
             self._prefetch_join_timeout_s = 10.0
+        # t_0b8b363a: search THIS turn's message (default) or, false, the old previous-message lookup.
+        self._prefetch_current_turn = self._truthy(self._config.get("prefetch_on_current_turn", True))
+        try:
+            _wait = float(self._config.get("prefetch_wait_s", _PREFETCH_WAIT_DEFAULT_S))
+            self._prefetch_wait_s = _wait if math.isfinite(_wait) and _wait > 0 else _PREFETCH_WAIT_DEFAULT_S
+        except (TypeError, ValueError):
+            self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
+        self._turn_search = None
         raw_gateway_user_id = kwargs.get("user_id")
         configured_user_id = str(self._config.get("user_id") or "").strip()
         if self._pin_user_id:
@@ -1884,7 +1929,79 @@ class Mem0MemoryProvider(MemoryProvider):
             )
         return self._prefetch_executor
 
+    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
+        """Current-turn mode: start this turn's mem0 search now, keyed by the query prefetch()
+        will be called with. Any earlier turn's search is dropped, finished or not."""
+        if not self._prefetch_current_turn:
+            return
+        self._turn_search = None
+        query = self._current_turn_query(message)
+        if not query or self._is_breaker_open():
+            return
+        job = _TurnSearch(query, time.monotonic(), self._prefetch_wait_s)
+        self._turn_search = job
+        try:
+            spawn_context_thread(self._run_turn_search, name="mem0-turn-search", args=(job,)).start()
+        except Exception as e:  # no thread, no block: prefetch() sees a job that never finishes
+            logger.debug("mem0 turn search not started: %s", e)
+            self._turn_search = None
+
+    @staticmethod
+    def _current_turn_query(message: Any) -> str:
+        """The query prefetch_all() will pass for this message: the same trivial gate the turn
+        uses, then the manager's harness/skill stripping. "" = this turn makes no search."""
+        if not isinstance(message, str) or is_trivial_prompt(message):
+            return ""
+        from agent.memory_manager import MemoryManager
+        return MemoryManager._strip_skill_scaffolding(message) or ""
+
+    def _run_turn_search(self, job: "_TurnSearch") -> None:
+        try:
+            job.result = self._mem0_prefetch_leg(
+                job.query, gate_b_budget=lambda: job.deadline - time.monotonic())
+        except Exception as e:
+            self._record_failure()
+            logger.debug("Mem0 prefetch failed: %s", e)
+        finally:
+            job.done.set()
+
+    def _prefetch_current_turn_block(self, query: str) -> str:
+        """Wait (to the job's deadline, never past it) for THIS query's search. Over budget or a
+        different query: no mem0 block. The document block is the previous message's warm."""
+        job, self._turn_search = self._turn_search, None
+        mem0_text = ""
+        if job is not None:
+            if job.query != query:
+                outcome = "mismatch"
+                waited = 0.0
+            else:
+                t0 = time.monotonic()
+                finished = job.done.wait(timeout=max(0.0, job.deadline - t0))
+                waited = time.monotonic() - t0
+                if finished:
+                    outcome = "ok"
+                    mem0_text = job.result or ""
+                else:
+                    outcome = "over_budget"
+                    # Same as a join timeout: a store that never answers trips the breaker.
+                    self._record_failure()
+            logger.info(
+                "mem0.prefetch_wait outcome=%s waited_ms=%d elapsed_ms=%d budget_ms=%d q=%s",
+                outcome, int(waited * 1000), int((time.monotonic() - job.started) * 1000),
+                int(self._prefetch_wait_s * 1000), self._prefetch_query_hash(query),
+            )
+        with self._prefetch_lock:
+            docs_block = self._prefetch_docs
+            self._prefetch_docs = ""
+        if docs_block:
+            head, _, rest = docs_block.partition("\n")
+            docs_block = f"{head}\n{_DOCS_PREVIOUS_LABEL}" + (f"\n{rest}" if rest else "")
+        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
+        return gbrain_recall.join_blocks(mem0_block, docs_block)
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
+        if self._prefetch_current_turn:
+            return self._prefetch_current_turn_block(query)
         future = self._prefetch_future
         # Breaker open: queue_prefetch submitted nothing new, so the only in-flight future is the
         # one already stuck on the dead store. Joining it again would charge every turn the full
@@ -1913,121 +2030,136 @@ class Mem0MemoryProvider(MemoryProvider):
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
+    def _mem0_prefetch_leg(self, query: str, *, gate_b_budget: Callable[[], float]) -> str:
+        """The mem0 half of a prefetch: Gate A, one /search, L2, L3, Gate B. Returns the memory
+        lines to inject ("" = inject nothing). A store error raises; the caller records it.
+        ``gate_b_budget()`` is the time Gate B may spend, read when Gate B starts."""
+        query = _cap_query(query)
+        # GATE A (specificity, PRIMARY — spec v0.6): a pure-acknowledgment turn
+        # ("yes please","ok do it") carries no recall intent, so inject NOTHING and
+        # SKIP the /search round-trip entirely. This is the actual fix for the
+        # "yes please → random memory" bug (a live benchmark proved cosine alone
+        # can't separate the junk from on-topic; query specificity can). Fail-open:
+        # _prefetch_specificity_gated swallows any error → not gated.
+        if self._prefetch_specificity_gated(query):
+            logger.info("mem0.prefetch_floor outcome=gated_specificity n_content=0 q=%s qtext=%s",
+                        self._prefetch_query_hash(query),
+                        self._prefetch_query_text(query))
+            # No request was made, so this is NOT evidence the store is up: never touch
+            # the breaker here (an ack turn used to reset the failure count, and in the
+            # half-open state it would have closed the breaker without a probe).
+            return ""   # inject nothing (D-4)
+        client = self._get_client()
+        # INV-8(ii) PREFETCH profile (the every-turn hot path). Ace's call
+        # (2026-06-24): rerank RIDES prefetch too (the cross-encoder's +40
+        # semantic / +11 temporal win is worth it), bounded by the prefetch
+        # join ceiling (now 10s, config prefetch_join_timeout_s). Two gates keep
+        # it honest: (1) exact-token queries skip rerank — the cross-encoder
+        # REGRESSES IP/email/port that RRF already nails; (2) a runtime kill-flag
+        # (mem0.json retrieval_kill.rerank) the correctness canary can flip to
+        # auto-revert without a redeploy (INV-8 control surface). An EXPLICIT flag
+        # — one of exactly two enumerated call-sites that send retrieval flags.
+        _pf_rerank = (
+            self._rerank == RERANK_BUILTIN
+            and not self._is_exact_token_query(query)
+            and not self._rerank_killed()
+        )
+        response = client.search(
+            query=query, filters=self._read_filters(), rerank=_pf_rerank,
+            rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
+            keyword_search=self._keyword_search, top_k=5)
+        self._observe_rerank_response(response, requested=_pf_rerank)
+        results = self._drop_forgotten(self._unwrap_results(response))
+        # `floor_outcome` reports GATE B's verdict specifically. Only claim
+        # "no_results" when the SEARCH itself came back empty; otherwise leave it
+        # "not_run" so a later gate either overwrites it or it honestly reports that
+        # Gate B never executed. Previously this was unconditionally initialized to
+        # "no_results", so when L2 emptied `results` Gate B was skipped and the stale
+        # initializer survived — making every full-L2-drop indistinguishable from a
+        # genuinely empty search, and rendering any downstream "did recall have
+        # candidates?" check undecidable.
+        _floor_outcome = "no_results" if not results else "not_run"
+        _injected = 0
+        # L2 RERANK GATE (PRIMARY, spec 2026-07-07): the cross-encoder's per-row
+        # rerank_score SEPARATES on-topic (+2..+5) from off-topic junk (-6..-11)
+        # where the RRF score (saturates ~1.0) and cosine (flat) cannot. Runs FIRST
+        # (cheapest — no embed, just reads the score already in the response) and
+        # drops sub-threshold candidates. Default-OFF (config-gated); fails OPEN.
+        _rr_outcome = "rr_disabled"
+        if results:
+            results, _rr_outcome = self._apply_rerank_gate(query, results)
+        # L3 GAP (dynamic top-k): trim the long tail beyond `max_gap` of the top
+        # rerank_score. Runs after L2, config-gated (default OFF), fails OPEN.
+        _gap_outcome = "gap_disabled"
+        if results:
+            results, _gap_outcome = self._apply_rerank_gap(query, results)
+        # GATE B (cosine, weak SECONDARY): a substantive query passed Gate A, so
+        # trim any truly-orthogonal candidate (cos < low floor) that slipped into
+        # the top-5. Budget = gate_b_budget(): the time left before the caller's ceiling
+        # (the 10s join ceiling −0.5s, or the turn's prefetch_wait_s deadline); a slow/failed
+        # embed or too little time fails OPEN to the un-floored results. Empty→inject
+        # nothing (D-4).
+        if results:
+            _floor_budget = gate_b_budget()
+            results, _floor_outcome = self._apply_gate_b_cosine(
+                query, results, budget_s=_floor_budget
+            )
+        # Gate B may drain ALL candidates (empty results); make "inject nothing"
+        # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
+        # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
+        # prior query's stale block; Greptile #212 P2).
+        lines = [r.get("memory", "") for r in results if r.get("memory")] if results else []
+        text = "\n".join(f"- {l}" for l in lines)
+        _injected = len(lines)
+        # Final "what recall actually injected this turn" line — fires on EVERY
+        # substantive turn (past Gate A), regardless of whether Gate B ran, was
+        # disabled, or exact-token-bypassed. `injected` is the number of memory lines
+        # placed in front of the model. `floor_outcome` reports GATE B's verdict ONLY
+        # ("no_results" = search returned nothing; "not_run" = an earlier gate emptied
+        # the candidates so Gate B was skipped) — it does NOT summarize the whole
+        # pipeline. To judge WHY a turn injected nothing, read `rr_outcome` and the
+        # `mem0.prefetch_rerank` line's scores; `floor_outcome` alone cannot
+        # distinguish "nothing matched" from "L2 rejected everything".
+        # Query text logged in full (qtext=); memory ROW text is not. Top-level recall row.
+        logger.info(
+            "mem0.prefetch injected=%d floor_outcome=%s rr_outcome=%s gap_outcome=%s rerank=%s exact=%s q=%s qtext=%s",
+            _injected, _floor_outcome, _rr_outcome, _gap_outcome, _pf_rerank,
+            self._is_exact_token_query(query),
+            self._prefetch_query_hash(query),
+            self._prefetch_query_text(query),
+        )
+        self._record_success()
+        return text
+
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if self._is_breaker_open():
             return
+        # Current-turn mode: the mem0 search runs at turn start (on_turn_start); the end of the
+        # turn only warms the document leg from this message, for the next turn to use unwaited.
+        current = self._prefetch_current_turn
+        if current:
+            if not self._gbrain_prefetch_enabled:
+                return
+            with self._prefetch_lock:
+                self._docs_warm_query = query
+                self._prefetch_docs = ""
 
         def _run_once(run_query: str, epoch: int):
             t_start = time.monotonic()
-            try:
-                # GATE A (specificity, PRIMARY — spec v0.6): a pure-acknowledgment turn
-                # ("yes please","ok do it") carries no recall intent, so inject NOTHING and
-                # SKIP the /search round-trip entirely. This is the actual fix for the
-                # "yes please → random memory" bug (a live benchmark proved cosine alone
-                # can't separate the junk from on-topic; query specificity can). Fail-open:
-                # _prefetch_specificity_gated swallows any error → not gated.
-                if self._prefetch_specificity_gated(run_query):
-                    logger.info("mem0.prefetch_floor outcome=gated_specificity n_content=0 q=%s qtext=%s",
-                                self._prefetch_query_hash(run_query),
-                                self._prefetch_query_text(run_query))
-                    with self._prefetch_lock:
-                        if epoch == self._prefetch_epoch:
-                            self._prefetch_result = ""   # inject nothing (D-4)
-                    # No request was made, so this is NOT evidence the store is up: never touch
-                    # the breaker here (an ack turn used to reset the failure count, and in the
-                    # half-open state it would have closed the breaker without a probe).
-                else:
-                    client = self._get_client()
-                    # INV-8(ii) PREFETCH profile (the every-turn hot path). Ace's call
-                    # (2026-06-24): rerank RIDES prefetch too (the cross-encoder's +40
-                    # semantic / +11 temporal win is worth it), bounded by the prefetch
-                    # join ceiling (now 10s, config prefetch_join_timeout_s). Two gates keep
-                    # it honest: (1) exact-token queries skip rerank — the cross-encoder
-                    # REGRESSES IP/email/port that RRF already nails; (2) a runtime kill-flag
-                    # (mem0.json retrieval_kill.rerank) the correctness canary can flip to
-                    # auto-revert without a redeploy (INV-8 control surface). An EXPLICIT flag
-                    # — one of exactly two enumerated call-sites that send retrieval flags.
-                    _pf_rerank = (
-                        self._rerank == RERANK_BUILTIN
-                        and not self._is_exact_token_query(run_query)
-                        and not self._rerank_killed()
-                    )
-                    response = client.search(
-                        query=run_query, filters=self._read_filters(), rerank=_pf_rerank,
-                        rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
-                        keyword_search=self._keyword_search, top_k=5)
-                    self._observe_rerank_response(response, requested=_pf_rerank)
-                    results = self._drop_forgotten(self._unwrap_results(response))
-                    # `floor_outcome` reports GATE B's verdict specifically. Only claim
-                    # "no_results" when the SEARCH itself came back empty; otherwise leave it
-                    # "not_run" so a later gate either overwrites it or it honestly reports that
-                    # Gate B never executed. Previously this was unconditionally initialized to
-                    # "no_results", so when L2 emptied `results` Gate B was skipped and the stale
-                    # initializer survived — making every full-L2-drop indistinguishable from a
-                    # genuinely empty search, and rendering any downstream "did recall have
-                    # candidates?" check undecidable.
-                    _floor_outcome = "no_results" if not results else "not_run"
-                    _injected = 0
-                    # L2 RERANK GATE (PRIMARY, spec 2026-07-07): the cross-encoder's per-row
-                    # rerank_score SEPARATES on-topic (+2..+5) from off-topic junk (-6..-11)
-                    # where the RRF score (saturates ~1.0) and cosine (flat) cannot. Runs FIRST
-                    # (cheapest — no embed, just reads the score already in the response) and
-                    # drops sub-threshold candidates. Default-OFF (config-gated); fails OPEN.
-                    _rr_outcome = "rr_disabled"
-                    if results:
-                        results, _rr_outcome = self._apply_rerank_gate(run_query, results)
-                    # L3 GAP (dynamic top-k): trim the long tail beyond `max_gap` of the top
-                    # rerank_score. Runs after L2, config-gated (default OFF), fails OPEN.
-                    _gap_outcome = "gap_disabled"
-                    if results:
-                        results, _gap_outcome = self._apply_rerank_gap(run_query, results)
-                    # GATE B (cosine, weak SECONDARY): a substantive query passed Gate A, so
-                    # trim any truly-orthogonal candidate (cos < low floor) that slipped into
-                    # the top-5. Budget = time left before the 10s join ceiling (−0.5s margin);
-                    # a slow/failed embed fails OPEN to the un-floored results. Empty→inject
-                    # nothing (D-4).
-                    if results:
-                        _join_to = (self._config.get("prefetch_join_timeout_s", 10) if self._config else 10) or 10
-                        _floor_budget = float(_join_to) - (time.monotonic() - t_start) - 0.5
-                        results, _floor_outcome = self._apply_gate_b_cosine(
-                            run_query, results, budget_s=_floor_budget
-                        )
+            if not current:
+                _join_to = (self._config.get("prefetch_join_timeout_s", 10) if self._config else 10) or 10
+                try:
+                    text = self._mem0_prefetch_leg(
+                        run_query,
+                        gate_b_budget=lambda: float(_join_to) - (time.monotonic() - t_start) - 0.5)
                     # INV-3a: commit the mem0 block FIRST — it is never dropped because the
                     # document leg is slow. The document leg is strictly additive and runs after.
-                    # Gate B may drain ALL candidates (empty results); make "inject nothing"
-                    # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
-                    # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
-                    # prior query's stale block; Greptile #212 P2).
                     with self._prefetch_lock:
                         if epoch == self._prefetch_epoch:
-                            if results:
-                                lines = [r.get("memory", "") for r in results if r.get("memory")]
-                                self._prefetch_result = "\n".join(f"- {l}" for l in lines)
-                                _injected = len(lines)
-                            else:
-                                self._prefetch_result = ""
-                                _injected = 0
-                    # Final "what recall actually injected this turn" line — fires on EVERY
-                    # substantive turn (past Gate A), regardless of whether Gate B ran, was
-                    # disabled, or exact-token-bypassed. `injected` is the number of memory lines
-                    # placed in front of the model. `floor_outcome` reports GATE B's verdict ONLY
-                    # ("no_results" = search returned nothing; "not_run" = an earlier gate emptied
-                    # the candidates so Gate B was skipped) — it does NOT summarize the whole
-                    # pipeline. To judge WHY a turn injected nothing, read `rr_outcome` and the
-                    # `mem0.prefetch_rerank` line's scores; `floor_outcome` alone cannot
-                    # distinguish "nothing matched" from "L2 rejected everything".
-                    # Query text logged in full (qtext=); memory ROW text is not. Top-level recall row.
-                    logger.info(
-                        "mem0.prefetch injected=%d floor_outcome=%s rr_outcome=%s gap_outcome=%s rerank=%s exact=%s q=%s qtext=%s",
-                        _injected, _floor_outcome, _rr_outcome, _gap_outcome, _pf_rerank,
-                        self._is_exact_token_query(run_query),
-                        self._prefetch_query_hash(run_query),
-                        self._prefetch_query_text(run_query),
-                    )
-                    self._record_success()
-            except Exception as e:
-                self._record_failure()
-                logger.debug("Mem0 prefetch failed: %s", e)
+                            self._prefetch_result = text
+                except Exception as e:
+                    self._record_failure()
+                    logger.debug("Mem0 prefetch failed: %s", e)
 
             # Phase 2b: gbrain document leg (flag-gated). INV-4a/INV-7: the mem0 leg
             # has its OWN budget; skipped when mem0 overran it, and the deadline is
@@ -2055,7 +2187,8 @@ class Mem0MemoryProvider(MemoryProvider):
                         gb_block = gbrain_recall.render_gbrain_block(gb_hits)
                         if gb_block:
                             with self._prefetch_lock:
-                                if epoch == self._prefetch_epoch:
+                                if epoch == self._prefetch_epoch and (
+                                        not current or run_query == self._docs_warm_query):
                                     self._prefetch_docs = gb_block
             except Exception as e:
                 logger.debug("gbrain prefetch leg failed: %s", e)
@@ -2441,6 +2574,8 @@ class Mem0MemoryProvider(MemoryProvider):
             query = args.get("query", "")
             if not query:
                 return tool_error("Missing required parameter: query")
+            # Over the embedder's limit the store answers 502: send the head and tail only.
+            query = _cap_query(query)
             # INV-8(ii) deliberate precision path: the normalized configured arm is
             # authoritative and reversible; do not inherit the server default or accept
             # per-call overrides. This is the second enumerated flag-passing call site.
@@ -3037,6 +3172,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_executor = None
         self._prefetch_future = None
         self._prefetch_thread = None
+        self._turn_search = None
         with self._client_lock:
             self._client = None
 

@@ -46,6 +46,8 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "rerank_deadline_ms": _NUM,
     "keyword_search": _BOOL,
     "prefetch_join_timeout_s": _NUM,
+    "prefetch_on_current_turn": _BOOL + _STR,
+    "prefetch_wait_s": _NUM,
     "temporal_search": _BOOL + _STR,
     "temporal_tz": _STR,
     "temporal_overfetch": _NUM,
