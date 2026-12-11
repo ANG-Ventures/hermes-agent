@@ -162,6 +162,10 @@ _FAIL_OPEN_RATE_WINDOW_SECONDS = 300.0
 # tail alone was over threshold: the newest messages, extended back to the
 # assistant that opened the newest tool round.
 _FRESH_TAIL_SHRINK_MIN_MESSAGES = 4
+# The host counts a compaction as progress only when it cuts the request by more than
+# 5% (agent.turn_context._compression_warrants_another_preflight_pass); a tail that
+# keeps 95% or more of an over-threshold request is shrunk like an over-threshold one.
+_FRESH_TAIL_MIN_PROGRESS_RATIO = 0.95
 
 
 def _tail_pressure_tokens(messages: List[Dict[str, Any]]) -> int:
@@ -1407,7 +1411,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         host prices its own threshold check (``_tail_pressure_tokens``); when
         the caller's request estimate (``observed_tokens``) is known, the part
         of it that is not in ``messages`` (system prompt, tool schemas) counts
-        too. A tail that fits under the threshold is returned unchanged.
+        too. A tail that fits is returned unchanged, unless the request is over
+        threshold and the tail is so much of it that compacting the rest cannot
+        cut it by the host's progress margin (``_FRESH_TAIL_MIN_PROGRESS_RATIO``).
         """
         if not getattr(self._config, "fresh_tail_shrink_over_threshold", False):
             return count
@@ -1422,7 +1428,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if not observed_tokens or observed_tokens <= 0:
                 return count
             overhead = max(0, int(observed_tokens) - _tail_pressure_tokens(messages))
-            if tail_tokens + overhead <= threshold:
+            kept = tail_tokens + overhead
+            # A request over threshold whose tail is nearly all of it cannot shrink by the
+            # host's progress margin: the compaction is a no-op, the host stops preflight
+            # for the turn and the turn grows to the provider's refusal (t_9704b1f2:
+            # tail 470,696 of 480,253 against a 471,250 threshold).
+            futile = observed_tokens > threshold and kept >= (
+                observed_tokens * _FRESH_TAIL_MIN_PROGRESS_RATIO
+            )
+            if kept <= threshold and not futile:
                 return count
         used = 0
         start = n
