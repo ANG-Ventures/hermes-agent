@@ -816,3 +816,12 @@ test('migrateActiveProfileIfMissing re-seed keeps the explicit defaultRoute', ()
   assert.equal(migrateActiveProfileIfMissing('/cfg/active-profile.json', deps), true)
   assert.deepEqual(written, { defaultRoute: { connectionId: 'studio', profile: 'apollo' }, profile: 'coder' })
 })
+
+test('remoteLacksActiveProfile treats a non-string roster name as an unreliable roster', () => {
+  assert.equal(remoteLacksActiveProfile('mercury', { profiles: [{ name: 42 }] }), false)
+  assert.equal(
+    remoteLacksActiveProfile('mercury', { profiles: [{ name: 'default' }, { name: { toString: null } }] }),
+    false
+  )
+  assert.equal(remoteLacksActiveProfile('mercury', { profiles: [{ name: 'default' }, { name: ['mercury'] }] }), false)
+})

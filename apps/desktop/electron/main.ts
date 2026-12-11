@@ -5762,7 +5762,6 @@ function filenameFromUrl(rawUrl, fallback = 'image') {
   }
 }
 
-
 async function resourceBufferFromUrl(rawUrl) {
   if (!rawUrl) {
     throw new Error('Missing URL')
@@ -12986,7 +12985,9 @@ async function runHermesStart({ supervisorRecovery = false }: { supervisorRecove
       // and file panels don't spawn wsl.exe (or the interactive install prompt
       // on WSL-less machines) for unresolvable paths. (#66433)
       setWslBridgeProfileState(primaryProfile, false)
-      void dropActiveProfileMissingOnRemote(setup.connection, primaryProfile)
+      void dropActiveProfileMissingOnRemote(setup.connection, primaryProfile).catch(error =>
+        rememberLog(`[profile] active-profile fallback failed: ${(error as Error)?.message || error}`)
+      )
 
       return setup.connection
     }

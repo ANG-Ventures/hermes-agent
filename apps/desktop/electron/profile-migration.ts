@@ -370,9 +370,14 @@ export function remoteLacksActiveProfile(active: null | string, profilesBody: un
     return false
   }
 
-  const names = rows.map(row => String((row as { name?: unknown } | null)?.name ?? '').trim())
+  const names = rows.map(row => {
+    const name = (row as { name?: unknown } | null)?.name
 
-  // Any nameless row makes the roster unreliable as proof of absence.
+    return typeof name === 'string' ? name.trim() : ''
+  })
+
+  // Any row whose name is missing or not a string makes the roster unreliable
+  // as proof of absence.
   if (names.some(name => !name)) {
     return false
   }
