@@ -161,6 +161,9 @@ def run_preflight_compression(
         if _pre_api_status:
             agent._emit_status(_pre_api_status)
         v._last_preflight_pressure = request_pressure_tokens
+        # The next gate compares like with like: an anchored figure only with an anchored
+        # one, otherwise the rough estimate on both sides (t_4fe02f89).
+        agent._last_preflight_basis = (_anchored_pressure is not None, _rough_pressure_tokens)
         _pre_api_input = v.messages
         v.messages, v.active_system_prompt = agent._compress_context(
             v.messages, system_message, approx_tokens=request_pressure_tokens,

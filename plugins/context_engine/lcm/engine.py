@@ -908,6 +908,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # _assemble_context also serves tests and recovery paths directly, so
         # keep anchoring opt-in rather than changing its public behavior.
         self._pending_context_anchor_messages: Optional[List[Dict[str, Any]]] = None
+        # (session id, message) of the newest real user message an anchor scan saw.
+        # Later compactions of the same turn re-carry it (t_4fe02f89).
+        self._last_objective_source: Optional[tuple[str, Dict[str, Any]]] = None
         self._current_compress_store_ids_by_message_id: dict[int, int] = {}
         self._current_compress_placeholder_identity_counts: dict[tuple[str, str, str, str], int] = {}
         self._last_active_replay_source_identities: list[tuple[Any, ...]] = []
@@ -7624,6 +7627,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         synthetic continuity marker and must not be promoted as current intent.
         """
         selected_tail_messages = [msg for msg in selected_tail if isinstance(msg, dict)]
+        # t_4fe02f89: in a long tool turn the request lives only in the scaffold this
+        # method built on an earlier compaction. Re-carry the REAL message it came from
+        # (remembered below), never the scaffold or a summary row.
+        remembered = getattr(self, "_last_objective_source", None)
+        remembered_message = (
+            remembered[1] if remembered and remembered[0] == self._session_id else None
+        )
         for message in reversed(messages):
             if not isinstance(message, dict):
                 continue
@@ -7648,11 +7658,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             # hole — re-anchoring replayed the carried block's untrusted
             # `active_memory` body back into the active context.
             if self._preserved_objective_context_content(message):
+                # Re-carry only when this scaffold is the one built from the
+                # remembered real message; anything else stays a stop.
+                if remembered_message is not None:
+                    part = self._build_preserved_objective_summary_part(remembered_message)
+                    if content_text.lstrip().startswith(part):
+                        return part
                 return None
             if message.get("role") != "user":
                 continue
             if self._is_preserved_todo_context_message(message):
                 continue
+            # A summary row (role=user when it leads the context) is not a request.
+            if self._is_summary_node_replay_message(message):
+                continue
+            self._last_objective_source = (self._session_id, dict(message))
             if any(message == selected for selected in selected_tail_messages):
                 return None
             return self._build_preserved_objective_summary_part(message)
