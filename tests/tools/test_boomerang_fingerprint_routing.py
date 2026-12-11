@@ -104,7 +104,8 @@ def test_pin_refused_fails_without_unowned_replacement(monkeypatch):
             result = dt._run_single_child(0, "verify", child, parent)
         assert result["status"] == "error", result
         assert result["error"] == ("fork refused: the relay refused the parent's seat for the fork (drain); "
-                                   "call delegate_task without inherit_context and write the brief"
+                                   "drop the override to fork, or report this line; "
+                                   "a brief-only child only when the person asked for one by name"
                                    " [lane=claude-alr reason=pin_refused]")
         assert len(captured) == 1 and len(requests) == 1
         from tools import delegate_tool_registry as registry

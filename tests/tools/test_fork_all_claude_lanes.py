@@ -43,7 +43,7 @@ _MODEL = "claude-fable-5-2"
 _NOW = 1_000_000.0 + 60
 _BRIDGE_LINE = ("fork refused: forks on this lane wait for per-child bridge fork keys (claude-bpx, card t_15ae78a5): "
                 "the bridge has one fork key per parent, shared with the background review; "
-                "call delegate_task without inherit_context and write the brief")
+                "drop the override to fork, or report this line; a brief-only child only when the person asked for one by name")
 
 
 @pytest.fixture(autouse=True)

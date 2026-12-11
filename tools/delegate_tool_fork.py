@@ -47,7 +47,9 @@ def fork_warm_bound_s(ttl_s: int = _TTL_SECONDS["1h"]) -> int:
 _FROZEN_TOOL_SNAPSHOT_GENERATION = 2_147_483_647
 
 
-_REPLACEMENT = "call delegate_task without inherit_context and write the brief"
+# Owner (Discord 1580367785169526917, hermes-skills#826): a refused fork is never swapped for a brief-only child.
+_REPLACEMENT = ("drop the override to fork, or report this line; "
+                "a brief-only child only when the person asked for one by name")
 #: Why a requested fork cannot run, one entry per reason the builder can produce (contract-tested).
 REFUSAL_REASONS = {
     "fork_depth": "a fork cannot fork again",
@@ -55,6 +57,8 @@ REFUSAL_REASONS = {
     "bridge_fork_key": ("forks on this lane wait for per-child bridge fork keys (claude-bpx, card t_15ae78a5): "
                         "the bridge has one fork key per parent, shared with the background review"),
     "same_model": "a fork cannot change model",
+    "cut_route_unservable": ("the parent's last finished turn was cached on another model or lane than the one "
+                             "it runs on now (a fallback in the turn), so the fork cannot read that cache"),
     "seat_known": "the parent's seat is unknown, so the fork cannot read its cache",
     "warm": "the parent's cache is cold",
     "turn_complete": "the parent has no complete turn to fork from",
@@ -258,6 +262,8 @@ def fork_eligible(
     # An assertion, not a choice: build_fork_runtime forced the parent's model.
     if rt.get("model") != getattr(parent, "model", None):
         return False, "same_model"
+    if not _cut_route_servable(parent, provider, now):
+        return False, "cut_route_unservable"
     seat = getattr(parent, "last_served_by", None)
     if not openai_seat and (not fork_lane_seat_ok(provider, seat) or (
             fork_seat_lane(provider) == "elr" and not credit_pin_url(getattr(parent, "base_url", None), seat))):
@@ -281,6 +287,31 @@ def fork_eligible(
     # No prefix-size ceiling (Ace 2026-10-21, supersedes D-9): a fork child over the
     # compaction threshold compacts through the same turn-loop path the parent uses.
     return True, ""
+
+
+def _cut_route_servable(parent: Any, provider: str, now: Optional[float]) -> bool:
+    """t_61eb98ce: the fork's prefix is cached under the call blackbox records as the cut's
+    (``parent_facts``: a cut fork's last finished turn, else the latest call), and under the first call
+    of the turn in flight, which sent the same rows. The child runs on the parent's CURRENT model and
+    lane; after a fallback INSIDE the turn neither call ran there and the child would write cold. False
+    then: refused, never run on another model or lane. No record: nothing compared, main decides."""
+    try:
+        from plugins.blackbox.fork_floor import parent_facts
+        from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+        cut = (isinstance(getattr(parent, "_fork_turn_prefix", None), list)
+               or getattr(parent, "_fork_turn_in_flight", False) is True or DETACHED_FROM_PARENT_TURN.get() is not parent)
+        calls = [parent_facts(parent, cut=cut, now=time.time() if now is None else now)]
+    except Exception:
+        logger.debug("fork cut route record unreadable", exc_info=True)
+        return True
+    if calls[0].get("call") in (None, "none"):
+        return True
+    if cut and getattr(parent, "_blackbox_last_call_turn", None) == getattr(parent, "_current_turn_id", None):
+        calls.append(getattr(parent, "_blackbox_turn_first_call", None) or {})
+    # Not the seat: a pooled seat that moved under the same model and lane already holds the prefix
+    # (Studio 7 d: 4 of 4 such forks read warm); the child keeps main's pin on the current seat.
+    return any((not c.get("model") or c["model"] == getattr(parent, "model", None))
+               and (not c.get("provider") or str(c["provider"]).strip().lower() == provider) for c in calls if c)
 
 
 def build_fork_runtime(rt: Dict[str, Any], parent: Any) -> Dict[str, Any]:

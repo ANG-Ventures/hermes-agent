@@ -78,11 +78,14 @@ def observe_call(agent: Any, *, ts: float, provider: Any, seat: Any, model: Any,
                         ("usage_unknown", "cache_read_tokens_unknown", "cache_write_tokens_unknown", "input_tokens_unknown"))
         prompt = int(getattr(usage, "input_tokens", 0) or 0) + read + write
         turn = getattr(agent, "_current_turn_id", None)
-        if getattr(agent, "_blackbox_last_call_turn", None) != turn and getattr(agent, "_blackbox_last_call", None):
+        new_turn = getattr(agent, "_blackbox_last_call_turn", None) != turn
+        if new_turn and getattr(agent, "_blackbox_last_call", None):
             agent._blackbox_last_finished_call = agent._blackbox_last_call
         agent._blackbox_last_call_turn = turn
         agent._blackbox_last_call = {"ts": ts, "provider": provider, "seat": seat, "model": model,
                                      "cached": read + write if known and prompt else None}
+        if new_turn:   # this turn's first call also caches the cut prefix on its route (t_61eb98ce)
+            agent._blackbox_turn_first_call = agent._blackbox_last_call
         if getattr(agent, "_inherit_route", None) != "fork" or getattr(agent, "_fork_first_call_seen", False):
             return
         agent._fork_first_call_seen = True

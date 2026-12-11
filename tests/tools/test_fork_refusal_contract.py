@@ -17,7 +17,7 @@ import pytest
 from tools import delegate_tool as dt
 from tools import delegate_tool_fork as fork
 
-_TAIL = "; call delegate_task without inherit_context and write the brief"
+_TAIL = "; drop the override to fork, or report this line; a brief-only child only when the person asked for one by name"
 # Literal lines, not computed from the module: a changed line is a contract change.
 ROWS = {
     "fork_depth": "fork refused: a fork cannot fork again" + _TAIL,
@@ -25,6 +25,8 @@ ROWS = {
     "bridge_fork_key": ("fork refused: forks on this lane wait for per-child bridge fork keys (claude-bpx, card "
                         "t_15ae78a5): the bridge has one fork key per parent, shared with the background review" + _TAIL),
     "same_model": "fork refused: a fork cannot change model" + _TAIL,
+    "cut_route_unservable": ("fork refused: the parent's last finished turn was cached on another model or lane than "
+                             "the one it runs on now (a fallback in the turn), so the fork cannot read that cache" + _TAIL),
     "seat_known": "fork refused: the parent's seat is unknown, so the fork cannot read its cache" + _TAIL,
     "warm": "fork refused: the parent's cache is cold" + _TAIL,
     "turn_complete": "fork refused: the parent has no complete turn to fork from" + _TAIL,
