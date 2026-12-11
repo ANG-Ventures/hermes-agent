@@ -7785,8 +7785,8 @@ def _dispatch_once_locked(
         review_rows = _kept_reviews
     # A card a per-card gate deferred is not published (t_f3587344): a published card that cannot start held every
     # later start of every other workload on its host until door_hold_max_s (ci-box 2026-12-10, t_6ded0980). The
-    # gates run below, so this publish leaves out the cards deferred when last gated, and the publish after both
-    # loops withdraws a card deferred for the first time this tick. Starts keep publishing first (fault order).
+    # gates run below, so this publish leaves out the cards deferred when last gated, and the withdraw after both
+    # loops removes a card deferred for the first time this tick. Starts keep publishing first (fault order).
     # A deferred card is left out BEFORE host selection, so it holds no host slot a passing card needs (Prism
     # 2a90a0524fc6).
     _door_published = False
@@ -7794,15 +7794,16 @@ def _dispatch_once_locked(
     _door_passed: set = set()   # rows that passed every per-card gate this tick
     _door_key = conn.execute("PRAGMA database_list").fetchone()[2]
     _door_prev = _DOOR_DEFERRED.get(_door_key, set())
-    _door_args = dict(routes=row_route, local_host="local", board=board, default_assignee=default_assignee,
-                      conn=conn, caps=_caps, cap_only=_caps_out.get("only"), worktree_ports=_worktree_ports,
-                      local_budget=local_budget, browser_joins=result.browser_joins, continuity=_carry_rows)
     if not dry_run and not _admit and _door.enabled():
         try:
-            _priority.publish_waiting(
-                conn, _priority.waiting_by_host([r for r in [*ready_rows, *review_rows] if r["id"] not in _door_prev],
-                                                spillover, **_door_args),
-                verdicts=_priority.verdicts_for_plan(spillover))
+            _waiting = _priority.waiting_by_host(
+                [r for r in [*ready_rows, *review_rows] if r["id"] not in _door_prev], spillover,
+                routes=row_route, local_host="local", board=board,
+                default_assignee=default_assignee, conn=conn, caps=_caps,
+                cap_only=_caps_out.get("only"), worktree_ports=_worktree_ports,
+                local_budget=local_budget, browser_joins=result.browser_joins,
+                continuity=_carry_rows)
+            _priority.publish_waiting(conn, _waiting, verdicts=_priority.verdicts_for_plan(spillover))
             _door_published = True
         except Exception as exc:
             _kb._log.warning("kanban door publication failed (starts remain fail-closed): %s", exc)
@@ -9685,26 +9686,15 @@ def _dispatch_once_locked(
     if not dry_run and not _admit:
         # A card keeps its last gate verdict until a loop reaches it again. The pool admit and the host belts after
         # the card gates never withdraw: a refused /admit keeps its door place against later units of other
-        # workloads. Runs only when this tick changed a card's verdict, and touches only the units that change: a
-        # newly deferred card is withdrawn, a passing card with no live unit takes the host slot it now gets (one a
-        # deferred card held, Prism 2a90a0524fc6); every other live unit, one a start this tick enqueued on its
-        # actual host included, stays where it is (Prism 0d2fcf4ca091).
+        # workloads. This publish ONLY WITHDRAWS, never enqueues (F148 F3: an enqueue here, after claims, could add
+        # a second unit for a card whose claim failed this tick). A newly deferred card's units are withdrawn; every
+        # other live unit stays. A card that passes again is published by the next tick's pre-loop publish.
         _rows = {r["id"] for r in [*ready_rows, *review_rows]}
         _held = ((_door_prev - _door_gated) | (_door_gated - _door_passed)) & _rows
         _DOOR_DEFERRED[_door_key] = _held
-        if _door_published and (_held ^ _door_prev) & _rows:
+        if _door_published and _held - _door_prev:
             try:
-                _ids = sorted(_rows)
-                # A card that started (or left the lane) this tick is not waiting: its unit id has moved on.
-                _still = {r[0] for r in conn.execute(
-                    f"SELECT id FROM tasks WHERE id IN ({','.join('?' * len(_ids))}) AND claim_lock IS NULL "
-                    "AND status IN ('ready', 'review')", _ids)} if _ids else set()
-                _waiting = _priority.waiting_by_host(
-                    [r for r in [*ready_rows, *review_rows] if r["id"] in _still and r["id"] not in _held],
-                    spillover, **_door_args)
-                _priority.publish_waiting(conn, {h: [c for c in cards if c["id"] in _door_passed]
-                                                 for h, cards in _waiting.items()},
-                                          verdicts=_priority.verdicts_for_plan(spillover),
+                _priority.publish_waiting(conn, {}, verdicts=_priority.verdicts_for_plan(spillover),
                                           withdraw_only=_held - _door_prev)
             except Exception as exc:
                 _kb._log.warning("kanban door publication failed (starts remain fail-closed): %s", exc)

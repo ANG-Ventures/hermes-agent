@@ -95,27 +95,36 @@ def fleet(tmp_path, monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(door, "start", held_start)
-    published = []
+    published, tails = [], []
     real = priority.publish_waiting
 
     def capture(conn, waiting, **kw):
-        published.append({c["id"] for cards in waiting.values() for c in cards})
-        return real(conn, waiting, **kw)
+        if kw.get("withdraw_only") is None:       # the pre-loop publish
+            published.append({c["id"] for cards in waiting.values() for c in cards})
+            return real(conn, waiting, **kw)
+        before = len(client.calls)                # the tail: (waiting it was given, door calls it made)
+        try:
+            return real(conn, waiting, **kw)
+        finally:
+            tails.append((waiting, client.calls[before:]))
 
     monkeypatch.setattr(priority, "publish_waiting", capture)
     kb.init_db()
     ns = type("Fleet", (), {})()
-    ns.pool, ns.client, ns.published = pool, client, published
+    ns.pool, ns.client, ns.published, ns.tails = pool, client, published, tails
     yield ns
     pool.close()
     getattr(ph, "_PROBE_STATE", {}).clear()
 
 
-def _tick():
+def _tick(fleet=None):
     spawned = []
     with kb.connect_closing() as conn:
         res = kbd.dispatch_once(conn, spawn_fn=lambda task, ws, **k: spawned.append(task.id) or 4242)
     assert spawned == [], "every start is held at the door in this file"
+    if fleet is not None:                         # the tail only ever withdraws (F148 F3)
+        for waiting, calls in fleet.tails:
+            assert waiting == {} and not [c for c in calls if c[0] in ("enqueue", "verdict", "mark_asap")], calls
     return res
 
 
@@ -182,10 +191,12 @@ def test_a_card_deferred_on_the_next_tick_is_withdrawn_that_tick(fleet):
     assert (tid, "provider_capped") in res.respawn_guarded
     assert uid not in _live()
     assert _last(fleet.client.calls, uid) == [("withdraw", uid)]
-    fleet.pool.eligible = 3                       # tick N+2: admitted again, waits at the door, published again
+    fleet.pool.eligible = 3                       # tick N+2: admitted again; the tail never enqueues (named limit)
     getattr(ph, "_PROBE_STATE", {}).clear()
     fleet.client.calls.clear()
-    _tick()
+    _tick(fleet)
+    assert uid not in _live()
+    _tick(fleet)                                  # tick N+3: the pre-loop publishes it again
     assert _live() == {uid}
     assert _last(fleet.client.calls, uid) == [("enqueue", uid)]
 
@@ -202,35 +213,52 @@ def test_a_deferred_card_holds_no_host_slot_a_passing_card_needs(fleet, monkeypa
     monkeypatch.setattr(priority, "waiting_by_host", one_slot)
     fleet.pool.eligible = 0
     capped, passing = _card("pooled", priority=10), _card("plain")
-    for _ in range(3):
-        _tick()
+    _tick(fleet)                                  # never gated: the capped card takes the slot, then is withdrawn
+    assert _live() == set(), "the tail does not refill the freed slot (named limit)"
+    for _ in range(2):
+        _tick(fleet)
         assert _live() == {_uid(passing)}, "the capped card's slot goes to the card that passed its gates"
     assert ("enqueue", _uid(capped)) not in fleet.client.calls[-4:]
 
 
-def test_the_tail_publish_leaves_a_unit_a_start_enqueued_on_its_actual_host(fleet, monkeypatch):
-    """Prism 0d2fcf4ca091: a card the start enqueued on another host keeps that unit when another card's verdict
-    changes; only the newly deferred card is withdrawn."""
-    monkeypatch.setattr(door, "canonical_host", lambda host=None: host if host == "ci-box" else "mac-studio")
+def test_a_card_newly_deferred_this_tick_has_no_live_unit_after_the_tick(fleet):
     fleet.pool.eligible = 3
-    capped, moved = _card("pooled", priority=10), _card("plain")
+    capped, other = _card("pooled", priority=10), _card("plain")
+    _tick(fleet)                                  # tick N: both pass and wait at the door
+    assert _live() == {_uid(capped), _uid(other)}
+    fleet.pool.eligible = 0                       # tick N+1: the capped card is newly deferred
+    getattr(ph, "_PROBE_STATE", {}).clear()
+    res = _tick(fleet)
+    assert (capped, "provider_capped") in res.respawn_guarded
+    assert _live() == {_uid(other)}
+    assert fleet.tails and fleet.tails[-1][1] == [("withdraw", _uid(capped))], fleet.tails
+
+
+def test_a_card_whose_claim_failed_this_tick_keeps_exactly_one_unit_on_its_host(fleet, monkeypatch):
+    """F148 F3: the claim of a passing card fails in the same tick that defers another card, so the tail runs
+    after the failed claim moved the card's attempt id on. It must not enqueue the new id beside the old unit."""
+    monkeypatch.setattr(door, "canonical_host", lambda host=None: "ci-box")
+    fleet.pool.eligible = 3
+    capped, failing = _card("pooled", priority=10), _card("plain")
+    fail = []
 
     @contextlib.contextmanager
-    def held_elsewhere(conn, task, host=None, **kw):
-        if task.id == moved:                      # the start picked ci-box, enqueued there, then waited
-            door.enqueue_here(fleet.client, conn, "ci-box", door.unit_id(conn, task.id, offset=-1))
+    def start(conn, task, host=None, **kw):
+        door.enqueue_here(fleet.client, conn, "ci-box", door.unit_id(conn, task.id, offset=-1))
+        if task.id in fail:
+            raise RuntimeError("spawn refused")   # closes the run spawn_failed: the card's unit id moves on
         raise door.DoorHeld("queued_behind")
         yield  # pragma: no cover
 
-    monkeypatch.setattr(door, "start", held_elsewhere)
-    _tick()                                       # tick N: both pass and wait
-    fleet.pool.eligible = 0                       # tick N+1: the capped card is newly deferred: the tail runs
+    monkeypatch.setattr(door, "start", start)
+    _tick(fleet)                                  # tick N: both pass and wait on ci-box
+    old = _uid(failing)
+    fleet.pool.eligible = 0                       # tick N+1: capped newly deferred, the other's claim fails
     getattr(ph, "_PROBE_STATE", {}).clear()
-    fleet.client.where.clear()
-    res = _tick()
-    assert (capped, "provider_capped") in res.respawn_guarded
-    uid = _uid(moved)
-    assert [w for w in fleet.client.where if w[2] == uid][-1] == ("enqueue", "ci-box", uid), fleet.client.where
+    fail.append(failing)
+    res = _tick(fleet)
+    assert failing in res.spawn_failed and _uid(failing) != old
+    assert fleet.tails, "the tail ran this tick"
     with kb.connect_closing() as conn:
-        assert ("ci-box", uid) in door.load_published(conn)
-    assert _uid(capped) not in _live()
+        units = {(h, u) for h, u in door.load_published(conn) if f"-{failing}-" in u}
+    assert units == {("ci-box", old)}, units

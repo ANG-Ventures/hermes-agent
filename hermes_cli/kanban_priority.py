@@ -180,8 +180,8 @@ def publish_waiting(conn, waiting, *, verdicts=None, client=None, withdraw_only=
     (missing token, typed auth/invalid) latches the door (class 2); an Unreachable starts the transport backoff
     (class 3); either stops this publish. Returns {(host, unit_id): error} for what failed.
 
-    ``withdraw_only`` (a set of task ids, t_f3587344) makes it a delta: only those cards' live units are withdrawn,
-    every other live unit stays where it is, and a card in ``waiting`` whose unit is already live is not moved.
+    ``withdraw_only`` (a set of task ids, t_f3587344) makes it a delta: only those cards' live units are withdrawn
+    and every other live unit stays where it is. The dispatcher's tail passes an empty ``waiting``: it never enqueues.
     """
     from hermes_cli import kanban_priority_door as door
     from hermes_cli import kanban_priority_faults as faults
@@ -253,9 +253,6 @@ def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
     current = door.load_published(conn)
     pending = door.load_pending_withdrawals(conn)
     if withdraw_only is not None:
-        live = {uid for _, uid in current}
-        plan = [(host, hid, kept) for host, hid, rows in plan
-                if (kept := [(card, uid) for card, uid in rows if uid not in live])]
         gone = tuple(door.unit_id(conn, tid).rsplit("-", 1)[0] + "-" for tid in withdraw_only)
         wanted = {pair for pair in current if not pair[1].startswith(gone)} if gone else set(current)
     else:
