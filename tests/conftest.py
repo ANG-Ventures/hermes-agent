@@ -167,9 +167,18 @@ _PRE_SANDBOX_KANBAN_OVERRIDE = os.environ.get("HERMES_KANBAN_HOME", "").strip()
 _PRE_SANDBOX_HERMES_HOME = os.environ.get("HERMES_HOME", "")
 
 # Capture before any test fixture can override Path.home()/LOCALAPPDATA.
-from hermes_constants import _get_platform_default_hermes_home
+from hermes_constants import _expand_hermes_home, _get_platform_default_hermes_home
 
 _NATIVE_HERMES_PARENT = _get_platform_default_hermes_home().parent
+
+
+def _inherited_home_path(value: str) -> Path:
+    """An inherited HERMES_HOME as the runtime resolves it (strip, $VARS, ~), resolved.
+
+    Same steps as ``hermes_constants.get_process_hermes_home``, so ``'$HOME/.hermes-worker'``
+    or ``' ~/.hermes '`` is judged by the home the gateway would actually write to.
+    """
+    return _expand_hermes_home(value.strip()).resolve()
 
 
 def _hermes_home_points_at_production(value: str) -> bool:
@@ -185,7 +194,7 @@ def _hermes_home_points_at_production(value: str) -> bool:
     WAL-mode gateway writer. Only a genuinely custom (non-production)
     HERMES_HOME is honored now.
     """
-    if not value:
+    if not value.strip():
         return True
     try:
         # The platform-default root, not a hardcoded ``~/.hermes``: Windows installs live under
@@ -194,7 +203,7 @@ def _hermes_home_points_at_production(value: str) -> bool:
         # install so the state.db guard tripped on every store-touching test (#112692).
         from hermes_state_guard import _real_platform_state_root
 
-        resolved = Path(value).expanduser().resolve()
+        resolved = _inherited_home_path(value)
         real_root = _real_platform_state_root() or (Path.home() / ".hermes").resolve()
     except Exception:
         return True
@@ -212,15 +221,19 @@ def _hermes_home_is_pool_worker_root(value: str) -> bool:
     gateway_state.json (ci-box, t_207f9afc). It is a real home: sandbox it. It is
     still guarded as a pre-sandbox custom root below (kanban, state.db, file I/O).
     """
-    if not value:
+    if not value.strip():
         return False
     try:
         from hermes_state_roots import account_home
 
         home = account_home()
-        return home is not None and (
-            Path(value).expanduser().resolve() == (home / ".hermes-worker").resolve()
-        )
+    except Exception:
+        home = None
+    if home is None:
+        # Never fall back to "custom": that would let tests write the worker home again.
+        home = Path.home()
+    try:
+        return _inherited_home_path(value) == (home / ".hermes-worker").resolve()
     except Exception:
         return False
 
@@ -1266,7 +1279,7 @@ def _capture_real_kanban_root() -> Path:
         return Path(_PRE_SANDBOX_KANBAN_OVERRIDE).expanduser().resolve()
     if _hermes_home_is_pool_worker_root(_PRE_SANDBOX_HERMES_HOME):
         # Sandboxed away above, so the env resolver would return the tempdir.
-        return Path(_PRE_SANDBOX_HERMES_HOME).expanduser().resolve()
+        return _inherited_home_path(_PRE_SANDBOX_HERMES_HOME)
     if _PRE_SANDBOX_HERMES_HOME and not _hermes_home_points_at_production(
         _PRE_SANDBOX_HERMES_HOME
     ):
@@ -1421,9 +1434,7 @@ def _state_db_write_guard(request, monkeypatch):
     if _PRE_SANDBOX_HERMES_HOME and not _hermes_home_points_at_production(
         _PRE_SANDBOX_HERMES_HOME
     ):
-        extra_roots.append(
-            Path(_PRE_SANDBOX_HERMES_HOME).expanduser().resolve()
-        )
+        extra_roots.append(_inherited_home_path(_PRE_SANDBOX_HERMES_HOME))
     monkeypatch.setattr(
         _hs, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", tuple(extra_roots)
     )
@@ -2231,7 +2242,7 @@ def _capture_real_hermes_root() -> list[Path]:
         _PRE_SANDBOX_HERMES_HOME
     ):
         try:
-            custom = Path(_PRE_SANDBOX_HERMES_HOME).expanduser().resolve()
+            custom = _inherited_home_path(_PRE_SANDBOX_HERMES_HOME)
             # The live session sandbox is test-owned, never a guarded root
             # (a re-imported conftest body sees it as _PRE_SANDBOX_HERMES_HOME).
             sandbox = os.environ.get("HERMES_TEST_SANDBOX_HOME", "")
