@@ -121,6 +121,37 @@ def test_host_pricing_decides_when_it_is_higher(tmp_path: Path) -> None:
     assert eng._dynamic_fresh_tail_count(msgs) < 32
 
 
+def test_tail_that_is_nearly_the_whole_request_is_shrunk(tmp_path: Path) -> None:
+    # t_9704b1f2, arm e150 at 725K: the request was over threshold (480,253 vs 471,250) but
+    # the 32-message tail plus the request overhead fit under it by 554 tokens, so the tail
+    # was kept whole. Compacting the 3 rows outside it could not cut the request by the
+    # host's 5% progress margin: the compaction was a no-op, preflight stopped for the
+    # turn and the next requests grew until the provider refused one.
+    eng = _engine(tmp_path)
+    threshold = eng.threshold_tokens
+    msgs = _session(rounds=16, chars=int(threshold * 0.8 * 3 / 16))  # tail just under threshold
+    tail_tokens = _tail_pressure_tokens(msgs[-32:])
+    whole = _tail_pressure_tokens(msgs)
+    observed = threshold + 1  # over threshold; the rest is system prompt and tool schemas
+    assert tail_tokens < threshold and whole <= observed
+    overhead = observed - whole
+    assert tail_tokens + overhead <= threshold  # "fits" by the PR 882 rule
+    assert tail_tokens + overhead >= 0.95 * observed  # yet no compaction can cut 5%
+
+    k = eng._dynamic_fresh_tail_count(msgs, observed_tokens=observed)
+    assert _FRESH_TAIL_SHRINK_MIN_MESSAGES <= k < 32
+    _assert_tool_pairs_intact(msgs[len(msgs) - k:])
+
+    eng.on_session_start("futile_tail")
+    out = eng.compress(msgs, current_tokens=observed)
+    assert eng._last_compression_status == "compacted"
+    assert _tail_pressure_tokens(out) + overhead < 0.95 * observed, "the compaction must make progress"
+    assert out[-1]["content"] == msgs[-1]["content"]
+
+    # Same tail, request under threshold (no pressure): unchanged.
+    assert eng._dynamic_fresh_tail_count(msgs, observed_tokens=threshold - 1) >= 32
+
+
 def test_tail_that_fits_is_untouched(tmp_path: Path) -> None:
     on = _engine(tmp_path / "on")
     off = _engine(tmp_path / "off", shrink=False)
