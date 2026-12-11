@@ -51,23 +51,39 @@ _PRINTABLE_CLASS = "printable"
 _NOTES_CLASS = "notes"  # free text: only its code-shaped tokens are registered (module docstring)
 _ALNUM_RUN = re.compile(r"[A-Za-z]+|\d+")
 _DIGIT_GROUPS = re.compile(r"\d+(?:-\d+)+")  # 8246-1953: a grouped numeric code
-_DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}(?:[Tt].*)?|\d{1,2}-\d{1,2}-\d{4}")  # 2026-12-10[T22:41:00Z]
+_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt].*)?|(\d{1,2})-(\d{1,2})-(\d{4})")  # 2026-12-10[T22:41:00Z]
+
+
+def _is_date(t: str) -> bool:
+    """A token that can be a calendar date: year 1900-2199, month 1-12, day 1-31 (either order in the
+    year-last form). ``8246-19-53`` has a date's widths and is not one (Prism f3464d0550d0)."""
+    m = _DATE.fullmatch(t)
+    if not m:
+        return False
+    if m.group(1):
+        y, a, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        ok = 1 <= a <= 12 and 1 <= b <= 31
+    else:
+        a, b, y = int(m.group(4)), int(m.group(5)), int(m.group(6))
+        ok = (1 <= a <= 12 and 1 <= b <= 31) or (1 <= a <= 31 and 1 <= b <= 12)
+    return ok and 1900 <= y <= 2199
 
 
 def _code_token(tok: str) -> bool:
     """A note token that reads as a code (backup code, PIN), not a word, model number, date or address:
-    all digits or hyphen-joined digit groups, or letters and digits that mix case or alternate 3+ times
+    all digits or hyphen-joined digit groups, or letters and digits in 3+ runs that mix case, or in 4+ runs
     (Prism 97f116dfe0c6, f3464d0550d0). A date or ISO timestamp is never a code (Prism 1dba6ce8cd3c)."""
     t = tok.strip(".,;:!?()[]{}<>\"'`")
-    if _DATE.fullmatch(t):
+    if _is_date(t):
         return False
     if t.isdigit() or _DIGIT_GROUPS.fullmatch(t):
         return True
     if not (any(c.isdigit() for c in t) and any(c.isalpha() for c in t)):
         return False
-    if any(c.islower() for c in t) and any(c.isupper() for c in t):
-        return True
-    return len(_ALNUM_RUN.findall(t)) >= 4
+    runs = len(_ALNUM_RUN.findall(t))
+    if runs >= 3 and any(c.islower() for c in t) and any(c.isupper() for c in t):
+        return True  # k7Qp2xRa; a capitalised word plus digits (Windows11, iPhone16) is a word
+    return runs >= 4
 
 
 _SWITCH = "redact_served_in_replies_and_logs"

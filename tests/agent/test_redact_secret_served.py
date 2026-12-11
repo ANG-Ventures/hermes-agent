@@ -354,15 +354,23 @@ def test_notes_tokens_never_masked_on_any_path_but_the_whole_note_is(fleet):
     exact pass (replies sent to the platform, every tool result) and masked words like a brand name for the
     rest of the session. Only the whole note and each full line are mask forms, on every path."""
     note = "alpha-brand tablets changes living room"
-    _record(fleet, "note.json", note)
+    # A capitalised word plus digits is a word too, not a code (operator ruling on #893).
+    words = ("Windows11", "macOS15", "iPhone16", "Bedroom2", "Level3")
+    _record(fleet, "note.json", note + "\nwall tablet on " + " ".join(words) + " here")
     _serve(fleet, "note.json", cls="notes")
     reply = "The alpha-brand app changes the tablets in the living room."
     assert redact_sensitive_text(reply) == reply  # outbound reply / general exact pass
     tool = "lights: alpha-brand tablets\nscene changes\n"
     assert redact_terminal_output(tool, "ha list") == tool  # model-facing tool result
     ss = _ss()
-    assert ss.redact_served_in_stored(reply, SID, str(fleet / "profiles" / "worker")) == reply
-    for word in ("alpha-brand", "tablets", "changes"):
+    home = str(fleet / "profiles" / "worker")
+    assert ss.redact_served_in_stored(reply, SID, home) == reply
+    for w in words:
+        text = f"Update {w} first."
+        assert redact_sensitive_text(text) == text
+        assert redact_terminal_output(text + "\n", "cat x") == text + "\n"
+        assert ss.redact_served_in_stored(text, SID, home) == text
+    for word in ("alpha-brand", "tablets", "changes") + words:
         assert word not in ss.served_values()
     assert ss.MASK in redact_sensitive_text(f"note: {note}")
     assert note not in redact_terminal_output(f"note: {note}\n", "cat note")
@@ -398,4 +406,19 @@ def test_notes_grouped_numeric_codes_masked_but_timestamps_never(fleet):
     plain = "Synced at 2026-12-10T22:41:00Z (2026-12-10, 12-10-2026)."
     assert redact_sensitive_text(plain) == plain
     assert redact_terminal_output(plain + "\n", "date") == plain + "\n"
+    assert _ss().redact_served_in_stored(plain, SID, home) == plain
+
+
+def test_notes_grouped_codes_with_a_dates_widths_but_no_possible_date_stay_masked(fleet):
+    """Prism f3464d0550d0 (carried): ``8246-19-53`` has a date's digit widths and is not a date (month 19,
+    day 53), so it is a code; a real date beside it is still never a mask form."""
+    _record(fleet, "g422.json", "Backup code: 8246-19-53 and 53-19-8246\nRenewed 2026-12-10, 31-12-2026, 12-31-2026")
+    _serve(fleet, "g422.json", cls="notes")
+    home = str(fleet / "profiles" / "worker")
+    for code in ("8246-19-53", "53-19-8246"):
+        assert code not in redact_terminal_output(f"Selected code: {code}\n", "cat result")
+        assert code not in redact_sensitive_text(f"use {code} now")
+        assert code not in _ss().redact_served_in_stored(f"Use {code}", SID, home)
+    plain = "Renewal dates 2026-12-10, 31-12-2026 and 12-31-2026."
+    assert redact_sensitive_text(plain) == plain
     assert _ss().redact_served_in_stored(plain, SID, home) == plain
