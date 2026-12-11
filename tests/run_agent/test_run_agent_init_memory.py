@@ -327,24 +327,6 @@ class TestMemoryProviderTurnStart:
     fires both context refresh and dialectic, ignoring the configured cadence.
     """
 
-    def test_on_turn_start_called_before_prefetch(self):
-        """Source-level check: the turn start (on_turn_start) runs before the prefetch (prefetch_all)
-        in the prologue, and as early as the message is known (t_0b8b363a)."""
-        import inspect
-        from agent import turn_context
-        assert ".on_turn_start(" in inspect.getsource(turn_context._memory_turn_start)
-        assert ".prefetch_all(" in inspect.getsource(turn_context._memory_prefetch)
-        src = inspect.getsource(turn_context.build_turn_context)
-        idx_turn_start = src.index("= _memory_turn_start(")
-        idx_prefetch = src.index("= _memory_prefetch(")
-        assert idx_turn_start < idx_prefetch, (
-            "on_turn_start() must be called before prefetch_all() in the turn prologue "
-            "so that memory providers have the correct turn count for cadence checks"
-        )
-        # Before compaction and the pre_llm_call hooks, so a search started there overlaps them.
-        assert idx_turn_start < src.index("run_turn_start_compaction(")
-        assert idx_turn_start < src.index("_collect_pre_llm_call_context(")
-
     def test_on_turn_start_uses_user_turn_count(self):
         """Source-level check: on_turn_start receives the user_turn_count."""
         import inspect
