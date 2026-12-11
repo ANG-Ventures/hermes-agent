@@ -303,10 +303,12 @@ def _provider(gbrain_enabled=False, mem0_rows=None):
 
 
 def _run_prefetch(p, query):
-    p.queue_prefetch(query)
+    # end of the previous turn: warms the document leg only (kept for a named session)
+    p.queue_prefetch(query, session_id="s1")
     if p._prefetch_future:
         p._prefetch_future.result(timeout=5)
-    return p.prefetch(query)
+    handle = p.on_turn_start(1, query, session_id="s1")  # this turn: its own mem0 search
+    return p.prefetch(query, session_id="s1", turn_handle=handle)
 
 
 def test_flag_off_is_inert_no_gbrain_call(monkeypatch):

@@ -263,8 +263,29 @@ def test_prefetch_runs_for_substantive_user_message():
     agent, mm = _agent_with_memory_manager()
     query = "what did we decide about the deploy pipeline?"
     ctx = _build(agent, user_message=query)
-    mm.prefetch_all.assert_called_once_with(query, session_id=agent.session_id)
+    # The handles on_turn_start returned reach prefetch_all as the same object.
+    mm.prefetch_all.assert_called_once_with(
+        query, session_id=agent.session_id, turn_handles=mm.on_turn_start.return_value)
     assert ctx.ext_prefetch_cache == "REMEMBERED CONTEXT"
+
+
+def test_memory_turn_start_runs_before_compaction_hooks_and_prefetch(monkeypatch):
+    """t_0b8b363a: providers hear the turn as soon as its message is known, so a search started in
+    on_turn_start overlaps compaction and the pre_llm_call hooks; prefetch_all comes after both."""
+    import agent.turn_context as tc
+    import agent.turn_context_compaction as tcc
+
+    agent, mm = _agent_with_memory_manager()
+    order = []
+    mm.on_turn_start.side_effect = lambda *a, **k: order.append("on_turn_start")
+    mm.prefetch_all.side_effect = lambda *a, **k: order.append("prefetch_all") or ""
+    real_compaction, real_hooks = tcc.run_turn_start_compaction, tc._collect_pre_llm_call_context
+    monkeypatch.setattr(tcc, "run_turn_start_compaction",
+                        lambda *a, **k: order.append("compaction") or real_compaction(*a, **k))
+    monkeypatch.setattr(tc, "_collect_pre_llm_call_context",
+                        lambda *a, **k: order.append("pre_llm_call") or real_hooks(*a, **k))
+    _build(agent, user_message="what did we decide about the deploy pipeline?")
+    assert order == ["on_turn_start", "compaction", "pre_llm_call", "prefetch_all"]
 
 
 # ── Per-turn author ──────────────────────────────────────────────────────────

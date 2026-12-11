@@ -202,14 +202,36 @@ The tool reply says DOWN when the store cannot be reached (connection refused, t
 5xx) or the circuit breaker is open. It is never an empty result, and the model is told to say
 memory is unavailable. A 4xx reply is reported as a request error, not an outage.
 
-Circuit breaker: 5 consecutive failures open it for 2 minutes. A prefetch that hits its join
-budget (`prefetch_join_timeout_s`) counts as a failure, so a store that accepts connections and
+Circuit breaker: 5 consecutive failures open it for 2 minutes. A prefetch that runs past its wait
+(`prefetch_wait_s`, or `prefetch_join_timeout_s` with `prefetch_on_current_turn: false`) counts as
+a failure, so a store that accepts connections and
 never answers also trips it. While it is open, turns skip the prefetch join entirely (no
 per-turn wait). After the cooldown it is half-open: the next call is a probe, and one failure
 re-opens it for another 2 minutes. Only a success closes it.
 
 - **Platform mode**: Check API key and internet connectivity.
 - **OSS mode**: Check that your vector store (qdrant/pgvector) is running.
+
+### Which message the automatic lookup answers
+
+The mem0 block on a turn comes from a search on that turn's own message. The search starts when
+the turn starts (`on_turn_start`) and the turn waits for it, with Gate B, at most
+`prefetch_wait_s` seconds (default 1.5) counted from the search start. If it is not done by then
+(and not done when the turn asks for it): no mem0 block this turn and one
+`mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result
+is dropped. `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
+the provider keeps no table of searches, so no other turn, session or caller can reach one, and a
+caller without a handle gets no block. A handle is used once; a result that is already done when
+its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wait` line with
+`outcome=` `ok`, `timeout`, `error`, `busy`, `breaker_open` or `gated reason=trivial|specificity`
+(query hash and length, never its text). At most 4 such searches run at once per provider; a turn
+that finds them all busy starts none and injects nothing. A search worker ends 30 s after it
+started whatever the store does (its sockets are shut down then). Only the turn that waits moves
+the circuit breaker: a search nobody waited for changes nothing. The gbrain document block is
+searched after the turn from that turn's message, kept for that (non-empty) session id only, never
+waited on, and labelled as matching an earlier message. A query over 4,000 characters is sent as
+its first and last 2,000. `prefetch_on_current_turn: false` restores the previous-message lookup;
+both keys are read when the provider is built, so a change needs a gateway restart.
 
 ### Validate every mem0.json
 

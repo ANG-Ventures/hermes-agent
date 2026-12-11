@@ -152,9 +152,11 @@ class MemoryProvider(ABC):
     # -- Optional hooks (override to opt in) ---------------------------------
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
-        """Per-turn tick. kwargs may include remaining_tokens, model, platform, tool_count, author_id, author_name,
+        """Per-turn tick. kwargs may include session_id, remaining_tokens, model, platform, tool_count, author_id, author_name,
         author_is_bot. The author trio names who wrote THIS turn (None, None, False without one): a shared session
-        carries several participants, so a provider keying durable state on identity must read it per turn."""
+        carries several participants, so a provider keying durable state on identity must read it per turn.
+        A provider whose prefetch() declares ``turn_handle`` may return a non-None handle here; the turn hands
+        that same object back to its prefetch() as ``turn_handle`` (MemoryManager.prefetch_all(turn_handles=))."""
 
     def identity_signature(self) -> Dict[str, Any]:
         """Identity-mapping values that must bust a cached gateway agent when they change (writer identity, alias
