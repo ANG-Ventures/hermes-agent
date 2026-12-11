@@ -1576,9 +1576,12 @@ _DEPLOY_PROBE_STARVED: list[tuple[str, str]] = []
 
 
 # ``unblock_when: <kind>:<arg>`` in a block reason (grammar owner:
-# hermes-home scripts/lib/unblock_when.py; the last one wins).
+# hermes-home scripts/lib/unblock_when.py; the last one wins). Only a
+# ``kind:arg`` predicate counts, so a prose mention ("an unblock_when:
+# field") never overrides a real one.
 _UNBLOCK_WHEN_RE = re.compile(
-    r"(?<![\w-])unblock_when[ \t]*:[*_]*[ \t]*`?([^\s`]*)", re.IGNORECASE,
+    r"(?<![\w-])unblock_when[ \t]*:[*_]*[ \t]*`?([A-Za-z_]+:[^\s`]+)",
+    re.IGNORECASE,
 )
 
 

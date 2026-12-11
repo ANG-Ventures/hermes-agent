@@ -2634,3 +2634,22 @@ def test_gate_ref_text_truth_table() -> None:
     assert prg._gate_ref_text(
         "unblock_when: pr_merged:o/r#2\nunblock_when: ruling:y") is None
     assert prg._gate_ref_text("`unblock_when: pr_merged:o/r#3`") == "o/r#3"
+
+
+def test_prose_unblock_when_mention_does_not_hide_the_predicate(
+    kanban_home: Path,
+) -> None:
+    # Prism b19e1766fad2: a later prose "unblock_when:" with no kind:arg
+    # after it must not override the real predicate above it.
+    reason = (
+        "unblock_when: pr_merged:o/r#8\n"
+        "Why: the old worker did not emit an unblock_when: field."
+    )
+    assert prg._gate_ref_text(reason) == "o/r#8"
+    with kb.connect() as conn:
+        tid = _blocked_card(conn, reason=reason)
+        done = prg.reevaluate_pr_gates(
+            conn, query_fn=_stub({("o/r", 8): _merged()}),
+        )
+        assert [(o.action, o.prs) for o in done] == [("unblocked", ("o/r#8",))]
+        assert kb.get_task(conn, tid).status == "ready"
