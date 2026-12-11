@@ -109,8 +109,15 @@ def should_clear_context_pin(configured_model: Any, active_model: Any, configure
     Fail-closed: any error during route comparison returns ``True`` (drop the pin) so a stale window
     never silently inflates the compression threshold."""
     configured_model = str(configured_model or "").strip()
-    if configured_model and configured_model != str(active_model or "").strip():
-        return True
+    active_model = str(active_model or "").strip()
+    if configured_model and configured_model != active_model:
+        try:  # A slot and its current id are one model: re-spelling keeps the pin (t_fabc3108).
+            from hermes_cli.model_registry import slot_resolve
+            same = slot_resolve(configured_model)[0] == slot_resolve(active_model)[0]
+        except Exception:
+            same = False
+        if not same:
+            return True
     try:
         from agent.agent_init import _context_route_mismatch
         return _context_route_mismatch(configured_base_url, active_base_url, configured_provider, active_provider)
