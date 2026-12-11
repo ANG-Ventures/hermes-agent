@@ -71,11 +71,26 @@ def run_preflight_gate(
         v._provider_overflow_recovery_pending = False
     # Compare fully assembled requests, not raw ``messages`` (which omit
     # api_content, plugin injections, prefills, MoA context, ephemeral system text).
+    # And compare like with like: after a compaction the anchor is gone, so the figure
+    # now is a rough estimate; set it against the rough estimate taken before, never
+    # against the anchored one (t_4fe02f89: anchored 198,940 vs rough 198,006 blocked
+    # a compaction the provider then priced at 173,068).
+    _progress_before, _progress_after = _last_preflight_pressure, request_pressure_tokens
+    _basis = getattr(agent, "_last_preflight_basis", None)
+    _rough_now = getattr(agent, "_request_pressure_rough", None)
+    if (
+        _basis is not None
+        and not (_basis[0] and getattr(agent, "_request_pressure_anchored", False))
+        and _rough_now is not None
+    ):
+        _progress_before, _progress_after = _basis[1], _rough_now
     if (
         _last_preflight_pressure is not None
         and request_pressure_tokens >= _preflight_threshold
         and not _compression_warrants_another_preflight_pass(
-            _last_preflight_pressure, request_pressure_tokens, _preflight_threshold
+            # min(): only the >5%-cut half applies here; the over-threshold half is
+            # the check above, on the figure the gate acts on.
+            _progress_before, _progress_after, min(_progress_after, _preflight_threshold)
         )
     ):
         # Stop proactive retries this turn without consuming the shared overflow-
@@ -84,8 +99,8 @@ def run_preflight_gate(
         logger.warning(
             "Pre-API compression made insufficient progress: ~%s -> "
             "~%s request tokens; skipping additional preflight passes",
-            f"{_last_preflight_pressure:,}",
-            f"{request_pressure_tokens:,}",
+            f"{_progress_before:,}",
+            f"{_progress_after:,}",
         )
     return run_preflight_compression(
         agent, v, compressor=_compressor, request_pressure_tokens=request_pressure_tokens,
