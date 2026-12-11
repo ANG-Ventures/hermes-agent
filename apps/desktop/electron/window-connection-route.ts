@@ -66,6 +66,24 @@ export function appliedPrimaryWindowRoute(
     : { connectionId: null, profile: key, registryScoped: false }
 }
 
+// The route a window that recorded `missingProfile` should carry after the
+// active-profile fallback. It follows the stored preference the next primary
+// boots from, never the live primary pin: the pin still names the missing
+// profile until teardown clears it. Null when the window recorded another
+// profile and its route stays as it is.
+export function fallbackWindowRoute(
+  previous: null | undefined | WindowConnectionRoute,
+  missingProfile: string,
+  registry: ConnectionRegistry,
+  readPreference: () => null | string | undefined
+): null | WindowConnectionRoute {
+  if (previous?.profile !== missingProfile) {
+    return null
+  }
+
+  return appliedPrimaryWindowRoute(registry, readPreference())
+}
+
 export interface RegistrySshPoolEntry {
   registryConnectionId?: null | string
   ssh?: unknown

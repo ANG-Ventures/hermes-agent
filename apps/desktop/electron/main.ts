@@ -609,6 +609,7 @@ import { enumerateWindowsFrontToBack, enumerationFailed, readWindowBelow } from 
 import { bindWindowChromeEvents } from './window-chrome-events'
 import {
   appliedPrimaryWindowRoute,
+  fallbackWindowRoute,
   registrySshPoolScopeByConnectionId,
   registrySshScopeForWindowRoute,
   WindowConnectionRouteRegistry
@@ -9147,13 +9148,15 @@ async function dropActiveProfileMissingOnRemote(connection, profile: null | stri
   const win = mainWindow
 
   if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-    const previous = windowConnectionRoutes.get(win.webContents.id)
+    const next = fallbackWindowRoute(
+      windowConnectionRoutes.get(win.webContents.id),
+      profile,
+      readDesktopConnectionsRegistry(),
+      readActiveDesktopProfile
+    )
 
-    if (previous?.profile === profile) {
-      recordWindowConnectionRoute(
-        win.webContents,
-        appliedPrimaryWindowRoute(readDesktopConnectionsRegistry(), primaryProfileKey())
-      )
+    if (next) {
+      recordWindowConnectionRoute(win.webContents, next)
     }
   }
 
