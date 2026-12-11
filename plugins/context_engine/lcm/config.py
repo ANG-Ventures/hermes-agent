@@ -264,7 +264,7 @@ def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
     return root
 
 
-_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold"}
+_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold"}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -653,6 +653,11 @@ class LCMConfig:
     # asserted by test_lcm_fresh_tail_token_budget::TestConfigPlumbing.
     # An earlier merge took upstream's `= 0` here; restored to the fork value.
     fresh_tail_max_tokens: int = 60_000
+    # Fork: when the floored tail ALONE is over threshold_tokens (large tool
+    # results), size it by the token budget below the fresh_tail_count floor so
+    # compaction can make progress. lcm.fresh_tail_shrink_over_threshold /
+    # LCM_FRESH_TAIL_SHRINK_OVER_THRESHOLD=0 switches it off.
+    fresh_tail_shrink_over_threshold: bool = True
     # Fleet-standard kept-tail ratio, sourced from compression.target_ratio
     # (config.yaml) exactly like skew_floor — the LCM engine is a process-global
     # singleton, so this is read ONCE at construction (Greptile #111 discipline).
@@ -1087,6 +1092,11 @@ class LCMConfig:
             "LCM_FRESH_TAIL_TOKEN_BUDGET_ENABLED",
             "fresh_tail_token_budget_enabled",
             c.fresh_tail_token_budget_enabled,
+        )
+        c.fresh_tail_shrink_over_threshold = _lcm_config_bool(
+            "LCM_FRESH_TAIL_SHRINK_OVER_THRESHOLD",
+            "fresh_tail_shrink_over_threshold",
+            c.fresh_tail_shrink_over_threshold,
         )
         c.fresh_tail_token_budget = _int(
             "LCM_FRESH_TAIL_TOKEN_BUDGET",

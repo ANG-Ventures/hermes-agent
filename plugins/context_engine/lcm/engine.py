@@ -128,7 +128,7 @@ from .message_analysis import (
     _matched_tool_call_ids,
     _tool_call_id,
 )
-from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary
+from .fresh_tail import FreshTailBoundary, _assistant_group_start, resolve_fresh_tail_boundary
 from .message_patterns import compile_message_patterns, matches_message_pattern
 from .aux_session import AuxiliarySessionMixin
 from .placeholder_ledger import PlaceholderLedgerMixin
@@ -158,6 +158,29 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent
 _PLUGIN_METADATA: dict[str, str] | None = None
 _SESSION_END_BUSY_TIMEOUT_MS = 50
 _FAIL_OPEN_RATE_WINDOW_SECONDS = 300.0
+# Hard floor for a fresh tail shrunk below fresh_tail_count because the floored
+# tail alone was over threshold: the newest messages, extended back to the
+# assistant that opened the newest tool round.
+_FRESH_TAIL_SHRINK_MIN_MESSAGES = 4
+
+
+def _tail_pressure_tokens(messages: List[Dict[str, Any]]) -> int:
+    """Tokens of ``messages`` as the host's pre-API threshold check would see them.
+
+    LCM's estimator prices plain text below the host's rough estimate (about
+    4.1 vs 3.5 chars per token), so a tail LCM sees under threshold can still
+    hold the host's request over it, and the host then blocks preflight for
+    the turn. Take the larger of the two; the host estimator is best-effort
+    (absent in upstream's CI stub).
+    """
+    tokens = count_messages_tokens(messages)
+    try:
+        from agent.model_metadata import estimate_messages_tokens_rough
+
+        tokens = max(tokens, int(estimate_messages_tokens_rough(messages)))
+    except Exception:
+        pass
+    return tokens
 
 
 class LCMFailOpenRecoveryError(RuntimeError):
@@ -1324,7 +1347,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         except Exception:
             self._fresh_tail_token_budget = 0
 
-    def _dynamic_fresh_tail_count(self, messages: List[Dict[str, Any]]) -> int:
+    def _dynamic_fresh_tail_count(
+        self,
+        messages: List[Dict[str, Any]],
+        observed_tokens: Optional[int] = None,
+    ) -> int:
         """Message count for the fresh tail under the token budget (D-11).
 
         Walks backward from the newest message accumulating estimated tokens
@@ -1353,9 +1380,57 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             # _fresh_tail_start floors the cut at 0, and
             # find_inturn_kept_cut computes lo = max(0, n - count - slack).
             # Clamping here would CHANGE legacy behavior on short lists (I-4).
-            return max(base, count)
+            return self._shrink_fresh_tail_over_threshold(
+                messages, max(base, count), budget, observed_tokens
+            )
         except Exception:
             return base
+
+    def _shrink_fresh_tail_over_threshold(
+        self,
+        messages: List[Dict[str, Any]],
+        count: int,
+        budget: int,
+        observed_tokens: Optional[int] = None,
+    ) -> int:
+        """Drop below the ``fresh_tail_count`` floor when the tail alone is over threshold.
+
+        With large tool results the floored tail can by itself exceed
+        ``threshold_tokens``; compaction then frees nothing and the turn grows
+        until the provider refuses it. In that case only, size the tail by the
+        token budget instead, keeping at least ``_FRESH_TAIL_SHRINK_MIN_MESSAGES``
+        and never starting it on a tool result whose call is outside the tail.
+        "The tail alone" is the request with only the tail, priced the way the
+        host prices its own threshold check (``_tail_pressure_tokens``); when
+        the caller's request estimate (``observed_tokens``) is known, the part
+        of it that is not in ``messages`` (system prompt, tool schemas) counts
+        too. A tail that fits under the threshold is returned unchanged.
+        """
+        if not getattr(self._config, "fresh_tail_shrink_over_threshold", False):
+            return count
+        threshold = int(getattr(self, "threshold_tokens", 0) or 0)
+        n = len(messages)
+        if threshold <= 0 or n == 0:
+            return count
+        anchor = self._leading_anchor_count(messages)
+        tail_start = max(anchor, n - count)
+        tail_tokens = _tail_pressure_tokens(messages[tail_start:])
+        if tail_tokens <= threshold:
+            if not observed_tokens or observed_tokens <= 0:
+                return count
+            overhead = max(0, int(observed_tokens) - _tail_pressure_tokens(messages))
+            if tail_tokens + overhead <= threshold:
+                return count
+        used = 0
+        start = n
+        for index in range(n - 1, anchor - 1, -1):
+            msg_tokens = count_message_tokens(messages[index])
+            if n - index > _FRESH_TAIL_SHRINK_MIN_MESSAGES and used + msg_tokens > budget:
+                break
+            used += msg_tokens
+            start = index
+        start = max(anchor, _assistant_group_start(messages, start))
+        return min(count, n - start)
 
     def _session_metadata_matches_active_runtime(
         self,
@@ -2352,7 +2427,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # region (scaffold-drop / compacted-chunk removal); the only
         # list-growing transform (_sanitize_active_context_messages stub
         # insertion) runs strictly after the last cut, on the already-cut tail.
-        frozen_fresh_tail_count = self._dynamic_fresh_tail_count(working_messages)
+        frozen_fresh_tail_count = self._dynamic_fresh_tail_count(
+            working_messages, observed_tokens=observed_prompt_tokens
+        )
         self._last_fresh_tail_count = frozen_fresh_tail_count
         self.protect_last_n = frozen_fresh_tail_count
         leaf_compacted_this_turn = False
