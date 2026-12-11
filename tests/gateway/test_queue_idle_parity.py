@@ -1,4 +1,4 @@
-"""The queue side and the idle dispatch agree on every text (t_bbc96808, ruling-bbc9-redesign).
+"""No command enters the queue as text (t_bbc96808, ruling-bbc9-redesign, cut ruling-bbc9-888-cut).
 
 "Idle says" comes from DRIVING runner._handle_message, the real idle entry point, up to the point a turn
 would start: _handle_message_with_agent is replaced by a recorder. A row is "prompt" when that recorder
@@ -9,6 +9,11 @@ store), never a decision the dispatch makes.
 "Queue says" is what the queue-side sites answer: queue_mgmt.refuse_command_prompt (/queue, /queue edit,
 the steer fallback) and run_turn._held_steer_is_a_command (the leftover steer and the drain net
 call the same function, gateway.platforms.event.idle_command_word).
+
+The invariant is ONE-SIDED: (1) every text the idle dispatch would not start a same-text turn with is
+refused on the queue side, no exceptions; (2) the texts the queue side refuses although idle would hand
+them to the agent raw are an EXACT named list (QUEUE_ONLY and the skill-load failure tests), so a new one
+fails here.
 """
 from __future__ import annotations
 
@@ -40,9 +45,24 @@ ROWS = (
     "/clear", "/history", "/exit", "/notacommand@Bot hello",
     # skill slash and plain text with a slash later on
     f"/{_SKILL} do X", "hi /new@Bot",
-    # Prism 7bb7d5a30aad: the underscore spelling of a hyphen built-in
-    "/set_home check this",
+    # Prism 7bb7d5a30aad: the underscore spelling of a hyphen built-in; bare /steer (idle answers it on main)
+    "/set_home check this", "/steer",
 )
+
+# Half (2): the queue side refuses these, the idle dispatch starts a turn with the same text. A literal list,
+# one line of why per row; a row that appears or disappears without this list changing fails the tests below.
+QUEUE_ONLY = {
+    "/set_home check this": "underscore spelling of /set-home, which registers no underscore alias: "
+                            "idle resolve misses it and hands it to the agent raw (as on main)",
+}
+# The two skill-load failure paths: the skill rewrite leaves the text unchanged, so idle starts a same-text turn.
+SKILL_LOAD_FAILURES = {
+    "no_prompt": "build_skill_invocation_message returns nothing: the text goes to the agent raw (as on main)",
+    "raises": "the skill lookup raises; the rewrite swallows it and the text goes to the agent raw (as on main)",
+}
+# Hyphen built-ins without an underscore alias (each underscore spelling is a QUEUE_ONLY row). Literal.
+HYPHEN_WITHOUT_UNDERSCORE_ALIAS = {"set-home"}
+assert set(QUEUE_ONLY) <= set(ROWS), "every named over-refusal is a row of the table"
 
 
 def _source() -> SessionSource:
@@ -134,7 +154,7 @@ def _queue_says(runner, text):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wrap", ["{}", "/queue {}", "/queue edit 1 {}"])
 @pytest.mark.parametrize("text", ROWS)
-async def test_queue_side_answers_as_the_idle_dispatch_does(monkeypatch, wrap, text):
+async def test_no_command_enters_the_queue_as_text(monkeypatch, wrap, text):
     runner, turns = _runner(monkeypatch)
     payload = text
     if wrap != "{}":   # the text the queue stores and later hands to the idle dispatch
@@ -142,7 +162,11 @@ async def test_queue_side_answers_as_the_idle_dispatch_does(monkeypatch, wrap, t
         assert op.kind == ("edit" if "edit" in wrap else "add"), op
         payload = op.text
     idle = await _idle_says(runner, turns, payload)
-    assert _queue_says(runner, payload) == idle, (payload, idle)
+    queue = _queue_says(runner, payload)
+    if idle == "gateway":   # (1) no exceptions
+        assert queue == "gateway", (payload, idle, queue)
+    # (2) queue refuses while idle starts a same-text turn: exactly the named list
+    assert (queue == "gateway" and idle == "prompt") == (payload in QUEUE_ONLY), (payload, idle, queue)
 
 
 @pytest.mark.asyncio
@@ -165,26 +189,56 @@ def _hyphen_registry_names():
     return sorted(n for n in GATEWAY_KNOWN_COMMANDS if "-" in n)
 
 
+def test_the_hyphen_names_without_an_underscore_alias_are_the_literal_list():
+    from hermes_cli.commands import resolve_command
+    got = {n for n in _hyphen_registry_names() if resolve_command(n.replace("-", "_")) is None}
+    assert got == HYPHEN_WITHOUT_UNDERSCORE_ALIAS, got
+    assert {f"/{n.replace('-', '_')} check this" for n in got} <= set(QUEUE_ONLY)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", _hyphen_registry_names())
-async def test_the_underscore_spelling_of_every_hyphen_command_starts_no_same_text_turn(monkeypatch, name):
-    """Prism 7bb7d5a30aad: "/set_home x" missed resolve and went to the agent as raw text. The idle path
-    resolves the underscore spelling as the hyphen name (as the plugin lookup does), and a slash word that
-    nothing handled or rewrote is answered, never sent as a turn with its own text."""
+async def test_the_underscore_spelling_of_a_hyphen_command(monkeypatch, name):
+    """Half (1) for a hyphen built-in that registers its underscore alias (/reload_mcp runs at idle); half (2),
+    named in QUEUE_ONLY, for one that does not ("/set_home x" reaches the agent raw at idle, as on main)."""
     runner, turns = _runner(monkeypatch)
     text = f"/{name.replace('-', '_')} check this"
-    turns.clear()
-    result = await runner._handle_message(MessageEvent(text=text, source=_source(), message_id="m1"))
-    assert text not in turns, (text, result)
+    expected = "prompt" if name in HYPHEN_WITHOUT_UNDERSCORE_ALIAS else "gateway"
+    assert await _idle_says(runner, turns, text) == expected
     assert qm.refuse_command_prompt(text) is not None
 
 
 @pytest.mark.asyncio
-async def test_a_slash_word_nothing_handled_gets_the_unknown_reply(monkeypatch):
-    """The fall-through guard: a skill whose prompt fails to load leaves the text unchanged; it is answered."""
+@pytest.mark.parametrize("failure", sorted(SKILL_LOAD_FAILURES))
+async def test_the_two_skill_load_failure_paths_are_in_the_named_list(monkeypatch, failure):
+    """Half (2), named: a skill whose prompt does not build (None, or an exception the rewrite swallows)
+    leaves the text unchanged, so idle starts a same-text turn (as on main); the queue side refuses it."""
     import agent.skill_commands as skill_commands
     runner, turns = _runner(monkeypatch)
-    monkeypatch.setattr(skill_commands, "build_skill_invocation_message", lambda *a, **k: None)
+
+    def _fail(*_a, **_k):
+        if failure == "raises":
+            raise RuntimeError("skill store unreadable")
+        return None
+    monkeypatch.setattr(skill_commands, "build_skill_invocation_message", _fail)
     text = f"/{_SKILL} do X"
-    result = await runner._handle_message(MessageEvent(text=text, source=_source(), message_id="m1"))
-    assert turns == [] and f"/{_SKILL}" in str(result), result
+    assert await _idle_says(runner, turns, text) == "prompt"
+    assert qm.refuse_command_prompt(text) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["/queue /new@Bot", "/disk_cleanup quick", "exec quick command"])
+async def test_the_three_main_faults_are_closed(monkeypatch, fault):
+    """Main's queue side took each of these as prompt text, and the idle dispatch then ran it as a command:
+    /new (a session reset), the disk-cleanup plugin's `quick` (deletes files), a config shell command."""
+    import hermes_cli.plugins as plugins
+    runner, turns = _runner(monkeypatch)
+    monkeypatch.setattr(plugins, "get_plugin_command_handler",
+                        lambda name: (lambda args: "handled:plugin") if name == "disk-cleanup" else None)
+    monkeypatch.setattr(plugins, "get_plugin_commands", lambda: {"disk-cleanup": {"description": "x"}})
+    wrapped = {"/queue /new@Bot": "/queue /new@Bot", "/disk_cleanup quick": "/queue /disk_cleanup quick",
+               "exec quick command": f"/queue /{_EXEC}"}[fault]
+    payload = qm.classify(MessageEvent(text=wrapped, source=_source())).text
+    assert await _idle_says(runner, turns, payload) == "gateway", payload    # idle runs it
+    assert qm.refuse_command_prompt(payload) is not None, payload           # so the queue refuses it
+    assert runner._held_steer_is_a_command(payload), payload                # and the drain net discards it

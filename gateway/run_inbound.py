@@ -1043,9 +1043,8 @@ class GatewayInboundMixin:
         from hermes_cli.commands import is_gateway_known_command, resolve_command as _resolve_cmd
 
         def _canon(cmd):
-            # Aliases resolve to the canonical name so dispatch and hook names don't depend on them. The
-            # underscore spelling (Telegram autocomplete) is the hyphen name, as in the plugin lookup.
-            _def = (_resolve_cmd(cmd) or _resolve_cmd(cmd.replace("_", "-"))) if cmd else None
+            # Aliases resolve to the canonical name so dispatch and hook names don't depend on them.
+            _def = _resolve_cmd(cmd) if cmd else None
             return _def, (_def.name if _def else cmd)
 
         command = event.get_command()
@@ -1529,7 +1528,6 @@ class GatewayInboundMixin:
         self, event: "MessageEvent", source: SessionSource, _quick_key: str
     ) -> Tuple[bool, Optional[str]]:
         """Idle path: resolve + dispatch slash commands; rewriting commands fall through to the agent."""
-        _text_in = event.text
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
         if not _handled:
             _handled, _result = await self._hm_dispatch_canonical_command(event, source, _quick_key, canonical)
@@ -1543,11 +1541,6 @@ class GatewayInboundMixin:
             _result = await self._run_in_executor_with_context(
                 self._hm_skill_slash_rewrite, event, source, _quick_key, command)
             _handled = _result is not None
-        if not _handled and command and event.text == _text_in:
-            # A slash word never starts a turn with its own text: nothing ran, replied or rewrote it (a
-            # skill that failed to load included), so answer as for an unknown word (Prism 7bb7d5a30aad).
-            logger.warning("Slash command /%s was not dispatched; replying with unknown-command notice", command)
-            return True, t("gateway.unknown_command", command=command)
         return _handled, _result
 
     def _hm_rescue_orphaned_fifo(
