@@ -19,7 +19,7 @@ from agent.i18n import DEFAULT_LANGUAGE, t
 from agent.session_activity import format_iteration_progress
 from gateway import inbox_log
 from gateway.config import Platform
-from gateway.platforms.base import EphemeralReply
+from gateway.platforms.base import EphemeralReply, merge_pending_message_event
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.wake_kind import DEADMAN_WAKE_NAME
@@ -979,6 +979,23 @@ class GatewayBusySessionMixin:
         "gateway_session_id", "gateway_session_strict",
         "notification_category",
     )
+
+    def _place_behind_command(self, session_key: str, event: MessageEvent, adapter: Any) -> None:
+        """*event* behind a queued command item (t_a8df7897): its own FIFO slot; at the cap a merge into the
+        newest item if a person's prompt, else one slot past it. Never into a command, never dropped."""
+        from gateway.queue_mgmt import is_command_item
+        depth, cap = self._queue_budget(session_key, adapter, event)
+        tail = (self._overflow_queue(session_key) or [adapter._pending_messages.get(session_key)])[-1]
+        slot = {session_key: tail}
+        mergeable = depth >= cap and tail is not None and not is_command_item(tail) and not tail.internal
+        if mergeable:
+            if not event.media_urls:
+                event.message_type = MessageType.TEXT   # a caption-only photo merges as text
+            merge_pending_message_event(slot, session_key, event, merge_text=True)
+        if not mergeable or slot[session_key] is not tail:   # not merged: its own slot
+            return self._enqueue_fifo(session_key, event, adapter)
+        event._gateway_accepted = True
+        inbox_log.log_disposition("merged-into-tail", session_key, event, path="cap_behind_command")
 
     def _queue_or_replace_pending_event(self, session_key: str, event: MessageEvent) -> None:
         from gateway.platforms.base import merge_pending_message_event

@@ -4988,7 +4988,7 @@ class BasePlatformAdapter(ABC):
         pending = self._pending_messages.get(session_key)
         if pending is not None and self._command_item_queued(session_key, state.event):
             store.pop(session_key, None)   # nothing merges into or past a queued command item
-            self.gateway_runner._enqueue_fifo(session_key, state.event, self)
+            self.gateway_runner._place_behind_command(session_key, state.event, self)
             return True
         if pending is not None and not self._can_merge_text_debounce_events(pending, state.event):
             return False
@@ -5000,23 +5000,12 @@ class BasePlatformAdapter(ABC):
 
     def _command_item_queued(self, session_key: str, event: MessageEvent) -> bool:
         """A command item waits in the runner's queue (t_a8df7897): it is never a merge target and
-        nothing merges past it, so *event* takes its own FIFO place behind it, below the queue cap
-        *event* draws on (F159 L3). At the cap: main's path, never a merge into a command head."""
+        nothing merges past it, so the runner places *event* behind it (``_place_behind_command``)."""
         runner = getattr(self, "gateway_runner", None)
         if runner is None or not hasattr(runner, "_enqueue_fifo"):
             return False
         queued = [self._pending_messages.get(session_key), *(runner._overflow_queue(session_key) or ())]
-        if not any(is_command_item(e) for e in queued):
-            return False
-        depth, cap = runner._queue_budget(session_key, self, event)
-        return depth < cap
-
-    def _command_head_at_cap(self, session_key: str, event: MessageEvent) -> bool:
-        """At the cap a command head is no merge target either: the runner's cap path takes *event*."""
-        if not is_command_item(self._pending_messages.get(session_key)):
-            return False
-        self.gateway_runner._queue_or_replace_pending_event(session_key, event)
-        return True
+        return any(is_command_item(e) for e in queued)
 
     def _discard_text_debounce(self, session_key: str) -> None:
         """Cancel and drop pending text debounce state for control commands."""
@@ -5288,9 +5277,7 @@ class BasePlatformAdapter(ABC):
             logger.debug("[%s] Queuing photo follow-up for session %s without interrupt", self.name, session_key)
             _head = self._pending_messages.get(session_key)
             if self._command_item_queued(session_key, event):
-                self.gateway_runner._enqueue_fifo(session_key, event, self)
-            elif self._command_head_at_cap(session_key, event):
-                return
+                self.gateway_runner._place_behind_command(session_key, event, self)
             else:
                 merge_pending_message_event(self._pending_messages, session_key, event)
             event._gateway_accepted = True
@@ -5306,9 +5293,7 @@ class BasePlatformAdapter(ABC):
                          "(no interrupt, will cascade after current turn)", self.name, session_key)
             _head = self._pending_messages.get(session_key)
             if self._command_item_queued(session_key, event):
-                self.gateway_runner._enqueue_fifo(session_key, event, self)
-            elif self._command_head_at_cap(session_key, event):
-                return
+                self.gateway_runner._place_behind_command(session_key, event, self)
             else:
                 merge_pending_message_event(self._pending_messages, session_key, event,
                                             merge_text=event.message_type == MessageType.TEXT)

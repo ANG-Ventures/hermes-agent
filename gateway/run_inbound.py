@@ -669,6 +669,8 @@ class GatewayInboundMixin:
             _head = adapter._pending_messages.get(_quick_key)
             from gateway.queue_mgmt import is_command_item
             _command_head = is_command_item(_head)   # never a merge target (t_a8df7897)
+            if _command_head and not getattr(event, "internal", False):   # never folded into it, never dropped
+                return self._place_behind_command(_quick_key, event, adapter)
             if getattr(_head, "_leftover_steer", False) is True or _command_head:
                 # A person's unread steer at the head: the merge would REPLACE it when it cannot merge
                 # (a photo whose download failed), where main's slot holds the next item. Queue behind

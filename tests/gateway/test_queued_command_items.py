@@ -730,9 +730,10 @@ async def test_a_message_during_a_released_command_queues_behind_the_earlier_ite
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["default", "debounce_flush"])
 async def test_behind_a_command_item_below_the_cap_a_fifo_place_at_the_cap_mains_path(monkeypatch, tmp_path, path):
-    # F159 L3: the base.py arms queue behind a command item only below the cap; at the cap they do what
-    # main does there (merge into the slot head), never past the cap.
-    for cap, expected in ((3, ["a", "/model fable", "b"]), (2, ["a\nb", "/model fable"])):
+    # F159 L3: the base.py arms queue behind a command item below the cap. At the cap (Prism 0dff65638cca)
+    # nothing merges past the command and nothing is dropped: b takes ONE slot past the cap, and the
+    # next follow-up c merges into b, so the queue stays bounded at cap + 1.
+    for cap, expected in ((3, ["a", "/model fable", "b"]), (2, ["a", "/model fable", "b"])):
         mp = pytest.MonkeyPatch()
         try:
             rig = _Rig(mp, tmp_path)
@@ -748,6 +749,9 @@ async def test_behind_a_command_item_below_the_cap_a_fifo_place_at_the_cap_mains
                 await rig.adapter._queue_text_debounce(KEY, _msg("b"))
                 assert await rig.adapter._flush_text_debounce_now(KEY) is True
             assert _active_texts(rig) == expected, (cap, _active_texts(rig))
+            if cap == 2:
+                await rig.adapter.handle_message(_msg("c"))
+                assert _active_texts(rig) == ["a", "/model fable", "b\nc"], _active_texts(rig)
             rig.gate.set()
             await rig.settle(expect=1)
         finally:
@@ -755,23 +759,26 @@ async def test_behind_a_command_item_below_the_cap_a_fifo_place_at_the_cap_mains
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("behind", [(), ("a",)], ids=["command_tail", "prompt_tail"])
 @pytest.mark.parametrize("arm", ["debounce_flush", "photo", "default", "merge_for_source"])
-async def test_at_the_cap_a_command_head_is_never_a_merge_target(monkeypatch, tmp_path, arm):
-    # Prism da5e1333bc56 / 06a60c8d2a42 / 2c28463a09bf: a full queue with a command item at the head; a
-    # follow-up arrives. The command later runs with its own arguments; the follow-up is not folded in.
-    # It gets main's handling for a head it cannot merge into: debounced text stays buffered and runs
-    # after the command; the other three arms take the runner's cap path (refused, logged, no reply).
+async def test_at_the_cap_a_command_head_is_never_a_merge_target(monkeypatch, tmp_path, arm, behind):
+    # Prism da5e1333bc56 / 06a60c8d2a42 / 2c28463a09bf / 0dff65638cca: a full queue with a command item at
+    # the head; a follow-up arrives. The command later runs with its own arguments and the follow-up is
+    # not dropped: it merges into the newest queued prompt, or (the newest is the command) takes one slot
+    # past the cap.
     rig = _Rig(monkeypatch, tmp_path)
     rig.adapter.gateway_runner = rig.runner
-    rig.runner._BUSY_QUEUE_MAX_PENDING = 1
+    rig.runner._BUSY_QUEUE_MAX_PENDING = 1 + len(behind)
     await rig.start_first_turn()
     rig.runner._enqueue_fifo(KEY, _msg("/model fable"), rig.adapter)
+    for text in behind:
+        rig.runner._enqueue_fifo(KEY, _msg(text), rig.adapter)
     photo = MessageEvent(text="look", message_type=MessageType.PHOTO, source=_source(), message_id="p1",
                          media_urls=["/tmp/p.jpg"], media_types=["image/jpeg"])
     if arm == "debounce_flush":
         rig.adapter._busy_text_debounce_seconds = 60.0
         await rig.adapter._queue_text_debounce(KEY, _msg("look"))
-        assert await rig.adapter._flush_text_debounce_now(KEY) is False
+        assert await rig.adapter._flush_text_debounce_now(KEY) is True
     elif arm == "photo":
         await rig.adapter.handle_message(photo)
     elif arm == "default":
@@ -780,12 +787,17 @@ async def test_at_the_cap_a_command_head_is_never_a_merge_target(monkeypatch, tm
         rig.runner._hm_merge_pending_for_source(_source(), KEY, photo)
     head = rig.adapter._pending_messages[KEY]
     assert (head.text, head.media_urls) == ("/model fable", [])
-    assert _active_texts(rig) == ["/model fable"]
+    items = qm.active_items(rig.runner, KEY, rig.adapter)
+    assert [e.text for e in items] == ["/model fable", "a\n\nlook" if arm in ("photo", "merge_for_source")
+                                       else "a\nlook"] if behind else ["/model fable", "look"], items
+    assert len(items) == rig.runner._BUSY_QUEUE_MAX_PENDING + (0 if behind else 1)
+    if arm in ("photo", "merge_for_source"):
+        assert items[-1].media_urls == ["/tmp/p.jpg"]
     rig.gate.set()
-    await rig.settle(expect=3 if arm == "debounce_flush" else 2)
+    await rig.settle(expect=3)
     await asyncio.sleep(0.2)
-    expected = ["first", ("model", "fable", False)] + (["look"] if arm == "debounce_flush" else [])
-    assert rig.timeline == expected, rig.timeline
+    assert rig.timeline[:2] == ["first", ("model", "fable", False)], rig.timeline
+    assert len(rig.timeline) == 3 and "look" in str(rig.timeline[2]), rig.timeline
 
 
 @pytest.mark.asyncio
