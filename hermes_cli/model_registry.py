@@ -265,6 +265,52 @@ def retired_rewrite(model: Optional[str]) -> tuple[Optional[str], Optional[str]]
                  f"per config/model-retired-ids.txt + model-successors.json)")
 
 
+def retired_resolve(model: Optional[str]) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """``(model, note, refusal)`` for a delegate_task spawn (t_af1571d1).
+
+    Like :func:`retired_rewrite` (same files, read on every call; same ``lane/`` prefix kept), but a
+    retired id whose successor chain is broken (no successor, a loop, more than 8 hops) returns
+    ``refusal`` instead of the id as given: 8 subagent turns ran on ``gpt-5.6-sol`` because
+    ``gpt-6-sol`` had no successor. Only the literal id is checked: an alias or a ``provider:model``
+    string passes untouched. A missing or unreadable file means no rewrite and no refusal.
+    """
+    if not isinstance(model, str) or not model.strip():
+        return model, None, None
+    try:
+        import json
+        from hermes_constants import get_default_hermes_root
+
+        cfg = get_default_hermes_root() / "config"
+        retired: dict[str, str] = {}
+        for line in (cfg / "model-retired-ids.txt").read_text(encoding="utf-8-sig").splitlines():
+            parts = line.split("#", 1)[0].split()
+            if parts:
+                retired[parts[0]] = next((p[8:] for p in parts[1:] if p.startswith("cutover=")), "")
+        successors = json.loads((cfg / "model-successors.json").read_text(encoding="utf-8-sig"))["successors"]
+        prefix, bare = _split_prefixed(model.strip())
+    except Exception:
+        return model, None, None
+    if bare not in retired:
+        return model, None, None
+    cutover = retired.get(bare) or "?"
+    chain = [bare]
+    while chain[-1] in retired:
+        nxt = successors.get(chain[-1]) if isinstance(successors, dict) else None
+        nxt = nxt.strip() if isinstance(nxt, str) else ""
+        if not nxt or nxt in chain or len(chain) > 8:
+            why = (f"{chain[-1]} is retired with no successor" if not nxt else
+                   f"{nxt} loops back" if nxt in chain else "more than 8 hops")
+            path = " -> ".join(chain + ([nxt] if nxt in chain else []))
+            return model, None, (
+                f"model_retired: {bare} is retired (cutover {cutover}) and its successor chain is broken "
+                f"({path}: {why} in config/model-successors.json). Pass a live model id, or "
+                f"force_model=<reason> to run {model} as given.")
+        chain.append(nxt)
+    new = f"{prefix}/{chain[-1]}" if prefix else chain[-1]
+    return new, (f"model rewritten: {model} -> {new} ({bare} is retired, cutover {cutover}, "
+                 f"per config/model-retired-ids.txt + model-successors.json)"), None
+
+
 #: ``path -> (stamp, settled, parsed view)``; one entry per home and view file, re-read when it changes.
 #: ``stamp`` is (mtime_ns, size, ino, ctime_ns): an atomic-rename writer changes the inode, an in-place
 #: write changes ctime. ``settled`` is False while the stamp is within ``_VIEW_RACY_NS`` of the read:
@@ -491,5 +537,6 @@ __all__ = [
     "invalid_pin_reason",
     "require",
     "resolve",
+    "retired_resolve",
     "retired_rewrite",
 ]
