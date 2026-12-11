@@ -150,3 +150,10 @@ class MessageEvent:
         args = parts[1] if len(parts) > 1 else ""
         # iOS auto-corrects -- to — (em dash) and - to – (en dash)
         return args.replace("\u2014\u2014", "--").replace("\u2014", "--").replace("\u2013", "-")
+
+
+def idle_command_word(text: Optional[str], allow_gateway_control: bool = True) -> Optional[str]:
+    """What the idle dispatch makes of *text* (run_inbound._hm_resolve_command calls this). None: it starts
+    a turn with this text. A word: it does not; it runs, replies or rewrites (built-in, alias, quick command,
+    plugin, skill, unknown-command reply). Queue-side code asks this one function; the word is for the log."""
+    return MessageEvent(text=text or "", allow_gateway_control=allow_gateway_control).get_command() or None

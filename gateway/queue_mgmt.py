@@ -530,20 +530,11 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
 
 
 def refuse_command_prompt(text: str) -> Optional[str]:
-    """A queued slash command is discarded at dequeue (run_turn safety net); refuse it up front."""
-    stripped = (text or "").strip()
-    if not stripped.startswith("/"):
-        return None
-    word = stripped.split(None, 1)[0][1:].lower()
-    if not word:
-        return None
-    try:
-        from hermes_cli.commands import resolve_command
-        if resolve_command(word):
-            return t("gateway.queue.refused_command", command=word)
-    except Exception:
-        return None
-    return None
+    """Text the idle dispatch would not run as a prompt is discarded at dequeue (run_turn safety net);
+    refuse it up front."""
+    from gateway.platforms.event import idle_command_word
+    word = idle_command_word(text)
+    return t("gateway.queue.refused_command", command=word) if word else None
 
 
 def cap_reply(runner: Any, key: str, adapter: Any) -> Optional[str]:

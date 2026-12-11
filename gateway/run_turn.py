@@ -25,7 +25,7 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.run_config_loaders import provider_routing_agent_kwargs
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, idle_command_word
 from gateway.response_filters import (
     display_kind_for_event, is_machinery_display_kind, reply_expected_metadata, silence_allowed,
     wake_chrome_muted, wake_progress_header,
@@ -4275,17 +4275,13 @@ class GatewayTurnMixin:
                               display_metadata: Dict[str, Any], internal: bool = False) -> None:
         """Append a leftover /steer to the session's /queue overflow (behind the pending follow-up);
         a leftover "/stop" or "/new" must never reach the agent."""
-        parts = text.strip().split(None, 1)
-        cmd_word = parts[0][1:].lower() if parts and parts[0].startswith("/") else ""
+        cmd_word = idle_command_word(text)
         if cmd_word:
-            with suppress(Exception):
-                from hermes_cli.commands import resolve_command as _rc_leftover
-                if _rc_leftover(cmd_word):
-                    logger.info(
-                        "Discarding command '/%s' from leftover /steer — "
-                        "commands must not be passed as agent input", cmd_word,
-                    )
-                    return
+            logger.info(
+                "Discarding command '/%s' from leftover /steer — "
+                "commands must not be passed as agent input", cmd_word,
+            )
+            return
         self._session_state(session_key).conversation.queued_events.append(
             MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
                          wake_kind=STEER if internal else None, metadata=dict(display_metadata or {}),
@@ -4303,18 +4299,10 @@ class GatewayTurnMixin:
 
     @staticmethod
     def _leftover_steer_names_a_command(text: str) -> bool:
-        """True when a leftover steer's first word resolves to a gateway command. Such a leftover takes
-        main's path (``_queue_leftover_steer``), which discards and logs it; ``/Users/x`` and other
-        text do not resolve."""
-        parts = (text or "").strip().split(None, 1)
-        cmd_word = parts[0][1:].lower() if parts and parts[0].startswith("/") else ""
-        if not cmd_word:
-            return False
-        try:
-            from hermes_cli.commands import resolve_command
-            return bool(resolve_command(cmd_word))
-        except Exception:
-            return False
+        """True when the idle dispatch would not run a leftover steer as a prompt (``idle_command_word``).
+        Such a leftover takes main's path (``_queue_leftover_steer``), which discards and logs it;
+        ``/Users/x`` and other text are prompts."""
+        return bool(idle_command_word(text))
 
     @staticmethod
     def _held_steer_is_a_command(text: str) -> bool:
@@ -4322,7 +4310,7 @@ class GatewayTurnMixin:
         stored). Such a steer is discarded at the hold, as ea07 drops the leftover of a stopped turn. A steer a
         person sends carries the origin header in front, so this is False for it: it is held and later runs
         once as text."""
-        return bool(MessageEvent(text=text or "").get_command())
+        return bool(idle_command_word(text))
 
     @staticmethod
     def _leftover_steer_event(text: str, meta: Any, source: Any, channel_prompt: Optional[str]) -> MessageEvent:
@@ -4472,18 +4460,17 @@ class GatewayTurnMixin:
                                        display_metadata=result.get(_LEFTOVER_STEER_META) or {})
 
         # Safety net: a pending slash command is never passed to the agent as user input.
-        if pending and pending.strip().startswith("/"):
-            _pending_cmd_word = pending.strip().split(None, 1)[0][1:].lower()
-            if _pending_cmd_word:
-                with suppress(Exception):
-                    from hermes_cli.commands import resolve_command as _rc_pending
-                    if _rc_pending(_pending_cmd_word):
-                        logger.info(
-                            "Discarding command '/%s' from pending queue — "
-                            "commands must not be passed as agent input", _pending_cmd_word,
-                        )
-                        pending_event = None
-                        pending = None
+        # The idle dispatch's own answer decides (idle_command_word); an event that may not control the
+        # gateway (plugin injection, digest) is text there, so it is text here.
+        _pending_cmd_word = pending and idle_command_word(
+            pending, getattr(pending_event, "allow_gateway_control", True) if pending_event else True)
+        if _pending_cmd_word:
+            logger.info(
+                "Discarding command '/%s' from pending queue — "
+                "commands must not be passed as agent input", _pending_cmd_word,
+            )
+            pending_event = None
+            pending = None
 
         if self._draining and (pending_event or pending):
             # Fork: never silently drop it (2026-09-23: 4 follow-ups lost). The draining process
