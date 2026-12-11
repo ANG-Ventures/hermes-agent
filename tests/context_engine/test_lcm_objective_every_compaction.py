@@ -17,6 +17,8 @@ from plugins.context_engine.lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PR
 from plugins.context_engine.lcm.tokens import count_messages_tokens
 
 REQUEST = "READMORE: read the next batch of files."
+# Bound the grow-and-compress loops: a regression that stops compaction fails, never hangs.
+_MAX_ATTEMPTS_PER_COMPACTION = 4
 
 
 def _engine(tmp_path: Path) -> LCMEngine:
@@ -64,17 +66,22 @@ def _run_turn(tmp_path: Path, *, rounds_between: int, compactions: int, chars: i
     msgs = [{"role": "system", "content": "system prompt"}, {"role": "user", "content": REQUEST}]
     n = 0
     outs = []
-    while len(outs) < compactions:
+    status = None
+    for _attempt in range(compactions * _MAX_ATTEMPTS_PER_COMPACTION):
+        if len(outs) >= compactions:
+            break
         for _ in range(rounds_between):
             msgs.extend(_round(n, chars))
             n += 1
         out = eng.compress(msgs)
-        if eng._last_compression_status != "compacted":
+        status = eng._last_compression_status
+        if status != "compacted":
             continue
         outs.append(out)
         msgs = [dict(m) for m in out]
         for m in msgs:
             m.pop("_src_idx", None)
+    assert len(outs) == compactions, f"{len(outs)}/{compactions} compactions; last status {status!r}"
     return outs
 
 
@@ -137,12 +144,16 @@ def _run(tmp_path: Path, request, *, compactions: int = 4, rotate: bool = False)
     msgs = [{"role": "system", "content": "system prompt"}, {"role": "user", "content": request}]
     n = 0
     outs = []
-    while len(outs) < compactions:
+    status = None
+    for _attempt in range(compactions * _MAX_ATTEMPTS_PER_COMPACTION):
+        if len(outs) >= compactions:
+            break
         for _ in range(6):
             msgs.extend(_round(n, 40_000))
             n += 1
         out = eng.compress(msgs)
-        if eng._last_compression_status != "compacted":
+        status = eng._last_compression_status
+        if status != "compacted":
             continue
         outs.append(out)
         msgs = [dict(m) for m in out]
@@ -153,6 +164,7 @@ def _run(tmp_path: Path, request, *, compactions: int = 4, rotate: bool = False)
             child = f"{sid}_c{len(outs)}"
             eng.on_session_start(child, boundary_reason="compression", old_session_id=sid)
             sid = child
+    assert len(outs) == compactions, f"{len(outs)}/{compactions} compactions; last status {status!r}"
     return outs
 
 

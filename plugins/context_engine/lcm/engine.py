@@ -7631,7 +7631,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # method built on an earlier compaction. Re-carry the text built then (kept
         # below), never a rebuild (inline payloads re-externalise under a new name),
         # never the replayed scaffold body, and never a summary row.
-        remembered_part = self._last_objective_part
+        # getattr: tests and recovery paths build LCMEngine via __new__ without __init__.
+        remembered_part = getattr(self, "_last_objective_part", None)
         for message in reversed(messages):
             if not isinstance(message, dict):
                 continue
