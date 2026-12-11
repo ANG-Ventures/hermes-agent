@@ -611,6 +611,7 @@ def test_keyword_search_config_is_resolved_and_forwarded_from_both_call_sites(mo
         "host": "http://mem0.test", "admin_api_key": "k",
         "user_id": "ace", "agent_id": "apollo",
         "keyword_search": True,
+        "prefetch_on_current_turn": True,  # the prefetch call-site below is the current-turn path
     }))
 
     provider = mod.Mem0MemoryProvider()
@@ -632,18 +633,12 @@ def test_keyword_search_config_is_resolved_and_forwarded_from_both_call_sites(mo
     assert any(c.get("keyword_search") is True for c in sent), \
         "mem0_search did not forward keyword_search to the wire"
 
-    # queue_prefetch call-site forwards it (run synchronously by joining the thread)
+    # prefetch call-site forwards it: the turn's search starts in on_turn_start, prefetch() joins it
     sent.clear()
-    provider.queue_prefetch("what runs the relay", session_id="sess-kw")
-    future = getattr(provider, "_prefetch_future", None)
-    if future is not None:
-        future.result(timeout=5)
-    else:
-        t = getattr(provider, "_prefetch_thread", None)
-        if t is not None:
-            t.join(timeout=5)
+    handle = provider.on_turn_start(1, "what runs the relay", session_id="sess-kw")
+    provider.prefetch("what runs the relay", session_id="sess-kw", turn_handle=handle)
     assert any(c.get("keyword_search") is True for c in sent), \
-        "queue_prefetch did not forward keyword_search to the wire"
+        "prefetch did not forward keyword_search to the wire"
 
 
 def test_prefetch_zombie_worker_cannot_overwrite_fresh_results(monkeypatch, tmp_path):
@@ -652,6 +647,7 @@ def test_prefetch_zombie_worker_cannot_overwrite_fresh_results(monkeypatch, tmp_
     overwrite the fresh executor's results (epoch guard on the write side), and it
     must NOT drain pending queries submitted for the new epoch."""
     provider = _selfhost_provider(monkeypatch, tmp_path)
+    provider._prefetch_current_turn = False  # the previous-message path (prefetch_on_current_turn: false)
     zombie_started = threading.Event()
     zombie_release = threading.Event()
 
@@ -700,6 +696,7 @@ def test_prefetch_zombie_worker_cannot_overwrite_fresh_results(monkeypatch, tmp_
 
 def test_prefetch_reuses_worker_without_unbounded_active_thread_growth(monkeypatch, tmp_path):
     provider = _selfhost_provider(monkeypatch, tmp_path)
+    provider._prefetch_current_turn = False  # the previous-message path (prefetch_on_current_turn: false)
     started = threading.Event()
     release = threading.Event()
 

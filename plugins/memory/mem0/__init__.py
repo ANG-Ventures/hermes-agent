@@ -18,11 +18,14 @@ Or via $HERMES_HOME/mem0.json.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+import http.client
+import io
 import json
 import logging
 import math
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -30,7 +33,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-from agent.memory_provider import MemoryProvider
+from agent.memory_provider import MemoryProvider, is_trivial_prompt, spawn_context_thread
 from agent.secret_scope import UnscopedSecretError, get_secret
 from tools.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
@@ -112,6 +115,198 @@ _TEMPORAL_DEFAULT_OVERFETCH = 20
 _TEMPORAL_DEEP_GRACE_S = 0.15
 # One PT day each side: a row written 22:07 PT on the 20th is the 21st in UTC.
 _TEMPORAL_PAD_DAYS = 1
+
+# Query cap (t_0b8b363a): a 62k-256k char paste went over the embedder's 8,192-token limit and the
+# store answered 502. A longer query is sent as its first and last _QUERY_CAP_HALF characters.
+_QUERY_CAP_CHARS = 4000
+_QUERY_CAP_HALF = 2000
+
+# Current-turn recall (t_0b8b363a): the turn waits at most this long, from the moment the search
+# starts, for its own mem0 search (search plus the Gate B cosine step). mem0.json prefetch_wait_s.
+_PREFETCH_WAIT_DEFAULT_S = 1.5
+# The document block is warmed from the previous message; one line says so to the model.
+_DOCS_PREVIOUS_LABEL = "(Matched to an earlier message, not this one.)"
+
+
+def _cap_query(query: str) -> str:
+    """First and last _QUERY_CAP_HALF chars of a query over _QUERY_CAP_CHARS; others unchanged."""
+    if isinstance(query, str) and len(query) > _QUERY_CAP_CHARS:
+        return query[:_QUERY_CAP_HALF] + query[-_QUERY_CAP_HALF:]
+    return query
+
+
+# At most this many current-turn searches run at once per provider. A turn that finds them all
+# busy starts none and injects nothing, so a hung store holds at most this many threads/sockets.
+_TURN_SEARCH_MAX_INFLIGHT = 4
+# A current-turn search worker ends this long after it started, whatever the store does (a reply
+# that never comes, or a body that keeps trickling): its sockets are shut down at the deadline.
+_TURN_SEARCH_DEADLINE_S = 30.0
+# Document blocks kept per provider (one per non-empty session id); oldest dropped first.
+_TURN_SLOTS_MAX = 64
+
+
+def _error_fields(exc: BaseException) -> str:
+    """``error=<type> status=<code>`` for a log line: never the message, which can echo the query
+    or memory text (an HTTP error body does)."""
+    status = None
+    seen = 0
+    e: Optional[BaseException] = exc
+    while e is not None and status is None and seen < 4:
+        code = getattr(e, "code", None)
+        if isinstance(code, int) and not isinstance(code, bool):
+            status = code
+        e = e.__cause__ or e.__context__
+        seen += 1
+    return f"error={type(exc).__name__} status={status if status is not None else '-'}"
+
+
+class _TurnSearch:
+    """The handle on_turn_start() returns for one turn. The provider keeps no table of these:
+    the turn holds the handle and hands the SAME object to prefetch(turn_handle=...), which
+    consumes it once. A search is never found again by query, session id or turn number.
+
+    ``status`` is fixed at start: ``started`` (a worker is filling result/error/answered),
+    ``gated`` (``reason`` trivial|specificity), ``busy`` (the in-flight cap was full) or
+    ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
+
+    __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
+                 "done", "result", "error", "answered", "fallback", "consumed")
+
+    def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
+                 status: str = "started", reason: str = ""):
+        self.provider = provider
+        self.session_id = session_id   # read once, at turn start; never re-read at consume
+        self.query = query
+        self.status = status
+        self.reason = reason
+        self.started = time.monotonic()
+        self.deadline = self.started + wait_s
+        self.done = threading.Event()
+        self.result = ""
+        self.error: Optional[BaseException] = None
+        self.answered = False   # the store answered the /search
+        self.fallback = ""      # the rows before Gate B, set when the store answered
+        self.consumed = False
+
+
+def _shut_socket(sock: Any) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+class _RequestDeadline:
+    """Shut a request's sockets down at an absolute ``time.monotonic()`` deadline, so a blocked
+    connect/recv returns whatever phase it is in (headers, a trickling body, a TLS handshake).
+    Each socket is kept as a dup(): shutdown(2) acts on the connection, and the dup'd fd stays
+    ours until finish(), so a fired timer can never reach an fd the OS has since reused."""
+
+    def __init__(self, deadline: float):
+        self.deadline = deadline
+        self.fired = False
+        self._lock = threading.Lock()
+        self._socks: List[Any] = []
+        self._finished = False
+        self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def add(self, sock: Any) -> None:
+        try:
+            dup = sock.dup()
+        except OSError:
+            return
+        with self._lock:
+            if not self._finished:
+                self._socks.append(dup)
+                if self.fired:
+                    _shut_socket(dup)
+                return
+        dup.close()
+
+    def _fire(self) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self.fired = True
+            for s in self._socks:
+                _shut_socket(s)
+
+    def finish(self) -> None:
+        self._timer.cancel()
+        with self._lock:
+            self._finished = True
+            socks, self._socks = self._socks, []
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def connection_class(self, base: type) -> type:
+        watch = self
+
+        class _Watched(base):  # type: ignore[misc, valid-type]
+            def connect(self):
+                def _create(*a, **k):
+                    sock = socket.create_connection(*a, **k)
+                    watch.add(sock)
+                    return sock
+                self._create_connection = _create
+                super().connect()
+        return _Watched
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, watch: _RequestDeadline):
+        super().__init__()
+        self._watch = watch
+
+    def http_open(self, req):
+        return self.do_open(self._watch.connection_class(http.client.HTTPConnection), req)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, watch: _RequestDeadline, context=None):
+        super().__init__(context=context)
+        self._watch = watch
+
+    def https_open(self, req):
+        return self.do_open(self._watch.connection_class(http.client.HTTPSConnection), req,
+                            context=self._context)
+
+
+def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=None,
+                      extra_handlers: tuple = ()) -> bytes:
+    """Open ``req`` and read its whole body, or raise TimeoutError at ``deadline`` (monotonic).
+    HTTPError/URLError propagate as from urlopen."""
+    watch = _RequestDeadline(deadline)
+    try:
+        timeout = min(30.0, max(0.05, deadline - time.monotonic()))
+        opener = urllib.request.build_opener(
+            _DeadlineHTTPHandler(watch), _DeadlineHTTPSHandler(watch, context=context), *extra_handlers)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            # Read the error body inside the deadline too (a 5xx body can trickle as well).
+            try:
+                body = e.read()
+            except Exception:
+                body = b""
+            if watch.fired:
+                raise TimeoutError("request deadline passed") from e
+            raise urllib.error.HTTPError(e.url, e.code, e.msg, e.hdrs, io.BytesIO(body)) from None
+        except Exception as e:
+            if watch.fired:
+                raise TimeoutError("request deadline passed") from e
+            raise
+        if watch.fired:  # a shut socket can end a body early without an error
+            raise TimeoutError("request deadline passed")
+        return raw
+    finally:
+        watch.finish()
 
 
 def resolve_capture(env_value: Optional[str], config_value: Optional[str]) -> tuple:
@@ -335,7 +530,8 @@ class _DirectRestMem0Client:
     def _request_once(self, method: str, path: str, *, body: Optional[dict] = None,
                       params: Optional[dict] = None,
                       headers: Optional[Dict[str, str]] = None,
-                      follow_redirects: bool = True) -> Any:
+                      follow_redirects: bool = True,
+                      deadline: Optional[float] = None) -> Any:
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
         query = urllib.parse.urlencode(clean_params)
@@ -356,14 +552,19 @@ class _DirectRestMem0Client:
             req.add_header(name, value)
 
         try:
-            if follow_redirects:
-                opened = urllib.request.urlopen(req, timeout=30, context=self._ssl_context)
-            else:  # a redirect is an HTTPError: the X-API-Key never goes to another URL
-                opened = urllib.request.build_opener(
-                    urllib.request.HTTPSHandler(context=self._ssl_context),
-                    _NoRedirectHandler()).open(req, timeout=30)
-            with opened as resp:
-                raw = resp.read()
+            if deadline is not None:  # current-turn search: the whole exchange ends by the deadline
+                raw = _read_by_deadline(
+                    req, deadline=deadline, context=self._ssl_context,
+                    extra_handlers=() if follow_redirects else (_NoRedirectHandler(),))
+            else:
+                if follow_redirects:
+                    opened = urllib.request.urlopen(req, timeout=30, context=self._ssl_context)
+                else:  # a redirect is an HTTPError: the X-API-Key never goes to another URL
+                    opened = urllib.request.build_opener(
+                        urllib.request.HTTPSHandler(context=self._ssl_context),
+                        _NoRedirectHandler()).open(req, timeout=30)
+                with opened as resp:
+                    raw = resp.read()
         except urllib.error.URLError as e:
             if isinstance(e, urllib.error.HTTPError):
                 raise
@@ -426,7 +627,7 @@ class _DirectRestMem0Client:
 
     def search(self, query=None, filters=None, rerank=None, top_k=None,
                keyword_search=None, reference_date=None,
-               rerank_deadline_ms=None, no_recall_log=False, **kwargs):
+               rerank_deadline_ms=None, no_recall_log=False, deadline=None, **kwargs):
         # reads scope to user_id only (scope_agent=False): cross-session recall +
         # match historical agent-scoped-without-user memories. Explicit agent_id in
         # filters is still honored by _scope.
@@ -446,11 +647,13 @@ class _DirectRestMem0Client:
         ):
             if _flag_val is not None:
                 body[_flag_key] = _flag_val
+        # deadline: an absolute time.monotonic() by which the whole exchange ends (TimeoutError).
+        extra = {"deadline": deadline} if deadline is not None else {}
         if no_recall_log:  # only the admin key is honoured: see recall_log_suppressible
             response = self._request("POST", "/search", body=body,
-                                     headers={"X-Mem0-No-Recall-Log": "1"})
+                                     headers={"X-Mem0-No-Recall-Log": "1"}, **extra)
         else:
-            response = self._request("POST", "/search", body=body)
+            response = self._request("POST", "/search", body=body, **extra)
         try:
             limit = int(top_k)
         except (TypeError, ValueError):
@@ -682,7 +885,9 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_future: Optional[Future] = None
         self._prefetch_submit_lock = threading.Lock()
-        self._prefetch_pending: Optional[str] = None
+        # (query, session id) the single-worker lane runs next; the session id is used in
+        # current-turn mode only, to keep a document block with the session that warmed it.
+        self._prefetch_pending: Optional[tuple] = None
         self._prefetch_timed_out = False
         # Rotation epoch: bumped whenever the prefetch executor is rotated on timeout.
         # A zombie worker (the abandoned in-flight thread shutdown() can't kill) carries
@@ -690,6 +895,17 @@ class Mem0MemoryProvider(MemoryProvider):
         # the epoch has moved on (Greptile P1: zombie overwrites fresh results).
         self._prefetch_epoch = 0
         self._prefetch_join_timeout_s = 10.0
+        # t_0b8b363a current-turn recall (read at initialize; a flip needs a restart). Off until
+        # initialize() reads true from the config.
+        self._prefetch_current_turn = False
+        self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
+        # No table of turn searches: each turn holds its own _TurnSearch handle. This counts
+        # the workers running, for the in-flight cap.
+        self._turn_lock = threading.Lock()
+        self._turn_inflight = 0
+        # Document warm by session id: the query being warmed, and the block it produced.
+        self._docs_warm: Dict[str, str] = {}
+        self._docs_ready: Dict[str, str] = {}
         # Phase 2b: gbrain document-leg state (default off).
         self._gbrain_cfg = gbrain_recall.load_gbrain_config(None)
         self._gbrain_block = "mem0_gbrain"
@@ -1090,7 +1306,7 @@ class Mem0MemoryProvider(MemoryProvider):
                            val, clamped)
         return clamped
 
-    def _apply_gate_b_cosine(self, query, results, *, budget_s: float):
+    def _apply_gate_b_cosine(self, query, results, *, budget_s: float, hard_deadline: bool = False):
         """GATE B (weak secondary): drop candidates whose real cosine-to-query is below the
         low floor (default 0.25). Returns (kept_results, outcome) where outcome ∈ {disabled,
         ran_kept_N_of_M, failed_open}. ALWAYS fails OPEN (returns the full ``results``) on any
@@ -1112,7 +1328,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 logger.info("mem0.prefetch_floor outcome=failed_open reason=no_budget of=%d", len(results))
                 return results, "failed_open"
             budget = self._prefetch_embed_timeout(budget_s)
-            vecs = self._dedup_embed([query] + texts, timeout=budget)
+            # hard_deadline (current-turn): the embed exchange ends within ``budget`` in total.
+            vecs = (self._dedup_embed([query] + texts, timeout=budget, hard=True) if hard_deadline
+                    else self._dedup_embed([query] + texts, timeout=budget))
             if not vecs or len(vecs) != len(texts) + 1:
                 logger.info("mem0.prefetch_floor outcome=failed_open reason=embed of=%d", len(results))
                 return results, "failed_open"
@@ -1329,6 +1547,17 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_join_timeout_s = float(self._config.get("prefetch_join_timeout_s", 10.0) or 10.0)
         except (TypeError, ValueError):
             self._prefetch_join_timeout_s = 10.0
+        # t_6149c231: true searches THIS turn's message; absent or false (the default, so a deploy
+        # changes nothing until the operator switches a profile on) keeps the previous-message lookup.
+        self._prefetch_current_turn = self._truthy(self._config.get("prefetch_on_current_turn", False))
+        try:
+            _wait = float(self._config.get("prefetch_wait_s", _PREFETCH_WAIT_DEFAULT_S))
+            self._prefetch_wait_s = _wait if math.isfinite(_wait) and _wait > 0 else _PREFETCH_WAIT_DEFAULT_S
+        except (TypeError, ValueError):
+            self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
+        with self._prefetch_lock:
+            self._docs_warm.clear()
+            self._docs_ready.clear()
         raw_gateway_user_id = kwargs.get("user_id")
         configured_user_id = str(self._config.get("user_id") or "").strip()
         if self._pin_user_id:
@@ -1530,7 +1759,7 @@ class Mem0MemoryProvider(MemoryProvider):
         except (TypeError, ValueError, AttributeError):
             return 5
 
-    def _dedup_embed(self, texts, *, timeout: float = 15):
+    def _dedup_embed(self, texts, *, timeout: float = 15, hard: bool = False):
         """Embed texts with the SAME model the store uses (text-embedding-3-small, 1536d).
 
         Returns a list of vectors aligned to ``texts``, or None on any failure (the
@@ -1540,7 +1769,8 @@ class Mem0MemoryProvider(MemoryProvider):
         ``timeout`` (keyword-only, default 15s = legacy dedup behavior) bounds the socket
         read. The per-turn prefetch relevance floor passes a SMALLER budget-derived value
         so a slow embed can never blow the prefetch join ceiling (INV-5). Dedup callers
-        keep the 15s default → byte-identical to before this widening.
+        keep the 15s default → byte-identical to before this widening. ``hard=True`` (the
+        current-turn floor) makes ``timeout`` the bound on the whole exchange, not per socket read.
         """
         import urllib.request as _u
         # Profile-scoped (multiplex: never the launch profile's key); no key -> caller's fallback.
@@ -1556,8 +1786,11 @@ class Mem0MemoryProvider(MemoryProvider):
         req = _u.Request("https://api.openai.com/v1/embeddings", data=body, method="POST",
                          headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         try:
-            with _u.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            if hard:
+                data = json.loads(_read_by_deadline(req, deadline=time.monotonic() + timeout).decode("utf-8"))
+            else:
+                with _u.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
             return [d["embedding"] for d in data.get("data", [])]
         except Exception:
             return None
@@ -1884,7 +2117,143 @@ class Mem0MemoryProvider(MemoryProvider):
             )
         return self._prefetch_executor
 
-    def prefetch(self, query: str, *, session_id: str = "") -> str:
+    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> Optional[_TurnSearch]:
+        """Current-turn mode: start this turn's mem0 search now and return its handle. The caller
+        keeps the handle and passes the same object to prefetch(turn_handle=...); nothing else can
+        reach the search. ``session_id`` is read here once, for the document block only.
+        Legacy mode returns None (prefetch() then serves the previous-message lookup)."""
+        if not self._prefetch_current_turn:
+            return None
+        sid = str(kwargs.get("session_id") or "")
+        query = self._current_turn_query(message)
+        wait_s = self._prefetch_wait_s
+        if not query:
+            # build_turn_context() makes no prefetch call for a trivial turn: log it here.
+            handle = _TurnSearch(self, sid, "", wait_s, status="gated", reason="trivial")
+            handle.consumed = True
+            self._log_turn_wait(handle, "gated")
+            return handle
+        if self._prefetch_specificity_gated(_cap_query(query)):
+            # Gate A: no /search for a pure acknowledgment, so no slot either.
+            handle = _TurnSearch(self, sid, query, wait_s, status="gated", reason="specificity")
+        elif self._is_breaker_open():
+            handle = _TurnSearch(self, sid, query, wait_s, status="breaker_open")
+        else:
+            with self._turn_lock:
+                admitted = self._turn_inflight < _TURN_SEARCH_MAX_INFLIGHT
+                if admitted:
+                    self._turn_inflight += 1
+            handle = _TurnSearch(self, sid, query, wait_s, status="started" if admitted else "busy")
+            if admitted:
+                try:
+                    spawn_context_thread(self._run_turn_search, name="mem0-turn-search",
+                                         args=(handle,)).start()
+                except Exception as e:  # no worker: the turn reads an error, not a wait
+                    with self._turn_lock:
+                        self._turn_inflight -= 1
+                    handle.error = e
+                    handle.done.set()
+        if handle.status != "started":
+            self._log_turn_wait(handle, handle.status)
+        return handle
+
+    def _log_turn_wait(self, handle: "_TurnSearch", outcome: str, waited_s: float = 0.0,
+                       extra: str = "") -> None:
+        """The one mem0.prefetch_wait line of a current-turn handle: hash and length, never text."""
+        reason = f" reason={handle.reason}" if handle.reason else ""
+        logger.info(
+            "mem0.prefetch_wait outcome=%s%s waited_ms=%d elapsed_ms=%d budget_ms=%d inflight=%d q=%s qlen=%d%s",
+            outcome, reason, int(waited_s * 1000), int((time.monotonic() - handle.started) * 1000),
+            int(self._prefetch_wait_s * 1000), self._turn_inflight,
+            self._prefetch_query_hash(handle.query), len(handle.query), extra,
+        )
+
+    @staticmethod
+    def _current_turn_query(message: Any) -> str:
+        """The query prefetch_all() will pass for this message: the same trivial gate the turn
+        uses, then the manager's harness/skill stripping. "" = this turn makes no search."""
+        if not isinstance(message, str) or is_trivial_prompt(message):
+            return ""
+        from agent.memory_manager import MemoryManager
+        return MemoryManager._strip_skill_scaffolding(message) or ""
+
+    def _run_turn_search(self, job: "_TurnSearch") -> None:
+        """Worker: fill the handle, release its in-flight slot. No breaker state is changed here.
+        The store exchange ends by started + _TURN_SEARCH_DEADLINE_S whatever the store does."""
+        def _answered() -> None:
+            job.answered = True
+
+        def _candidates(text: str) -> None:
+            job.fallback = text
+            job.answered = True
+        try:
+            job.result = self._mem0_prefetch_leg(
+                job.query, gate_b_budget=lambda: job.deadline - time.monotonic(), on_answer=_answered,
+                deadline=job.started + _TURN_SEARCH_DEADLINE_S, log_qtext=False, on_candidates=_candidates)
+        except Exception as e:
+            job.error = e
+            logger.debug("mem0 turn search failed: %s", _error_fields(e))
+        finally:
+            with self._turn_lock:
+                self._turn_inflight -= 1
+            job.done.set()
+
+    def _consume_turn_handle(self, handle: "_TurnSearch", query: str, session_id: Any = "") -> str:
+        """Serve the turn that holds ``handle``, once. Wait for its own search up to its deadline,
+        never past it; a ready result is used whenever it finished. Timeout, error or a search that
+        never ran: no mem0 block. Only this wait moves the breaker. The document block is the one
+        warmed for the handle's own non-empty session id, injected only when the consuming call's
+        ``session_id`` is that same id (a rotated or emptied id gets none); a busy turn gets none."""
+        with self._turn_lock:
+            if handle.consumed:
+                return ""
+            handle.consumed = True
+        if handle.status == "busy":
+            return ""
+        mem0_text = ""
+        if handle.status == "started":
+            if handle.query != query:
+                self._log_turn_wait(handle, "mismatch")
+            else:
+                t0 = time.monotonic()
+                finished = handle.done.wait(timeout=max(0.0, handle.deadline - t0))
+                waited = time.monotonic() - t0
+                if not finished and handle.answered:
+                    # The store answered and Gate B is still running: its fail-open rows, and the
+                    # store counts as up (a slow embed is not a store failure).
+                    mem0_text = handle.fallback
+                    self._record_success()
+                    self._log_turn_wait(handle, "ok", waited, " gate_b=unfinished")
+                elif not finished:
+                    # Same as a join timeout: a store that never answers trips the breaker.
+                    self._record_failure()
+                    self._log_turn_wait(handle, "timeout", waited)
+                elif handle.error is not None:
+                    self._record_failure()
+                    self._log_turn_wait(handle, "error", waited, " " + _error_fields(handle.error))
+                else:
+                    mem0_text = handle.result or ""
+                    if handle.answered:
+                        self._record_success()
+                    self._log_turn_wait(handle, "ok", waited)
+        docs_block = ""
+        if handle.session_id:
+            with self._prefetch_lock:
+                docs_block = self._docs_ready.pop(handle.session_id, "")
+            if session_id != handle.session_id:
+                docs_block = ""   # the id rotated or emptied before consume: never inject it into another session
+        if docs_block:
+            head, _, rest = docs_block.partition("\n")
+            docs_block = f"{head}\n{_DOCS_PREVIOUS_LABEL}" + (f"\n{rest}" if rest else "")
+        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
+        return gbrain_recall.join_blocks(mem0_block, docs_block)
+
+    def prefetch(self, query: str, *, session_id: str = "", turn_handle: Any = None) -> str:
+        if self._prefetch_current_turn:
+            # Only the handle this provider gave the caller at on_turn_start; no handle, no block.
+            if not isinstance(turn_handle, _TurnSearch) or turn_handle.provider is not self:
+                return ""
+            return self._consume_turn_handle(turn_handle, query, session_id)
         future = self._prefetch_future
         # Breaker open: queue_prefetch submitted nothing new, so the only in-flight future is the
         # one already stuck on the dead store. Joining it again would charge every turn the full
@@ -1913,121 +2282,166 @@ class Mem0MemoryProvider(MemoryProvider):
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
+    def _mem0_prefetch_leg(self, query: str, *, gate_b_budget: Callable[[], float],
+                           on_answer: Optional[Callable[[], None]] = None,
+                           deadline: Optional[float] = None, log_qtext: bool = True,
+                           on_candidates: Optional[Callable[[str], None]] = None) -> str:
+        """The mem0 half of a prefetch: Gate A, one /search, L2, L3, Gate B. Returns the memory
+        lines to inject ("" = inject nothing). A store error raises; the caller records it.
+        ``gate_b_budget()`` is the time Gate B may spend, read when Gate B starts.
+        ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs).
+        ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
+        /search exchange ends, and Gate B's embed ends within its own budget; ``log_qtext=False``
+        logs the query's length instead of its text on the success line. ``on_candidates(text)`` gets
+        the rows as they stand before Gate B (current-turn jobs: the fallback if Gate B is still running
+        when the turn stops waiting)."""
+        query = _cap_query(query)
+        # GATE A (specificity, PRIMARY — spec v0.6): a pure-acknowledgment turn
+        # ("yes please","ok do it") carries no recall intent, so inject NOTHING and
+        # SKIP the /search round-trip entirely. This is the actual fix for the
+        # "yes please → random memory" bug (a live benchmark proved cosine alone
+        # can't separate the junk from on-topic; query specificity can). Fail-open:
+        # _prefetch_specificity_gated swallows any error → not gated.
+        if self._prefetch_specificity_gated(query):
+            logger.info("mem0.prefetch_floor outcome=gated_specificity n_content=0 q=%s qtext=%s",
+                        self._prefetch_query_hash(query),
+                        self._prefetch_query_text(query))
+            # No request was made, so this is NOT evidence the store is up: never touch
+            # the breaker here (an ack turn used to reset the failure count, and in the
+            # half-open state it would have closed the breaker without a probe).
+            return ""   # inject nothing (D-4)
+        client = self._get_client()
+        # INV-8(ii) PREFETCH profile (the every-turn hot path). Ace's call
+        # (2026-06-24): rerank RIDES prefetch too (the cross-encoder's +40
+        # semantic / +11 temporal win is worth it), bounded by the prefetch
+        # join ceiling (now 10s, config prefetch_join_timeout_s). Two gates keep
+        # it honest: (1) exact-token queries skip rerank — the cross-encoder
+        # REGRESSES IP/email/port that RRF already nails; (2) a runtime kill-flag
+        # (mem0.json retrieval_kill.rerank) the correctness canary can flip to
+        # auto-revert without a redeploy (INV-8 control surface). An EXPLICIT flag
+        # — one of exactly two enumerated call-sites that send retrieval flags.
+        _pf_rerank = (
+            self._rerank == RERANK_BUILTIN
+            and not self._is_exact_token_query(query)
+            and not self._rerank_killed()
+        )
+        _bound = {"deadline": deadline} if deadline is not None and isinstance(
+            client, _DirectRestMem0Client) else {}
+        response = client.search(
+            query=query, filters=self._read_filters(), rerank=_pf_rerank,
+            rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
+            keyword_search=self._keyword_search, top_k=5, **_bound)
+        self._observe_rerank_response(response, requested=_pf_rerank)
+        results = self._drop_forgotten(self._unwrap_results(response))
+        # `floor_outcome` reports GATE B's verdict specifically. Only claim
+        # "no_results" when the SEARCH itself came back empty; otherwise leave it
+        # "not_run" so a later gate either overwrites it or it honestly reports that
+        # Gate B never executed. Previously this was unconditionally initialized to
+        # "no_results", so when L2 emptied `results` Gate B was skipped and the stale
+        # initializer survived — making every full-L2-drop indistinguishable from a
+        # genuinely empty search, and rendering any downstream "did recall have
+        # candidates?" check undecidable.
+        _floor_outcome = "no_results" if not results else "not_run"
+        _injected = 0
+        # L2 RERANK GATE (PRIMARY, spec 2026-07-07): the cross-encoder's per-row
+        # rerank_score SEPARATES on-topic (+2..+5) from off-topic junk (-6..-11)
+        # where the RRF score (saturates ~1.0) and cosine (flat) cannot. Runs FIRST
+        # (cheapest — no embed, just reads the score already in the response) and
+        # drops sub-threshold candidates. Default-OFF (config-gated); fails OPEN.
+        _rr_outcome = "rr_disabled"
+        if results:
+            results, _rr_outcome = self._apply_rerank_gate(query, results)
+        # L3 GAP (dynamic top-k): trim the long tail beyond `max_gap` of the top
+        # rerank_score. Runs after L2, config-gated (default OFF), fails OPEN.
+        _gap_outcome = "gap_disabled"
+        if results:
+            results, _gap_outcome = self._apply_rerank_gap(query, results)
+        if on_candidates is not None:
+            # The store answered: hand over the rows Gate B would fail open to, before it runs.
+            on_candidates("\n".join(f"- {r.get('memory')}" for r in results or [] if r.get("memory")))
+        # GATE B (cosine, weak SECONDARY): a substantive query passed Gate A, so
+        # trim any truly-orthogonal candidate (cos < low floor) that slipped into
+        # the top-5. Budget = gate_b_budget(): the time left before the caller's ceiling
+        # (the 10s join ceiling −0.5s, or the turn's prefetch_wait_s deadline); a slow/failed
+        # embed or too little time fails OPEN to the un-floored results. Empty→inject
+        # nothing (D-4).
+        if results:
+            _floor_budget = gate_b_budget()
+            results, _floor_outcome = self._apply_gate_b_cosine(
+                query, results, budget_s=_floor_budget, hard_deadline=deadline is not None
+            )
+        # Gate B may drain ALL candidates (empty results); make "inject nothing"
+        # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
+        # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
+        # prior query's stale block; Greptile #212 P2).
+        lines = [r.get("memory", "") for r in results if r.get("memory")] if results else []
+        text = "\n".join(f"- {l}" for l in lines)
+        _injected = len(lines)
+        # Final "what recall actually injected this turn" line — fires on EVERY
+        # substantive turn (past Gate A), regardless of whether Gate B ran, was
+        # disabled, or exact-token-bypassed. `injected` is the number of memory lines
+        # placed in front of the model. `floor_outcome` reports GATE B's verdict ONLY
+        # ("no_results" = search returned nothing; "not_run" = an earlier gate emptied
+        # the candidates so Gate B was skipped) — it does NOT summarize the whole
+        # pipeline. To judge WHY a turn injected nothing, read `rr_outcome` and the
+        # `mem0.prefetch_rerank` line's scores; `floor_outcome` alone cannot
+        # distinguish "nothing matched" from "L2 rejected everything".
+        # Query text logged in full (qtext=); memory ROW text is not. Top-level recall row.
+        if log_qtext:
+            logger.info(
+                "mem0.prefetch injected=%d floor_outcome=%s rr_outcome=%s gap_outcome=%s rerank=%s exact=%s q=%s qtext=%s",
+                _injected, _floor_outcome, _rr_outcome, _gap_outcome, _pf_rerank,
+                self._is_exact_token_query(query),
+                self._prefetch_query_hash(query),
+                self._prefetch_query_text(query),
+            )
+        else:  # current-turn: the line carries the query's hash and length, never its text
+            logger.info(
+                "mem0.prefetch injected=%d floor_outcome=%s rr_outcome=%s gap_outcome=%s rerank=%s exact=%s q=%s qlen=%d",
+                _injected, _floor_outcome, _rr_outcome, _gap_outcome, _pf_rerank,
+                self._is_exact_token_query(query),
+                self._prefetch_query_hash(query), len(query),
+            )
+        (on_answer or self._record_success)()
+        return text
+
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if self._is_breaker_open():
             return
+        # Current-turn mode: the mem0 search runs at turn start (on_turn_start); the end of the
+        # turn only warms the document leg from this message, for the next turn to use unwaited.
+        current = self._prefetch_current_turn
+        if current:
+            if not self._gbrain_prefetch_enabled:
+                return
+            sid = str(session_id or "")
+            if not sid:  # a document block is kept for a named session only, never for ''/None
+                return
+            with self._prefetch_lock:
+                self._docs_warm.pop(sid, None)
+                self._docs_warm[sid] = query
+                self._docs_ready.pop(sid, None)
+                while len(self._docs_warm) > _TURN_SLOTS_MAX:
+                    _old = next(iter(self._docs_warm))
+                    del self._docs_warm[_old]
+                    self._docs_ready.pop(_old, None)
 
-        def _run_once(run_query: str, epoch: int):
+        def _run_once(run_query: str, epoch: int, run_sid: str):
             t_start = time.monotonic()
-            try:
-                # GATE A (specificity, PRIMARY — spec v0.6): a pure-acknowledgment turn
-                # ("yes please","ok do it") carries no recall intent, so inject NOTHING and
-                # SKIP the /search round-trip entirely. This is the actual fix for the
-                # "yes please → random memory" bug (a live benchmark proved cosine alone
-                # can't separate the junk from on-topic; query specificity can). Fail-open:
-                # _prefetch_specificity_gated swallows any error → not gated.
-                if self._prefetch_specificity_gated(run_query):
-                    logger.info("mem0.prefetch_floor outcome=gated_specificity n_content=0 q=%s qtext=%s",
-                                self._prefetch_query_hash(run_query),
-                                self._prefetch_query_text(run_query))
-                    with self._prefetch_lock:
-                        if epoch == self._prefetch_epoch:
-                            self._prefetch_result = ""   # inject nothing (D-4)
-                    # No request was made, so this is NOT evidence the store is up: never touch
-                    # the breaker here (an ack turn used to reset the failure count, and in the
-                    # half-open state it would have closed the breaker without a probe).
-                else:
-                    client = self._get_client()
-                    # INV-8(ii) PREFETCH profile (the every-turn hot path). Ace's call
-                    # (2026-06-24): rerank RIDES prefetch too (the cross-encoder's +40
-                    # semantic / +11 temporal win is worth it), bounded by the prefetch
-                    # join ceiling (now 10s, config prefetch_join_timeout_s). Two gates keep
-                    # it honest: (1) exact-token queries skip rerank — the cross-encoder
-                    # REGRESSES IP/email/port that RRF already nails; (2) a runtime kill-flag
-                    # (mem0.json retrieval_kill.rerank) the correctness canary can flip to
-                    # auto-revert without a redeploy (INV-8 control surface). An EXPLICIT flag
-                    # — one of exactly two enumerated call-sites that send retrieval flags.
-                    _pf_rerank = (
-                        self._rerank == RERANK_BUILTIN
-                        and not self._is_exact_token_query(run_query)
-                        and not self._rerank_killed()
-                    )
-                    response = client.search(
-                        query=run_query, filters=self._read_filters(), rerank=_pf_rerank,
-                        rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
-                        keyword_search=self._keyword_search, top_k=5)
-                    self._observe_rerank_response(response, requested=_pf_rerank)
-                    results = self._drop_forgotten(self._unwrap_results(response))
-                    # `floor_outcome` reports GATE B's verdict specifically. Only claim
-                    # "no_results" when the SEARCH itself came back empty; otherwise leave it
-                    # "not_run" so a later gate either overwrites it or it honestly reports that
-                    # Gate B never executed. Previously this was unconditionally initialized to
-                    # "no_results", so when L2 emptied `results` Gate B was skipped and the stale
-                    # initializer survived — making every full-L2-drop indistinguishable from a
-                    # genuinely empty search, and rendering any downstream "did recall have
-                    # candidates?" check undecidable.
-                    _floor_outcome = "no_results" if not results else "not_run"
-                    _injected = 0
-                    # L2 RERANK GATE (PRIMARY, spec 2026-07-07): the cross-encoder's per-row
-                    # rerank_score SEPARATES on-topic (+2..+5) from off-topic junk (-6..-11)
-                    # where the RRF score (saturates ~1.0) and cosine (flat) cannot. Runs FIRST
-                    # (cheapest — no embed, just reads the score already in the response) and
-                    # drops sub-threshold candidates. Default-OFF (config-gated); fails OPEN.
-                    _rr_outcome = "rr_disabled"
-                    if results:
-                        results, _rr_outcome = self._apply_rerank_gate(run_query, results)
-                    # L3 GAP (dynamic top-k): trim the long tail beyond `max_gap` of the top
-                    # rerank_score. Runs after L2, config-gated (default OFF), fails OPEN.
-                    _gap_outcome = "gap_disabled"
-                    if results:
-                        results, _gap_outcome = self._apply_rerank_gap(run_query, results)
-                    # GATE B (cosine, weak SECONDARY): a substantive query passed Gate A, so
-                    # trim any truly-orthogonal candidate (cos < low floor) that slipped into
-                    # the top-5. Budget = time left before the 10s join ceiling (−0.5s margin);
-                    # a slow/failed embed fails OPEN to the un-floored results. Empty→inject
-                    # nothing (D-4).
-                    if results:
-                        _join_to = (self._config.get("prefetch_join_timeout_s", 10) if self._config else 10) or 10
-                        _floor_budget = float(_join_to) - (time.monotonic() - t_start) - 0.5
-                        results, _floor_outcome = self._apply_gate_b_cosine(
-                            run_query, results, budget_s=_floor_budget
-                        )
+            if not current:
+                _join_to = (self._config.get("prefetch_join_timeout_s", 10) if self._config else 10) or 10
+                try:
+                    text = self._mem0_prefetch_leg(
+                        run_query,
+                        gate_b_budget=lambda: float(_join_to) - (time.monotonic() - t_start) - 0.5)
                     # INV-3a: commit the mem0 block FIRST — it is never dropped because the
                     # document leg is slow. The document leg is strictly additive and runs after.
-                    # Gate B may drain ALL candidates (empty results); make "inject nothing"
-                    # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
-                    # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
-                    # prior query's stale block; Greptile #212 P2).
                     with self._prefetch_lock:
                         if epoch == self._prefetch_epoch:
-                            if results:
-                                lines = [r.get("memory", "") for r in results if r.get("memory")]
-                                self._prefetch_result = "\n".join(f"- {l}" for l in lines)
-                                _injected = len(lines)
-                            else:
-                                self._prefetch_result = ""
-                                _injected = 0
-                    # Final "what recall actually injected this turn" line — fires on EVERY
-                    # substantive turn (past Gate A), regardless of whether Gate B ran, was
-                    # disabled, or exact-token-bypassed. `injected` is the number of memory lines
-                    # placed in front of the model. `floor_outcome` reports GATE B's verdict ONLY
-                    # ("no_results" = search returned nothing; "not_run" = an earlier gate emptied
-                    # the candidates so Gate B was skipped) — it does NOT summarize the whole
-                    # pipeline. To judge WHY a turn injected nothing, read `rr_outcome` and the
-                    # `mem0.prefetch_rerank` line's scores; `floor_outcome` alone cannot
-                    # distinguish "nothing matched" from "L2 rejected everything".
-                    # Query text logged in full (qtext=); memory ROW text is not. Top-level recall row.
-                    logger.info(
-                        "mem0.prefetch injected=%d floor_outcome=%s rr_outcome=%s gap_outcome=%s rerank=%s exact=%s q=%s qtext=%s",
-                        _injected, _floor_outcome, _rr_outcome, _gap_outcome, _pf_rerank,
-                        self._is_exact_token_query(run_query),
-                        self._prefetch_query_hash(run_query),
-                        self._prefetch_query_text(run_query),
-                    )
-                    self._record_success()
-            except Exception as e:
-                self._record_failure()
-                logger.debug("Mem0 prefetch failed: %s", e)
+                            self._prefetch_result = text
+                except Exception as e:
+                    self._record_failure()
+                    logger.debug("Mem0 prefetch failed: %s", e)
 
             # Phase 2b: gbrain document leg (flag-gated). INV-4a/INV-7: the mem0 leg
             # has its OWN budget; skipped when mem0 overran it, and the deadline is
@@ -2055,19 +2469,24 @@ class Mem0MemoryProvider(MemoryProvider):
                         gb_block = gbrain_recall.render_gbrain_block(gb_hits)
                         if gb_block:
                             with self._prefetch_lock:
-                                if epoch == self._prefetch_epoch:
+                                if epoch != self._prefetch_epoch:
+                                    pass
+                                elif not current:
                                     self._prefetch_docs = gb_block
+                                elif self._docs_warm.get(run_sid) == run_query:
+                                    # Kept for the session that warmed it, never another one.
+                                    self._docs_ready[run_sid] = gb_block
             except Exception as e:
                 logger.debug("gbrain prefetch leg failed: %s", e)
 
-        def _run_latest(first_query: str, epoch: int):
-            run_query = first_query
+        def _run_latest(first_query: str, epoch: int, first_sid: str):
+            run_query, run_sid = first_query, first_sid
             while True:
-                _run_once(run_query, epoch)
+                _run_once(run_query, epoch, run_sid)
                 with self._prefetch_submit_lock:
                     if epoch != self._prefetch_epoch or self._prefetch_pending is None:
                         return
-                    run_query = self._prefetch_pending
+                    run_query, run_sid = self._prefetch_pending
                     self._prefetch_pending = None
 
         submitted_future = None
@@ -2089,13 +2508,13 @@ class Mem0MemoryProvider(MemoryProvider):
                     # Do not let the single-worker executor queue unbounded stale
                     # prefetches. Keep only the latest request; the worker drains it
                     # after the in-flight call completes.
-                    self._prefetch_pending = query
+                    self._prefetch_pending = (query, str(session_id or ""))
                     return
             self._prefetch_pending = None
             self._prefetch_timed_out = False
             self._prefetch_thread = None
             submitted_future = self._prefetch_executor_for_submit().submit(
-                _run_latest, query, self._prefetch_epoch
+                _run_latest, query, self._prefetch_epoch, str(session_id or "")
             )
             self._prefetch_future = submitted_future
         submitted_future.add_done_callback(self._retire_prefetch_executor)
@@ -2441,6 +2860,8 @@ class Mem0MemoryProvider(MemoryProvider):
             query = args.get("query", "")
             if not query:
                 return tool_error("Missing required parameter: query")
+            # Over the embedder's limit the store answers 502: send the head and tail only.
+            query = _cap_query(query)
             # INV-8(ii) deliberate precision path: the normalized configured arm is
             # authoritative and reversible; do not inherit the server default or accept
             # per-call overrides. This is the second enumerated flag-passing call site.

@@ -327,24 +327,11 @@ class TestMemoryProviderTurnStart:
     fires both context refresh and dialectic, ignoring the configured cadence.
     """
 
-    def test_on_turn_start_called_before_prefetch(self):
-        """Source-level check: on_turn_start appears before prefetch_all in the prologue."""
-        import inspect
-        from agent.turn_context import _memory_turn_start_and_prefetch as _mts
-        src = inspect.getsource(_mts)
-        # Find the actual method calls, not comments
-        idx_turn_start = src.index(".on_turn_start(")
-        idx_prefetch = src.index(".prefetch_all(")
-        assert idx_turn_start < idx_prefetch, (
-            "on_turn_start() must be called before prefetch_all() in the turn prologue "
-            "so that memory providers have the correct turn count for cadence checks"
-        )
-
     def test_on_turn_start_uses_user_turn_count(self):
         """Source-level check: on_turn_start receives the user_turn_count."""
         import inspect
         import re
-        from agent.turn_context import _memory_turn_start_and_prefetch as _mts
+        from agent.turn_context import _memory_turn_start as _mts
         src = inspect.getsource(_mts)
         # The extracted body uses ``agent.X`` rather than ``self.X``;
         # assert the extracted-form spelling directly (first positional arg).

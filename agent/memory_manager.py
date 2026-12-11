@@ -532,27 +532,42 @@ class MemoryManager:
         except Exception:
             return text
 
-    def prefetch_all(self, query: str, *, session_id: str = "") -> str:
-        """Merge non-empty prefetch context from all providers (failures are non-fatal)."""
+    def prefetch_all(self, query: str, *, session_id: str = "",
+                     turn_handles: Optional[Dict[Any, Any]] = None) -> str:
+        """Merge non-empty prefetch context from all providers (failures are non-fatal).
+        ``turn_handles`` is what on_turn_start() returned for THIS turn: a provider that handed
+        back a handle gets that same object as ``turn_handle``; every other provider is called
+        exactly as before."""
         clean_query = self._strip_skill_scaffolding(query)
         if not clean_query:
             return ""
+        handles = turn_handles or {}
         parts = self._each_provider(
-            "prefetch failed (non-fatal)", lambda p: self._prefetch_provider(p, clean_query, session_id=session_id),
+            "prefetch failed (non-fatal)",
+            lambda p: self._prefetch_provider(p, clean_query, session_id=session_id,
+                                              turn_handle=handles.get(id(p))),
         )
         return "\n\n".join(p for p in parts if p and p.strip())
 
-    def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "") -> str:
+    def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "",
+                           turn_handle: Any = None) -> str:
         """Run one provider's prefetch; external providers are bounded by a timeout. A stuck external
         call keeps running on its daemon thread and the provider is skipped on later turns until it returns."""
+        kwargs: Dict[str, Any] = {"session_id": session_id}
+        if turn_handle is not None:
+            kwargs["turn_handle"] = turn_handle
         if provider.name == "builtin":
-            return provider.prefetch(query, session_id=session_id)
+            return provider.prefetch(query, **kwargs)
+        if turn_handle is not None:
+            # A handle consumer is bounded by its own deadline and serves only its own turn, so it
+            # runs inline: the one-in-flight-per-provider guard below must not drop an overlapping turn.
+            return self._spill_prefetch(provider, provider.prefetch(query, **kwargs) or "", session_id)
 
         result_box: Dict[str, Any] = {}
 
         def _run() -> None:
             try:
-                result_box["value"] = provider.prefetch(query, session_id=session_id) or ""
+                result_box["value"] = provider.prefetch(query, **kwargs) or ""
             except Exception as exc:  # pragma: no cover - re-raised by caller
                 result_box["error"] = exc
 
@@ -578,7 +593,9 @@ class MemoryManager:
                 self._external_prefetch_threads.pop(provider.name, None)
         if "error" in result_box:
             raise result_box["error"]
-        result = result_box.get("value", "")
+        return self._spill_prefetch(provider, result_box.get("value", ""), session_id)
+
+    def _spill_prefetch(self, provider: MemoryProvider, result: str, session_id: str) -> str:
         if result and result.strip():
             # Prefetch is stamped into the user turn's api_content and replayed every later turn;
             # spill oversized results like plugin hook output so one provider can't inflate the prefix.
@@ -788,14 +805,24 @@ class MemoryManager:
             result = _note_card_masked(result)
         return result
 
-    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
+    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> Dict[Any, Any]:
+        """Tick every provider. Returns {id(provider): handle} for each provider whose on_turn_start
+        returned a non-None handle AND whose prefetch() takes ``turn_handle``; the caller keeps
+        this dict for the turn and passes it to prefetch_all(turn_handles=...)."""
+        handles: Dict[Any, Any] = {}
+
         def _tick(p: MemoryProvider) -> None:
             # A provider written before the author kwargs declares (turn_number, message) only; it still gets its tick.
             params = _signature_params(p.on_turn_start)
             accepted = kwargs if params is None or _has_var_kwargs(params) else {k: v for k, v in kwargs.items() if k in params}
-            p.on_turn_start(turn_number, message, **accepted)
+            handle = p.on_turn_start(turn_number, message, **accepted)
+            if handle is not None:
+                prefetch_params = _signature_params(p.prefetch)
+                if prefetch_params is not None and "turn_handle" in prefetch_params:
+                    handles[id(p)] = handle
 
         self._each_provider("on_turn_start failed", _tick)
+        return handles
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         self._each_provider("on_session_end failed", lambda p: p.on_session_end(messages), level=logging.WARNING,

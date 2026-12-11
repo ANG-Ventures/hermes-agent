@@ -258,8 +258,7 @@ def test_gate_b_unforeseen_exception_fails_open(monkeypatch, tmp_path):
 
 def test_gate_b_drain_all_clears_prefetch_result(monkeypatch, tmp_path):
     """Greptile #212 P2: when Gate B drops EVERY candidate on a substantive query, the
-    worker must EXPLICITLY set _prefetch_result="" — never leave a prior query's stale
-    block behind (the 'inject nothing' contract must be enforced, not assumed pre-cleared)."""
+    turn injects nothing — never a prior query's stale block (the 'inject nothing' contract must be enforced, not assumed pre-cleared)."""
     p = _provider(monkeypatch, tmp_path)
     _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
     # Simulate a prior query having left a stale block resident.
@@ -271,17 +270,13 @@ def test_gate_b_drain_all_clears_prefetch_result(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "_drop_forgotten", lambda x: x)
     monkeypatch.setattr(p, "_unwrap_results", lambda x: x.get("results", x))
     monkeypatch.setattr(p, "_read_filters", lambda: {})
-    monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15: [_Q, ortho])
-    # Drive one real prefetch worker cycle.
-    p.queue_prefetch("what temperature is the guest room", session_id="s")
-    import time as _t
-    for _ in range(50):
-        fut = getattr(p, "_prefetch_future", None)
-        if fut and fut.done():
-            break
-        _t.sleep(0.05)
-    # The stale block MUST have been cleared (drain-all → inject nothing).
-    assert p._prefetch_result == "", f"stale block leaked: {p._prefetch_result!r}"
+    monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15, hard=False: [_Q, ortho])
+    # Drive one real turn: the search starts at turn start, prefetch() waits for it.
+    p._prefetch_current_turn = True  # the current-turn path (prefetch_on_current_turn: true)
+    h = p.on_turn_start(1, "what temperature is the guest room", session_id="s")
+    out = p.prefetch("what temperature is the guest room", session_id="s", turn_handle=h)
+    # Nothing stale is injected (drain-all → inject nothing).
+    assert out == "", f"stale block leaked: {out!r}"
 
 
 def test_floor_outcome_not_no_results_when_search_returned_candidates(
@@ -310,13 +305,9 @@ def test_floor_outcome_not_no_results_when_search_returned_candidates(
     monkeypatch.setattr(p, "_unwrap_results", lambda x: x.get("results", x))
     monkeypatch.setattr(p, "_read_filters", lambda: {})
     caplog.set_level(logging.INFO)
-    p.queue_prefetch("what temperature is the guest room", session_id="s")
-    import time as _t
-    for _ in range(50):
-        fut = getattr(p, "_prefetch_future", None)
-        if fut and fut.done():
-            break
-        _t.sleep(0.05)
+    p._prefetch_current_turn = True  # the current-turn path (prefetch_on_current_turn: true)
+    h = p.on_turn_start(1, "what temperature is the guest room", session_id="s")
+    p.prefetch("what temperature is the guest room", session_id="s", turn_handle=h)
     line = next((r.getMessage() for r in caplog.records
                  if "mem0.prefetch injected=" in r.getMessage()), None)
     assert line is not None, "no mem0.prefetch observability line emitted"
@@ -338,13 +329,9 @@ def test_floor_outcome_is_no_results_when_search_truly_empty(monkeypatch, tmp_pa
     monkeypatch.setattr(p, "_unwrap_results", lambda x: x.get("results", x))
     monkeypatch.setattr(p, "_read_filters", lambda: {})
     caplog.set_level(logging.INFO)
-    p.queue_prefetch("what temperature is the guest room", session_id="s")
-    import time as _t
-    for _ in range(50):
-        fut = getattr(p, "_prefetch_future", None)
-        if fut and fut.done():
-            break
-        _t.sleep(0.05)
+    p._prefetch_current_turn = True  # the current-turn path (prefetch_on_current_turn: true)
+    h = p.on_turn_start(1, "what temperature is the guest room", session_id="s")
+    p.prefetch("what temperature is the guest room", session_id="s", turn_handle=h)
     line = next((r.getMessage() for r in caplog.records
                  if "mem0.prefetch injected=" in r.getMessage()), None)
     assert line is not None, "no mem0.prefetch observability line emitted"

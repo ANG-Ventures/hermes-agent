@@ -75,6 +75,7 @@ def test_shutdown_stops_capture_pipeline():
 
 def test_completed_prefetch_retires_idle_executor(monkeypatch):
     provider = Mem0MemoryProvider()
+    provider._prefetch_current_turn = False  # the previous-message path (prefetch_on_current_turn: false)
     monkeypatch.setattr(provider, "_prefetch_specificity_gated", lambda _query: True)
 
     provider.queue_prefetch("ok")

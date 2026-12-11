@@ -95,7 +95,7 @@ def test_memory_capture_turn_without_card_is_byte_identical():
 
 
 def _turn_start(user_text, **cfg):
-    from agent.turn_context import _memory_turn_start_and_prefetch
+    from agent.turn_context import _memory_prefetch, _memory_turn_start
 
     class _Mgr:
         def __init__(self):
@@ -104,14 +104,14 @@ def _turn_start(user_text, **cfg):
         def on_turn_start(self, n, query, **k):
             self.started.append(query)
 
-        def prefetch_all(self, query, *, session_id=""):
+        def prefetch_all(self, query, *, session_id="", turn_handles=None):
             self.prefetched.append(query)
             return ""
 
     agent = type("_A", (), {})()
     agent._memory_manager, agent._user_turn_count, agent.session_id = _Mgr(), 1, "s1"
     with _cfg(**cfg):
-        _memory_turn_start_and_prefetch(agent, user_text)
+        _memory_prefetch(agent, *_memory_turn_start(agent, user_text))
     return agent._memory_manager
 
 

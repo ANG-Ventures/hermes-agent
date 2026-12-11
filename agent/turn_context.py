@@ -1100,14 +1100,15 @@ def _memory_query_text(original_user_message: Any) -> str:
     return ""
 
 
-def _memory_turn_start_and_prefetch(
+def _memory_turn_start(
     agent: Any, original_user_message: Any, turn_author: Optional[Dict[str, Any]] = None,
-) -> str:
-    """Notify memory providers of the new turn, then prefetch external memory once
-    before the tool loop (skipped on trivial prompts with no semantic signal).
-    Returns the prefetch text (``""`` when nothing was injected)."""
+) -> Tuple[str, Dict[Any, Any]]:
+    """Notify memory providers of the new turn; return the (card-masked) recall query and the
+    turn handles the providers handed back. Called at the top of build_turn_context(), so a
+    provider that starts its search here overlaps it with prompt assembly, compaction and the
+    pre_llm_call hooks. The caller keeps both in locals and passes them to _memory_prefetch()."""
     if not agent._memory_manager:
-        return ""
+        return "", {}
     _query = _memory_query_text(original_user_message)
     # t_0171c33b: the turn-start recall query is masked for card numbers too; on a mask error send nothing.
     try:
@@ -1118,16 +1119,28 @@ def _memory_turn_start_and_prefetch(
         _query = ""
     # The author rides along so a provider can attribute THIS turn, not whoever opened the session.
     _author = turn_author if isinstance(turn_author, dict) else {}
+    _handles: Dict[Any, Any] = {}
     with suppress(Exception):
-        agent._memory_manager.on_turn_start(
+        _handles = agent._memory_manager.on_turn_start(
             agent._user_turn_count, _query,
             author_id=_author.get("id") or None, author_name=_author.get("name") or None,
-            author_is_bot=bool(_author.get("is_bot")),
-        )
+            author_is_bot=bool(_author.get("is_bot")), session_id=agent.session_id or "",
+        ) or {}
+    return _query, _handles
+
+
+def _memory_prefetch(agent: Any, _query: str, turn_handles: Optional[Dict[Any, Any]] = None) -> str:
+    """Prefetch external memory once before the tool loop (skipped on trivial prompts with no
+    semantic signal). ``turn_handles`` are THIS turn's, from _memory_turn_start(): a provider that
+    searched at turn start serves only the search its handle names. Returns the prefetch text
+    (``""`` when nothing was injected)."""
+    if not agent._memory_manager:
+        return ""
     ext_prefetch_cache = ""
     with suppress(Exception):
         if not is_trivial_prompt(_query):
-            ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
+            ext_prefetch_cache = agent._memory_manager.prefetch_all(
+                _query, session_id=agent.session_id, turn_handles=turn_handles) or ""
     # Deterministic recall indicator via _emit_status so the model can't silently
     # drop injected memory.
     if ext_prefetch_cache:
@@ -1366,6 +1379,9 @@ def build_turn_context(
     original_user_message = persist_user_message if persist_user_message is not None else user_message
     should_review_memory = _tick_memory_nudge(agent)
     _emit_reaction(agent, original_user_message)
+    # Memory providers hear about the turn as soon as its message is known: a provider that
+    # searches here (mem0) overlaps that search with everything below up to _memory_prefetch().
+    _memory_query, _memory_turn_handles = _memory_turn_start(agent, original_user_message, turn_author)
 
     if not agent.quiet_mode:
         agent._safe_print(
@@ -1424,7 +1440,7 @@ def build_turn_context(
     )
 
     _bind_interrupt_scope(agent, ra)
-    ext_prefetch_cache = _memory_turn_start_and_prefetch(agent, original_user_message, turn_author)
+    ext_prefetch_cache = _memory_prefetch(agent, _memory_query, _memory_turn_handles)
 
     # Title the session now: titling depends only on the user's ask (before any injected
     # context lands on list content), so it runs concurrently with the turn. Daemon thread,
