@@ -29,3 +29,15 @@ def test_hint_args_preview_is_bounded():
     decision = _warn_after_three_failures("read_file", {"path": "x" * 5000})
     assert decision.code == "same_tool_failure_warning"
     assert len(decision.message) < 1000
+
+
+def test_hint_redacts_credentials_in_the_args_preview():
+    secret = "sk-proj-ABCD1234567890EFGH"
+    ctl = ToolCallGuardrailController(ToolCallGuardrailConfig())
+    for ref in ("@e1", "@e2"):
+        ctl.after_call("browser_type", {"ref": ref, "text": secret}, json.dumps({"error": "no element"}), failed=True)
+    decision = ctl.after_call("browser_type", {"ref": "@e3", "text": secret},
+                              json.dumps({"error": "no element"}), failed=True)
+    assert decision.code == "same_tool_failure_warning"
+    assert "@e3" in decision.message
+    assert "ABCD1234567890EFGH" not in decision.message

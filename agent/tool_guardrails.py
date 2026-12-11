@@ -591,7 +591,10 @@ def append_toolguard_guidance(result: str, decision: ToolGuardrailDecision) -> s
 
 def _tool_failure_recovery_hint(tool_name: str, count: int, args: Mapping[str, Any] | None = None) -> str:
     """Guidance after repeated failures of one tool: name the latest call, ask for a different approach."""
-    args_preview = canonical_tool_args(_coerce_args(args))
+    from agent.redact import redact_sensitive_text
+
+    # Redact BEFORE truncating, so the cap cannot leave a partial secret that later masking misses.
+    args_preview = redact_sensitive_text(canonical_tool_args(_coerce_args(args)), force=True)
     if len(args_preview) > _RESULT_STUB_ARGS_PREVIEW_CHARS:
         args_preview = args_preview[:_RESULT_STUB_ARGS_PREVIEW_CHARS] + "…"
     common = (
