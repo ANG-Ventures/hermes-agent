@@ -239,3 +239,48 @@ def test_probe_listener_real_socket():
         srv.close()
     assert fbe.probe_listener(f"127.0.0.1:{port}") is False
     assert fbe.probe_listener(None) is None
+
+
+# t_e6cdb807: the gemini-bridge's 429 for a Google RESOURCE_EXHAUSTED. The ledger
+# classed it "unclassified" and the banner detail opened "unclassified error;"
+# under a "rate limit" label (fallback-banner-truth-audit read it as format).
+GEMINI_429_MSG = ("Google answered 429 RESOURCE_EXHAUSTED to the model call "
+                  "(Orchestrator (Argon)); worker killed at the first one, retry after 60 s")
+
+
+def _gemini_error(status, message):
+    req = httpx.Request("POST", "http://127.0.0.1:18813/v1/chat/completions")
+    resp = httpx.Response(status, request=req, headers={"retry-after": "60"})
+    if status == 429:
+        body = {"message": message, "type": "rate_limit_error", "code": "upstream_rate_limited"}
+        return openai.RateLimitError(message, response=resp, body=body)
+    body = {"message": message, "type": "invalid_request_error"}
+    return openai.BadRequestError(message, response=resp, body=body)
+
+
+def test_gemini_bridge_resource_exhausted_is_rate_limit_not_unclassified():
+    assert fbe.classify_text(GEMINI_429_MSG, http_status=429) == "rate_upstream"
+    agent, emitted = _agent("gemini-bridge")
+    row = _row_from_error(agent, _gemini_error(429, GEMINI_429_MSG), 429,
+                          provider="gemini-bridge", model="orchestrator-argon")
+    assert row["trigger_class"] == "rate_upstream"
+    floors: list = []
+    rider = fp.format_cause_rider(row, floors=floors)
+    assert "unclassified" not in rider
+    assert rider.startswith("rate limit")
+    assert floors == []
+    _emit_fallback_announce(agent, "orchestrator-argon", "claude-fable-5-2", "claude-dtlr",
+                            old_provider="gemini-bridge", reason=FailoverReason.rate_limit,
+                            ledger_row=row)
+    assert "unclassified" not in emitted[0]
+    assert "RESOURCE_EXHAUSTED" in emitted[0]
+
+
+def test_gemini_bridge_unrelated_400_stays_unclassified():
+    msg = "Invalid JSON payload received. Unknown name \"foo\" at 'contents[0]'"
+    assert fbe.classify_text(msg, http_status=400) == "unclassified"
+    agent, _ = _agent("gemini-bridge")
+    row = _row_from_error(agent, _gemini_error(400, msg), 400,
+                          provider="gemini-bridge", model="orchestrator-argon")
+    assert row["trigger_class"] == "unclassified"
+    assert fp.format_cause_rider(row).startswith("unclassified error")
