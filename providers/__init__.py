@@ -109,6 +109,12 @@ _BUNDLED_PLUGINS_DIR = (
 _BUNDLED_NS = "plugins.model_providers"
 
 
+def is_discoverable_plugin_dir(path: Path) -> bool:
+    """True for a bundled plugin dir that discovery imports. ``_``/``.``-prefixed dirs (vendored
+    upstream sources such as ``_google_official``, caches) are skipped by design."""
+    return path.is_dir() and not path.name.startswith(("_", "."))
+
+
 def _ensure_bundled_namespace() -> None:
     """Make ``plugins.model_providers.<name>`` importable before discovery.
 
@@ -679,7 +685,7 @@ def _run_discovery_steps() -> None:
     # 1. Bundled plugins — shipped with hermes-agent.
     if _BUNDLED_PLUGINS_DIR.is_dir():
         for child in sorted(_BUNDLED_PLUGINS_DIR.iterdir()):
-            if not child.is_dir() or child.name.startswith(("_", ".")):
+            if not is_discoverable_plugin_dir(child):
                 continue
             _import_plugin_dir(child, "bundled")
 

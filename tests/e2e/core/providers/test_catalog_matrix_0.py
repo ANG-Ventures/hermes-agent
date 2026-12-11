@@ -36,8 +36,10 @@ def test_provider_row(row: Row, turns: dict[str, TurnResult]) -> None:
 def test_catalog_is_discovered_not_listed() -> None:
     """Every bundled plugin dir registers a provider that some shard runs (or skips with a
     reason): the matrix follows discovery, so a new plugin can never silently fall out of it."""
+    from providers import is_discoverable_plugin_dir
+
     root = Path(__file__).resolve().parents[4] / "plugins" / "model-providers"
-    dirs = {d.name for d in root.iterdir() if (d / "__init__.py").exists()}
+    dirs = {d.name for d in root.iterdir() if is_discoverable_plugin_dir(d) and (d / "__init__.py").exists()}
     names = {r.name for r in discover_catalog()}
     assert dirs, "no bundled model-provider plugins found"
     assert dirs <= names, f"plugin dirs with no discovered profile: {sorted(dirs - names)}"
