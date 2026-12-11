@@ -9140,6 +9140,23 @@ async function dropActiveProfileMissingOnRemote(connection, profile: null | stri
 
   rememberLog(`[profile] remote ${connection.baseUrl} has no profile "${profile}"; falling back to the default profile`)
   writeActiveDesktopProfile(null)
+
+  // The main window's recorded route survives reload() and answers its next
+  // profile-less dial, so re-point it or the renderer keeps asking for the
+  // missing profile.
+  const win = mainWindow
+
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+    const previous = windowConnectionRoutes.get(win.webContents.id)
+
+    if (previous?.profile === profile) {
+      recordWindowConnectionRoute(
+        win.webContents,
+        appliedPrimaryWindowRoute(readDesktopConnectionsRegistry(), primaryProfileKey())
+      )
+    }
+  }
+
   await teardownPrimaryBackendAndWait()
   mainWindow?.reload()
 }

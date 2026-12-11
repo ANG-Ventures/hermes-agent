@@ -25,7 +25,7 @@ export interface MigrationDeps {
   readdirSync: (path: string, options?: { withFileTypes?: boolean }) => Dirent[]
   isHermesProcess: (pid: number) => boolean
   now: () => number
-  writeJson: (path: string, payload: MigrationDecision) => void
+  writeJson: (path: string, payload: MigrationDecision | (MigrationDecision & Record<string, unknown>)) => void
   isValidProfileName: (name: string) => boolean
   /**
    * True when the primary backend is a remote host (global remote / registry
@@ -272,6 +272,32 @@ export function readExistingPreference(
 }
 
 /**
+ * Fields of an existing active-profile.json that the migration does not own
+ * (e.g. the explicit `defaultRoute`). A repair rewrites only `profile` and
+ * `_migrated`; everything else must survive it.
+ */
+function preservedPreferenceFields(
+  desktopProfileConfigPath: string,
+  readFile: MigrationDeps['readFileSync']
+): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(readFile(desktopProfileConfigPath, 'utf8'))
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+
+    const rest = { ...(parsed as Record<string, unknown>) }
+    delete rest.profile
+    delete rest._migrated
+
+    return rest
+  } catch {
+    return {}
+  }
+}
+
+/**
  * First-boot seed, plus repair of heuristic-owned files (`_migrated: true`).
  * User-selected files (no `_migrated`) are never overwritten. When a repaired
  * heuristic would now pick default, write `{ profile: null }` so Desktop drops
@@ -303,7 +329,10 @@ export function migrateActiveProfileIfMissing(desktopProfileConfigPath: string, 
   // (legacy sticky / implicit default). Covers a lone default gateway.pid.
   if (!decision || decision.profile === 'default') {
     if (existing?.migrated) {
-      deps.writeJson(desktopProfileConfigPath, { profile: null })
+      deps.writeJson(desktopProfileConfigPath, {
+        ...preservedPreferenceFields(desktopProfileConfigPath, deps.readFileSync),
+        profile: null
+      })
 
       return true
     }
@@ -315,7 +344,10 @@ export function migrateActiveProfileIfMissing(desktopProfileConfigPath: string, 
     return false
   }
 
-  deps.writeJson(desktopProfileConfigPath, decision)
+  deps.writeJson(
+    desktopProfileConfigPath,
+    exists ? { ...preservedPreferenceFields(desktopProfileConfigPath, deps.readFileSync), ...decision } : decision
+  )
 
   return true
 }
@@ -338,7 +370,12 @@ export function remoteLacksActiveProfile(active: null | string, profilesBody: un
     return false
   }
 
-  const names = rows.map(row => String((row as { name?: unknown } | null)?.name ?? '').trim()).filter(Boolean)
+  const names = rows.map(row => String((row as { name?: unknown } | null)?.name ?? '').trim())
 
-  return names.length > 0 && !names.includes(active)
+  // Any nameless row makes the roster unreliable as proof of absence.
+  if (names.some(name => !name)) {
+    return false
+  }
+
+  return !names.includes(active)
 }

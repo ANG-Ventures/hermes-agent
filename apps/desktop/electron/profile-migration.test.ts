@@ -767,4 +767,52 @@ test('remoteLacksActiveProfile is true only when a readable roster omits the pro
   assert.equal(remoteLacksActiveProfile('mercury', { profiles: [] }), false)
   assert.equal(remoteLacksActiveProfile('mercury', { error: 'nope' }), false)
   assert.equal(remoteLacksActiveProfile('mercury', { profiles: [{}] }), false)
+  // One nameless row makes the whole roster unreliable as proof of absence.
+  assert.equal(remoteLacksActiveProfile('mercury', { profiles: [{ name: 'default' }, {}] }), false)
+  assert.equal(remoteLacksActiveProfile('mercury', { profiles: [{ name: 'default' }, null] }), false)
+})
+
+test('migrateActiveProfileIfMissing repair keeps the explicit defaultRoute', () => {
+  // Prism 08cdd9417c73: a remote repair must rewrite only the migration-owned
+  // fields, never the independently chosen startup default.
+  let written: unknown = null
+
+  const fs = makeFs({
+    '/cfg/active-profile.json': {
+      content: '{"profile":"mercury","_migrated":true,"defaultRoute":{"connectionId":null,"profile":"apollo"}}'
+    }
+  })
+
+  const deps = baseDeps({
+    ...fs,
+    isRemote: () => true,
+    writeJson: (_p: string, payload: unknown) => {
+      written = payload
+    }
+  })
+
+  assert.equal(migrateActiveProfileIfMissing('/cfg/active-profile.json', deps), true)
+  assert.deepEqual(written, { defaultRoute: { connectionId: null, profile: 'apollo' }, profile: null })
+})
+
+test('migrateActiveProfileIfMissing re-seed keeps the explicit defaultRoute', () => {
+  let written: unknown = null
+
+  const fs = makeFs({
+    '/cfg/active-profile.json': {
+      content: '{"profile":"mercury","_migrated":true,"defaultRoute":{"connectionId":"studio","profile":"apollo"}}'
+    },
+    '/home/u/.hermes/active_profile': { content: 'coder\n' }
+  })
+
+  const deps = baseDeps({
+    ...fs,
+    isRemote: () => true,
+    writeJson: (_p: string, payload: unknown) => {
+      written = payload
+    }
+  })
+
+  assert.equal(migrateActiveProfileIfMissing('/cfg/active-profile.json', deps), true)
+  assert.deepEqual(written, { defaultRoute: { connectionId: 'studio', profile: 'apollo' }, profile: 'coder' })
 })
