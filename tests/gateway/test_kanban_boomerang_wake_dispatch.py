@@ -1446,8 +1446,8 @@ def test_refused_live_parent_fork_takes_the_bound_path(env, path):
 @pytest.mark.parametrize("case", ["owner_comment", "pr_merged"])
 def test_refused_fork_wake_survives_a_newer_owner_comment(env, case):
     """t_8e5ac5a5 r2: the refused-fork wake goes through _fail with fork_died (no child read it), so it
-    skips only the "owner comment newer than handback" rule (t_525de3f0); the merged-PR rule still
-    refuses it, as for every dead-fork wake on main."""
+    skips only the "owner comment newer than handback" rule (t_525de3f0). t_fbf0002d: a refused fork's ORIGINAL
+    `completed` wake is also spared the merged-PR rule, so the pr_merged arm now delivers too."""
     from tools.delegate_tool_fork import LiveParentForkRefused
 
     tid = _card(env)
@@ -1473,12 +1473,44 @@ def test_refused_fork_wake_survives_a_newer_owner_comment(env, case):
         env["health"][(REPO, 72)] = {"state": "merged"}
     asyncio.run(ah.reconcile(env["runner"]))
     assert state.handbacks() == {}
-    if case == "owner_comment":
+    assert [t.text for t in env["adapter"].handled] == [entry["wake_text"]]
+    assert state.get_claim(entry["key"])["resurface_delivered"] is True
+    assert state.get_claim(entry["key"])["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("row,delivered", [("completed", True), ("review_requested", False)])
+def test_refused_fork_completed_wake_delivered_after_its_pr_merged(env, row, delivered):
+    """t_fbf0002d (t_e2f14934, 2026-12-10 15:15:20-25 PT): the worker completed naming hermes-browsers#285, which had
+    merged; the wake's fork was refused (pin_refused:quota_seat) and the original wake was dropped at delivery as
+    "summarized PR merged", so the post-merge live proof reached no one (13 of 24 no-fork `completed` claims in 7
+    days). RED without the fix for the `completed` arm. A review handback made moot by its merge is still refused."""
+    from tools.delegate_tool_fork import LiveParentForkRefused
+
+    tid = _card(env)
+    if row == "completed":
+        _worker_close(tid, summary=f"Test · verified (live, after the merge): PR {REPO}#285 merged")
+    else:
+        _handback(tid, 285)
+    entry = _claimed_entry(env, tid, row=row, kind=row, pr=f"{REPO}#285")
+    env["health"][(REPO, 285)] = {"state": "merged"}
+
+    def refused(parent, goal, mode):
+        raise LiveParentForkRefused("pin_refused:quota_seat")
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", lambda *_a, **_k: _resolved())
+    env["monkeypatch"].setattr(ah, "run_child", refused)
+    state = ah.BoomerangWakeState()
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, state))
+    claim = state.get_claim(entry["key"])
+    assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "failed"
+    assert claim["reason"] == "no fork (pin_refused:quota_seat); the original wake went to the parent"
+    assert state.handbacks() == {}
+    if delivered:
         assert [t.text for t in env["adapter"].handled] == [entry["wake_text"]]
-        assert state.get_claim(entry["key"])["resurface_delivered"] is True
+        assert claim["resurface_delivered"] is True
     else:
         assert env["adapter"].handled == []
-    assert state.get_claim(entry["key"])["outcome"] == "failed"
+        assert not claim.get("resurface_delivered")
 
 
 def test_wake_runner_turns_a_builder_refusal_into_no_child(monkeypatch):
