@@ -2816,8 +2816,10 @@ class GatewayShutdownMixin:
                 pre_exit=getattr(self, "_record_abandoned_turns_before_watchdog_exit", None),
             )
         ctx.rearm_watchdog = lambda delay_s: GatewayRunner._rearm_shutdown_watchdog(self, ctx, delay_s, _snapshot_fn)
+        _phase = "begin_teardown"
         try:
             await GatewayRunner._stop_begin_teardown(self, ctx)
+            _phase = "drain_active_work"
             timeout = effective_stop_drain_timeout(self)
             if timeout < self._restart_drain_timeout:
                 logger.warning(
@@ -2827,11 +2829,26 @@ class GatewayShutdownMixin:
                 )
             await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
             if ctx.timed_out:
+                _phase = "interrupt_remaining_work"
                 await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
+            _phase = "finalize_agents_and_adapters"
             await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
+            _phase = "release_runtime_state"
             await GatewayRunner._stop_release_runtime_state(self, ctx)
             GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
             await GatewayRunner._stop_persist_exit_state(self, ctx)
+        except Exception as exc:
+            # A phase that raises before _stop_release_runtime_state sets _shutdown_event would leave the
+            # process in wait_for_shutdown for good (not running, draining, watchdog disarmed by the finally).
+            # Set it so main runs its shutdown tail and exits; the supervisor relaunches. No retry.
+            if not self._shutdown_event.is_set():
+                logger.error(
+                    "Shutdown phase %s raised before the shutdown event was set (%s: %s); setting it so "
+                    "the process exits and the service manager restarts it",
+                    _phase, type(exc).__name__, exc, exc_info=True,
+                )
+                self._shutdown_event.set()
+            raise
         finally:
             for _ev in ctx.watchdog_events:
                 _ev.set()
