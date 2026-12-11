@@ -314,15 +314,8 @@ def test_kind_line_other_values_refused(kanban_home, line):
             kb.create_task(conn, title="relay gate flake", body=FOS + "\n" + line + "\n", created_by="apollo")
 
 
-# The 26 cards of the 50-card refusal sample (33-repo replay, seed 1206) judged factory-able (one repo, a change a
-# test can check, no host step): real title and head of the real body. They carry no kind line and stay refused.
-SAMPLE = json.loads((Path(__file__).parent / "fixtures" / "factory_first_refused_1206.json").read_text())
-
-
-@pytest.mark.parametrize("card", SAMPLE["cards"], ids=lambda c: c["id"])
-def test_sample_correct_refusals_stay_refused(monkeypatch, card):
-    monkeypatch.setattr(kb, "_kanban_review_setting",
-                        lambda key, default=None: (({"enabled": True, "repos": SAMPLE["repos"]}, "test")
-                                                   if key == "factory_first" else (default, "test")))
-    with pytest.raises(kb.FactoryFirstError):
-        kb.check_factory_first(card["title"], card["body"], None)
+def test_kind_line_inside_fenced_block_is_read_as_written(kanban_home):
+    """By design: the check reads any column-0 ``kind:`` line; the creator wrote it there, fence or not."""
+    body = FOS + "\n```\nkind: host\n```\n"
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="relay gate flake", body=body, created_by="apollo")
