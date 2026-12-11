@@ -757,6 +757,10 @@ def reap_worker_zombies() -> "list[int]":
 # at most once per window per board loses nothing.
 ORPHAN_SWEEP_INTERVAL_SECONDS = 300.0
 _ORPHAN_SWEEP_LAST: dict = {}
+# t_f3587344: {board db path: ids a per-card gate deferred when the dispatcher last reached them}. Those cards are
+# left out of the kanban door publish. Process-local: after a restart a deferred card is published once and
+# withdrawn by the same tick.
+_DOOR_DEFERRED: dict = {}
 _ORPHAN_SWEEP_LOCK = threading.Lock()
 _orphan_sweep_clock = time.monotonic
 
@@ -7779,16 +7783,28 @@ def _dispatch_once_locked(
                 continue
             _kept_reviews.append(_rrow)
         review_rows = _kept_reviews
+    # A card a per-card gate deferred is not published (t_f3587344): a published card that cannot start held every
+    # later start of every other workload on its host until door_hold_max_s (ci-box 2026-12-10, t_6ded0980). The
+    # gates run below, so this publish leaves out the cards deferred when last gated, and the publish after both
+    # loops withdraws a card deferred for the first time this tick. Starts keep publishing first (fault order).
+    _door_waiting = None
+    _door_gated: set = set()    # rows that reached the per-card gates this tick (both loops)
+    _door_passed: set = set()   # rows that passed every per-card gate this tick
+    _door_key = conn.execute("PRAGMA database_list").fetchone()[2]
     if not dry_run and not _admit and _door.enabled():
         try:
-            _waiting = _priority.waiting_by_host(
+            _door_waiting = _priority.waiting_by_host(
                 [*ready_rows, *review_rows], spillover, routes=row_route, local_host="local", board=board,
                 default_assignee=default_assignee, conn=conn, caps=_caps,
                 cap_only=_caps_out.get("only"), worktree_ports=_worktree_ports,
                 local_budget=local_budget, browser_joins=result.browser_joins,
                 continuity=_carry_rows)
-            _priority.publish_waiting(conn, _waiting, verdicts=_priority.verdicts_for_plan(spillover))
+            _held = _DOOR_DEFERRED.get(_door_key, set())
+            _priority.publish_waiting(conn, {h: [c for c in cards if c["id"] not in _held]
+                                             for h, cards in _door_waiting.items()},
+                                      verdicts=_priority.verdicts_for_plan(spillover))
         except Exception as exc:
+            _door_waiting = None
             _kb._log.warning("kanban door publication failed (starts remain fail-closed): %s", exc)
     # Review-lane fairness (OOF-30 review finding): the ready loop runs
     # first and used to consume the ENTIRE shared budget, so a sustained
@@ -8521,6 +8537,7 @@ def _dispatch_once_locked(
             result.placement_waits[row["id"]] = wait
             continue
         _wait_reached.append(row["id"])
+        _door_gated.add(row["id"])
         if row["id"] in result.placement_affinity:
             _affinity_reached.add(row["id"])
         row_assignee = row["assignee"]
@@ -8685,6 +8702,7 @@ def _dispatch_once_locked(
                 _drop_refused_carry(conn, row, spillover, board,
                                     next((r for t, r in result.workspace_refused if t == row["id"]), "refused"))
             continue
+        _door_passed.add(row["id"])
         if admit_floor is not None:
             # kanban admit's measured-danger floor, under this lock, after every
             # per-card gate and before take/claim (Prism 84845601b3b9). A probe
@@ -9379,6 +9397,7 @@ def _dispatch_once_locked(
                     continue
         if _review_origin_host is None and local_budget is not None and local_spawned >= local_budget:
             break
+        _door_gated.add(row["id"])
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
@@ -9421,6 +9440,7 @@ def _dispatch_once_locked(
             continue
         if _kb._workspace_admission_refused(conn, row["id"], result, board=board, dry_run=dry_run):
             continue
+        _door_passed.add(row["id"])
         if _review_origin_host is None:
             # t_062a5948 (Prism 827ad8491946): a review run starts locally; Studio default-deny holds it too.
             _deny_wait = _studio_deny_unrouted(conn, row, _deny_ctx, "review", default_assignee)
@@ -9662,6 +9682,26 @@ def _dispatch_once_locked(
                     result.auto_blocked.append(claimed.id)
     _lw.mark("review_decide")
     _lw.hold()
+    if not dry_run and not _admit:
+        # A card keeps its last gate verdict until a loop reaches it again. The pool admit and the host belts after
+        # the card gates never withdraw: a refused /admit keeps its door place against later units of other
+        # workloads. Re-published only when this tick changed a still-waiting card's verdict.
+        _prev = _DOOR_DEFERRED.get(_door_key, set())
+        _rows = {r["id"] for r in [*ready_rows, *review_rows]}
+        _held = ((_prev - _door_gated) | (_door_gated - _door_passed)) & _rows
+        _DOOR_DEFERRED[_door_key] = _held
+        if _door_waiting is not None and (_held ^ _prev) & _rows:
+            try:
+                _ids = sorted({c["id"] for cards in _door_waiting.values() for c in cards})
+                # A card that started (or left the lane) this tick is not waiting: its unit id has moved on.
+                _still = {r[0] for r in conn.execute(
+                    f"SELECT id FROM tasks WHERE id IN ({','.join('?' * len(_ids))}) AND claim_lock IS NULL "
+                    "AND status IN ('ready', 'review')", _ids)} if _ids else set()
+                _priority.publish_waiting(conn, {h: [c for c in cards if c["id"] in _still and c["id"] not in _held]
+                                                 for h, cards in _door_waiting.items()},
+                                          verdicts=_priority.verdicts_for_plan(spillover))
+            except Exception as exc:
+                _kb._log.warning("kanban door publication failed (starts remain fail-closed): %s", exc)
     if not dry_run:
         # t_062a5948 (Prism 03ee93f37df3 / 8ba6f0531198): after BOTH lanes have collected their waits. A review-lane
         # hold gets its own placement_wait row (the ready-lane writer ran before the review loop), then one
