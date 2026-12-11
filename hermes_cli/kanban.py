@@ -4864,16 +4864,20 @@ def rehome_apply(conn, task_id: str, sid: str, row: Optional[dict], target) -> b
     except (TypeError, ValueError):
         origin = {}
     origin = origin if isinstance(origin, dict) else {}
-    # Carry the wake across the move (t_0060c051): the rows this subscribe
-    # replaces (same platform, another chat) are dropped, so a card whose waker
-    # is among them would otherwise come back notify-only. None keeps a notify
-    # card notify and leaves an existing row in the new chat untouched. The
-    # platform compares exactly, as card_waker's exclude does: a waker stored
-    # under another spelling takes the old call (None).
-    waker = kbn.card_waker(conn, task_id, exclude=(
-        target.platform, target.chat_id, target.thread_id or ""))
+    # Carry the wake across the move (t_0060c051), ONLY into a fresh row: the
+    # rows this subscribe replaces (same platform, another chat) are dropped,
+    # so a card whose waker is among them would otherwise come back
+    # notify-only. When the card already has a row in the destination chat,
+    # pass None (main's behaviour): promoting that row in place would keep its
+    # own participant and wake the wrong session. Platforms compare
+    # case-insensitively, as admission does.
+    dest = (target.platform.lower(), target.chat_id, target.thread_id or "")
+    fresh = not any(
+        (str(s["platform"]).lower(), s["chat_id"], s["thread_id"] or "") == dest
+        for s in kbn.list_notify_subs(conn, task_id))
+    waker = kbn.card_waker(conn, task_id) if fresh else None
     carried = (waker["delivery_mode"] if waker is not None
-               and waker["platform"] == target.platform else None)
+               and str(waker["platform"]).lower() == dest[0] else None)
     kbn.add_notify_sub(
         conn, task_id=task_id,
         platform=target.platform, chat_id=target.chat_id,

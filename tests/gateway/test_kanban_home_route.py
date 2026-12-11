@@ -423,18 +423,52 @@ def test_rehome_keeps_notify_as_notify(tmp_path, monkeypatch):
         [("discord", KANBAN_CC, "notify")], [("discord", APOLLO, "notify")]]
 
 
-def test_rehome_moves_the_wake_onto_a_notify_row_already_in_the_new_chat(tmp_path, monkeypatch):
-    # Old chat holds notify+wake, the new chat already has a notify row: after
-    # the move the new chat's row is the waker, one wake row on the card.
+def test_rehome_leaves_a_notify_row_already_in_the_new_chat_as_notify(tmp_path, monkeypatch):
+    # Old chat holds notify+wake, the new chat already has a notify row: the
+    # wake is carried only into a fresh row, so that row stays notify (named
+    # limit: the card comes back notify-only, as on main).
     assert _rehome_modes(tmp_path, monkeypatch, "notify+wake",
                          extra=[("discord", KANBAN_CC, "notify")], moves=(S_CC,)) == [
-        [("discord", KANBAN_CC, "notify+wake")]]
+        [("discord", KANBAN_CC, "notify")]]
+
+
+def test_rehome_carries_a_differently_cased_waker_from_another_chat(tmp_path, monkeypatch):
+    # A legacy 'Discord' waker in #apollo: admission drops it (LOWER), and the
+    # carry compares the same way, so the fresh 'discord' row is the waker.
+    assert _rehome_modes(tmp_path, monkeypatch, "notify+wake", start_platform="Discord",
+                         moves=(S_CC,)) == [[("discord", KANBAN_CC, "notify+wake")]]
+
+
+def test_rehome_does_not_promote_another_participants_row(tmp_path, monkeypatch):
+    from hermes_cli import kanban as kc
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "other.db"))
+
+    def home_chat(conn, task_id, profile=None):
+        sid = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
+        o = json.loads(SESSIONS[sid]["origin_json"])
+        return o["platform"], o["chat_id"]
+
+    monkeypatch.setattr(kbn, "card_home_chat", home_chat)
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="moved", assignee="w", session_id=S_APOLLO)
+        kbn.add_notify_sub(conn, task_id=tid, platform="discord", chat_id=APOLLO,
+                           chat_type="group", delivery_mode="notify+wake")
+        kbn.add_notify_sub(conn, task_id=tid, platform="discord", chat_id=KANBAN_CC,
+                           chat_type="group", user_id="someone_else",
+                           delivery_mode="notify", also=True)
+    assert kc._cmd_rehome(argparse.Namespace(task_id=tid, session=S_CC)) == 0
+    with kb.connect_closing() as conn:
+        rows = [(s["chat_id"], s["user_id"], s["delivery_mode"])
+                for s in kbn.list_notify_subs(conn, tid)]
+    assert rows == [(KANBAN_CC, "someone_else", "notify")]
 
 
 def test_rehome_with_a_differently_cased_waker_in_the_same_chat_succeeds(tmp_path, monkeypatch):
-    # A legacy 'Discord' waker on the target chat: card_waker's exact exclude
-    # does not skip it, so the carry must not pass its mode either (the old
-    # call); the rehome succeeds and the card keeps exactly one wake row.
+    # A legacy 'Discord' waker on the target chat: the destination is not a
+    # fresh row, so the carry passes None (the old call); the rehome succeeds
+    # and the card keeps exactly one wake row.
     rows = _rehome_modes(tmp_path, monkeypatch, "notify+wake", start_platform="Discord",
                          moves=(S_APOLLO,))[0]
     assert sum(m in kbn.NOTIFY_WAKE_MODES for _, _, m in rows) == 1
