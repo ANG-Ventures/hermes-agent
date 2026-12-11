@@ -119,11 +119,17 @@ def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str) -> st
     )
 
 
-def capped_notice(job_name: str, job_id: str, partial_response: str) -> str:
-    """A run that ended on its turn cap: say so, then the partial response it produced."""
+def capped_notice(job_name: str, job_id: str, partial_response: str, output_file=None) -> str:
+    """A run that ended on its turn cap: say so, then the partial response it produced.
+
+    Points at the saved output file (the full transcript of the run), and at run history only
+    as the fallback when no file was saved."""
+    where = (f"the full output is saved at `{output_file}`" if output_file
+             else f"run history: `hermes cron runs {job_id}`")
     head = (
         f"⚠️ Cron '{job_name}' stopped at its turn limit before finishing (recorded as capped). "
-        f"Partial result below; the full run is in `hermes cron runs {job_id}`."
+        + ("Partial result below; " if (partial_response or "").strip() else "")
+        + f"{where}."
     )
     body = (partial_response or "").strip()
     return f"{head}\n\n{body}" if body else head

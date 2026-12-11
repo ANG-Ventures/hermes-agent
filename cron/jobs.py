@@ -5220,7 +5220,10 @@ def _record_run_outcome(
     # Consecutive failures carrying the same error (failure_key: the FINDINGS when printed, t_c7381202) — read (before this write) by
     # the scheduler's repeated-error page gate, which pages a stuck no_agent job once instead
     # of per tick (t_04822736). Any success or changed error resets.
-    if success or not error or deferred or capped:
+    if capped:
+        # A cap is neither a new error nor a recovery: the repeat-error streak stays as it was.
+        pass
+    elif success or not error or deferred:
         job["error_repeat_streak"] = 0
     elif job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
         job["error_repeat_streak"] = int(job.get("error_repeat_streak") or 0) + 1

@@ -4381,7 +4381,9 @@ def _compose_run_delivery(
     elif capped:
         # Turn cap, not a fault: no incident; the partial response rides the failure route.
         from cron.scheduler_failure_copy import capped_notice
-        deliver_content = capped_notice(job.get("name") or job["id"], job["id"], final_response)
+        # A silent partial reply is a control token, never report content: the notice head only.
+        _partial = "" if _is_cron_silence_response(final_response) else final_response
+        deliver_content = capped_notice(job.get("name") or job["id"], job["id"], _partial, output_file)
     elif _is_restart_killed(job["id"]):
         # Fork (#1429, t_e0aa9875): killed by the gateway shutdown drain (-15/-9 while draining) —
         # not a job failure. The run is still recorded and run_one_job re-queues one fire after
@@ -4585,18 +4587,24 @@ def _save_compose_deliver(
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
             d.delivery_attempted = True
-            d.delivery_error = _deliver_result(
-                # Fork: opt-in findings reroute (`cron.findings_deliver_map`, #1502) on failure;
-                # `success=` makes a FAILED run wear the failure header (t_6bedca00).
-                job if d.success else _findings_deliver_job(job, d.error),
-                deliver_content,
-                success=d.success,
-                adapters=adapters,
-                loop=loop,
-                # Failure summaries (and drift/blocked-config alerts composed into deliver_content
-                # on the failure path) honor the job's failure_deliver override (NS-788).
-                for_failure=not d.success,
-            )
+            _delivery_job = job if d.success else _findings_deliver_job(job, d.error)
+            if d.capped:
+                _delivery_job["_capped_report"] = True
+            try:
+                d.delivery_error = _deliver_result(
+                    # Fork: opt-in findings reroute (`cron.findings_deliver_map`, #1502) on failure;
+                    # `success=` makes a FAILED run wear the failure header (t_6bedca00).
+                    _delivery_job,
+                    deliver_content,
+                    success=d.success,
+                    adapters=adapters,
+                    loop=loop,
+                    # Failure summaries (and drift/blocked-config alerts composed into deliver_content
+                    # on the failure path) honor the job's failure_deliver override (NS-788).
+                    for_failure=not d.success,
+                )
+            finally:
+                _delivery_job.pop("_capped_report", None)
     except Exception as de:
         if isinstance(de, _FireClaimLostDuringSideEffect):
             raise
