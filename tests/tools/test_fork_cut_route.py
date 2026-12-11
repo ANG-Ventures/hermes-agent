@@ -114,6 +114,19 @@ def test_a_switch_at_the_turn_boundary_is_not_refused():
     assert fork.fork_eligible(q, _rt(q), {}, now=_NOW) == (True, "")
 
 
+def test_a_failed_first_attempt_then_a_served_fallback_forks():
+    """Prism b28b9c2b2b4a: t2's first fable request fails 503 (no usage, as _record_failed_api_call
+    records it); opus serves that same first round with a cache write, so the fork reads warm on opus."""
+    p = _parent()
+    _call(p, "t1", _FABLE, "sub-vps-12")
+    p._current_turn_id = "t2"
+    observe_call(p, ts=1_000_000.0, provider="claude-alr", seat="sub-vps-12", model=_FABLE, usage=None)
+    p.model, p.last_served_by = _OPUS, "sub-vps-25"
+    observe_call(p, ts=1_000_000.0, provider="claude-alr", seat="sub-vps-25", model=_OPUS,
+                 usage=CanonicalUsage(input_tokens=10, cache_write_tokens=1000))
+    assert fork.fork_eligible(p, _rt(p), {}, now=_NOW) == (True, "")
+
+
 def test_lane_fallback_inside_the_turn_is_refused():
     p = _parent()
     _call(p, "t1", _FABLE, "sub-vps-12")

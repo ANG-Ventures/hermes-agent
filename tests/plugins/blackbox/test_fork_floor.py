@@ -52,8 +52,8 @@ def test_the_delegate_path_never_hands_the_recorder_requested_fork_without_a_for
     caplog.set_level(logging.WARNING)
     parent = _warm_parent()
     # The parent's own delegate_task runs inside its turn: the prefix ends at its last FINISHED turn's call.
-    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-vps-16",
-                                           "model": "m", "cached": 15_000}
+    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": parent.provider, "seat": "sub-vps-16",
+                                           "model": parent.model, "cached": 15_000}   # the parent's route (t_61eb98ce)
     parent._blackbox_last_call = {**parent._blackbox_last_finished_call, "cached": 40_000}
     pairs = []
     for mode in ("fork", None):
@@ -240,8 +240,8 @@ def test_the_overlay_cuts_at_the_finished_turn_when_the_parent_delegates_mid_tur
     parent = _warm_parent()
     if shape == "pr841":
         monkeypatch.setattr(fork, "_parent_history", _parent_history_841)
-    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": "claude-apr", "seat": "sub-a",
-                                           "model": "m", "cached": 12_000}
+    parent._blackbox_last_finished_call = {"ts": time.time() - 30, "provider": parent.provider, "seat": "sub-a",
+                                           "model": parent.model, "cached": 12_000}   # the parent's route (t_61eb98ce)
     parent._blackbox_last_call = {**parent._blackbox_last_finished_call, "seat": "sub-z", "cached": 99_000}
     hist = getattr(parent, "_session_messages", None)
     hist = parent.conversation_history if hist is None else hist
