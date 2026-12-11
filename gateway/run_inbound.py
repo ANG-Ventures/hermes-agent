@@ -667,12 +667,14 @@ class GatewayInboundMixin:
         adapter = self._delivery_adapter_for(source)
         if adapter:
             _head = adapter._pending_messages.get(_quick_key)
-            if getattr(_head, "_leftover_steer", False) is True:
+            from gateway.queue_mgmt import is_command_item
+            _command_head = is_command_item(_head)   # never a merge target (t_77ff55e8)
+            if getattr(_head, "_leftover_steer", False) is True or _command_head:
                 # A person's unread steer at the head: the merge would REPLACE it when it cannot merge
                 # (a photo whose download failed), where main's slot holds the next item. Queue behind
                 # it instead, which refuses a leftover head as a merge target (read 3 P2-1).
                 _depth, _cap = self._queue_budget(_quick_key, adapter, event)
-                if _depth < _cap or getattr(event, "internal", False):
+                if _depth < _cap or getattr(event, "internal", False) or _command_head:
                     self._queue_or_replace_pending_event(_quick_key, event)
                     return
                 # At the queue cap a new slot is refused, where main merges into or replaces its head
@@ -1579,10 +1581,35 @@ class GatewayInboundMixin:
             logger.debug("FIFO orphan rescue pre-claim failed for %s", _quick_key, exc_info=True)
             return event, source, is_internal
 
+    async def _hm_released_command(self, event: MessageEvent) -> Optional[str]:
+        """A released command item (t_77ff55e8) runs through this handler as if typed at idle. When it
+        starts no turn (handled, refused, emergency stop, hook deny, exception), nothing promotes the
+        item behind it: promote the overflow head into the empty slot, once, for base.py to dispatch."""
+        from gateway import queue_mgmt
+        event._queue_released = False   # this item is taken once
+        key = self._session_key_for_source(event.source)
+        generation = getattr(self._session_state(key).persistent, "run_generation", None)
+        try:
+            return await self._handle_message(event)
+        finally:
+            with suppress(Exception):
+                adapter = self._delivery_adapter_for(event.source)
+                slot = getattr(adapter, "_pending_messages", None)
+                if (isinstance(slot, dict) and slot.get(key) is None
+                        and getattr(self._session_state(key).persistent, "run_generation", None) == generation):
+                    head = self._select_and_dequeue(key, adapter)
+                    if head is not None:
+                        head._queue_released = True
+                        slot[key] = head
+                        queue_mgmt.log_items(self, "promote_after_command", key, [head])
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
         interrupt → get/create session → build context → run agent → return response."""
         from gateway.run import _AGENT_PENDING_SENTINEL
+        from gateway import queue_mgmt
+        if getattr(event, "_queue_released", False) is True and queue_mgmt.is_command_item(event):
+            return await self._hm_released_command(event)
         _admitted = await self._hm_admit_event(event)
         if _admitted is None:
             return None

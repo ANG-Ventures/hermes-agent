@@ -56,6 +56,38 @@ def is_person_item(runner: Any, event: Any) -> bool:
     return not is_system_event(runner, event) or bool(getattr(event, "_absorbed_person_input", False))
 
 
+def is_command_item(event: Any) -> bool:
+    """THE one predicate for "this queue item is a command item" (t_77ff55e8): a person's item whose
+    text resolves to a gateway slash command. At release it goes to ``_handle_message`` through the
+    adapter slot, never into a turn as text; nothing merges into it and it merges into nothing."""
+    if event is None or getattr(event, "internal", False):
+        return False
+    try:
+        name = event.get_command()
+        from hermes_cli.commands import resolve_command
+        return bool(name) and resolve_command(name) is not None
+    except Exception:
+        return False
+
+
+QUEUED_COMMANDS = frozenset({"model", "reasoning", "fast", "boomerang"})
+
+
+def queueable_command(text: str) -> bool:
+    """/model, /reasoning, /fast (with arguments, not ``/fast status``) and /boomerang <task>: typed
+    mid-turn, or as ``/queue <command>`` mid-turn, these become a command item (owner, t_77ff55e8)."""
+    parts = (text or "").strip().split(None, 1)
+    if len(parts) < 2 or not parts[0].startswith("/") or not parts[1].strip():
+        return False
+    try:
+        from hermes_cli.commands import resolve_command
+        cmd = resolve_command(parts[0][1:].lower().split("@", 1)[0])
+    except Exception:
+        return False
+    name = getattr(cmd, "name", None)
+    return name in QUEUED_COMMANDS and not (name == "fast" and parts[1].strip().lower() == "status")
+
+
 def select_person_first(runner: Any, key: str, adapter: Any) -> bool:
     """Move the FIRST person item, by position, to the front of the active queue; every other item
     keeps its position. This is a selection, not a sort: among a person's items position decides
@@ -635,9 +667,15 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     # the merged copy is prepared (merge_user_events).
     absorbed = [e for e in users if is_system_event(runner, e)]
     plain = [e for e in users if not is_system_event(runner, e)]
-    merged = release_mode(runner) == "merged" and len(plain) > 1
+    runs: List[List[Any]] = []   # contiguous plain runs; a command item is a run of its own (t_77ff55e8)
+    for e in plain:
+        if is_command_item(e) or not runs or is_command_item(runs[-1][0]):
+            runs.append([e])
+        else:
+            runs[-1].append(e)
+    merged = release_mode(runner) == "merged" and any(len(r) > 1 for r in runs)
     people = list(users)
-    users = absorbed + ([merge_user_events(plain)] if merged else plain)
+    users = absorbed + ([r[0] if len(r) == 1 else merge_user_events(r) for r in runs] if merged else plain)
     marked = [e for e in users if not is_system_event(runner, e)]
     for e in marked:
         try:
@@ -658,9 +696,10 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
     log_items(runner, "release", key, people + system)
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
-        for e in plain[1:]:
-            inbox_log.log_disposition("merged-into-head", key, e, path="held_release_merged",
-                                      into=getattr(plain[0], "message_id", None))
+        for run in runs:
+            for e in run[1:]:
+                inbox_log.log_disposition("merged-into-head", key, e, path="held_release_merged",
+                                          into=getattr(run[0], "message_id", None))
     return released
 
 
