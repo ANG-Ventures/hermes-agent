@@ -30,7 +30,8 @@ def _provider(monkeypatch, tmp_path, **cfg):
     monkeypatch.setenv("MEM0_USER_ID", "ace")
     monkeypatch.setenv("MEM0_AGENT_ID", "apollo")
     monkeypatch.delenv("MEM0_API_KEY", raising=False)
-    (tmp_path / "mem0.json").write_text(json.dumps({"rerank": "off", **cfg}))
+    # The current-turn path ships off (absent key = previous-message lookup), so these tests opt in.
+    (tmp_path / "mem0.json").write_text(json.dumps({"rerank": "off", "prefetch_on_current_turn": True, **cfg}))
     p = Mem0MemoryProvider()
     p.initialize("test-session")
     monkeypatch.setattr(p, "_drop_forgotten", lambda x: x)
@@ -360,6 +361,29 @@ def test_kill_switch_restores_the_previous_message_lookup(monkeypatch, tmp_path)
     p.queue_prefetch("where is the backup schedule for the nas")  # end of the previous turn
     out = p.prefetch("what did we decide about the deploy pipeline")
     # Today's behaviour: the block answers the PREVIOUS message.
+    assert out == "## Mem0 Memory\n- row for <where is the backup schedule for the nas>"
+    assert [k["query"] for k in c.calls] == ["where is the backup schedule for the nas"]
+
+
+def test_current_turn_lookup_ships_off_when_the_key_is_absent(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MEM0_HOST", "http://mem0.test")
+    monkeypatch.setenv("MEM0_ADMIN_API_KEY", "admin-key")
+    monkeypatch.setenv("MEM0_USER_ID", "ace")
+    monkeypatch.setenv("MEM0_AGENT_ID", "apollo")
+    monkeypatch.delenv("MEM0_API_KEY", raising=False)
+    (tmp_path / "mem0.json").write_text(json.dumps({"rerank": "off"}))  # no prefetch_on_current_turn
+    p = Mem0MemoryProvider()
+    p.initialize("test-session")
+    monkeypatch.setattr(p, "_drop_forgotten", lambda x: x)
+    monkeypatch.setattr(p, "_read_filters", lambda: {})
+    c = _Client()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    assert p._prefetch_current_turn is False
+    assert p.on_turn_start(1, "what did we decide about the deploy pipeline") is None
+    assert c.calls == []  # no turn-start search, no handle
+    p.queue_prefetch("where is the backup schedule for the nas")
+    out = p.prefetch("what did we decide about the deploy pipeline")
     assert out == "## Mem0 Memory\n- row for <where is the backup schedule for the nas>"
     assert [k["query"] for k in c.calls] == ["where is the backup schedule for the nas"]
 

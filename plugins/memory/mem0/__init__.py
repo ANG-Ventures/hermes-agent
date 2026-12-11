@@ -1546,8 +1546,9 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_join_timeout_s = float(self._config.get("prefetch_join_timeout_s", 10.0) or 10.0)
         except (TypeError, ValueError):
             self._prefetch_join_timeout_s = 10.0
-        # t_0b8b363a: search THIS turn's message (default) or, false, the old previous-message lookup.
-        self._prefetch_current_turn = self._truthy(self._config.get("prefetch_on_current_turn", True))
+        # t_6149c231: true searches THIS turn's message; absent or false (the default, so a deploy
+        # changes nothing until the operator switches a profile on) keeps the previous-message lookup.
+        self._prefetch_current_turn = self._truthy(self._config.get("prefetch_on_current_turn", False))
         try:
             _wait = float(self._config.get("prefetch_wait_s", _PREFETCH_WAIT_DEFAULT_S))
             self._prefetch_wait_s = _wait if math.isfinite(_wait) and _wait > 0 else _PREFETCH_WAIT_DEFAULT_S

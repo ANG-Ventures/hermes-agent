@@ -214,7 +214,9 @@ re-opens it for another 2 minutes. Only a success closes it.
 
 ### Which message the automatic lookup answers
 
-The mem0 block on a turn comes from a search on that turn's own message. The search starts when
+Off by default: with `prefetch_on_current_turn` absent or false the block answers the previous
+message (the old lookup). With `prefetch_on_current_turn: true` in a profile's mem0.json, the mem0
+block on a turn comes from a search on that turn's own message. The search starts when
 the turn starts (`on_turn_start`) and the turn waits for it, with Gate B, at most
 `prefetch_wait_s` seconds (default 1.5) counted from the search start. If it is not done by then
 (and not done when the turn asks for it): no mem0 block this turn and one
@@ -230,7 +232,7 @@ started whatever the store does (its sockets are shut down then). Only the turn 
 the circuit breaker: a search nobody waited for changes nothing. The gbrain document block is
 searched after the turn from that turn's message, kept for that (non-empty) session id only, never
 waited on, and labelled as matching an earlier message. A query over 4,000 characters is sent as
-its first and last 2,000. `prefetch_on_current_turn: false` restores the previous-message lookup;
+its first and last 2,000. Removing the key or setting it false restores the previous-message lookup;
 both keys are read when the provider is built, so a change needs a gateway restart.
 
 ### Validate every mem0.json

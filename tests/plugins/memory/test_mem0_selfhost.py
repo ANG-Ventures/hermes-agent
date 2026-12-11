@@ -611,6 +611,7 @@ def test_keyword_search_config_is_resolved_and_forwarded_from_both_call_sites(mo
         "host": "http://mem0.test", "admin_api_key": "k",
         "user_id": "ace", "agent_id": "apollo",
         "keyword_search": True,
+        "prefetch_on_current_turn": True,  # the prefetch call-site below is the current-turn path
     }))
 
     provider = mod.Mem0MemoryProvider()

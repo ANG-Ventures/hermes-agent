@@ -272,6 +272,7 @@ def test_gate_b_drain_all_clears_prefetch_result(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "_read_filters", lambda: {})
     monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15, hard=False: [_Q, ortho])
     # Drive one real turn: the search starts at turn start, prefetch() waits for it.
+    p._prefetch_current_turn = True  # the current-turn path (prefetch_on_current_turn: true)
     h = p.on_turn_start(1, "what temperature is the guest room", session_id="s")
     out = p.prefetch("what temperature is the guest room", session_id="s", turn_handle=h)
     # Nothing stale is injected (drain-all → inject nothing).
@@ -304,6 +305,7 @@ def test_floor_outcome_not_no_results_when_search_returned_candidates(
     monkeypatch.setattr(p, "_unwrap_results", lambda x: x.get("results", x))
     monkeypatch.setattr(p, "_read_filters", lambda: {})
     caplog.set_level(logging.INFO)
+    p._prefetch_current_turn = True  # the current-turn path (prefetch_on_current_turn: true)
     h = p.on_turn_start(1, "what temperature is the guest room", session_id="s")
     p.prefetch("what temperature is the guest room", session_id="s", turn_handle=h)
     line = next((r.getMessage() for r in caplog.records
@@ -327,6 +329,7 @@ def test_floor_outcome_is_no_results_when_search_truly_empty(monkeypatch, tmp_pa
     monkeypatch.setattr(p, "_unwrap_results", lambda x: x.get("results", x))
     monkeypatch.setattr(p, "_read_filters", lambda: {})
     caplog.set_level(logging.INFO)
+    p._prefetch_current_turn = True  # the current-turn path (prefetch_on_current_turn: true)
     h = p.on_turn_start(1, "what temperature is the guest room", session_id="s")
     p.prefetch("what temperature is the guest room", session_id="s", turn_handle=h)
     line = next((r.getMessage() for r in caplog.records
