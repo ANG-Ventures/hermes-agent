@@ -119,6 +119,16 @@ def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str) -> st
     )
 
 
+def capped_notice(job_name: str, job_id: str, partial_response: str) -> str:
+    """A run that ended on its turn cap: say so, then the partial response it produced."""
+    head = (
+        f"⚠️ Cron '{job_name}' stopped at its turn limit before finishing (recorded as capped). "
+        f"Partial result below; the full run is in `hermes cron runs {job_id}`."
+    )
+    body = (partial_response or "").strip()
+    return f"{head}\n\n{body}" if body else head
+
+
 def script_timeout_notice(job_name: str, job_id: str) -> str:
     return (
         f"⚠️ Cron '{job_name}' failed: its script timed out. No model was invoked. "

@@ -1968,6 +1968,8 @@ class TestRunJobSessionPersistence:
         assert final_response == "final fallback report"
         assert "final fallback report" in output
         assert "(FAILED)" not in output
+        # run_one_job reads this flag to record the run as capped and route it as a failure.
+        assert job["_capped"] == "max_iterations_reached(60/60)"
 
     def test_run_job_disabled_toolsets_layer_user_config_on_baseline(self, tmp_path):
         """agent.disabled_toolsets must be honoured in cron — issue #25752.

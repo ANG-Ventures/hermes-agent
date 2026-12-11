@@ -1,0 +1,50 @@
+"""A cron run that ends on its turn cap is recorded as capped and delivered via the failure route.
+
+It used to be delivered as a normal success (last_status "ok") with only a log warning.
+"""
+import cron.scheduler as s
+from cron.jobs import _record_run_outcome
+
+
+def _patch(monkeypatch, *, capped_reason="max_iterations_reached(300/300)", final="partial report"):
+    seen = {"deliver": [], "mark": []}
+
+    def fake_run_job(job, *, defer_agent_teardown=None, **kw):
+        if capped_reason:
+            job["_capped"] = capped_reason  # what run_job sets for a max-iteration handoff
+        return (True, "out", final, None)
+
+    monkeypatch.setattr(s, "run_job", fake_run_job)
+    monkeypatch.setattr(s, "save_job_output", lambda jid, out: f"/tmp/{jid}.txt")
+    monkeypatch.setattr(s, "_deliver_result",
+                        lambda job, content, success=True, **kw: seen["deliver"].append((content, success)))
+    monkeypatch.setattr(s, "mark_job_run",
+                        lambda jid, ok, err=None, **kw: seen["mark"].append((ok, err, kw.get("status"))) or True)
+    return seen
+
+
+def test_capped_run_is_marked_capped_and_delivered_as_failure(monkeypatch):
+    seen = _patch(monkeypatch)
+    s.run_one_job({"id": "capjob", "name": "nightly", "deliver": "telegram"})
+
+    [(ok, err, status)] = seen["mark"]
+    assert ok is False and status == "capped"
+    assert "turn limit" in err and "max_iterations_reached(300/300)" in err
+    [(content, success)] = seen["deliver"]
+    assert success is False  # failure route / failure header
+    assert "partial report" in content and "capped" in content
+
+
+def test_uncapped_run_still_succeeds(monkeypatch):
+    seen = _patch(monkeypatch, capped_reason=None)
+    s.run_one_job({"id": "okjob", "name": "nightly", "deliver": "telegram"})
+    assert seen["mark"] == [(True, None, None)]
+    assert seen["deliver"] == [("partial report", True)]
+
+
+def test_capped_status_does_not_count_as_a_failure_streak():
+    job = {"failure_streak": 2, "last_status": "error", "last_error": "x"}
+    _record_run_outcome(job, False, "capped: the run ended on its turn limit", None, "capped", "2026-12-11T00:00:00")
+    assert job["last_status"] == "capped"
+    assert job["failure_streak"] == 2
+    assert job["last_error"].startswith("capped")

@@ -3238,9 +3238,9 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
         raise RuntimeError(result.get("error") or final_response_text or "agent reported failure")
     if max_iteration_summary:
         logger.warning(
-            "Job '%s' reached the iteration limit but produced a final fallback response; "
-            "delivering the response instead of failing the cron run",
-            job_name)
+            "Job '%s' reached the iteration limit (%s); recording the run as capped and delivering "
+            "its partial response through the failure route",
+            job_name, turn_exit_reason)
 
     final_response = result.get("final_response", "") or ""
     # Repair model-mangled computer_use media paths before delivery (fail-open, as in gateway).
@@ -3785,6 +3785,9 @@ def run_job(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        if is_max_iteration_handoff(result):
+            # Ended on the turn cap: run_one_job records it as capped (not ok) and routes it as a failure.
+            job["_capped"] = str(result.get("turn_exit_reason") or "max_iterations_reached")
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
@@ -4355,7 +4358,7 @@ def _classify_delivery_outcome(
 
 def _compose_run_delivery(
     job: dict, *, success: bool, error, final_response: str, output_file,
-    agent_declared: bool = False,
+    agent_declared: bool = False, capped: bool = False,
 ) -> tuple[str, bool, bool, bool, Optional[str]]:
     """Text to deliver for a finished run. Returns ``(deliver_content, blocked_config,
     silent_alert, incident_acked, failure_incident_id)``; ``silent_alert``: an alert-once marker
@@ -4375,6 +4378,10 @@ def _compose_run_delivery(
     elif success:
         deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
+    elif capped:
+        # Turn cap, not a fault: no incident; the partial response rides the failure route.
+        from cron.scheduler_failure_copy import capped_notice
+        deliver_content = capped_notice(job.get("name") or job["id"], job["id"], final_response)
     elif _is_restart_killed(job["id"]):
         # Fork (#1429, t_e0aa9875): killed by the gateway shutdown drain (-15/-9 while draining) —
         # not a job failure. The run is still recorded and run_one_job re-queues one fire after
@@ -4493,6 +4500,9 @@ class _RunDelivery:
     # True when ``error`` is the agent's own ``[CRON_FAILURE]`` evidence rather than a runtime
     # error string, so composition must not run it through the provider-error heuristics.
     agent_declared: bool = False
+    # The run ended on its turn cap: recorded as last_status "capped", partial response delivered
+    # through the failure route.
+    capped: bool = False
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
@@ -4528,7 +4538,7 @@ def _save_compose_deliver(
         deliver_content, d.blocked_config, _silent_alert, d.incident_acked, d.failure_incident_id,
     ) = _compose_run_delivery(
         job, success=d.success, error=d.error, final_response=final_response,
-        output_file=output_file, agent_declared=d.agent_declared)
+        output_file=output_file, agent_declared=d.agent_declared, capped=d.capped)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
     if d.should_deliver and not d.success and job.get("_model_unreachable"):
@@ -4553,7 +4563,7 @@ def _save_compose_deliver(
     # immediate per-run page (the run is still recorded; the consecutive-sample monitor owns loud).
     # An agent-declared failure ([CRON_FAILURE]) is the agent's own evidence, not a provider blip —
     # "the export subagent timed out" must reach the operator verbatim (tests/cron/test_run_one_job.py).
-    if (d.should_deliver and not d.success and not d.agent_declared
+    if (d.should_deliver and not d.success and not d.agent_declared and not d.capped
             and _should_suppress_transient_failure_page(job, d.error)):
         logger.info(
             "Job '%s': transient failure (%s) — suppressing immediate page (recurring job re-fires next tick)",
@@ -4642,6 +4652,8 @@ def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_
         mark_kwargs["expected_fire_owner"] = fire_owner
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
+    if d.capped:
+        mark_kwargs["status"] = "capped"
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = self_removal_delivery_allowed(job["id"]) or mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)
@@ -4882,10 +4894,14 @@ def _run_one_job_body(
             marker_error = _cron_failure_marker_error(final_response)
             if marker_error is not None:
                 success, error, agent_declared = False, marker_error, True
+        capped_reason = job.pop("_capped", None)
+        capped = bool(success and capped_reason)
+        if capped:
+            success, error = False, f"capped: the run ended on its turn limit ({capped_reason})"
 
         # Agent is still live through delivery; wrap ALL of save/compose/deliver in try/finally so a
         # raise anywhere still tears the deferred agent down.
-        d = _RunDelivery(job=job, success=success, error=error, agent_declared=agent_declared)
+        d = _RunDelivery(job=job, success=success, error=error, agent_declared=agent_declared, capped=capped)
         try:
             _save_compose_deliver(
                 d, fence, final_response, output, adapters=adapters, loop=loop, verbose=verbose,
