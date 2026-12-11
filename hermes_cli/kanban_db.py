@@ -6052,7 +6052,14 @@ FACTORY_EXEMPT_TITLE_PREFIXES = ("main-red:", "main-tip red:")
 # ``Operator:``. A ``kind:`` mention mid-line in prose does not count.
 # A title that starts with ``FAC-<n>`` is about a Linear issue or factory PR that already exists (factory/pr-cards
 # cards, fix rounds, an issue moved to kanban): there is nothing to file (t_f199b25b).
-_FACTORY_NONCODE_KIND_RE = re.compile(r"^kind:[ \t]*(?:review|measure|operator)[ \t\r]*$", re.IGNORECASE | re.MULTILINE)
+# t_c3885243: the creator also declares the shapes the factory cannot take (one repo, a change a test can check, no
+# host step): ``host`` (a live host step or proof), ``multi-repo``, ``fix-round`` (a send-back on an existing PR).
+# Several values may share the line (``kind: host, multi-repo``). Title and body wording is not guessed: a 50-card
+# replay sample stayed 40% wrong under every phrase rule tried.
+FACTORY_KIND_VALUES = ("review", "measure", "operator", "host", "multi-repo", "fix-round")
+_FACTORY_KIND_ALT = "(?:%s)" % "|".join(re.escape(v) for v in FACTORY_KIND_VALUES)
+_FACTORY_NONCODE_KIND_RE = re.compile(r"^kind:[ \t]*%s(?:[ \t]*,[ \t]*%s)*[ \t\r]*$" % (_FACTORY_KIND_ALT, _FACTORY_KIND_ALT),
+                                      re.IGNORECASE | re.MULTILINE)
 _FACTORY_NONCODE_TITLE_RE = re.compile(
     r"^(?:(?:independent|narrow)\s+)*(?:outside read|review|re-?read|read|measure)\b|^operator:|^FAC-\d+\b",
     re.IGNORECASE)
@@ -6146,10 +6153,9 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
         return
     raise FactoryFirstError(
         "factory first: %s is a factory repo; file this as a Linear issue in team FAC (skill factory-spec), not a "
-        "kanban card. A card that changes no code passes with a body line 'kind: review', 'kind: measure' or "
-        "'kind: operator' (column 0). If the factory cannot take code work, add a body line "
-        "'factory-fallback: <why>' (%d+ chars)."
-        % (", ".join(sorted(repos)), FACTORY_FALLBACK_MIN_CHARS))
+        "kanban card. A card the factory cannot take passes with a column-0 body line 'kind: <value>[, <value>]', "
+        "values: %s. If the factory cannot take code work, add a body line 'factory-fallback: <why>' (%d+ chars)."
+        % (", ".join(sorted(repos)), ", ".join(FACTORY_KIND_VALUES), FACTORY_FALLBACK_MIN_CHARS))
 
 
 def mint_cap_ledger_path(conn: sqlite3.Connection) -> Optional[Path]:

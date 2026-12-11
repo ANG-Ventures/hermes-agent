@@ -291,4 +291,38 @@ def test_code_card_still_refused(kanban_home, body, title):
     with kb.connect() as conn:
         with pytest.raises(kb.FactoryFirstError) as ei:
             kb.create_task(conn, title=title, body=body, created_by="apollo")
-    assert "kind: review" in str(ei.value)
+    assert "values: review, measure, operator, host, multi-repo, fix-round." in str(ei.value)
+
+
+# t_c3885243: the creator declares the shapes the factory cannot take on the ``kind:`` line; no wording is guessed.
+@pytest.mark.parametrize("line", [
+    "kind: host", "kind: multi-repo", "kind: operator", "kind: fix-round",
+    "kind: host, multi-repo", "KIND: Fix-Round", "kind: review,measure",
+], ids=lambda s: s)
+def test_kind_line_declares_shape_the_factory_cannot_take(kanban_home, line):
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="relay gate flake", body=FOS + "\n" + line + "\n", created_by="apollo")
+
+
+@pytest.mark.parametrize("line", [
+    "kind: code", "kind: hosted", "kind: host and more", "kind: host,", "kind: multi repo", " kind: host",
+    "kind: host + multi-repo", "kind: read", "kind: decide",
+], ids=lambda s: s)
+def test_kind_line_other_values_refused(kanban_home, line):
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title="relay gate flake", body=FOS + "\n" + line + "\n", created_by="apollo")
+
+
+# The 26 cards of the 50-card refusal sample (33-repo replay, seed 1206) judged factory-able (one repo, a change a
+# test can check, no host step): real title and head of the real body. They carry no kind line and stay refused.
+SAMPLE = json.loads((Path(__file__).parent / "fixtures" / "factory_first_refused_1206.json").read_text())
+
+
+@pytest.mark.parametrize("card", SAMPLE["cards"], ids=lambda c: c["id"])
+def test_sample_correct_refusals_stay_refused(monkeypatch, card):
+    monkeypatch.setattr(kb, "_kanban_review_setting",
+                        lambda key, default=None: (({"enabled": True, "repos": SAMPLE["repos"]}, "test")
+                                                   if key == "factory_first" else (default, "test")))
+    with pytest.raises(kb.FactoryFirstError):
+        kb.check_factory_first(card["title"], card["body"], None)
