@@ -97,10 +97,12 @@ def _git_cfg_digest_script() -> str:
         "if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); "
         f"then \\unset -n {' '.join(_GIT_CFG_VARS)}; "
         # The publish flag was set in the command's own shell: a nameref on it wrote through to its target
-        # before the dump (Prism 1371c422dc68), so that reads as not published; a readonly one aborts the unset.
+        # before the dump (Prism 1371c422dc68), so that reads as not published. A readonly one survives the unset:
+        # bash 5.3 then exits the POSIX-mode shell, bash <= 5.2 carries on, so a flag still set reads as not published.
         f"\\builtin test -R {_GIT_CFG_PUB} && __hermes_p=0 || __hermes_p=${{{_GIT_CFG_PUB}-}}; "
-        f"\\unset -n {_GIT_CFG_PUB}; "
+        f"\\unset -n {_GIT_CFG_PUB}; \\builtin test -R {_GIT_CFG_PUB} || \\unset -v {_GIT_CFG_PUB}; "
         f"else \\unset -v {' '.join(_GIT_CFG_VARS)}; __hermes_p=${{{_GIT_CFG_PUB}-}}; \\unset -v {_GIT_CFG_PUB}; fi; "
+        f"[[ ${{{_GIT_CFG_PUB}+x}} ]] && __hermes_p=0; "
         "LC_ALL=C; __hermes_cfg=; __hermes_e=$(\\builtin compgen -e) && { "
         "__hermes_e=$'\\n'\"$__hermes_e\"$'\\n'; "
         f"for __hermes_n in {' '.join(SESSION_GIT_CONFIG_ENV_NAMES)}; do {body}; done; "
