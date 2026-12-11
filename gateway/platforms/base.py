@@ -5095,16 +5095,19 @@ class BasePlatformAdapter(ABC):
         self._release_session_guard(session_key, guard=command_guard)
         if pending_event is not None:
             self._start_session_processing(pending_event, session_key)
-        elif session_key not in self._active_sessions:  # no task owns the session: a kept setting starts
+        elif session_key not in self._active_sessions and (  # no guard, no live owner task (a live
+                (owner := self._session_tasks.get(session_key)) is None or owner.done()):  # one starts it)
             deferred = self._take_deferred_setting(session_key)
             if deferred is not None:
                 self._start_session_processing(deferred, session_key)
 
     def _take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
-        """Pop one mid-turn /model, /reasoning, /fast the runner kept for the next idle moment."""
-        take = getattr(self.gateway_runner, "take_deferred_setting", None)
-        deferred = take(session_key) if callable(take) else None
-        return deferred if isinstance(deferred, MessageEvent) else None
+        """Pop one mid-turn /model, /reasoning, /fast the runner kept for the next idle moment; none
+        while the runner drains for a restart (the shutdown spool owns it, after the queued items)."""
+        runner = self.gateway_runner
+        if getattr(runner, "_draining", False) is not False or not hasattr(runner, "take_deferred_setting"):
+            return None
+        return runner.take_deferred_setting(session_key)
 
     async def _dispatch_active_session_command(self, event: MessageEvent, session_key: str, cmd: str) -> None:
         """Dispatch a reset-like bypass command (/stop, /new, /reset): keep a guard installed while
@@ -5813,10 +5816,13 @@ class BasePlatformAdapter(ABC):
                 self._spawn_drain_task(pending_event, session_key, delay=delay)
                 return  # Drain task owns the session now.
             # Nothing queued: a kept mid-turn setting runs now as the command, under this task's own
-            # guard, with NO await between the take and the spawn (a /new or /stop must not land between).
-            if self._active_sessions.get(session_key) is interrupt_event:
+            # guard (or none, a /stop tail it adopted released it), with NO await between take and spawn.
+            _guard = self._active_sessions.get(session_key)
+            if _guard is interrupt_event or (
+                    _guard is None and self._session_tasks.get(session_key) is asyncio.current_task()):
                 deferred = self._take_deferred_setting(session_key)
                 if deferred is not None:
+                    self._active_sessions.setdefault(session_key, interrupt_event)
                     self._spawn_drain_task(deferred, session_key)
                     return
         except asyncio.CancelledError:

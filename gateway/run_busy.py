@@ -2249,6 +2249,14 @@ class GatewayBusySessionMixin:
         return getattr(cmd_def, "busy_policy", "reject") not in ("dispatch", "interrupt_then_dispatch")
 
     _DEFERRED_SETTINGS = ("model", "reasoning", "fast")  # also the order take_deferred_setting pops them
+    # Argument values (flags dropped) each handler only READS: no target is the picker/status for all
+    # three (slash_commands.py 3245, 3479; slash_commands_model.py 1517), and /fast "status" (1517).
+    _DEFERRED_READS = {"model": ("",), "reasoning": ("",), "fast": ("", "status")}
+
+    def _is_deferred_setting(self, name: Optional[str], event: MessageEvent) -> bool:
+        """Is /name one of the three AND do its args CHANGE it (a read form gets main's answer)?"""
+        words = (event.get_command_args() or "").lower().split() if name in self._DEFERRED_READS else None
+        return words is not None and " ".join(w for w in words if w[:2] != "--") not in self._DEFERRED_READS[name]
 
     def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
         """Pop ONE mid-turn setting kept for the session's next idle moment (order model, reasoning,
@@ -2281,7 +2289,7 @@ class GatewayBusySessionMixin:
         name = cmd_def.name
         policy = getattr(cmd_def, "busy_policy", "reject")
         handler_key = getattr(cmd_def, "busy_handler", None)
-        if name in self._DEFERRED_SETTINGS and (event.get_command_args() or "").strip():
+        if self._is_deferred_setting(name, event):
             # Kept (last wins) and run as the command at the session's next idle moment (t_a8df7897).
             pending = self._session_state(quick_key).conversation.deferred_settings
             pending[name] = dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None)

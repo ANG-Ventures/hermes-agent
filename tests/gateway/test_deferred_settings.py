@@ -553,3 +553,128 @@ async def test_b5_a_turn_that_ends_by_an_error_still_starts_the_setting(monkeypa
     await _quiet(rig)
     assert rig.timeline == [("model", "fable", False)] and _pending(rig) == {}
     assert KEY not in rig.adapter._active_sessions
+
+
+# ------------------------------------------------------------------------------- fix round (#899)
+
+
+def _count_live_handlers(rig):
+    """Wrap the adapter's message handler: ``peak[0]`` is the most handlers that ever ran at once
+    (a turn and a setting handled together = two session tasks at work)."""
+    live, peak = [0], [0]
+    real = rig.adapter._message_handler
+
+    async def counted(event):
+        live[0] += 1
+        peak[0] = max(peak[0], live[0])
+        try:
+            return await real(event)
+        finally:
+            live[0] -= 1
+
+    rig.adapter.set_message_handler(counted)
+    return peak
+
+
+@pytest.mark.asyncio
+async def test_f165_a5_stop_with_a_late_message_one_task_and_the_setting_runs_once(monkeypatch, tmp_path):
+    # /stop's tail released the command guard while the drain task the dying turn spawned for a
+    # message that arrived after the last hold still owned the session: two session tasks.
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    peak = _count_live_handlers(rig)
+    real_clear = rig.runner._interrupt_and_clear_session
+
+    async def clear_then_late(key, source, **kw):
+        await real_clear(key, source, **kw)
+        rig.adapter._pending_messages[KEY] = _msg("late")   # arrives after the hold
+
+    rig.runner._interrupt_and_clear_session = clear_then_late
+    await rig.busy("/model fable")
+    await rig.adapter.handle_message(_msg("/stop"))
+    await rig.settle(expect=2)
+    await _quiet(rig, 0.5)
+    assert peak[0] == 1, rig.timeline
+    assert rig.timeline.count(("model", "fable", False)) == 1, rig.timeline
+    assert _pending(rig) == {}
+
+
+@pytest.mark.asyncio
+async def test_prism_afaef50016a5_a_failing_spool_leaves_the_setting(monkeypatch, tmp_path):
+    rig = _Rig(monkeypatch, tmp_path)
+    _pending(rig)["model"] = kept = _msg("/model fable")
+    rig.runner._preserve_followup_across_restart = AsyncMock(return_value=False)
+    rig.runner._spool_one_adapter_pending = AsyncMock(return_value=0)
+    rig.runner._spool_held_queues_for_restart = AsyncMock(return_value=0)
+    assert await rig.runner._spool_adapter_pending_for_restart() == 0
+    assert _pending(rig) == {"model": kept}
+
+
+@pytest.mark.asyncio
+async def test_prism_e9a4c9b41e1e_draining_the_turn_end_starts_nothing_and_the_spool_owns_it(
+        monkeypatch, tmp_path):
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    assert await rig.busy("/model fable") == _ack("model")
+    rig.runner._draining = True                # a restart drain began during the turn
+    rig.gate.set()
+    await rig.settle(expect=1)
+    await _quiet(rig)
+    assert rig.timeline == ["first"] and list(_pending(rig)) == ["model"]   # nothing started
+    rig.runner._session_state(KEY).conversation.queued_events.extend([_msg("a")])
+    written = []
+
+    async def preserve(key, event, source, *, now=None, **kw):
+        written.append(event.text)
+        return True
+
+    rig.runner._preserve_followup_across_restart = preserve
+    rig.runner._spool_one_adapter_pending = AsyncMock(return_value=0)
+    rig.runner._spool_held_queues_for_restart = AsyncMock(return_value=0)
+    assert await rig.runner._spool_adapter_pending_for_restart() == 2
+    assert written == ["a", "/model fable"] and _pending(rig) == {}
+
+
+@pytest.mark.asyncio
+async def test_prism_9225d1aaadcc_a_newer_idle_command_wins_over_the_kept_one(monkeypatch, tmp_path):
+    # The runner released its slot; the adapter's hand-off has not run yet. A newer /reasoning in
+    # that window takes the idle path and applies; the older kept one must not run after it.
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    assert await rig.busy("/reasoning high") == _ack("reasoning")
+    held, release = asyncio.Event(), asyncio.Event()
+    real_hook = rig.adapter._run_processing_hook
+
+    async def hook(name, event, *a, **k):
+        if name == "on_processing_complete" and event.text == "first":
+            held.set()
+            await release.wait()
+        return await real_hook(name, event, *a, **k)
+
+    monkeypatch.setattr(rig.adapter, "_run_processing_hook", hook)
+    rig.gate.set()
+    assert await _wait_for(held.is_set)
+    assert not rig.runner._is_session_running(KEY)
+    await rig.runner._handle_message(_msg("/reasoning low"))     # the adapter's inline dispatch
+    release.set()
+    await _quiet(rig, 0.5)
+    ran = [e for e in rig.timeline if isinstance(e, tuple)]
+    assert ran == [("reasoning", "low", False)], rig.timeline
+    assert _pending(rig) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write, read", [("/fast on", "/fast status"), ("/fast on", "/fast --global"),
+                                         ("/model fable", "/model --refresh"),
+                                         ("/reasoning high", "/reasoning --global")])
+async def test_f165_a_read_form_is_not_stored_and_gets_mains_answer(monkeypatch, tmp_path, write, read):
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    name = write.split()[0][1:]
+    assert await rig.busy(write) == _ack(name)
+    reply = await rig.busy(read)
+    assert reply != _ack(name) and "/stop" in str(reply), reply     # main's busy answer
+    assert _pending(rig)[name].text == write                         # the kept write is untouched
+    rig.gate.set()
+    await rig.settle(expect=2)
+    await _quiet(rig)
