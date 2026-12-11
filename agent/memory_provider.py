@@ -152,7 +152,7 @@ class MemoryProvider(ABC):
     # -- Optional hooks (override to opt in) ---------------------------------
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
-        """Per-turn tick. kwargs may include remaining_tokens, model, platform, tool_count, author_id, author_name,
+        """Per-turn tick. kwargs may include session_id, remaining_tokens, model, platform, tool_count, author_id, author_name,
         author_is_bot. The author trio names who wrote THIS turn (None, None, False without one): a shared session
         carries several participants, so a provider keying durable state on identity must read it per turn."""
 

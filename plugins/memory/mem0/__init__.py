@@ -132,18 +132,44 @@ def _cap_query(query: str) -> str:
     return query
 
 
+# At most this many current-turn searches run at once per provider. A turn that finds them all
+# busy starts none and injects nothing, so a hung store holds at most this many threads/sockets.
+_TURN_SEARCH_MAX_INFLIGHT = 4
+# Unconsumed per-session slots (turn jobs, document blocks) kept per provider; oldest dropped first.
+_TURN_SLOTS_MAX = 64
+
+
+def _error_fields(exc: BaseException) -> str:
+    """``error=<type> status=<code>`` for a log line: never the message, which can echo the query
+    or memory text (an HTTP error body does)."""
+    status = None
+    seen = 0
+    e: Optional[BaseException] = exc
+    while e is not None and status is None and seen < 4:
+        code = getattr(e, "code", None)
+        if isinstance(code, int) and not isinstance(code, bool):
+            status = code
+        e = e.__cause__ or e.__context__
+        seen += 1
+    return f"error={type(exc).__name__} status={status if status is not None else '-'}"
+
+
 class _TurnSearch:
-    """One turn's mem0 search, keyed by the query it was started for. A late result lands on this
-    object only; the next turn starts a new one, so it is never injected anywhere."""
+    """One turn's mem0 search, owned by (session id, turn number): only prefetch() for that same
+    session and turn consumes it. The worker fills result/error/answered and never touches the
+    breaker; only the turn that waits for it does, so a search nobody waits for moves nothing."""
 
-    __slots__ = ("query", "started", "deadline", "done", "result")
+    __slots__ = ("owner", "query", "started", "deadline", "done", "result", "error", "answered")
 
-    def __init__(self, query: str, started: float, wait_s: float):
+    def __init__(self, owner: tuple, query: str, started: float, wait_s: float):
+        self.owner = owner
         self.query = query
         self.started = started
         self.deadline = started + wait_s
         self.done = threading.Event()
         self.result = ""
+        self.error: Optional[BaseException] = None
+        self.answered = False   # the store answered a /search (Gate A skips the request)
 
 
 def resolve_capture(env_value: Optional[str], config_value: Optional[str]) -> tuple:
@@ -714,7 +740,9 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_future: Optional[Future] = None
         self._prefetch_submit_lock = threading.Lock()
-        self._prefetch_pending: Optional[str] = None
+        # (query, session id) the single-worker lane runs next; the session id is used in
+        # current-turn mode only, to keep a document block with the session that warmed it.
+        self._prefetch_pending: Optional[tuple] = None
         self._prefetch_timed_out = False
         # Rotation epoch: bumped whenever the prefetch executor is rotated on timeout.
         # A zombie worker (the abandoned in-flight thread shutdown() can't kill) carries
@@ -725,8 +753,13 @@ class Mem0MemoryProvider(MemoryProvider):
         # t_0b8b363a current-turn recall (read at initialize; a flip needs a restart).
         self._prefetch_current_turn = True
         self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
-        self._turn_search: Optional[_TurnSearch] = None
-        self._docs_warm_query: Optional[str] = None
+        # Owned turn jobs by session id (one per session; the job carries its turn number).
+        self._turn_jobs: Dict[str, _TurnSearch] = {}
+        self._turn_lock = threading.Lock()
+        self._turn_inflight = 0
+        # Document warm by session id: the query being warmed, and the block it produced.
+        self._docs_warm: Dict[str, str] = {}
+        self._docs_ready: Dict[str, str] = {}
         # Phase 2b: gbrain document-leg state (default off).
         self._gbrain_cfg = gbrain_recall.load_gbrain_config(None)
         self._gbrain_block = "mem0_gbrain"
@@ -1373,7 +1406,11 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_wait_s = _wait if math.isfinite(_wait) and _wait > 0 else _PREFETCH_WAIT_DEFAULT_S
         except (TypeError, ValueError):
             self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
-        self._turn_search = None
+        with self._turn_lock:
+            self._turn_jobs.clear()
+        with self._prefetch_lock:
+            self._docs_warm.clear()
+            self._docs_ready.clear()
         raw_gateway_user_id = kwargs.get("user_id")
         configured_user_id = str(self._config.get("user_id") or "").strip()
         if self._pin_user_id:
@@ -1930,21 +1967,38 @@ class Mem0MemoryProvider(MemoryProvider):
         return self._prefetch_executor
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
-        """Current-turn mode: start this turn's mem0 search now, keyed by the query prefetch()
-        will be called with. Any earlier turn's search is dropped, finished or not."""
+        """Current-turn mode: start this turn's mem0 search now, owned by (session_id, turn_number);
+        prefetch() for that same session and turn is the only consumer. This session's earlier
+        job, finished or not, is dropped from its slot; other sessions' jobs are not touched."""
         if not self._prefetch_current_turn:
             return
-        self._turn_search = None
+        owner = (str(kwargs.get("session_id") or ""), turn_number)
+        with self._turn_lock:
+            self._turn_jobs.pop(owner[0], None)
         query = self._current_turn_query(message)
         if not query or self._is_breaker_open():
             return
-        job = _TurnSearch(query, time.monotonic(), self._prefetch_wait_s)
-        self._turn_search = job
+        job = None
+        with self._turn_lock:
+            if self._turn_inflight < _TURN_SEARCH_MAX_INFLIGHT:
+                self._turn_inflight += 1
+                job = _TurnSearch(owner, query, time.monotonic(), self._prefetch_wait_s)
+                self._turn_jobs[owner[0]] = job
+                while len(self._turn_jobs) > _TURN_SLOTS_MAX:
+                    self._turn_jobs.pop(next(iter(self._turn_jobs)))
+        if job is None:
+            logger.info("mem0.prefetch_wait outcome=busy inflight=%d budget_ms=%d q=%s",
+                        _TURN_SEARCH_MAX_INFLIGHT, int(self._prefetch_wait_s * 1000),
+                        self._prefetch_query_hash(query))
+            return
         try:
             spawn_context_thread(self._run_turn_search, name="mem0-turn-search", args=(job,)).start()
-        except Exception as e:  # no thread, no block: prefetch() sees a job that never finishes
-            logger.debug("mem0 turn search not started: %s", e)
-            self._turn_search = None
+        except Exception as e:  # no thread, no job: prefetch() finds nothing to wait for
+            with self._turn_lock:
+                self._turn_inflight -= 1
+                if self._turn_jobs.get(owner[0]) is job:
+                    del self._turn_jobs[owner[0]]
+            logger.debug("mem0 turn search not started: %s", type(e).__name__)
 
     @staticmethod
     def _current_turn_query(message: Any) -> str:
@@ -1956,21 +2010,34 @@ class Mem0MemoryProvider(MemoryProvider):
         return MemoryManager._strip_skill_scaffolding(message) or ""
 
     def _run_turn_search(self, job: "_TurnSearch") -> None:
+        """Worker: fill the job, release its in-flight slot. No breaker state is changed here."""
+        def _answered() -> None:
+            job.answered = True
         try:
             job.result = self._mem0_prefetch_leg(
-                job.query, gate_b_budget=lambda: job.deadline - time.monotonic())
+                job.query, gate_b_budget=lambda: job.deadline - time.monotonic(), on_answer=_answered)
         except Exception as e:
-            self._record_failure()
-            logger.debug("Mem0 prefetch failed: %s", e)
+            job.error = e
+            logger.debug("mem0 turn search failed: %s", _error_fields(e))
         finally:
+            with self._turn_lock:
+                self._turn_inflight -= 1
             job.done.set()
 
-    def _prefetch_current_turn_block(self, query: str) -> str:
-        """Wait (to the job's deadline, never past it) for THIS query's search. Over budget or a
-        different query: no mem0 block. The document block is the previous message's warm."""
-        job, self._turn_search = self._turn_search, None
+    def _prefetch_current_turn_block(self, query: str, session_id: str, turn_number: Any) -> str:
+        """Consume only the job THIS turn started (same session id and turn number) and wait for it
+        to its deadline, never past it. A ready result is used whenever it finished. Over budget,
+        an error or no own job: no mem0 block. Only this wait moves the breaker. The document block
+        is the one warmed for this session from its previous message."""
+        with self._turn_lock:
+            job = self._turn_jobs.get(session_id)
+            if job is not None and job.owner == (session_id, turn_number):
+                del self._turn_jobs[session_id]
+            else:
+                job = None  # another turn's job: never injected, consumed or cancelled here
         mem0_text = ""
         if job is not None:
+            err = ""
             if job.query != query:
                 outcome = "mismatch"
                 waited = 0.0
@@ -1978,30 +2045,35 @@ class Mem0MemoryProvider(MemoryProvider):
                 t0 = time.monotonic()
                 finished = job.done.wait(timeout=max(0.0, job.deadline - t0))
                 waited = time.monotonic() - t0
-                if finished:
-                    outcome = "ok"
-                    mem0_text = job.result or ""
-                else:
+                if not finished:
                     outcome = "over_budget"
                     # Same as a join timeout: a store that never answers trips the breaker.
                     self._record_failure()
+                elif job.error is not None:
+                    outcome = "error"
+                    err = " " + _error_fields(job.error)
+                    self._record_failure()
+                else:
+                    outcome = "ok"
+                    mem0_text = job.result or ""
+                    if job.answered:
+                        self._record_success()
             logger.info(
-                "mem0.prefetch_wait outcome=%s waited_ms=%d elapsed_ms=%d budget_ms=%d q=%s",
+                "mem0.prefetch_wait outcome=%s waited_ms=%d elapsed_ms=%d budget_ms=%d q=%s%s",
                 outcome, int(waited * 1000), int((time.monotonic() - job.started) * 1000),
-                int(self._prefetch_wait_s * 1000), self._prefetch_query_hash(query),
+                int(self._prefetch_wait_s * 1000), self._prefetch_query_hash(query), err,
             )
         with self._prefetch_lock:
-            docs_block = self._prefetch_docs
-            self._prefetch_docs = ""
+            docs_block = self._docs_ready.pop(session_id, "")
         if docs_block:
             head, _, rest = docs_block.partition("\n")
             docs_block = f"{head}\n{_DOCS_PREVIOUS_LABEL}" + (f"\n{rest}" if rest else "")
         mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
-    def prefetch(self, query: str, *, session_id: str = "") -> str:
+    def prefetch(self, query: str, *, session_id: str = "", turn_number: Any = None) -> str:
         if self._prefetch_current_turn:
-            return self._prefetch_current_turn_block(query)
+            return self._prefetch_current_turn_block(query, str(session_id or ""), turn_number)
         future = self._prefetch_future
         # Breaker open: queue_prefetch submitted nothing new, so the only in-flight future is the
         # one already stuck on the dead store. Joining it again would charge every turn the full
@@ -2030,10 +2102,12 @@ class Mem0MemoryProvider(MemoryProvider):
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
-    def _mem0_prefetch_leg(self, query: str, *, gate_b_budget: Callable[[], float]) -> str:
+    def _mem0_prefetch_leg(self, query: str, *, gate_b_budget: Callable[[], float],
+                           on_answer: Optional[Callable[[], None]] = None) -> str:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3, Gate B. Returns the memory
         lines to inject ("" = inject nothing). A store error raises; the caller records it.
-        ``gate_b_budget()`` is the time Gate B may spend, read when Gate B starts."""
+        ``gate_b_budget()`` is the time Gate B may spend, read when Gate B starts.
+        ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs)."""
         query = _cap_query(query)
         # GATE A (specificity, PRIMARY — spec v0.6): a pure-acknowledgment turn
         # ("yes please","ok do it") carries no recall intent, so inject NOTHING and
@@ -2128,7 +2202,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_query_hash(query),
             self._prefetch_query_text(query),
         )
-        self._record_success()
+        (on_answer or self._record_success)()
         return text
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
@@ -2140,11 +2214,17 @@ class Mem0MemoryProvider(MemoryProvider):
         if current:
             if not self._gbrain_prefetch_enabled:
                 return
+            sid = str(session_id or "")
             with self._prefetch_lock:
-                self._docs_warm_query = query
-                self._prefetch_docs = ""
+                self._docs_warm.pop(sid, None)
+                self._docs_warm[sid] = query
+                self._docs_ready.pop(sid, None)
+                while len(self._docs_warm) > _TURN_SLOTS_MAX:
+                    _old = next(iter(self._docs_warm))
+                    del self._docs_warm[_old]
+                    self._docs_ready.pop(_old, None)
 
-        def _run_once(run_query: str, epoch: int):
+        def _run_once(run_query: str, epoch: int, run_sid: str):
             t_start = time.monotonic()
             if not current:
                 _join_to = (self._config.get("prefetch_join_timeout_s", 10) if self._config else 10) or 10
@@ -2187,20 +2267,24 @@ class Mem0MemoryProvider(MemoryProvider):
                         gb_block = gbrain_recall.render_gbrain_block(gb_hits)
                         if gb_block:
                             with self._prefetch_lock:
-                                if epoch == self._prefetch_epoch and (
-                                        not current or run_query == self._docs_warm_query):
+                                if epoch != self._prefetch_epoch:
+                                    pass
+                                elif not current:
                                     self._prefetch_docs = gb_block
+                                elif self._docs_warm.get(run_sid) == run_query:
+                                    # Kept for the session that warmed it, never another one.
+                                    self._docs_ready[run_sid] = gb_block
             except Exception as e:
                 logger.debug("gbrain prefetch leg failed: %s", e)
 
-        def _run_latest(first_query: str, epoch: int):
-            run_query = first_query
+        def _run_latest(first_query: str, epoch: int, first_sid: str):
+            run_query, run_sid = first_query, first_sid
             while True:
-                _run_once(run_query, epoch)
+                _run_once(run_query, epoch, run_sid)
                 with self._prefetch_submit_lock:
                     if epoch != self._prefetch_epoch or self._prefetch_pending is None:
                         return
-                    run_query = self._prefetch_pending
+                    run_query, run_sid = self._prefetch_pending
                     self._prefetch_pending = None
 
         submitted_future = None
@@ -2222,13 +2306,13 @@ class Mem0MemoryProvider(MemoryProvider):
                     # Do not let the single-worker executor queue unbounded stale
                     # prefetches. Keep only the latest request; the worker drains it
                     # after the in-flight call completes.
-                    self._prefetch_pending = query
+                    self._prefetch_pending = (query, str(session_id or ""))
                     return
             self._prefetch_pending = None
             self._prefetch_timed_out = False
             self._prefetch_thread = None
             submitted_future = self._prefetch_executor_for_submit().submit(
-                _run_latest, query, self._prefetch_epoch
+                _run_latest, query, self._prefetch_epoch, str(session_id or "")
             )
             self._prefetch_future = submitted_future
         submitted_future.add_done_callback(self._retire_prefetch_executor)
@@ -3172,7 +3256,8 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_executor = None
         self._prefetch_future = None
         self._prefetch_thread = None
-        self._turn_search = None
+        with self._turn_lock:
+            self._turn_jobs.clear()
         with self._client_lock:
             self._client = None
 

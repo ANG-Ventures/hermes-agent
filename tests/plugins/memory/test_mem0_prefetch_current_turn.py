@@ -6,11 +6,13 @@ block, never a stale one. The gbrain document leg is warmed from the previous me
 waited on. ``prefetch_on_current_turn: false`` restores the previous-message lookup.
 """
 
+import itertools
 import json
 import logging
 import math
 import threading
 import time
+import urllib.error
 
 import pytest
 
@@ -50,10 +52,15 @@ class _Client:
         return {"results": [{"memory": f"row for <{q}>", "score": 1.0}]}
 
 
-def _turn(p, message):
-    """One host turn: on_turn_start at the top of build_turn_context, prefetch before the model."""
-    p.on_turn_start(1, message)
-    return p.prefetch(MemoryManager._strip_skill_scaffolding(message))
+_TURNS = itertools.count(1)
+
+
+def _turn(p, message, session_id=""):
+    """One host turn: on_turn_start at the top of build_turn_context, prefetch before the model,
+    both with this turn's session id and turn number (as agent/turn_context.py passes them)."""
+    n = next(_TURNS)
+    p.on_turn_start(n, message, session_id=session_id)
+    return p.prefetch(MemoryManager._strip_skill_scaffolding(message), session_id=session_id, turn_number=n)
 
 
 def _unit(v):
@@ -89,7 +96,7 @@ def test_a_result_for_another_query_is_never_injected(monkeypatch, tmp_path, cap
     monkeypatch.setattr(p, "_get_client", lambda: c)
     caplog.set_level(logging.INFO)
     p.on_turn_start(1, "where is the backup schedule for the nas")
-    assert p.prefetch("something else entirely") == ""
+    assert p.prefetch("something else entirely", turn_number=1) == ""
     assert any("mem0.prefetch_wait outcome=mismatch" in r.getMessage() for r in caplog.records)
 
 
@@ -126,7 +133,7 @@ def test_wait_is_counted_from_the_search_start_not_from_prefetch(monkeypatch, tm
     p.on_turn_start(1, q)
     time.sleep(0.25)
     t0 = time.monotonic()
-    assert p.prefetch(q) == ""
+    assert p.prefetch(q, turn_number=1) == ""
     assert time.monotonic() - t0 < 0.2
     release.set()
 
@@ -138,7 +145,7 @@ def test_search_finished_during_prompt_assembly_costs_no_wait(monkeypatch, tmp_p
     p.on_turn_start(1, q)
     time.sleep(0.1)
     t0 = time.monotonic()
-    assert p.prefetch(q).startswith("## Mem0 Memory")
+    assert p.prefetch(q, turn_number=1).startswith("## Mem0 Memory")
     assert time.monotonic() - t0 < 0.05
 
 
@@ -235,7 +242,7 @@ def test_end_of_turn_makes_no_mem0_search(monkeypatch, tmp_path, docs_leg):
     q, q2 = "where is the backup schedule for the nas", "what did we decide about the deploy pipeline"
     for n, msg in ((1, q), (2, q2)):
         mm.on_turn_start(n, msg)
-        assert "row for <" + msg in mm.prefetch_all(msg)
+        assert "row for <" + msg in mm.prefetch_all(msg, turn_number=n)
         mm.queue_prefetch_all(msg)  # end of turn
     assert mm.flush_pending(timeout=5)
     assert [k["query"] for k in c.calls] == [q, q2]
@@ -248,7 +255,7 @@ def test_trivial_turn_then_a_real_one(monkeypatch, tmp_path):
     c = _Client()
     monkeypatch.setattr(p, "_get_client", lambda: c)
     p.on_turn_start(1, "ok")  # the host skips prefetch_all on a trivial turn
-    assert p._turn_search is None and c.calls == []
+    assert p._turn_jobs == {} and c.calls == []
     out = _turn(p, "where is the backup schedule for the nas")
     assert out.endswith("row for <where is the backup schedule for the nas>")
 
@@ -272,7 +279,7 @@ def test_breaker_open_makes_no_search_and_no_wait(monkeypatch, tmp_path):
     assert time.monotonic() - t0 < 0.05 and c.calls == []
 
 
-def test_over_budget_turns_open_the_breaker_and_then_stop_waiting(monkeypatch, tmp_path):
+def test_over_budget_turns_against_a_wedged_store_hold_at_most_the_bound(monkeypatch, tmp_path, caplog):
     p = _provider(monkeypatch, tmp_path, prefetch_wait_s=0.05)
     release = threading.Event()
 
@@ -282,15 +289,17 @@ def test_over_budget_turns_open_the_breaker_and_then_stop_waiting(monkeypatch, t
             return {"results": []}
 
     monkeypatch.setattr(p, "_get_client", lambda: _Wedged())
+    caplog.set_level(logging.INFO)
     try:
         blocked = []
-        for i in range(mem0_mod._BREAKER_THRESHOLD + 2):
+        for i in range(mem0_mod._TURN_SEARCH_MAX_INFLIGHT + 3):
             t0 = time.monotonic()
             assert _turn(p, f"where is the backup schedule for the nas {i}") == ""
             blocked.append(time.monotonic() - t0)
-        assert p._is_breaker_open()
         assert max(blocked) < 0.05 + 0.2
-        assert blocked[-1] < 0.01
+        assert max(blocked[mem0_mod._TURN_SEARCH_MAX_INFLIGHT:]) < 0.01  # bound full: no search, no wait
+        assert p._consecutive_failures == mem0_mod._TURN_SEARCH_MAX_INFLIGHT
+        assert sum("outcome=busy" in r.getMessage() for r in caplog.records) == 3
     finally:
         release.set()
 
@@ -345,7 +354,7 @@ def test_kill_switch_restores_the_previous_message_lookup(monkeypatch, tmp_path)
     monkeypatch.setattr(p, "_get_client", lambda: c)
     assert p._prefetch_current_turn is False
     p.on_turn_start(1, "what did we decide about the deploy pipeline")
-    assert c.calls == [] and p._turn_search is None  # no turn-start search
+    assert c.calls == [] and p._turn_jobs == {}  # no turn-start search
     p.queue_prefetch("where is the backup schedule for the nas")  # end of the previous turn
     out = p.prefetch("what did we decide about the deploy pipeline")
     # Today's behaviour: the block answers the PREVIOUS message.
@@ -364,3 +373,222 @@ def test_bad_wait_value_falls_back_to_the_default(monkeypatch, tmp_path):
     assert p._prefetch_wait_s == 1.5
     p = _provider(monkeypatch, tmp_path, prefetch_wait_s=-1)
     assert p._prefetch_wait_s == 1.5
+
+
+# ---- send-back 1: a search belongs to one turn ---------------------------------------------------
+class _Numbered:
+    """Numbers each /search in arrival order; every query waits on ``gate`` until released."""
+
+    def __init__(self):
+        self.calls, self.gate, self.lock = [], threading.Event(), threading.Lock()
+
+    def search(self, **kw):
+        with self.lock:
+            self.calls.append(kw["query"])
+            n = len(self.calls)
+        self.gate.wait(timeout=10)
+        return {"results": [{"memory": f"row-{n}", "score": 1.0}]}
+
+    def wait_calls(self, n):
+        deadline = time.monotonic() + 5
+        while len(self.calls) < n and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(self.calls) >= n
+
+
+@pytest.mark.parametrize("same_text", [True, False])
+def test_two_sessions_on_one_provider_each_get_their_own_search(monkeypatch, tmp_path, same_text):
+    p = _provider(monkeypatch, tmp_path)
+    c = _Numbered()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    qa = "where is the backup schedule for the nas"
+    qb = qa if same_text else "what did we decide about the deploy pipeline"
+    p.on_turn_start(1, qa, session_id="session-A")
+    c.wait_calls(1)                                  # A's search is row-1
+    p.on_turn_start(1, qb, session_id="session-B")
+    c.wait_calls(2)                                  # B's search is row-2
+    c.gate.set()
+    assert p.prefetch(qa, session_id="session-A", turn_number=1) == "## Mem0 Memory\n- row-1"
+    assert p.prefetch(qb, session_id="session-B", turn_number=1) == "## Mem0 Memory\n- row-2"
+
+
+def test_session_switch_between_start_and_consume_injects_nothing(monkeypatch, tmp_path):
+    p = _provider(monkeypatch, tmp_path)
+    c = _Numbered()
+    c.gate.set()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    q = "where is the backup schedule for the nas"
+    p.on_turn_start(3, q, session_id="session-A")
+    job = p._turn_jobs["session-A"]
+    assert job.done.wait(5)
+    p.on_session_switch("session-C")
+    assert p.prefetch(q, session_id="session-C", turn_number=3) == ""
+    assert p._turn_jobs["session-A"] is job          # not consumed or cancelled by the other session
+
+
+def test_a_job_from_another_turn_of_the_same_session_is_not_consumed(monkeypatch, tmp_path):
+    p = _provider(monkeypatch, tmp_path)
+    c = _Numbered()
+    c.gate.set()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    q = "where is the backup schedule for the nas"
+    p.on_turn_start(1, q, session_id="s")
+    assert p._turn_jobs["s"].done.wait(5)
+    assert p.prefetch(q, session_id="s", turn_number=2) == ""   # turn 2 never started it
+    assert p.prefetch(q, session_id="s") == ""                  # nor a caller that names no turn
+    assert p.prefetch(q, session_id="s", turn_number=1) == "## Mem0 Memory\n- row-1"
+
+
+def test_documents_warmed_by_another_session_are_never_injected(monkeypatch, tmp_path):
+    p = _provider(monkeypatch, tmp_path)
+    _gbrain_on(p)
+    monkeypatch.setattr(p, "_get_client", lambda: _Client())
+    monkeypatch.setattr(gbrain_recall, "gbrain_search", lambda q, **k: [
+        {"file": "ai/doc", "title": "DOC_A", "score": 0.9, "line": 0, "docid": "gbrain:1"}])
+    p.queue_prefetch("where is the local dns split documented", session_id="session-A")
+    p._prefetch_future.result(timeout=5)
+    other = _turn(p, "what did we decide about the deploy pipeline", session_id="session-B")
+    assert "DOC_A" not in other and "Local Docs" not in other
+    own = _turn(p, "what did we decide about the deploy pipeline", session_id="session-A")
+    assert "DOC_A" in own
+
+
+def test_two_agents_sharing_a_provider_through_build_turn_context(monkeypatch, tmp_path):
+    """The outside reader's harness: two sessions, same text, A's turn parked in prompt assembly
+    while B's turn starts. Each turn injects only its own search."""
+    import agent.turn_context as tc
+    from tests.agent.test_turn_context import _FakeAgent, _build
+
+    p = _provider(monkeypatch, tmp_path)
+    c = _Numbered()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    q = "where is the backup schedule for the nas"
+
+    def _agent(sid):
+        a = _FakeAgent()
+        a.session_id = sid
+        a._memory_manager = MemoryManager()
+        a._memory_manager.add_provider(p)
+        return a
+
+    aa, bb = _agent("session-A"), _agent("session-B")
+    a_parked, a_go, b_parked, b_go = (threading.Event() for _ in range(4))
+    real = tc._collect_pre_llm_call_context
+
+    def hooks(a, *args, **kwargs):
+        if a.session_id == "session-A":
+            a_parked.set()
+            assert a_go.wait(5)
+        else:
+            b_parked.set()
+            assert b_go.wait(5)
+        return real(a, *args, **kwargs)
+
+    out = {}
+    monkeypatch.setattr(tc, "_collect_pre_llm_call_context", hooks)
+    ta = threading.Thread(target=lambda: out.update(a=_build(aa, user_message=q).ext_prefetch_cache))
+    ta.start()
+    assert a_parked.wait(5)
+    c.wait_calls(1)
+    tb = threading.Thread(target=lambda: out.update(b=_build(bb, user_message=q).ext_prefetch_cache))
+    tb.start()
+    assert b_parked.wait(5)
+    c.wait_calls(2)
+    c.gate.set()
+    a_go.set()
+    ta.join(5)
+    b_go.set()
+    tb.join(5)
+    assert out == {"a": "## Mem0 Memory\n- row-1", "b": "## Mem0 Memory\n- row-2"}
+
+
+# ---- send-back 2: in-flight bound, and the breaker moves only for a turn that waits ---------------
+def test_32_starts_against_a_hung_store_leave_at_most_4_workers(monkeypatch, tmp_path, caplog):
+    p = _provider(monkeypatch, tmp_path, prefetch_wait_s=0.1)
+    c = _Numbered()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    caplog.set_level(logging.INFO)
+    before = sum(t.name == "mem0-turn-search" for t in threading.enumerate())
+    try:
+        for i in range(32):
+            p.on_turn_start(i, f"where is the backup schedule for the nas burst {i}", session_id=f"s{i}")
+        c.wait_calls(4)
+        time.sleep(0.05)
+        workers = sum(t.name == "mem0-turn-search" for t in threading.enumerate()) - before
+        assert workers <= 4 and len(c.calls) == 4
+        assert sum("outcome=busy" in r.getMessage() for r in caplog.records) == 28
+        assert p.prefetch("where is the backup schedule for the nas burst 31",
+                          session_id="s31", turn_number=31) == ""   # a busy turn injects nothing
+        assert p._consecutive_failures == 0                         # and nobody waited: no failure
+    finally:
+        c.gate.set()
+
+
+def test_a_late_success_after_five_timeouts_does_not_reopen_the_breaker(monkeypatch, tmp_path):
+    p = _provider(monkeypatch, tmp_path, prefetch_wait_s=0.05)
+    holds = {}
+
+    class _PerQuery:
+        def search(self, **kw):
+            holds.setdefault(kw["query"], threading.Event()).wait(timeout=10)
+            return {"results": [{"memory": "late row", "score": 1.0}]}
+
+    monkeypatch.setattr(p, "_get_client", lambda: _PerQuery())
+    qs = [f"where is the backup schedule for the nas {i}" for i in range(5)]
+    for q in qs:
+        holds[q] = threading.Event()
+    try:
+        for i, q in enumerate(qs[:4]):
+            assert _turn(p, q) == ""
+        assert p._consecutive_failures == 4
+        holds[qs[0]].set()                       # a late success frees one slot...
+        deadline = time.monotonic() + 5
+        while p._turn_inflight >= 4 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert p._consecutive_failures == 4      # ...and resets nothing
+        assert _turn(p, qs[4]) == ""
+        assert p._consecutive_failures == 5 and p._is_breaker_open()
+        for e in holds.values():
+            e.set()                              # every late success lands now
+        deadline = time.monotonic() + 5
+        while p._turn_inflight and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert p._turn_inflight == 0
+        assert p._is_breaker_open() and p._consecutive_failures == 5
+    finally:
+        for e in holds.values():
+            e.set()
+
+
+# ---- send-back 3 and 4: the wait line says what happened, and carries no text ---------------------
+def _http_502(**kw):
+    try:
+        raise urllib.error.HTTPError("http://mem0.test/search", 502, "Bad Gateway", {}, None)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP 502: echo {kw['query']} MEMORY_CANARY") from e
+
+
+def _dropped(**kw):
+    raise ConnectionResetError(f"reset while sending {kw['query']}")
+
+
+@pytest.mark.parametrize("fail,error_type,status", [
+    (_http_502, "RuntimeError", "502"), (_dropped, "ConnectionResetError", "-")])
+def test_a_fast_failure_logs_an_error_outcome_with_type_and_status_only(
+        monkeypatch, tmp_path, caplog, fail, error_type, status):
+    p = _provider(monkeypatch, tmp_path)
+
+    class _Failing:
+        def search(self, **kw):
+            return fail(**kw)
+
+    monkeypatch.setattr(p, "_get_client", lambda: _Failing())
+    caplog.set_level(logging.DEBUG, logger=mem0_mod.__name__)
+    q = "where is the backup schedule for the nas"
+    assert _turn(p, q) == ""
+    wait = [r.getMessage() for r in caplog.records if "mem0.prefetch_wait" in r.getMessage()]
+    assert len(wait) == 1 and "outcome=error" in wait[0] and "outcome=ok" not in wait[0]
+    assert f"error={error_type} status={status}" in wait[0]
+    assert p._consecutive_failures == 1
+    for r in caplog.records:
+        assert q not in r.getMessage() and "MEMORY_CANARY" not in r.getMessage()

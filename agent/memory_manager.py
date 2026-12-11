@@ -532,27 +532,41 @@ class MemoryManager:
         except Exception:
             return text
 
-    def prefetch_all(self, query: str, *, session_id: str = "") -> str:
-        """Merge non-empty prefetch context from all providers (failures are non-fatal)."""
+    def prefetch_all(self, query: str, *, session_id: str = "", turn_number: Optional[int] = None) -> str:
+        """Merge non-empty prefetch context from all providers (failures are non-fatal). ``turn_number``
+        (the number on_turn_start got) reaches a provider whose prefetch() declares it, so it can serve
+        only a search this same turn started."""
         clean_query = self._strip_skill_scaffolding(query)
         if not clean_query:
             return ""
         parts = self._each_provider(
-            "prefetch failed (non-fatal)", lambda p: self._prefetch_provider(p, clean_query, session_id=session_id),
+            "prefetch failed (non-fatal)",
+            lambda p: self._prefetch_provider(p, clean_query, session_id=session_id, turn_number=turn_number),
         )
         return "\n\n".join(p for p in parts if p and p.strip())
 
-    def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "") -> str:
+    @staticmethod
+    def _prefetch_kwargs(provider: MemoryProvider, session_id: str, turn_number: Optional[int]) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {"session_id": session_id}
+        if turn_number is not None:
+            params = _signature_params(provider.prefetch)
+            if params is not None and (_has_var_kwargs(params) or "turn_number" in params):
+                kwargs["turn_number"] = turn_number
+        return kwargs
+
+    def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "",
+                           turn_number: Optional[int] = None) -> str:
         """Run one provider's prefetch; external providers are bounded by a timeout. A stuck external
         call keeps running on its daemon thread and the provider is skipped on later turns until it returns."""
+        kwargs = self._prefetch_kwargs(provider, session_id, turn_number)
         if provider.name == "builtin":
-            return provider.prefetch(query, session_id=session_id)
+            return provider.prefetch(query, **kwargs)
 
         result_box: Dict[str, Any] = {}
 
         def _run() -> None:
             try:
-                result_box["value"] = provider.prefetch(query, session_id=session_id) or ""
+                result_box["value"] = provider.prefetch(query, **kwargs) or ""
             except Exception as exc:  # pragma: no cover - re-raised by caller
                 result_box["error"] = exc
 

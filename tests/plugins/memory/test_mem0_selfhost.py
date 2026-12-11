@@ -634,8 +634,8 @@ def test_keyword_search_config_is_resolved_and_forwarded_from_both_call_sites(mo
 
     # prefetch call-site forwards it: the turn's search starts in on_turn_start, prefetch() joins it
     sent.clear()
-    provider.on_turn_start(1, "what runs the relay")
-    provider.prefetch("what runs the relay", session_id="sess-kw")
+    provider.on_turn_start(1, "what runs the relay", session_id="sess-kw")
+    provider.prefetch("what runs the relay", session_id="sess-kw", turn_number=1)
     assert any(c.get("keyword_search") is True for c in sent), \
         "prefetch did not forward keyword_search to the wire"
 

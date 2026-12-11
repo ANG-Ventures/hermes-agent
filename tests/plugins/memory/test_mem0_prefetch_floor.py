@@ -272,8 +272,8 @@ def test_gate_b_drain_all_clears_prefetch_result(monkeypatch, tmp_path):
     monkeypatch.setattr(p, "_read_filters", lambda: {})
     monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15: [_Q, ortho])
     # Drive one real turn: the search starts at turn start, prefetch() waits for it.
-    p.on_turn_start(1, "what temperature is the guest room")
-    out = p.prefetch("what temperature is the guest room", session_id="s")
+    p.on_turn_start(1, "what temperature is the guest room", session_id="s")
+    out = p.prefetch("what temperature is the guest room", session_id="s", turn_number=1)
     # Nothing stale is injected (drain-all → inject nothing).
     assert out == "", f"stale block leaked: {out!r}"
 
@@ -304,8 +304,8 @@ def test_floor_outcome_not_no_results_when_search_returned_candidates(
     monkeypatch.setattr(p, "_unwrap_results", lambda x: x.get("results", x))
     monkeypatch.setattr(p, "_read_filters", lambda: {})
     caplog.set_level(logging.INFO)
-    p.on_turn_start(1, "what temperature is the guest room")
-    p.prefetch("what temperature is the guest room", session_id="s")
+    p.on_turn_start(1, "what temperature is the guest room", session_id="s")
+    p.prefetch("what temperature is the guest room", session_id="s", turn_number=1)
     line = next((r.getMessage() for r in caplog.records
                  if "mem0.prefetch injected=" in r.getMessage()), None)
     assert line is not None, "no mem0.prefetch observability line emitted"
@@ -327,8 +327,8 @@ def test_floor_outcome_is_no_results_when_search_truly_empty(monkeypatch, tmp_pa
     monkeypatch.setattr(p, "_unwrap_results", lambda x: x.get("results", x))
     monkeypatch.setattr(p, "_read_filters", lambda: {})
     caplog.set_level(logging.INFO)
-    p.on_turn_start(1, "what temperature is the guest room")
-    p.prefetch("what temperature is the guest room", session_id="s")
+    p.on_turn_start(1, "what temperature is the guest room", session_id="s")
+    p.prefetch("what temperature is the guest room", session_id="s", turn_number=1)
     line = next((r.getMessage() for r in caplog.records
                  if "mem0.prefetch injected=" in r.getMessage()), None)
     assert line is not None, "no mem0.prefetch observability line emitted"

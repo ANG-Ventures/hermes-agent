@@ -219,8 +219,13 @@ the turn starts (`on_turn_start`) and the turn waits for it, with Gate B, at mos
 `prefetch_wait_s` seconds (default 1.5) counted from the search start. If it is not done by then
 (and not done when the turn asks for it): no mem0 block this turn and one
 `mem0.prefetch_wait outcome=over_budget elapsed_ms=...` line; the late result
-is dropped. The gbrain document block is searched after the turn from that turn's message, never
-waited on, and labelled as matching an earlier message. A query over 4,000 characters is sent as
+is dropped. A search belongs to the turn that started it (session id plus turn number): only
+that turn's prefetch can use it, and a result that is already done when that turn asks is used
+whatever its age. At most 4 such searches run at once per provider; a turn that finds them all
+busy starts none (`outcome=busy`). Only the turn that waits moves the circuit breaker: a search
+nobody waited for changes nothing. The gbrain document block is searched after the turn from that
+turn's message, kept for that session only, never waited on, and labelled as matching an earlier
+message. A query over 4,000 characters is sent as
 its first and last 2,000. `prefetch_on_current_turn: false` restores the previous-message lookup;
 both keys are read when the provider is built, so a change needs a gateway restart.
 

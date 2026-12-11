@@ -1122,7 +1122,7 @@ def _memory_turn_start(
         agent._memory_manager.on_turn_start(
             agent._user_turn_count, _query,
             author_id=_author.get("id") or None, author_name=_author.get("name") or None,
-            author_is_bot=bool(_author.get("is_bot")),
+            author_is_bot=bool(_author.get("is_bot")), session_id=agent.session_id or "",
         )
     return _query
 
@@ -1135,7 +1135,9 @@ def _memory_prefetch(agent: Any, _query: str) -> str:
     ext_prefetch_cache = ""
     with suppress(Exception):
         if not is_trivial_prompt(_query):
-            ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
+            # turn_number: a provider that searched at on_turn_start serves only this turn's own search.
+            ext_prefetch_cache = agent._memory_manager.prefetch_all(
+                _query, session_id=agent.session_id, turn_number=agent._user_turn_count) or ""
     # Deterministic recall indicator via _emit_status so the model can't silently
     # drop injected memory.
     if ext_prefetch_cache:

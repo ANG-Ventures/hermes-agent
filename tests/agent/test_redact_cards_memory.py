@@ -104,7 +104,7 @@ def _turn_start(user_text, **cfg):
         def on_turn_start(self, n, query, **k):
             self.started.append(query)
 
-        def prefetch_all(self, query, *, session_id=""):
+        def prefetch_all(self, query, *, session_id="", turn_number=None):
             self.prefetched.append(query)
             return ""
 

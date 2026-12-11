@@ -55,7 +55,7 @@ def _prefetch(p, query):
     if p._prefetch_future:
         p._prefetch_future.result(timeout=5)
     p.on_turn_start(1, query)  # this turn: its own mem0 search
-    return p.prefetch(query)
+    return p.prefetch(query, turn_number=1)
 
 
 def _qmd_records(caplog):
