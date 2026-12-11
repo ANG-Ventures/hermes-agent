@@ -67,21 +67,21 @@ export function appliedPrimaryWindowRoute(
 }
 
 // The route a window that recorded `missingProfile` should carry after the
-// active-profile fallback. It follows the stored preference the next primary
-// boots from, never the live primary pin: the pin still names the missing
-// profile until teardown clears it. Null when the window recorded another
-// profile and its route stays as it is.
+// active-profile fallback: the same source identity it was dialing (the
+// gateway whose roster was checked), with only the profile replaced. Never
+// re-derive the source from the registry primary: an env-override remote is
+// not the registry primary, so that would move the window to another host.
+// Null when the window recorded another profile and its route stays as it is.
 export function fallbackWindowRoute(
   previous: null | undefined | WindowConnectionRoute,
   missingProfile: string,
-  registry: ConnectionRegistry,
-  readPreference: () => null | string | undefined
+  fallbackProfile: null | string | undefined
 ): null | WindowConnectionRoute {
-  if (previous?.profile !== missingProfile) {
+  if (!previous || previous.profile !== missingProfile) {
     return null
   }
 
-  return appliedPrimaryWindowRoute(registry, readPreference())
+  return { ...previous, profile: String(fallbackProfile ?? '').trim() || 'default' }
 }
 
 export interface RegistrySshPoolEntry {
