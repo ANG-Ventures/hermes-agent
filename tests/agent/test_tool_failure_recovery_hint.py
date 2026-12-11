@@ -56,3 +56,11 @@ def test_hint_redacts_a_key_that_follows_a_newline():
     assert decision.code == "same_tool_failure_warning"
     assert "@e3" in decision.message
     assert tail not in decision.message
+
+
+def test_hint_redacts_url_credentials():
+    """Prism 3be59430d63d repro: a ?token= value in the latest call must not reach the warning."""
+    decision = _warn_after_three_failures("terminal", {"command": "false # https://example.test/?token=example-secret"})
+    assert decision.code == "same_tool_failure_warning"
+    assert "example-secret" not in decision.message
+    assert "example.test" in decision.message

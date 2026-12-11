@@ -595,7 +595,8 @@ def _redact_arg_values(value: Any) -> Any:
     from agent.redact import redact_sensitive_text
 
     if isinstance(value, str):
-        return redact_sensitive_text(value, force=True)
+        # Strict URL redaction: the preview is a diagnostic, not a link to follow.
+        return redact_sensitive_text(value, force=True, redact_url_credentials=True)
     if isinstance(value, Mapping):
         return {k: _redact_arg_values(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -610,7 +611,7 @@ def _tool_failure_recovery_hint(tool_name: str, count: int, args: Mapping[str, A
     # Values first (decoded), then the serialised form (key-aware: ``"password": "..."``), and only
     # then the cap, so truncation cannot leave a partial secret that later masking misses.
     args_preview = redact_sensitive_text(
-        canonical_tool_args(_redact_arg_values(_coerce_args(args))), force=True,
+        canonical_tool_args(_redact_arg_values(_coerce_args(args))), force=True, redact_url_credentials=True,
     )
     if len(args_preview) > _RESULT_STUB_ARGS_PREVIEW_CHARS:
         args_preview = args_preview[:_RESULT_STUB_ARGS_PREVIEW_CHARS] + "…"
