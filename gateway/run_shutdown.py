@@ -1898,22 +1898,38 @@ class GatewayShutdownMixin:
         self._mark_api_runs_shutdown_requested()
 
         async def _run_restart() -> None:
-            await self._await_active_work_before_restart()
-            # Detached helper only AFTER the after-turn wait, or its drain_timeout+5 deadline fires mid-turn.
-            if detached:
-                with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart helper: %s"):
-                    await self._launch_detached_restart_command()
-            # Fork: written HERE (not at request time) so the row lands inside the boot notice's
-            # planned-restart window of the death it explains.
+            entered_stop = False
             try:
-                from gateway.fork_ext.unclean_restart_notice import record_in_band_restart
-                await asyncio.to_thread(
-                    record_in_band_restart, requester, detail=f"detached={detached} via_service={via_service}",
-                )
-            except Exception:
-                logger.debug("in-band restart ledger row failed", exc_info=True)
-            await asyncio.sleep(0.05)
-            await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+                await self._await_active_work_before_restart()
+                # Detached helper only AFTER the after-turn wait, or its drain_timeout+5 deadline fires mid-turn.
+                if detached:
+                    with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart helper: %s"):
+                        await self._launch_detached_restart_command()
+                # Fork: written HERE (not at request time) so the row lands inside the boot notice's
+                # planned-restart window of the death it explains.
+                try:
+                    from gateway.fork_ext.unclean_restart_notice import record_in_band_restart
+                    await asyncio.to_thread(
+                        record_in_band_restart, requester, detail=f"detached={detached} via_service={via_service}",
+                    )
+                except Exception:
+                    logger.debug("in-band restart ledger row failed", exc_info=True)
+                await asyncio.sleep(0.05)
+                entered_stop = True
+                await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+            except BaseException as exc:
+                # Fork (t_889c49cd): a restart task that ends before stop() must not leave the gateway
+                # refusing every turn for the life of the process. Reset only what request_restart set
+                # that gates new turns (_draining) and new restarts (_restart_*); no retry.
+                if not entered_stop:
+                    logger.warning(
+                        "Restart task ended before stop() (%s); clearing drain so new turns are accepted",
+                        "cancelled" if isinstance(exc, asyncio.CancelledError) else type(exc).__name__,
+                    )
+                    self._draining = False
+                    self._restart_task_started = False
+                    self._restart_requested = False
+                raise
 
         # NOT in _background_tasks: _stop_impl cancels those, which would skip _shutdown_event.set() / exit 75.
         # _run_restart is a short-lived self-terminating task (calls stop() then returns). Don't add it to
