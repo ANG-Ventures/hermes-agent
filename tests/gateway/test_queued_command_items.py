@@ -506,6 +506,7 @@ async def test_released_boomerang_turn_runs_before_the_plain_item_behind_it(monk
 
     async def agent_turn(event, source, key, generation):
         turns.append(event.text)
+        rig.timeline.append(("turn", event.text))
         return None
 
     rig.runner._hm_cmd_boomerang = boomerang_seed
@@ -521,7 +522,11 @@ async def test_released_boomerang_turn_runs_before_the_plain_item_behind_it(monk
         await asyncio.sleep(0.01)
     await asyncio.sleep(0.2)
     assert turns[:1] == ["BOOM seed"], (turns, rig.timeline)
-    assert "later" not in rig.timeline[:2]
+    for _ in range(200):   # the plain item behind it runs after the boomerang turn, once
+        if "later" in rig.timeline:
+            break
+        await asyncio.sleep(0.01)
+    assert rig.timeline == ["first", ("turn", "BOOM seed"), "later"], rig.timeline
 
 
 @pytest.mark.asyncio
@@ -671,3 +676,107 @@ async def test_no_room_in_the_queue_is_handled_exactly_as_main(monkeypatch, tmp_
     assert _active_texts(rig) == []
     rig.gate.set()
     await rig.settle(expect=1)
+
+
+# ------------------------------------------------------------------------------------ fix round (F159)
+
+def _from(user, text, **kw):
+    src = SessionSource(platform=Platform.TELEGRAM, chat_id="777", chat_type="dm", user_id=user)
+    return MessageEvent(text=text, message_type=MessageType.TEXT, source=src, message_id=f"{user}:{text}", **kw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flushed_by", ["timer", "second_message"])
+async def test_a_message_during_a_released_command_queues_behind_the_earlier_items(monkeypatch, tmp_path, flushed_by):
+    # F159 L5: while a released /model awaits, the slot holds the overflow head, so "later" (typed then, in
+    # queue text mode) runs after "earlier". At a85b256fc9ca the slot was empty: /model, later, earlier.
+    rig = _Rig(monkeypatch, tmp_path)
+    rig.adapter.gateway_runner = rig.runner
+    rig.adapter._busy_text_mode = "queue"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def awaiting_model(event):
+        rig.timeline.append(("model", event.get_command_args(), rig.runner._is_session_running(KEY)))
+        entered.set()
+        await release.wait()
+        return "switched"
+
+    rig.runner._handle_model_command = awaiting_model
+    await rig.start_first_turn()
+    assert _acked(await rig.busy("/model fable"))
+    await rig.runner._handle_message(_from("u2", "/queue earlier"))
+    rig.gate.set()
+    await asyncio.wait_for(entered.wait(), 5)
+    if flushed_by == "timer":
+        rig.adapter._busy_text_debounce_seconds = 0.01
+        await rig.adapter.handle_message(_msg("later"))
+        await asyncio.sleep(0.2)                      # the debounce timer fires during the await
+        expected = ["first", ("model", "fable", False), "earlier", "later"]
+    else:
+        rig.adapter._busy_text_debounce_seconds = 60.0
+        await rig.adapter.handle_message(_msg("later"))
+        await rig.adapter.handle_message(_from("u2", "x"))   # another sender's message flushes "later"
+        expected = ["first", ("model", "fable", False), "earlier\nx", "later"]   # x: main's merge into u2's
+    # The invariant, read during the await: the earlier item heads the queue (the orphan rescue would
+    # repair the end order in this rig, so the head is read here, where a85b256fc9ca has "later").
+    assert _active_texts(rig)[0].startswith("earlier"), _active_texts(rig)
+    release.set()
+    await rig.settle(expect=4)
+    await asyncio.sleep(0.3)
+    assert rig.timeline == expected, rig.timeline
+    assert _active_texts(rig) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["default", "debounce_flush"])
+async def test_behind_a_command_item_below_the_cap_a_fifo_place_at_the_cap_mains_path(monkeypatch, tmp_path, path):
+    # F159 L3: the base.py arms queue behind a command item only below the cap; at the cap they do what
+    # main does there (merge into the slot head), never past the cap.
+    for cap, expected in ((3, ["a", "/model fable", "b"]), (2, ["a\nb", "/model fable"])):
+        mp = pytest.MonkeyPatch()
+        try:
+            rig = _Rig(mp, tmp_path)
+            rig.adapter.gateway_runner = rig.runner
+            rig.runner._BUSY_QUEUE_MAX_PENDING = cap
+            await rig.start_first_turn()
+            rig.runner._enqueue_fifo(KEY, _msg("a"), rig.adapter)
+            rig.runner._enqueue_fifo(KEY, _msg("/model fable"), rig.adapter)
+            if path == "default":
+                await rig.adapter.handle_message(_msg("b"))
+            else:
+                rig.adapter._busy_text_debounce_seconds = 60.0
+                await rig.adapter._queue_text_debounce(KEY, _msg("b"))
+                assert await rig.adapter._flush_text_debounce_now(KEY) is True
+            assert _active_texts(rig) == expected, (cap, _active_texts(rig))
+            rig.gate.set()
+            await rig.settle(expect=1)
+        finally:
+            mp.undo()
+
+
+def test_at_the_cap_a_follow_up_behind_a_command_head_is_merged_as_on_main_not_dropped(monkeypatch, tmp_path):
+    # Prism da5e1333bc56: at the cap the run_inbound arm takes main's merge into the head; it never
+    # hands the event to the capped FIFO, which drops it.
+    rig = _Rig(monkeypatch, tmp_path)
+    rig.runner._BUSY_QUEUE_MAX_PENDING = 1
+    rig.runner._enqueue_fifo(KEY, _msg("/model fable"), rig.adapter)
+    photo = MessageEvent(text="look", message_type=MessageType.PHOTO, source=_source(), message_id="p1",
+                         media_urls=["/tmp/p.jpg"], media_types=["image/jpeg"])
+    rig.runner._hm_merge_pending_for_source(_source(), KEY, photo)
+    head = rig.adapter._pending_messages[KEY]
+    assert head.media_urls == ["/tmp/p.jpg"] and "look" in head.text
+    assert len(qm.active_items(rig.runner, KEY, rig.adapter)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["/queue /model fable", "/model fable"])
+async def test_an_event_without_gateway_control_never_queues_a_command_item(monkeypatch, tmp_path, text):
+    # Prism a7e480c2f3d9: both intake arms read the event's allow_gateway_control.
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    await rig.runner._handle_message(_msg(text, allow_gateway_control=False))
+    assert not any(qm.is_command_item(e) for e in qm.active_items(rig.runner, KEY, rig.adapter))
+    rig.gate.set()
+    await rig.settle(expect=1)
+    await asyncio.sleep(0.2)
+    assert not any(isinstance(t, tuple) for t in rig.timeline), rig.timeline

@@ -4380,7 +4380,8 @@ class GatewayTurnMixin:
 
     def _put_back_at_head(self, session_key: str, adapter: Any, event: Any) -> None:
         """Put a dequeued *event* back in the adapter slot; base.py's end-of-task drain hands it to a
-        fresh _handle_message with the rest still in overflow (the depth cap, a command item)."""
+        fresh _handle_message with the rest still in overflow. Callers: a command item at the turn's
+        drain, an orphaned command head, and the item promoted before a released command runs."""
         from gateway import queue_mgmt
         # The drain already promoted the overflow head into the slot; merging would REPLACE it
         # (two internal TEXT wakes never merge), losing an accepted wake (t_f36d21e8). Put the

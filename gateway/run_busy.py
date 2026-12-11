@@ -2278,7 +2278,7 @@ class GatewayBusySessionMixin:
             # when the stop outlived _hm_wait_for_stop_to_settle's bound.
             return t("gateway.busy.stop_settling", command=name)
         from gateway import queue_mgmt
-        if name in queue_mgmt.QUEUED_COMMANDS and queue_mgmt.queueable_command(event.text):
+        if name in queue_mgmt.QUEUED_COMMANDS and queue_mgmt.queueable_command(event.text, event.allow_gateway_control):
             item = await self._busy_queue_command_item(event, event.text, quick_key, source)
             if item is not None:   # else (no adapter slot, queue cap): handled as on main
                 return self._busy_command_item_ack(event, quick_key, source, item)
@@ -2371,7 +2371,7 @@ class GatewayBusySessionMixin:
         has_media = bool(getattr(event, "media_urls", None))
         if not queued_text and not has_media:
             return t("gateway.queue.usage")
-        if not has_media and queue_mgmt.queueable_command(queued_text):
+        if not has_media and queue_mgmt.queueable_command(queued_text, event.allow_gateway_control):
             item = await self._busy_queue_command_item(event, queued_text, quick_key, source)
             if item is not None:   # else (no adapter slot, queue cap): refused below as on main
                 return self._busy_command_item_ack(event, quick_key, source, item)

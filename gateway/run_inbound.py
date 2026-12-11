@@ -674,7 +674,7 @@ class GatewayInboundMixin:
                 # (a photo whose download failed), where main's slot holds the next item. Queue behind
                 # it instead, which refuses a leftover head as a merge target (read 3 P2-1).
                 _depth, _cap = self._queue_budget(_quick_key, adapter, event)
-                if _depth < _cap or getattr(event, "internal", False) or _command_head:
+                if _depth < _cap or getattr(event, "internal", False):
                     self._queue_or_replace_pending_event(_quick_key, event)
                     return
                 # At the queue cap a new slot is refused, where main merges into or replaces its head
@@ -1588,23 +1588,17 @@ class GatewayInboundMixin:
             return event, source, is_internal
 
     async def _hm_released_command(self, event: MessageEvent) -> Optional[str]:
-        """A released command item (t_a8df7897) runs through this handler as if typed at idle. When it
-        starts no turn (handled, refused, emergency stop, hook deny, exception), nothing promotes the
-        item behind it: promote the overflow head into the empty slot, once, for base.py to dispatch."""
+        """A released command item (t_a8df7897) runs through this handler as if typed at idle. The
+        overflow head goes into the empty slot BEFORE the handler awaits (F159 L5): a message arriving
+        meanwhile meets an occupied slot and queues behind it, and base.py's drain dispatches it after."""
         event._command_release_taken = True   # one-shot; the release mark stays for the orphan rescue
         key = self._session_key_for_source(event.source)
-        generation = getattr(self._session_state(key).persistent, "run_generation", None)
-        try:
-            return await self._handle_message(event)
-        finally:
-            with suppress(Exception):
-                adapter = self._delivery_adapter_for(event.source)
-                slot = getattr(adapter, "_pending_messages", None)
-                if (isinstance(slot, dict) and slot.get(key) is None
-                        and getattr(self._session_state(key).persistent, "run_generation", None) == generation):
-                    head = self._select_and_dequeue(key, adapter)
-                    if head is not None:   # keeps a successor the dequeue staged (Prism 44c035aeea76)
-                        self._put_back_at_head(key, adapter, head)
+        adapter = self._delivery_adapter_for(event.source)
+        if isinstance(getattr(adapter, "_pending_messages", None), dict) and adapter._pending_messages.get(key) is None:
+            head = self._select_and_dequeue(key, adapter)
+            if head is not None:   # keeps a successor the dequeue staged (Prism 44c035aeea76)
+                self._put_back_at_head(key, adapter, head)
+        return await self._handle_message(event)
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
