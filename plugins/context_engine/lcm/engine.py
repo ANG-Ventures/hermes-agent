@@ -1585,6 +1585,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     if generation_matches:
                         self._auxiliary_last_prompt_tokens[auxiliary_session_id] = prompt_tokens
             return
+        # The host reads this latch before calling here (turn_usage); consume it so only the
+        # first reading after a compaction that made progress can rearm the in-turn budget.
+        self._verify_compaction_cleared_threshold = False
         self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
@@ -2259,7 +2262,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         ``force`` and ``memory_context`` are part of the ContextEngine ABC
         contract; LCM has no engine-owned cooldown and builds its own lossless
         handoff, so both are accepted for signature parity and ignored.
+
+        ``_last_compression_made_progress`` is the host's signal to arm the
+        in-turn rearm latch (see ``turn_usage._should_rearm_compression_budget``).
+        Only a real ``compacted`` result counts; salvage, no-op, sanitize and
+        fail-open do not, so a compaction that changes nothing still spends
+        the turn's attempts.
         """
+        self._last_compression_made_progress = False
         try:
             compressed = self._compress_lossless(
                 messages,
@@ -2276,6 +2286,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 focus_topic=focus_topic,
             )
         self._mark_compression_not_degraded()
+        self._last_compression_made_progress = self._last_compression_status == "compacted"
         return compressed
 
     def _compress_lossless(self, messages: List[Dict[str, Any]],
