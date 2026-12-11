@@ -2276,6 +2276,12 @@ class GatewayBusySessionMixin:
             # The user already stopped this turn; "wait or /stop first" would be false. Reached only
             # when the stop outlived _hm_wait_for_stop_to_settle's bound.
             return t("gateway.busy.stop_settling", command=name)
+        if name in self._ROUTE_QUEUE_KINDS and (event.get_command_args() or "").strip():
+            # t_c8f8ebcb: a route change is recorded for this turn's end and applied there through
+            # the idle dispatcher; no running turn to attach to keeps the reject text below.
+            queued = self._queue_typed_route_command(event, name, quick_key)
+            if queued is not None:
+                return queued
         if handler_key:
             reject_key = self._BUSY_REJECT_TEXT.get(handler_key)
             if reject_key is not None:
@@ -2321,15 +2327,16 @@ class GatewayBusySessionMixin:
     async def _busy_stop_command(self, event: MessageEvent, quick_key: str, source):
         # Hard-kill: a soft interrupt can't reach a truly hung executor thread.
         from gateway.run import _INTERRUPT_REASON_STOP
+        dropped = self._drop_queued_route_requests(quick_key)  # before the interrupt: nothing applies
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command",
             **({"invoke_timing": event.invoke_timing} if isinstance(getattr(event, "invoke_timing", None), dict) else {}),
         )
         logger.info("STOP for session %s — agent interrupted, session lock released", quick_key)
-        suffix = ""
+        suffix = f"\n{dropped}" if dropped else ""
         try:  # never let the queue reminder break /stop
             from gateway import queue_mgmt
-            suffix = queue_mgmt.stop_reply_suffix(self, quick_key, self._delivery_adapter_for(source))
+            suffix += queue_mgmt.stop_reply_suffix(self, quick_key, self._delivery_adapter_for(source))
         except Exception:
             logger.warning("queue suffix skipped on /stop for %s", quick_key, exc_info=True)
         return EphemeralReply(t("gateway.stop.stopped") + suffix)
@@ -2341,11 +2348,17 @@ class GatewayBusySessionMixin:
         # Interrupt the agent first, then clear the adapter's pending queue so the stale "/reset" text
         # doesn't get re-processed as a user message after the interrupt completes. See #2170.
         from gateway import queue_mgmt
+        dropped = self._drop_queued_route_requests(quick_key)  # before the interrupt: nothing applies
         try:
             await self._interrupt_and_clear_session(
                 quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="new_command",
             )
-            return await self._handle_reset_command(event)
+            reply = await self._handle_reset_command(event)
+            if dropped and isinstance(reply, EphemeralReply):
+                reply = EphemeralReply(f"{reply}\n{dropped}", reply.ttl_seconds)
+            elif dropped:
+                reply = f"{reply}\n{dropped}" if reply else dropped
+            return reply
         finally:   # a raise must not leave the take's count for the next reset (PR-B F4)
             queue_mgmt.end_reset_note(self, quick_key)
 

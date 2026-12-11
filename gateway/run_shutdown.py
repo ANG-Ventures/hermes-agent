@@ -2108,6 +2108,14 @@ class GatewayShutdownMixin:
         # Notify all chats with active agents BEFORE draining — adapters are still connected here.
         await self._notify_active_sessions_of_shutdown()
         logger.info("Shutdown phase: notify_active_sessions done at +%.2fs", ctx.elapsed())
+        # t_c8f8ebcb: a queued /model, /reasoning or /fast is in memory only: drop it with one line
+        # now, while adapters are connected, so a turn finishing in the drain does not apply it.
+        _drop_queued = getattr(self, "_drop_queued_route_requests_at_shutdown", None)
+        if callable(_drop_queued):
+            try:
+                await _drop_queued()
+            except Exception:
+                logger.warning("queued route-change drop notice failed at shutdown", exc_info=True)
         # Fork: spool /stop-held /queue items NOW, before the drain. They are idle by definition
         # (no turn consumes them), and the late sweep in _stop_release_runtime_state never runs
         # when the shutdown watchdog force-exits a wedged drain; an unspooled held item is then

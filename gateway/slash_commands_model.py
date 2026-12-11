@@ -1019,6 +1019,10 @@ class GatewayModelCommandsMixin:
             return None, t("gateway.model.error_prefix", error=result.error_message)
         return result, None
 
+    # One turn-boundary store, per session and per KIND (t_c8f8ebcb): a person's typed /model,
+    # /reasoning or /fast mid-turn and the agent's session_model request share it. Applied in this order.
+    _ROUTE_QUEUE_KINDS = ("model", "reasoning", "fast")
+
     def _queue_agent_route_request(self, session_key: str, commands: list, *, user_id: str = "") -> Optional[str]:
         """Run ``commands`` (``/model ... --session``, ``/reasoning <level>``) through the typed
         handlers at this session's next turn boundary: as the adapter's post-delivery callback,
@@ -1028,9 +1032,8 @@ class GatewayModelCommandsMixin:
         ``user_id`` is the user whose message opened this turn: the commands run as that user, under
         the same slash-command access policy as if they had typed them.
 
-        One pending request per session: a later call in the same turn replaces the commands."""
-        from gateway.platforms.event import MessageEvent, MessageType
-
+        Last of each kind wins within a turn. A kind the person queued by typing it is never replaced
+        by the agent: the whole request is refused and nothing of it is queued."""
         source = self._agent_route_source(session_key)
         if source is None:
             return "this session has no routing origin; ask the user to type /model instead"
@@ -1041,6 +1044,32 @@ class GatewayModelCommandsMixin:
             denied = self._check_slash_access(source, text.split()[0].lstrip("/"))
             if denied:
                 return denied
+        queued = ((self.__dict__.get("_agent_route_requests") or {}).get(session_key) or {}).get("entries") or {}
+        entries = {}
+        for text in commands:
+            kind = text.split()[0].lstrip("/")
+            typed = queued.get(kind)
+            if typed is not None and typed["origin"] == "typed":
+                return f"the user queued {typed['text']} for this turn's end; their choice stands"
+            entries[kind] = {"text": text, "origin": "agent", "source": source}
+        return self._arm_route_request(session_key, source, entries)
+
+    def _queue_typed_route_command(self, event: MessageEvent, kind: str, session_key: str) -> Optional[str]:
+        """Busy path: record a person's typed /model, /reasoning or /fast for the running turn's end
+        and return the one-line acknowledgement; None when there is no running turn to attach to
+        (the caller keeps the reject text). The command runs at the boundary through the idle
+        dispatcher, so resolver, slash access, command hooks and handler are the idle ones."""
+        typed = dataclasses.replace(event)  # fields only: no inline-reply state from the busy path
+        entry = {"text": typed.text, "origin": "typed", "source": typed.source, "event": typed}
+        if self._arm_route_request(session_key, typed.source, {kind: entry}) is not None:
+            return None
+        return "queued: applies when this turn ends"
+
+    def _arm_route_request(self, session_key: str, source, entries: dict) -> Optional[str]:
+        """Merge ``entries`` into the session's store for the running turn and arm its one
+        post-delivery callback. Returns None when armed, else the refusal line."""
+        from gateway.platforms.event import MessageType
+
         adapter = None
         with contextlib.suppress(Exception):
             adapter = self._delivery_adapter_for(source)
@@ -1055,26 +1084,36 @@ class GatewayModelCommandsMixin:
         generation = getattr(active, "_hermes_run_generation", None)
         pending = self.__dict__.setdefault("_agent_route_requests", {})
         prior = pending.get(session_key)
-        pending[session_key] = {"commands": list(commands), "generation": generation}
         if prior is not None and prior.get("generation") == generation:
-            return None  # the callback registered earlier this turn reads the new commands
+            prior["entries"].update(entries)
+            return None  # the callback registered earlier this turn reads the new entries
+        pending[session_key] = {"generation": generation, "entries": dict(entries)}
         ctx = contextvars.copy_context()
 
         async def _apply() -> None:
-            request = pending.pop(session_key, None)
-            if not request:
-                return
-            for text in request["commands"]:
-                event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
-                handler = (self._handle_model_command if text.startswith("/model")
-                           else self._handle_reasoning_command)
+            request = pending.get(session_key)
+            if not request or request.get("generation") != generation:
+                return  # cleared (/stop, /new, shutdown), or a later turn's request: not ours
+            pending.pop(session_key, None)
+            for kind in self._ROUTE_QUEUE_KINDS:
+                entry = request["entries"].get(kind)
+                if entry is None:
+                    continue
+                text, entry_source = entry["text"], entry["source"]
                 try:
-                    reply = await handler(event)
+                    if entry["origin"] == "typed":
+                        _handled, reply = await self._hm_dispatch_idle_commands(
+                            entry["event"], entry_source, session_key)
+                    else:
+                        event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=entry_source)
+                        handler = (self._handle_model_command if kind == "model"
+                                   else self._handle_reasoning_command)
+                        reply = await handler(event)
                 except Exception as exc:
-                    logger.warning("agent-requested %s failed: %s", text.split()[0], exc, exc_info=True)
+                    logger.warning("queued %s failed: %s", text.split()[0], exc, exc_info=True)
                     reply = f"❌ {text.split()[0]} failed: {type(exc).__name__}"
                 if reply:
-                    await self._send_model_switch_followup(source, reply)
+                    await self._send_model_switch_followup(entry_source, reply)
 
         async def _after_delivery() -> None:
             # A fresh task: never the adapter's session task, so /model saves before it returns
@@ -1084,6 +1123,31 @@ class GatewayModelCommandsMixin:
         _after_delivery.post_delivery_timeout = 120.0  # a cold models.dev fetch can take 15 s
         adapter.register_post_delivery_callback(key, _after_delivery, generation=generation)
         return None
+
+    def _drop_queued_route_requests(self, session_key: str) -> str:
+        """Clear the session's queued /model, /reasoning, /fast (typed and agent) -> the one line
+        naming what was dropped, or "" when nothing was queued. /stop and /new call this before
+        they interrupt, so whichever of the cancel path or the stale discard runs first finds nothing."""
+        request = (self.__dict__.get("_agent_route_requests") or {}).pop(session_key, None)
+        entries = (request or {}).get("entries") or {}
+        texts = [entries[k]["text"] for k in self._ROUTE_QUEUE_KINDS if k in entries]
+        return f"dropped queued {', '.join(texts)}" if texts else ""
+
+    async def _drop_queued_route_requests_at_shutdown(self) -> int:
+        """Shutdown: queued route changes are in memory only. Drop each and tell its chat in one
+        line, so none is applied silently after the notice. Returns the sessions told."""
+        told = 0
+        for session_key in list(self.__dict__.get("_agent_route_requests") or {}):
+            request = (self.__dict__.get("_agent_route_requests") or {}).get(session_key) or {}
+            entries = request.get("entries") or {}
+            line = self._drop_queued_route_requests(session_key)
+            if not line:
+                continue
+            source = next((e["source"] for e in entries.values() if e["origin"] == "typed"),
+                          next(iter(entries.values()))["source"])
+            await self._send_model_switch_followup(source, f"{line} (gateway restart); send it again")
+            told += 1
+        return told
 
     def _agent_route_status(self, session_key: str) -> dict:
         """What ``session_key`` runs and where each part comes from (session override, channel
@@ -1134,9 +1198,9 @@ class GatewayModelCommandsMixin:
         if isinstance(live_rc, dict):  # what the live agent object sends now
             effort["serving_now"] = "none" if live_rc.get("enabled") is False else live_rc.get("effort", "medium")
         status = {"model": model, "effort": effort}
-        pending = (self.__dict__.get("_agent_route_requests") or {}).get(session_key)
-        if pending:
-            status["queued_for_next_turn"] = list(pending["commands"])
+        entries = ((self.__dict__.get("_agent_route_requests") or {}).get(session_key) or {}).get("entries") or {}
+        if entries:
+            status["queued_for_next_turn"] = [entries[k]["text"] for k in self._ROUTE_QUEUE_KINDS if k in entries]
         return status
 
     # -------------------------------------------------- /codex-runtime, /personality
