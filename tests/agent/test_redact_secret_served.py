@@ -336,3 +336,19 @@ def test_notes_tokens_never_masked_on_any_path_but_the_whole_note_is(fleet):
         assert word not in ss.served_values()
     assert ss.MASK in redact_sensitive_text(f"note: {note}")
     assert note not in redact_terminal_output(f"note: {note}\n", "cat note")
+
+
+def test_notes_codes_stay_masked_on_their_own(fleet):
+    """Prism 97f116dfe0c6: a note can hold backup codes. A code-shaped token stays a mask form on its own;
+    the note's words, model numbers, dates and addresses do not (t_0c30bfb4)."""
+    _record(fleet, "codes.json", "Backup codes: k7Qp2xRa m3Vt9LzB 48213907 a1b2c-3d4e5\n"
+                                  "Hub BT-B10 set 2026-12-10 at 192.168.1.25, ok")
+    _serve(fleet, "codes.json", cls="notes")
+    for code in ("k7Qp2xRa", "m3Vt9LzB", "48213907", "a1b2c-3d4e5"):
+        assert code not in redact_sensitive_text(f"use {code} now")  # outbound reply / general exact pass
+        assert code not in redact_terminal_output(f"code: {code}\n", "cat x")  # model-facing tool result
+    plain = "Backup the hub BT-B10 on 2026-12-10 at 192.168.1.25, then the codes."
+    assert redact_sensitive_text(plain) == plain
+    assert redact_terminal_output(plain + "\n", "cat x") == plain + "\n"
+    out = _ss().redact_served_in_stored("code m3Vt9LzB", SID, str(fleet / "profiles" / "worker"))
+    assert "m3Vt9LzB" not in out
