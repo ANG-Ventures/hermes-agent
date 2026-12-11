@@ -5,6 +5,7 @@ import { test } from 'vitest'
 import { resolveDesktopConnectionRequest } from './desktop-profile'
 import {
   appliedPrimaryWindowRoute,
+  fallbackWindowRoute,
   normalizeWindowConnectionRoute,
   registrySshPoolScopeByConnectionId,
   registrySshScopeForWindowRoute,
@@ -202,4 +203,45 @@ test('falls back to the canonical profile when the applied window had no route t
     profile: 'default',
     registryScoped: false
   })
+})
+
+test('the missing-profile fallback re-points the window to the stored preference, not the live pin', () => {
+  const registry = {
+    primary: 'studio',
+    connections: [
+      { id: 'local', kind: 'local' },
+      { id: 'studio', kind: 'remote' }
+    ]
+  } as never
+
+  const recorded = appliedPrimaryWindowRoute(registry, 'mercury')
+  // The preference was just cleared; the primary pin still says "mercury".
+  const next = fallbackWindowRoute(recorded, 'mercury', null)
+
+  assert.deepEqual(next, { connectionId: 'studio', profile: 'default', registryScoped: true })
+  // The reloaded window's first profile-less dial asks for the remote default.
+  assert.equal(resolveDesktopConnectionRequest(undefined, next, 'default').profile, 'default')
+})
+
+test('the missing-profile fallback keeps the checked source, never the registry primary', () => {
+  // Env-override remote A is unregistered; registry primary is gateway B.
+  // The window dialed A unscoped; the fallback must stay on A.
+  const recorded = { connectionId: null, profile: 'mercury', registryScoped: false }
+
+  assert.deepEqual(fallbackWindowRoute(recorded, 'mercury', null), {
+    connectionId: null,
+    profile: 'default',
+    registryScoped: false
+  })
+  assert.deepEqual(
+    fallbackWindowRoute({ connectionId: 'source-a', profile: 'mercury', registryScoped: true }, 'mercury', ' '),
+    { connectionId: 'source-a', profile: 'default', registryScoped: true }
+  )
+})
+
+test('the missing-profile fallback leaves a window that recorded another profile alone', () => {
+  const registry = { primary: 'studio', connections: [{ id: 'studio', kind: 'remote' }] } as never
+
+  assert.equal(fallbackWindowRoute(appliedPrimaryWindowRoute(registry, 'work'), 'mercury', null), null)
+  assert.equal(fallbackWindowRoute(undefined, 'mercury', null), null)
 })

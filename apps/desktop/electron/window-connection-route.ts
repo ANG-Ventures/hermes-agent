@@ -66,6 +66,24 @@ export function appliedPrimaryWindowRoute(
     : { connectionId: null, profile: key, registryScoped: false }
 }
 
+// The route a window that recorded `missingProfile` should carry after the
+// active-profile fallback: the same source identity it was dialing (the
+// gateway whose roster was checked), with only the profile replaced. Never
+// re-derive the source from the registry primary: an env-override remote is
+// not the registry primary, so that would move the window to another host.
+// Null when the window recorded another profile and its route stays as it is.
+export function fallbackWindowRoute(
+  previous: null | undefined | WindowConnectionRoute,
+  missingProfile: string,
+  fallbackProfile: null | string | undefined
+): null | WindowConnectionRoute {
+  if (!previous || previous.profile !== missingProfile) {
+    return null
+  }
+
+  return { ...previous, profile: String(fallbackProfile ?? '').trim() || 'default' }
+}
+
 export interface RegistrySshPoolEntry {
   registryConnectionId?: null | string
   ssh?: unknown
