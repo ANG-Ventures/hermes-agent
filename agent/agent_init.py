@@ -751,6 +751,8 @@ def _init_prompt_cache_config(agent):
         from agent.agent_runtime_helpers import cache_ttl_means_disabled
         from agent.prompt_caching import AUTO_CACHE_TTL, auto_cache_ttl_for_source
         _pc_cfg = _load_pc_cfg().get("prompt_caching", {}) or {}
+        from agent.conversation_loop import keep_tool_arg_order_flag
+        agent._keep_tool_arg_order = keep_tool_arg_order_flag(_pc_cfg.get("keep_tool_arg_order", True))
         _ttl = _pc_cfg.get("cache_ttl", "5m")
         if _ttl in {"5m", "1h"}:
             agent._cache_ttl = _ttl

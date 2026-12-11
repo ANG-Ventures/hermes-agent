@@ -908,7 +908,9 @@ DEFAULT_CONFIG = {
     # of every preserve_thinking lane (a-family Claude): "contiguous" sends every turn's thinking back
     # until compaction (each request reads the last one from cache); "latest" is the kill switch back
     # to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
-    "prompt_caching": {"cache_ttl": "5m", "preserve_thinking_window": "contiguous"},
+    # keep_tool_arg_order: Claude relay lanes replay tool-call arguments in the generated key order;
+    # false (or "false"/"no"/"off"/"0") sorts them on every lane again (read at agent init).
+    "prompt_caching": {"cache_ttl": "5m", "preserve_thinking_window": "contiguous", "keep_tool_arg_order": True},
     # OpenRouter settings. response_cache: X-OpenRouter-Cache header — identical requests return
     # cached responses at zero billing; independent of Anthropic prompt caching. response_cache_ttl:
     # seconds (1-86400), only used when response_cache is on. min_coding_score (0.0-1.0):

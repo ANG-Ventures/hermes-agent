@@ -7,7 +7,8 @@ only). Every other lane keeps today's sorted bytes, and
 
 import copy
 import json
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -28,10 +29,6 @@ def _clear_canon_cache():
     cl._canon_args_cache_bytes = 0
 
 
-def _config(cfg):
-    return patch("hermes_cli.config.read_raw_config_readonly", return_value=cfg)
-
-
 def _history(args=GENERATED):
     return [
         {"role": "user", "content": "edit it"},
@@ -41,10 +38,10 @@ def _history(args=GENERATED):
     ]
 
 
-def _sent_args(provider, cfg=None):
+def _sent_args(provider, keep=True):
     msgs = _history()
-    with _config(cfg or {}):
-        cl._canonicalize_api_tool_calls(msgs, cl._tool_args_sort_keys(provider))
+    agent = SimpleNamespace(provider=provider, _keep_tool_arg_order=keep)
+    cl._canonicalize_api_tool_calls(msgs, cl._tool_args_sort_keys(agent))
     return msgs[1]["tool_calls"][0]["function"]["arguments"]
 
 
@@ -61,16 +58,14 @@ def test_other_lanes_keep_todays_sorted_bytes(provider):
 
 
 def test_knob_off_restores_sorted_bytes_on_relay_lanes():
-    assert _sent_args("claude-alr", {"prompt_caching": {"keep_tool_arg_order": False}}) == SORTED
-    assert _sent_args("claude-alr", {"prompt_caching": {"keep_tool_arg_order": True}}) == KEPT
-    assert _sent_args("claude-alr", {"prompt_caching": {"other": 1}}) == KEPT
+    assert _sent_args("claude-alr", keep=False) == SORTED
+    assert _sent_args("claude-alr", keep=True) == KEPT
 
 
 def test_knob_off_is_byte_equal_to_main_over_a_growing_session():
     from tests.agent.test_canon_args_memo_parity import build_history, canonicalize_pass_OLD
     history = build_history(30)
-    with _config({"prompt_caching": {"keep_tool_arg_order": False}}):
-        sort = cl._tool_args_sort_keys("claude-alr")
+    sort = cl._tool_args_sort_keys(SimpleNamespace(provider="claude-alr", _keep_tool_arg_order=False))
     for k in range(1, 31):
         old_msgs, new_msgs = copy.deepcopy(history[: 2 * k]), copy.deepcopy(history[: 2 * k])
         canonicalize_pass_OLD(old_msgs)
@@ -110,8 +105,7 @@ def test_malformed_still_raises_to_the_repair_fallback():
 
 def test_anthropic_wire_input_carries_the_generated_order():
     msgs = _history()
-    with _config({}):
-        cl._canonicalize_api_tool_calls(msgs, cl._tool_args_sort_keys("claude-alr"))
+    cl._canonicalize_api_tool_calls(msgs, cl._tool_args_sort_keys(SimpleNamespace(provider="claude-alr")))
     _system, conv = convert_messages_to_anthropic(msgs)
     block = next(b for m in conv if m["role"] == "assistant" for b in m["content"] if b.get("type") == "tool_use")
     assert list(block["input"]) == ["path", "old_string", "new_string"]
@@ -124,44 +118,127 @@ def test_history_not_mutated():
     assert history == before
 
 
-# ── wiring: both send paths ask the lane ─────────────────────────────────────
+# ── behaviour through the real send paths (no private symbol: fails by bytes on base) ─────
 
-def test_summary_path_keeps_generated_order_on_a_relay_lane(tmp_path, monkeypatch):
-    from agent.chat_completion_helpers import _iteration_summary_api_messages
+# Today's sorted wire form, written out by hand (not computed with json.dumps(sort_keys=True)).
+SORTED_LITERAL = '{"new_string":"x = 2 \\u00e9","old_string":"x = 1","path":"/tmp/a.py"}'
+
+
+def _summary_agent(tmp_path, monkeypatch, profile_yaml=None, managed_yaml=None, env=None):
+    """A real AIAgent built from a profile config.yaml (and an optional managed overlay), so the
+    switch goes through the same merged reader as prompt_caching.cache_ttl."""
     from run_agent import AIAgent
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    home = tmp_path / "home"
+    home.mkdir()
+    if profile_yaml is not None:
+        (home / "config.yaml").write_text(profile_yaml)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    if managed_yaml is not None:
+        managed = tmp_path / "managed"
+        managed.mkdir()
+        (managed / "config.yaml").write_text(managed_yaml)
+        monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    else:
+        monkeypatch.delenv("HERMES_MANAGED_DIR", raising=False)
+    for k, v in (env or {}).items():
+        monkeypatch.setenv(k, v)
     agent = AIAgent(api_key="k", base_url="https://api.groq.com/openai/v1", provider="custom", model="m",
                     quiet_mode=True, skip_context_files=True, skip_memory=True)
     agent._cached_system_prompt = "SYS"
-
-    def _args():
-        out = _iteration_summary_api_messages(agent, [dict(m) for m in _history()])
-        return next(m for m in out if m.get("role") == "assistant")["tool_calls"][0]["function"]["arguments"]
-
-    with _config({}):
-        assert _args() == SORTED
-        agent.provider = "claude-alr"
-        assert _args() == KEPT
+    return agent
 
 
-def test_main_send_path_keeps_generated_order_on_a_relay_lane():
+def _summary_args(agent, provider):
+    from agent.chat_completion_helpers import _iteration_summary_api_messages
+    agent.provider = provider
+    out = _iteration_summary_api_messages(agent, [dict(m) for m in _history()])
+    return next(m for m in out if m.get("role") == "assistant")["tool_calls"][0]["function"]["arguments"]
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "custom", "anthropic", "openai-codex"])
+def test_non_relay_lane_sends_the_literal_sorted_string(tmp_path, monkeypatch, provider):
+    agent = _summary_agent(tmp_path, monkeypatch)
+    assert SORTED == SORTED_LITERAL
+    assert _summary_args(agent, provider) == SORTED_LITERAL
+
+
+def test_relay_lane_sends_generated_order_with_no_config(tmp_path, monkeypatch):
+    agent = _summary_agent(tmp_path, monkeypatch)
+    assert _summary_args(agent, "claude-alr") == KEPT
+
+
+_PC = "prompt_caching:\n  keep_tool_arg_order: {}\n"
+
+
+@pytest.mark.parametrize("case", [
+    {"managed_yaml": _PC.format("false")},                                  # managed overlay, profile unset
+    {"profile_yaml": _PC.format("'false'")},                                # quoted string
+    {"profile_yaml": _PC.format('"OFF"')},
+    {"profile_yaml": _PC.format("'No'")},
+    {"profile_yaml": _PC.format("'0'")},
+    {"profile_yaml": _PC.format("false")},
+    {"profile_yaml": _PC.format("${T3B4_KEEP_ORDER}"), "env": {"T3B4_KEEP_ORDER": "false"}},  # env value
+], ids=["managed-overlay", "quoted-false", "OFF", "No", "string-0", "bool-false", "env-value"])
+def test_switch_off_sorts_on_a_relay_lane(tmp_path, monkeypatch, case):
+    agent = _summary_agent(tmp_path, monkeypatch, **case)
+    assert _summary_args(agent, "claude-alr") == SORTED_LITERAL
+
+
+@pytest.mark.parametrize("value", ["true", "'yes'", "'maybe'", "[1]", "{a: 1}"])
+def test_switch_on_or_unknown_keeps_generated_order(tmp_path, monkeypatch, value):
+    agent = _summary_agent(tmp_path, monkeypatch, profile_yaml=_PC.format(value))
+    assert _summary_args(agent, "claude-alr") == KEPT
+
+
+def test_profile_true_does_not_override_a_managed_false(tmp_path, monkeypatch):
+    agent = _summary_agent(tmp_path, monkeypatch, profile_yaml="model: m\n", managed_yaml=_PC.format("false"))
+    assert _summary_args(agent, "claude-alr") == SORTED_LITERAL
+
+
+def _main_path_sends(provider, *, fallback_to=None, keep=None):
+    """Drive run_conversation; return the tool-call arguments each API request carried. With
+    ``fallback_to`` the first request fails and the turn's fallback moves the agent to that
+    provider before the retry (the mid-turn relay -> plain case)."""
     from tests.agent.test_tool_call_incremental_persistence import _make_agent, _mock_response
+    agent = _make_agent()
+    agent.provider = provider
+    if keep is not None:
+        agent._keep_tool_arg_order = keep
+    sent = []
 
-    def _run(relay, cfg):
-        agent = _make_agent()
-        sent = []
+    def _create(*a, **kw):
+        assistant = next(m for m in kw["messages"] if m.get("role") == "assistant" and m.get("tool_calls"))
+        sent.append(assistant["tool_calls"][0]["function"]["arguments"])
+        if fallback_to is not None and len(sent) == 1:
+            raise _FallbackError("upstream refused")
+        return _mock_response(content="ok")
 
-        def _create(*a, **kw):
-            sent.append(copy.deepcopy(kw))
-            return _mock_response(content="ok")
+    def _activate(*a, **kw):
+        agent.provider = fallback_to
+        return True
 
-        agent.client.chat.completions.create.side_effect = _create
-        with patch("agent.relay_lanes.is_relay_backed", return_value=relay), _config(cfg), \
-                patch.object(agent, "_save_trajectory"), patch.object(agent, "_cleanup_task_resources"):
-            agent.run_conversation("next", conversation_history=_history())
-        assistant = next(m for m in sent[0]["messages"] if m.get("role") == "assistant" and m.get("tool_calls"))
-        return assistant["tool_calls"][0]["function"]["arguments"]
+    def _raw_create(*a, **kw):  # relay lanes read response headers through with_raw_response
+        resp = _create(*a, **kw)
+        return MagicMock(parse=MagicMock(return_value=resp), headers={})
 
-    assert _run(False, {}) == SORTED
-    assert _run(True, {}) == KEPT
-    assert _run(True, {"prompt_caching": {"keep_tool_arg_order": False}}) == SORTED
+    agent.client.chat.completions.create.side_effect = _create
+    agent.client.chat.completions.with_raw_response.create.side_effect = _raw_create
+    with patch.object(agent, "_try_activate_fallback", side_effect=_activate), \
+            patch.object(agent, "_has_pending_fallback", return_value=True), \
+            patch.object(agent, "_save_trajectory"), patch.object(agent, "_cleanup_task_resources"):
+        agent.run_conversation("next", conversation_history=_history())
+    return sent
+
+
+class _FallbackError(Exception):
+    status_code = 401
+
+
+def test_main_send_path_relay_keeps_and_plain_sorts():
+    assert _main_path_sends("openrouter") == [SORTED_LITERAL]
+    assert _main_path_sends("claude-alr") == [KEPT]
+    assert _main_path_sends("claude-alr", keep=False) == [SORTED_LITERAL]
+
+
+def test_mid_turn_relay_to_plain_fallback_sends_kept_then_sorted():
+    assert _main_path_sends("claude-alr", fallback_to="openrouter") == [KEPT, SORTED_LITERAL]
