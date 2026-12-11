@@ -870,6 +870,7 @@ def _abandoned_record(args: dict[str, Any], cfg: dict[str, Any]) -> TurnRecord |
             "chat_id": args.get("chat_id"),
             "chat_name": args.get("chat_name"),
             "turn_exit_reason": args.get("reason"),
+            "terminal_error": args.get("terminal_error"),
             "reasoning_effort": args.get("reasoning_effort"),
             "model_slot": args.get("model_slot"),
             "provisional": True,
