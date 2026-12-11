@@ -449,7 +449,10 @@ import {
   profileNameFromDeleteRequest,
   resolveRouteProfile
 } from './profile-delete-routing'
-import { migrateActiveProfileIfMissing as migrateActiveProfileIfMissingPure } from './profile-migration'
+import {
+  migrateActiveProfileIfMissing as migrateActiveProfileIfMissingPure,
+  remoteLacksActiveProfile
+} from './profile-migration'
 import { prepareProfileRenameLifecycle, profileRenameFromRequest } from './profile-rename-routing'
 import {
   assembleSidebarSessionSlices,
@@ -9091,8 +9094,54 @@ function migrateActiveProfileIfMissing() {
       fs.mkdirSync(path.dirname(target), { recursive: true })
       writeFileAtomic(target, JSON.stringify(decision, null, 2))
     },
-    isValidProfileName: p => PROFILE_NAME_RE.test(p)
+    isValidProfileName: p => PROFILE_NAME_RE.test(p),
+    // Remote primary: this machine's gateway.pid / state.db say nothing about
+    // the remote's profiles (a local `mercury` gateway pinned a profile the
+    // remote lacked, so the sidebar 404ed into "No sessions yet").
+    isRemote: () => globalRemoteActive()
   })
+}
+
+// A remote primary with no profile of the stored active name answers every
+// profile-scoped read with 404 and the sidebar shows "No sessions yet". Drop
+// the preference and re-home on the remote's default profile, the same path
+// as hermes:profile:set(null). Only for the shared global remote: per-profile
+// overrides and SSH backends may map a desktop alias onto another remote name.
+async function dropActiveProfileMissingOnRemote(connection, profile: null | string) {
+  if (!profile || profile === 'default' || connection?.ssh) {
+    return
+  }
+
+  const route = profileRouteOptions(profile)
+
+  if (!route.globalRemote || route.profileRemoteOverride || route.backendProfile) {
+    return
+  }
+
+  let body
+
+  try {
+    body = await getJsonForBackend(connection, '/api/profiles', { timeoutMs: 8_000 })
+  } catch (error) {
+    rememberLog(`[profile] could not list remote profiles to check "${profile}": ${(error as Error)?.message || error}`)
+
+    return
+  }
+
+  if (!remoteLacksActiveProfile(profile, body) || readActiveDesktopProfile() !== profile) {
+    return
+  }
+
+  try {
+    assertCanMutateManagedPrimaryRouting()
+  } catch {
+    return
+  }
+
+  rememberLog(`[profile] remote ${connection.baseUrl} has no profile "${profile}"; falling back to the default profile`)
+  writeActiveDesktopProfile(null)
+  await teardownPrimaryBackendAndWait()
+  mainWindow?.reload()
 }
 
 // Sanitize a connection config into the renderer-facing shape. With no
@@ -12918,6 +12967,7 @@ async function runHermesStart({ supervisorRecovery = false }: { supervisorRecove
       // and file panels don't spawn wsl.exe (or the interactive install prompt
       // on WSL-less machines) for unresolvable paths. (#66433)
       setWslBridgeProfileState(primaryProfile, false)
+      void dropActiveProfileMissingOnRemote(setup.connection, primaryProfile)
 
       return setup.connection
     }

@@ -27,6 +27,14 @@ export interface MigrationDeps {
   now: () => number
   writeJson: (path: string, payload: MigrationDecision) => void
   isValidProfileName: (name: string) => boolean
+  /**
+   * True when the primary backend is a remote host (global remote / registry
+   * primary). Local gateway.pid files and state.db files then describe THIS
+   * machine, not the host the Desktop talks to, so they must not seed the
+   * active profile: a local-only profile 404s on the remote and the sidebar
+   * shows no sessions. Only the explicit legacy CLI choice is honored.
+   */
+  isRemote?: () => boolean
 }
 
 export interface MigrationDecision {
@@ -280,8 +288,10 @@ export function migrateActiveProfileIfMissing(desktopProfileConfigPath: string, 
 
   const legacyActive = readLegacyActiveProfile(deps.legacyActivePath, deps.readFileSync, deps.isValidProfileName)
 
-  const allProfiles = withDefaultCandidate(listProfileDirs(deps))
-  const running = findRunningGatewayProfiles(deps.profilesRoot, allProfiles, deps)
+  // Remote primary: no local rung (running gateway, state.db) may seed.
+  const remote = Boolean(deps.isRemote?.())
+  const allProfiles = remote ? [] : withDefaultCandidate(listProfileDirs(deps))
+  const running = remote ? [] : findRunningGatewayProfiles(deps.profilesRoot, allProfiles, deps)
   const candidates = running.length > 1 ? running : allProfiles
 
   const decision = decideMigration(legacyActive, running, candidates, deps, dbPath =>
@@ -308,4 +318,27 @@ export function migrateActiveProfileIfMissing(desktopProfileConfigPath: string, 
   deps.writeJson(desktopProfileConfigPath, decision)
 
   return true
+}
+
+/**
+ * True when a remote primary's `/api/profiles` body proves the stored active
+ * profile does not exist there (every profile-scoped read would 404 and the
+ * sidebar would show "No sessions yet"). Fail-open: an unreadable, empty or
+ * malformed roster never drops the preference, and `default`/null never needs
+ * dropping.
+ */
+export function remoteLacksActiveProfile(active: null | string, profilesBody: unknown): boolean {
+  if (!active || active === 'default') {
+    return false
+  }
+
+  const rows = (profilesBody as { profiles?: unknown } | null)?.profiles
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return false
+  }
+
+  const names = rows.map(row => String((row as { name?: unknown } | null)?.name ?? '').trim()).filter(Boolean)
+
+  return names.length > 0 && !names.includes(active)
 }

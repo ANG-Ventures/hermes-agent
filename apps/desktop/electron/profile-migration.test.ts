@@ -29,6 +29,7 @@ import {
   profileStateDbPath,
   readExistingPreference,
   readLegacyActiveProfile,
+  remoteLacksActiveProfile,
   scoreStateDb,
   withDefaultCandidate
 } from './profile-migration'
@@ -684,4 +685,86 @@ test('migrateActiveProfileIfMissing leaves a still-correct heuristic pin alone',
 
   assert.equal(migrateActiveProfileIfMissing('/cfg/active-profile.json', deps), false)
   assert.equal(written, null)
+})
+
+// ---------------------------------------------------------------------------
+// Remote primary (t_6554f9be): a local gateway must not seed the active profile
+// ---------------------------------------------------------------------------
+
+test('migrateActiveProfileIfMissing does not seed a local running gateway in remote mode', () => {
+  // MBP 2026-12-11: connection.json mode=remote, the MBP runs its own
+  // `mercury` gateway, the remote has no mercury -> 33 x 404, empty sidebar.
+  let written: unknown = null
+
+  const fs = makeFs({
+    '/home/u/.hermes/profiles/mercury/gateway.pid': { content: '{"pid":42}' },
+    '/home/u/.hermes/profiles/mercury/state.db': { size: 500 * 1024 * 1024, mtime: NOW - 60_000 }
+  })
+
+  const deps = baseDeps({
+    ...fs,
+    isHermesProcess: (pid: number) => pid === 42,
+    isRemote: () => true,
+    writeJson: (_p: string, payload: unknown) => {
+      written = payload
+    }
+  })
+
+  assert.equal(migrateActiveProfileIfMissing('/cfg/active-profile.json', deps), false)
+  assert.equal(written, null)
+})
+
+test('migrateActiveProfileIfMissing in remote mode clears a heuristic pin from local state', () => {
+  let written: unknown = null
+
+  const fs = makeFs({
+    '/cfg/active-profile.json': { content: '{"profile":"mercury","_migrated":true}' },
+    '/home/u/.hermes/profiles/mercury/state.db': { size: 500 * 1024 * 1024, mtime: NOW - 60_000 }
+  })
+
+  const deps = baseDeps({
+    ...fs,
+    isRemote: () => true,
+    writeJson: (_p: string, payload: unknown) => {
+      written = payload
+    }
+  })
+
+  assert.equal(migrateActiveProfileIfMissing('/cfg/active-profile.json', deps), true)
+  assert.deepEqual(written, { profile: null })
+})
+
+test('migrateActiveProfileIfMissing in remote mode still honors the legacy CLI choice', () => {
+  let written: unknown = null
+
+  const fs = makeFs({
+    '/home/u/.hermes/active_profile': { content: 'coder\n' },
+    '/home/u/.hermes/profiles/mercury/gateway.pid': { content: '{"pid":42}' }
+  })
+
+  const deps = baseDeps({
+    ...fs,
+    isHermesProcess: (pid: number) => pid === 42,
+    isRemote: () => true,
+    writeJson: (_p: string, payload: unknown) => {
+      written = payload
+    }
+  })
+
+  assert.equal(migrateActiveProfileIfMissing('/cfg/active-profile.json', deps), true)
+  assert.deepEqual(written, { profile: 'coder' })
+})
+
+test('remoteLacksActiveProfile is true only when a readable roster omits the profile', () => {
+  const roster = { profiles: [{ name: 'default' }, { name: 'apollo' }] }
+
+  assert.equal(remoteLacksActiveProfile('mercury', roster), true)
+  assert.equal(remoteLacksActiveProfile('apollo', roster), false)
+  assert.equal(remoteLacksActiveProfile('default', roster), false)
+  assert.equal(remoteLacksActiveProfile(null, roster), false)
+  // Fail-open: no roster, empty roster, malformed body never drop the preference.
+  assert.equal(remoteLacksActiveProfile('mercury', null), false)
+  assert.equal(remoteLacksActiveProfile('mercury', { profiles: [] }), false)
+  assert.equal(remoteLacksActiveProfile('mercury', { error: 'nope' }), false)
+  assert.equal(remoteLacksActiveProfile('mercury', { profiles: [{}] }), false)
 })
