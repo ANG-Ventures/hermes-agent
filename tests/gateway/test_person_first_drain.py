@@ -682,3 +682,22 @@ async def test_steer_fallback_refuses_a_command_before_the_agent_runs(rig, agent
     assert qm.active_items(runner, SK, adapter) == []
     plain = await runner._busy_steer_command(_text("/steer hello", "h"), SK, _source())
     assert plain != reply and [e.text for e in qm.active_items(runner, SK, adapter)] == ["hello"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["/new", "/disk-cleanup status"])
+async def test_a_drained_event_that_may_not_control_the_gateway_is_text(rig, caplog, monkeypatch, text):
+    """Prism 058221f14b4c (round 2): a plugin injection carries allow_gateway_control=False, so the idle
+    dispatch reads it as text. The drain safety net honours that and delivers it instead of discarding."""
+    import hermes_cli.plugins as plugins
+    monkeypatch.setattr(plugins, "get_plugin_commands", lambda: {"disk-cleanup": {"description": "x"}})
+    runner, adapter, *_ = rig
+    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
+    assert qm.command_word(text)
+    injected = MessageEvent(text=text, message_type=MessageType.TEXT, source=_source(), message_id="p",
+                            internal=True, allow_gateway_control=False, wake_kind="plugin")
+    runner._queue_or_replace_pending_event(SK, injected)
+    with caplog.at_level("INFO"):
+        event, pending = await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, _source(), SK)
+    assert _label(event, pending) == text
+    assert "Discarding command" not in caplog.text

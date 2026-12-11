@@ -4461,9 +4461,11 @@ class GatewayTurnMixin:
             self._queue_leftover_steer(result["pending_steer"], source, session_key, internal=_steer_internal,
                                        display_metadata=result.get(_LEFTOVER_STEER_META) or {})
 
-        # Safety net: a pending slash command is never passed to the agent as user input.
+        # Safety net: a pending slash command is never passed to the agent as user input. An event
+        # that may not control the gateway (plugin injection, digest) is text at idle too (Prism 058221f14b4c).
         from gateway.queue_mgmt import command_word
-        _pending_cmd_word = command_word(pending) if pending else None
+        _may_command = pending_event is None or pending_event.allow_gateway_control
+        _pending_cmd_word = command_word(pending) if pending and _may_command else None
         if _pending_cmd_word:
             logger.info(
                 "Discarding command '/%s' from pending queue — "
