@@ -612,6 +612,45 @@ def test_a_document_warm_with_an_empty_session_id_is_never_stored_or_injected(
     assert "DOC_SESSION_A" not in out and "Local Docs" not in out
 
 
+@pytest.mark.parametrize("rotate_to", ["session-B", "", None])
+def test_a_document_is_injected_only_into_the_session_that_warmed_it(monkeypatch, tmp_path, rotate_to):
+    """Reader case (t_033794f2): warm a document under session A, start a REAL
+    build_turn_context() under A, rotate the id before consume. The built message carries the
+    turn's own mem0 row and no document; without the rotation it carries A's document."""
+    import agent.turn_context as tc
+    from tests.agent.test_turn_context import _build
+
+    p = _provider(monkeypatch, tmp_path)
+    _docs_on(monkeypatch, p, title="DOC_SESSION_A")
+    c = _Numbered()
+    c.gate.set()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    q = "what did we decide about the deploy pipeline"
+    real = tc._collect_pre_llm_call_context
+    rotate = {"on": True}
+
+    def hooks(a, *args, **kwargs):
+        if rotate["on"]:
+            a.session_id = rotate_to          # after the turn start, before the prefetch
+        return real(a, *args, **kwargs)
+
+    monkeypatch.setattr(tc, "_collect_pre_llm_call_context", hooks)
+    agent = _agent_on(p, "session-A")
+    p.queue_prefetch("where is the local dns split documented", session_id="session-A")
+    p._prefetch_future.result(timeout=5)
+    assert "session-A" in p._docs_ready
+    out = _build(agent, user_message=q).ext_prefetch_cache
+    assert out == "## Mem0 Memory\n- row-1"                     # own row survives the rotation
+    assert "DOC_SESSION_A" not in out and "Local Docs" not in out
+
+    rotate["on"] = False                                          # control: same id at consume
+    agent.session_id = "session-A"
+    p.queue_prefetch("where is the local dns split documented", session_id="session-A")
+    p._prefetch_future.result(timeout=5)
+    own = _build(agent, user_message=q).ext_prefetch_cache
+    assert own.startswith("## Mem0 Memory\n- row-") and "DOC_SESSION_A" in own
+
+
 def test_a_turn_that_found_the_cap_full_injects_no_documents(monkeypatch, tmp_path, caplog):
     """Reader case (t54_edges): a saturated fifth turn with its own ready document got it injected."""
     p = _provider(monkeypatch, tmp_path, prefetch_wait_s=0.05)

@@ -2196,11 +2196,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._turn_inflight -= 1
             job.done.set()
 
-    def _consume_turn_handle(self, handle: "_TurnSearch", query: str) -> str:
+    def _consume_turn_handle(self, handle: "_TurnSearch", query: str, session_id: Any = "") -> str:
         """Serve the turn that holds ``handle``, once. Wait for its own search up to its deadline,
         never past it; a ready result is used whenever it finished. Timeout, error or a search that
         never ran: no mem0 block. Only this wait moves the breaker. The document block is the one
-        warmed for the handle's own non-empty session id; a busy turn gets none."""
+        warmed for the handle's own non-empty session id, injected only when the consuming call's
+        ``session_id`` is that same id (a rotated or emptied id gets none); a busy turn gets none."""
         with self._turn_lock:
             if handle.consumed:
                 return ""
@@ -2237,6 +2238,8 @@ class Mem0MemoryProvider(MemoryProvider):
         if handle.session_id:
             with self._prefetch_lock:
                 docs_block = self._docs_ready.pop(handle.session_id, "")
+            if session_id != handle.session_id:
+                docs_block = ""   # the id rotated or emptied before consume: never inject it into another session
         if docs_block:
             head, _, rest = docs_block.partition("\n")
             docs_block = f"{head}\n{_DOCS_PREVIOUS_LABEL}" + (f"\n{rest}" if rest else "")
@@ -2248,7 +2251,7 @@ class Mem0MemoryProvider(MemoryProvider):
             # Only the handle this provider gave the caller at on_turn_start; no handle, no block.
             if not isinstance(turn_handle, _TurnSearch) or turn_handle.provider is not self:
                 return ""
-            return self._consume_turn_handle(turn_handle, query)
+            return self._consume_turn_handle(turn_handle, query, session_id)
         future = self._prefetch_future
         # Breaker open: queue_prefetch submitted nothing new, so the only in-flight future is the
         # one already stuck on the dead store. Joining it again would charge every turn the full
