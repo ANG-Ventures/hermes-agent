@@ -170,7 +170,7 @@ class _TurnSearch:
     ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
 
     __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
-                 "done", "result", "error", "answered", "consumed")
+                 "done", "result", "error", "answered", "fallback", "consumed")
 
     def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
                  status: str = "started", reason: str = ""):
@@ -185,6 +185,7 @@ class _TurnSearch:
         self.result = ""
         self.error: Optional[BaseException] = None
         self.answered = False   # the store answered the /search
+        self.fallback = ""      # the rows before Gate B, set when the store answered
         self.consumed = False
 
 
@@ -2179,10 +2180,14 @@ class Mem0MemoryProvider(MemoryProvider):
         The store exchange ends by started + _TURN_SEARCH_DEADLINE_S whatever the store does."""
         def _answered() -> None:
             job.answered = True
+
+        def _candidates(text: str) -> None:
+            job.fallback = text
+            job.answered = True
         try:
             job.result = self._mem0_prefetch_leg(
                 job.query, gate_b_budget=lambda: job.deadline - time.monotonic(), on_answer=_answered,
-                deadline=job.started + _TURN_SEARCH_DEADLINE_S, log_qtext=False)
+                deadline=job.started + _TURN_SEARCH_DEADLINE_S, log_qtext=False, on_candidates=_candidates)
         except Exception as e:
             job.error = e
             logger.debug("mem0 turn search failed: %s", _error_fields(e))
@@ -2210,7 +2215,13 @@ class Mem0MemoryProvider(MemoryProvider):
                 t0 = time.monotonic()
                 finished = handle.done.wait(timeout=max(0.0, handle.deadline - t0))
                 waited = time.monotonic() - t0
-                if not finished:
+                if not finished and handle.answered:
+                    # The store answered and Gate B is still running: its fail-open rows, and the
+                    # store counts as up (a slow embed is not a store failure).
+                    mem0_text = handle.fallback
+                    self._record_success()
+                    self._log_turn_wait(handle, "ok", waited, " gate_b=unfinished")
+                elif not finished:
                     # Same as a join timeout: a store that never answers trips the breaker.
                     self._record_failure()
                     self._log_turn_wait(handle, "timeout", waited)
@@ -2268,14 +2279,17 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _mem0_prefetch_leg(self, query: str, *, gate_b_budget: Callable[[], float],
                            on_answer: Optional[Callable[[], None]] = None,
-                           deadline: Optional[float] = None, log_qtext: bool = True) -> str:
+                           deadline: Optional[float] = None, log_qtext: bool = True,
+                           on_candidates: Optional[Callable[[str], None]] = None) -> str:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3, Gate B. Returns the memory
         lines to inject ("" = inject nothing). A store error raises; the caller records it.
         ``gate_b_budget()`` is the time Gate B may spend, read when Gate B starts.
         ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs).
         ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
         /search exchange ends, and Gate B's embed ends within its own budget; ``log_qtext=False``
-        logs the query's length instead of its text on the success line."""
+        logs the query's length instead of its text on the success line. ``on_candidates(text)`` gets
+        the rows as they stand before Gate B (current-turn jobs: the fallback if Gate B is still running
+        when the turn stops waiting)."""
         query = _cap_query(query)
         # GATE A (specificity, PRIMARY — spec v0.6): a pure-acknowledgment turn
         # ("yes please","ok do it") carries no recall intent, so inject NOTHING and
@@ -2337,6 +2351,9 @@ class Mem0MemoryProvider(MemoryProvider):
         _gap_outcome = "gap_disabled"
         if results:
             results, _gap_outcome = self._apply_rerank_gap(query, results)
+        if on_candidates is not None:
+            # The store answered: hand over the rows Gate B would fail open to, before it runs.
+            on_candidates("\n".join(f"- {r.get('memory')}" for r in results or [] if r.get("memory")))
         # GATE B (cosine, weak SECONDARY): a substantive query passed Gate A, so
         # trim any truly-orthogonal candidate (cos < low floor) that slipped into
         # the top-5. Budget = gate_b_budget(): the time left before the caller's ceiling

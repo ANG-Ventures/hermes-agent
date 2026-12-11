@@ -878,3 +878,52 @@ def test_a_fast_failure_logs_an_error_outcome_with_type_and_status_only(
     assert p._consecutive_failures == 1
     for r in caplog.records:
         assert q not in r.getMessage() and "MEMORY_CANARY" not in r.getMessage()
+
+
+# ---- Prism round 1 (#892) ------------------------------------------------------------------------
+def test_a_slow_gate_b_injects_the_answered_rows_and_never_trips_the_breaker(monkeypatch, tmp_path, caplog):
+    """The store answered fast, Gate B's embed outlives the turn's wait: the turn injects the rows
+    Gate B would fail open to, and five such turns leave the breaker closed."""
+    p = _provider(monkeypatch, tmp_path, prefetch_wait_s=1.1,
+                  prefetch_relevance_floor={"enabled": True, "min_cosine": 0.5})
+    monkeypatch.setattr(p, "_get_client", lambda: _Client())
+
+    def slow_embed(texts, **k):
+        time.sleep(1.3)
+        return None
+
+    monkeypatch.setattr(p, "_dedup_embed", slow_embed)
+    caplog.set_level(logging.INFO)
+    for i in range(5):
+        q = f"where is the backup schedule for the nas {i}"
+        assert _turn(p, q) == f"## Mem0 Memory\n- row for <{q}>"
+    assert p._consecutive_failures == 0 and not p._is_breaker_open()
+    lines = _wait_lines(caplog)
+    assert len(lines) == 5 and all("outcome=ok" in l and "gate_b=unfinished" in l for l in lines)
+
+
+def test_overlapping_consumers_on_one_manager_each_get_their_own_result(monkeypatch, tmp_path):
+    """Turn A waits on its held search inside prefetch_all while turn B, on the same manager,
+    consumes its ready search: B gets its row (the manager's one-prefetch-per-provider guard no
+    longer drops a handle consumer)."""
+    p = _provider(monkeypatch, tmp_path, prefetch_wait_s=1.0)
+    qa, qb = "where is the backup schedule for the nas", "what did we decide about the deploy pipeline"
+    release = threading.Event()
+    c = _Client(hold={qa: release})
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    mm = MemoryManager()
+    mm.add_provider(p)
+    ha = mm.on_turn_start(1, qa, session_id="s")
+    hb = mm.on_turn_start(2, qb, session_id="s")
+    out = {}
+    ta = threading.Thread(target=lambda: out.update(a=mm.prefetch_all(qa, session_id="s", turn_handles=ha)))
+    ta.start()
+    time.sleep(0.2)                      # A is inside prefetch_all, waiting on its held search
+    assert ta.is_alive()
+    t0 = time.monotonic()
+    out["b"] = mm.prefetch_all(qb, session_id="s", turn_handles=hb)
+    assert time.monotonic() - t0 < 0.3
+    release.set()
+    ta.join(5)
+    assert out["b"] == f"## Mem0 Memory\n- row for <{qb}>"
+    assert out["a"] == f"## Mem0 Memory\n- row for <{qa}>"

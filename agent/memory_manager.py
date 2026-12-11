@@ -558,6 +558,10 @@ class MemoryManager:
             kwargs["turn_handle"] = turn_handle
         if provider.name == "builtin":
             return provider.prefetch(query, **kwargs)
+        if turn_handle is not None:
+            # A handle consumer is bounded by its own deadline and serves only its own turn, so it
+            # runs inline: the one-in-flight-per-provider guard below must not drop an overlapping turn.
+            return self._spill_prefetch(provider, provider.prefetch(query, **kwargs) or "", session_id)
 
         result_box: Dict[str, Any] = {}
 
@@ -589,7 +593,9 @@ class MemoryManager:
                 self._external_prefetch_threads.pop(provider.name, None)
         if "error" in result_box:
             raise result_box["error"]
-        result = result_box.get("value", "")
+        return self._spill_prefetch(provider, result_box.get("value", ""), session_id)
+
+    def _spill_prefetch(self, provider: MemoryProvider, result: str, session_id: str) -> str:
         if result and result.strip():
             # Prefetch is stamped into the user turn's api_content and replayed every later turn;
             # spill oversized results like plugin hook output so one provider can't inflate the prefix.
