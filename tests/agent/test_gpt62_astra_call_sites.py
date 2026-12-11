@@ -120,6 +120,25 @@ def test_sanitizer_applies_to_astra_wire_model(wire):
     assert "temperature" not in kw
 
 
+# The sanitizer must not write into the caller's request_overrides: a reused reasoning dict keeps its effort.
+def test_sanitizer_leaves_caller_reasoning_dict_unchanged():
+    from agent.transports import get_transport
+
+    transport = get_transport("codex_responses")
+    r = {"effort": "none"}
+    kw = transport.build_kwargs(
+        model="gpt-5.6-sol", messages=[{"role": "user", "content": "Hi"}], tools=[], base_url=OPENAI_URL,
+        request_overrides={"model": "gpt-6.3-astra", "reasoning": r},
+    )
+    assert kw["reasoning"] == {"effort": "low"}
+    assert r == {"effort": "none"}
+    kw2 = transport.build_kwargs(
+        model="gpt-5.6-sol", messages=[{"role": "user", "content": "Hi"}], tools=[], base_url=OPENAI_URL,
+        request_overrides={"model": "gpt-5.6-sol", "reasoning": r},
+    )
+    assert kw2["reasoning"] == {"effort": "none"}
+
+
 # agent/transports/codex.py:390: deliberately NOT applied to gpt-6.2-astra. The branch downgrades an
 # Astra on an undeclared relay to the legacy none..xhigh ladder; both origins 400 ``none`` for
 # gpt-6.2-astra, so it keeps its own low..max ladder there (same as gpt-6.2-sol).
