@@ -666,3 +666,19 @@ def test_text_that_names_no_command_still_passes(rig, text):
     assert not runner._leftover_steer_names_a_command(text)
     runner._queue_leftover_steer(text, _source(), SK, display_metadata={})
     assert [e.text for e in runner._session_state(SK).conversation.queued_events] == [text]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_slot", ["starting", "none"])
+@pytest.mark.parametrize("text", ["/new", "/new@Bot"])
+async def test_steer_fallback_refuses_a_command_before_the_agent_runs(rig, agent_slot, text):
+    """Prism 058221f14b4c: the startup and no-agent /steer fallbacks queued the payload raw, so a
+    second "/new@Bot" behind a discarded one reached the idle dispatch. They refuse it as /queue does."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    runner, adapter, *_ = rig
+    runner._session_state(SK).turn.agent = _AGENT_PENDING_SENTINEL if agent_slot == "starting" else None
+    reply = await runner._busy_steer_command(_text(f"/steer {text}", "s"), SK, _source())
+    assert reply == qm.refuse_command_prompt("/new") is not None
+    assert qm.active_items(runner, SK, adapter) == []
+    plain = await runner._busy_steer_command(_text("/steer hello", "h"), SK, _source())
+    assert plain != reply and [e.text for e in qm.active_items(runner, SK, adapter)] == ["hello"]

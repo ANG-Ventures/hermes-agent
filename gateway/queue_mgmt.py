@@ -532,16 +532,19 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
 def command_word(text: str) -> Optional[str]:
     """The gateway command *text* names, or None. The one queue-side check: the command word is
     normalised as the idle dispatch does (``MessageEvent.get_command``: leading whitespace, case,
-    an ``@botname`` suffix), then resolved by name or alias, so "/new@Bot" is "new" here too."""
+    an ``@botname`` suffix; a word still holding "/" is a path, so "//new" is text), then resolved
+    as ``_hm_resolve_command`` does (alias -> canonical, a gateway-known built-in or plugin command).
+    Config quick-command aliases are not seen here (they need the runner's config)."""
     parts = (text or "").split(None, 1)
     if not parts or not parts[0].startswith("/"):
         return None
     word = parts[0][1:].lower().split("@", 1)[0]
-    if not word:
+    if not word or "/" in word:
         return None
     try:
-        from hermes_cli.commands import resolve_command
-        return word if resolve_command(word) else None
+        from hermes_cli.commands import is_gateway_known_command, resolve_command
+        found = resolve_command(word)
+        return word if is_gateway_known_command(found.name if found else word) else None
     except Exception:
         return None
 

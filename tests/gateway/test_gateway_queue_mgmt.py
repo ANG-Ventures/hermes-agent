@@ -311,6 +311,67 @@ def test_refuse_command_prompt_reads_botname_suffix_as_the_idle_dispatch_does():
         assert qm.command_word(text) == MessageEvent(text=text).get_command(), text
 
 
+_PLUGIN_CMD = "t-bbc9-plugcmd"
+_QUICK_ALIAS = "t-bbc9-alias"
+# The orchestrator's string table (t_bbc96808, 2026-12-10 20:07): every row must get the same
+# answer from the queue side (qm.command_word) and the idle dispatch (_hm_resolve_command).
+_TABLE = (
+    "/model x", "/MODEL x", " /model x", "/model@Bot x", "/model@OtherBot x", "//model x", "/m x",
+    "/reasoning high", "/fast on", "/fast status", "/model", "/boomerang do it", "/boomerang",
+    "/new", "/new@Bot", "//new", "/stop@Bot", f"/{_PLUGIN_CMD} go", "/notacommand x",
+    "/Users/x/file", "/a/b", "/quit", "plain text",
+)
+# Named, expected disagreement: a config quick-command alias is expanded by the idle dispatch
+# (_hm_quick_commands reads the runner's config); the queue side has no runner config to read.
+_EXPECTED_DISAGREE = {f"/{_QUICK_ALIAS} gpt": (None, "model")}
+
+
+async def _idle_command(runner, text):
+    """Which command the idle dispatch runs for *text*, or None (its canonical name)."""
+    from hermes_cli.commands import is_gateway_known_command
+    event = _cmd(text)
+    runner._hm_model_effort_typo(event)
+    _handled, _result, _command, canonical = await runner._hm_resolve_command(event, _source(), KEY)
+    return canonical if canonical and is_gateway_known_command(canonical) else None
+
+
+def _queue_command(text):
+    from hermes_cli.commands import resolve_command
+    word = qm.command_word(text)
+    found = resolve_command(word) if word else None
+    return found.name if found else word
+
+
+@pytest.fixture
+def idle_rig(rig, monkeypatch):
+    import hermes_cli.plugins as plugins
+    runner, _adapter = rig
+    monkeypatch.setattr(plugins, "get_plugin_commands", lambda: {_PLUGIN_CMD: {"description": "x"}})
+    runner._hm_quick_commands = lambda: {_QUICK_ALIAS: {"type": "alias", "target": "/model"}}
+    runner._check_slash_access = lambda source, canonical: None
+
+    async def _no_hooks(event, source, key, command, canonical):
+        return False, None, None
+    runner._hm_command_hooks = _no_hooks
+    return runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap", ["{}", "/queue {}", "/queue edit 1 {}"])
+@pytest.mark.parametrize("text", _TABLE + tuple(_EXPECTED_DISAGREE))
+async def test_queue_side_and_idle_dispatch_name_the_same_command(idle_rig, wrap, text):
+    payload = text
+    if wrap != "{}":   # the text the queue stores and later hands to the idle dispatch
+        op = qm.classify(_cmd(wrap.format(text)))
+        assert op.kind == ("edit" if "edit" in wrap else "add")
+        payload = op.text
+    queue_says, idle_says = _queue_command(payload), await _idle_command(idle_rig, payload)
+    if text in _EXPECTED_DISAGREE:
+        assert (queue_says, idle_says) == _EXPECTED_DISAGREE[text]
+    else:
+        assert queue_says == idle_says, (payload, queue_says, idle_says)
+
+
 @pytest.mark.asyncio
 async def test_busy_queue_add_refuses_a_command_with_a_botname(rig):
     runner, adapter = rig
