@@ -108,6 +108,17 @@ def test_page_secret_digit_value_still_tokenized(fleet):
     assert "AB12CD" not in out
 
 
+def test_letter_only_recovery_codes_still_tokenized(fleet):
+    # Prism d183e8180b3c: the digit gate is scoped to page-secret only. A recovery block of
+    # letter-only codes (class "recovery", not page-secret) must still mask code by code.
+    _record(fleet, "rec.json", "abcdefgh ijklmnop")
+    _serve(fleet, "rec.json", cls="recovery")
+    out = redact_sensitive_text("code abcdefgh here")
+    assert "abcdefgh" not in out
+    out2 = redact_sensitive_text("code ijklmnop here")
+    assert "ijklmnop" not in out2
+
+
 def test_list_gains_a_line_mid_session(fleet):
     _record(fleet, "one.json", "FirstSecret-1")
     _serve(fleet, "one.json")

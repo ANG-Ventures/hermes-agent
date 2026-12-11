@@ -266,12 +266,12 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = (), known_reply: tu
             continue
         if value is None:
             continue
-        for form in _forms(value, tokens=any(ch.isdigit() for ch in value)):
+        for form in _forms(value, tokens=(cls != 'page-secret' or any(ch.isdigit() for ch in value))):
             if len(values) >= _MAX_VALUES_PER_SESSION:
                 _count("cap_reached")
                 break
             values[form] = None
-        for form in _forms(value, tokens=(cls != _NOTES_CLASS and any(ch.isdigit() for ch in value))):
+        for form in _forms(value, tokens=(cls != _NOTES_CLASS and (cls != 'page-secret' or any(ch.isdigit() for ch in value)))):
             if form in values:
                 reply[form] = None
     return (tuple(sorted(values, key=len, reverse=True)), tuple(sorted(reply, key=len, reverse=True)))
