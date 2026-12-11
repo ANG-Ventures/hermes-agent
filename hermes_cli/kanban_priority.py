@@ -170,7 +170,7 @@ def waiting_by_host(cards, plan, *, routes, local_host: str, board=None, default
     return out
 
 
-def publish_waiting(conn, waiting, *, verdicts=None, client=None):
+def publish_waiting(conn, waiting, *, verdicts=None, client=None, withdraw_only=None):
     """Enqueue/withdraw only this board's own units through the pair door; never replace a host queue.
 
     Every destination host is resolved BEFORE any door call; one the host table does not name is the class-2 config
@@ -179,6 +179,9 @@ def publish_waiting(conn, waiting, *, verdicts=None, client=None):
     restarted dispatcher still withdraws a moved card (Prism 39f15c5b2c09). Fault taxonomy (2026-11-05): a Refused
     (missing token, typed auth/invalid) latches the door (class 2); an Unreachable starts the transport backoff
     (class 3); either stops this publish. Returns {(host, unit_id): error} for what failed.
+
+    ``withdraw_only`` (a set of task ids, t_f3587344) makes it a delta: only those cards' live units are withdrawn
+    and every other live unit stays where it is. The dispatcher's tail passes an empty ``waiting``: it never enqueues.
     """
     from hermes_cli import kanban_priority_door as door
     from hermes_cli import kanban_priority_faults as faults
@@ -187,7 +190,7 @@ def publish_waiting(conn, waiting, *, verdicts=None, client=None):
     if client is None:
         client = door._client()
     try:
-        errors = _publish_waiting(conn, waiting, verdicts, client, door)
+        errors = _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only)
     except _Stop as stop:
         errors = stop.errors
     for (hid, uid), why in errors.items():
@@ -235,7 +238,7 @@ def _drop_stale(current, hid, uid, why) -> None:
     _log.warning("kanban door: dropped published unit %s on %s from the record: %s", uid, hid, why)
 
 
-def _publish_waiting(conn, waiting, verdicts, client, door):
+def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
     from hermes_cli import kanban_priority_faults as faults
     plan = []
     for host, cards in waiting.items():
@@ -249,7 +252,12 @@ def _publish_waiting(conn, waiting, verdicts, client, door):
         plan.append((host, hid, [(card, door.unit_id(conn, card["id"])) for card in cards]))
     current = door.load_published(conn)
     pending = door.load_pending_withdrawals(conn)
-    wanted = {(hid, uid) for _, hid, rows in plan for _, uid in rows}
+    if withdraw_only is not None:
+        gone = tuple(door.unit_id(conn, tid).rsplit("-", 1)[0] + "-" for tid in withdraw_only)
+        wanted = {pair for pair in current if not pair[1].startswith(gone)} if gone else set(current)
+    else:
+        wanted = set()
+    wanted |= {(hid, uid) for _, hid, rows in plan for _, uid in rows}
     if not plan and not current and not pending:
         return {}                # no allocd call made: proves nothing about publish health (Prism 0056dc604414)
     errors = {}
