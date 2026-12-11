@@ -279,6 +279,17 @@ async def test_t1_bare_model_and_fast_keep_mains_reply(monkeypatch, tmp_path):
     assert rig.timeline == ["first"]
 
 
+@pytest.mark.asyncio
+async def test_the_english_ack_says_lost_on_restart_literally(monkeypatch, tmp_path):
+    # Pinned against a literal, not the locale lookup: the person is told up front (ruling-a8df-899-r4).
+    rig = _Rig(monkeypatch, tmp_path)
+    await rig.start_first_turn()
+    reply = await rig.busy("/model fable")
+    assert "Lost if the gateway restarts first" in str(reply), reply
+    rig.gate.set()
+    await rig.settle(expect=2)
+
+
 # --------------------------------------------------------------------------------------------- T2
 
 
