@@ -969,6 +969,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
         inline = kvi.inline_prose_refusal("create", "--body", args.body)
         if inline:
             return kvi.refuse("create", inline)
+    # One expression for --why and the write, so both give the same factory-first answer (t_0cc370de).
+    creator_task_id = (os.environ.get("HERMES_KANBAN_TASK") if is_dispatcher_owned_worker_context() else None)
     if getattr(args, "why", False):
         problems = [] if (args.title or "").strip() else ["title: missing or empty"]
         if not getattr(args, "assignee", None):
@@ -976,6 +978,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
         from hermes_cli import kanban_operator_read as _kor
         if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
             problems.append(f"body: {operator_read}")
+        if (factory := kb.factory_first_refusal(args.title, args.body, creator_task_id)):
+            problems.append(f"body: {factory}")
         with kbc.connect_closing() as conn:
             print(kvi.why_report(conn, "create", None, problems))
         return 0
@@ -1105,8 +1109,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 # Only the caller's own choice; create_task applies the default and records which.
                 boomerang_wake=getattr(args, "boomerang_wake", None),
                 initial_status=getattr(args, "initial_status", "running"),
-                creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
-                                 if is_dispatcher_owned_worker_context() else None),
+                creator_task_id=creator_task_id,
                 forced_status=_kwp.resolve_park_status(
                     initial_status=getattr(args, "initial_status", "running"),
                     triage=bool(getattr(args, "triage", False)),

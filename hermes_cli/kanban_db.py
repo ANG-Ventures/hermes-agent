@@ -6158,6 +6158,18 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
         % (", ".join(sorted(repos)), ", ".join(FACTORY_KIND_VALUES), FACTORY_FALLBACK_MIN_CHARS))
 
 
+def factory_first_refusal(title: Optional[str], body: Optional[str],
+                          creator_task_id: Optional[str] = None) -> Optional[str]:
+    """The :func:`check_factory_first` refusal message, or None when the card would be admitted. Never raises."""
+    try:
+        check_factory_first(title, body, creator_task_id)
+    except FactoryFirstError as exc:
+        return str(exc)
+    except Exception:
+        return None
+    return None
+
+
 def mint_cap_ledger_path(conn: sqlite3.Connection) -> Optional[Path]:
     """``<board db>.mint-cap.jsonl`` beside the connection's own db file; None for an in-memory/unnamed db.
 

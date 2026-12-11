@@ -319,3 +319,50 @@ def test_kind_line_inside_fenced_block_is_read_as_written(kanban_home):
     body = FOS + "\n```\nkind: host\n```\n"
     with kb.connect() as conn:
         assert kb.create_task(conn, title="relay gate flake", body=body, created_by="apollo")
+
+
+# ---- t_0cc370de: ``kanban create --why`` predicts the factory-first refusal the write gives.
+@pytest.fixture
+def cli_board(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_OWNER_PID",
+                 kb.CRON_JOB_ID_ENV, "HERMES_CRON_SCRIPT", kb.OPERATOR_TOKEN_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    return home
+
+
+def _why(body):
+    import argparse
+
+    from hermes_cli import kanban as kc
+
+    root = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(root.add_subparsers())
+    args = root.parse_args(["kanban", "create", "relay gate flake", "--body", body, "--unhomed",
+                            "--assignee", "daedalus", "--why"])
+    return kc._cmd_create(args)
+
+
+def test_why_reports_factory_first_refusal(cli_board, capsys):
+    assert _why(FOS) == 0
+    out = capsys.readouterr().out
+    assert "input: body: factory first: ang-ventures/fleet-ops-scripts is a factory repo" in out
+    assert "no refusal predicted" not in out
+    with kb.connect() as conn:
+        assert _count(conn) == 0
+
+
+@pytest.mark.parametrize("extra", ["\nfactory-fallback: factory poller is down until the NAS is back",
+                                   "\nkind: review"])
+def test_why_no_factory_problem_with_fallback_or_exempt_kind(cli_board, capsys, extra):
+    assert _why(FOS + extra) == 0
+    out = capsys.readouterr().out
+    assert "factory first" not in out
+    assert "no refusal predicted" in out
