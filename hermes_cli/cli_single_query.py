@@ -462,6 +462,35 @@ def _collect_kanban_task_images(single_query_images):
     return single_query_image_urls
 
 
+def _start_abandoned_turn_record(agent, signum, fired):
+    """Write the provisional interrupted ``turns`` row for ``agent``'s in-flight turn on a helper thread.
+
+    A ``chat --oneshot`` stopped by its caller's deadline gets SIGTERM, then SIGKILL 1 s later
+    (``tools.environments.local._kill_process_group_posix``), inside the 1.5 s interrupt grace, so the
+    unwind never reached ``on_session_end`` and Blackbox kept the turn's ``turn_api_calls`` with no
+    ``turns`` row (12-11 02:37 Gemini probe, t_6d360c1b). Same provisional record as ``hermes -z``
+    (#704): a real row written later supersedes it. ``fired`` makes it once-only. Never raises.
+    """
+    import threading
+
+    if agent is None or fired.is_set():
+        return None
+    fired.set()
+
+    def _record():
+        with suppress(Exception):
+            from agent.turn_finalizer import emit_abandoned_session_ends
+
+            emit_abandoned_session_ends([agent], f"signal_{int(signum)}")
+
+    try:
+        recorder = threading.Thread(target=_record, name="single-query-abandon-record", daemon=True)
+        recorder.start()
+        return recorder
+    except Exception:
+        return None
+
+
 def _install_single_query_signal_handlers(cli):
     """Route SIGINT/SIGTERM/SIGHUP through agent.interrupt() before unwinding; kanban workers hard-exit.
 
@@ -470,6 +499,20 @@ def _install_single_query_signal_handlers(cli):
     """
     from cli import _arm_exit_watchdog_on_shutdown_signal, _finalize_signaled_kanban_worker, _flush_logging_and_stdio, _interrupt_agent_for_signal
     import signal as _signal
+    import threading as _threading
+
+    _abandon_fired = _threading.Event()
+    try:
+        # Resolved now, not in the handler: the config read and a cold import take locks the
+        # interrupted main thread may hold (hermes_cli.cron._install_abandon_on_signal).
+        import importlib
+
+        from hermes_cli.cron import _abandon_record_wait_secs
+
+        importlib.import_module("agent.turn_finalizer")
+        _record_wait = _abandon_record_wait_secs()
+    except Exception:
+        _record_wait = 35.0
 
     def _kill_foreground_and_exit(*_):
         # The worker's command runs in its own process group: SIGKILL it or it outlives os._exit.
@@ -490,7 +533,14 @@ def _install_single_query_signal_handlers(cli):
             _agent._turn_terminal_error = (
                 getattr(_agent, "_current_turn_id", None), f"signal_{int(signum)}",
             )
+        # Record BEFORE the grace below: a caller's SIGKILL can land inside it. Kanban workers
+        # write their real row in _finalize_signaled_kanban_worker below.
+        _recorder = None
+        if signum != _signal.SIGINT and not os.environ.get("HERMES_KANBAN_TASK"):
+            _recorder = _start_abandoned_turn_record(_agent, signum, _abandon_fired)
         _interrupt_agent_for_signal(_agent, signum)
+        if _recorder is not None:
+            _recorder.join(timeout=_record_wait)
         # Kanban: a non-daemon worker blocked in _wait_for_process survives KeyboardInterrupt
         # and the dispatcher sees 'running' forever, so os._exit(0) (SIGALRM deadman guards
         # a blocking flush). That skips atexit + the token-drain hook, hence the explicit flush.

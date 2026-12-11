@@ -138,7 +138,11 @@ _TEXT_TABLE: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
                     "opus limit", "hit your limit", "out of extra usage")),
     ("rate_upstream", ("exceed your account's rate limit",
                        "exceeded your account's rate limit",
-                       "rate limit", "rate_limit", "too many requests")),
+                       "rate limit", "rate_limit", "too many requests",
+                       # Google's quota rejection: gemini-bridge 429 "Google answered
+                       # 429 RESOURCE_EXHAUSTED ..." rendered "unclassified error"
+                       # under a "rate limit" label (t_e6cdb807).
+                       "resource_exhausted")),
 )
 
 # Relay-synthetic error bodies -> the hop the relay states for them under

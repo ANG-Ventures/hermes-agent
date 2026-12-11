@@ -4132,6 +4132,8 @@ def _delegate_task_impl(
     credentials_cfg: Optional[Dict[str, Any]] = None,
     sign_grant: Optional[Dict[str, Any]] = None,
     reasoning_effort: Optional[str] = None,
+    # Internal: the retired id delegate_task rewrote into ``model``; the live manifest records both (t_af1571d1).
+    _model_requested: Optional[str] = None,
     # Internal callers only (t_cbd87e59, the boomerang wake's fresh child): the child runs on the
     # parent's route (lane, model, chain, filters) and inherits none of its history.
     parent_route_only: bool = False,
@@ -4520,6 +4522,7 @@ def _delegate_task_impl(
 
     live_deleg_id, live_writers, live_paths = create_live_transcripts(
         task_list, context, model=creds.get("model"), provider=creds.get("provider"),
+        model_requested=_model_requested,
         # A detached child writes the transcripts its dispatch advertised.
         delegation_id=(_recovery_spec or {}).get("live_delegation_id") or None,
     )
@@ -5326,12 +5329,23 @@ def delegate_task(*args, model: Optional[str] = None, force_model: Optional[str]
     G7 (t_1e1450d1): sessions copied a retired id out of their own context; the lane still
     served it, so the registry check passed. The provider is kept and the result says so in
     one ``model_rewritten`` line. ``force_model`` keeps the id as given.
+
+    t_af1571d1: only a SPAWN is checked (list/steer/stop never look at ``model``); a retired id
+    whose successor chain is broken is refused, never run as given; the live manifest records
+    the requested id next to the dispatched one.
     """
     note = None
-    if model and not (force_model or "").strip():
-        from hermes_cli.model_registry import retired_rewrite
+    spawn = str(kwargs.get("action") or "").strip().lower() in ("", "spawn")
+    if spawn and model and not (force_model or "").strip():
+        from hermes_cli.model_registry import retired_resolve
 
-        model, note = retired_rewrite(model)
+        requested = model
+        model, note, refusal = retired_resolve(model)
+        if refusal:
+            logger.warning("delegate_task: refused %s", refusal)
+            return tool_error(f"delegate_task: {refusal}")
+        if note:
+            kwargs["_model_requested"] = requested
     out = _delegate_task_impl(*args, model=model, force_model=force_model, **kwargs)
     if not note:
         return out

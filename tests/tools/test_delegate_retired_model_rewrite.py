@@ -115,3 +115,72 @@ def test_live_agent_dispatch_forwards_force_model(monkeypatch):
     run_agent.AIAgent._dispatch_delegate_task(object.__new__(run_agent.AIAgent),
                                               {"goal": "g", "model": "gpt-6.1-sol", "force_model": "prism re-cert"})
     assert seen["force_model"] == "prism re-cert"
+
+
+# ── t_af1571d1: spawn resolves a literal retired id to the chain end, or refuses on a broken chain ──
+
+def _write_successors(home, successors):
+    (home / "config" / "model-successors.json").write_text(json.dumps({"successors": successors}), encoding="utf-8")
+
+
+FULL_CHAIN = {"gpt-5.6-sol": "gpt-6-sol", "gpt-6-sol": "gpt-6.1-sol", "gpt-6.1-sol": "gpt-6.2-sol"}
+
+
+def test_spawn_dispatches_the_chain_end_and_manifest_records_both_ids(home, tmp_path, monkeypatch):
+    from tools import delegation_live_log as dll
+
+    _write_successors(home, FULL_CHAIN)
+    seen = _capture(monkeypatch, json.dumps({"status": "dispatched"}))
+    out = json.loads(delegate_tool.delegate_task(goal="g", model="gpt-5.6-sol", provider="openai-codex",
+                                                 parent_agent=object()))
+    assert (seen["model"], seen["provider"], seen["_model_requested"]) == ("gpt-6.2-sol", "openai-codex", "gpt-5.6-sol")
+    assert out["model_rewritten"].startswith("model rewritten: gpt-5.6-sol -> gpt-6.2-sol")
+    # The manifest the impl writes from those kwargs carries both ids; a detached re-write keeps the requested one.
+    monkeypatch.setattr(dll, "live_transcript_root", lambda: tmp_path / "live")
+    deleg_id, _w, _p = dll.create_live_transcripts([{"goal": "g"}], model=seen["model"], provider=seen["provider"],
+                                                   model_requested=seen["_model_requested"])
+    manifest_path = tmp_path / "live" / deleg_id / "manifest.json"
+    assert (json.loads(manifest_path.read_text())["model"],
+            json.loads(manifest_path.read_text())["model_requested"]) == ("gpt-6.2-sol", "gpt-5.6-sol")
+    dll.create_live_transcripts([{"goal": "g"}], model="gpt-6.2-sol", delegation_id=deleg_id)
+    assert json.loads(manifest_path.read_text())["model_requested"] == "gpt-5.6-sol"
+
+
+@pytest.mark.parametrize("action", ["list", "steer", "stop"])
+def test_control_actions_never_look_at_model(home, monkeypatch, action):
+    # Prism 63c932d646e5: a broken chain (gpt-6-sol has no successor here) must not block list/steer/stop,
+    # and a retired id there is neither rewritten nor noted.
+    for model in ("gpt-5.6-sol", "gpt-6.1-sol"):
+        seen = _capture(monkeypatch, json.dumps({"status": "ok"}))
+        out = json.loads(delegate_tool.delegate_task(action=action, subagent_id="s1", message="m", model=model,
+                                                     parent_agent=object()))
+        assert seen["model"] == model and seen["action"] == action
+        assert "_model_requested" not in seen and out == {"status": "ok"}
+
+
+def test_alias_and_provider_colon_strings_pass_untouched(home, monkeypatch):
+    # Literal ids only: no alias expansion, no provider:model re-encoding (Prism 034916cf1b96).
+    import hermes_cli.model_switch as ms
+
+    monkeypatch.setattr(ms, "resolve_model_pair_for_storage", lambda m, p=None: ("gpt-6.1-sol", "cpa"))
+    for given in ("oldsol", "openai-codex:gpt-5.6-sol"):
+        seen = _capture(monkeypatch, json.dumps({"status": "ok"}))
+        out = json.loads(delegate_tool.delegate_task(goal="g", model=given, parent_agent=object()))
+        assert seen["model"] == given and "model_rewritten" not in out and "_model_requested" not in seen
+
+
+@pytest.mark.parametrize("successors,why", [
+    ({"gpt-5.6-sol": "gpt-6-sol"}, "gpt-6-sol is retired with no successor"),
+    ({"gpt-5.6-sol": "gpt-6-sol", "gpt-6-sol": "gpt-5.6-sol"}, "gpt-5.6-sol loops back"),
+])
+def test_broken_chain_refuses_spawn_only(home, monkeypatch, successors, why):
+    _write_successors(home, successors)
+    seen = _capture(monkeypatch, json.dumps({"status": "dispatched"}))
+    out = json.loads(delegate_tool.delegate_task(goal="g", model="gpt-5.6-sol", provider="openai-codex",
+                                                 parent_agent=object()))
+    assert not seen
+    assert "model_retired: gpt-5.6-sol is retired" in out["error"] and why in out["error"]
+    # The same model string on a control action is not refused.
+    seen = _capture(monkeypatch, json.dumps({"status": "ok"}))
+    assert json.loads(delegate_tool.delegate_task(action="stop", subagent_id="s1", model="gpt-5.6-sol",
+                                                  parent_agent=object())) == {"status": "ok"}

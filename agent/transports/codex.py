@@ -409,7 +409,7 @@ def _codex_efforts_for_route(model: Any, base_url: Any, *, is_codex_backend: boo
 
         if openai_model_rejects_reasoning(str(model or "")):
             return ()
-    # An id in NO_DISABLE_TIER_PREFIXES (gpt-6.2-astra) keeps its own ladder on a relay: the legacy set
+    # An id in NO_DISABLE_TIER_PREFIXES (gpt-6.2-astra, gpt-6.3-astra) keeps its own ladder on a relay: the legacy set
     # carries ``none``, which both origins 400 for it (measured 2026-11-18, t_eb830c20).
     bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
     if is_astra_model(model) and not bare.startswith(NO_DISABLE_TIER_PREFIXES) and not (
@@ -430,7 +430,10 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
     reasoning = kwargs.get("reasoning")
     if isinstance(reasoning, dict):
         requested = str(reasoning.get("effort") or "").strip().lower()
-        reasoning["effort"] = clamp_effort(requested, CODEX_ASTRA_EFFORTS) if requested else "low"
+        # A copy: ``reasoning`` may be the caller's request_overrides dict (kwargs.update shares it).
+        kwargs["reasoning"] = {
+            **reasoning, "effort": clamp_effort(requested, CODEX_ASTRA_EFFORTS) if requested else "low",
+        }
     for key in ("temperature", "top_p", "top_logprobs", "logprobs", "prompt_cache_retention"):
         kwargs.pop(key, None)
     include = kwargs.get("include")
@@ -815,7 +818,8 @@ class ResponsesApiTransport(ProviderTransport):
                     "(use request_overrides={'extra_body': ...} for wire-only fields)."
                 )
 
-        _sanitize_astra_request_kwargs(kwargs, model, params.get("base_url"))
+        # The contract of the model that RECEIVES the request: an override may swap it in either direction.
+        _sanitize_astra_request_kwargs(kwargs, wire_model, params.get("base_url"))
 
         _bound_prompt_cache_key_field(kwargs)
 
