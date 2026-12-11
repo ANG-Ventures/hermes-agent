@@ -430,7 +430,10 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
     reasoning = kwargs.get("reasoning")
     if isinstance(reasoning, dict):
         requested = str(reasoning.get("effort") or "").strip().lower()
-        reasoning["effort"] = clamp_effort(requested, CODEX_ASTRA_EFFORTS) if requested else "low"
+        # A copy: ``reasoning`` may be the caller's request_overrides dict (kwargs.update shares it).
+        kwargs["reasoning"] = {
+            **reasoning, "effort": clamp_effort(requested, CODEX_ASTRA_EFFORTS) if requested else "low",
+        }
     for key in ("temperature", "top_p", "top_logprobs", "logprobs", "prompt_cache_retention"):
         kwargs.pop(key, None)
     include = kwargs.get("include")
