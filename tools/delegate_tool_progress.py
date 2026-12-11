@@ -153,6 +153,11 @@ _COMPLETION_INSTRUCTIONS = (
     "whole process. Your response is returned to the parent agent as a summary, and overlong summaries crowd out the "
     "parent's context window."
 )
+_ITERATION_CAP_NOTE = (
+    "\nYou have up to {max_iterations} tool-calling iterations for this task. If you reach that cap you will be "
+    "asked for a final response without further tool calls, and your result returns to the parent marked as capped "
+    "(exit_reason max_iterations, truncated), so the parent can continue from it: say what remains undone."
+)
 _ORCHESTRATOR_BLOCK = (
     "\n## Subagent Spawning (Orchestrator Role)\n"
     "You have access to the `delegate_task` tool and CAN spawn your own subagents to parallelize independent work.\n\n"
@@ -177,7 +182,7 @@ _NESTED_CHILDREN_NOTE = (
 
 def _build_child_system_prompt(
     goal: str, context: Optional[str] = None, *, workspace_path: Optional[str] = None, role: str = "leaf",
-    max_spawn_depth: Optional[int] = None, child_depth: int = 1,
+    max_spawn_depth: Optional[int] = None, child_depth: int = 1, max_iterations: Optional[int] = None,
 ) -> str:
     """Focused system prompt for a child agent. role='orchestrator' appends a delegation-capability block (modeled on
     OpenClaw's buildSubagentSystemPrompt); its depth note is literal truth grounded in the passed config so the LLM
@@ -207,6 +212,8 @@ def _build_child_system_prompt(
         if _ctx_files.strip():
             parts.append(_CONTEXT_FILES_INTRO + _ctx_files.strip())
     parts.append(_COMPLETION_INSTRUCTIONS)
+    if max_iterations:  # the child's real cap, stated once (no countdown)
+        parts.append(_ITERATION_CAP_NOTE.format(max_iterations=int(max_iterations)))
     if role == "orchestrator":
         if max_spawn_depth is None:  # the one bound: delegation.max_spawn_depth (production passes it)
             from tools.delegate_tool_config import _get_max_spawn_depth
