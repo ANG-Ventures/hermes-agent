@@ -1047,6 +1047,16 @@ def emit_session_end(
         # must either land first (and be upserted over) or see the real
         # marker and stand down -- never write interrupted AFTER the real row.
         with _session_end_lock(agent):
+            # (turn_id, marker) stamped by the CLI's signal handler before it
+            # interrupts the loop: names an external termination
+            # (``signal_15``) on THIS turn's row, provisional or real.
+            # Additive kwarg; None otherwise.
+            _stamp = getattr(agent, "_turn_terminal_error", None)
+            _terminal_error = (
+                _stamp[1]
+                if isinstance(_stamp, tuple) and len(_stamp) == 2 and _stamp[0] == turn_id
+                else None
+            )
             if provisional:
                 # Re-read under the lock: the turn may have finished (marker
                 # set) or the agent moved on to a newer turn while we waited.
@@ -1064,6 +1074,7 @@ def emit_session_end(
                     task_id=effective_task_id,
                     turn_id=turn_id,
                     reason=turn_exit_reason,
+                    terminal_error=_terminal_error,
                     model=agent.model,
                     model_slot=served_slot(agent),
                     platform=getattr(agent, "platform", None) or "",
@@ -1081,15 +1092,6 @@ def emit_session_end(
                 )
                 return True
             agent._session_end_emitted_turn_id = turn_id
-            # (turn_id, marker) stamped by the CLI's signal handler before it
-            # interrupts the loop: names an external termination
-            # (``signal_15``) on THIS turn's row. Additive kwarg; None otherwise.
-            _stamp = getattr(agent, "_turn_terminal_error", None)
-            _terminal_error = (
-                _stamp[1]
-                if isinstance(_stamp, tuple) and len(_stamp) == 2 and _stamp[0] == turn_id
-                else None
-            )
             _invoke_hook(
                 "on_session_end",
                 session_id=agent.session_id,
