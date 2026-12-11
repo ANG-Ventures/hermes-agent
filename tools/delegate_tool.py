@@ -180,7 +180,23 @@ def _arm_first_request_pin(child, parent, mode) -> None:
         return
     from agent.fork_ext.relay_headers import POOL_PIN_SUB_HEADER
 
-    child._first_request_extra_headers = {POOL_PIN_SUB_HEADER: parent.last_served_by}
+    child._first_request_extra_headers = {POOL_PIN_SUB_HEADER: _fork_pin_seat(child, parent)}
+
+
+def _fork_pin_seat(child, parent):
+    """t_2ee831e7: the seat of the call the fork's prefix was cut at (``child._fork_parent``, blackbox
+    ``fork_parent_json``), which holds that prefix in its cache. A parent the relay moved mid-turn
+    (quota) is served on another seat that never cached the cut. No recorded cut seat on this lane:
+    ``parent.last_served_by``, as before. A refused pin refuses the fork (``pin_refused``), never runs cold."""
+    from agent.fork_ext.relay_headers import fork_lane_seat_ok
+
+    cut = getattr(child, "_fork_parent", None)
+    cut = cut if isinstance(cut, dict) else {}
+    provider = str(getattr(parent, "provider", None) or "").strip().lower()
+    seat = cut.get("seat")
+    if cut.get("provider") and str(cut["provider"]).strip().lower() != provider:
+        seat = None   # a seat name on another lane names nothing on this one
+    return seat if fork_lane_seat_ok(provider, seat) else parent.last_served_by
 
 
 _CHILD_CAP_MIN = 16_000  # below this a child compresses on every call; treat as a config error

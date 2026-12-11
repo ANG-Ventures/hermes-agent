@@ -308,8 +308,8 @@ def _cut_route_servable(parent: Any, provider: str, now: Optional[float]) -> boo
         return True
     if cut and getattr(parent, "_blackbox_last_call_turn", None) == getattr(parent, "_current_turn_id", None):
         calls.append(getattr(parent, "_blackbox_turn_first_call", None) or {})
-    # Not the seat: a pooled seat that moved under the same model and lane already holds the prefix
-    # (Studio 7 d: 4 of 4 such forks read warm); the child keeps main's pin on the current seat.
+    # Not the seat: the child's pin names the cut call's seat (delegate_tool._fork_pin_seat, t_2ee831e7),
+    # and a relay that cannot serve it refuses the fork (pin_refused).
     return any((not c.get("model") or c["model"] == getattr(parent, "model", None))
                and (not c.get("provider") or str(c["provider"]).strip().lower() == provider) for c in calls if c)
 
