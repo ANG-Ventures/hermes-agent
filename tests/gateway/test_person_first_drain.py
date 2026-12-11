@@ -627,50 +627,6 @@ def test_no_sort_or_creation_counter_in_queue_code():
 TOGETHER = "nothing sent together with it was queued"   # ruling t_bbc96808-item2-merged: every refusal says it
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["/new", "/new@Bot"])
-async def test_a_leftover_steer_naming_a_command_is_discarded_with_or_without_botname(rig, caplog, text):
-    """The leftover-steer check and the drain safety net read the command word as the idle dispatch
-    does: "/new@Bot" is discarded and logged as "/new" is, never run as the next turn."""
-    runner, adapter, *_ = rig
-    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
-    assert runner._held_steer_is_a_command(text)
-    with caplog.at_level("INFO"):
-        event, pending = await runner._run_agent_drain_pending(
-            {"final_response": "ok", "pending_steer": text}, adapter, _source(), SK)
-    assert (event, pending) == (None, None)
-    assert "Discarding command '/new' from pending queue" in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["/new", "/new@Bot"])
-async def test_a_drained_item_naming_a_command_is_discarded_with_or_without_botname(rig, caplog, text):
-    runner, adapter, *_ = rig
-    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
-    runner._queue_or_replace_pending_event(SK, _text(text, "c"))
-    with caplog.at_level("INFO"):
-        event, pending = await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, _source(), SK)
-    assert (event, pending) == (None, None)
-    assert "Discarding command '/new' from pending queue" in caplog.text
-
-
-@pytest.mark.parametrize("text", ["/new", "/new@Bot"])
-def test_a_leftover_steer_behind_a_follow_up_naming_a_command_is_discarded(rig, caplog, text):
-    runner, *_ = rig
-    with caplog.at_level("INFO"):
-        runner._queue_leftover_steer(text, _source(), SK, display_metadata={})
-    assert runner._session_state(SK).conversation.queued_events == []
-    assert "Discarding command '/new' from leftover /steer" in caplog.text
-
-
-@pytest.mark.parametrize("text", ["/Users/x/file", "//new", "plain text"])
-def test_text_that_names_no_command_still_passes(rig, text):
-    runner, *_ = rig
-    assert not runner._held_steer_is_a_command(text)
-    runner._queue_leftover_steer(text, _source(), SK, display_metadata={})
-    assert [e.text for e in runner._session_state(SK).conversation.queued_events] == [text]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("agent_slot", ["starting", "none"])
 @pytest.mark.parametrize("text", ["/new", "/new@Bot"])
 async def test_steer_fallback_refuses_a_command_before_the_agent_runs(rig, agent_slot, text):
@@ -684,25 +640,6 @@ async def test_steer_fallback_refuses_a_command_before_the_agent_runs(rig, agent
     assert qm.active_items(runner, SK, adapter) == []
     plain = await runner._busy_steer_command(_text("/steer hello", "h"), SK, _source())
     assert plain != reply and [e.text for e in qm.active_items(runner, SK, adapter)] == ["hello"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["/new", "/disk-cleanup status"])
-async def test_a_drained_event_that_may_not_control_the_gateway_is_text(rig, caplog, monkeypatch, text):
-    """Prism 058221f14b4c (round 2): a plugin injection carries allow_gateway_control=False, so the idle
-    dispatch reads it as text. The drain safety net honours that and delivers it instead of discarding."""
-    import hermes_cli.plugins as plugins
-    monkeypatch.setattr(plugins, "get_plugin_commands", lambda: {"disk-cleanup": {"description": "x"}})
-    runner, adapter, *_ = rig
-    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
-    assert qm.refuse_command_prompt(text)
-    injected = MessageEvent(text=text, message_type=MessageType.TEXT, source=_source(), message_id="p",
-                            internal=True, allow_gateway_control=False, wake_kind="plugin")
-    runner._queue_or_replace_pending_event(SK, injected)
-    with caplog.at_level("INFO"):
-        event, pending = await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, _source(), SK)
-    assert _label(event, pending) == text
-    assert "Discarding command" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -775,6 +712,38 @@ async def test_busy_refusal_for_a_deferred_discord_interaction_is_handed_back_no
     assert TOGETHER in event.deferred_reply_text
     adapter._send_with_retry.assert_not_called()
     assert adapter._pending_messages == {} and not runner._overflow_queue(SK)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["no_adapter", "send_raises"])
+async def test_busy_refusal_that_cannot_be_handed_over_continues_as_main(rig, monkeypatch, failure):
+    """F156 H3: with no delivery adapter, or a send that raises, the adapter busy handler does not consume the
+    message; it continues exactly as main, whose queue mode queues it behind the turn."""
+    runner, adapter, agent, *_ = rig
+    adapter._send_with_retry = AsyncMock(side_effect=RuntimeError("send failed"))
+    monkeypatch.setattr(runner, "_is_user_authorized_for_source", lambda source: True)
+    monkeypatch.setattr(runner, "_admit_bot_message_for_source", lambda source: True)
+    monkeypatch.setattr(runner, "_effective_busy_input_mode", lambda source: "queue")
+    monkeypatch.setattr(runner, "_effective_busy_text_mode", lambda source: "queue")
+
+    def _event():
+        return MessageEvent(text="/notacommand x", source=_source(), message_id="s")
+
+    if failure == "no_adapter":
+        monkeypatch.setattr(runner, "_delivery_adapter_for", lambda source: None)
+    got = await runner._handle_active_session_busy_message(_event(), SK)
+    got_items = [e.text for e in qm.active_items(runner, SK, adapter)]
+    adapter._pending_messages.clear()
+    runner._overflow_queue(SK).clear()
+    real_refusal = runner._busy_slash_refusal
+    runner._busy_slash_refusal = lambda event: None   # main: no refusal at this site
+    try:
+        main = await runner._handle_active_session_busy_message(_event(), SK)
+    finally:
+        runner._busy_slash_refusal = real_refusal
+    main_items = [e.text for e in qm.active_items(runner, SK, adapter)]
+    assert (got, got_items) == (main, main_items)
+    assert main is False or main_items == ["/notacommand x"], (main, main_items)   # main does not drop it
 
 
 @pytest.mark.asyncio

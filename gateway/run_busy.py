@@ -2083,11 +2083,14 @@ class GatewayBusySessionMixin:
         logger.info("Refusing busy command '/%s': not a prompt, and it has no mid-run handler", word)
         return t("gateway.queue.refused_busy_command", command=word)
 
-    async def _send_busy_ack_reply(self, event: MessageEvent, adapter, message: str) -> None:
+    async def _send_busy_ack_reply(self, event: MessageEvent, adapter, message: str) -> bool:
+        """Send a busy ack; True when the send did not raise."""
         try:
             await self._send_busy_reply(event, adapter, message)
+            return True
         except Exception as e:
             logger.debug("Failed to send busy-ack: %s", e)
+            return False
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
@@ -2120,14 +2123,16 @@ class GatewayBusySessionMixin:
         # Adapter ingress: registry commands bypassed this handler (base.py); any other slash word that is
         # not a prompt at idle is refused here too, never queued, steered or interrupted (Prism c4bcac42eae4),
         # and before the drain notice, which would promise an item the drain safety net discards (698513ddfc92).
+        # The event is consumed only when the reply was handed over; with no adapter or a failed send it
+        # continues exactly as main (F156 H3).
         _refusal = self._busy_slash_refusal(event)
         if _refusal:
-            _adapter = self._delivery_adapter_for(event.source)
             if getattr(event, "suppress_public_echo", False):
                 event.deferred_reply_text = _refusal   # the deferred interaction answers (Prism c8d041024114)
-            elif _adapter:
-                await self._send_busy_ack_reply(event, _adapter, _refusal)
-            return True
+                return True
+            _adapter = self._delivery_adapter_for(event.source)
+            if _adapter and await self._send_busy_ack_reply(event, _adapter, _refusal):
+                return True
 
         effective_mode = self._effective_busy_input_mode(event.source)
         if self._draining:  # gateway restarting/stopping

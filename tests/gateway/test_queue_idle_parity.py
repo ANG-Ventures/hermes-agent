@@ -6,9 +6,9 @@ sees a turn with the SAME text, else "gateway" (a command ran, a reply came back
 rewritten). Only the leaves are stubbed (built-in handlers, the exec runner, the plugin handler, the skill
 store), never a decision the dispatch makes.
 
-"Queue says" is what the queue-side sites answer: queue_mgmt.refuse_command_prompt (/queue, /queue edit,
-the steer fallback) and run_turn._held_steer_is_a_command (the leftover steer and the drain net
-call the same function, gateway.platforms.event.idle_command_word).
+"Queue says" is what the intake answers: queue_mgmt.refuse_command_prompt (/queue, /queue edit, /steer, the
+steer fallback), which calls gateway.platforms.event.idle_command_word. The two silent discards (leftover steer,
+drain safety net) are unchanged from main (cut ruling-bbc9-888-cut2) and are not part of this table.
 
 The invariant is ONE-SIDED: (1) every text the idle dispatch would not start a same-text turn with is
 refused on the queue side, no exceptions; (2) the texts the queue side refuses although idle would hand
@@ -47,6 +47,9 @@ ROWS = (
     f"/{_SKILL} do X", "hi /new@Bot",
     # Prism 7bb7d5a30aad: the underscore spelling of a hyphen built-in; bare /steer (idle answers it on main)
     "/set_home check this", "/steer",
+    # F156 rows 26-29 and 32: tab or newline after the word; the word then only whitespace; a leading
+    # non-breaking or zero-width space; a full-width slash; "/" and "/@Bot"
+    "/new\tx", "/new\nx", "/new   ", "\u00a0/new", "\u200b/new", "\uff0fnew", "/", "/@Bot",
 )
 
 # Half (2): the queue side refuses these, the idle dispatch starts a turn with the same text. A literal list,
@@ -147,7 +150,6 @@ async def _idle_says(runner, turns, text):
 
 def _queue_says(runner, text):
     refused = qm.refuse_command_prompt(text) is not None
-    assert refused == runner._held_steer_is_a_command(text), text   # one function behind both
     return "gateway" if refused else "prompt"
 
 
@@ -241,4 +243,15 @@ async def test_the_three_main_faults_are_closed(monkeypatch, fault):
     payload = qm.classify(MessageEvent(text=wrapped, source=_source())).text
     assert await _idle_says(runner, turns, payload) == "gateway", payload    # idle runs it
     assert qm.refuse_command_prompt(payload) is not None, payload           # so the queue refuses it
-    assert runner._held_steer_is_a_command(payload), payload                # and the drain net discards it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["/new", "/notacommand x", f"/{_SKILL} do X"])
+async def test_an_event_that_may_not_control_the_gateway_never_reaches_the_queue_side(monkeypatch, text):
+    """F156 row 31: with allow_gateway_control False the idle dispatch starts a same-text turn, and "/queue X"
+    from such an event is not a /queue command, so refuse_command_prompt is never asked."""
+    runner, turns = _runner(monkeypatch)
+    await runner._handle_message(MessageEvent(text=text, source=_source(), message_id="m1",
+                                              allow_gateway_control=False))
+    assert turns == [text]
+    assert MessageEvent(text=f"/queue {text}", source=_source(), allow_gateway_control=False).get_command() is None
