@@ -895,8 +895,9 @@ class Mem0MemoryProvider(MemoryProvider):
         # the epoch has moved on (Greptile P1: zombie overwrites fresh results).
         self._prefetch_epoch = 0
         self._prefetch_join_timeout_s = 10.0
-        # t_0b8b363a current-turn recall (read at initialize; a flip needs a restart).
-        self._prefetch_current_turn = True
+        # t_0b8b363a current-turn recall (read at initialize; a flip needs a restart). Off until
+        # initialize() reads true from the config.
+        self._prefetch_current_turn = False
         self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
         # No table of turn searches: each turn holds its own _TurnSearch handle. This counts
         # the workers running, for the in-flight cap.

@@ -388,6 +388,24 @@ def test_current_turn_lookup_ships_off_when_the_key_is_absent(monkeypatch, tmp_p
     assert [k["query"] for k in c.calls] == ["where is the backup schedule for the nas"]
 
 
+def test_a_provider_built_but_not_initialized_takes_the_legacy_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "mem0.json").write_text(json.dumps({"prefetch_on_current_turn": True}))
+    p = Mem0MemoryProvider()  # initialize() never runs, so the config is never read
+    monkeypatch.setattr(p, "_drop_forgotten", lambda x: x)
+    monkeypatch.setattr(p, "_read_filters", lambda: {})
+    c = _Client()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    assert p._prefetch_current_turn is False
+    assert p.on_turn_start(1, "what did we decide about the deploy pipeline") is None
+    assert c.calls == []  # no turn handle, no turn-start search
+    p.queue_prefetch("where is the backup schedule for the nas")
+    future = p._prefetch_future
+    assert future is not None  # the legacy previous-message future
+    p.prefetch("what did we decide about the deploy pipeline")
+    assert future.done()  # prefetch joined the old future, not a turn handle
+
+
 def test_config_keys_validate():
     from plugins.memory.mem0 import config_schema
     assert config_schema.KEYS["prefetch_on_current_turn"]
