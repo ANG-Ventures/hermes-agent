@@ -419,7 +419,7 @@ class ToolCallGuardrailController:
             if warnings and same_count >= self.config.same_tool_failure_warn_after:
                 return self._decide(
                     "warn", "same_tool_failure_warning", tool_name, same_count, signature,
-                    message=_tool_failure_recovery_hint(tool_name, same_count),
+                    message=_tool_failure_recovery_hint(tool_name, same_count, args),
                 )
             return ToolGuardrailDecision(tool_name=tool_name, count=exact_count, signature=signature)
 
@@ -589,18 +589,22 @@ def append_toolguard_guidance(result: str, decision: ToolGuardrailDecision) -> s
     return (result or "") + f"\n\n[{label}: {decision.code}; count={decision.count}; {decision.message}]"
 
 
-def _tool_failure_recovery_hint(tool_name: str, count: int) -> str:
-    """Action-oriented guidance for recovering from repeated tool failures."""
+def _tool_failure_recovery_hint(tool_name: str, count: int, args: Mapping[str, Any] | None = None) -> str:
+    """Guidance after repeated failures of one tool: name the latest call, ask for a different approach."""
+    args_preview = canonical_tool_args(_coerce_args(args))
+    if len(args_preview) > _RESULT_STUB_ARGS_PREVIEW_CHARS:
+        args_preview = args_preview[:_RESULT_STUB_ARGS_PREVIEW_CHARS] + "…"
     common = (
-        f"{tool_name} has failed {count} times this turn. This looks like a loop. "
-        "Do not switch to text-only replies; keep using tools, but diagnose before retrying. "
-        "First inspect the latest error/output and verify your assumptions. "
+        f"{tool_name} has failed {count} times this turn (latest call: {tool_name} {args_preview}). "
+        "Read the latest error before the next call and take a different approach rather than "
+        "another variant of the same call. "
     )
     if tool_name == "terminal":
         return common + (
             "For terminal failures, run a small diagnostic such as `pwd && ls -la` "
             "in the same tool, then try an absolute path, a simpler command, a different "
-            "working directory, or a different tool such as read_file/write_file/patch."
+            "working directory, or a different tool such as read_file/write_file/patch. "
+            "If the path is blocked, say what blocks it."
         )
     return common + (
         "Try different arguments, a narrower query/path, an absolute path when relevant, "
