@@ -4463,7 +4463,7 @@ class GatewayTurnMixin:
         # The idle dispatch's own answer decides (idle_command_word); an event that may not control the
         # gateway (plugin injection, digest) is text there, so it is text here.
         _pending_cmd_word = pending and idle_command_word(
-            pending, getattr(pending_event, "allow_gateway_control", True) if pending_event else True)
+            pending, pending_event.allow_gateway_control if pending_event else True)
         if _pending_cmd_word:
             logger.info(
                 "Discarding command '/%s' from pending queue — "

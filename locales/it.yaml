@@ -831,6 +831,7 @@ gateway:
     move_out_of_range: "Spostamento fuori dai limiti della coda. Dimensione attuale: {size}"
     moved: "Elemento {source} della coda spostato in posizione {destination}."
     refused_command: "Non messo in coda: /{command} è un comando, e i comandi non possono essere messi in coda come prompt. Invialo da solo."
+    refused_busy_command: "Non inviato: /{command} non può essere eseguito durante il turno. Invialo quando il turno è finito, oppure /queue con testo semplice."
     cap_reached: "Non messo in coda: la coda è piena ({cap} elementi). Usa /queue list, /queue rm N o /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "Rilasciati {count} prompt in coda; verranno eseguiti subito dopo, in ordine."

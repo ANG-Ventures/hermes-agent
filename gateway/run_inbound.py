@@ -711,10 +711,9 @@ class GatewayInboundMixin:
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
             return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
-        _idle_word = idle_command_word(event.text, event.allow_gateway_control)
-        if _idle_word:  # not a registry command, still not text at idle (skill, plugin, quick, unknown)
-            logger.info("Refusing busy command '/%s': not a prompt, and it has no mid-run handler", _idle_word)
-            return True, t("gateway.queue.refused_busy_command", command=_idle_word)
+        _refusal = self._busy_slash_refusal(event)  # not a registry command, still not text at idle
+        if _refusal:
+            return True, _refusal
 
         # Telegram photo bursts arrive as near-simultaneous updates — never interrupt for a
         # photo-only follow-up; adapter-level batching absorbs them. Steer mode is exempt: an image

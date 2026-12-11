@@ -831,6 +831,7 @@ gateway:
     move_out_of_range: "Переміщення в черзі поза межами діапазону. Поточний розмір: {size}"
     moved: "Елемент черги {source} переміщено на {destination}."
     refused_command: "Не поставлено в чергу: /{command} — це команда, а команди не можна ставити в чергу як запити. Надішліть її окремо."
+    refused_busy_command: "Не надіслано: /{command} не можна виконати посеред ходу. Надішліть її, коли хід завершиться, або /queue зі звичайним текстом."
     cap_reached: "Не поставлено в чергу: черга заповнена ({cap} елементів). Використайте /queue list, /queue rm N або /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "Випущено запитів із черги: {count}; вони виконаються наступними, по порядку."

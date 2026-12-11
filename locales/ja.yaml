@@ -831,6 +831,7 @@ gateway:
     move_out_of_range: "キューの移動先が範囲外です。現在のサイズ: {size}"
     moved: "キュー項目 {source} を {destination} に移動しました。"
     refused_command: "キューに追加されませんでした: /{command} はコマンドであり、コマンドはプロンプトとしてキューに追加できません。単独で送信してください。"
+    refused_busy_command: "送信されませんでした: /{command} はターンの途中では実行できません。ターン終了後に送信するか、/queue でプレーンテキストを送ってください。"
     cap_reached: "キューに追加されませんでした: キューが満杯です（{cap} 件）。/queue list、/queue rm N または /queue clear を使ってください。"
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "キュー内のプロンプト {count} 件を解放しました。次に順番に実行されます。"

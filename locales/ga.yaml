@@ -831,6 +831,7 @@ gateway:
     move_out_of_range: "Bogadh scuaine as raon. Méid reatha: {size}"
     moved: "Bogadh mír scuaine {source} go {destination}."
     refused_command: "Níor cuireadh i scuaine: is ordú é /{command}, agus ní féidir orduithe a chur i scuaine mar leideanna. Seol é leis féin."
+    refused_busy_command: "Níor seoladh: ní féidir /{command} a rith i lár seala. Seol é nuair a bheidh an seal críochnaithe, nó /queue le gnáth-théacs."
     cap_reached: "Níor cuireadh i scuaine: tá an scuaine lán ({cap} mír). Úsáid /queue list, /queue rm N nó /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "Scaoileadh {count} leid scuainithe; ritheann siad ina dhiaidh seo, in ord."

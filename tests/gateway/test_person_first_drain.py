@@ -730,3 +730,27 @@ async def test_busy_text_still_takes_mains_path(rig, monkeypatch, text):
     reply = await runner._hm_handle_running_session_message(_text(text, "s"), _source(), SK)
     assert not str(reply or "").startswith("Not sent:")
     assert [e.text for e in qm.active_items(runner, SK, adapter)] == [text]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["interrupt", "queue", "steer"])
+@pytest.mark.parametrize("message_type", [MessageType.COMMAND, MessageType.TEXT])
+@pytest.mark.parametrize("text", ["/notacommand x", "/disk_cleanup status"])
+async def test_adapter_busy_ingress_refuses_slash_text_that_is_not_a_prompt_at_idle(rig, monkeypatch, mode,
+                                                                                    message_type, text):
+    """Prism c4bcac42eae4: an active adapter session sends a non-registry slash word to the runner's busy
+    handler (base.py _handle_message_while_active), not to _handle_message. That handler refuses it with
+    the same reply, so it is never queued (and then discarded by the drain net), steered or interrupted."""
+    runner, adapter, agent, *_ = rig
+    sent = []
+    adapter._send_with_retry = AsyncMock(side_effect=lambda **kw: sent.append(kw["content"]))
+    monkeypatch.setattr(runner, "_effective_busy_input_mode", lambda source: mode)
+    monkeypatch.setattr(runner, "_effective_busy_text_mode", lambda source: mode)
+    monkeypatch.setattr(runner, "_is_user_authorized_for_source", lambda source: True)
+    monkeypatch.setattr(runner, "_admit_bot_message_for_source", lambda source: True)
+    event = MessageEvent(text=text, source=_source(), message_id="s", message_type=message_type)
+    assert await runner._handle_active_session_busy_message(event, SK) is True
+    word = text.split()[0][1:]
+    assert sent == [runner._busy_slash_refusal(event)] and sent[0].startswith(f"Not sent: /{word} can't run mid-turn.")
+    assert adapter._pending_messages == {} and not runner._overflow_queue(SK)
+    assert agent.interrupted == [] and agent.steered == [] and agent.redirected == []

@@ -831,6 +831,7 @@ gateway:
     move_out_of_range: "Verschiebung außerhalb der Warteschlange. Aktuelle Größe: {size}"
     moved: "Warteschlangeneintrag {source} nach {destination} verschoben."
     refused_command: "Nicht eingereiht: /{command} ist ein Befehl, und Befehle können nicht als Prompts eingereiht werden. Sende ihn einzeln."
+    refused_busy_command: "Nicht gesendet: /{command} kann nicht mitten im Durchlauf laufen. Sende es, wenn der Durchlauf fertig ist, oder /queue mit reinem Text."
     cap_reached: "Nicht eingereiht: Die Warteschlange ist voll ({cap} Einträge). Verwende /queue list, /queue rm N oder /queue clear."
     still_held: "{count} older prompt(s) still held: /queue run releases them, /queue clear drops them."
     released: "{count} eingereihte(r) Prompt(s) freigegeben; sie laufen als Nächstes, der Reihe nach."
