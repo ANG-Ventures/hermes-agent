@@ -3620,6 +3620,11 @@ class GatewaySlashCommandsMixin(
 
         if not result.success:
             return t("gateway.model.error_prefix", error=result.error_message)
+        # A pick of a slot's current id is stored as the slot (t_efde9d1a); this handler shadows
+        # GatewayModelCommandsMixin's, so it canonicalises too (t_fabc3108). Off-loop: it may read
+        # the lane's model list.
+        from hermes_cli.model_switch import canonicalise_switch_result
+        await asyncio.to_thread(canonicalise_switch_result, result, exact=request.exact)
 
         _mct.phase("enrich")
         try:
