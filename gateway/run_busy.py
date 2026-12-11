@@ -2458,16 +2458,17 @@ class GatewayBusySessionMixin:
         steer_text = event.get_command_args().strip()
         if not steer_text:
             return t("gateway.steer.usage")
+        # Text that is not a prompt at idle is refused before agent.steer() and before the queue fallback:
+        # a leftover would be discarded with a log line only, a queued one run as a command at dequeue.
+        from gateway import queue_mgmt
+        refused = queue_mgmt.refuse_command_prompt(steer_text)
+        if refused:
+            return refused
         _steer_state = self._peek_session_state(quick_key)
         running_agent = _steer_state.turn.agent if _steer_state else None
 
         def _queue_fallback(reply: str) -> str:
-            # Turn-boundary fallback: queue the steer text as its own follow-up turn. Text that is not a
-            # prompt at idle would run as a command at dequeue: refuse it (Prism 028df965e393, 058221f14b4c).
-            from gateway import queue_mgmt
-            refused = queue_mgmt.refuse_command_prompt(steer_text)
-            if refused:
-                return refused
+            # Turn-boundary fallback: queue the steer text as its own follow-up turn.
             adapter = self._delivery_adapter_for(source)
             if adapter:
                 self._enqueue_fifo(quick_key, MessageEvent(

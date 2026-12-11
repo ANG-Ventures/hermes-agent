@@ -624,6 +624,8 @@ def test_no_sort_or_creation_counter_in_queue_code():
 
 # ------------------------------------------------------------------ t_bbc96808: "/new@Bot" is "/new"
 
+TOGETHER = "nothing sent together with it was queued"   # ruling t_bbc96808-item2-merged: every refusal says it
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["/new", "/new@Bot"])
 async def test_a_leftover_steer_naming_a_command_is_discarded_with_or_without_botname(rig, caplog, text):
@@ -678,7 +680,7 @@ async def test_steer_fallback_refuses_a_command_before_the_agent_runs(rig, agent
     runner, adapter, *_ = rig
     runner._session_state(SK).turn.agent = _AGENT_PENDING_SENTINEL if agent_slot == "starting" else None
     reply = await runner._busy_steer_command(_text(f"/steer {text}", "s"), SK, _source())
-    assert reply == qm.refuse_command_prompt("/new") is not None
+    assert reply == qm.refuse_command_prompt("/new") is not None and TOGETHER in reply
     assert qm.active_items(runner, SK, adapter) == []
     plain = await runner._busy_steer_command(_text("/steer hello", "h"), SK, _source())
     assert plain != reply and [e.text for e in qm.active_items(runner, SK, adapter)] == ["hello"]
@@ -717,7 +719,8 @@ async def test_busy_slash_text_that_is_not_a_prompt_at_idle_gets_a_reply(rig, mo
     monkeypatch.setattr(runner, "_effective_busy_input_mode", lambda source: "queue" if mode == "queue" else "interrupt")
     reply = await runner._hm_handle_running_session_message(_text(text, "s"), _source(), SK)
     word = text.split()[0][1:]
-    assert str(reply).startswith(f"Not sent: /{word} can't run mid-turn."), reply
+    assert str(reply).startswith(f"Not sent: /{word} can't run mid-turn,"), reply
+    assert TOGETHER in str(reply)
     assert adapter._pending_messages == {} and not runner._overflow_queue(SK)
     assert not getattr(agent, "interrupted", None) and not agent.steered
 
@@ -751,7 +754,8 @@ async def test_adapter_busy_ingress_refuses_slash_text_that_is_not_a_prompt_at_i
     event = MessageEvent(text=text, source=_source(), message_id="s", message_type=message_type)
     assert await runner._handle_active_session_busy_message(event, SK) is True
     word = text.split()[0][1:]
-    assert sent == [runner._busy_slash_refusal(event)] and sent[0].startswith(f"Not sent: /{word} can't run mid-turn.")
+    assert sent == [runner._busy_slash_refusal(event)] and sent[0].startswith(f"Not sent: /{word} can't run mid-turn,")
+    assert TOGETHER in sent[0]
     assert adapter._pending_messages == {} and not runner._overflow_queue(SK)
     assert agent.interrupted == [] and agent.steered == [] and agent.redirected == []
 
@@ -768,6 +772,7 @@ async def test_busy_refusal_for_a_deferred_discord_interaction_is_handed_back_no
     event.suppress_public_echo = True
     assert await runner._handle_active_session_busy_message(event, SK) is True
     assert event.deferred_reply_text == runner._busy_slash_refusal(event) is not None
+    assert TOGETHER in event.deferred_reply_text
     adapter._send_with_retry.assert_not_called()
     assert adapter._pending_messages == {} and not runner._overflow_queue(SK)
 
@@ -786,4 +791,17 @@ async def test_busy_slash_text_during_a_restart_drain_is_refused_not_queued(rig,
     event = MessageEvent(text="/my-skill do X", source=_source(), message_id="s")
     assert await runner._handle_active_session_busy_message(event, SK) is True
     assert sent == [runner._busy_slash_refusal(event)] and sent[0].startswith("Not sent: /my-skill")
+    assert TOGETHER in sent[0]
     assert adapter._pending_messages == {} and not runner._overflow_queue(SK)
+
+
+@pytest.mark.asyncio
+async def test_steer_to_a_running_agent_refuses_a_command_before_agent_steer(rig):
+    """Ruling t_bbc96808-item2-merged (2): "/steer /new@Bot" to a RUNNING agent is refused with the fallback's
+    reply before agent.steer(), so it can never become a leftover steer discarded with a log line only."""
+    runner, adapter, agent, *_ = rig
+    reply = await runner._busy_steer_command(_text("/steer /new@Bot", "s"), SK, _source())
+    assert reply == qm.refuse_command_prompt("/new") is not None and TOGETHER in reply
+    assert agent.steered == [] and qm.active_items(runner, SK, adapter) == []
+    await runner._busy_steer_command(_text("/steer /Users/x/file look", "u"), SK, _source())
+    assert len(agent.steered) == 1 and agent.steered[0].endswith("/Users/x/file look")

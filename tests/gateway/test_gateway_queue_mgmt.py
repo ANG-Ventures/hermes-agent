@@ -318,6 +318,7 @@ async def test_busy_queue_add_refuses_a_command_with_a_botname(rig):
     plain = await runner._busy_queue_command(_cmd("/queue /new"), KEY, _source())
     suffixed = await runner._busy_queue_command(_cmd("/queue /new@Bot"), KEY, _source())
     assert suffixed == plain and "/new is a command" in plain
+    assert "nothing sent together with it was queued" in plain   # ruling t_bbc96808-item2-merged
     assert _active(runner, adapter) == ["a"]
 
 
@@ -326,6 +327,7 @@ def test_edit_refuses_a_command_with_a_botname(rig):
     _seed(runner, adapter, "a")
     reply = qm.apply_management(runner, qm.QueueOp("edit", index=1, text="/new@Bot"), KEY, adapter)
     assert "/new is a command" in reply and _active(runner, adapter) == ["a"]
+    assert "nothing sent together with it was queued" in reply   # ruling t_bbc96808-item2-merged
 
 
 def test_media_only_queue_still_enqueues():
