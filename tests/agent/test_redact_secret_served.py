@@ -352,3 +352,20 @@ def test_notes_codes_stay_masked_on_their_own(fleet):
     assert redact_terminal_output(plain + "\n", "cat x") == plain + "\n"
     out = _ss().redact_served_in_stored("code m3Vt9LzB", SID, str(fleet / "profiles" / "worker"))
     assert "m3Vt9LzB" not in out
+
+
+def test_notes_grouped_numeric_codes_masked_but_timestamps_never(fleet):
+    """Prism f3464d0550d0: hyphen-joined digit groups in a note are codes and stay masked on their own.
+    Prism 1dba6ce8cd3c: a date or ISO timestamp in a note is not a code, on any path (t_0c30bfb4)."""
+    _record(fleet, "grouped.json", "Backup codes: 8246-1953 3762-5481\n"
+                                    "Last used 2026-12-10T22:41:00Z on 2026-12-10, before 12-10-2026")
+    _serve(fleet, "grouped.json", cls="notes")
+    home = str(fleet / "profiles" / "worker")
+    for code in ("8246-1953", "3762-5481"):
+        assert code not in redact_terminal_output(f"Selected code: {code}\n", "cat result")
+        assert code not in redact_sensitive_text(f"use {code} now")
+        assert code not in _ss().redact_served_in_stored(f"code {code}", SID, home)
+    plain = "Synced at 2026-12-10T22:41:00Z (2026-12-10, 12-10-2026)."
+    assert redact_sensitive_text(plain) == plain
+    assert redact_terminal_output(plain + "\n", "date") == plain + "\n"
+    assert _ss().redact_served_in_stored(plain, SID, home) == plain

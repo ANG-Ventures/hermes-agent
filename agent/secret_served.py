@@ -50,13 +50,18 @@ MIN_LEN = 6
 _PRINTABLE_CLASS = "printable"
 _NOTES_CLASS = "notes"  # free text: only its code-shaped tokens are registered (module docstring)
 _ALNUM_RUN = re.compile(r"[A-Za-z]+|\d+")
+_DIGIT_GROUPS = re.compile(r"\d+(?:-\d+)+")  # 8246-1953: a grouped numeric code
+_DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}(?:[Tt].*)?|\d{1,2}-\d{1,2}-\d{4}")  # 2026-12-10[T22:41:00Z]
 
 
 def _code_token(tok: str) -> bool:
     """A note token that reads as a code (backup code, PIN), not a word, model number, date or address:
-    all digits, or letters and digits that mix case or alternate 3+ times (Prism 97f116dfe0c6)."""
+    all digits or hyphen-joined digit groups, or letters and digits that mix case or alternate 3+ times
+    (Prism 97f116dfe0c6, f3464d0550d0). A date or ISO timestamp is never a code (Prism 1dba6ce8cd3c)."""
     t = tok.strip(".,;:!?()[]{}<>\"'`")
-    if t.isdigit():
+    if _DATE.fullmatch(t):
+        return False
+    if t.isdigit() or _DIGIT_GROUPS.fullmatch(t):
         return True
     if not (any(c.isdigit() for c in t) and any(c.isalpha() for c in t)):
         return False
