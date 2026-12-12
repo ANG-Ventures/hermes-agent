@@ -2270,6 +2270,19 @@ def host_fault(host: str, *, now: Optional[float] = None) -> Optional[str]:
     return got[1]
 
 
+def structural_hold(plan, host: str) -> Optional[Tuple[str, str]]:
+    """THE structural hold on pool host ``host``: ``("fault", why)`` under the spawn ssh backoff, ``("door", why)``
+    when the kanban door holds it (bad pair token), else None. take() and the door publisher's host assignment
+    (kanban_priority.waiting_by_host) both ask this, so a card is never published on a host take() skips
+    (t_c2702888, Prism f229a77ce7cb / 8f685a28da5d)."""
+    why = host_fault(host)
+    if why is not None:
+        return "fault", why
+    from hermes_cli import kanban_headroom as _kh
+    why = _kh.door_held(plan, host)
+    return ("door", why) if why else None
+
+
 # -- target pressure + hysteresis (Placement PRD Phase 1b) -------------------
 
 BAND_OK, BAND_WARM, BAND_HOT, BAND_UNKNOWN = "ok", "warm", "hot", "unknown"
@@ -2492,6 +2505,10 @@ class SpilloverPlan:
                     else "pin_unknown_host")
         if host_fault(pin) is not None:
             return "pin_host_unreachable"   # a spawn's ssh failed at the transport (t_62763de9)
+        from hermes_cli import kanban_headroom as _kh
+        held = _kh.door_held(self, pin)
+        if held:
+            return f"pin_host_door_held ({pin}: {held})"   # t_c2702888: start() would refund it every tick
         if skip_admission:
             # kanban admit (t_32e8796a): no slot / band / pressure verdict; the
             # host's fleet-roles state still binds.
@@ -2608,12 +2625,22 @@ class SpilloverPlan:
             allowed = set(self.hosts)
         # t_62763de9: a host whose last spawn could not reach it is skipped for the backoff, so an
         # unpinned card falls through to the next host instead of failing there again.
-        faulted = {n: w for n in allowed if n in self.hosts for w in [host_fault(n)] if w is not None}
+        holds = {n: h for n in allowed if n in self.hosts for h in [structural_hold(self, n)] if h}
+        faulted = {n: w for n, (kind, w) in holds.items() if kind == "fault"}
         if faulted:
             allowed = allowed - set(faulted)
             if not allowed:
                 self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
                     f"{n}: spawn unreachable, backoff: {w}" for n, w in sorted(faulted.items())) + ")"
+                return None
+        # t_c2702888: a host the kanban door holds (its kanban@<host> pair token is bad) is skipped BEFORE selection
+        # on every path (legacy, no-signal, unified), so the next host takes the card instead of a refund loop.
+        door_held = {n: w for n, (kind, w) in holds.items() if kind == "door"}
+        if door_held:
+            allowed = allowed - set(door_held)
+            if not allowed:
+                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
+                    f"{n}: {w}" for n, w in sorted(door_held.items())) + ")"
                 return None
         unhostable = {n: w for n in allowed if n in self.hosts
                       for w in [self.board_refusal(n, board)] if w is not None}

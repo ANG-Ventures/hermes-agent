@@ -97,6 +97,8 @@ def waiting_by_host(cards, plan, *, routes, local_host: str, board=None, default
     otherwise it waits locally. A pin/origin card waits on its host. The scorer may still pick a
     different pool host at the start; enqueue_here withdraws the old-host unit then, never a latch.
     """
+    from hermes_cli import kanban_headroom as _kh
+    from hermes_cli import kanban_worker_pool as _kwp
     from hermes_cli.kanban_db_dispatch import _portable_goes_remote
     from hermes_cli.kanban_worker_pool import count_free
 
@@ -163,6 +165,15 @@ def waiting_by_host(cards, plan, *, routes, local_host: str, board=None, default
             if (free[name] <= 0 or not host.enabled or host.state != "active" or name in plan.disabled
                     or assignee not in host.profiles or plan.board_refusal(name, board)
                     or plan.detail.get(name, {}).get("reachable") is False):
+                continue
+            # The structural holds take() skips (spawn ssh backoff, door hold) are skipped here by the SAME predicate,
+            # so a portable card waits where it will start and keeps its FCFS unit (Prism 8f685a28da5d /
+            # f229a77ce7cb). A pin has no other host: it skips only the door hold (no door call can reach it) and
+            # otherwise keeps its unit queued through a spawn backoff.
+            if route in ("pin", "origin"):
+                if _kh.door_held(plan, name):
+                    continue
+            elif _kwp.structural_hold(plan, name):
                 continue
             out[name].append(card)
             free[name] -= 1
@@ -320,30 +331,44 @@ def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
     finally:
         door.save_published(conn, current, pending_withdrawals=pending)
     for host, hid, rows in plan:
-        try:
-            _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows)
-        except _HostHeld:
-            continue                                 # that host's own credential: the others still publish
-    if plan or answered:
-        faults.note_success("publish")               # only a real answer proves publish health
+        answered |= _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows)
+    if answered:
+        # only a real allocd answer proves publish health: a refusal raised locally (a held host, a token gone
+        # between the check and the call) is no answer and must not clear transport state (Prism 964b534f2a16)
+        faults.note_success("publish")
     return errors
 
 
-def _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows):
-    # The capacity fact only (last writer wins); units are managed per id below.
+def _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows) -> bool:
+    """Publish one host's capacity fact and units. True when allocd answered at least one call. A late hold on this
+    host's own credential (_HostHeld) stops this host only, and an answer already received still counts (Prism
+    7d5cdd86f94b)."""
+    answered = False
+    # The capacity fact only (last writer wins); units are managed per id below. No measured verdict (no signal, no
+    # table): publish none, so store_door keeps its conservative binding="cpu" fallback and the waiting unit holds
+    # its FCFS place; an "unknown" verdict made admission.plan skip it (Prism f229a77ce7cb).
+    verdict = (verdicts or {}).get(host)
     try:
-        client.publish_demand("kanban", hid, [], (verdicts or {}).get(host, {
-            "admittable": False, "binding": "unknown", "deficit_cpu": 0.0}))
-    except (client.Refused, client.Unreachable) as exc:
-        errors[(hid, None)] = str(exc)
-        _classify(client, faults, exc, errors, hid)
-    for card, uid in rows:
-        try:
-            receipt = door.enqueue_here(client, conn, hid, uid)
-            door.sync_asap(client, conn, hid, uid, card["id"], receipt)
-        except (client.Refused, client.Unreachable) as exc:
-            errors[(hid, uid)] = str(exc)
-            _classify(client, faults, exc, errors, hid)
+        if verdict is not None:
+            try:
+                client.publish_demand("kanban", hid, [], verdict)
+                answered = True
+            except (client.Refused, client.Unreachable) as exc:
+                errors[(hid, None)] = str(exc)
+                _classify(client, faults, exc, errors, hid)
+        for card, uid in rows:
+            try:
+                receipt = door.enqueue_here(client, conn, hid, uid)
+                answered = True
+                door.sync_asap(client, conn, hid, uid, card["id"], receipt)
+            except door.UnitHeld as exc:
+                errors[(hid, uid)] = str(exc)        # that unit only (t_c2702888): no latch, the others publish
+            except (client.Refused, client.Unreachable) as exc:
+                errors[(hid, uid)] = str(exc)
+                _classify(client, faults, exc, errors, hid)
+    except _HostHeld:
+        pass                                         # that host's own credential: the others still publish
+    return answered
 
 
 def verdicts_for_plan(plan):

@@ -216,10 +216,11 @@ def test_a_deferred_card_holds_no_host_slot_a_passing_card_needs(fleet, monkeypa
     capped, passing = _card("pooled", priority=10), _card("plain")
     _tick(fleet)                                  # never gated: the capped card takes the slot, then is withdrawn
     assert _live() == set(), "the tail does not refill the freed slot (named limit)"
+    mark = len(fleet.client.calls)                # later ticks only (no verdict call without a signal)
     for _ in range(2):
         _tick(fleet)
         assert _live() == {_uid(passing)}, "the capped card's slot goes to the card that passed its gates"
-    assert ("enqueue", _uid(capped)) not in fleet.client.calls[-4:]
+    assert ("enqueue", _uid(capped)) not in fleet.client.calls[mark:]
 
 
 def test_a_card_newly_deferred_this_tick_has_no_live_unit_after_the_tick(fleet):

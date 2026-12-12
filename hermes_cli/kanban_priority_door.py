@@ -33,6 +33,13 @@ class DoorFault(DoorHeld):
         self.reason = reason
 
 
+class UnitHeld(DoorHeld):
+    """ONE unit cannot move: it still waits on a host the door holds (that host's kanban@<host> pair token is bad), so
+    its withdrawal there cannot be sent and allocd refuses the new host as invalid (one live id on two hosts). Only
+    that unit is held: no latch, no block; minting the token lets the pending withdrawal and the move complete
+    (t_c2702888, Prism 8d81179389d7)."""
+
+
 class DoorUnreachable(DoorHeld):
     """Taxonomy class 3 (transport): allocd unreachable / timeout / 5xx / malformed reply. Same id, no latch,
     retried on a capped backoff."""
@@ -159,20 +166,44 @@ def _withdraw_elsewhere(client, hid, uid) -> bool:
     return found
 
 
+def _held_elsewhere(conn, hid, uid):
+    """(host, hold) when ``uid`` is recorded (published or pending withdrawal) on another host the door holds."""
+    from hermes_cli import kanban_priority_faults as faults
+    hosts = {h for h, u in load_published(conn) if u == uid}
+    hosts |= {p["host"] for p in load_pending_withdrawals(conn) if p.get("unit_id") == uid}
+    for h in sorted(hosts - {hid}):
+        hold = faults.host_hold(h)
+        if hold:
+            return h, hold
+    return None
+
+
 def enqueue_here(client, conn, hid, uid):
     """THE enqueue for a kanban unit (publisher and start boundary alike). A unit this board published on another
     host is withdrawn there first; the door refuses one live id on two hosts (409 invalid). If it still answers
     invalid (owner record lost), the unit is found by lookup on the other hosts, withdrawn and enqueued again: our
     own placement disagreement is reconciled, never latched (round 5, Prism a51c53f3bd02 / 23ed3fd0945c)."""
+    from hermes_cli import kanban_priority_faults as faults
     units = load_published(conn)
     for h, u in sorted(units):
         if u == uid and h != hid:
-            client.withdraw("kanban", h, uid)
+            try:
+                client.withdraw("kanban", h, uid)
+            except client.Refused as exc:
+                hold = faults.host_hold(h)
+                if hold:
+                    raise UnitHeld(f"unit {uid} still waits on held host {h}: {hold}") from exc
+                raise
             units.discard((h, u))
     try:
         receipt = client.enqueue("kanban", hid, uid, *need())
     except client.AuthorizeRefused as exc:
-        if exc.reason != "invalid" or not _withdraw_elsewhere(client, hid, uid):
+        if exc.reason != "invalid":
+            raise
+        if not _withdraw_elsewhere(client, hid, uid):
+            stuck = _held_elsewhere(conn, hid, uid)
+            if stuck:
+                raise UnitHeld(f"unit {uid} still waits on held host {stuck[0]}: {stuck[1]}") from exc
             raise
         receipt = client.enqueue("kanban", hid, uid, *need())
     units.add((hid, uid))
