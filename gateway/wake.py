@@ -164,8 +164,10 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
         if source is None:
             raise ValueError("deliver_wake: push-capable adapter requires a SessionSource")
         from gateway.platforms.event import MessageEvent, MessageType
+        # A wake's text is a prompt whatever it starts with: a title "/boomerang ..." ran as /boomerang
+        # (t_11ed88d7). allow_gateway_control=False keeps it out of command and control-prompt dispatch.
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
-                                   wake_kind=wake_kind,
+                                   allow_gateway_control=False, wake_kind=wake_kind,
                                    metadata={**(metadata or {}),
                                              "notification_category": notification_category})
         await admit_internal_event(adapter, synth_event)
