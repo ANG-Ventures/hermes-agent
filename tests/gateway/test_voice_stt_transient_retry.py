@@ -161,6 +161,32 @@ async def test_missing_attachment_is_not_retried_and_never_claims_audio_is_avail
 
 
 @pytest.mark.asyncio
+async def test_failed_download_remote_url_is_never_handed_to_stt_or_called_a_local_file(caplog):
+    """An adapter whose attachment download failed leaves the platform URL in media_urls."""
+    runner = _bare_runner()
+    url = "https://cdn.invalid/attachments/0/0/voice-message.ogg"
+    event = _voice((url,), mid="m-dl")
+    stt = _Script({url: [_ok("must not be used")]})
+    with caplog.at_level("INFO", logger="gateway.run"), patch(_STT, side_effect=stt), \
+            patch(_LOCAL, side_effect=stt):
+        text, transcripts = await runner._transcribe_pending_audio_event_once(event)
+    assert stt.calls == [] and transcripts == []
+    assert "could not be downloaded" in text and "could not be transcribed" in text
+    assert "available at" not in text and "https:" not in text
+    lines = _diag_lines(caplog)
+    assert "outcome=failed" in lines[-1] and "retry_class=download_failed" in lines[-1]
+    _assert_metadata_only(caplog, "cdn.invalid", "https:")
+
+
+@pytest.mark.asyncio
+async def test_failed_download_with_stt_disabled_is_not_described_as_a_local_file():
+    runner = _bare_runner(stt_enabled=False)
+    url = "https://cdn.invalid/attachments/0/0/voice-message.ogg"
+    text, transcripts = await runner._enrich_message_with_transcription(_PLACEHOLDER, [url])
+    assert transcripts == [] and "could not be downloaded" in text and "https:" not in text
+
+
+@pytest.mark.asyncio
 async def test_empty_transcript_is_not_retried():
     runner = _bare_runner()
     stt = _Script({"/cache/audio/a.ogg": [_ok("   ")]})

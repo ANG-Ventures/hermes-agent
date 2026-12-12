@@ -85,6 +85,18 @@ def _stt_error_is_transient(error: Any) -> bool:
     return bool(_STT_TRANSIENT_RE.search(str(error or "")))
 
 
+# An adapter whose attachment download failed may leave the platform's remote URL in ``media_urls``.
+# That is a download failure, not a speech-service failure: never hand it to STT, never describe it as
+# a local file the agent can open.
+_REMOTE_MEDIA_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+_DOWNLOAD_FAILED_NOTE = ("[voice message could not be transcribed: the audio could not be downloaded from the "
+                         "chat platform. Do not guess at its content; tell the user and ask them to resend it.]")
+
+
+def _is_remote_media_ref(path: Any) -> bool:
+    return bool(_REMOTE_MEDIA_RE.match(str(path or "")))
+
+
 def _voice_corr(event: Any) -> str:
     """Opaque per-message correlation id for the ``voice_diag`` lines: a hash, never the raw ids."""
     import hashlib
@@ -2756,6 +2768,8 @@ class GatewayInboundMixin:
     def _untranscribed_audio_note(path: str) -> str:
         """One minimal neutral marker for every STT failure. Never mention "no STT provider" or setup
         steps — persisted in history they make the model keep volunteering STT-setup advice."""
+        if _is_remote_media_ref(path):
+            return _DOWNLOAD_FAILED_NOTE
         from tools.credential_files import to_agent_visible_cache_path
         agent_path = to_agent_visible_cache_path(os.path.abspath(path))
         return f"[voice message could not be transcribed automatically; the audio is available at: {agent_path}]"
@@ -2777,6 +2791,12 @@ class GatewayInboundMixin:
         Every failure logs one ``stt FAILED`` INFO line keyed on ``_STT_LOG_CHAT`` (fork)."""
         if started is None:
             started = time.monotonic()
+        if _is_remote_media_ref(path):
+            if (clips := _STT_CLIPS.get()) is not None:
+                clips.append({"path": path, "transcript": None, "provider": None,
+                              "retry_class": "download_failed", "attempts": 0})
+            _stt_log_failed("audio was not downloaded (remote reference); STT not called", started)
+            return None, _DOWNLOAD_FAILED_NOTE
         attempts = len(_STT_RETRY_DELAYS_S) + 1
         transient = False
         for attempt in range(1, attempts + 1):
@@ -2853,6 +2873,9 @@ class GatewayInboundMixin:
                 _stt_log_failed("stt disabled in config", time.monotonic())
             notes = []
             for path in audio_paths:
+                if _is_remote_media_ref(path):
+                    notes.append(_DOWNLOAD_FAILED_NOTE)
+                    continue
                 abs_path = os.path.abspath(path)
                 duration_str = await _probe_audio_duration(abs_path)
                 suffix = f" (duration: {duration_str})" if duration_str else ""
