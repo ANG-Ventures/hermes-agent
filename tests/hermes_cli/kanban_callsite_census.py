@@ -125,6 +125,8 @@ _cls("local_only", "hermes_cli.kanban_resources.",
      "kanban_run_resource", "list_resources", "mark", "outstanding", "release_finished")
 
 _cls("local_policy", _KB, "enforce_operator_flag_gate", "_validate_comment_args")
+# create's signature dedup / mint-breaker gate; the create path calls it read-only (record=False)
+_cls("local_policy", _KB, "resolve_signature")
 _cls("local_policy", "hermes_cli.goals.", "kanban_handoff_rejection")
 _cls("local_policy", "hermes_cli.kanban_verb_input.", "build_coverage", "why_report")
 _cls("local_policy", "hermes_cli.kanban_requires_inherit.", "not_inherited_note")
