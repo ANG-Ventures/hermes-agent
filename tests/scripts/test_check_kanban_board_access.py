@@ -42,6 +42,17 @@ CORE = {
         def connect_readonly(board=None):
             import sqlite3
             return sqlite3.connect("file:kanban.db?mode=ro", uri=True)
+
+        class SqliteRecordStore:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def create_task(self, *args, **kwargs):
+                return create_task(self.conn, *args, **kwargs)
+
+        class BoardCursor:
+            def __init__(self, conn):
+                self.conn = conn
         ''',
     "hermes_cli/kanban_db_connect.py": '''
         import sqlite3
@@ -369,6 +380,17 @@ CASES = [
                   'kb.create_task(conn, "audit")\n'
                   '        return conn.execute(sql, args).fetchall()')},
      None),
+    ("store-adapter-on-existing-handle-passes",
+     {"replace": ('return kb.get_task(conn, tid)',
+                  'store = kb.SqliteRecordStore(conn)\n'
+                  '        store.create_task("child of " + tid)\n'
+                  '        return kb.get_task(conn, tid)')},
+     None),
+    ("other-store-class-given-the-handle-escapes",
+     {"replace": ('return kb.get_task(conn, tid)',
+                  'kb.BoardCursor(conn)\n'
+                  '        return kb.get_task(conn, tid)')},
+     SITE + "show: escape:BoardCursor x1 > allowed 0 (new access kind)"),
     ("cli-verb-and-docs-pass",
      {"extra": {"tools/uses_cli.py": '''
         """Run ``hermes kanban show`` instead of SELECT * FROM tasks WHERE id = ?"""

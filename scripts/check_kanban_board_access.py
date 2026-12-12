@@ -98,6 +98,12 @@ _DELETE_FROM = re.compile(r"\bdelete\s+from\s+(?:main\.)?" + _T, re.I)
 _BOARD_PATH_TEXT = re.compile(r"kanban\.db\b")
 BOARD_PATH_CALLS = frozenset({"kanban_db_path", "_kanban_db_path"})
 
+# Store adapter classes defined in a core module: ``kb.SqliteRecordStore(conn).get_task(tid)``
+# forwards to the public store functions on the handle the caller already holds, so building one
+# is the supported verb path, not an escape. Only these names: any other class given a handle is
+# graded like any other call.
+STORE_ADAPTERS = frozenset({"SqliteRecordStore"})
+
 # Openers in the store modules (reached through an alias of a core module or a from-import).
 CORE_OPENERS = frozenset({
     "connect", "connect_closing", "_connect_readonly", "_open_configured", "_open_initialized_with_retry",
@@ -275,6 +281,9 @@ class Scanner:
                 self.core_public |= {n.name for n in t.body  # public verbs only, never _helpers
                                      if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                                      and not n.name.startswith("_")}
+                # the record adapter built on the caller's handle is the same verb path (S1-B/S1-C)
+                self.core_public |= {n.name for n in t.body
+                                     if isinstance(n, ast.ClassDef) and n.name in STORE_ADAPTERS}
 
     def files(self) -> list:
         out = []

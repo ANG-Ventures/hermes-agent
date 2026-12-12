@@ -1,0 +1,1044 @@
+{
+ "_doc": "Worker-tool parity scenario (store slice 1, S1-C1); read by tests/tools/kanban_worker_store_parity.py. Step format: tests/hermes_cli/kanban_public_oracle.py.",
+ "clock_start": 1900000000,
+ "steps": [
+  {
+   "id": "write_config",
+   "surface": "write_file",
+   "path": "{home}/config.yaml",
+   "content": "kanban:\n  dispatch_load_gate:\n    enabled: false\n"
+  },
+  {
+   "id": "create_parent",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Parity parent",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--json"
+   ],
+   "capture": {
+    "P": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "P": "ready"
+    }
+   }
+  },
+  {
+   "id": "create_child",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Parity child",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--parent",
+    "{P}",
+    "--body",
+    "child body text",
+    "--json"
+   ],
+   "capture": {
+    "C": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "todo"
+    }
+   }
+  },
+  {
+   "id": "claim_parent",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{P}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "P": "running"
+    }
+   }
+  },
+  {
+   "id": "complete_parent",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "complete",
+    "{P}",
+    "--summary",
+    "parent done",
+    "--force"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "P": "done",
+     "C": "ready"
+    }
+   }
+  },
+  {
+   "id": "claim_child",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_show",
+   "surface": "tool",
+   "tool": "kanban_show",
+   "args": {},
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "Parity child",
+     "child body text"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_show_missing_refused",
+   "surface": "tool",
+   "tool": "kanban_show",
+   "args": {
+    "task_id": "t_00000000",
+    "board": "default"
+   },
+   "env": {
+    "HERMES_PROFILE": "oracle-orchestrator",
+    "HERMES_KANBAN_TASK": "",
+    "HERMES_KANBAN_RUN_ID": ""
+   },
+   "expect": {
+    "tool_ok": false,
+    "out_contains": [
+     "not found"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_heartbeat",
+   "surface": "tool",
+   "tool": "kanban_heartbeat",
+   "args": {
+    "note": "half way"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "advance": 30,
+   "expect": {
+    "tool_ok": true,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "heartbeat"
+     }
+    ]
+   }
+  },
+  {
+   "id": "bridge_auto_heartbeat",
+   "surface": "bridge",
+   "bridge": "heartbeat",
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "advance": 30,
+   "expect": {
+    "returned": true,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "heartbeat"
+     }
+    ]
+   }
+  },
+  {
+   "id": "cli_operator_comment_before_seed",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "comment",
+    "{C}",
+    "operator note from before the worker started"
+   ],
+   "env": {
+    "HERMES_PROFILE": "oracle-operator"
+   },
+   "expect": {
+    "exit": 0,
+    "row_delta": {
+     "task_comments": 1
+    }
+   }
+  },
+  {
+   "id": "bridge_inject_seed",
+   "surface": "bridge",
+   "bridge": "inject_comments",
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "returned": false,
+    "no_writes": true
+   }
+  },
+  {
+   "id": "cli_operator_comment",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "comment",
+    "{C}",
+    "operator asks about the parity edge"
+   ],
+   "env": {
+    "HERMES_PROFILE": "oracle-operator"
+   },
+   "expect": {
+    "exit": 0,
+    "row_delta": {
+     "task_comments": 1
+    }
+   }
+  },
+  {
+   "id": "bridge_inject_steer",
+   "surface": "bridge",
+   "bridge": "inject_comments",
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "returned": true,
+    "out_contains": [
+     "operator asks about the parity edge"
+    ],
+    "out_lacks": [
+     "operator note from before the worker started"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_comment",
+   "surface": "tool",
+   "tool": "kanban_comment",
+   "args": {
+    "task_id": "{C}",
+    "body": "worker parity note"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "row_delta": {
+     "task_comments": 1
+    }
+   }
+  },
+  {
+   "id": "write_attachment_src",
+   "surface": "write_file",
+   "path": "{home}/src/evidence.txt",
+   "content": "parity evidence bytes\n"
+  },
+  {
+   "id": "tool_attach_path",
+   "surface": "tool",
+   "tool": "kanban_attach",
+   "args": {
+    "path": "{home}/src/evidence.txt"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "row_delta": {
+     "task_attachments": 1
+    },
+    "files": {
+     "/evidence.txt": true
+    }
+   }
+  },
+  {
+   "id": "tool_attach_b64",
+   "surface": "tool",
+   "tool": "kanban_attach",
+   "args": {
+    "content_base64": "cGFyaXR5IHNlY29uZAo=",
+    "filename": "second.txt",
+    "expected_sha256": "b306a6d186a7242409ffec2735944aa9652a3ec87535c1907c0f8d3da98fc173"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "row_delta": {
+     "task_attachments": 1
+    },
+    "files": {
+     "/second.txt": true
+    }
+   }
+  },
+  {
+   "id": "tool_attach_url_refused",
+   "surface": "tool",
+   "tool": "kanban_attach_url",
+   "args": {
+    "url": "file:///parity/evidence.txt"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "out_contains": [
+     "unsupported URL scheme"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_attachments",
+   "surface": "tool",
+   "tool": "kanban_attachments",
+   "args": {},
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "evidence.txt",
+     "second.txt"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_attachment_read",
+   "surface": "tool",
+   "tool": "kanban_attachment_read",
+   "args": {
+    "attachment_id": 2
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "parity second"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_attachment_read_refused",
+   "surface": "tool",
+   "tool": "kanban_attachment_read",
+   "args": {
+    "attachment_id": 99
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "out_contains": [
+     "attachment 99 is not an attachment of"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_block_refused_loud",
+   "surface": "tool",
+   "tool": "kanban_block",
+   "args": {
+    "reason": "need a decision on the parity edge",
+    "kind": "needs_input"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "out_contains": [
+     "Need:"
+    ],
+    "status": {
+     "C": "running"
+    },
+    "row_delta": {
+     "task_comments": 1
+    }
+   }
+  },
+  {
+   "id": "tool_block",
+   "surface": "tool",
+   "tool": "kanban_block",
+   "args": {
+    "kind": "needs_input",
+    "reason": "Need: pick option A or B for the parity edge\nWhy: the fix differs per option\nHow to reply: 'A' or 'B'\n  A) keep   B) drop"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "blocked"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "blocked"
+     }
+    ]
+   }
+  },
+  {
+   "id": "tool_unblock_missing_refused",
+   "surface": "tool",
+   "tool": "kanban_unblock",
+   "args": {
+    "task_id": "{P}",
+    "board": "default"
+   },
+   "env": {
+    "HERMES_PROFILE": "oracle-orchestrator",
+    "HERMES_KANBAN_TASK": "",
+    "HERMES_KANBAN_RUN_ID": ""
+   },
+   "expect": {
+    "tool_ok": false,
+    "out_contains": [
+     "could not unblock"
+    ],
+    "status": {
+     "P": "done"
+    }
+   }
+  },
+  {
+   "id": "tool_unblock",
+   "surface": "tool",
+   "tool": "kanban_unblock",
+   "args": {
+    "task_id": "{C}",
+    "board": "default"
+   },
+   "env": {
+    "HERMES_PROFILE": "oracle-orchestrator",
+    "HERMES_KANBAN_TASK": "",
+    "HERMES_KANBAN_RUN_ID": ""
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "ready"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "unblocked"
+     }
+    ]
+   }
+  },
+  {
+   "id": "claim_child_second_run",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_request_review_stale_refused",
+   "surface": "tool",
+   "tool": "kanban_request_review",
+   "args": {
+    "summary": "stale run asks"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "1",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_request_review",
+   "surface": "tool",
+   "tool": "kanban_request_review",
+   "args": {
+    "summary": "implemented and verified"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "review"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "review_requested"
+     }
+    ]
+   }
+  },
+  {
+   "id": "claim_review",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}",
+    "--review"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1",
+    "HERMES_PROFILE": "oracle-reviewer"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_request_changes_no_coverage_refused",
+   "surface": "tool",
+   "tool": "kanban_request_changes",
+   "args": {
+    "task_id": "{C}",
+    "board": "default",
+    "reason": "parity edge unhandled"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-reviewer",
+    "HERMES_KANBAN_DB": "{home}/kanban.db",
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "tool_ok": false,
+    "out_contains": [
+     "missing review_coverage"
+    ],
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_request_changes",
+   "surface": "tool",
+   "tool": "kanban_request_changes",
+   "args": {
+    "task_id": "{C}",
+    "board": "default",
+    "reason": "parity edge unhandled",
+    "coverage": {
+     "lenses": {
+      "contract": "done",
+      "execution": "done",
+      "cross-vendor": "done",
+      "mutation": "done"
+     },
+     "findings": 1,
+     "items": [
+      "parity edge unhandled"
+     ],
+     "review_minutes": 1,
+     "batch_id": "parity-1",
+     "head_sha": "n/a: no repository"
+    }
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-reviewer",
+    "HERMES_KANBAN_DB": "{home}/kanban.db",
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "tool_ok": true,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "changes_requested"
+     }
+    ]
+   }
+  },
+  {
+   "id": "claim_child_third_run",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_create",
+   "surface": "tool",
+   "tool": "kanban_create",
+   "args": {
+    "title": "Draft the parity release notes",
+    "assignee": "oracle-worker",
+    "body": "made by the worker"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "capture": {
+    "K": "first_new_id"
+   },
+   "expect": {
+    "tool_ok": true,
+    "new_events": [
+     {
+      "card": "K",
+      "kind": "created"
+     }
+    ]
+   }
+  },
+  {
+   "id": "seed_home_session",
+   "surface": "session",
+   "session_id": "oracle-home-1"
+  },
+  {
+   "id": "tool_create_explicit_home",
+   "surface": "tool",
+   "tool": "kanban_create",
+   "args": {
+    "title": "Hand the parity notes to the home",
+    "assignee": "oracle-worker",
+    "body": "explicit home",
+    "session_id": "oracle-home-1",
+    "board": "default"
+   },
+   "env": {
+    "HERMES_PROFILE": "oracle-orchestrator",
+    "HERMES_KANBAN_TASK": "",
+    "HERMES_KANBAN_RUN_ID": ""
+   },
+   "capture": {
+    "H": "first_new_id"
+   },
+   "expect": {
+    "tool_ok": true,
+    "fields": {
+     "H": {
+      "session_id": "oracle-home-1"
+     }
+    }
+   }
+  },
+  {
+   "id": "write_retired_ids",
+   "surface": "write_file",
+   "path": "{home}/config/model-retired-ids.txt",
+   "content": "oracle-model-old cutover=2026-01-01\n"
+  },
+  {
+   "id": "write_successors",
+   "surface": "write_file",
+   "path": "{home}/config/model-successors.json",
+   "content": "{\"successors\": {\"oracle-model-old\": \"oracle-model-new\"}}\n"
+  },
+  {
+   "id": "tool_create_retired_model",
+   "surface": "tool",
+   "tool": "kanban_create",
+   "args": {
+    "title": "Check the parity model rewrite",
+    "assignee": "oracle-worker",
+    "body": "model rewrite",
+    "model_override": "oracle-model-old"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "capture": {
+    "M": "first_new_id"
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "model_rewritten"
+    ]
+   }
+  },
+  {
+   "id": "tool_link",
+   "surface": "tool",
+   "tool": "kanban_link",
+   "args": {
+    "parent_id": "{C}",
+    "child_id": "{K}",
+    "kind": "derived-from"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "row_delta": {
+     "task_links": 1
+    }
+   }
+  },
+  {
+   "id": "tool_link_self_refused",
+   "surface": "tool",
+   "tool": "kanban_link",
+   "args": {
+    "parent_id": "{K}",
+    "child_id": "{K}"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "row_delta": {
+     "task_links": 0
+    }
+   }
+  },
+  {
+   "id": "tool_list",
+   "surface": "tool",
+   "tool": "kanban_list",
+   "args": {
+    "board": "default",
+    "limit": 20
+   },
+   "env": {
+    "HERMES_PROFILE": "oracle-orchestrator",
+    "HERMES_KANBAN_TASK": "",
+    "HERMES_KANBAN_RUN_ID": ""
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "Parity child",
+     "Draft the parity release notes"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_request_review_again",
+   "surface": "tool",
+   "tool": "kanban_request_review",
+   "args": {
+    "summary": "second round done"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "review"
+    }
+   }
+  },
+  {
+   "id": "tool_request_changes_parked",
+   "surface": "tool",
+   "tool": "kanban_request_changes",
+   "args": {
+    "task_id": "{C}",
+    "board": "default",
+    "reason": "one more parity test",
+    "coverage": {
+     "lenses": {
+      "contract": "done",
+      "execution": "done",
+      "cross-vendor": "done",
+      "mutation": "done"
+     },
+     "findings": 1,
+     "items": [
+      "one more parity test"
+     ],
+     "review_minutes": 1,
+     "batch_id": "parity-2",
+     "head_sha": "n/a: no repository"
+    }
+   },
+   "env": {
+    "HERMES_PROFILE": "oracle-orchestrator",
+    "HERMES_KANBAN_TASK": "",
+    "HERMES_KANBAN_RUN_ID": "",
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "ready"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "changes_requested"
+     }
+    ]
+   }
+  },
+  {
+   "id": "claim_child_fourth_run",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_complete_empty_refused",
+   "surface": "tool",
+   "tool": "kanban_complete",
+   "args": {},
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "status": {
+     "C": "running"
+    },
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_complete_stale_refused",
+   "surface": "tool",
+   "tool": "kanban_complete",
+   "args": {
+    "summary": "stale run finishes"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "1",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_complete",
+   "surface": "tool",
+   "tool": "kanban_complete",
+   "args": {
+    "summary": "child finished",
+    "metadata": {
+     "tests_run": 1
+    }
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "done"
+    },
+    "out_contains": [
+     "evidence.txt"
+    ],
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "completed"
+     }
+    ]
+   }
+  },
+  {
+   "id": "tool_show_after_done",
+   "surface": "tool",
+   "tool": "kanban_show",
+   "args": {
+    "task_id": "{C}",
+    "board": "default"
+   },
+   "env": {
+    "HERMES_PROFILE": "oracle-orchestrator",
+    "HERMES_KANBAN_TASK": "",
+    "HERMES_KANBAN_RUN_ID": ""
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "parity edge unhandled",
+     "latest_review"
+    ],
+    "no_writes": true
+   }
+  }
+ ]
+}
