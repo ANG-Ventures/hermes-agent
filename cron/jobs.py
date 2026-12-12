@@ -5215,15 +5215,10 @@ def _record_run_outcome(
     # host in its other OS / outside its window). The job did not run, so it is neither a failure nor a
     # success: last_status "deferred", failure_streak left where it was (t_5c58441f).
     deferred = not success and status is None and is_deferred_exit(error)
-    # A run that ended on its turn cap is "capped": not ok, and not a fault for the failure streak.
-    capped = not success and status == "capped"
     # Consecutive failures carrying the same error (failure_key: the FINDINGS when printed, t_c7381202) — read (before this write) by
     # the scheduler's repeated-error page gate, which pages a stuck no_agent job once instead
     # of per tick (t_04822736). Any success or changed error resets.
-    if capped:
-        # A cap is neither a new error nor a recovery: the repeat-error streak stays as it was.
-        pass
-    elif success or not error or deferred:
+    if success or not error or deferred:
         job["error_repeat_streak"] = 0
     elif job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
         job["error_repeat_streak"] = int(job.get("error_repeat_streak") or 0) + 1
@@ -5240,7 +5235,7 @@ def _record_run_outcome(
         # A clean run closes the restart re-queue streak (fork, #1301/#1548).
         job.pop(RESTART_REQUEUE_COUNT_KEY, None)
         job["failure_streak"] = 0
-    elif not deferred and not capped:
+    elif not deferred:
         # Consecutive agent-failure streak; delivery failures do NOT count
         # (scheduler._failure_streak_nudge).
         job["failure_streak"] = int(job.get("failure_streak") or 0) + 1

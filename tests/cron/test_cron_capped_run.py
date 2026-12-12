@@ -1,6 +1,8 @@
-"""A cron run that ends on its turn cap is recorded as capped and delivered via the failure route.
+"""A cron run that ends on its turn cap is recorded as capped and delivered as a failed run.
 
-It used to be delivered as a normal success (last_status "ok") with only a log warning.
+It used to be delivered as a normal success (last_status "ok") with only a log warning. Now it
+takes the failure delivery path wholesale (route, mute rules, classification, incident, streaks);
+the only differences are last_status "capped" and the notice head.
 """
 import cron.scheduler as s
 from cron.jobs import _record_run_outcome
@@ -18,6 +20,8 @@ def _patch(monkeypatch, *, capped_reason="max_iterations_reached(300/300)", fina
     monkeypatch.setattr(s, "save_job_output", lambda jid, out: f"/tmp/{jid}.txt")
     monkeypatch.setattr(s, "_deliver_result",
                         lambda job, content, success=True, **kw: seen["deliver"].append((content, success)))
+    monkeypatch.setattr(s, "_upsert_incident_for_failure",
+                        lambda job, err, **kw: seen.setdefault("incident", []).append(err) or (False, None))
     monkeypatch.setattr(s, "mark_job_run",
                         lambda jid, ok, err=None, **kw: seen["mark"].append((ok, err, kw.get("status"))) or True)
     return seen
@@ -42,20 +46,31 @@ def test_uncapped_run_still_succeeds(monkeypatch):
     assert seen["deliver"] == [("partial report", True)]
 
 
-def test_capped_status_does_not_count_as_a_failure_streak():
+def test_capped_status_counts_toward_the_failure_streak():
     job = {"failure_streak": 2, "last_status": "error", "last_error": "x"}
     _record_run_outcome(job, False, "capped: the run ended on its turn limit", None, "capped", "2026-12-11T00:00:00")
     assert job["last_status"] == "capped"
-    assert job["failure_streak"] == 2
+    assert job["failure_streak"] == 3
     assert job["last_error"].startswith("capped")
 
 
-def test_cap_leaves_the_repeat_error_streak_as_it_was():
-    """Prism ba51127bf985: neither reset nor advanced."""
-    job = {"failure_streak": 2, "error_repeat_streak": 2, "last_status": "error", "last_error": "x"}
-    _record_run_outcome(job, False, "capped: the run ended on its turn limit", None, "capped", "2026-12-11T00:00:00")
-    assert job["failure_streak"] == 2
-    assert job["error_repeat_streak"] == 2
+def test_capped_run_opens_the_failure_incident_like_any_failed_run(monkeypatch):
+    seen = _patch(monkeypatch)
+    s.run_one_job({"id": "capjob", "name": "nightly", "deliver": "telegram"})
+    [err] = seen["incident"]
+    assert "turn limit" in err
+
+
+def test_capped_delivery_is_the_failure_delivery(monkeypatch):
+    """Same route and classification as a failed run: for_failure + success=False, no capped marker."""
+    calls = []
+    _patch(monkeypatch)
+    monkeypatch.setattr(s, "_deliver_result",
+                        lambda job, content, **kw: calls.append((dict(job), kw)))
+    s.run_one_job({"id": "capjob", "name": "nightly", "deliver": "telegram"})
+    [(job, kw)] = calls
+    assert kw["for_failure"] is True and kw["success"] is False
+    assert not [k for k in job if "capped" in k]
 
 
 def test_silent_partial_reply_gives_the_notice_head_only(monkeypatch):
@@ -75,36 +90,20 @@ def test_capped_notice_points_to_the_saved_output_file(monkeypatch):
     assert "/tmp/capjob.txt" in content
 
 
-def test_muted_warnings_still_deliver_the_capped_partial_report(tmp_path, monkeypatch):
-    """Prism dd98a527fdac: suppress_warning_notifications mutes diagnostics, not a capped run's report."""
+def test_muted_warnings_mute_a_capped_run_like_any_failure(tmp_path, monkeypatch):
+    """suppress_warning_notifications applies to a capped run exactly as to a failed run."""
     from unittest.mock import patch
 
     from gateway.config import GatewayConfig, Platform, PlatformConfig
-
-    from cron.scheduler_delivery import _deliver_result
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("display: {suppress_warning_notifications: true}\n")
     config = GatewayConfig()
     config.platforms[Platform.TELEGRAM] = PlatformConfig(enabled=True)
+    _patch(monkeypatch)
+    from cron.scheduler_delivery import _deliver_result
+    monkeypatch.setattr(s, "_deliver_result", _deliver_result)
     with patch("gateway.config.load_gateway_config", return_value=config), \
             patch("cron.scheduler_delivery._deliver_standalone") as send:
-        capped = {"id": "capjob", "deliver": "telegram:chat", "_capped_report": True}
-        assert _deliver_result(capped, "partial report", for_failure=True, success=False) is None
-        assert send.call_count == 1
-        # A real failure notice is still muted.
-        _deliver_result({"id": "failjob", "deliver": "telegram:chat"}, "diagnostic",
-                        for_failure=True, success=False)
-        assert send.call_count == 1
-
-
-def test_capped_delivery_marks_the_job_and_clears_the_marker(monkeypatch):
-    marks = []
-    seen = _patch(monkeypatch)
-    monkeypatch.setattr(s, "_deliver_result",
-                        lambda job, content, success=True, **kw: marks.append(job.get("_capped_report")))
-    job = {"id": "capjob", "name": "nightly", "deliver": "telegram"}
-    s.run_one_job(job)
-    assert marks == [True]
-    assert "_capped_report" not in job
-    assert seen["mark"][0][2] == "capped"
+        s.run_one_job({"id": "capjob", "name": "nightly", "deliver": "telegram:chat"})
+        assert send.call_count == 0

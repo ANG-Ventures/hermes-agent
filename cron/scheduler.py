@@ -4378,12 +4378,6 @@ def _compose_run_delivery(
     elif success:
         deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
-    elif capped:
-        # Turn cap, not a fault: no incident; the partial response rides the failure route.
-        from cron.scheduler_failure_copy import capped_notice
-        # A silent partial reply is a control token, never report content: the notice head only.
-        _partial = "" if _is_cron_silence_response(final_response) else final_response
-        deliver_content = capped_notice(job.get("name") or job["id"], job["id"], _partial, output_file)
     elif _is_restart_killed(job["id"]):
         # Fork (#1429, t_e0aa9875): killed by the gateway shutdown drain (-15/-9 while draining) —
         # not a job failure. The run is still recorded and run_one_job re-queues one fire after
@@ -4412,6 +4406,14 @@ def _compose_run_delivery(
             # Fork (t_04822736): a no_agent job repeating the identical error pages ONCE in the
             # house shape ("" = already paged, stay silent).
             deliver_content = _stuck_page
+        elif capped:
+            # Turn cap: the failure path in full; only the notice head differs, with the partial
+            # report beneath. A silent partial reply is a control token: the notice head only.
+            from cron.scheduler_failure_copy import capped_notice
+            _partial = "" if _is_cron_silence_response(final_response) else final_response
+            deliver_content = capped_notice(
+                job.get("name") or job["id"], job["id"], _partial, output_file,
+            ) + _failure_streak_nudge(job)
         elif agent_declared:
             # The agent already diagnosed the failure in prose; the summarizer's substring
             # heuristics would re-diagnose it ("timed out" -> blame the model service, "401" ->
@@ -4502,8 +4504,8 @@ class _RunDelivery:
     # True when ``error`` is the agent's own ``[CRON_FAILURE]`` evidence rather than a runtime
     # error string, so composition must not run it through the provider-error heuristics.
     agent_declared: bool = False
-    # The run ended on its turn cap: recorded as last_status "capped", partial response delivered
-    # through the failure route.
+    # The run ended on its turn cap: a failed run recorded as last_status "capped", with the
+    # capped notice head.
     capped: bool = False
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
@@ -4565,7 +4567,7 @@ def _save_compose_deliver(
     # immediate per-run page (the run is still recorded; the consecutive-sample monitor owns loud).
     # An agent-declared failure ([CRON_FAILURE]) is the agent's own evidence, not a provider blip —
     # "the export subagent timed out" must reach the operator verbatim (tests/cron/test_run_one_job.py).
-    if (d.should_deliver and not d.success and not d.agent_declared and not d.capped
+    if (d.should_deliver and not d.success and not d.agent_declared
             and _should_suppress_transient_failure_page(job, d.error)):
         logger.info(
             "Job '%s': transient failure (%s) — suppressing immediate page (recurring job re-fires next tick)",
@@ -4587,24 +4589,18 @@ def _save_compose_deliver(
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
             d.delivery_attempted = True
-            _delivery_job = job if d.success else _findings_deliver_job(job, d.error)
-            if d.capped:
-                _delivery_job["_capped_report"] = True
-            try:
-                d.delivery_error = _deliver_result(
-                    # Fork: opt-in findings reroute (`cron.findings_deliver_map`, #1502) on failure;
-                    # `success=` makes a FAILED run wear the failure header (t_6bedca00).
-                    _delivery_job,
-                    deliver_content,
-                    success=d.success,
-                    adapters=adapters,
-                    loop=loop,
-                    # Failure summaries (and drift/blocked-config alerts composed into deliver_content
-                    # on the failure path) honor the job's failure_deliver override (NS-788).
-                    for_failure=not d.success,
-                )
-            finally:
-                _delivery_job.pop("_capped_report", None)
+            d.delivery_error = _deliver_result(
+                # Fork: opt-in findings reroute (`cron.findings_deliver_map`, #1502) on failure;
+                # `success=` makes a FAILED run wear the failure header (t_6bedca00).
+                job if d.success else _findings_deliver_job(job, d.error),
+                deliver_content,
+                success=d.success,
+                adapters=adapters,
+                loop=loop,
+                # Failure summaries (and drift/blocked-config alerts composed into deliver_content
+                # on the failure path) honor the job's failure_deliver override (NS-788).
+                for_failure=not d.success,
+            )
     except Exception as de:
         if isinstance(de, _FireClaimLostDuringSideEffect):
             raise
