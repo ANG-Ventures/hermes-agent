@@ -15,9 +15,14 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import httpx
+import pytest
+from openai import OpenAI
 
 from run_agent import AIAgent
 from hermes_state import SessionDB
@@ -127,5 +132,80 @@ def test_plausible_reading_restores_deferral(monkeypatch, tmp_path):
         result, _ = _turn(agent, result["messages"], estimate=60_000, reported_prompt=61_000)
         assert comp.last_real_prompt_tokens == 61_000
         assert comp.should_defer_preflight_to_real_usage(150_000) is True
+    finally:
+        agent.close()
+
+
+@pytest.mark.parametrize("subcalls", [1, 2], ids=["per-request", "summed"])
+def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, subcalls):
+    from plugins.context_engine.lcm.config import LCMConfig
+    from plugins.context_engine.lcm.engine import LCMEngine
+
+    window = 50_000
+    body_limit = 175_000
+    statuses = []
+    rounds = 0
+    billed_prompt = 0
+
+    def respond(request):
+        nonlocal rounds, billed_prompt
+        if len(request.content) > body_limit:
+            statuses.append(413)
+            return httpx.Response(413, json={"error": {
+                "message": "Prompt too large", "type": "invalid_request_error",
+                "code": "prompt_too_large",
+            }})
+        statuses.append(200)
+        # The bridge executes the same prompt twice (e.g. a retry), then reports the sum.
+        prompt = (len(request.content) * 2 // 7) * subcalls
+        billed_prompt += prompt
+        if rounds == 16:
+            message = {"role": "assistant", "content": "done"}
+            finish_reason = "stop"
+        else:
+            rounds += 1
+            message = {"role": "assistant", "tool_calls": [{
+                "id": f"call_{rounds}", "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }]}
+            finish_reason = "tool_calls"
+        return httpx.Response(200, json={
+            "id": f"completion-{len(statuses)}", "object": "chat.completion",
+            "created": 0, "model": "test/model",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": 10, "total_tokens": prompt + 10},
+        })
+
+    def read_file(assistant_message, messages, *_args):
+        messages.append({"role": "tool", "tool_call_id": assistant_message.tool_calls[0].id,
+                         "content": "lorem ipsum " * 4166})
+
+    agent = _make_agent(monkeypatch, tmp_path)
+    engine = LCMEngine(config=LCMConfig(context_threshold=0.7, leaf_chunk_tokens=200),
+                       hermes_home=str(tmp_path))
+    engine.update_model(agent.model, window)
+    engine.on_session_start(agent.session_id)
+    agent.context_compressor = engine
+    agent.max_compression_attempts = 3
+    agent.valid_tool_names = {"read_file"}
+
+    def make_client(**_kwargs):
+        return OpenAI(api_key="test-key", base_url="https://provider.invalid/v1", max_retries=0,
+                      http_client=httpx.Client(transport=httpx.MockTransport(respond)))
+
+    monkeypatch.setattr(agent, "_create_request_openai_client", make_client)
+    monkeypatch.setattr(agent, "_execute_tool_calls", read_file)
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **kw: None)
+    monkeypatch.setattr("agent.turn_preflight.ensure_compression_feasibility_checked", lambda *_: None)
+    monkeypatch.setattr("agent.auxiliary_client.call_llm", lambda *a, **kw: None)
+    monkeypatch.setattr("plugins.context_engine.lcm.engine.summarize_with_escalation",
+                        lambda **kw: ("Earlier files were read.", 5))
+    try:
+        result = agent.run_conversation("Read the next batch of files.")
+        assert result["completed"] and result["final_response"] == "done", (
+            f"HTTP {statuses}; {result['final_response']}"
+        )
+        assert statuses == [200] * 17
+        assert agent.session_prompt_tokens == billed_prompt
     finally:
         agent.close()
