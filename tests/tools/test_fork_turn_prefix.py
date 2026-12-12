@@ -471,6 +471,9 @@ def test_no_turn_anchor_leaves_the_fork_on_mains_path(tmp_path):
 # ── addition 5: the in-flight sentence (#816) on a wake fork; the delegate fork frame as on main ─────────
 
 
+from tests.tools.test_boomerang_busy_parent_fork import _strip_cap  # noqa: E402
+
+
 def _frame_before(goal, parent_session_id, delegation_id):
     from tests.tools.test_boomerang_busy_parent_fork import _frame_before as fb
     return fb(goal, parent_session_id, delegation_id)
@@ -501,7 +504,7 @@ def test_busy_wake_fork_is_byte_equal_and_says_the_turn_is_in_flight(tmp_path, c
             assert child._inherit_mode == "fork"
             frame, _ = fork.fork_run_inputs(child, "verify the canary")
             assert frame.count(_IN_FLIGHT_SENTENCE) == 1
-            assert frame.replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == _frame_before(
+            assert _strip_cap(frame).replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == _frame_before(
                 "verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
             prefix, last = _child_prefix(child)
             assert _IN_FLIGHT_SENTENCE in json.dumps(last) and _IN_FLIGHT_SENTENCE not in json.dumps(prefix)
@@ -527,7 +530,7 @@ def test_delegate_fork_of_a_mid_turn_parent_says_the_turn_is_in_flight(tmp_path,
             assert child._inherit_mode == "fork" and child._fork_turn_in_flight is True, rnd["round"]
             frame, _ = fork.fork_run_inputs(child, "verify the canary")
             assert frame.count(_IN_FLIGHT_SENTENCE) == 1
-            assert frame.replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == _frame_before(
+            assert _strip_cap(frame).replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == _frame_before(
                 "verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
             with_sentence, last = _child_prefix(child)
             assert _IN_FLIGHT_SENTENCE in json.dumps(last) and _IN_FLIGHT_SENTENCE not in json.dumps(with_sentence)
@@ -554,7 +557,7 @@ def test_idle_parent_fork_is_mains(tmp_path):
             assert child._fork_history == fork.fork_prefix_messages(parent._session_messages)
             assert "IDLE_DONE" in json.dumps(child._fork_history, default=str)
             frame, _ = fork.fork_run_inputs(child, "verify the canary")
-            assert frame == _frame_before("verify the canary", child._fork_parent_session_id,
+            assert _strip_cap(frame) == _frame_before("verify the canary", child._fork_parent_session_id,
                                           getattr(child, "_delegation_id", None))
         finally:
             child.close()

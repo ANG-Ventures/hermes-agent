@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import time
 
 import pytest
@@ -225,6 +226,11 @@ def test_child_of_a_live_parent_never_receives_a_stale_confirmation(shape, paren
 _IN_FLIGHT_SENTENCE = "A turn is in flight in the parent and its content is not visible to you."
 
 
+def _strip_cap(frame):
+    """The frame minus the fork's iteration-cap line (t_b4763089), so the oracle stays the pre-change frame."""
+    return re.sub(r"You have up to \d+ tool-calling iterations per turn\.[^\n]*\n", "", frame, count=1)
+
+
 def _frame_before(goal, parent_session_id, delegation_id):
     """build_fork_frame as it was on main before t_b32a173f, kept literally as the idle oracle."""
     return (
@@ -244,7 +250,7 @@ def test_idle_parent_fork_frame_is_unchanged():
     try:
         assert child._inherit_mode == "fork"
         frame, _ = fork.fork_run_inputs(child, "verify the canary")
-        assert frame == _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
+        assert _strip_cap(frame) == _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
         assert _IN_FLIGHT_SENTENCE not in frame
     finally:
         child.close()
@@ -260,7 +266,7 @@ def test_busy_parent_fork_frame_says_the_turn_in_flight_is_not_visible():
         frame, history = fork.fork_run_inputs(child, "verify the canary")
         before = _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
         assert frame.count(_IN_FLIGHT_SENTENCE) == 1
-        assert frame.replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == before   # one sentence, nothing else
+        assert _strip_cap(frame).replace(_IN_FLIGHT_SENTENCE + "\n", "", 1) == before   # one sentence, nothing else
         # The sentence is in the frame (the trailing user row), never in the cached prefix.
         assert _IN_FLIGHT_SENTENCE not in json.dumps(history, default=str)
         child_req = _child_first_request(child)
@@ -285,7 +291,7 @@ def test_turn_tail_busy_parent_fork_frame_is_unchanged():
         assert view._session_messages == whole and view._fork_turn_in_flight is False
         assert child._inherit_mode == "fork"
         frame, _ = fork.fork_run_inputs(child, "verify the canary")
-        assert frame == _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
+        assert _strip_cap(frame) == _frame_before("verify the canary", child._fork_parent_session_id, getattr(child, "_delegation_id", None))
         assert _IN_FLIGHT_SENTENCE not in frame
     finally:
         child.close()

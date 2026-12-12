@@ -1420,7 +1420,7 @@ class AIAgent(
         """Record the first guardrail decision that should stop this turn."""
         if decision.should_halt and self._tool_guardrail_halt_decision is None:
             self._tool_guardrail_halt_decision = decision
-        if decision.should_halt:
+        if not decision.allows_execution:
             record_guardrail_decision(self, decision.action, decision.code)
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
@@ -1482,6 +1482,10 @@ class AIAgent(
         """
         tool_calls = assistant_message.tool_calls
         args = (assistant_message, messages, effective_task_id, api_call_count)
+        # One batch per model response: per-turn cap denials of earlier batches have now been seen.
+        _guard = getattr(self, "_tool_guardrails", None)
+        if _guard is not None:
+            _guard.begin_tool_batch()
         self._executing_tools = True  # allow _vprint during tool execution even with stream consumers
         try:
             with scoped_connection_surface(agent_connection_surface(self)):

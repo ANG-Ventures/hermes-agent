@@ -332,11 +332,11 @@ def _record_guard(agent: Any, signal: str, detector: str) -> None:
 
 def record_guardrail_decision(agent: Any, action: Any, code: Any) -> None:
     """A tool-loop guardrail verdict: ``warn`` (the call ran, the model was told it is repeating)
-    is ``repeated_tool_call``; ``block``/``halt`` (the harness stopped it) is ``loop_detected``.
+    is ``repeated_tool_call``; ``deny``/``block``/``halt`` (the harness stopped it) is ``loop_detected``.
     Once per turn per detector and signal."""
     try:
         detector = _GUARD_DETECTORS.get(str(code or ""))
-        signal = {"warn": "repeated_tool_call", "block": "loop_detected", "halt": "loop_detected"}.get(str(action or ""))
+        signal = {"warn": "repeated_tool_call", "deny": "loop_detected", "block": "loop_detected", "halt": "loop_detected"}.get(str(action or ""))
         if detector is None or signal is None or not _active(agent):
             return
         _record_guard(agent, signal, detector)

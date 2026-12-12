@@ -664,6 +664,15 @@ _CHECKPOINT_DEFAULTS = {
 }
 
 
+def wait_max_timeout() -> int:
+    """Longest one ``process(action="wait")`` call blocks: TERMINAL_TIMEOUT (default 180 s). A larger
+    requested ``timeout`` is clamped to it."""
+    try:
+        return int(os.getenv("TERMINAL_TIMEOUT", "180"))
+    except (ValueError, TypeError):
+        return 180
+
+
 class ProcessRegistry(ProcessCheckpointMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
@@ -2424,10 +2433,7 @@ class ProcessRegistry(ProcessCheckpointMixin):
         with status exited|timeout|interrupted|not_found|error and an output snapshot."""
         from tools.interrupt import consume_yield as _consume_yield, is_interrupted as _is_interrupted
 
-        try:
-            max_timeout = int(os.getenv("TERMINAL_TIMEOUT", "180"))
-        except (ValueError, TypeError):
-            max_timeout = 180
+        max_timeout = wait_max_timeout()
         # The schema says minimum=1 but not every caller enforces it; timeout=0 is
         # falsy and would silently fall through to the default wait.
         if timeout is not None and timeout <= 0:

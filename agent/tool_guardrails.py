@@ -184,7 +184,7 @@ class ToolCallSignature:
 class ToolGuardrailDecision:
     """Decision returned by the tool-call guardrail controller."""
 
-    action: str = "allow"  # allow | warn | block | halt
+    action: str = "allow"  # allow | warn | deny | block | halt  (deny: this call refused, turn continues)
     code: str = "allow"
     message: str = ""
     tool_name: str = ""
@@ -277,13 +277,20 @@ _DECISION_MESSAGES: dict[str, str] = {
     ),
     "loop_web_search_cap": (
         "Blocked web_search: this turn has already made {cap} web searches, the per-turn limit. "
-        "This looks like a runaway search loop. Work with the results you already have and give the user your answer."
+        "web_search is capped for the rest of this turn; your other tools remain available. "
+        "Calling web_search again this turn ends the turn."
     ),
     "loop_subagent_cap": (
         "Blocked delegate_task: this turn has already spawned {count} subagents (limit {cap}). "
-        "This looks like a runaway delegation loop. Finish the work with the results you have and answer the user."
+        "Spawning subagents is capped for the rest of this turn; delegate_task control actions and your "
+        "other tools remain available. Spawning again this turn ends the turn."
     ),
 }
+
+# A second over-cap call to the same capped tool in one turn halts the turn (runaway guard).
+_LOOP_CAP_REPEAT_MESSAGE = (
+    "Stopped {tool_name}: called again after its per-turn cap ({cap}) was reported this turn."
+)
 
 _IDENTICAL_CALL_NOTICE = (
     "[hermes note: this is the {ordinal} consecutive identical call to "
@@ -339,6 +346,16 @@ class ToolCallGuardrailController:
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
+        # Tools whose cap denial the model has seen (a later batch began after it). Only a call made after
+        # that halts the turn; a denial still queued in the current batch is pending, not yet reported.
+        self._loop_cap_denied: set[str] = set()
+        self._loop_cap_pending: set[str] = set()
+
+    def begin_tool_batch(self) -> None:
+        """A new model response's tool batch starts: the denials of earlier batches have been returned
+        to the model, so a further over-cap call to those tools now halts the turn."""
+        self._loop_cap_denied |= self._loop_cap_pending
+        self._loop_cap_pending.clear()
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -411,7 +428,7 @@ class ToolCallGuardrailController:
             if warnings and same_count >= self.config.same_tool_failure_warn_after:
                 return self._decide(
                     "warn", "same_tool_failure_warning", tool_name, same_count, signature,
-                    message=_tool_failure_recovery_hint(tool_name, same_count),
+                    message=_tool_failure_recovery_hint(tool_name, same_count, args),
                 )
             return ToolGuardrailDecision(tool_name=tool_name, count=exact_count, signature=signature)
 
@@ -549,8 +566,8 @@ class ToolCallGuardrailController:
     def _check_loop_cap(
         self, tool_name: str, args: Mapping[str, Any], signature: ToolCallSignature,
     ) -> ToolGuardrailDecision | None:
-        """Block once a per-turn cap is reached (BEFORE the call, so the (cap+1)-th is refused), else advance
-        the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
+        """Refuse once a per-turn cap is reached (BEFORE the call: an over-cap call is denied and the turn
+        continues; an over-cap call in a later batch, after the model saw the denial, halts it), else advance the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
         spec = _LOOP_CAPS.get(tool_name)
         if spec is None:
             return None
@@ -558,7 +575,12 @@ class ToolCallGuardrailController:
         cap, count = getattr(self.config.loop_caps, cap_field), getattr(self, count_attr)
         increment = 1 if tool_name == "web_search" else (_subagent_spawn_count(args) if cap else 0)
         if increment and cap and count >= cap:
-            return self._decide("block", code, tool_name, count, signature, cap=cap)
+            # First over-cap call: refuse only this tool, the turn continues. A repeat halts the turn.
+            if tool_name in self._loop_cap_denied:
+                return self._decide("block", code, tool_name, count, signature,
+                                    message=_LOOP_CAP_REPEAT_MESSAGE.format(tool_name=tool_name, cap=cap))
+            self._loop_cap_pending.add(tool_name)
+            return self._decide("deny", code, tool_name, count, signature, cap=cap)
         setattr(self, count_attr, count + increment)
         return None
 
@@ -576,18 +598,43 @@ def append_toolguard_guidance(result: str, decision: ToolGuardrailDecision) -> s
     return (result or "") + f"\n\n[{label}: {decision.code}; count={decision.count}; {decision.message}]"
 
 
-def _tool_failure_recovery_hint(tool_name: str, count: int) -> str:
-    """Action-oriented guidance for recovering from repeated tool failures."""
+def _redact_arg_values(value: Any) -> Any:
+    """Redact every decoded string value. JSON escapes a newline to a literal backslash-n, which glues
+    to a key prefix and defeats the prefix match, so values are redacted before serialisation."""
+    from agent.redact import redact_sensitive_text
+
+    if isinstance(value, str):
+        # Strict URL redaction: the preview is a diagnostic, not a link to follow.
+        return redact_sensitive_text(value, force=True, redact_url_credentials=True)
+    if isinstance(value, Mapping):
+        return {k: _redact_arg_values(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_arg_values(v) for v in value]
+    return value
+
+
+def _tool_failure_recovery_hint(tool_name: str, count: int, args: Mapping[str, Any] | None) -> str:
+    """Guidance after repeated failures of one tool: name the latest call, ask for a different approach."""
+    from agent.redact import redact_sensitive_text
+
+    # Values first (decoded), then the serialised form (key-aware: ``"password": "..."``), and only
+    # then the cap, so truncation cannot leave a partial secret that later masking misses.
+    args_preview = redact_sensitive_text(
+        canonical_tool_args(_redact_arg_values(_coerce_args(args))), force=True, redact_url_credentials=True,
+    )
+    if len(args_preview) > _RESULT_STUB_ARGS_PREVIEW_CHARS:
+        args_preview = args_preview[:_RESULT_STUB_ARGS_PREVIEW_CHARS] + "…"
     common = (
-        f"{tool_name} has failed {count} times this turn. This looks like a loop. "
-        "Do not switch to text-only replies; keep using tools, but diagnose before retrying. "
-        "First inspect the latest error/output and verify your assumptions. "
+        f"{tool_name} has failed {count} times this turn (latest call: {tool_name} {args_preview}). "
+        "Read the latest error before the next call and take a different approach rather than "
+        "another variant of the same call. "
     )
     if tool_name == "terminal":
         return common + (
             "For terminal failures, run a small diagnostic such as `pwd && ls -la` "
             "in the same tool, then try an absolute path, a simpler command, a different "
-            "working directory, or a different tool such as read_file/write_file/patch."
+            "working directory, or a different tool such as read_file/write_file/patch. "
+            "If the path is blocked, say what blocks it."
         )
     return common + (
         "Try different arguments, a narrower query/path, an absolute path when relevant, "

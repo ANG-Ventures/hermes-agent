@@ -90,6 +90,7 @@ def test_child_prompt_spawn_depth_has_no_literal_default(monkeypatch):
 
 @pytest.mark.parametrize("rel,callee,kw", [
     ("tools/delegate_tool.py", "_build_child_system_prompt", "max_spawn_depth"),
+    ("tools/delegate_tool.py", "_build_child_system_prompt", "max_iterations"),
     ("tools/delegate_tool.py", "dispatch_async_delegation_batch", "max_async_children"),
     ("tools/delegate_tool_dispatch.py", "dispatch_async_delegation_batch", "max_async_children"),
     ("tools/cronjob_tools.py", "dispatch_async_delegation", "max_async_children"),

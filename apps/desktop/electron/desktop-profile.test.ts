@@ -214,3 +214,31 @@ test.each([null, 'local'])(
     }
   }
 )
+
+test('the missing-profile fallback clears a startup default naming that profile on the checked source only', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-profile-fallback-'))
+  const target = path.join(root, 'active-profile.json')
+
+  try {
+    fs.writeFileSync(
+      target,
+      JSON.stringify({ profile: 'mercury', defaultRoute: { connectionId: 'studio', profile: 'mercury' } })
+    )
+    const preferences = createDesktopProfilePreferences(target)
+
+    // main.ts dropActiveProfileMissingOnRemote: clear the pin, then the default on the checked source.
+    preferences.remember(null)
+    preferences.profileChanged('other-source', 'mercury', null, 'remote')
+    assert.deepEqual(preferences.getDefault(), { connectionId: 'studio', profile: 'mercury' })
+    preferences.profileChanged('studio', 'mercury', null, 'remote')
+    assert.equal(preferences.getDefault(), null)
+    assert.equal(preferences.readActive(), null)
+
+    // An unrelated default on the same source survives.
+    preferences.setDefault({ connectionId: null, profile: 'work' })
+    preferences.profileChanged(null, 'mercury', null, 'remote')
+    assert.deepEqual(preferences.getDefault(), { connectionId: null, profile: 'work' })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
