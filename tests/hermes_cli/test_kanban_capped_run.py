@@ -138,3 +138,54 @@ def test_repeated_caps_diagnostic_names_the_cap() -> None:
     [diag] = _rule_repeated_failures(task, [], runs, 0, {"failure_threshold": 3})
     assert diag.title.startswith("Agent cap x3")
     assert any("hermes kanban log t_cap" in (a.label or "") for a in diag.actions)
+
+
+@pytest.mark.parametrize("outcome", ["timed_out", "capped"])
+def test_respawn_guard_reads_a_capped_runs_error_as_current(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    """A capped run is a failure outcome for the respawn guard, as timed_out is.
+
+    Were it read as a non-failure outcome, its stamped auth text would count as
+    superseded history and the guard would let the card respawn into the same wall.
+    """
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="auth wall", assignee="a")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        conn.execute("UPDATE task_runs SET outcome=?, status=?, ended_at=? WHERE id=?",
+                     (outcome, outcome, 5_000_000, run_id))
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, "
+            "claim_expires=NULL, worker_pid=NULL, last_failure_error=? WHERE id=?",
+            ("provider authentication failed", tid),
+        )
+        conn.commit()
+        monkeypatch.setattr(kb.time, "time", lambda: 5_000_030)
+        assert kbd.check_respawn_guard(conn, tid) == "blocker_auth"
+
+
+def test_quota_repair_streak_walk_passes_a_capped_run(kanban_home: Path) -> None:
+    """The quota repair's current-streak walk counts a capped run, as it counts timed_out."""
+    from hermes_cli.kanban_quota_repair import reclassify_quota_crashes
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="quota, cap, quota, bug", assignee="a", max_retries=4)
+        for outcome, stderr in [("crashed", "HTTP 429 rate limit"), ("capped", ""),
+                                ("crashed", "quota exceeded"), ("crashed", "Traceback: real bug")]:
+            assert kb.claim_task(conn, tid)
+            with kb.write_txn(conn):
+                rid = kb._end_run(conn, tid, outcome=outcome, status=outcome, error="x")
+                kb._append_event(conn, tid, outcome, {"stderr_tail": stderr}, run_id=rid)
+                conn.execute("UPDATE tasks SET status='ready', claim_lock=NULL, worker_pid=NULL WHERE id=?",
+                             (tid,))
+            kb._record_task_failure(conn, tid, "x", outcome=outcome)
+        assert kb.get_task(conn, tid).status == "blocked"
+        reclassify_quota_crashes(conn, dry_run=False)
+        task = kb.get_task(conn, tid)
+        # Both quota crashes sit in the current streak (the cap between them does not end it).
+        assert task.consecutive_failures == 2
+        assert task.status == "ready"

@@ -19321,7 +19321,7 @@ _RESPAWN_GUARD_FAILURE_RESET_KINDS: tuple[str, ...] = (
 # other outcome (completed / review_requested / changes_requested / blocked /
 # reclaimed / stale ...) supersedes the stamped text: it belongs to history.
 _RESPAWN_GUARD_FAILURE_OUTCOMES: frozenset[str] = frozenset(
-    {"crashed", "timed_out", "spawn_failed", "gave_up", "rate_limited",
+    {"crashed", "timed_out", "capped", "spawn_failed", "gave_up", "rate_limited",
      "infra_unavailable", "provider_rejected"}
 )
 _RESPAWN_GUARD_PR_QUERY_LIMIT = 5

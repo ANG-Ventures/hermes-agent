@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 PRODUCER = "kanban-lifecycle"
 NOTICE_KINDS = frozenset({"changes_requested", "completed", "review_requested", "status"})
-FAULT_KINDS = frozenset({"stalled", "crashed", "timed_out", "gave_up"})
+FAULT_KINDS = frozenset({"stalled", "crashed", "timed_out", "capped", "gave_up"})
 INBOX_KINDS = NOTICE_KINDS | FAULT_KINDS
 
 

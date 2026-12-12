@@ -56,7 +56,7 @@ def _counter_repair(conn, task_id, candidate_ids):
             break
         if run["outcome"] == "rate_limited":
             continue
-        if run["outcome"] not in ("crashed", "timed_out", "spawn_failed", "gave_up"):
+        if run["outcome"] not in ("crashed", "timed_out", "capped", "spawn_failed", "gave_up"):
             break
         if _object(run["metadata"]).get("protocol_violation"):
             break  # separate violation budget; do not guess at its accounting

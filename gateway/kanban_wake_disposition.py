@@ -47,7 +47,7 @@ MODE_FORK = "fork"   # the only auto mode (t_cbd87e59: the history fold is delet
 
 # Tags whose authority is Ace's (spend / egress / irreversible effects, USER.md).
 SURFACE_TAGS = frozenset({"irreversible", "spend", "outbound"})
-CRASH_KINDS = frozenset({"crashed", "timed_out", "stalled", "gave_up"})
+CRASH_KINDS = frozenset({"crashed", "timed_out", "capped", "stalled", "gave_up"})
 # D-13: one automatic retry; ``retries`` counts the auto-retries already spent on the card.
 MAX_AUTO_RETRIES = 1
 
