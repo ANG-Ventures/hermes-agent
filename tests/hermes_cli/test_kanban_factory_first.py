@@ -319,3 +319,119 @@ def test_kind_line_inside_fenced_block_is_read_as_written(kanban_home):
     body = FOS + "\n```\nkind: host\n```\n"
     with kb.connect() as conn:
         assert kb.create_task(conn, title="relay gate flake", body=body, created_by="apollo")
+
+
+# ---- t_0cc370de: ``kanban create --why`` predicts the factory-first refusal the write gives.
+@pytest.fixture
+def cli_board(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_OWNER_PID",
+                 kb.CRON_JOB_ID_ENV, "HERMES_CRON_SCRIPT", kb.OPERATOR_TOKEN_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    return home
+
+
+def _why(body, *extra):
+    import argparse
+
+    from hermes_cli import kanban as kc
+
+    root = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(root.add_subparsers())
+    args = root.parse_args(["kanban", "create", "relay gate flake", "--body", body, "--unhomed",
+                            "--assignee", "daedalus", "--why", *extra])
+    return kc._cmd_create(args)
+
+
+def test_why_reports_factory_first_refusal(cli_board, capsys):
+    assert _why(FOS) == 0
+    out = capsys.readouterr().out
+    assert "input: body: factory first: ang-ventures/fleet-ops-scripts is a factory repo" in out
+    assert "no refusal predicted" not in out
+    with kb.connect() as conn:
+        assert _count(conn) == 0
+
+
+def test_why_reports_factory_first_check_error(cli_board, capsys, monkeypatch):
+    """A check that errors is a problem line, never "no refusal predicted" (P2 7397ef4911c4)."""
+    def boom(*_a, **_k):
+        raise RuntimeError("config unreadable")
+
+    monkeypatch.setattr(kb, "check_factory_first", boom)
+    with pytest.raises(RuntimeError):
+        kb.factory_first_refusal("t", FOS)
+    assert _why(FOS) == 0
+    out = capsys.readouterr().out
+    assert "factory-first check could not run: RuntimeError: config unreadable" in out
+    assert "no refusal predicted" not in out
+
+
+@pytest.mark.parametrize("extra", ["\nfactory-fallback: factory poller is down until the NAS is back",
+                                   "\nkind: review"])
+def test_why_no_factory_problem_with_fallback_or_exempt_kind(cli_board, capsys, extra):
+    assert _why(FOS + extra) == 0
+    out = capsys.readouterr().out
+    assert "factory first" not in out
+    assert "no refusal predicted" in out
+
+
+def test_why_sees_repo_line_the_scratch_rewrite_adds(cli_board, tmp_path, capsys):
+    """Prism 72276d12c496: a worktree on a foreign-fetch, own-push checkout mints scratch with ``Repo:`` added;
+    --why checks that body, as the write does."""
+    import subprocess
+
+    co = tmp_path / "fos"
+    subprocess.run(["git", "init", "-q", str(co)], check=True)
+    subprocess.run(["git", "-C", str(co), "remote", "add", "origin",
+                    "https://github.com/OtherOrg/fleet-ops-scripts.git"], check=True)
+    subprocess.run(["git", "-C", str(co), "remote", "set-url", "--push", "origin",
+                    "https://github.com/ANG-Ventures/fleet-ops-scripts.git"], check=True)
+    body = "Ask: fix the flaky relay gate test."
+    assert _why(body, "--workspace", f"worktree:{co}") == 0
+    out = capsys.readouterr().out
+    assert "factory first: ang-ventures/fleet-ops-scripts is a factory repo" in out
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title="relay gate flake", body=body, created_by="apollo",
+                           workspace_kind="worktree", workspace_path=str(co))
+        assert _count(conn) == 0
+
+
+def test_why_skips_factory_check_on_idempotent_replay(cli_board, capsys):
+    """Prism 72276d12c496: an idempotency hit returns the existing card before the factory-first check,
+    so --why predicts no factory refusal for it."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="relay gate flake", body="Ask: fix it.\nkind: review",
+                             created_by="apollo", idempotency_key="relay-flake")
+        assert kb.create_task(conn, title="relay gate flake", body=FOS, created_by="apollo",
+                              idempotency_key="relay-flake") == tid
+    assert _why(FOS, "--idempotency-key", "relay-flake") == 0
+    out = capsys.readouterr().out
+    assert "factory first" not in out
+    assert _why(FOS, "--idempotency-key", "other-key") == 0
+    assert "factory first" in capsys.readouterr().out
+
+
+def test_why_skips_factory_check_on_signature_replay(cli_board, capsys):
+    """Prism 72276d12c496: a signature hit also returns the existing card before the factory-first check;
+    --why predicts no refusal for it, writes no signature_remint event, and honors --no-signature-reuse."""
+    flags = ("--created-by", "noise-census", "--signature", "relay-flake")
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="relay gate flake", body="Ask: fix it.\nkind: review",
+                             created_by="noise-census", signature="relay-flake")
+        assert kb.create_task(conn, title="relay gate flake", body=FOS, created_by="noise-census",
+                              signature="relay-flake") == tid
+        before = conn.execute("SELECT count(*) FROM task_events WHERE kind='signature_remint'").fetchone()[0]
+    assert _why(FOS, *flags) == 0
+    assert "factory first" not in capsys.readouterr().out
+    with kb.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM task_events WHERE kind='signature_remint'").fetchone()[0] == before
+    assert _why(FOS, *flags, "--no-signature-reuse") == 0
+    assert "factory first" in capsys.readouterr().out

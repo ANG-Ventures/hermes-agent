@@ -2836,11 +2836,13 @@ class GatewayShutdownMixin:
             await GatewayRunner._stop_release_runtime_state(self, ctx)
             GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
             await GatewayRunner._stop_persist_exit_state(self, ctx)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             # A phase that raises before _stop_release_runtime_state sets _shutdown_event would leave the
             # process in wait_for_shutdown for good (not running, draining, watchdog disarmed by the finally).
             # Set it so main runs its shutdown tail and exits; the supervisor relaunches. No retry.
             # The watchdog stays armed: the tail has unbounded waits, so it is the exit backstop here.
+            # CancelledError too (re-raised below): the fatal-adapter path awaits stop() under a
+            # detach-on-deadline wrapper whose cancel reaches this task mid-phase (t_e3510105).
             if not self._shutdown_event.is_set():
                 logger.error(
                     "Shutdown phase raised before the shutdown event was set (%s: %s); setting it so "
