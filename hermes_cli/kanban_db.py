@@ -10007,10 +10007,15 @@ RESUME_PHASE_KEYS: tuple[str, ...] = ("resume_status", "retry_status", "source_s
 
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     """``review`` when the newest lifecycle event carries a review
-    ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy)."""
+    ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy).
+
+    ``completed``/``reopened`` are lifecycle boundaries: rows before them cannot set the
+    resume phase (t_49c4f3f7: a reopened card resumed into review from a pre-completion
+    ``unblocked`` row). A ``reopened`` row resumes to review only for ``to_status: review``."""
     row = conn.execute(
-        "SELECT payload FROM task_events "
+        "SELECT kind, payload FROM task_events "
         "WHERE task_id = ? AND kind IN ("
+        "'completed', 'reopened', "
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'sendback', 'status', 'reclaimed', "
         # 'review_reopened' is historical (verb retired); legacy rows still count.
@@ -10021,6 +10026,11 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
         (task_id,),
     ).fetchone()
     payload = _json_dict(_row_get(row, "payload"))
+    kind = _row_get(row, "kind")
+    if kind == "reopened":
+        return "review" if payload.get("to_status") == "review" else "ready"
+    if kind == "completed":
+        return "ready"
     for key in RESUME_PHASE_KEYS:
         if payload.get(key) == "review":
             return "review"
