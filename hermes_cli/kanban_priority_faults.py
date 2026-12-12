@@ -198,8 +198,8 @@ def preflight() -> int:
 def check_credentials() -> dict:
     """Once per tick while the door is armed (fcfs/classes): every _door_credentials() file must exist and hold a
     token BEFORE a start needs it (t_793ef0f6: an unminted var/alloc/tokens/kanban latched the board 15 min on
-    2026-11-14). Logs each problem every tick, pages ONCE per bad file naming the mint command, pages once when it is
-    fixed. Returns {path: problem} for the bad files."""
+    2026-11-14). Logs each problem every tick; per tick at most ONE warn page (every newly bad file, each mint
+    command once) and ONE info record to #logs (every file that is back). Returns {path: problem} for the bad files."""
     bad = credential_problems()
     if not bad and not (_root() / STATE_REL).exists():
         return bad                        # steady state: no lock, no write
@@ -210,10 +210,15 @@ def check_credentials() -> dict:
             name = Path(path).name
             effect = _CREDENTIAL_EFFECT.get(name, _PAIR_EFFECT)
             _log.warning("kanban door: credential %s %s; %s; mint: %s", path, problem, effect, _mint_command(name))
-            # recorded only once the page went out: a failed notifier retries next tick (Prism a492fc587bb2)
-            if path not in paged and _page(f"kanban door credential {problem}: {path}; {effect}. "
-                                           f"Mint: {_mint_command(name)}"):
+        # ONE fault page and ONE recovery record per tick, however many files changed (t_5dd25015: eight hosts
+        # recovering at once sent the owner eight "is back" pages). A path is recorded as paged only once the batched
+        # page went out, and dropped only once the batched record did: a failed send retries next tick (Prism
+        # a492fc587bb2).
+        new_bad = {path: problem for path, problem in sorted(bad.items()) if path not in paged}
+        if new_bad and _page(_credentials_bad_text(new_bad)):
+            for path in new_bad:
                 paged[path] = _now()
+        back = []
         for path in sorted(set(paged) - set(bad)):
             if not Path(path).exists():
                 # an extra pair file of a host the door does not use, removed: nothing is back, nothing to page
@@ -221,13 +226,40 @@ def check_credentials() -> dict:
                 _log.warning("kanban door: credential %s removed (host not in the door's table); page dropped", path)
                 continue
             _log.warning("kanban door: credential %s is back", path)
-            if _page(f"kanban door credential is back: {path}; page cleared"):
+            back.append(path)
+        if back and _page(_credentials_back_text(back), "info"):
+            for path in back:
                 paged.pop(path)
         if paged:
             doc["credentials_paged"] = paged
         else:
             doc.pop("credentials_paged", None)
     return bad
+
+
+def _credential_label(path: str) -> str:
+    name = Path(path).name
+    return name.split("@", 1)[1] if name.startswith("kanban@") else name
+
+
+def _credentials_bad_text(bad: dict) -> str:
+    """One warn page for every credential that went bad this tick: a line per path, then each distinct effect and
+    mint command once (pair tokens share one form; a single pair keeps its concrete host)."""
+    lines = [f"kanban door credentials bad ({len(bad)}):"]
+    lines += [f"credential {problem}: {path}" for path, problem in sorted(bad.items())]
+    names = [Path(path).name for path in sorted(bad)]
+    pairs = [n for n in names if n.startswith("kanban@")]
+    if pairs:
+        mint = _mint_command(pairs[0] if len(pairs) == 1 else "kanban@<host>")
+        lines.append(f"{_PAIR_EFFECT}. Mint: {mint}")
+    for name in names:
+        if not name.startswith("kanban@"):
+            lines.append(f"{name}: {_CREDENTIAL_EFFECT.get(name, _PAIR_EFFECT)}. Mint: {_mint_command(name)}")
+    return "\n".join(lines)
+
+
+def _credentials_back_text(back) -> str:
+    return f"kanban door credentials back ({len(back)}): " + ", ".join(_credential_label(p) for p in sorted(back))
 
 
 def door_config_present() -> bool:
@@ -290,14 +322,15 @@ def _state():
             _lock(lock, lock=False)
 
 
-def _page(text: str) -> bool:
-    """Out-of-agent page through the fleet notifier (no-op where none is installed, e.g. a test home)."""
+def _page(text: str, sev: str = "warn") -> bool:
+    """Out-of-agent page through the fleet notifier (no-op where none is installed, e.g. a test home). ``sev`` is
+    the notifier severity: ``warn`` pages the owner, ``info`` is a record to #logs."""
     from hermes_cli import kanban_budget
     script = kanban_budget._notify_script_path()
     if script is None:
         _log.warning("kanban door page (no notifier): %s", text)
         return False
-    return kanban_budget._run_notify([sys.executable, script, "--sev", "warn", "--send", text])
+    return kanban_budget._run_notify([sys.executable, script, "--sev", sev, "--send", text])
 
 
 def tick_interval() -> float:
