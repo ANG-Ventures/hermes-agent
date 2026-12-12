@@ -2578,10 +2578,12 @@ class CLICommandsMixin:
         from agent.reasoning_effort import effort_display_label
         raw = _command_arg(cmd)
         _route = (getattr(self, "provider", None), getattr(self, "model", None))
+        from agent import persistent_reasoning as _persistent
         if not raw:  # show current state
             rc = self.reasoning_config
             level = (_gt("reasoning.level_default") if rc is None else _gt("reasoning.level_disabled")
-                     if rc.get("enabled") is False else effort_display_label(rc.get("effort", "medium"), *_route))
+                     if rc.get("enabled") is False else _persistent.display_label()
+                     if _persistent.is_persistent_config(rc) else effort_display_label(rc.get("effort", "medium"), *_route))
             display_state = _t("reasoning.display_on") if self.show_reasoning else _t("reasoning.display_off")
             full_state = (_t("reasoning.full_state_full") if getattr(self, "reasoning_full", False)
                           else _t("reasoning.full_state_clamped"))
@@ -2602,6 +2604,17 @@ class CLICommandsMixin:
             if attr == "reasoning_full" and value and not self.show_reasoning:
                 _cp(_dim_line(f"  {_t('reasoning.display_off_note')}"))
             return
+        if arg == _persistent.PERSISTENT:  # session-only mode, route-gated, never saved (t_470c9456)
+            if explicit_global:
+                return _cp(_dim_line("(._.) /reasoning persistent is session only; --global is refused. Unchanged."))
+            verdict = _persistent.selection_verdict(*_route, base_url=getattr(self, "base_url", None),
+                                                    api_mode=getattr(self, "api_mode", None))
+            if not verdict.supported:
+                return _cp(_dim_line(f"(._.) Persistent reasoning refused: {verdict.reason}. Unchanged."))
+            self.reasoning_config = _persistent.persistent_config()
+            _retire_agent(self)
+            return _cp(_accent_line(f"Reasoning: {_persistent.display_label()} ({verdict.reason}); "
+                                    "/reasoning medium turns it off"))
         # Effort level change
         parsed = _parse_reasoning_config(arg)
         if parsed is None:

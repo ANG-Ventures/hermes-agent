@@ -2105,6 +2105,14 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
         elif stale_timeout != float("inf"):
             stall_margin = env_float("HERMES_CODEX_TTFB_BELOW_STALE_MARGIN_SECONDS", 10.0)
             progress_stall_timeout = min(progress_stall_timeout, max(stale_timeout - stall_margin, 5.0))
+    from agent.persistent_reasoning import PERSISTENT_REQUEST_TIMEOUT_S, is_persistent_wire
+
+    if is_persistent_wire(api_kwargs):
+        # A persistent turn may work silently for hours: bound it at the 24h server deadline (+15 min), not
+        # at the minutes-scale stall fuses. TTFB stays armed: response.created still arrives at once.
+        stale_timeout = idle_timeout = float(PERSISTENT_REQUEST_TIMEOUT_S)
+        progress_gated = False
+        progress_stall_timeout = float(PERSISTENT_REQUEST_TIMEOUT_S) if progress_stall_timeout else 0.0
     return _NonStreamWatchdogs(stale_timeout=stale_timeout, codex=codex, est_tokens=est_tokens,
         ttfb_enabled=ttfb_enabled, ttfb_timeout=ttfb_timeout, idle_enabled=codex and idle_timeout > 0,
         idle_timeout=idle_timeout, idle_requires_progress=progress_gated,
@@ -2189,6 +2197,12 @@ def _reasoning_config_for_wire(agent):
     cfg = agent.reasoning_config
     ephemeral_off = _consume_ephemeral_reasoning_off(agent)
     if getattr(agent, "_reasoning_effort_rejected", False):
+        from agent.persistent_reasoning import PersistentReasoningUnsupported, is_persistent_config
+
+        if is_persistent_config(cfg):  # never drop an explicit persistent session to the route default
+            raise PersistentReasoningUnsupported(
+                "Persistent reasoning refused: the route rejected the persistent request. Nothing was sent. "
+                "Switch back with `/reasoning medium` (or `/reasoning reset`).")
         # The route rejected the configured reasoning LEVEL itself (#100536: ``reasoning.effort:
         # max`` on an enabled config). Omit the reasoning fields for the rest of the session —
         # the route default — as the auxiliary ladder does; resending would 400 identically.
@@ -2489,6 +2503,10 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     # One-shot continuation override — consumed exactly once, on the FIRST
     # request this call builds (only one api_mode branch runs per invocation).
     reasoning_config = _reasoning_config_for_wire(agent)
+    from agent.persistent_reasoning import is_persistent_config, require_supported
+
+    if is_persistent_config(reasoning_config):
+        require_supported(agent)  # every route, fallbacks included: refuse, never clamp (t_470c9456)
     if tools_for_api is None:
         tools_for_api = agent.tools
     # The one place request_overrides are consumed: static /fast values are already pinned

@@ -838,6 +838,15 @@ class ResponsesApiTransport(ProviderTransport):
         else:
             kwargs.pop("timeout", None)
 
+        # Session-only persistent reasoning (t_470c9456): the documented shape on a proven route, else refuse.
+        from agent import persistent_reasoning as _persistent
+
+        if _persistent.is_persistent_config(params.get("reasoning_config")):
+            _persistent.raise_unless(_persistent.route_verdict(
+                provider=params.get("provider"), model=wire_model, base_url=params.get("base_url"),
+                api_mode=self.api_mode, is_codex_backend=is_codex_backend))
+            _persistent.apply_wire(kwargs)
+
         if is_codex_backend:
             # SDK kwarg -> HTTP headers. ``session_id`` = raw physical id (transcript
             # identity); ``x-client-request-id`` mirrors the body cache key so both agree.

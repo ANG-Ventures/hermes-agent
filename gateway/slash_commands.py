@@ -3261,6 +3261,9 @@ class GatewaySlashCommandsMixin(
             level, current_effort = t("gateway.reasoning.level_default"), "medium"
         elif rc.get("enabled") is False:
             level, current_effort = t("gateway.reasoning.level_disabled"), "none"
+        elif rc.get("persistent") is True:
+            from agent.persistent_reasoning import PERSISTENT, display_label
+            level, current_effort = display_label(), PERSISTENT
         else:
             current_effort = rc.get("effort", "medium")
             level = effort_display_label(current_effort, *_route)
