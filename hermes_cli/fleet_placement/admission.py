@@ -92,6 +92,10 @@ class Limits:
                                        # False = the ramp ends at settle_s of the lease's own age (the rule before)
     fleet_cap: tuple = ()              # ((axis, N | "P%"), ...), axis in FLEET_CAP_AXES: the host's ONE cap on fleet
                                        # work (config/fleet-hosts.json hosts.<id>.fleet_cap, t_31911eb0). () = no cap
+    settle_s: float = DEFAULT_SETTLE_S  # t_19259706 (CPU cutoff only): a lease older than (sample.at - this) ran the whole
+                                       # cpu_busy window, so it is in the sample and not charged again
+                                       # (config/fleet-hosts.json hosts.<id>.settle_s = that host's sampler window).
+                                       # An explicit settle_s argument to admit() wins; DEFAULT_SETTLE_S = the rule before
 
 
 # ── the fleet-work cap (t_31911eb0; Ace 2026-11-17 Discord 1572247507579314196 / 1572243651352854568) ─────────────
@@ -175,7 +179,8 @@ def _num(v) -> bool:
 
 def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], *,
                 settle_s: float = DEFAULT_SETTLE_S, ramp: Optional[Mapping[str, float]] = None,
-                now: Optional[float] = None, by_sample_age: bool = False) -> Estimate:
+                now: Optional[float] = None, by_sample_age: bool = False,
+                cpu_settle_s: Optional[float] = None) -> Estimate:
     """Sum of the leases on ``host`` the sample cannot show yet. A lease admitted before (sample.at - settle_s) is in
     the sample already; counting it again would double-book the job (the load1 double-count of t_bfb88c23).
 
@@ -189,7 +194,12 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
     ``by_sample_age`` (Limits.ramp_by_sample_age, t_aeb2c1f8): the ramp lasts settle_s PLUS the sample's age at ``now``
     (now - sample_at), so a lease keeps its ramp for exactly as long as it is unsettled for this sample. With the lease-age rule a ci lease 90..120 s old against a ~30 s old sample was charged its full estimate
     while the sample could not show it yet (2/3 of ci-box's ci charge at cpu-line refusals, t_36393d80 4b). The
-    sample's age is bounded by the caller's freshness check (placement DEFAULT_STALE_AFTER_S 60 s)."""
+    sample's age is bounded by the caller's freshness check (placement DEFAULT_STALE_AFTER_S 60 s).
+
+    ``cpu_settle_s`` (Limits.settle_s, t_19259706): the CPU cutoff only. A lease admitted before (sample_at -
+    cpu_settle_s) ran through the whole cpu_busy window, so its CPU is not charged again; its RAM / GPU and the ramp's
+    length keep ``settle_s`` (Prism 0e3b36bf01b8, 7f0d029d8dc5). None = settle_s for every axis (the rule before)."""
+    cpu_cut = settle_s if cpu_settle_s is None else float(cpu_settle_s)
     ramp_s = settle_s
     if by_sample_age and _num(now) and sample_at is not None and _num(sample_at):
         ramp_s = settle_s + float(now) - float(sample_at)
@@ -197,12 +207,18 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
     for le in leases:
         if le.host != host:
             continue
-        if sample_at is None or le.at > float(sample_at) - settle_s:
+        in_rest = sample_at is None or le.at > float(sample_at) - settle_s
+        in_cpu = sample_at is None or le.at > float(sample_at) - cpu_cut
+        if in_rest or in_cpu:
             need = le.need
             r = (ramp or {}).get(le.job_class)
             if (not le.holdback and math.isfinite(le.at) and _num(r) and 0 <= r < need.cpus and _num(now)
                     and float(now) - le.at < ramp_s):
                 need = dataclasses.replace(need, cpus=float(r))
+            if not in_cpu:
+                need = dataclasses.replace(need, cpus=0.0)
+            if not in_rest:
+                need = dataclasses.replace(need, ram_gb=0.0, gpu_mib=0.0)
             tot = tot.plus(need)
     return tot
 
@@ -223,8 +239,10 @@ def ceilings(sample: Mapping, limits: Limits = Limits()) -> dict:
 
 
 def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host: Optional[str] = None,
-          limits: Limits = Limits(), settle_s: float = DEFAULT_SETTLE_S,
+          limits: Limits = Limits(), settle_s: Optional[float] = None,
           slice_mem: Optional[SliceMem] = None, now: Optional[float] = None) -> Verdict:
+    cpu_settle = limits.settle_s if settle_s is None else settle_s   # the host's sampler window: CPU cutoff only
+    settle_s = DEFAULT_SETTLE_S if settle_s is None else settle_s
     host = host or str(sample.get("host") or "")
     if not host:                           # no host: no lease can match, so every in-flight lease would be ignored
         return Verdict(False, "host", "unmeasured:host", {})      # fail closed (Prism 5702b20dda6c)
@@ -240,7 +258,8 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     leases = list(leases)
     at = sample.get("at")
     ramp = dict(limits.ramp_cpus)
-    held = live_leases(leases, host, at, settle_s=settle_s, ramp=ramp, now=now, by_sample_age=limits.ramp_by_sample_age)
+    held = live_leases(leases, host, at, settle_s=settle_s, ramp=ramp, now=now, by_sample_age=limits.ramp_by_sample_age,
+                      cpu_settle_s=cpu_settle)
     free: dict = {}
     # an unmeasured axis is noted and the rest still computed: a MEASURED saturation names the refusal ahead of it,
     # so the band reads hot, not unknown, when memory refuses and cpu_busy is missing (t_f64c6d34, Prism d60feae165ed)
@@ -296,7 +315,7 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
             # fleet_at never passed placement's freshness check: extend the ramp only for a fresh one (Prism e835788ce8dd)
             fresh = _num(now) and float(now) - float(fleet_at) <= SAMPLE_STALE_AFTER_S
             held_fleet = live_leases(leases, host, fleet_at, settle_s=settle_s, ramp=ramp, now=now,
-                                     by_sample_age=limits.ramp_by_sample_age and fresh)
+                                     by_sample_age=limits.ramp_by_sample_age and fresh, cpu_settle_s=cpu_settle)
     for ax, (cap, spec) in caps.items():
         key, used = f"fleet_cap_{ax}", sample.get(FLEET_CAP_AXES[ax][0])
         if cap is None or not _num(used):
@@ -346,7 +365,7 @@ def _fractions(free: Mapping[str, float], sample: Mapping, limits: Limits):
 
 
 def score(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host: Optional[str] = None,
-          limits: Limits = Limits(), settle_s: float = DEFAULT_SETTLE_S,
+          limits: Limits = Limits(), settle_s: Optional[float] = None,
           slice_mem: Optional[SliceMem] = None, now: Optional[float] = None) -> Optional[float]:
     """Higher = more room left after this job (the binding fraction). None = not admitted. On a saturable host a
     negative CPU fraction stays in the min(), so an oversubscribed box ranks below every host with room."""
@@ -428,7 +447,7 @@ class Demand:
 def plan(workload: str, host: str, sample: Mapping, my_units: int, door: Iterable[Demand],
          registry: Priority, leases: Iterable[Lease] = (), *, need: Estimate, now: float,
          own_cpu: float = 0.0, limits: Limits = Limits(), slice_mem: Optional[SliceMem] = None,
-         asap: bool = False, settle_s: float = DEFAULT_SETTLE_S, own_unit: Optional[WaitingUnit] = None) -> Plan:
+         asap: bool = False, settle_s: Optional[float] = None, own_unit: Optional[WaitingUnit] = None) -> Plan:
     """Pure host-door decision. my_units is requested STARTS, own_cpu is current consumer CPU.
 
     own_unit (t_2a7a47d6, an ordered door unit): this workload's place against other workloads is that unit's own
@@ -538,7 +557,7 @@ def holdback(workload: str, demand: Iterable[Demand], priority: Priority, host: 
 
 def admit_class(sample: Mapping, workload: str, need: Estimate, leases: Iterable[Lease] = (), *,
                 demand: Iterable[Demand] = (), priority: Priority = Priority(), limits: Limits = Limits(),
-                host: Optional[str] = None, settle_s: float = DEFAULT_SETTLE_S,
+                host: Optional[str] = None, settle_s: Optional[float] = None,
                 slice_mem: Optional[SliceMem] = None, now: Optional[float] = None) -> Verdict:
     """THE admission decision for any workload class on any host. ``limits`` supplies the host's own facts
     (mem_reserve_gb, unmeasurable axes); the CPU line is ``priority.line`` and the CPU axis always refuses
@@ -563,7 +582,7 @@ def admit_class(sample: Mapping, workload: str, need: Estimate, leases: Iterable
 
 
 def preempt(workload: str, sample: Mapping, demand: Iterable[Demand], priority: Priority, leases: Iterable[Lease] = (),
-            *, limits: Limits = Limits(), host: Optional[str] = None, settle_s: float = DEFAULT_SETTLE_S) -> int:
+            *, limits: Limits = Limits(), host: Optional[str] = None, settle_s: Optional[float] = None) -> int:
     """``priority.preempt_budget_per_tick`` (t_71471192): how many of ``workload``'s units on ``host`` its scheduler
     stops REFILLING this tick, because a class that outranks it has queued units that admit_class refuses here (e.g.
     queued kanban cards on a host that CI keeps at the line). Never a kill: a running unit finishes; only the next
