@@ -440,10 +440,19 @@ def _holds_repo(d):
     def unreadable(error):
         raise error  # an incomplete walk is not proof of absence
     for _here, dirs, files in os.walk(roots[-1], onerror=unreadable):
-        if (".git" in dirs or ".git" in files
+        if (".git" in dirs or (".git" in files and _gitfile_or_unreadable(Path(_here) / ".git"))
                 or ("HEAD" in files and "objects" in dirs and "refs" in dirs)):
             return True
     return False
+
+
+def _gitfile_or_unreadable(path):
+    """A ``.git`` FILE counts as a repository unless it is readable and not a gitfile (see _git_marker)."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(7) == b"gitdir:"
+    except OSError:
+        return True
 
 
 _STATUS_CACHE: dict = {}
@@ -567,6 +576,8 @@ def _subdirs(here):
     names = set()
     children = []
     for entry in entries:
+        if entry.name == ".git" and not _git_marker(entry):
+            continue  # not a repository: nothing below it can hold commits
         names.add(entry.name)
         if entry.name in (".git", *_DERIVED_DIRS):
             continue
@@ -576,6 +587,26 @@ def _subdirs(here):
         except OSError:
             continue
     return children, ".git" in names
+
+
+def _git_marker(entry):
+    """True when a ``.git`` entry can belong to a repository: a directory, or a
+    file whose first line is ``gitdir:`` (linked worktree, modern submodule).
+
+    Any other ``.git`` FILE is one git itself refuses ("fatal: invalid gitfile
+    format", exit 128), so there are no objects behind it and no work to lose.
+    uv writes exactly that, an EMPTY ``.git`` file, into its sdist cache
+    (``<cache>/uv/sdists-v9/.git``) to stop git discovery climbing out of a
+    build; a worker whose cache lived in its scratch workspace made every
+    completion of t_887a97b3 hold with "git remote failed (rc=128)".
+    Unreadable files stay repositories (fail closed).
+    """
+    try:
+        if entry.is_dir(follow_symlinks=False):
+            return True
+    except OSError:
+        return True
+    return _gitfile_or_unreadable(entry.path)
 
 
 def _walk(workspace, prune=None):
