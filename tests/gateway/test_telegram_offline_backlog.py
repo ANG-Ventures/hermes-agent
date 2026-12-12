@@ -94,14 +94,10 @@ def test_cutoff_second_boundary_with_frozen_clock(monkeypatch, sent, text, expec
         assert reason.startswith(mod._AMBIGUOUS_BACKLOG_COMMAND) is (expect == "ambiguous")
 
 
-@pytest.mark.parametrize("allowlisted,authorized,sends", [(True, True, 1), (True, False, 0), (False, True, 0)])
-def test_ambiguous_command_retry_notice_goes_to_authorized_senders_only(monkeypatch, allowlisted, authorized, sends):
+def _notice_run(monkeypatch, adapter, update):
     import asyncio
     import plugins.platforms.telegram.adapter as mod
 
-    adapter = _adapter(**({"allow_from": ["7"]} if allowlisted else {}))
-    monkeypatch.setattr(adapter, "_telegram_auth_env_configured", lambda: False)
-    monkeypatch.setattr(adapter, "_is_user_authorized_from_message", lambda m: authorized)
     sent = []
 
     async def fake_send(chat_id, content, reply_to=None, metadata=None):
@@ -112,10 +108,54 @@ def test_ambiguous_command_retry_notice_goes_to_authorized_senders_only(monkeypa
     monkeypatch.setattr(mod, "ApplicationHandlerStop", _Stop)  # conftest may mock telegram.ext
     adapter._mark_backlog_cutoff()
     with pytest.raises(_Stop):
-        asyncio.run(adapter._observe_intake_update(_dated(5, 1_000_000_100, "/stop")))
+        asyncio.run(adapter._observe_intake_update(update))
+    return sent
+
+
+def _chat_update(uid, sent, text, *, user_id=7, chat_id=123, chat_type="private"):
+    upd = _dated(uid, sent, text, user_id=user_id)
+    chat = SimpleNamespace(id=chat_id, type=chat_type, is_forum=False)
+    upd.effective_message.chat = chat
+    upd.effective_message.from_user = SimpleNamespace(id=user_id, is_bot=False, username="u", full_name="U")
+    upd.effective_message.sender_chat = None
+    upd.effective_message.message_thread_id = None
+    upd.effective_message.is_topic_message = False
+    upd.effective_chat = chat
+    return upd
+
+
+@pytest.mark.parametrize("extra,sends", [
+    ({"allow_from": ["7"]}, 1),          # allowlisted DM sender
+    ({"allow_from": ["8"]}, 0),          # not on the allowlist
+    ({}, 0),                             # no allowlist: the strict decision fails closed (pairing DMs get nothing)
+])
+def test_ambiguous_command_retry_notice_goes_to_authorized_senders_only(monkeypatch, extra, sends):
+    adapter = _adapter(**extra)
+    monkeypatch.setattr(adapter, "_should_process_message", lambda m, is_command=False: True)
+    sent = _notice_run(monkeypatch, adapter, _chat_update(5, 1_000_000_100, "/stop"))
     assert len(sent) == sends
     if sends:
         assert sent[0][0] == "123" and sent[0][2] == "50" and "send it again" in sent[0][1]
+
+
+def test_retry_notice_ignores_the_pairing_prefilter(monkeypatch):
+    """The intake prefilter passes an unknown DM through for pairing; the notice must not."""
+    adapter = _adapter()
+    monkeypatch.setattr(adapter, "_should_process_message", lambda m, is_command=False: True)
+    monkeypatch.setattr(adapter, "_is_user_authorized_from_message", lambda m: True)
+    monkeypatch.setattr(adapter, "_is_callback_user_authorized", lambda *a, **k: False)
+    assert _notice_run(monkeypatch, adapter, _chat_update(5, 1_000_000_100, "/stop")) == []
+
+
+def test_retry_notice_respects_allowed_chats(monkeypatch):
+    """An authorized sender in a group outside allowed_chats gets no notice there."""
+    adapter = _adapter(group_allow_from=["7"], allowed_chats=["-100111"], guest_mode=False)
+    upd = _chat_update(5, 1_000_000_100, "/status", chat_id=-100222, chat_type="supergroup")
+    assert _notice_run(monkeypatch, adapter, upd) == []
+    # Same sender in the allowed group does get it.
+    upd = _chat_update(6, 1_000_000_100, "/status", chat_id=-100111, chat_type="supergroup")
+    monkeypatch.setattr(adapter, "_telegram_require_mention", lambda: False)
+    assert len(_notice_run(monkeypatch, adapter, upd)) == 1
 
 
 def test_plain_stale_command_sends_no_notice(monkeypatch):
@@ -161,6 +201,45 @@ def test_conflict_retry_keeps_the_cutoff_of_updates_already_fetched(monkeypatch)
     assert adapter._stale_backlog_reason(upd(42, 1_000_000_049)) is None          # fetched live, stays live
     assert adapter._stale_backlog_reason(upd(43, 1_000_000_055)) is not None      # queued during the conflict
     assert adapter._stale_backlog_reason(upd(40, 1_000_000_000)) is not None      # cold-boot backlog stays backlog
+
+
+def test_reset_update_ids_after_a_retry_use_the_cutoff_they_were_fetched_under(monkeypatch):
+    """Telegram may restart update_ids after a week of no updates: a low id fetched after a 409 retry
+    must not inherit an older poller's cutoff because some earlier id was higher."""
+    from datetime import datetime, timezone
+    import plugins.platforms.telegram.adapter as mod
+
+    clock = {"t": 100.5}
+    monkeypatch.setattr(mod.time, "time", lambda: clock["t"])
+    adapter = _adapter()
+    adapter._mark_backlog_cutoff()                                  # old cutoff 100.5
+    adapter._record_updates_received([{"update_id": 900_000}])      # consumed long ago
+    adapter._backlog_cutoff_for(900_000)
+    clock["t"] = 700_010.5
+    adapter._mark_backlog_cutoff()                                  # 409 retry a week later
+    adapter._record_updates_received([{"update_id": 100}])          # ids reset; fetched by the new poller
+    msg = SimpleNamespace(date=datetime.fromtimestamp(700_000, tz=timezone.utc), edit_date=None,
+                          text="/stop", caption=None)
+    assert adapter._stale_backlog_reason(SimpleNamespace(update_id=100, effective_message=msg, message=msg)) is not None
+    # Unrecorded (e.g. webhook) low id after the reset: the current cutoff, not a range guess.
+    assert adapter._stale_backlog_reason(SimpleNamespace(update_id=99, effective_message=msg, message=msg)) is not None
+
+
+def test_same_second_live_text_is_not_expired_by_a_short_message_age(monkeypatch):
+    """Polling starts at 100.8; live text sent at 100.9 is dated 100 and dispatched at 101.1 with a 1 s
+    message age limit. It must stay on the live path."""
+    from datetime import datetime, timezone
+    import plugins.platforms.telegram.adapter as mod
+
+    clock = {"t": 100.8}
+    monkeypatch.setattr(mod.time, "time", lambda: clock["t"])
+    adapter = _adapter(pending_message_max_age_seconds=1)
+    adapter._mark_backlog_cutoff()
+    clock["t"] = 101.1
+    msg = SimpleNamespace(date=datetime.fromtimestamp(100, tz=timezone.utc), edit_date=None, text="hello", caption=None)
+    assert adapter._stale_backlog_reason(SimpleNamespace(update_id=1, effective_message=msg, message=msg)) is None
+    old = SimpleNamespace(date=datetime.fromtimestamp(98, tz=timezone.utc), edit_date=None, text="hello", caption=None)
+    assert adapter._stale_backlog_reason(SimpleNamespace(update_id=2, effective_message=old, message=old)) is not None
 
 
 def test_no_cutoff_means_nothing_is_backlog():

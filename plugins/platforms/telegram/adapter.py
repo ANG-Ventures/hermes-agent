@@ -10,9 +10,10 @@ import os
 import html as _html
 import re
 import time
+from collections import OrderedDict
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set
 from hermes_cli import setup_platforms
 
 logger = logging.getLogger(__name__)
@@ -182,6 +183,8 @@ from gateway.platforms.base import (
 # Telegram truncates ``answerCallbackQuery`` text at 200 chars; ``BotCommand`` descriptions at 256.
 _TOAST_LIMIT = 200
 _BOT_COMMAND_DESCRIPTION_LIMIT = 256
+# Bound on remembered update_id -> fetch-time cutoff entries (consumed at intake).
+_FETCH_CUTOFFS_MAX = 4096
 # Skip-reason prefix for a backlog command dated in the polling session's first second.
 _AMBIGUOUS_BACKLOG_COMMAND = "same-second command"
 
@@ -771,10 +774,9 @@ class TelegramAdapter(BasePlatformAdapter):
         # Backlog freshness (see _stale_backlog_reason). Wall-clock start of the polling session
         # that may replay a backlog (cold boot or conflict retry); None = no backlog filtering.
         self._backlog_cutoff: Optional[float] = None
-        # Fetch provenance across 409 retries: (highest update_id fetched before a re-mark, the cutoff
-        # in force then). An update already fetched keeps the cutoff it was fetched under.
-        self._backlog_prior: List[Tuple[int, Optional[float]]] = []
-        self._max_update_id_received: Optional[int] = None
+        # Fetch provenance: update_id -> the cutoff in force when getUpdates returned it, so an update
+        # fetched before a 409 retry keeps its cutoff. Bounded; entries are consumed at intake.
+        self._fetch_cutoffs: "OrderedDict[int, Optional[float]]" = OrderedDict()
         self._pending_command_max_age = self._coerce_float_extra("pending_command_max_age_seconds", 0.0)
         self._pending_message_max_age = self._coerce_float_extra("pending_message_max_age_seconds", 12 * 3600.0)
         self._dm_topics_config: List[Dict[str, Any]] = extra.get("dm_topics", [])
@@ -1927,10 +1929,15 @@ class TelegramAdapter(BasePlatformAdapter):
         accepted generation, so a late response from a fenced poll cannot inflate the backlog."""
         if isinstance(result, list) and result:
             self._updates_received_total += len(result)
-            ids = [u.get("update_id") for u in result if isinstance(u, dict) and isinstance(u.get("update_id"), int)]
-            if ids:
-                prev = getattr(self, "_max_update_id_received", None)
-                self._max_update_id_received = max(ids) if prev is None else max(prev, *ids)
+            seen = self.__dict__.setdefault("_fetch_cutoffs", OrderedDict())
+            cutoff = getattr(self, "_backlog_cutoff", None)
+            for u in result:
+                uid = u.get("update_id") if isinstance(u, dict) else None
+                if isinstance(uid, int):
+                    seen[uid] = cutoff  # re-recorded on refetch, so a reused (reset) id gets the current cutoff
+                    seen.move_to_end(uid)
+            while len(seen) > _FETCH_CUTOFFS_MAX:
+                seen.popitem(last=False)
 
     async def _observe_intake_update(self, update, context=None) -> None:
         """Log every raw update at the ingest boundary and detect silent drops.
@@ -2018,33 +2025,40 @@ class TelegramAdapter(BasePlatformAdapter):
         if msg is None or chat is None:
             return
         try:
-            allowlisted = (self.config.extra.get("allow_from") is not None
-                           or self.config.extra.get("group_allow_from") is not None
-                           or self._telegram_auth_env_configured())
-            if not allowlisted or not self._is_user_authorized_from_message(msg):
+            # Same response rules as a live message (allowed_chats, topics, mentions), then the strict
+            # authorization decision: the intake prefilter passes unknown DMs through for pairing.
+            if not self._should_process_message(msg, is_command=True) or not self._sender_strictly_authorized(msg):
                 return
             await self.send(str(chat.id), "That command arrived while I was restarting, so I did not run it. "
                             "Please send it again.", reply_to=str(getattr(msg, "message_id", "") or "") or None)
         except Exception:
             logger.debug("[%s] Could not send the backlog retry notice", self.name, exc_info=True)
 
+    def _sender_strictly_authorized(self, msg) -> bool:
+        """True only for a sender the gateway would serve: the adapter allowlist for this chat type when
+        set, else the fail-closed callback decision (runner auth chain, then env allowlist)."""
+        source = self._source_from_message_for_auth(msg)
+        if not source.user_id:
+            return False
+        group = (source.chat_type or "") in ("group", "forum", "channel")
+        adapter_allow_from = self.config.extra.get("group_allow_from" if group else "allow_from")
+        if adapter_allow_from is not None:
+            allowed = _coerce_allow_set(adapter_allow_from)
+            return source.user_id in allowed or "*" in allowed
+        return self._is_callback_user_authorized(
+            source.user_id, chat_id=source.chat_id, chat_type=source.chat_type, thread_id=source.thread_id,
+            user_name=source.user_name)
+
     def _mark_backlog_cutoff(self) -> None:
         """Updates dated before now were queued while nobody polled (cold boot, conflict retry).
-
-        Updates already fetched by the previous poller (update_id at or below the highest seen) keep
-        the cutoff they were fetched under, so a 409 retry cannot reclassify live traffic still in
-        PTB's dispatch queue."""
-        prior_cutoff = getattr(self, "_backlog_cutoff", None)
-        fetched = getattr(self, "_max_update_id_received", None)
-        if fetched is not None:
-            self._backlog_prior = (list(getattr(self, "_backlog_prior", [])) + [(fetched, prior_cutoff)])[-8:]
+        Updates already fetched keep the cutoff recorded at fetch time (``_record_updates_received``),
+        so a 409 retry cannot reclassify live traffic still in PTB's dispatch queue."""
         self._backlog_cutoff = time.time()
 
     def _backlog_cutoff_for(self, update_id) -> Optional[float]:
-        if isinstance(update_id, int):
-            for fetched, cutoff in getattr(self, "_backlog_prior", []):
-                if update_id <= fetched:
-                    return cutoff
+        seen = getattr(self, "_fetch_cutoffs", None)
+        if seen and isinstance(update_id, int) and update_id in seen:
+            return seen.pop(update_id)
         return getattr(self, "_backlog_cutoff", None)  # absent on __new__-built test adapters
 
     def _stale_backlog_reason(self, update) -> Optional[str]:
@@ -2076,9 +2090,13 @@ class TelegramAdapter(BasePlatformAdapter):
         is_command = _gateway_routes_as_command(text)
         if int(sent_ts) > int(cutoff):
             return None
-        if is_command and int(sent_ts) == int(cutoff) and self._pending_command_max_age <= 0:
-            return "%s: dated in the polling session's first second, cannot tell if it was sent offline" % (
-                _AMBIGUOUS_BACKLOG_COMMAND)
+        if int(sent_ts) == int(cutoff):
+            # Same second as the cutoff: only a command we may not replay is held back; everything else
+            # stays on the live path (a 1 s rounding must not expire live text or voice).
+            if is_command and self._pending_command_max_age <= 0:
+                return "%s: dated in the polling session's first second, cannot tell if it was sent offline" % (
+                    _AMBIGUOUS_BACKLOG_COMMAND)
+            return None
         age = max(0.0, time.time() - sent_ts)
         if is_command:
             if age > self._pending_command_max_age:
