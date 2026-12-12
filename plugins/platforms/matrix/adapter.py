@@ -40,7 +40,7 @@ import shutil
 import subprocess
 import sys
 import time
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 
 from html import escape as _html_escape
@@ -80,7 +80,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.base import transcode_to_ogg_opus
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
-from gateway.platforms.helpers import ThreadParticipationTracker
+from gateway.platforms.helpers import CoalescingJsonWriter, ThreadParticipationTracker
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 
 logger = logging.getLogger(__name__)
@@ -413,6 +413,35 @@ _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds befor
 # MATRIX_OFFLINE_CATCHUP_SECONDS (default 24h; 0 disables persistence) is not used.
 _SYNC_CURSOR_FILE = "sync_cursor.json"
 _DEFAULT_OFFLINE_CATCHUP_SECONDS = 86400
+_CURSOR_DELIVERED_KEEP = 256  # ids handed to the agent, persisted so a crash replay repeats nothing
+_ENCRYPTED_HANDOFF_TIMEOUT = 120.0  # an m.room.encrypted event not decrypted by then stops holding the checkpoint
+_DISPATCH_RETRIES = 2  # a batch whose dispatch raised is re-fetched this often before the checkpoint passes it
+_RESUME_SYNC_ATTEMPTS = 3  # /sync from the saved cursor at startup, transient/throttled failures only
+_RESUME_SYNC_BACKOFF = 2.0  # seconds, doubled per attempt
+_BACKFILL_PAGES = 5  # /messages pages of _BACKFILL_PAGE_SIZE fetched to fill one limited timeline
+_BACKFILL_PAGE_SIZE = 100
+# A /sync?since= the homeserver refuses as a bad token (Synapse: 400 M_UNKNOWN "Invalid stream token";
+# Dendrite/Conduit: 400 M_INVALID_PARAM). Any other 4xx/5xx/timeout keeps the cursor.
+_INVALID_CURSOR_ERRCODES = frozenset({"m_unknown", "m_invalid_param"})
+
+
+def _classify_resume_sync_error(exc: BaseException) -> str:
+    """``auth`` | ``throttled`` | ``invalid_cursor`` | ``transient`` for a failed ``/sync?since=``."""
+    if _is_permanent_matrix_auth_error(exc):
+        return "auth"
+    errcode = str(getattr(exc, "errcode", "") or "").strip().lower()
+    status = getattr(exc, "http_status", None)
+    if errcode == "m_limit_exceeded" or status == 429:
+        return "throttled"
+    if status == 400 and errcode in _INVALID_CURSOR_ERRCODES:
+        return "invalid_cursor"
+    return "transient"
+
+
+def _timeline_events(room: Any) -> list:
+    timeline = room.get("timeline") if isinstance(room, dict) else None
+    events = timeline.get("events") if isinstance(timeline, dict) else None
+    return [ev for ev in events or [] if isinstance(ev, dict)]
 
 _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
 
@@ -877,7 +906,18 @@ class MatrixAdapter(BasePlatformAdapter):
         self._invite_join_tasks: Dict[str, asyncio.Task] = {}
         self._closing = False
         self._startup_ts: float = 0.0
-        self._catchup_since_ts: float = 0.0  # >0 when connect() resumed from a persisted cursor
+        self._catchup_rooms: Optional[Set[str]] = None  # rooms joined when the resumed cursor was saved
+        self._catchup_ids: Set[str] = set()  # their events after that cursor: exempt from the startup floor
+        self._committed_cursor: Optional[str] = None  # newest next_batch whose events were all handed off
+        self._cursor_saved_at: float = 0.0
+        self._cursor_rooms: list = []
+        self._cursor_queue: list = []  # [(next_batch, m.room.encrypted ids)] not yet committed
+        self._pending_encrypted: Dict[str, float] = {}  # encrypted event id -> monotonic time first seen
+        self._handing_off: Set[str] = set()
+        self._cursor_writer: Optional[CoalescingJsonWriter] = None  # off-loop, created in connect()
+        self._cursor_payload: Dict[str, Any] = {}
+        self._dispatch_failures = 0
+        self._needs_initial_sync = False
         self._offline_catchup_seconds = _env_number(
             "MATRIX_OFFLINE_CATCHUP_SECONDS", _DEFAULT_OFFLINE_CATCHUP_SECONDS, float)
         self._reset_clock_skew_detector()
@@ -891,6 +931,7 @@ class MatrixAdapter(BasePlatformAdapter):
         from collections import deque
         self._processed_events: deque = deque(maxlen=1000)  # event dedup, newest kept
         self._processed_events_set: set = set()
+        self._delivered_ids: deque = deque(maxlen=_CURSOR_DELIVERED_KEEP)
         self._threads = ThreadParticipationTracker("matrix")  # require_mention bypass
         self._parked_voices = ParkedVoices()  # unmentioned voice awaiting a bare @mention
         self._require_mention: bool = self._parse_require_mention(config)
@@ -1333,60 +1374,183 @@ class MatrixAdapter(BasePlatformAdapter):
     def _sync_cursor_path(self) -> Path:
         return (self._store_dir or self._resolve_store_dir()) / _SYNC_CURSOR_FILE
 
-    def _load_sync_cursor(self) -> tuple[Optional[str], float]:
-        """(next_batch, saved_at) persisted by this account within the catch-up window, else (None, 0)."""
-        if getattr(self, "_offline_catchup_seconds", 0) <= 0:
-            return None, 0.0
+    def _read_cursor_file(self) -> dict:
         try:
-            data = json.loads(self._sync_cursor_path().read_text(encoding="utf-8"))
-            token, saved_at = data.get("next_batch"), float(data.get("saved_at") or 0)
+            data = json.loads(self._sync_cursor_path().read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
-            return None, 0.0
-        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            return {}
+        except (OSError, ValueError) as exc:
             logger.warning("Matrix: ignoring unreadable sync cursor: %s", exc)
-            return None, 0.0
-        if not token or not isinstance(token, str) or data.get("user_id") != self._user_id:
-            return None, 0.0
+            return {}
+        return data if isinstance(data, dict) and data.get("user_id") == self._user_id else {}
+
+    def _load_sync_cursor(self) -> tuple[Optional[str], Set[str]]:
+        """(next_batch, rooms joined when it was saved) for this account within the catch-up window,
+        else (None, empty). Seeds dedup with the ids already handed to the agent, so events replayed
+        after a crash between hand-off and checkpoint are not delivered twice."""
+        if self._offline_catchup_seconds <= 0:
+            return None, set()
+        data = self._read_cursor_file()
+        delivered = data.get("delivered")
+        for eid in delivered if isinstance(delivered, list) else []:
+            if isinstance(eid, str) and eid and eid not in self._delivered_ids:
+                self._delivered_ids.append(eid)
+                self._is_duplicate_event(eid)
+        token, rooms = data.get("next_batch"), data.get("rooms")
+        try:
+            saved_at = float(data.get("saved_at") or 0)
+        except (TypeError, ValueError):
+            saved_at = 0.0
+        if not token or not isinstance(token, str):
+            return None, set()
         age = time.time() - saved_at
         if not 0 <= age <= self._offline_catchup_seconds:
             logger.info("Matrix: sync cursor is %.0fs old (window %.0fs); starting fresh", age,
                         self._offline_catchup_seconds)
-            return None, 0.0
-        return token, saved_at
+            return None, set()
+        self._committed_cursor, self._cursor_saved_at = token, saved_at
+        self._cursor_rooms = sorted(r for r in rooms if isinstance(r, str)) if isinstance(rooms, list) else []
+        return token, set(self._cursor_rooms)
+
+    def _write_cursor_file(self) -> None:
+        """Queue a 0600 atomic write of the committed checkpoint and the recently handed-off ids.
+        The write runs on a writer thread (never on the event loop); a write lost to a crash only
+        moves the restart point back, so the cost is a replay, never a skipped event."""
+        if self._offline_catchup_seconds <= 0 or not self._user_id:
+            return
+        self._cursor_payload = {"user_id": self._user_id, "next_batch": self._committed_cursor,
+                                "saved_at": self._cursor_saved_at, "rooms": list(self._cursor_rooms),
+                                "delivered": list(self._delivered_ids)}
+        if self._cursor_writer is None:
+            self._cursor_writer = CoalescingJsonWriter(
+                self._sync_cursor_path(), lambda: self._cursor_payload, min_interval_s=0.0,
+                name="matrix-sync-cursor", indent=None, mode=0o600)
+        self._cursor_writer.schedule()
 
     def _save_sync_cursor(self, token: Optional[str]) -> None:
-        """Atomically persist the cursor (0600) AFTER its events were dispatched: a crash replays, never skips."""
-        if not token or getattr(self, "_offline_catchup_seconds", 0) <= 0 or not self._user_id:
+        """Commit *token* as the restart checkpoint: every event before it was handed off."""
+        if not token:
             return
-        path = self._sync_cursor_path()
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        self._committed_cursor, self._cursor_saved_at = token, self._last_sync_ts or time.time()
+        self._cursor_rooms = sorted(self._joined_rooms)
+        self._write_cursor_file()
+
+    def _record_delivered(self, event_id: str) -> None:
+        if event_id and getattr(self, "_offline_catchup_seconds", 0) > 0:
+            self._delivered_ids.append(event_id)
+            self._write_cursor_file()
+
+    def _advance_cursor(self) -> None:
+        """Commit the newest queued next_batch with no encrypted event still awaiting its decrypted
+        hand-off (mautrix decrypts in a background task the sync dispatch does not await)."""
+        now = time.monotonic()
+        for eid, first_seen in list(self._pending_encrypted.items()):
+            if now - first_seen > _ENCRYPTED_HANDOFF_TIMEOUT:
+                del self._pending_encrypted[eid]
+                logger.warning("Matrix: encrypted event %s was not decrypted within %.0fs; the restart "
+                               "checkpoint moves past it", eid, _ENCRYPTED_HANDOFF_TIMEOUT)
+        token = None
+        while self._cursor_queue and not (self._cursor_queue[0][1] & self._pending_encrypted.keys()):
+            token = self._cursor_queue.pop(0)[0]
+        self._save_sync_cursor(token)
+
+    def _release_encrypted(self, event_id: str) -> None:
+        # getattr: adapters built with __new__ in tests skip __init__.
+        if getattr(self, "_pending_encrypted", {}).pop(event_id, None) is not None:
+            self._advance_cursor()
+
+    async def _resume_sync(self, client: Any, since: str) -> Optional[Dict[str, Any]]:
+        """/sync from the saved cursor. Auth failures and a rejected cursor raise; a transient or
+        throttled failure is retried, and after the last attempt returns None with the cursor kept."""
+        delay = _RESUME_SYNC_BACKOFF
+        for attempt in range(1, _RESUME_SYNC_ATTEMPTS + 1):
+            try:
+                return await client.sync(since=since, timeout=10000, full_state=True)
+            except Exception as exc:
+                kind = _classify_resume_sync_error(exc)
+                if kind in ("auth", "invalid_cursor"):
+                    raise
+                logger.warning("Matrix: resume sync %s (attempt %d/%d), keeping the saved cursor: %s",
+                               kind, attempt, _RESUME_SYNC_ATTEMPTS, exc)
+                if attempt < _RESUME_SYNC_ATTEMPTS:
+                    await asyncio.sleep(delay)
+                    delay *= 2
+        return None
+
+    async def _fetch_room_gap(self, client: Any, room_id: str, prev_batch: str, since: str) -> tuple[list, bool]:
+        """Raw events between *since* and *prev_batch*, oldest first, and whether the gap is closed."""
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"user_id": self._user_id, "next_batch": token, "saved_at": self._last_sync_ts or time.time()}, fh)
-            os.replace(tmp, path)
-        except OSError as exc:
-            logger.warning("Matrix: could not persist sync cursor: %s", exc)
-            with suppress(OSError):
-                tmp.unlink()
+            from mautrix.api import Method
+            get: Any = Method.GET
+        except ImportError:
+            get = "GET"
+        path = f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/messages"
+        token, chunks = prev_batch, []
+        for _ in range(_BACKFILL_PAGES):
+            resp = await client.api.request(get, path, query_params={
+                "from": token, "to": since, "dir": "b", "limit": str(_BACKFILL_PAGE_SIZE)})
+            chunk = [ev for ev in (resp or {}).get("chunk") or [] if isinstance(ev, dict)]
+            chunks.extend(chunk)
+            end = (resp or {}).get("end")
+            if not chunk or not end or end == token:
+                return chunks[::-1], True
+            token = end
+        return chunks[::-1], False
+
+    async def _backfill_limited_timelines(self, client: Any, rooms_join: Dict[str, Any], known: Set[str],
+                                          since: Optional[str]) -> None:
+        """A room timeline after *since* that the homeserver cut short (``limited``: more events than
+        its per-room window) is filled from /messages back to *since*. What cannot be recovered is
+        logged as an explicit gap. Rooms not joined at *since* keep their window (pre-join history)."""
+        if not since:
+            return
+        for room_id, room in rooms_join.items():
+            timeline = room.get("timeline") if isinstance(room, dict) else None
+            if room_id not in known or not isinstance(timeline, dict) or not timeline.get("limited"):
+                continue
+            events = _timeline_events(room)
+            have = {ev.get("event_id") for ev in events}
+            older, complete = [], False
+            if timeline.get("prev_batch"):
+                try:
+                    older, complete = await self._fetch_room_gap(client, room_id, timeline["prev_batch"], since)
+                except Exception as exc:
+                    logger.warning("Matrix: backfill of %s failed: %s", room_id, exc)
+            older = [ev for ev in older if ev.get("event_id") not in have]
+            room["timeline"] = {**timeline, "events": older + events, "limited": not complete}
+            if not complete:
+                logger.warning("Matrix: message gap in %s: the sync window was cut short and %d older events "
+                               "were recovered, but more exist between the saved cursor and now; those are "
+                               "not delivered", room_id, len(older))
 
     async def _connect_initial_sync(self, client: Any, since: Optional[str] = None) -> None:
         """Full initial sync: seed joined rooms, DM cache, and dispatch queued to-device events.
-        With *since* (a persisted cursor) it also delivers what arrived while we were down; a
-        cursor the homeserver rejects falls back to a fresh sync with the startup grace filter."""
+        With *since* (a persisted cursor) it also delivers what arrived while we were down. Only a
+        cursor the homeserver rejects as invalid falls back to a fresh sync with the startup grace
+        filter; while the homeserver is unreachable or throttling, the cursor is kept and the sync
+        loop resumes from it."""
         try:
-            try:
-                sync_data = await client.sync(since=since, timeout=10000, full_state=True)
-            except Exception as exc:
-                if not since:
-                    raise
-                logger.warning("Matrix: homeserver rejected the saved sync cursor (%s); fresh sync", exc)
-                self._catchup_since_ts = 0.0
+            sync_data = None
+            if since:
+                await client.sync_store.put_next_batch(since)
+                try:
+                    sync_data = await self._resume_sync(client, since)
+                except Exception as exc:
+                    if _classify_resume_sync_error(exc) != "invalid_cursor":
+                        raise
+                    logger.warning("Matrix: homeserver rejected the saved sync cursor (%s); fresh sync", exc)
+                    since, self._catchup_rooms = None, None
+                    await client.sync_store.put_next_batch(None)
+                else:
+                    if sync_data is None:
+                        self._needs_initial_sync = True
+                        logger.warning("Matrix: initial sync unavailable; the sync loop resumes from the saved cursor")
+                        return
+            if not since:
                 sync_data = await client.sync(timeout=10000, full_state=True)
             if isinstance(sync_data, dict):
                 self._joined_rooms.clear()
-                await self._absorb_sync(client, sync_data, initial=True)
+                await self._absorb_sync(client, sync_data, initial=True, since=since)
             else:
                 logger.warning("Matrix: initial sync returned unexpected type %s", type(sync_data).__name__)
         except Exception as exc:
@@ -1428,8 +1592,10 @@ class MatrixAdapter(BasePlatformAdapter):
         self._startup_ts = time.time()
         self._reset_clock_skew_detector()  # a reconnect after an NTP fix starts clean
         self._closing = False
-        cursor, saved_at = self._load_sync_cursor()
-        self._catchup_since_ts = saved_at if cursor else 0.0
+        self._cursor_queue, self._pending_encrypted, self._catchup_ids = [], {}, set()
+        self._dispatch_failures, self._needs_initial_sync = 0, False
+        cursor, rooms = self._load_sync_cursor()
+        self._catchup_rooms = rooms if cursor else None
         await self._connect_initial_sync(client, since=cursor)
         if self._encryption and getattr(client, "crypto", None):
             try:
@@ -1443,6 +1609,11 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._closing = True
+        if self._cursor_writer is not None:
+            try:
+                await self._cursor_writer.flush_async()
+            except OSError as exc:
+                logger.warning("Matrix: could not persist sync cursor: %s", exc)
         if self._sync_task and not self._sync_task.done():
             self._sync_task.cancel()
             try:
@@ -1935,7 +2106,7 @@ class MatrixAdapter(BasePlatformAdapter):
                 # mautrix raises on every non-2xx, so a non-dict here is never an error object.
                 sync_data = await asyncio.wait_for(client.sync(since=next_batch, timeout=30000), timeout=45.0)
                 if isinstance(sync_data, dict):
-                    next_batch = await self._absorb_sync(client, sync_data) or next_batch
+                    next_batch = await self._absorb_sync(client, sync_data, since=next_batch) or next_batch
                     await asyncio.sleep(0)  # let fresh invite joins start before the next sync
             except asyncio.CancelledError:
                 return
@@ -1949,18 +2120,40 @@ class MatrixAdapter(BasePlatformAdapter):
                 logger.warning("Matrix: sync error: %s — retrying in 5s", exc)
                 await asyncio.sleep(5)
 
-    async def _absorb_sync(self, client: Any, sync_data: Dict[str, Any], *, initial: bool = False) -> Optional[str]:
-        """Apply one sync response: joined rooms, next_batch, event dispatch, pending invites. Returns next_batch.
+    async def _absorb_sync(self, client: Any, sync_data: Dict[str, Any], *, initial: bool = False,
+                           since: Optional[str] = None) -> Optional[str]:
+        """Apply one sync response: joined rooms, next_batch, event dispatch, pending invites. Returns
+        next_batch, or None when dispatch failed and the same batch is to be fetched again.
         The initial (full-state) sync also seeds the DM cache and dispatches so the OlmMachine sees
-        to-device key shares queued while offline."""
+        to-device key shares queued while offline. The restart checkpoint advances only past
+        batches whose events were all handed off."""
+        initial, self._needs_initial_sync = initial or self._needs_initial_sync, False
         self._last_sync_ts = time.time()
         rooms_join = sync_data.get("rooms", {}).get("join", {})
+        known = set(self._joined_rooms) if self._catchup_rooms is None else set(self._catchup_rooms)
         if rooms_join or initial:
             self._joined_rooms.update(rooms_join.keys())
             self._invalidate_room_identities()
         nb = sync_data.get("next_batch")  # incremental syncs resume from here
-        if nb:
-            await client.sync_store.put_next_batch(nb)
+        await self._backfill_limited_timelines(client, rooms_join, known, since)
+        if self._catchup_rooms is not None and since:
+            # The first batch after a resumed cursor: its events in rooms we were already in, and
+            # those after our own join in a room joined meanwhile, are new to us by stream
+            # position, whatever their origin timestamp says.
+            for room_id, room in rooms_join.items():
+                joined = room_id in self._catchup_rooms
+                for ev in _timeline_events(room):
+                    if joined:
+                        self._catchup_ids.add(ev.get("event_id"))
+                    elif (ev.get("type") == "m.room.member" and ev.get("state_key") == self._user_id
+                          and (ev.get("content") or {}).get("membership") == "join"):
+                        joined = True
+            self._catchup_rooms = None
+        encrypted = {ev.get("event_id") for room in rooms_join.values() for ev in _timeline_events(room)
+                     if ev.get("type") == "m.room.encrypted" and ev.get("event_id")}
+        now = time.monotonic()
+        for event_id in encrypted:
+            self._pending_encrypted.setdefault(event_id, now)
         if initial:
             logger.info("Matrix: initial sync complete, joined %d rooms", len(self._joined_rooms))
             await self._refresh_dm_cache()
@@ -1968,7 +2161,18 @@ class MatrixAdapter(BasePlatformAdapter):
             await self._dispatch_sync(sync_data)
         except Exception as exc:
             logger.warning("Matrix: %s: %s", "initial sync event dispatch error" if initial else "sync event dispatch error", exc)
-        self._save_sync_cursor(nb)
+            if self._dispatch_failures < _DISPATCH_RETRIES:
+                self._dispatch_failures += 1
+                logger.warning("Matrix: fetching the batch again (retry %d/%d) before the restart checkpoint moves",
+                               self._dispatch_failures, _DISPATCH_RETRIES)
+                return None
+            logger.error("Matrix: sync batch failed %d times; the restart checkpoint moves past it",
+                         self._dispatch_failures + 1)
+        self._dispatch_failures = 0
+        if nb:
+            await client.sync_store.put_next_batch(nb)
+            self._cursor_queue.append((nb, encrypted))
+        self._advance_cursor()
         self._schedule_pending_invite_joins(sync_data)
         return nb
 
@@ -2059,6 +2263,20 @@ class MatrixAdapter(BasePlatformAdapter):
             self._clock_skew_warned = True
 
     async def _on_room_message(self, event: Any) -> None:
+        """Handle one message; an event that got past the filters is recorded as handed off once the
+        handler returns, and a decrypted event releases the checkpoint it was holding."""
+        event_id = str(getattr(event, "event_id", "") or "")
+        if not hasattr(self, "_handing_off"):  # adapters built with __new__ in tests skip __init__
+            self._handing_off = set()
+        try:
+            await self._handle_room_message(event)
+            if event_id in self._handing_off:
+                self._record_delivered(event_id)
+        finally:
+            self._handing_off.discard(event_id)
+            self._release_encrypted(event_id)
+
+    async def _handle_room_message(self, event: Any) -> None:
         room_id = str(getattr(event, "room_id", ""))
         sender = str(getattr(event, "sender", ""))
         # DEBUG-level proof the callback fires at all (silent-inbound troubleshooting).
@@ -2083,14 +2301,15 @@ class MatrixAdapter(BasePlatformAdapter):
         event_id = str(getattr(event, "event_id", ""))
         if self._is_duplicate_event(event_id):
             return
-        # Startup grace: ignore old messages replayed by the initial sync. After a restart from a
-        # persisted cursor the floor is the cursor's save time, so offline messages pass while a
-        # room joined meanwhile still drops its older history.
+        # Startup grace: ignore old messages replayed by the initial sync. Events that came after a
+        # resumed cursor in a room we were already in are exempt (they arrived while we were down);
+        # a room joined meanwhile still drops its older history.
         event_ts = _matrix_event_timestamp_seconds(event)
-        floor_ts = getattr(self, "_catchup_since_ts", 0.0) or self._startup_ts
-        if event_ts and event_ts < floor_ts - _STARTUP_GRACE_SECONDS:
+        if (event_ts and event_id not in getattr(self, "_catchup_ids", ())
+                and event_ts < self._startup_ts - _STARTUP_GRACE_SECONDS):
             self._note_late_grace_drop(event_ts)
             return
+        self._handing_off.add(event_id)
         content = getattr(event, "content", None)
         if content is None:
             return
@@ -2535,6 +2754,7 @@ class MatrixAdapter(BasePlatformAdapter):
         await self._send_reaction(room_id, msg_id, "\u2705" if outcome == ProcessingOutcome.SUCCESS else "\u274c")
 
     async def _on_reaction(self, event: Any) -> None:
+        self._release_encrypted(str(getattr(event, "event_id", "") or ""))
         sender = str(getattr(event, "sender", ""))
         if self._is_self_sender(sender):
             return

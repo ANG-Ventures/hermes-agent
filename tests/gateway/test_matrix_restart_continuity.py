@@ -10,12 +10,20 @@ are synthetic.
 The drop these tests pin: the adapter kept the sync token in memory only and dropped every
 event older than ``startup - 5s``, so anything sent while the gateway was down (or between a
 disconnect and an in-process reconnect) was silently lost.
+
+Two different "encrypted" cases are covered and kept apart: an encrypted ATTACHMENT (``file``
+with key/iv/hash, decrypted by the adapter on download) and an end-to-end encrypted EVENT
+(``m.room.encrypted``, which mautrix decrypts in a background task and re-dispatches later).
+Real Megolm decryption is not exercised (no libolm in the test lane); the background hand-off
+is modelled on mautrix 0.21.1's DecryptionDispatcher.
 """
 import asyncio
+import inspect
 import json
 import time
 import types
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import unquote
 
 import pytest
 
@@ -33,6 +41,14 @@ OTHER = "!other:example.org"
 NEW_DM = "!newdm:example.org"
 
 
+class FakeMatrixError(Exception):
+    """Shape of mautrix's MatrixRequestError: ``http_status`` + ``errcode``."""
+
+    def __init__(self, http_status, errcode=None, message=""):
+        super().__init__(f"{http_status} {errcode}: {message}")
+        self.http_status, self.errcode = http_status, errcode
+
+
 class FakeHomeserver:
     """One ordered event stream; sync tokens are ``s<last position delivered>``."""
 
@@ -43,6 +59,10 @@ class FakeHomeserver:
         self.media = {}
         self.reject_since = False
         self.sync_calls = []
+        self.sync_failures = []  # exceptions raised by the next /sync calls, in order
+        self.window = None  # per-room timeline cap for incremental syncs (limited=true beyond it)
+        self.messages_calls = []
+        self.messages_error = None
 
     def add_room(self, room_id, members):
         self.rooms[room_id] = {"members": list(members), "joined_at": self.pos}
@@ -64,17 +84,49 @@ class FakeHomeserver:
 
     def sync(self, since):
         self.sync_calls.append(since)
+        if self.sync_failures:
+            raise self.sync_failures.pop(0)
         if since is not None and self.reject_since:
-            raise Exception("M_UNKNOWN: unknown since token")  # shape of a homeserver 400
+            raise FakeMatrixError(400, "M_UNKNOWN", "Invalid stream token")  # Synapse's answer
         after = int(since[1:]) if since else None
         join = {}
         for room_id, room in self.rooms.items():
             if after is None or room["joined_at"] > after:
                 timeline = [ev for p, r, ev in self.events if r == room_id][-10:]  # recent window
-            else:
-                timeline = [ev for p, r, ev in self.events if r == room_id and p > after]
-            join[room_id] = {"timeline": {"events": timeline}}
+                join[room_id] = {"timeline": {"events": timeline}}
+                continue
+            items = [(p, ev) for p, r, ev in self.events if r == room_id and p > after]
+            entry = {"events": [ev for _, ev in items]}
+            if self.window and len(items) > self.window:
+                items = items[-self.window:]
+                entry = {"events": [ev for _, ev in items], "limited": True, "prev_batch": f"s{items[0][0] - 1}"}
+            join[room_id] = {"timeline": entry}
         return {"rooms": {"join": join}, "next_batch": f"s{self.pos}"}
+
+    def messages(self, room_id, query):
+        """GET /rooms/{id}/messages?dir=b&from=&to=&limit= (backwards pagination)."""
+        self.messages_calls.append((room_id, dict(query)))
+        if self.messages_error:
+            raise self.messages_error
+        assert query["dir"] == "b"
+        hi, lo, limit = int(query["from"][1:]), int(query["to"][1:]), int(query["limit"])
+        items = sorted(((p, ev) for p, r, ev in self.events if r == room_id and lo < p <= hi), reverse=True)
+        chunk = items[:limit]
+        end = f"s{chunk[-1][0] - 1}" if chunk else query["from"]
+        return {"start": query["from"], "end": end, "chunk": [ev for _, ev in chunk]}
+
+
+class FakeAPI:
+    def __init__(self, server):
+        self.server = server
+        self.session = MagicMock()
+        self.session.close = AsyncMock()
+
+    async def request(self, method, path, content=None, query_params=None, **_):
+        assert str(getattr(method, "value", method)) == "GET"
+        prefix, suffix = "/_matrix/client/v3/rooms/", "/messages"
+        assert path.startswith(prefix) and path.endswith(suffix), path
+        return self.server.messages(unquote(path[len(prefix):-len(suffix)]), query_params)
 
 
 class FakeClient:
@@ -84,7 +136,7 @@ class FakeClient:
         self.server = server
         self.mxid = mxid
         self.device_id = device_id
-        self.api = api
+        self.api = FakeAPI(server)
         self.sync_store = sync_store
         self.crypto = None
         self.handlers = {}
@@ -123,6 +175,12 @@ class FakeClient:
 
     async def download_media(self, url):
         return self.server.media.get(str(url))
+
+
+@pytest.fixture(autouse=True)
+def _no_backoff(monkeypatch):
+    import plugins.platforms.matrix.adapter as matrix_mod
+    monkeypatch.setattr(matrix_mod, "_RESUME_SYNC_BACKOFF", 0, raising=False)
 
 
 @pytest.fixture
@@ -177,7 +235,8 @@ async def _sync_once(adapter):
     """One incremental /sync the way _sync_loop runs it."""
     client = adapter._client
     since = await client.sync_store.get_next_batch()
-    await adapter._absorb_sync(client, await client.sync(since=since, timeout=0))
+    kwargs = {"since": since} if "since" in inspect.signature(adapter._absorb_sync).parameters else {}
+    return await adapter._absorb_sync(client, await client.sync(since=since, timeout=0), **kwargs)
 
 
 def _texts(adapter):
@@ -186,10 +245,13 @@ def _texts(adapter):
 
 def _backdate_cursor(adapter, seconds):
     """The last successful /sync happened *seconds* ago (the gateway or its link went away then)."""
+    writer = getattr(adapter, "_cursor_writer", None)
+    if writer is not None:
+        assert writer.wait_idle()
     path = adapter._sync_cursor_path()
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     data["saved_at"] -= seconds
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
 
 
 async def _go_down(adapter, downtime=300):
@@ -244,7 +306,7 @@ async def test_offline_voice_reaches_agent_after_restart(server, fake_mods):
 
 
 @pytest.mark.asyncio
-async def test_offline_encrypted_audio_reaches_agent_after_restart(server, fake_mods):
+async def test_offline_encrypted_attachment_audio_reaches_agent_after_restart(server, fake_mods):
     a = await _run(fake_mods)
     await _go_down(a)
     server.media["mxc://example.org/enc1"] = b"cipher:OggS-encrypted"
@@ -303,6 +365,8 @@ async def test_room_joined_while_down_skips_its_older_history(server, fake_mods)
     await _go_down(a)
     server.text(NEW_DM, "history from before our downtime", age_seconds=86400)
     server.add_room(NEW_DM, [BOT, ALICE])
+    server.post(NEW_DM, BOT, {"membership": "join"}, age_seconds=40)
+    server.events[-1][2].update(type="m.room.member", state_key=BOT)
     server.text(NEW_DM, "first message after the invite", age_seconds=30)
     b = await _run(fake_mods)
     assert _texts(b) == ["first message after the invite"]
@@ -315,9 +379,9 @@ async def test_cursor_older_than_catchup_window_is_not_used(server, fake_mods, m
     a = await _run(fake_mods)
     await _go_down(a)
     path = a._sync_cursor_path()
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     data["saved_at"] = time.time() - 3600
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     server.text(DM, "sent an hour ago", age_seconds=3500)
     b = await _run(fake_mods)
     assert b.captured == []
@@ -355,9 +419,9 @@ async def test_cursor_from_another_account_is_ignored(server, fake_mods):
     a = await _run(fake_mods)
     await _go_down(a)
     path = a._sync_cursor_path()
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     data["user_id"] = "@someone-else:example.org"
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     server.text(DM, "sent while down", age_seconds=60)
     b = await _run(fake_mods)
     assert b.captured == []
@@ -368,9 +432,286 @@ async def test_cursor_from_another_account_is_ignored(server, fake_mods):
 @pytest.mark.asyncio
 async def test_cursor_file_is_private(server, fake_mods):
     a = await _run(fake_mods)
+    assert a._cursor_writer.wait_idle()
     path = a._sync_cursor_path()
     assert path.exists()
     assert (path.stat().st_mode & 0o777) == 0o600
-    data = json.loads(path.read_text())
-    assert set(data) == {"user_id", "next_batch", "saved_at"}
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert set(data) == {"user_id", "next_batch", "saved_at", "rooms", "delivered"}
+    assert data["rooms"] == sorted([DM, GROUP]) and data["delivered"] == []
     await _go_down(a)
+
+
+def _cursor(adapter):
+    writer = getattr(adapter, "_cursor_writer", None)
+    if writer is not None:
+        assert writer.wait_idle()
+    return json.loads(adapter._sync_cursor_path().read_text(encoding="utf-8-sig"))["next_batch"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    FakeMatrixError(502, None, "Bad Gateway"),
+    asyncio.TimeoutError(),
+    FakeMatrixError(429, "M_LIMIT_EXCEEDED", "Too many requests"),
+])
+async def test_transient_resume_failure_at_startup_keeps_cursor(server, fake_mods, failure):
+    """A 502, timeout or throttle on the resumed /sync retries from the same cursor."""
+    a = await _run(fake_mods)
+    await _go_down(a)
+    saved = _cursor(a)
+    server.text(DM, "offline-A", age_seconds=60)
+    server.sync_failures = [failure]
+    b = await _run(fake_mods)
+    assert _texts(b) == ["offline-A"]
+    assert server.sync_calls[-2:] == [saved, saved]  # never a fresh sync without since
+    assert _cursor(b) == f"s{server.pos}"
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_homeserver_down_through_first_connect_resumes_from_cursor_in_sync_loop(server, fake_mods):
+    a = await _run(fake_mods)
+    await _go_down(a)
+    saved = _cursor(a)
+    server.text(DM, "offline-B", age_seconds=60)
+    server.sync_failures = [FakeMatrixError(502, None, "Bad Gateway")] * 3  # every startup attempt
+    b = await _run(fake_mods)
+    assert b.captured == []
+    assert None not in server.sync_calls[-3:] and _cursor(b) == saved  # checkpoint preserved
+    assert await b._client.sync_store.get_next_batch() == saved
+    await _sync_once(b)  # the homeserver is back: the sync loop resumes from the cursor
+    assert _texts(b) == ["offline-B"]
+    assert _cursor(b) == f"s{server.pos}"
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    FakeMatrixError(401, "M_UNKNOWN_TOKEN", "Invalid access token"),
+    FakeMatrixError(403, "M_FORBIDDEN", "Forbidden"),
+    FakeMatrixError(404, "M_NOT_FOUND", "Not found"),
+    FakeMatrixError(400, "M_BAD_JSON", "Bad request"),
+])
+async def test_auth_and_other_4xx_on_resume_never_fall_back_to_fresh_sync(server, fake_mods, failure):
+    """Only an invalid-cursor answer (400 M_UNKNOWN / M_INVALID_PARAM) discards the cursor."""
+    a = await _run(fake_mods)
+    await _go_down(a)
+    saved = _cursor(a)
+    server.text(DM, "offline-C", age_seconds=60)
+    server.sync_failures = [failure] * 3
+    first = len(server.sync_calls)
+    b = await _run(fake_mods)
+    assert server.sync_calls[first:] and None not in server.sync_calls[first:]
+    assert _cursor(b) == saved
+    assert await b._client.sync_store.get_next_batch() == saved
+    assert b.captured == []
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_invalid_param_cursor_falls_back_to_fresh_sync(server, fake_mods):
+    a = await _run(fake_mods)
+    await _go_down(a)
+    server.sync_failures = [FakeMatrixError(400, "M_INVALID_PARAM", "since parameter invalid")]
+    b = await _run(fake_mods)
+    assert server.sync_calls[-1] is None and b.captured == []
+    assert _cursor(b) == f"s{server.pos}"
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_failed_dispatch_keeps_checkpoint_and_refetches_batch(server, fake_mods, monkeypatch):
+    a = await _run(fake_mods)
+    saved = _cursor(a)
+    server.text(DM, "first")
+    server.text(DM, "second")
+    real = FakeClient.handle_sync
+    calls = {"n": 0}
+
+    def broken_once(self, data):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("dispatch blew up before reaching the events")
+        return real(self, data)
+
+    monkeypatch.setattr(FakeClient, "handle_sync", broken_once)
+    assert await _sync_once(a) is None
+    assert a.captured == [] and _cursor(a) == saved  # a restart now would replay the batch
+    await _sync_once(a)  # the loop fetches the same batch again
+    assert _texts(a) == ["first", "second"]
+    assert _cursor(a) == f"s{server.pos}"
+    await a.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_failed_dispatch_moves_on_after_bounded_retries(server, fake_mods, monkeypatch):
+    a = await _run(fake_mods)
+    server.text(DM, "poison")
+
+    def always_broken(self, data):
+        raise RuntimeError("poison batch")
+
+    monkeypatch.setattr(FakeClient, "handle_sync", always_broken)
+    results = [await _sync_once(a) for _ in range(3)]
+    assert results == [None, None, f"s{server.pos}"]
+    assert _cursor(a) == f"s{server.pos}"
+    await a.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_offline_federated_event_with_old_origin_ts_is_delivered(server, fake_mods):
+    """Ordering is by stream position: a late-federated event carries an older timestamp."""
+    a = await _run(fake_mods)
+    await _go_down(a, downtime=60)
+    server.text(GROUP, "federated late", age_seconds=600)  # origin ts before the cursor's save time
+    b = await _run(fake_mods)
+    assert _texts(b) == ["federated late"]
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_room_joined_after_resumed_restart_does_not_replay_history(server, fake_mods):
+    a = await _run(fake_mods)
+    await _go_down(a, downtime=3600)
+    b = await _run(fake_mods)
+    server.text("!later:example.org", "history before our join", age_seconds=1800)
+    server.add_room("!later:example.org", [BOT, ALICE])
+    await _sync_once(b)
+    assert b.captured == []
+    server.text("!later:example.org", "live in the new room")
+    await _sync_once(b)
+    assert _texts(b) == ["live in the new room"]
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_limited_timeline_is_backfilled_after_downtime(server, fake_mods):
+    a = await _run(fake_mods)
+    await _go_down(a, downtime=600)
+    server.window = 10  # the homeserver returns only the newest 10 with limited=true
+    for i in range(25):
+        server.text(DM, f"off{i}", age_seconds=500 - i)
+    b = await _run(fake_mods)
+    assert _texts(b) == [f"off{i}" for i in range(25)]
+    assert server.messages_calls and {room for room, _ in server.messages_calls} == {DM}
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_limited_timeline_gap_that_cannot_be_backfilled_is_logged(server, fake_mods, caplog):
+    a = await _run(fake_mods)
+    await _go_down(a, downtime=600)
+    server.window = 10
+    server.messages_error = FakeMatrixError(502, None, "Bad Gateway")
+    for i in range(25):
+        server.text(DM, f"off{i}", age_seconds=500 - i)
+    with caplog.at_level("WARNING", logger="plugins.platforms.matrix.adapter"):
+        b = await _run(fake_mods)
+    assert _texts(b) == [f"off{i}" for i in range(15, 25)]
+    assert any("message gap in " + DM in r.getMessage() for r in caplog.records)
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_crash_after_handoff_before_checkpoint_does_not_redeliver(server, fake_mods):
+    a = await _run(fake_mods)
+    server.text(DM, "live-1")
+    a._save_sync_cursor = lambda token: None  # the process dies after hand-off, before the checkpoint
+    await _sync_once(a)
+    assert _texts(a) == ["live-1"]
+    await _go_down(a, downtime=30)
+    b = await _run(fake_mods)
+    assert b.captured == []  # replayed from the old cursor, recognised as already handed off
+    server.text(DM, "live-2")
+    await _sync_once(b)
+    assert _texts(b) == ["live-2"]
+    await b.disconnect()
+
+
+def _encrypted_dispatch(monkeypatch, *, decrypt=True, delay=0.05):
+    """mautrix 0.21.1: m.room.encrypted is handled in a background task (wait_sync=False) that
+    decrypts and re-dispatches the plaintext event; the sync dispatch never awaits it."""
+    real = FakeClient.handle_sync
+
+    def handle_sync(self, data):
+        plain_rooms = {}
+        for room_id, room in data.get("rooms", {}).get("join", {}).items():
+            plain_rooms[room_id] = {"timeline": {"events": [
+                e for e in room["timeline"]["events"] if e["type"] != "m.room.encrypted"]}}
+            for ev in room["timeline"]["events"]:
+                if ev["type"] == "m.room.encrypted" and decrypt:
+                    plain = dict(ev, type="m.room.message", content=ev["content"]["_plain"])
+
+                    async def decrypt_then_dispatch(plain=plain, room_id=room_id):
+                        await asyncio.sleep(delay)
+                        real(self, {"rooms": {"join": {room_id: {"timeline": {"events": [plain]}}}}})
+
+                    asyncio.ensure_future(decrypt_then_dispatch())
+        return real(self, {"rooms": {"join": plain_rooms}})
+
+    monkeypatch.setattr(FakeClient, "handle_sync", handle_sync)
+
+
+def _post_encrypted(server, body, age_seconds=60):
+    server.pos += 1
+    server.events.append((server.pos, DM, {
+        "type": "m.room.encrypted", "event_id": f"$enc{server.pos}", "sender": ALICE,
+        "origin_server_ts": int((time.time() - age_seconds) * 1000),
+        "content": {"_plain": {"msgtype": "m.text", "body": body}}}))
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_waits_for_delayed_decrypted_handoff(server, fake_mods, monkeypatch):
+    _encrypted_dispatch(monkeypatch)
+    a = await _run(fake_mods)
+    await _go_down(a)
+    saved = _cursor(a)
+    _post_encrypted(server, "encrypted-offline")
+    b = await _run(fake_mods)
+    assert b.captured == [] and _cursor(b) == saved  # not past the undelivered encrypted event
+    await asyncio.sleep(0.2)
+    assert _texts(b) == ["encrypted-offline"]
+    assert _cursor(b) == f"s{server.pos}"
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_crash_before_decrypted_handoff_replays_encrypted_event(server, fake_mods, monkeypatch):
+    _encrypted_dispatch(monkeypatch, decrypt=False)  # the process dies before decryption finishes
+    a = await _run(fake_mods)
+    await _go_down(a)
+    saved = _cursor(a)
+    _post_encrypted(server, "encrypted-offline")
+    b = await _run(fake_mods)
+    assert b.captured == [] and _cursor(b) == saved
+    await _go_down(b)
+    _encrypted_dispatch(monkeypatch)
+    c = await _run(fake_mods)
+    await asyncio.sleep(0.2)
+    assert _texts(c) == ["encrypted-offline"]
+    await c.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_undecryptable_event_stops_holding_checkpoint_after_timeout(server, fake_mods, monkeypatch):
+    import plugins.platforms.matrix.adapter as matrix_mod
+    monkeypatch.setattr(matrix_mod, "_ENCRYPTED_HANDOFF_TIMEOUT", 0.0, raising=False)
+    _encrypted_dispatch(monkeypatch, decrypt=False)
+    a = await _run(fake_mods)
+    _post_encrypted(server, "no keys", age_seconds=0)
+    await _sync_once(a)
+    assert _cursor(a) == f"s{server.pos}"
+    await a.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_offline_unlisted_sender_keeps_its_identity_for_gateway_auth(server, fake_mods):
+    """allowed_users is enforced by the gateway on handle_message: a replayed event keeps its sender."""
+    a = await _run(fake_mods, allowed_users=ALICE)
+    await _go_down(a)
+    server.text(GROUP, "from-mallory", sender=MALLORY, age_seconds=60)
+    server.text(GROUP, "from-alice", age_seconds=50)
+    b = await _run(fake_mods, allowed_users=ALICE)
+    assert [(e.text, e.source.user_id) for e in b.captured] == [("from-mallory", MALLORY), ("from-alice", ALICE)]
+    await b.disconnect()
