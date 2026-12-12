@@ -108,9 +108,11 @@ def flagship_model_match(
 
 
 def flagship_model_error(model: str) -> str:
+    # Name the slots, never an id: an id in this text retires (it said gpt-5.6-sol long after that
+    # id was retired; t_91d3ca1d).
     return (
         f"flagship model '{model}' is orchestrator-only (Ace 2026-09-17). "
-        "Workers: claude-opus-5/claude-apr, or openai-codex/gpt-5.6-sol "
+        "Workers: the opus slot on claude-apr, or the sol slot on openai-codex "
         "when Claude is capped. Override with --allow-flagship \"<reason>\" "
         "(logged)."
     )
