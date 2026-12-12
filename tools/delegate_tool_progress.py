@@ -153,11 +153,20 @@ _COMPLETION_INSTRUCTIONS = (
     "whole process. Your response is returned to the parent agent as a summary, and overlong summaries crowd out the "
     "parent's context window."
 )
+# Per turn: a follow-up turn (e.g. an output-schema correction) starts a fresh IterationBudget
+# (agent/turn_context.py), so the number bounds one turn, not the whole task.
 _ITERATION_CAP_NOTE = (
-    "\nYou have up to {max_iterations} tool-calling iterations for this task. If you reach that cap you will be "
+    "You have up to {max_iterations} tool-calling iterations per turn. If a turn reaches that cap you will be "
     "asked for a final response without further tool calls, and your result returns to the parent marked as capped "
     "(exit_reason max_iterations, truncated), so the parent can continue from it: say what remains undone."
 )
+
+
+def iteration_cap_note(max_iterations) -> str:
+    """The child's real iteration cap, stated once (no countdown); empty when there is none."""
+    if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations <= 0:
+        return ""
+    return _ITERATION_CAP_NOTE.format(max_iterations=max_iterations)
 _ORCHESTRATOR_BLOCK = (
     "\n## Subagent Spawning (Orchestrator Role)\n"
     "You have access to the `delegate_task` tool and CAN spawn your own subagents to parallelize independent work.\n\n"
@@ -212,8 +221,8 @@ def _build_child_system_prompt(
         if _ctx_files.strip():
             parts.append(_CONTEXT_FILES_INTRO + _ctx_files.strip())
     parts.append(_COMPLETION_INSTRUCTIONS)
-    if max_iterations:  # the child's real cap, stated once (no countdown)
-        parts.append(_ITERATION_CAP_NOTE.format(max_iterations=int(max_iterations)))
+    if iteration_cap_note(max_iterations):  # the child's real cap, stated once (no countdown)
+        parts.append("\n" + iteration_cap_note(max_iterations))
     if role == "orchestrator":
         if max_spawn_depth is None:  # the one bound: delegation.max_spawn_depth (production passes it)
             from tools.delegate_tool_config import _get_max_spawn_depth

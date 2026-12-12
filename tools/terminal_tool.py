@@ -1567,7 +1567,9 @@ def _plan_execution(
 _PROMOTED_NOTE_POLL_ONLY = (
     "Requested foreground timeout {requested}s exceeds the {cap}s cap, so this command was started as a "
     "tracked background process instead of being refused. Do NOT re-run it. This session cannot receive "
-    "completion notifications: call process(action=\"wait\", session_id=...) to block until it exits."
+    "completion notifications: call process(action=\"wait\", session_id=...). One wait call blocks for at most "
+    "{wait_cap}s, then returns status \"timeout\" if the process is still running: call it again on the same "
+    "session_id until the status is \"exited\"."
 )
 
 
@@ -1575,6 +1577,8 @@ def _with_promoted_note(result_json: str, requested_timeout: int) -> str:
     """Attach the foreground->background promotion note to a spawn result (unchanged on error). The
     note only promises a notification when the spawn actually kept notify_on_complete (finite sessions
     such as one-shot runners cannot route one back; the spawn already said so and cleared the flag)."""
+    from tools.process_registry import wait_max_timeout
+
     try:
         data = json.loads(result_json)
     except (TypeError, ValueError):
@@ -1583,7 +1587,8 @@ def _with_promoted_note(result_json: str, requested_timeout: int) -> str:
         return result_json
     template = _PROMOTED_NOTE if data.get("notify_on_complete") else _PROMOTED_NOTE_POLL_ONLY
     data["promoted_from_foreground"] = template.format(
-        requested=requested_timeout, cap=_effective_foreground_max_timeout()[0])
+        requested=requested_timeout, cap=_effective_foreground_max_timeout()[0],
+        wait_cap=wait_max_timeout())
     return json.dumps(data, ensure_ascii=False)
 
 

@@ -22,6 +22,15 @@ def test_poll_only_note_names_the_wait_action():
     assert "9999" in note
 
 
+def test_poll_only_note_states_the_real_wait_bound(monkeypatch):
+    """Prism 1d24e0010cc1: one wait call returns after TERMINAL_TIMEOUT, not at process exit."""
+    monkeypatch.setenv("TERMINAL_TIMEOUT", "77")
+    note = _note(notify=False)
+    assert "block until it exits" not in note
+    assert "at most 77s" in note
+    assert "again" in note and "exited" in note
+
+
 def test_notify_note_unchanged():
     note = _note(notify=True)
     assert "notify_on_complete=true" in note
