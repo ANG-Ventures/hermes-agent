@@ -4517,7 +4517,7 @@ def mutation_actor(
 
 
 @contextlib.contextmanager
-def event_actor(profile: str):
+def event_actor(profile: str, *, session_id: Optional[str] = None):
     """Stamp ``profile`` as ``task_events.actor_profile`` on every event written
     inside the block, WITHOUT binding the home-session guard (no caller session).
 
@@ -4527,12 +4527,16 @@ def event_actor(profile: str):
     completion summary's prose (t_7de359d9: "(CI gate, …)" read as the
     closer, the owner-wake was delivered). The guard's own binding
     (:func:`mutation_actor`) is untouched: an already-bound actor wins.
+
+    ``session_id`` stamps ``task_events.actor_session_id`` too (a ``/kanban comment``
+    from an idle gateway chat), still without binding the guard.
     """
     name = (str(profile).strip() or None) if profile else None
     if name is None or _EVENT_ACTOR.get() is not None:
         yield None
         return
-    actor = MutationActor(session_ids=(), profile=name)
+    sid = (str(session_id).strip() or None) if session_id else None
+    actor = MutationActor(session_ids=(sid,) if sid else (), profile=name)
     token = _EVENT_ACTOR.set(actor)
     try:
         yield actor

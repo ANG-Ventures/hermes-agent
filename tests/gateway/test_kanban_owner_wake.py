@@ -1686,3 +1686,24 @@ def test_excerpt_is_bound_to_the_comment_id(env):
 def test_legacy_comment_event_without_id_gets_no_excerpt(env):
     with kb.connect_closing() as conn:
         assert ow.comment_text(conn, "t_x", None) == ""
+
+
+def test_gateway_slash_comment_from_idle_chat_wakes_owner(env):
+    """Prism b66c38ca1d47: an in-gateway ``/kanban comment`` runs before a turn binds a session and with no
+    ambient HERMES_SESSION_ID; the explicit slash caller must still be the event's actor session."""
+    from hermes_cli import kanban as kcli
+    from hermes_cli import kanban_identity as kid
+
+    tid = _card(env)
+    _parked(tid)
+    env["monkeypatch"].setattr(kb, "_process_is_gateway", lambda: True)
+    # The live operator gateway proves its own label (no ``unverified:`` prefix on the author).
+    env["monkeypatch"].setattr(kid, "_runs_under_operator_gateway", lambda name: True)
+    kcli.run_slash(f"comment {tid} --body 'Please resume'", session_id=FOREIGN)
+    with kb.connect_closing() as conn:
+        row = conn.execute("SELECT actor_session_id FROM task_events WHERE task_id = ? AND kind = 'commented' "
+                           "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+    assert row[0] == FOREIGN
+    env["monkeypatch"].setattr(kb, "_process_is_gateway", lambda: False)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 1
+    assert '"Please resume"' in _one_turn(env, env["adapter"].handled)
