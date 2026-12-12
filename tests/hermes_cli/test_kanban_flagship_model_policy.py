@@ -70,7 +70,8 @@ def test_create_refuses_flagship_model_without_override(
     assert rc == 2
     assert (
         f"flagship model '{model}' is orchestrator-only (Ace 2026-09-17). "
-        "Workers: claude-opus-5/claude-apr, or openai-codex/gpt-5.6-sol "
+        # No config/model-slots.json in this home: the hint names the slots themselves.
+        "Workers: opus/claude-apr, or openai-codex/sol "
         "when Claude is capped. Override with --allow-flagship \"<reason>\" "
         "(logged)."
     ) in captured.err

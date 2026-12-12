@@ -6698,6 +6698,23 @@ def create_task(
     _model_verdict = _require_known_model(
         model_override, provider_override, force_model_reason=force_model_reason,
     )
+    if model_override and not provider_override and not (force_model_reason or "").strip():
+        # --model with no --provider runs on the assignee's lane: never one whose list lacks the
+        # model (t_91d3ca1d). Route to the one lane its routing config names, or refuse.
+        from hermes_cli.model_policy import assignee_route_config
+        from hermes_cli.model_registry import route_unpinned
+
+        _acfg = assignee_route_config(_canonical_assignee(assignee))
+        _section = (_acfg or {}).get("model")
+        if isinstance(_section, dict):
+            _routed, _refusal = route_unpinned(
+                model_override, _section.get("provider"), config=_acfg,
+                flag="--force-model", provider_flag="--provider <lane>")
+            if _refusal:
+                raise ValueError(_refusal)
+            if _routed:
+                provider_override = _routed
+                validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
     if not keep_literal_model:
         model_override = _store_slot(model_override, provider_override, force_model_reason)
     # A delegations-board card contains an already-admitted delegate_task call, not a new work item.

@@ -211,6 +211,66 @@ def require(
     return verdict
 
 
+def routing_lanes_for(model: Optional[str], config: Optional[dict] = None) -> tuple[str, ...]:
+    """Lanes the routing config names for ``model``: every ``model_aliases`` / ``model.aliases``
+    entry whose target (a slot resolves to its id) is ``model``. ``config`` is the profile config
+    to read (default: the active profile's, read now). Sorted, no duplicates."""
+    bare = _split_prefixed(str(model or "").strip())[1].lower()
+    if not bare:
+        return ()
+    from hermes_cli.model_switch import _load_direct_aliases
+
+    aliases, _ok = _load_direct_aliases(config)
+    lanes = set()
+    for alias in aliases.values():
+        lane = str(getattr(alias, "provider", "") or "").strip().lower()
+        if not lane or lane in ("custom", "auto") or getattr(alias, "base_url", ""):
+            continue
+        target = str(slot_resolve(str(alias.model or "").strip())[0] or "")
+        if _split_prefixed(target)[1].lower() == bare:
+            lanes.add(lane)
+    return tuple(sorted(lanes))
+
+
+def route_unpinned(
+    model: Optional[str], lane: Optional[str], *, config: Optional[dict] = None, flag: str = "force_model",
+    provider_flag: str = "provider=<lane>",
+) -> tuple[Optional[str], Optional[str]]:
+    """``(lane, refusal)`` for a model named WITHOUT a provider that would run on ``lane``.
+
+    ``(None, None)``: ``lane`` serves it, or its list cannot be read (unchanged). ``(other, None)``:
+    ``lane``'s list lacks it and the routing config names exactly one lane that serves it
+    (a verified lane beats one whose list cannot be read). ``(None, text)``: refuse, naming the
+    model, ``lane`` and the serving lanes (t_91d3ca1d: ``gpt-6.2-sol`` on claude-alr died as a
+    false context-length error).
+    """
+    model = str(model or "").strip()
+    lane = str(lane or "").strip().lower()
+    if not model or not lane:
+        return None, None
+    verdict = resolve(lane, model, resolve_aliases=False)
+    if verdict.ok:
+        return None, None
+    known, unverified = [], []
+    for other in routing_lanes_for(model, config):
+        if other == lane:
+            continue
+        reason = resolve(other, model, resolve_aliases=False).reason
+        if reason == "known":
+            known.append(other)
+        elif reason == "unverifiable":
+            unverified.append(other)
+    serving = known or unverified
+    if len(serving) == 1:
+        return serving[0], None
+    named = ", ".join(serving) if serving else "none"
+    return None, (
+        f"{UnknownModel(lane, model, verdict.valid_ids, flag=flag)}. No provider was given, so it "
+        f"would run on {lane}; lanes the routing config names for {model}: [{named}]. "
+        f"Pass {provider_flag}."
+    )
+
+
 def invalid_pin_reason(provider: Optional[str], model: Optional[str]) -> Optional[str]:
     """``model_override_invalid: <id> not on <lane>`` for a stored pin, else None.
 
@@ -539,4 +599,6 @@ __all__ = [
     "resolve",
     "retired_resolve",
     "retired_rewrite",
+    "route_unpinned",
+    "routing_lanes_for",
 ]

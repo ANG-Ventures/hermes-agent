@@ -108,9 +108,14 @@ def flagship_model_match(
 
 
 def flagship_model_error(model: str) -> str:
+    # The worker hint names the CURRENT opus/sol slot ids (config/model-slots.json), never a
+    # literal that retires (it said gpt-5.6-sol long after that id was retired; t_91d3ca1d).
+    from hermes_cli.model_registry import slot_resolve
+
+    opus, sol = slot_resolve("opus")[0], slot_resolve("sol")[0]
     return (
         f"flagship model '{model}' is orchestrator-only (Ace 2026-09-17). "
-        "Workers: claude-opus-5/claude-apr, or openai-codex/gpt-5.6-sol "
+        f"Workers: {opus}/claude-apr, or openai-codex/{sol} "
         "when Claude is capped. Override with --allow-flagship \"<reason>\" "
         "(logged)."
     )
@@ -257,6 +262,27 @@ def assignee_default_model(assignee: Optional[str]) -> Optional[str]:
             return _resolve_profile_default_model(home)
     except Exception as exc:
         return f"{UNRESOLVED_ROUTE_PREFIX} {type(exc).__name__} reading {name} config>"
+
+
+def assignee_route_config(assignee: Optional[str]) -> Optional[dict]:
+    """``assignee``'s effective profile config, read now in its own scope (its ``model.provider``
+    is the lane an unpinned-provider card runs on, its aliases the routing). ``None`` for no
+    runnable profile or an unreadable one (no gate)."""
+    name = str(assignee or "").strip()
+    if not name or name == "human" or name.startswith("human:"):
+        return None
+    from pathlib import Path
+
+    from hermes_cli.profiles import resolve_profile_env
+
+    try:
+        home = resolve_profile_env(name)
+        from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+
+        with _worker_profile_scope(home, bind_home=False):
+            return _profile_effective_config(Path(home) / "config.yaml")
+    except Exception:
+        return None
 
 
 def _resolve_profile_default_model(profile_home: str) -> Optional[str]:
