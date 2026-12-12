@@ -3235,20 +3235,6 @@ def _effective_pricing_entry(
     return entry
 
 
-def builtin_prices_model(model: Optional[str]) -> bool:
-    """True when the built-in snapshot tables price ``model`` (or its ``-900k`` picker base) on its
-    vendor's route. Read-only; ``agent.reasoning_effort`` uses it so a registry row's ``family`` is
-    read only for an id the built-in tables do not know."""
-    bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
-    if not bare:
-        return False
-    for slug in {bare, bare.removesuffix("-900k")}:
-        route = BillingRoute(provider="openai", model=slug, billing_mode="official_docs_snapshot")
-        if _lookup_official_docs_pricing(route) is not None:
-            return True
-    return False
-
-
 def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     """Slot aliases P7 (t_efde9d1a): the registry row's price (config/model-meta.json), read
     before the built-in snapshot tables; None (no view, no row, no input+output) falls back."""

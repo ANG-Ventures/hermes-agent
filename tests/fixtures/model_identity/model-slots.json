@@ -1,0 +1,26 @@
+{
+  "_comment": "Model SLOT -> id for EVERY line (t_b775f216, spec plans/2026-11-19_model-slot-aliases-spec.md §2-§3.3). Rendered from `slots` by scripts/model-registry.py render; edit the registry, never this file. 'Latest' for a line is the id its slot points at here, advanced only by a registry PR, never discovered from a vendor catalog. Readers: scripts/lib/model_registry_ids.py slot_id() (cron-config-lint REPIN_MODEL, skill-model-id-lint), and the harness from P2.",
+  "_generated": "from config/model-registry.json by scripts/model-registry.py render; edit the registry",
+  "rendered_from": "sha256:ef51213ff7453fd521264146a8d0059165e56942b7ff32d923d9b3587abf8958",
+  "slots": {
+    "astra": "gpt-6.3-astra",
+    "carbon": "gemini-4-carbon-high",
+    "fable": "claude-fable-5-2",
+    "gemini-flash": "gemini-4-hydrogen-medium",
+    "gemini-pro": "gemini-4-carbon-high",
+    "grok": "grok-4.7",
+    "grok-fast": "grok-4.20-0309-non-reasoning",
+    "grok-search": "grok-4.20-reasoning",
+    "haiku": "claude-haiku-5-5",
+    "hydrogen": "gemini-4-hydrogen-medium",
+    "kimi": "kimi-k3.1-pro",
+    "kimi-fast": "kimi-k3.1-pro-highspeed",
+    "luna": "gpt-6-luna",
+    "neon": "gemini-4-neon-high",
+    "opus": "claude-opus-5-5",
+    "sol": "gpt-6.2-sol",
+    "sonnet": "claude-sonnet-5-5",
+    "terra": "gpt-6.1-terra",
+    "writer": "gemini-4-carbon-high"
+  }
+}

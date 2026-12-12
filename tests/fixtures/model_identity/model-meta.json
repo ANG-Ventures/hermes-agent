@@ -1,0 +1,110 @@
+{
+  "_comment": "Per-id context window and price (t_efde9d1a, slot aliases spec P7). Rendered from each row's `context` (positive int, the measured window in tokens) and `pricing` ({input, output[, cache_read, cache_write]} USD per million tokens) by scripts/model-registry.py render; edit the registry, never this file. The agent runtime reads it before its built-in context and price tables, so a new id is usable at full window and priced with no runtime release; an id with no row here keeps the built-in tables.",
+  "_generated": "from config/model-registry.json by scripts/model-registry.py render; edit the registry",
+  "rendered_from": "sha256:ef51213ff7453fd521264146a8d0059165e56942b7ff32d923d9b3587abf8958",
+  "models": {
+    "claude-fable-5-2": {
+      "context": 1000000,
+      "family": "fable"
+    },
+    "claude-haiku-5-5": {
+      "context": 1000000,
+      "family": "haiku"
+    },
+    "claude-opus-5-5": {
+      "context": 1000000,
+      "family": "opus"
+    },
+    "claude-sonnet-5-5": {
+      "context": 1000000,
+      "family": "sonnet"
+    },
+    "gemini-4-carbon-high": {
+      "family": "carbon"
+    },
+    "gemini-4-carbon-low": {
+      "family": "carbon"
+    },
+    "gemini-4-carbon-medium": {
+      "family": "carbon"
+    },
+    "gemini-4-hydrogen-high": {
+      "family": "hydrogen"
+    },
+    "gemini-4-hydrogen-low": {
+      "family": "hydrogen"
+    },
+    "gemini-4-hydrogen-medium": {
+      "family": "hydrogen"
+    },
+    "gemini-4-hydrogen-xhigh": {
+      "family": "hydrogen"
+    },
+    "gemini-4-neon-high": {
+      "family": "neon"
+    },
+    "gemini-4-neon-low": {
+      "family": "neon"
+    },
+    "gemini-4-neon-medium": {
+      "family": "neon"
+    },
+    "gemini-4-neon-xhigh": {
+      "family": "neon"
+    },
+    "glm-5.3-cyber": {
+      "context": 524288,
+      "pricing": {
+        "input": 1.4,
+        "output": 4.4,
+        "cache_read": 0.26
+      }
+    },
+    "glm-5.3-nvfp4": {
+      "context": 524288,
+      "pricing": {
+        "input": 1.4,
+        "output": 4.4,
+        "cache_read": 0.26
+      }
+    },
+    "gpt-6-luna": {
+      "context": 1050000,
+      "family": "luna"
+    },
+    "gpt-6.1-terra": {
+      "context": 1050000,
+      "family": "terra"
+    },
+    "gpt-6.2-astra": {
+      "context": 1050000,
+      "family": "astra"
+    },
+    "gpt-6.2-sol": {
+      "context": 1050000,
+      "family": "sol"
+    },
+    "gpt-6.3-astra": {
+      "family": "astra"
+    },
+    "grok-4.20-0309-non-reasoning": {
+      "context": 1000000,
+      "family": "grok-fast"
+    },
+    "grok-4.20-reasoning": {
+      "family": "grok-search"
+    },
+    "grok-4.7": {
+      "context": 500000,
+      "family": "grok"
+    },
+    "kimi-k3.1-pro": {
+      "context": 1048576,
+      "family": "kimi"
+    },
+    "kimi-k3.1-pro-highspeed": {
+      "context": 1048576,
+      "family": "kimi-fast"
+    }
+  }
+}
