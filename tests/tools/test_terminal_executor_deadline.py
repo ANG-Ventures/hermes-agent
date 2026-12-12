@@ -103,3 +103,35 @@ def test_default_is_clamped_even_when_the_general_cap_is_already_below_the_deadl
     with patch("tools.terminal_tool._get_env_config", return_value=_env_config(str(tmp_path), timeout=900)):
         plan = _plan_execution("make build", task_id=None, timeout=None, background=False, _host_local=False)
     assert plan.effective_timeout == 3
+
+
+def test_foreground_wait_is_what_is_left_of_the_deadline_after_setup(monkeypatch, tmp_path):
+    """Prism bea8fe830239: the executor's clock starts before env setup, so slow setup plus the full
+    clamped wait outlived the deadline and the command's output was abandoned. The backend wait must be
+    what is left of the executor-safe budget once setup is done."""
+    import time as _time
+
+    import tools.terminal_tool as terminal_mod
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "12")  # executor-safe wait: 7 s
+    real_acquire = terminal_mod._acquire_env
+
+    def _slow_setup(plan, task_id):
+        _time.sleep(3)
+        return real_acquire(plan, task_id)
+
+    waits = []
+
+    def _capture(command, env, plan, **kwargs):
+        waits.append(plan.effective_timeout)
+        return json.dumps({"output": "", "exit_code": 0, "error": None})
+
+    monkeypatch.setattr(terminal_mod, "_acquire_env", _slow_setup)
+    monkeypatch.setattr(terminal_mod, "_run_foreground", _capture)
+    with patch("tools.terminal_tool._get_env_config", return_value=_env_config(str(tmp_path), timeout=900)), \
+         patch("tools.terminal_tool._start_cleanup_thread"), \
+         patch("tools.terminal_tool._check_all_guards", return_value={"approved": True}):
+        terminal_mod.terminal_tool(command="echo started; sleep 30")
+    assert len(waits) == 1
+    assert 1 <= waits[0] <= 4, waits  # 7 s budget minus >= 3 s of setup, never the full 7

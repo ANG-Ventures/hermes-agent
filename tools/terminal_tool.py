@@ -28,7 +28,7 @@ import time
 import threading
 import atexit
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Dict, Any, List, Tuple
 
 logger = logging.getLogger(__name__)
@@ -1868,6 +1868,7 @@ def terminal_tool(
     children (kept in a separate env cache from the configured backend).
     """
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
+    entered = time.monotonic()
     plan = None
     shell = contextlib.ExitStack()
     try:
@@ -1956,6 +1957,13 @@ def terminal_tool(
             if plan.promoted_from_foreground_timeout is not None:
                 result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
             return _metered(None if _host_local else plan, result)
+        safe = _executor_safe_foreground_timeout()
+        if safe is not None:
+            # The executor's clock started before env setup and the guards above; wait only for
+            # what is left of it, so the command's own timeout fires first (Prism bea8fe830239).
+            left = max(1, int(safe - (time.monotonic() - entered)))
+            if plan.effective_timeout > left:
+                plan = replace(plan, effective_timeout=left)
         return _metered(None if _host_local else plan, _run_foreground(
             command, env, plan,
             task_id=task_id, session_id=session_id, session_key=session_key,
