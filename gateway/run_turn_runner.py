@@ -2495,13 +2495,6 @@ class TurnRunner:
             # fallback was resolved before any agent exists (#74349); one-shot per turn.
             pending_fallback_notice = getattr(runner, "_pre_agent_fallback_notice", None)
             runner._pre_agent_fallback_notice = None
-            # A retired-model rewrite may have happened in an earlier resolve (inbound preflight).
-            retired = getattr(runner, "_retired_model_notices", None)
-            retired = retired.pop(ctx.session_key, None) if isinstance(retired, dict) else None
-            if retired:
-                pending_fallback_notice = [retired] + (
-                    pending_fallback_notice if isinstance(pending_fallback_notice, list)
-                    else [pending_fallback_notice] if pending_fallback_notice else [])
             logger.debug(
                 "run_agent resolved: model=%s provider=%s session=%s",
                 model, runtime_kwargs.get("provider"), ctx.session_key or "",
