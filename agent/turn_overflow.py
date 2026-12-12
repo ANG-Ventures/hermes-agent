@@ -231,13 +231,61 @@ class _Recovery(OverflowVerdict):
         return estimate_request_tokens_rough(self.api_messages, tools=self.agent.tools or None)
 
 
-def _recover_payload_too_large(st: _Recovery, _retry: TurnRetryState) -> OverflowVerdict:
+def _reject_oversized_user_prompt(agent, messages, api_messages, current_turn_user_idx, error_msg, *, no_progress=False):
+    """Quarantine a rejected text ask, not old history or a tool result.
+
+    A reported byte cap gives a hard bound. At no progress, allow for relay-side
+    framing not counted in our request: the ask must dominate the conversational
+    text and already occupy most of the reported cap. Without a limit, a 413 on
+    a mixed request cannot identify which row was too large.
+    """
+    if current_turn_user_idx is None or not messages or current_turn_user_idx != len(messages) - 1:
+        return None
+    # Temporary per-call limits lack this verified cap and keep the ordinary recovery path.
+    limit = re.search(r"\bverified safe limit of ([1-9][0-9]{0,11})\s+bytes\b", error_msg, re.I)
+    if limit is None:
+        return None
+
+    from agent.context_compressor import split_user_originated_turn
+    from agent.message_metadata import MERGED_TURN_PREFIX
+    from agent.turn_context import quarantine_oversized_user_prompt
+
+    row = messages[-1]
+    handoff, user = split_user_originated_turn(row)
+    if user is None or not isinstance(user.get("content"), str):
+        return None
+    content = user["content"]
+    # Do not count a compaction handoff or absorbed unanswered history as this ask.
+    prefix = row.get(MERGED_TURN_PREFIX)
+    if isinstance(prefix, str) and prefix:
+        content = content.removeprefix(prefix + "\n\n") if content != prefix else ""
+    cap = int(limit[1])
+    size = len(content.encode("utf-8", errors="replace"))
+    if size < cap:
+        if not no_progress or size < cap * 0.8:
+            return None
+        history = [m for m in api_messages if m.get("role") != "system"]
+        if serialized_messages_bytes(history) >= size * 1.25:
+            return None
+    typed = getattr(agent, "_persist_user_message_override", None)
+    if not quarantine_oversized_user_prompt(agent, row, typed if isinstance(typed, str) else content, handoff):
+        return None
+    # Leave the failed API attempt in the log but deliver only the actionable turn reply.
+    agent._clear_status_buffer()
+    return site_copy("oversized_user_message", model=agent.model)
+
+
+def _recover_payload_too_large(
+    st: _Recovery, _retry: TurnRetryState, *, error_msg: str, current_turn_user_idx: Any,
+) -> OverflowVerdict:
     """413: compress and retry. A 413 is a BYTE-size error, so progress is scored in
     payload bytes — never the token estimate, which is deliberately byte-blind to images
     and wedged sessions on "no progress"."""
     from agent.model_metadata import estimate_messages_tokens_rough
 
     agent = st.agent
+    if message := _reject_oversized_user_prompt(agent, st.messages, st.api_messages, current_turn_user_idx, error_msg):
+        return st.fail_turn(message, compression_exhausted=False, reason="oversized_user_message")
     exhausted = st.count_attempt(payload_too_large=True)
     if exhausted is not None:
         return exhausted
@@ -246,7 +294,7 @@ def _recover_payload_too_large(st: _Recovery, _retry: TurnRetryState) -> Overflo
         f"{st.compression_attempts}/{st.max_compression_attempts}..."
     )
 
-    messages = st.messages
+    before_compression = messages = st.messages
     original_len = len(messages)
     # A 413 is a BYTE-size error, so this branch scores progress in BYTES of the serialized messages payload
     # — exact and free — never the token estimate. The estimator prices every image at a flat per-image
@@ -283,6 +331,11 @@ def _recover_payload_too_large(st: _Recovery, _retry: TurnRetryState) -> Overflo
         )
         return st.done("continue")
 
+    if messages is before_compression:
+        if message := _reject_oversized_user_prompt(
+            agent, messages, st.api_messages, current_turn_user_idx, error_msg, no_progress=True,
+        ):
+            return st.fail_turn(message, compression_exhausted=False, reason="oversized_user_message")
     return st.fail_turn(
         site_copy("payload_too_large", model=agent.model),
         notices=("❌ Payload too large and cannot compress further.", _RETRY_HINT),
@@ -603,7 +656,7 @@ def recover_from_overflow(
     messages: List[Dict[str, Any]], api_messages: Any, system_message: Any,
     active_system_prompt: Any, conversation_history: Any, approx_tokens: int,
     compression_attempts: int, max_compression_attempts: int, api_call_count: int,
-    effective_task_id: Any,
+    effective_task_id: Any, current_turn_user_idx: Any = None,
 ) -> OverflowVerdict:
     """413 payload-too-large and context-length recovery (compress + retry, output-cap
     clamp, provider-reported context limit, GitHub Models free-tier hint). Order is
@@ -630,7 +683,7 @@ def recover_from_overflow(
             agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
 
     if classified.reason == FailoverReason.payload_too_large:
-        return _recover_payload_too_large(st, _retry)
+        return _recover_payload_too_large(st, _retry, error_msg=error_msg, current_turn_user_idx=current_turn_user_idx)
 
     # Relay-wrapped output-cap 429s (parsed by the caller) go to the clamp, not
     # failover or generic retries. The classifier also covers 400/disconnect +

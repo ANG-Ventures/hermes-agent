@@ -255,7 +255,7 @@ def handle_api_error(
         active_system_prompt=active_system_prompt, conversation_history=conversation_history,
         approx_tokens=approx_tokens, compression_attempts=compression_attempts,
         max_compression_attempts=max_compression_attempts, api_call_count=api_call_count,
-        effective_task_id=effective_task_id,
+        effective_task_id=effective_task_id, current_turn_user_idx=current_turn_user_idx,
     )
     messages = _ov.messages
     active_system_prompt = _ov.active_system_prompt

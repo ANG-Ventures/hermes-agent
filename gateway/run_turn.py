@@ -2151,6 +2151,13 @@ class GatewayTurnMixin:
         # into a gateway-side write by returning False.
         agent_persisted = agent_result.get("agent_persisted", self._session_db is not None)
         _user_row = self._hmwa_user_transcript_entry(event, prepared, ts)
+        if agent_result.get("failure_reason") == "oversized_user_message":
+            from agent.message_metadata import OVERSIZED_USER_PROMPT, WITHHELD_PROMPT
+
+            # When the agent doesn't own persistence, never reconstruct the rejected bytes
+            # as model-view content in the gateway's fallback transcript write.
+            _user_row.setdefault("display_metadata", {})[WITHHELD_PROMPT] = _user_row["content"]
+            _user_row["content"] = OVERSIZED_USER_PROMPT
 
         if is_context_overflow_failure:
             pass  # Skip all transcript writes — don't grow a broken session
@@ -2178,7 +2185,9 @@ class GatewayTurnMixin:
                     await _append(_user_row)
                 # Close the failed turn: a user-only tail lets alternation repair merge this request
                 # into an unrelated future message and replay stale side effects (#107070).
-                await self._hmwa_close_failed_turn(sid, self._hmwa_failed_turn_notice(agent_result))
+                notice = (agent_result["final_response"] if agent_result.get("failure_reason") == "oversized_user_message"
+                          else self._hmwa_failed_turn_notice(agent_result))
+                await self._hmwa_close_failed_turn(sid, notice)
             else:
                 # Only the NEW messages: history_offset (what the agent saw), not len(history), which
                 # counts session_meta entries stripped before the agent saw them.
@@ -2728,7 +2737,8 @@ class GatewayTurnMixin:
             agent_failed_early, hidden_reasoning_incomplete, is_context_overflow_failure = (
                 self._hmwa_classify_turn_failure(agent_result, history, session_entry)
             )
-            if agent_failed_early and not is_context_overflow_failure:
+            if (agent_failed_early and not is_context_overflow_failure
+                    and agent_result.get("failure_reason") != "oversized_user_message"):
                 response = self._hmwa_add_failed_turn_notice(response, self._hmwa_failed_turn_notice(agent_result))
             response, session_entry = await self._hmwa_compression_exhaustion_reset(
                 agent_result, response, session_entry, session_key, source,
