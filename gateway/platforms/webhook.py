@@ -67,6 +67,8 @@ _INVALID_SIG_WARN_INTERVAL_SECONDS = 3600.0
 # Hosts that only serve same-machine connections; anything else is a public bind.
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "ip6-localhost", "ip6-loopback"})
 _V2_REPLAY_WINDOW_SECONDS = 300
+# deliver_only: how long a same-id request waits on an in-flight send before answering 409 (never success).
+_DELIVER_ONLY_WAIT_SECONDS = 30.0
 _TEMPLATE_KEY_RE = re.compile(r"\{([a-zA-Z0-9_.]+)\}")
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 # Credentials `gh` reads; a routed profile's github_comment must use its own, never the process env's.
@@ -194,6 +196,9 @@ class WebhookAdapter(BasePlatformAdapter):
         self._seen_deliveries: Dict[str, float] = {}
         self._idempotency_ttl: int = 3600  # 1 hour
         self._seen_deliveries_next_prune_at: float = 0.0
+        # deliver_only: delivery id -> its in-flight send. A same-id request waits on it; only a confirmed
+        # send keeps the id in _seen_deliveries, so a failed one can be retried.
+        self._deliver_only_in_flight: Dict[str, asyncio.Task] = {}
         self._rate_counts: Dict[str, Deque[float]] = {}  # per-route hit timestamps in a fixed window
         self._rate_limit: int = int(extra.get("rate_limit", 30))  # per minute
         self._max_body_bytes: int = int(extra.get("max_body_bytes", 1_048_576))  # 1MB
@@ -495,26 +500,68 @@ class WebhookAdapter(BasePlatformAdapter):
     async def _handle_deliver_only(self, prompt: str, payload: Any, route_config: dict, route_name: str,
                                    event_type: str, delivery_id: str, profile: Optional[str] = None) -> "web.Response":
         """deliver_only: the rendered prompt IS the message — skip the agent, reuse the same
-        auth/rate-limit/idempotency/template pipeline."""
+        auth/rate-limit/template pipeline. Idempotency is outcome-based: an id counts as a duplicate only once
+        its send is confirmed; a failed, raised or cancelled send releases it so the sender's retry sends."""
         delivery = {"deliver": route_config.get("deliver", "log"), "payload": payload, "profile": profile,
                     "deliver_extra": self._render_delivery_extra(route_config.get("deliver_extra", {}), payload),
                     "route": route_name,
                     "mirror": route_config.get("mirror_to_session") is True}
+        # A same-id request while a send is in flight waits for its outcome (bounded) instead of claiming success.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _DELIVER_ONLY_WAIT_SECONDS
+        while (in_flight := self._deliver_only_in_flight.get(delivery_id)) is not None:
+            if in_flight.done():  # finished but its done-callback has not run yet (or never will): settle it now
+                self._deliver_only_settle(delivery_id, in_flight)
+                continue
+            done, _ = await asyncio.wait({in_flight}, timeout=max(0.0, deadline - loop.time()))
+            if not done:
+                logger.info("[webhook] direct-deliver %s still in flight; answering 409", delivery_id)
+                return web.json_response({"status": "in_progress", "delivery_id": delivery_id}, status=409)
+        if not self._record_delivery_id(delivery_id, time.time()):
+            logger.info("[webhook] Skipping duplicate delivery %s", delivery_id)
+            return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
         logger.info("[webhook] direct-deliver event=%s route=%s target=%s msg_len=%d delivery=%s", event_type,
                     route_name, delivery["deliver"], len(prompt), delivery_id)
-        failed = {"status": "error", "error": "Delivery failed", "delivery_id": delivery_id}
+        # The send runs as its own task so a caller hanging up cannot cancel it mid-flight and lose its outcome.
+        send = asyncio.create_task(self._deliver_only_send(prompt, delivery, delivery_id))
+        self._deliver_only_in_flight[delivery_id] = send
+        self._background_tasks.add(send)
+        send.add_done_callback(self._background_tasks.discard)
+        # Settle from a done-callback, not the coroutine's finally: a task cancelled before its first step never
+        # runs its body, and its in-flight entry would otherwise stay forever.
+        send.add_done_callback(lambda task: self._deliver_only_settle(delivery_id, task))
+        await asyncio.wait({send})
+        if not send.cancelled() and send.exception() is None and send.result():
+            return web.json_response({"status": "delivered", "route": route_name, "target": delivery["deliver"],
+                                      "delivery_id": delivery_id}, status=200)
+        # 502 with a generic error (don't leak adapter detail).
+        return web.json_response({"status": "error", "error": "Delivery failed", "delivery_id": delivery_id},
+                                 status=502)
+
+    async def _deliver_only_send(self, prompt: str, delivery: dict, delivery_id: str) -> bool:
+        """One deliver_only send. True only on a confirmed send; a rejected or raised send returns False.
+        Bookkeeping (in-flight entry, dedup id) is done by ``_deliver_only_settle``."""
         try:
             result = await self._direct_deliver(prompt, delivery)
         except Exception:
-            logger.exception("[webhook] direct-deliver failed route=%s delivery=%s", route_name, delivery_id)
-            return web.json_response(failed, status=502)
-        if result.success:
-            return web.json_response({"status": "delivered", "route": route_name, "target": delivery["deliver"],
-                                      "delivery_id": delivery_id}, status=200)
-        # Target rejected it — 502 with a generic error (don't leak adapter detail).
-        logger.warning("[webhook] direct-deliver target rejected route=%s target=%s error=%s", route_name,
-                       delivery["deliver"], result.error)
-        return web.json_response(failed, status=502)
+            logger.exception("[webhook] direct-deliver failed route=%s delivery=%s", delivery["route"], delivery_id)
+            return False
+        if not result.success:
+            logger.warning("[webhook] direct-deliver target rejected route=%s target=%s error=%s",
+                           delivery["route"], delivery["deliver"], result.error)
+        return bool(result.success)
+
+    def _deliver_only_settle(self, delivery_id: str, task: "asyncio.Task") -> None:
+        """Retire a finished deliver_only send. Idempotent, and acts only while ``task`` is still the id's
+        in-flight entry, so a late call for an old task cannot touch a replacement send's state. A confirmed
+        send keeps the id (dedup window from now); a rejected, raised or cancelled one releases it."""
+        if self._deliver_only_in_flight.get(delivery_id) is not task:
+            return
+        del self._deliver_only_in_flight[delivery_id]
+        if not task.cancelled() and task.exception() is None and task.result():
+            self._seen_deliveries[delivery_id] = time.time()
+        else:
+            self._seen_deliveries.pop(delivery_id, None)
 
     def _handle_cron_trigger(self, prompt: str, route_config: dict, route_name: str, event_type: str,
                              delivery_id: str, profile: Optional[str] = None) -> "web.Response":
@@ -631,15 +678,16 @@ class WebhookAdapter(BasePlatformAdapter):
                 prompt = self._apply_skills(prompt, skills)
         delivery_id = headers.get("X-GitHub-Delivery", headers.get("svix-id", headers.get(
             "webhook-id", headers.get("X-Request-ID", str(int(time.time() * 1000))))))
+        if route_config.get("deliver_only") and not route_config.get("cron_job"):
+            # Records the id itself, and only keeps it once the send is confirmed.
+            return await self._handle_deliver_only(prompt, payload, route_config, route_name, event_type, delivery_id,
+                                                   profile)
         now = time.time()  # idempotency: skip duplicate deliveries (webhook retries)
         if not self._record_delivery_id(delivery_id, now):
             logger.info("[webhook] Skipping duplicate delivery %s", delivery_id)
             return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
         if route_config.get("cron_job"):
             return self._handle_cron_trigger(prompt, route_config, route_name, event_type, delivery_id, profile)
-        if route_config.get("deliver_only"):
-            return await self._handle_deliver_only(prompt, payload, route_config, route_name, event_type, delivery_id,
-                                                   profile)
         coalesce = route_config.get("coalesce")
         if isinstance(coalesce, dict) and self._coalescer.enqueue(
                 route_name=route_name, coalesce=coalesce, payload=payload, event_type=event_type, prompt=prompt,
