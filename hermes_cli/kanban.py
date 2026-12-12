@@ -969,6 +969,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
         inline = kvi.inline_prose_refusal("create", "--body", args.body)
         if inline:
             return kvi.refuse("create", inline)
+    # One expression for --why and the write, so both give the same factory-first answer (t_0cc370de).
+    creator_task_id = (os.environ.get("HERMES_KANBAN_TASK") if is_dispatcher_owned_worker_context() else None)
     if getattr(args, "why", False):
         problems = [] if (args.title or "").strip() else ["title: missing or empty"]
         if not getattr(args, "assignee", None):
@@ -976,7 +978,32 @@ def _cmd_create(args: argparse.Namespace) -> int:
         from hermes_cli import kanban_operator_read as _kor
         if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
             problems.append(f"body: {operator_read}")
+        # The body the write checks: create_task may first mint a worktree as scratch with a `Repo:` line.
+        _scratch = kb.mint_scratch_rewrite(ws_kind, ws_path, branch_name, args.body,
+                                           project_id=getattr(args, "project", None),
+                                           workspace_of=getattr(args, "workspace_of", None),
+                                           continues=getattr(args, "continues", None))
         with kbc.connect_closing() as conn:
+            # An idempotency hit returns the existing card before the factory-first check runs (Prism 72276d12c496).
+            _ikey = getattr(args, "idempotency_key", None)
+            _replay = _ikey and conn.execute(
+                "SELECT 1 FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1", (_ikey,),
+            ).fetchone()
+            # A signature hit also returns the existing card first (Prism 72276d12c496); read-only lookup.
+            if not _replay and getattr(args, "signature", None):
+                try:
+                    _replay = kb.resolve_signature(conn, args.signature, args.created_by or _profile_author(),
+                                                   reuse=getattr(args, "signature_reuse", True), record=False)
+                except kb.MintBreakerError:
+                    _replay = None
+            if not _replay:
+                try:
+                    factory = kb.factory_first_refusal(args.title, _scratch[0] if _scratch else args.body,
+                                                       creator_task_id)
+                except Exception as exc:  # noqa: BLE001 - reported, never read as "no refusal"
+                    factory = f"factory-first check could not run: {type(exc).__name__}: {exc}"
+                if factory:
+                    problems.append(f"body: {factory}")
             print(kvi.why_report(conn, "create", None, problems))
         return 0
     if not (args.title or "").strip():
@@ -1105,8 +1132,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 # Only the caller's own choice; create_task applies the default and records which.
                 boomerang_wake=getattr(args, "boomerang_wake", None),
                 initial_status=getattr(args, "initial_status", "running"),
-                creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
-                                 if is_dispatcher_owned_worker_context() else None),
+                creator_task_id=creator_task_id,
                 forced_status=_kwp.resolve_park_status(
                     initial_status=getattr(args, "initial_status", "running"),
                     triage=bool(getattr(args, "triage", False)),

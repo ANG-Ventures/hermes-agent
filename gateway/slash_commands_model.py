@@ -900,61 +900,8 @@ class GatewayModelCommandsMixin:
         finally:
             _mct.handler_finished(event, timing, exc)
 
-    async def _handle_model_command_locked(self, event: MessageEvent) -> Optional[str]:
-        from gateway.run import _hermes_home
-        from hermes_cli.model_switch import parse_model_switch_args, resolve_persist_behavior
-
-        profile_home = None
-        if getattr(getattr(self, "config", None), "multiplex_profiles", False):
-            profile_home = self._resolve_profile_home_for_source(event.source)
-        request = parse_model_switch_args(event.get_command_args().strip())  # single-owner parser
-        if request.errors:
-            return f"❌ {request.error_messages()[0]}"  # gateway decoration over canonical copy
-        if request.force_refresh:  # bust the disk cache so the picker shows live data
-            with contextlib.suppress(Exception):
-                from hermes_cli.models import clear_provider_models_cache
-                clear_provider_models_cache()
-        # Normalize like a message turn (Telegram DM topic recovery) before deriving the override
-        # key, so the override lands under the key the next turn reads.
-        # Check for session override. See #30479.
-        source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
-        session_key = self._session_key_for_source(source)
-        ctx = _ModelSwitchContext(
-            # Gateway routing columns — forward ALL of them at CREATE time, same fix as the
-            # compression-rotation bug in agent/conversation_compression.py. Without these, the branched
-            # child row has NULL routing columns until switch_session() below calls
-            # _record_gateway_session_peer() — a crash/kill anywhere between here and there (most plausibly
-            # mid-history-copy, since each append_message call a few lines down is independently
-            # best-effort) leaves the branch permanently unroutable: unreachable by chat/thread lookup, and
-            # unreachable via /resume's IDOR guard too (which requires the row's chat_id/thread_id to match
-            # the caller's). user_id is critical for the fallback lookup path (hermes_state.py:1994-2009)
-            # that searches by the complete peer tuple when session_key doesn't match. origin_json and
-            # display_name complete the identity (same shape as the reset path's db_create_kwargs in
-            # gateway/session.py, #82633) so consumers that read routing/presentation data from state.db
-            # (mcp_serve, mirror, channel directory) see the branch row fully formed with zero backfill gap.
-            session_key=session_key,
-            source=source,
-            config_path=(profile_home or _hermes_home) / "config.yaml",
-            persist_global=resolve_persist_behavior(
-                request.is_global, request.is_session, is_once=request.is_once,
-                explicit_provider=request.explicit_provider,
-            ),
-            one_turn=request.is_once,
-            reasoning_effort=request.reasoning_effort,
-            restore_snapshot=self._snapshot_session_model_override(session_key) if request.is_once else None,
-        )
-        ctx.read_config()
-        ctx.apply_override(self._session_model_overrides.get(session_key, {}))
-        if not request.target and not request.explicit_provider:
-            return await self._model_listing_reply(event, ctx, profile_home)
-        result, error = await self._perform_model_switch(
-            ctx, request.target, request.explicit_provider, source, exact=request.exact)
-        if error is not None:
-            return error
-        guard_fired, guard_reply = await self._model_selection_guard_reply(event, ctx, result)
-        if guard_fired:
-            return guard_reply
-        return await self._commit_model_switch_locked(result, ctx, source=source, picker=False)
+    # _handle_model_command_locked lives in gateway/slash_commands.py (GatewaySlashCommandsMixin), which
+    # precedes this mixin in GatewayRunner's MRO; the copy that sat here never ran (t_fabc3108).
 
     # ------------------------------------- agent-requested route change (session_model tool)
 
