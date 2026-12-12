@@ -97,6 +97,7 @@ def waiting_by_host(cards, plan, *, routes, local_host: str, board=None, default
     otherwise it waits locally. A pin/origin card waits on its host. The scorer may still pick a
     different pool host at the start; enqueue_here withdraws the old-host unit then, never a latch.
     """
+    from hermes_cli import kanban_headroom as _kh
     from hermes_cli.kanban_db_dispatch import _portable_goes_remote
     from hermes_cli.kanban_worker_pool import count_free
 
@@ -162,9 +163,10 @@ def waiting_by_host(cards, plan, *, routes, local_host: str, board=None, default
                 continue
             if (free[name] <= 0 or not host.enabled or host.state != "active" or name in plan.disabled
                     or assignee not in host.profiles or plan.board_refusal(name, board)
-                    or plan.detail.get(name, {}).get("reachable") is False):
-                continue
-            out[name].append(card)
+                    or plan.detail.get(name, {}).get("reachable") is False
+                    or _kh.door_held(plan, name)):
+                continue                         # a door-held host: same skip as take(), so the card waits where it
+            out[name].append(card)               # starts and keeps its FCFS unit (Prism 8f685a28da5d)
             free[name] -= 1
             break
     return out

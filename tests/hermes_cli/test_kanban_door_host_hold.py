@@ -308,3 +308,24 @@ def test_a_real_publish_answer_clears_transport_state(door_fleet):
     with kbc.connect_closing() as conn:
         assert priority.publish_waiting(conn, {POOL: [{"id": tid, "asap": False}]}) == {}
     assert "publish" not in _transport_verbs()
+
+
+# -- t_c2702888 (Prism 8f685a28da5d): a fallback card keeps its FCFS position while it waits ----------------------
+
+def test_a_waiting_fallback_card_keeps_its_unit_and_arrival_on_the_healthy_host(door_fleet):
+    """Legacy two-host fixture, ace-ai tokenless, authorization holding the card. RED before the fix:
+    waiting_by_host assigned the card to the held ace-ai, the publisher skipped that host and withdrew the card's
+    unit on ace-media, and the start enqueued it again with a fresh arrival, every tick."""
+    _two_pool_hosts(door_fleet)
+    _drop_pair(door_fleet, POOL)
+    door_fleet.allocd.hold = True
+    tid, spawned, seen = _card(), [], []
+    for _ in range(2):
+        _tick(spawned, _plan2(), local_full=True)
+        uid = _uid_now(tid)
+        seen.append((door_fleet.allocd.waiting(POOL2).get(uid) or {}).get("at"))
+    assert spawned == [] and faults.latched() is None
+    assert seen[0] is not None and seen[0] == seen[1], seen      # same arrival: FCFS position kept
+    pub = [b for p, b in door_fleet.allocd.calls if p == "/demand/publish"]
+    assert not any(b.get("host") == POOL for b in pub), "no door call aimed at the held host"
+    assert not any(b.get("op") == "withdraw" and b.get("host") == POOL2 for b in pub), pub
