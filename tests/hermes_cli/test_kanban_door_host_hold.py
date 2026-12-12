@@ -337,3 +337,134 @@ def test_a_waiting_fallback_card_keeps_its_unit_and_arrival_on_the_healthy_host(
     # admission.plan orders behind; an "unknown" verdict let every later workload pass the card.
     verdict = door_fleet.allocd.store()["by_host"][POOL2]["verdict"]
     assert verdict["binding"] == "cpu" and verdict["admittable"] is False, verdict
+
+
+# -- t_c2702888 (operator review of e2856575, Prism f229a77ce7cb): ONE structural-hold predicate for take() and the
+#    publisher's host assignment, so a spawn-backoff host does not pull the card's unit off the host it starts on ------
+
+POOL3 = "nas-fleet"
+
+
+def _three_pool_hosts(fleet):
+    import json
+    _two_pool_hosts(fleet)
+    p = fleet.root / "config" / "fleet-hosts.json"
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    doc["hosts"][POOL3] = {**doc["hosts"][POOL], "aliases": []}
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    (fleet.root / alloc_client.TOKENS_REL / f"kanban@{POOL3}").write_text("pair-token\n", encoding="utf-8")
+
+
+def _plan3():
+    """Legacy plan ordered A=ace-ai, B=ace-media, C=nas-fleet; every host probes reachable with free slots."""
+    from hermes_cli import kanban_worker_pool as kwp
+    hosts = [kwp.PoolHost(name=n, ssh_host=n, ssh_user=kwp.SSH_USER, slots=4, capacity_pct=0.8,
+                          absence="required", profiles=("default",), state="active", enabled=True, priority=0)
+             for n in (POOL, POOL2, POOL3)]
+    cfg = kwp.PoolConfig(hosts=(POOL, POOL2, POOL3), profiles=("default",), pool_hosts=tuple(hosts))
+    p = kwp.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg)
+    p.band, p.spill_reason, p.default_remote = "admitting", None, True
+    return p
+
+
+def _kanban_blocks(root, host, own_at, now):
+    """The door's own decision for a LATER unit of an equal-rank competitor arriving at ``own_at`` on ``host``."""
+    from hermes_cli.fleet_placement import admission, admission_demand
+    door_now = admission_demand.read_demand(host, root=root, now=now)
+    reg = admission_demand.load_priority(root=root)
+    return admission.plan("ci", host, {}, 1, door_now, reg, need=admission.Estimate(1.0, 1.0), now=now,
+                          own_unit=admission.WaitingUnit(own_at, admission.Estimate(1.0, 1.0), id="ci-late"))
+
+
+def test_a_spawn_backoff_host_does_not_reset_the_waiting_cards_arrival(door_fleet, monkeypatch):
+    """A held (no pair token), B probed reachable but under the spawn ssh backoff, C healthy; authorization keeps the
+    card queued on C. RED on e2856575: waiting_by_host skipped A (door hold) but not B (host_fault), so the publisher
+    withdrew the unit on C and enqueued it on B; start() moved it back to C with a fresh arrival, every tick, and a
+    later unit passed it. take() and the publisher now ask the same structural_hold predicate."""
+    import time
+    from hermes_cli import kanban_worker_pool as kwp
+    monkeypatch.setattr(kwp, "_host_faults", {})
+    _three_pool_hosts(door_fleet)
+    _drop_pair(door_fleet, POOL)
+    kwp.mark_host_fault(POOL2, "ssh unreachable")
+    door_fleet.allocd.hold = True
+    tid, spawned, seen = _card(), [], []
+    _tick(spawned, _plan3(), local_full=True)
+    uid = _uid_now(tid)
+    seen.append((door_fleet.allocd.waiting(POOL3).get(uid) or {}).get("at"))
+    later = time.time()                              # an equal-priority competitor arrives between the two ticks
+    calls = len(door_fleet.allocd.calls)
+    _tick(spawned, _plan3(), local_full=True)
+    seen.append((door_fleet.allocd.waiting(POOL3).get(uid) or {}).get("at"))
+    assert spawned == [] and faults.latched() is None
+    assert seen[0] is not None and seen[0] == seen[1], seen      # same arrival on C both ticks
+    tick2 = [b for p, b in door_fleet.allocd.calls[calls:] if p == "/demand/publish"]
+    assert not any(b.get("host") in (POOL, POOL2) for b in tick2), tick2     # nothing published on A or B
+    assert not any(b.get("op") == "withdraw" for b in tick2), tick2          # no withdrawal of C's unit
+    # tick 2's enqueues on C are the idempotent refresh of a live unit (store_door keeps its arrival, asserted above);
+    # a re-enqueue that resets it needs the withdrawal asserted absent
+    assert {b.get("host") for b in tick2 if b.get("op") == "enqueue"} <= {POOL3}, tick2
+    assert uid not in door_fleet.allocd.waiting(POOL2)
+    # The door now holds the later competitor behind the card on C.
+    got = _kanban_blocks(door_fleet.root, POOL3, later, time.time())
+    assert got.start == 0 and got.reason.startswith("door:kanban"), got
+
+
+def test_a_pin_keeps_its_unit_through_a_spawn_backoff(door_fleet, monkeypatch):
+    """Pin rule preserved: a pinned card has no other host, so a spawn backoff on its pin does not withdraw its
+    unit there (only the door hold, which no door call can reach, skips a pin)."""
+    from hermes_cli import kanban_worker_pool as kwp
+    monkeypatch.setattr(kwp, "_host_faults", {})
+    _three_pool_hosts(door_fleet)
+    _drop_pair(door_fleet, POOL)
+    kwp.mark_host_fault(POOL2, "ssh unreachable")
+    card = {"id": _card(), "asap": False, "assignee": "default"}
+    out = priority.waiting_by_host([card], _plan3(), routes={card["id"]: ("pin", POOL2)}, local_host="mac-studio")
+    assert out.get(POOL2) == [card], out
+    out = priority.waiting_by_host([card], _plan3(), routes={card["id"]: ("pin", POOL)}, local_host="mac-studio")
+    assert not out.get(POOL), out                    # a door-held pin: no door call can reach it
+    # the same card portable: A door-held, B backed off -> C, the host take() picks
+    out = priority.waiting_by_host([card], _plan3(), routes={card["id"]: ("portable", None)},
+                                   local_host="mac-studio", local_budget=0)
+    assert out.get(POOL3) == [card] and not out.get(POOL2), out
+
+
+# -- Prism ad6c0c1078a2: a host the door table cannot resolve is the config latch, never a missing-token hold --------
+
+def test_an_unresolvable_pool_host_is_the_config_latch_not_a_token_hold(door_fleet):
+    import json
+    from hermes_cli import kanban_headroom as _kh
+    p = door_fleet.root / "config" / "fleet-hosts.json"
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    del doc["hosts"][POOL]
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    _drop_pair(door_fleet, POOL)
+    assert _kh.door_held(_plan(), POOL) is None
+    _card()
+    _tick([], _plan(), local_full=True)
+    why = faults.latched() or ""
+    assert "host table" in why and "kanban@" not in why, why
+
+
+# -- Prism 7d5cdd86f94b: a real answer received before a late local hold still clears transport state -------------
+
+def test_a_real_answer_before_a_late_host_hold_still_counts(door_fleet, monkeypatch):
+    """publish_demand reaches allocd and is answered; the pair token then vanishes before the unit enqueue, which
+    alloc_client refuses locally (_HostHeld). RED on e2856575: the earlier answer was discarded and the expired
+    publish backoff kept its outage. The negative control (no real answer) is
+    test_a_locally_refused_publish_does_not_clear_transport_state."""
+    _expired_publish_backoff()
+    real = door.enqueue_here
+
+    def late_drop(client, conn, hid, uid):
+        _drop_pair(door_fleet, POOL)
+        return real(client, conn, hid, uid)
+    monkeypatch.setattr(door, "enqueue_here", late_drop)
+    calls = len(door_fleet.allocd.calls)
+    tid = _card()
+    with kbc.connect_closing() as conn:
+        errors = priority.publish_waiting(conn, {POOL: [{"id": tid, "asap": False}]}, verdicts=_MEASURED)
+    assert len(door_fleet.allocd.calls) == calls + 1, "publish_demand reached allocd, the enqueue did not"
+    assert any(h == POOL and u is not None for h, u in errors), errors
+    assert faults.latched() is None
+    assert "publish" not in _transport_verbs(), "allocd answered: the publish backoff clears"

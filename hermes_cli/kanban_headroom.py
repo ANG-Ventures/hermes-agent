@@ -576,8 +576,13 @@ def door_held(plan, n: str) -> Optional[str]:
                 return None
             table = getattr(getattr(plan, "signal", None), "placement_table", None)
             hid = (table.resolve(n) if table is not None else None) or door.canonical_host(n)
-        except Exception:
-            hid = n
+        except Exception as exc:
+            # No canonical id (host table unreadable, or it does not name ``n``): that is the door's class-2 config
+            # fault, which publish/start report and latch. Never diagnose it as a missing token under the raw
+            # alias (Prism ad6c0c1078a2).
+            _log.debug("kanban door hold: %s has no canonical door host: %s", n, exc)
+            memo[n] = None
+            return None
         memo[n] = _door_host_hold(plan, hid)
     return memo[n]
 
