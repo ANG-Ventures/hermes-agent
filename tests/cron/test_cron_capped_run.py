@@ -54,6 +54,26 @@ def test_capped_status_counts_toward_the_failure_streak():
     assert job["last_error"].startswith("capped")
 
 
+def test_two_identical_caps_in_a_row_count_as_a_repeat():
+    """Prism f25c557fd263: a capped run is a failed run for the repeat streak too."""
+    cap = "capped: the run ended on its turn limit (max_iterations_reached(300/300))"
+    job = {"last_status": "ok", "last_error": None, "error_repeat_streak": 0, "failure_streak": 0}
+    _record_run_outcome(job, False, cap, None, "capped", "2026-12-11T00:00:00")
+    assert job["error_repeat_streak"] == 1
+    _record_run_outcome(job, False, cap, None, "capped", "2026-12-11T01:00:00")
+    assert job["error_repeat_streak"] == 2
+    assert job["failure_streak"] == 2
+
+
+def test_cap_and_error_follow_the_same_error_rule():
+    cap = "capped: the run ended on its turn limit (max_iterations_reached(300/300))"
+    job = {"last_status": "error", "last_error": "boom", "error_repeat_streak": 3}
+    _record_run_outcome(job, False, cap, None, "capped", "2026-12-11T00:00:00")
+    assert job["error_repeat_streak"] == 1  # cap after a different error
+    _record_run_outcome(job, False, "boom", None, None, "2026-12-11T01:00:00")
+    assert job["error_repeat_streak"] == 1  # different error after a cap
+
+
 def test_capped_run_opens_the_failure_incident_like_any_failed_run(monkeypatch):
     seen = _patch(monkeypatch)
     s.run_one_job({"id": "capjob", "name": "nightly", "deliver": "telegram"})
