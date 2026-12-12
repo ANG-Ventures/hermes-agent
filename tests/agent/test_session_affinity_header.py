@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from agent import auxiliary_client as aux
 from agent.chat_completion_helpers import build_api_kwargs
 from run_agent import AIAgent
@@ -15,6 +17,18 @@ from run_agent import AIAgent
 _MSGS = [{"role": "user", "content": "hello"}]
 _BASE = "http://localhost:4000/v1"
 _HEADER = "x-litellm-session-id"
+
+
+@pytest.fixture(autouse=True)
+def _no_local_server_probes():
+    """``_BASE`` is a local endpoint, so building an AIAgent probes it over HTTP for the context
+    length (/v1/models, /api/show, /props, ...) and for Ollama's num_ctx. Nothing here needs a
+    server: stub both probes where they are bound (each module imports the function by name)."""
+    with (
+        patch("agent.context_compressor.get_model_context_length", return_value=128_000),
+        patch("agent.agent_init.query_ollama_num_ctx", return_value=None),
+    ):
+        yield
 
 
 def _agent(session_id, api_mode="chat_completions"):

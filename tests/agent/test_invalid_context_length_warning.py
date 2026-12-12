@@ -14,6 +14,11 @@ def _build_agent(model_cfg, custom_providers=None, model=None):
         patch("hermes_cli.config.load_config", return_value=cfg),
         patch("hermes_cli.config.load_config_readonly", return_value=cfg),
         patch("agent.model_metadata.get_model_context_length", return_value=128_000),
+        # ContextCompressor binds the function by name at import, so the patch above misses
+        # its lookup; without this one a rejected context_length probes the local base_url.
+        patch("agent.context_compressor.get_model_context_length", return_value=128_000),
+        # Same for Ollama's num_ctx probe (memoized per server, so which test pays it is order-dependent).
+        patch("agent.agent_init.query_ollama_num_ctx", return_value=None),
         patch("model_tools.get_tool_definitions", return_value=[]),
         patch("model_tools.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
