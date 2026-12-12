@@ -213,6 +213,10 @@ def test_pre_api_compression_budget_rearms_only_after_pressure_clears(
             side_effect=_next_estimate,
         ),
         patch(
+            "agent.turn_api_call._dispatched_prompt_pressure",
+            return_value=0,  # These responses have plausible usage; isolate the scripted preflight estimates.
+        ),
+        patch(
             "agent.conversation_loop._estimate_tools_tokens_rough",
             return_value=0,
         ),
