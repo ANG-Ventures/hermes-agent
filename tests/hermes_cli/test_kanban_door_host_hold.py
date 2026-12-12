@@ -115,3 +115,23 @@ def test_a_placement_verdict_refuses_a_held_host(door_fleet, monkeypatch):
     assert not ok and "kanban@" in why and POOL in why
     ok, why = kh._class_verdict(plan, "mac-studio", None, now=0.0)
     assert ok, why
+
+
+def test_a_pair_token_latch_persisted_by_an_older_build_is_retired_on_the_next_read(door_fleet):
+    """Prism 24e21d30ba84: a latch saved before this change ("door publish refused: provisioned demand publisher token
+    required") keeps its fingerprint across the upgrade, so it would hold every host forever. It is retired; a card
+    for a healthy host starts on the next tick and the tokenless host is held instead."""
+    _drop_pair(door_fleet, POOL)
+    faults.latch("door publish refused: provisioned demand publisher token required")
+    with faults._state() as doc:
+        assert doc.get("config")
+    local = _card("Local card: placeable on the Studio.")
+    spawned = []
+    _tick(spawned, _plan(remote=False))
+    assert faults.latched() is None
+    assert (local, "local") in spawned, spawned
+
+
+def test_a_fleet_wide_latch_is_not_retired(door_fleet):
+    faults.latch("door publish: host table unavailable: boom")
+    assert faults.latched() and "host table" in faults.latched()

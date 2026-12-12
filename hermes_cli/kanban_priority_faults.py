@@ -101,6 +101,8 @@ def _door_credentials():
     return [*_kanban_tokens(), *(d / name for name in _OTHER_TOKENS)]
 
 
+#: alloc_client's refusal text for a missing pair token (one host's credential: never a fleet latch, t_6ff42ed1)
+_TOKENLESS = "provisioned demand publisher token required"
 #: what a missing kanban@<host> pair token costs (t_6ff42ed1: it used to latch the whole door)
 _PAIR_EFFECT = "holds only that host: no kanban placement or door call there until it is minted; other hosts start"
 #: what a missing credential costs, for the page (t_793ef0f6)
@@ -355,6 +357,14 @@ def latched():
         if cfg.get("fingerprint") != fingerprint():
             doc.pop("config", None)
             _log.warning("kanban door: config changed; latch cleared (%s)", cfg.get("reason"))
+            return None
+        if _TOKENLESS in str(cfg.get("reason") or ""):
+            # t_6ff42ed1: a latch recorded for a missing pair token (by a build before host_hold, or a race with a
+            # token removed after the hold check) is that host's hold, never the fleet's: retire it; the next door
+            # call re-checks every host and holds only the one whose token is bad.
+            doc.pop("config", None)
+            _log.warning("kanban door: pair-token latch retired; the host without a token is held instead (%s)",
+                         cfg.get("reason"))
             return None
         return cfg.get("reason") or "config fault"
 
