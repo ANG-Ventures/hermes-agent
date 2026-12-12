@@ -438,6 +438,8 @@ def begin_iteration(
 
     api_call_count += 1
     agent._api_call_count = api_call_count
+    # Scoped to the current response: a rejection on an earlier iteration says nothing about the last.
+    agent._last_tool_round_rejected = False
     agent._touch_activity(f"starting API call #{api_call_count}")
 
     # Grace call: budget exhausted but the model gets one more call. Consume the

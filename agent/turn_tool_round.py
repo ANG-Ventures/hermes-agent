@@ -156,7 +156,11 @@ def run_tool_round(
         with suppress(Exception):
             agent.stream_delta_callback(None)
 
+    agent._tool_round_arg_rejections = 0
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+    # Every call rejected for non-object arguments before dispatch: nothing ran this round.
+    _batch = len(assistant_message.tool_calls or ())
+    agent._last_tool_round_rejected = bool(_batch) and agent._tool_round_arg_rejections >= _batch
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)
