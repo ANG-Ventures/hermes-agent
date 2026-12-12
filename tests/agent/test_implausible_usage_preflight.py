@@ -53,6 +53,8 @@ def _make_agent(monkeypatch, tmp_path: Path) -> AIAgent:
 
     monkeypatch.setattr(config_mod, "load_config", _config)
     monkeypatch.setattr(config_mod, "load_config_readonly", _config)
+    monkeypatch.setattr("agent.model_metadata.fetch_model_metadata", lambda: {})
+    monkeypatch.setattr("agent.usage_pricing.fetch_model_metadata", lambda: {})
     db = SessionDB(db_path=tmp_path / "state.db")
     with (
         contextlib.redirect_stdout(io.StringIO()),
