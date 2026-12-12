@@ -577,11 +577,25 @@ def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
     return out if "input" in out and "output" in out else None
 
 
+#: Hermes-side picker alias of a Codex id; for ``family`` it reads its base id's row.
+_PICKER_ALIAS_SUFFIX = "-900k"
+
+
+def registry_family(model: Optional[str]) -> Optional[str]:
+    """The row's ``family`` (lower-cased), else None. A ``-900k`` alias reads its base id's row."""
+    row = _meta_row(model)
+    if row is None and isinstance(model, str) and model.strip().lower().endswith(_PICKER_ALIAS_SUFFIX):
+        row = _meta_row(model.strip()[: -len(_PICKER_ALIAS_SUFFIX)])
+    family = row.get("family") if row else None
+    return family.strip().lower() if isinstance(family, str) and family.strip() else None
+
+
 __all__ = [
     "CATALOG_TTL_SECONDS",
     "PRICING_KEYS",
     "model_meta_view",
     "registry_context_length",
+    "registry_family",
     "registry_pricing",
     "slot_canonicalise",
     "slot_resolve",
