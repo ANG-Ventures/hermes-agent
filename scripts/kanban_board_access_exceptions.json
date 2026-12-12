@@ -151,7 +151,7 @@
   "hermes_cli/kanban.py::_cmd_context": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "hermes_cli/kanban.py::_cmd_create": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 2, "escape:_maybe_cli_auto_subscribe": 1, "escape:live_band_default": 1, "escape:preview_line": 1, "escape:record_override": 2, "escape:wake_route": 1, "escape:why_report": 1, "exec": 3, "read:task_events": 2, "read:tasks": 1}},
   "hermes_cli/kanban.py::_cmd_diagnostics": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "dynamic": 1, "escape:_rows_by_task": 2, "exec": 2, "read:tasks": 2}},
-  "hermes_cli/kanban.py::_cmd_edit": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "escape:_set_priority": 1, "escape:record_override": 2, "escape:set_asap": 1}},
+  "hermes_cli/kanban.py::_cmd_edit": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "escape:_set_priority": 1, "escape:record_override": 2}},
   "hermes_cli/kanban.py::_cmd_heartbeat": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "escape:heartbeat_worker": 1}},
   "hermes_cli/kanban.py::_cmd_home_lint": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 2, "escape:find_done_with_open_pr": 1}},
   "hermes_cli/kanban.py::_cmd_init": {"approved": "legacy-baseline", "findings": {"connect:init_db": 1}},
