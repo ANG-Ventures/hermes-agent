@@ -285,8 +285,6 @@ gateway:
       limit_minutes: "su límite de {minutes} minutos"
       limit_generic: "su límite de tiempo"
       timed_out: "⏱ {head} superó {span} y se detuvo; se reintentará automáticamente."
-      capped: "⏱ {head} alcanzó su límite de {turns} iteraciones y se detuvo; se reintentará automáticamente."
-      capped_generic: "⏱ {head} alcanzó su límite de iteraciones y se detuvo; se reintentará automáticamente."
       blocked: "⏸ {head} bloqueada{reason}"
       crashed: "✖ {head} — su worker se detuvo inesperadamente; se reintentará automáticamente."
       status: "🔄 {head} → {status}"

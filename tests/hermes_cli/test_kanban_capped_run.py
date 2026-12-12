@@ -63,8 +63,9 @@ def test_notifier_names_the_cap_for_a_capped_timed_out() -> None:
 
     fmt = wn._EVENT_FORMATTERS["timed_out"]
     capped = SimpleNamespace(kind="timed_out", payload={"error": CAP_ERR})
-    msg, _, _ = fmt(capped, SimpleNamespace(head="HEAD"))
-    assert msg.startswith("⏱ HEAD") and "300-turn iteration cap" in msg
+    n = SimpleNamespace(head="HEAD", task_id="t_x", board_tag="", assignee_tag="")
+    msg, _, _ = fmt(capped, n)
+    assert msg.startswith("⏱ Kanban t_x") and "iteration cap (300 turns)" in msg
     wall = SimpleNamespace(kind="timed_out", payload={"limit_seconds": 600})
     msg, _, _ = fmt(wall, SimpleNamespace(head="HEAD"))
     assert "iteration cap" not in msg and "10" in msg  # today's wording for the wall clock

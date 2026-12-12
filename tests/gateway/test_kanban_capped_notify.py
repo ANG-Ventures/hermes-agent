@@ -81,6 +81,7 @@ def test_capped_worker_notifies_and_wakes_the_origin(tmp_path, monkeypatch):
 
     assert len(adapter.sent) == 1, adapter.sent
     assert "iteration cap (300 turns)" in adapter.sent[0]["text"]
+    assert "the dispatcher retries it until the consecutive-failure limit is reached" in adapter.sent[0]["text"], adapter.sent[0]["text"]
     assert len(adapter.handled) == 1, "a capped worker must wake the origin session"
     wake = getattr(adapter.handled[0], "text", "") or ""
     assert tid in wake
