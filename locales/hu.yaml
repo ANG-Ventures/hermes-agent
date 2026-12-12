@@ -288,6 +288,8 @@ gateway:
       limit_minutes: "a {minutes} perces limitjét"
       limit_generic: "az időlimitjét"
       timed_out: "⏱ {head} túllépte {span}, ezért leállítottuk; automatikusan újrapróbáljuk."
+      capped: "⏱ {head} elérte a {turns} iterációs korlátját, és leállt; automatikusan újrapróbálkozik."
+      capped_generic: "⏱ {head} elérte az iterációs korlátját, és leállt; automatikusan újrapróbálkozik."
       blocked: "⏸ {head} blokkolva{reason}"
       crashed: "✖ {head} — a feldolgozója váratlanul leállt; automatikusan újrapróbáljuk."
       status: "🔄 {head} → {status}"

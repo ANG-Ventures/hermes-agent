@@ -285,6 +285,8 @@ gateway:
       limit_minutes: "{minutes} 分の制限時間"
       limit_generic: "制限時間"
       timed_out: "⏱ {head} は{span}を超過したため停止しました。自動的に再試行されます。"
+      capped: "⏱ {head} は {turns} ターンの反復上限に達したため停止しました。自動的に再試行されます。"
+      capped_generic: "⏱ {head} は反復上限に達したため停止しました。自動的に再試行されます。"
       blocked: "⏸ {head} がブロックされました{reason}"
       crashed: "✖ {head} — ワーカーが予期せず停止しました。自動的に再試行されます。"
       status: "🔄 {head} → {status}"

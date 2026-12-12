@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
+from gateway.kanban_notify_failures import capped_turns, is_capped_error
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
 
@@ -482,6 +483,13 @@ def _fmt_gave_up(ev, n) -> tuple:
 
 
 def _fmt_timed_out(ev, n) -> tuple:
+    error = _payload(ev, "error")
+    if is_capped_error(error):
+        # Iteration cap, not the wall clock: name the cap (the outcome stays timed_out).
+        turns = capped_turns(error)
+        if turns:
+            return t("gateway.kanban.ping.capped", head=n.head, turns=turns), None, None
+        return t("gateway.kanban.ping.capped_generic", head=n.head), None, None
     limit = int(_payload(ev, "limit_seconds") or 0)
     minutes = max(1, round(limit / 60)) if limit else 0
     span = t("gateway.kanban.ping.limit_minutes", minutes=minutes) if minutes else t("gateway.kanban.ping.limit_generic")

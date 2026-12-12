@@ -413,6 +413,10 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     severity = "critical" if failures >= threshold * 2 else "error"
     err_snippet = _error_snippet(last_err)
     outcome_label = _OUTCOME_LABELS.get(most_recent_outcome or "", "failure")
+    if most_recent_outcome == "timed_out":
+        from gateway.kanban_notify_failures import is_capped_error
+        if is_capped_error(last_err):
+            outcome_label = "cap"  # iteration cap, not the wall clock; the outcome stays timed_out
     if terminal_trip:
         title = "Provider rejected this profile's credential or model — blocked after one attempt"
         detail = (
