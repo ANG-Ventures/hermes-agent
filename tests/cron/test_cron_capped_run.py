@@ -1,8 +1,9 @@
-"""A cron run that ends on its turn cap is recorded as capped and delivered as a failed run.
+"""A cron run that ends on its turn cap is recorded as a failed run and delivered as one.
 
 It used to be delivered as a normal success (last_status "ok") with only a log warning. Now it
-takes the failure delivery path wholesale (route, mute rules, classification, incident, streaks);
-the only differences are last_status "capped" and the notice head.
+takes the failure delivery path wholesale (route, mute rules, classification, incident, streaks).
+No new stored status: last_status is "error" and last_error starts "capped:"; only the notice
+head differs.
 """
 import cron.scheduler as s
 from cron.jobs import _record_run_outcome
@@ -27,16 +28,16 @@ def _patch(monkeypatch, *, capped_reason="max_iterations_reached(300/300)", fina
     return seen
 
 
-def test_capped_run_is_marked_capped_and_delivered_as_failure(monkeypatch):
+def test_capped_run_is_marked_failed_with_capped_error_and_delivered_as_failure(monkeypatch):
     seen = _patch(monkeypatch)
     s.run_one_job({"id": "capjob", "name": "nightly", "deliver": "telegram"})
 
     [(ok, err, status)] = seen["mark"]
-    assert ok is False and status == "capped"
-    assert "turn limit" in err and "max_iterations_reached(300/300)" in err
+    assert ok is False and status is None  # no new stored status: mark_job_run writes "error"
+    assert err.startswith("capped: ") and "turn limit" in err and "max_iterations_reached(300/300)" in err
     [(content, success)] = seen["deliver"]
     assert success is False  # failure route / failure header
-    assert "partial report" in content and "capped" in content
+    assert "partial report" in content and "turn limit" in content
 
 
 def test_uncapped_run_still_succeeds(monkeypatch):
@@ -46,10 +47,10 @@ def test_uncapped_run_still_succeeds(monkeypatch):
     assert seen["deliver"] == [("partial report", True)]
 
 
-def test_capped_status_counts_toward_the_failure_streak():
+def test_capped_run_counts_toward_the_failure_streak():
     job = {"failure_streak": 2, "last_status": "error", "last_error": "x"}
-    _record_run_outcome(job, False, "capped: the run ended on its turn limit", None, "capped", "2026-12-11T00:00:00")
-    assert job["last_status"] == "capped"
+    _record_run_outcome(job, False, "capped: the run ended on its turn limit", None, None, "2026-12-11T00:00:00")
+    assert job["last_status"] == "error"
     assert job["failure_streak"] == 3
     assert job["last_error"].startswith("capped")
 
@@ -58,9 +59,9 @@ def test_two_identical_caps_in_a_row_count_as_a_repeat():
     """Prism f25c557fd263: a capped run is a failed run for the repeat streak too."""
     cap = "capped: the run ended on its turn limit (max_iterations_reached(300/300))"
     job = {"last_status": "ok", "last_error": None, "error_repeat_streak": 0, "failure_streak": 0}
-    _record_run_outcome(job, False, cap, None, "capped", "2026-12-11T00:00:00")
+    _record_run_outcome(job, False, cap, None, None, "2026-12-11T00:00:00")
     assert job["error_repeat_streak"] == 1
-    _record_run_outcome(job, False, cap, None, "capped", "2026-12-11T01:00:00")
+    _record_run_outcome(job, False, cap, None, None, "2026-12-11T01:00:00")
     assert job["error_repeat_streak"] == 2
     assert job["failure_streak"] == 2
 
@@ -68,7 +69,7 @@ def test_two_identical_caps_in_a_row_count_as_a_repeat():
 def test_cap_and_error_follow_the_same_error_rule():
     cap = "capped: the run ended on its turn limit (max_iterations_reached(300/300))"
     job = {"last_status": "error", "last_error": "boom", "error_repeat_streak": 3}
-    _record_run_outcome(job, False, cap, None, "capped", "2026-12-11T00:00:00")
+    _record_run_outcome(job, False, cap, None, None, "2026-12-11T00:00:00")
     assert job["error_repeat_streak"] == 1  # cap after a different error
     _record_run_outcome(job, False, "boom", None, None, "2026-12-11T01:00:00")
     assert job["error_repeat_streak"] == 1  # different error after a cap

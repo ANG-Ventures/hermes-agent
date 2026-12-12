@@ -5220,8 +5220,7 @@ def _record_run_outcome(
     # of per tick (t_04822736). Any success or changed error resets.
     if success or not error or deferred:
         job["error_repeat_streak"] = 0
-    # A capped run is a failed run (last_status "capped"): it counts as a repeat like "error".
-    elif job.get("last_status") in ("error", "capped") and failure_key(job.get("last_error")) == failure_key(error):
+    elif job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
         job["error_repeat_streak"] = int(job.get("error_repeat_streak") or 0) + 1
     else:
         job["error_repeat_streak"] = 1

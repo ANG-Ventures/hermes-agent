@@ -3238,7 +3238,7 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
         raise RuntimeError(result.get("error") or final_response_text or "agent reported failure")
     if max_iteration_summary:
         logger.warning(
-            "Job '%s' reached the iteration limit (%s); recording the run as capped and delivering "
+            "Job '%s' reached the iteration limit (%s); recording the run as failed (capped) and delivering "
             "its partial response through the failure route",
             job_name, turn_exit_reason)
 
@@ -3786,7 +3786,7 @@ def run_job(
             worker_state=_worker_state)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
         if is_max_iteration_handoff(result):
-            # Ended on the turn cap: run_one_job records it as capped (not ok) and routes it as a failure.
+            # Ended on the turn cap: run_one_job records it as failed ("capped: ...") and routes it as a failure.
             job["_capped"] = str(result.get("turn_exit_reason") or "max_iterations_reached")
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
@@ -4504,8 +4504,8 @@ class _RunDelivery:
     # True when ``error`` is the agent's own ``[CRON_FAILURE]`` evidence rather than a runtime
     # error string, so composition must not run it through the provider-error heuristics.
     agent_declared: bool = False
-    # The run ended on its turn cap: a failed run recorded as last_status "capped", with the
-    # capped notice head.
+    # The run ended on its turn cap: a failed run (last_status "error", last_error "capped: ..."),
+    # with the capped notice head.
     capped: bool = False
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
@@ -4656,8 +4656,6 @@ def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_
         mark_kwargs["expected_fire_owner"] = fire_owner
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
-    if d.capped:
-        mark_kwargs["status"] = "capped"
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = self_removal_delivery_allowed(job["id"]) or mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)
