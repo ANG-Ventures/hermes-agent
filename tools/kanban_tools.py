@@ -953,6 +953,9 @@ def _handle_show(args: dict, **kw) -> str:
                                           "error": _cap_text(r_last["error"], _SHOW_FIELD_CHARS)},
                 "note": "moved to %s; full text: hermes kanban show %s" % (kar.ARCHIVE_NAME, tid),
                 **({"error": arch["error"]} if arch.get("error") else {})}
+        # This run's context boundary for the live-comment handback check (t_b79643c0).
+        from hermes_cli.kanban_live_comments import record_context
+        record_context(conn, tid, _worker_run_id(tid), max((c.id for c in comments), default=0))
         return json.dumps(_bounded_show(out, spans), ensure_ascii=False, default=str)
 
 

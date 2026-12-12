@@ -7,8 +7,10 @@ comment can still miss the run. This module is the guarantee: the worker's ``kan
 the refusal carries their text. The refusal records a ``live_comments_delivered`` event for the run;
 the next handback attempt proceeds.
 
-"Newer than its context": posted after the run's ``started_at`` and after the run's newest
-``live_comments_delivered`` watermark. Only operator/human authors count
+"Newer than its context": past the comment id the run's first own-card ``kanban_show`` saw (event
+``live_comments_context``, t_b79643c0) and past the run's newest ``live_comments_delivered`` watermark.
+A run with no recorded snapshot falls back to ``created_at > started_at``: whole seconds, so a comment
+in ``started_at``'s second is not counted there. Only operator/human authors count
 (:func:`hermes_cli.kanban_identity.is_operator_label`); bot, notifier and ``unverified:`` authors do not.
 """
 
@@ -18,6 +20,7 @@ import sqlite3
 from typing import Optional
 
 DELIVERED_EVENT = "live_comments_delivered"
+CONTEXT_EVENT = "live_comments_context"
 _BODY_CAP = 4_000
 
 
@@ -37,22 +40,45 @@ def live_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return int(row[0]) if row else None
 
 
-def _watermark(conn: sqlite3.Connection, task_id: str, run_id: int) -> int:
+def _watermark(conn: sqlite3.Connection, task_id: str, run_id: int, kind: str = DELIVERED_EVENT) -> Optional[int]:
     row = conn.execute(
-        "SELECT COALESCE(MAX(CAST(json_extract(payload, '$.through_comment_id') AS INTEGER)), 0) "
+        "SELECT MAX(CAST(json_extract(payload, '$.through_comment_id') AS INTEGER)) "
         "FROM task_events WHERE task_id = ? AND run_id = ? AND kind = ? AND json_valid(payload)",
-        (task_id, run_id, DELIVERED_EVENT),
+        (task_id, run_id, kind),
     ).fetchone()
-    return int(row[0] or 0)
+    return None if row[0] is None else int(row[0])
+
+
+def record_context(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], through_comment_id: int) -> None:
+    """Record the newest comment id run ``run_id``'s context holds; the first snapshot of a run wins.
+    Never raises: a failed write leaves the ``started_at`` fallback."""
+    if run_id is None:
+        return
+    try:
+        if _watermark(conn, task_id, run_id, CONTEXT_EVENT) is not None:
+            return
+        from hermes_cli.kanban_db import _append_event
+        from hermes_cli.kanban_db_connect import write_txn
+
+        with write_txn(conn, allow_nested=True):
+            _append_event(conn, task_id, CONTEXT_EVENT,
+                          {"through_comment_id": int(through_comment_id)}, run_id=run_id)
+    except Exception:  # noqa: BLE001 -- a card read must never fail on this
+        return
 
 
 def unread(conn: sqlite3.Connection, task_id: str, run_id: int) -> list[sqlite3.Row]:
-    """Operator comments run ``run_id`` has not been shown: posted after it started, past its watermark."""
+    """Operator comments run ``run_id`` has not been shown: past its context snapshot (else posted after
+    it started) and past its delivered watermark."""
     started = conn.execute(
         "SELECT started_at FROM task_runs WHERE id = ? AND task_id = ?", (run_id, task_id)
     ).fetchone()
     if started is None or started[0] is None:
         return []
+    snapshot = _watermark(conn, task_id, run_id, CONTEXT_EVENT)
+    after_id = max(snapshot or 0, _watermark(conn, task_id, run_id) or 0)
+    # With a snapshot the id boundary alone decides; created_at is whole seconds (t_b79643c0).
+    after_ts = -1 if snapshot is not None else int(started[0])
     prev = conn.row_factory
     conn.row_factory = sqlite3.Row
     try:
@@ -60,7 +86,7 @@ def unread(conn: sqlite3.Connection, task_id: str, run_id: int) -> list[sqlite3.
             "SELECT id, author, body, created_at FROM task_comments "
             "WHERE task_id = ? AND created_at > ? AND id > ? "
             "AND (run_id IS NULL OR run_id != ?) ORDER BY id",
-            (task_id, int(started[0]), _watermark(conn, task_id, run_id), run_id),
+            (task_id, after_ts, after_id, run_id),
         ).fetchall()
     finally:
         conn.row_factory = prev

@@ -132,7 +132,12 @@
      "Parity child",
      "child body text"
     ],
-    "no_writes": true
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "live_comments_context"
+     }
+    ]
    }
   },
   {

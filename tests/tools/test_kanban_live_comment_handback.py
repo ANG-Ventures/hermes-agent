@@ -116,6 +116,63 @@ def test_bot_and_own_comments_do_not_hold_the_handback(live_run):
     assert _status(tid) == "done"
 
 
+@pytest.fixture
+def same_second_run(live_run):
+    """The run's context snapshot (its first kanban_show) and the next operator comment share
+    started_at's integer second (t_b79643c0)."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid, run_id = live_run
+    _comment(tid, "default", "posted before the snapshot")
+    assert not json.loads(kt._handle_show({"task_id": tid})).get("error")
+    _comment(tid, "default", "posted after the snapshot")
+    conn = kbc.connect()
+    try:
+        with kb.write_txn(conn):
+            started = conn.execute("SELECT started_at FROM task_runs WHERE id = ?", (run_id,)).fetchone()[0]
+            conn.execute("UPDATE task_comments SET created_at = ? WHERE task_id = ? AND body LIKE 'posted %'",
+                         (started, tid))
+    finally:
+        conn.close()
+    return tid, run_id
+
+
+@pytest.mark.parametrize("verb", ["complete", "request_review"])
+def test_same_second_comment_after_the_snapshot_is_delivered_once(same_second_run, verb):
+    from tools import kanban_tools as kt
+
+    tid, _ = same_second_run
+    handle = kt._handle_complete if verb == "complete" else kt._handle_request_review
+    args = {"task_id": tid, "summary": "done", "metadata": _RECEIPT}
+    err = json.loads(handle(args)).get("error") or ""
+    assert "posted after the snapshot" in err
+    assert "posted before the snapshot" not in err and "context note posted before the run" not in err
+    assert _status(tid) == "running"
+    out = json.loads(handle(args))
+    assert not out.get("error"), out
+
+
+def test_a_second_show_keeps_the_first_snapshot(same_second_run):
+    from tools import kanban_tools as kt
+
+    tid, _ = same_second_run
+    json.loads(kt._handle_show({"task_id": tid}))
+    err = json.loads(kt._handle_complete({"task_id": tid, "summary": "x"}))["error"]
+    assert "posted after the snapshot" in err
+
+
+def test_same_second_bot_comment_after_the_snapshot_does_not_hold(live_run):
+    from tools import kanban_tools as kt
+
+    tid, _ = live_run
+    json.loads(kt._handle_show({"task_id": tid}))
+    _comment(tid, "boomerang-wake", "[boomerang-wake] surfaced: status line")
+    out = json.loads(kt._handle_complete({"task_id": tid, "summary": "done", "metadata": _RECEIPT}))
+    assert not out.get("error"), out
+
+
 def test_poster_receipt_names_the_live_run(live_run):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
