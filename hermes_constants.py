@@ -1294,16 +1294,7 @@ def resolve_reasoning_config(cfg: dict | None, model: str = "") -> dict | None:
         if isinstance(model_cfg, dict):
             model_cfg = model_cfg.get("default") or model_cfg.get("model") or ""
         model = model_cfg.strip() if isinstance(model_cfg, str) else ""
-    overrides = agent_cfg.get("reasoning_overrides") or {}
-    per_model = resolve_per_model_reasoning_effort(model, overrides)
-    if per_model is None and model and overrides:
-        try:  # A stored slot (``sonnet``) also matches overrides keyed by its current id (t_fabc3108).
-            from hermes_cli.model_registry import slot_resolve
-            slot_id = slot_resolve(model)[0]
-            if slot_id and slot_id != model:
-                per_model = resolve_per_model_reasoning_effort(slot_id, overrides)
-        except Exception:
-            pass
+    per_model = resolve_per_model_reasoning_effort(model, agent_cfg.get("reasoning_overrides") or {})
     if per_model is not None:
         return per_model
 

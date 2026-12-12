@@ -144,11 +144,6 @@ def selection_warnings(
     which kinds are returned; ``selection_context`` carries live-session facts for switch-aware guards.
     Guard exceptions are swallowed — never break model selection."""
     wanted = set(include_kinds) if include_kinds is not None else None
-    try:  # A slot (``spark``) is guarded as its current id (``...-contributor``), t_fabc3108.
-        from hermes_cli.model_registry import slot_resolve
-        model_name = slot_resolve(model_name)[0] or model_name
-    except Exception:
-        pass
     results: List[SelectionWarning] = []
     for guard in _GUARDS:
         try:

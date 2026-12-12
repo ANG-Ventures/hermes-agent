@@ -2202,20 +2202,6 @@ def canonicalise_switch_result(result: ModelSwitchResult, *, exact: bool = False
 
     stored, note = slot_canonicalise(result.new_model, result.target_provider, exact=exact)
     if note:
-        # A configured alias of the same name for ANOTHER model wins when the stored name is
-        # re-resolved (rehydrate runs resolve_alias first), so keep the literal (t_fabc3108).
-        # ``sol: cpa/sol`` (the alias names the slot itself) is the same model, so it does not block.
-        try:
-            _ensure_direct_aliases()
-            alias = DIRECT_ALIASES.get(str(stored).strip().lower())
-            alias_model = _clean(getattr(alias, "model", "")) if alias is not None else ""
-            from hermes_cli.model_registry import slot_resolve
-            shadowed = bool(alias_model) and alias_model not in (stored, result.new_model) \
-                and slot_resolve(alias_model)[0] != result.new_model
-        except Exception:
-            shadowed = False
-        if shadowed:
-            return
         result.new_model = stored
         result.warning_message = " | ".join(w for w in (result.warning_message, note) if w)
 
