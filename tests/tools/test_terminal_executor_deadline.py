@@ -79,3 +79,27 @@ def test_default_timeout_above_executor_deadline_is_clamped(monkeypatch, tmp_pat
         plan = _plan_execution("make build", task_id=None, timeout=None, background=False, _host_local=False)
     assert plan.effective_timeout == 3
     assert plan.promoted_from_foreground_timeout is None
+
+
+def test_clamp_uses_the_sequential_deadline_not_the_shorter_concurrent_one(monkeypatch, tmp_path):
+    """Prism a39e8770ae80: terminal always runs on the sequential executor, so a short
+    ``tools.concurrent_batch`` must not clamp it when ``tools.sequential_call`` allows the wait."""
+    from tools.terminal_tool import _plan_execution
+
+    monkeypatch.setattr("agent.deadline._timeouts_section",
+                        lambda: {"tools": {"concurrent_batch": 10, "sequential_call": 60}})
+    with patch("tools.terminal_tool._get_env_config", return_value=_env_config(str(tmp_path), timeout=30)):
+        plan = _plan_execution("sleep 8; echo done", task_id=None, timeout=None, background=False, _host_local=False)
+    assert plan.effective_timeout == 30
+
+
+def test_default_is_clamped_even_when_the_general_cap_is_already_below_the_deadline(monkeypatch, tmp_path):
+    """Prism b9838c3b2195: terminal.max_foreground_timeout under the executor-safe limit must not
+    skip the clamp of a configured terminal.timeout that outlives the executor deadline."""
+    from tools.terminal_tool import _plan_execution
+
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "8")
+    monkeypatch.setenv("TERMINAL_MAX_FOREGROUND_TIMEOUT", "2")
+    with patch("tools.terminal_tool._get_env_config", return_value=_env_config(str(tmp_path), timeout=900)):
+        plan = _plan_execution("make build", task_id=None, timeout=None, background=False, _host_local=False)
+    assert plan.effective_timeout == 3
