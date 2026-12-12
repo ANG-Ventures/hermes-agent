@@ -8,6 +8,7 @@ the adapter the wake hands it to. PR health is the one stub (no GitHub).
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -1543,6 +1544,7 @@ def test_routed_recipient_reads_both_producer_kinds():
 # --- t_b087ccd7: a foreign session's comment on a parked card -------------------
 
 FOREIGN = "20261115_203225_eaba8156"
+_real_time = time.time
 
 
 def _parked(tid, status="scheduled"):
@@ -1563,6 +1565,7 @@ def _comment(env, tid, body, *, session=FOREIGN, author="default"):
 def _comment_state(env):
     state = ow.WakeState(Path(get_hermes_home()) / "gateway" / "c.json")
     state.cursors = {"default": 0}
+    state.comment_floor = {"default": 0}
     return state
 
 
@@ -1615,3 +1618,71 @@ def test_foreign_comment_on_running_card_does_not_wake(env):
     tid = _card(env)
     _comment(env, tid, "fyi")
     assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 0
+
+
+def test_comment_on_ready_card_later_parked_does_not_wake(env):
+    """Prism 21635d93c512: the status the comment was WRITTEN under decides, not the status at scan time."""
+    tid = _card(env)
+    _comment(env, tid, "fyi, posted while the card was not parked")
+    _parked(tid)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 0
+    assert env["adapter"].handled == []
+
+
+def test_comment_on_parked_card_later_ready_is_decided_by_delivery_freshness(env):
+    """The snapshot (blocked) makes it eligible; the card going ready before the tick is the delivery-time
+    freshness check's call, as for every other trigger (ready is not final: it still wakes)."""
+    tid = _card(env)
+    _parked(tid, "blocked")
+    _comment(env, tid, "ruling posted while parked")
+    with kb.connect_closing() as conn:
+        row = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = 'commented' "
+                           "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+    assert json.loads(row[0])["status"] == "blocked"
+    _parked(tid, "ready")
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 1
+    assert "commented while the card is blocked" in _one_turn(env, env["adapter"].handled)
+
+
+def test_first_upgraded_tick_skips_comment_history_then_wakes_on_a_new_one(env):
+    """Prism eff0ec0a3b73: an old foreign comment past the saved lifecycle cursor is history, not news."""
+    tid = _card(env)
+    _parked(tid)
+    _comment(env, tid, "week-old ruling")
+    state = ow.WakeState(Path(get_hermes_home()) / "gateway" / "c.json")
+    state.cursors = {"default": 0}   # an upgraded gateway: lifecycle cursor saved, no comment floor yet
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=state)) == 0
+    assert state.cursors["default"] > 0 and state.comment_floor["default"] > 0
+    _comment(env, tid, "fresh ruling")
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0 + ow.COALESCE_SECONDS + 1, state=state)) == 1
+    assert '"fresh ruling"' in _one_turn(env, env["adapter"].handled)
+
+
+def test_owner_comment_cannot_reserve_the_debounce_window(env):
+    """Prism d393bbec54a2: an owner comment the scan could not attribute (the card's home is the session KEY)
+    is cut as the owner's before the debounce, so the foreign comment right after it still wakes."""
+    tid = _card(env, session=env["owner"].session_key)
+    _parked(tid)
+    _comment(env, tid, "owner note", session=env["owner"].session_id)
+    _comment(env, tid, "foreign ruling")
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 1
+    text = _one_turn(env, env["adapter"].handled)
+    assert '"foreign ruling"' in text and "owner note" not in text
+
+
+def test_excerpt_is_bound_to_the_comment_id(env):
+    """Prism 7f4eb61c7063: two comments by one author in one second, different sessions: quote the foreign one."""
+    tid = _card(env)
+    _parked(tid)
+    env["monkeypatch"].setattr(kb.time, "time", lambda: 1_797_000_000.0)
+    _comment(env, tid, "foreign ruling")
+    _comment(env, tid, "owner note", session=env["owner"].session_id)
+    env["monkeypatch"].setattr(kb.time, "time", _real_time)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 1
+    text = _one_turn(env, env["adapter"].handled)
+    assert '"foreign ruling"' in text and "owner note" not in text
+
+
+def test_legacy_comment_event_without_id_gets_no_excerpt(env):
+    with kb.connect_closing() as conn:
+        assert ow.comment_text(conn, "t_x", None) == ""

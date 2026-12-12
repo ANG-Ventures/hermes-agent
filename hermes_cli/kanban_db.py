@@ -9256,9 +9256,10 @@ def _add_comment_txn(
             # A grant's expiry is judged when the write lock is held, not when the caller asked
             # (Prism 4b338b50d765).
             now = int(time.time())
-        if not conn.execute(
-            "SELECT 1 FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone():
+        status_row = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if not status_row:
             raise ValueError(f"unknown task {task_id}")
         signer = author.strip()
         if grant_id is not None:
@@ -9301,6 +9302,10 @@ def _add_comment_txn(
             {
                 "author": author,
                 "len": len(body),
+                # t_b087ccd7: the card's status when the comment was written; owner-wake decides
+                # "comment on a parked card" from this, not from the status at scan time.
+                "status": status_row[0],
+                "comment_id": int(cur.lastrowid or 0),
                 # Non-secret fingerprint only, so the event log stays
                 # attributable even if a comment row is later pruned.
                 **({"session_ref": session_ref} if session_ref else {}),
