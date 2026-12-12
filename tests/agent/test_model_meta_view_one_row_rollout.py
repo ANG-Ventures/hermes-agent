@@ -289,3 +289,32 @@ def test_auto_provider_fast_honours_the_row(view):
 
     cap = resolve_fast_mode_capability_for_configured_route(model=ID, provider="auto", api_mode="chat_completions")
     assert cap.supported
+
+
+def test_copilot_efforts_are_narrowed_to_the_row(home):
+    # Copilot's own list may only be narrowed by a row ladder, never widened.
+    from hermes_cli.models import github_model_reasoning_efforts
+
+    before = github_model_reasoning_efforts("gpt-6-astra")
+    assert "high" in before
+    _write(home, "model-meta.json", {"models": {"gpt-6-astra": {"efforts": ["low", "minimal"]}}})
+    assert github_model_reasoning_efforts("gpt-6-astra") == [lvl for lvl in before if lvl == "low"]
+
+
+def test_copilot_responses_extra_is_held_to_the_row(home):
+    _write(home, "model-meta.json", {"models": {"gpt-6-astra": {"efforts": ["low"]}}})
+    assert _wire_reasoning("gpt-6-astra", "https://api.githubcopilot.com", {"effort": "high"},
+                           is_github_responses=True, github_reasoning_extra={"effort": "high"}) == "low"
+
+
+@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-5.5"])
+def test_copilot_without_a_row_ladder_is_unchanged(home, model):
+    from hermes_cli.models import github_model_reasoning_efforts
+
+    before = (github_model_reasoning_efforts(model), _wire_reasoning(
+        model, "https://api.githubcopilot.com", {"effort": "high"}, is_github_responses=True,
+        github_reasoning_extra={"effort": "high"}))
+    _write(home, "model-meta.json", {"models": {ID: ROW, OTHER: OTHER_ROW}})
+    assert (github_model_reasoning_efforts(model), _wire_reasoning(
+        model, "https://api.githubcopilot.com", {"effort": "high"}, is_github_responses=True,
+        github_reasoning_extra={"effort": "high"})) == before

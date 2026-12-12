@@ -3121,7 +3121,18 @@ def normalize_opencode_base_url(
 def github_model_reasoning_efforts(
     model_id: Optional[str], *, catalog: Optional[list[dict[str, Any]]] = None,
     api_key: Optional[str] = None) -> list[str]:
-    """Return supported reasoning-effort levels for a Copilot-visible model."""
+    """Return supported reasoning-effort levels for a Copilot-visible model; a view row's ``efforts``
+    may only narrow them."""
+    from agent.reasoning_effort import registry_effort_ladder
+
+    efforts = _github_model_reasoning_efforts(model_id, catalog=catalog, api_key=api_key)
+    row_ladder = registry_effort_ladder(model_id)
+    return efforts if row_ladder is None else [lvl for lvl in efforts if lvl in row_ladder]
+
+
+def _github_model_reasoning_efforts(
+    model_id: Optional[str], *, catalog: Optional[list[dict[str, Any]]] = None,
+    api_key: Optional[str] = None) -> list[str]:
     normalized = normalize_copilot_model_id(model_id, catalog=catalog, api_key=api_key)
     if not normalized:
         return []

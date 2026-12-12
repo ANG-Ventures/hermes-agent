@@ -435,6 +435,16 @@ def _limit_to_row_ladder(supported: tuple, model: Any) -> tuple:
     return tuple(level for level in supported if str(level).strip().lower() in row_ladder)
 
 
+def _github_extra_on_row_ladder(extra: Any, model: Any) -> Any:
+    """Copilot's verbatim reasoning payload, its ``effort`` held to the row ladder (clamped, never escalated
+    past the row); None when no row level fits. An id with no row ladder gets ``extra`` back unchanged."""
+    row_ladder = registry_effort_ladder(model)
+    if row_ladder is None or not isinstance(extra, dict) or extra.get("effort") is None:
+        return extra
+    effort = clamp_effort(str(extra["effort"]).strip().lower(), row_ladder)
+    return {**extra, "effort": effort} if effort in row_ladder else None
+
+
 def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url: Any) -> None:
     """Astra's official-API contract, applied AFTER ``request_overrides`` so an override can't put a
     rejected field back on the wire: ``reasoning.effort`` is ``low..max`` only (``none``/``minimal``
@@ -634,8 +644,9 @@ def _reasoning_fields(
             fields["reasoning"] = {"effort": effort}
     elif enabled:
         if is_github_responses:
-            if params.get("github_reasoning_extra") is not None:
-                fields["reasoning"] = params["github_reasoning_extra"]
+            extra = _github_extra_on_row_ladder(params.get("github_reasoning_extra"), model)
+            if extra is not None:
+                fields["reasoning"] = extra
         else:
             fields["reasoning"] = {"effort": effort, "summary": "auto"}
             fields["include"] = include
