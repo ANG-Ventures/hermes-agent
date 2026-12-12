@@ -135,3 +135,22 @@ def test_a_pair_token_latch_persisted_by_an_older_build_is_retired_on_the_next_r
 def test_a_fleet_wide_latch_is_not_retired(door_fleet):
     faults.latch("door publish: host table unavailable: boom")
     assert faults.latched() and "host table" in faults.latched()
+
+
+@pytest.mark.parametrize("tail", ["missing for a protected consumer", "empty", "malformed",
+                                  "unreadable: [Errno 13] Permission denied"])
+def test_a_path_specific_pair_token_latch_is_retired_too(door_fleet, tail):
+    """Prism 83af11610b2b: once a pair token was read, alloc_client reports its loss with the path
+    (``.../tokens/kanban@<host>: missing for a protected consumer``, or empty / malformed / unreadable). An older
+    build persisted that text as the fleet latch; it is that host's hold and is retired the same way."""
+    p = door_fleet.root / alloc_client.TOKENS_REL / f"kanban@{POOL}"
+    faults.latch(f"door publish refused: {p}: {tail}")
+    assert faults.latched() is None
+
+
+@pytest.mark.parametrize("reason", ["door publish refused: /r/var/alloc/tokens/kanban: missing for a protected consumer",
+                                    "door publish refused: /r/var/alloc/tokens/kanban: empty",
+                                    "door publish refused: fleet root not provisioned"])
+def test_an_owner_token_or_root_latch_is_not_retired(door_fleet, reason):
+    faults.latch(reason)
+    assert faults.latched() == reason
