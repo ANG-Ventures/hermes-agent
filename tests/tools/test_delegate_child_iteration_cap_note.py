@@ -35,6 +35,14 @@ def test_cap_note_says_the_cap_is_per_turn():
     assert "for this task" not in prompt
 
 
+def test_cap_note_limits_the_capped_marker_to_the_first_turn():
+    """Prism 3cc85b2a9d20: a schema-correction turn that hits the cap keeps the first turn's exit_reason,
+    so the note only promises the capped marker for the first turn."""
+    prompt = _build_child_system_prompt("g", max_iterations=7)
+    assert "When this happens on your first turn, your result returns to the parent marked as capped" in prompt
+    assert "a cap reached on a later correction turn is not marked" in prompt
+
+
 def test_fork_frame_states_the_cap_once():
     """Prism 06fe1e034f16: a fork inherits the parent's prompt, so its uncached frame carries the cap."""
     from types import SimpleNamespace

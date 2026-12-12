@@ -665,11 +665,14 @@ _CHECKPOINT_DEFAULTS = {
 
 
 def wait_max_timeout() -> int:
-    """Longest one ``process(action="wait")`` call blocks: TERMINAL_TIMEOUT (default 180 s). A larger
-    requested ``timeout`` is clamped to it."""
+    """Longest one ``process_manage(action="wait")`` call blocks: TERMINAL_TIMEOUT (default 180 s),
+    read through the session's terminal scope like the terminal tool's own timeout (Prism 1100dde88cc1).
+    A larger requested ``timeout`` is clamped to it."""
+    from tools.terminal_scope import TerminalPolicyUnavailable, terminal_env
+
     try:
-        return int(os.getenv("TERMINAL_TIMEOUT", "180"))
-    except (ValueError, TypeError):
+        return int(terminal_env("TERMINAL_TIMEOUT", "180"))
+    except (ValueError, TypeError, TerminalPolicyUnavailable):
         return 180
 
 

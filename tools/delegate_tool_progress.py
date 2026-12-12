@@ -154,11 +154,13 @@ _COMPLETION_INSTRUCTIONS = (
     "parent's context window."
 )
 # Per turn: a follow-up turn (e.g. an output-schema correction) starts a fresh IterationBudget
-# (agent/turn_context.py), so the number bounds one turn, not the whole task.
+# (agent/turn_context.py), so the number bounds one turn, not the whole task. Only the first turn's cap
+# reaches the parent's metadata: _apply_output_schema keeps the first turn's exit_reason (Prism 3cc85b2a9d20).
 _ITERATION_CAP_NOTE = (
     "You have up to {max_iterations} tool-calling iterations per turn. If a turn reaches that cap you will be "
-    "asked for a final response without further tool calls, and your result returns to the parent marked as capped "
-    "(exit_reason max_iterations, truncated), so the parent can continue from it: say what remains undone."
+    "asked for a final response without further tool calls: say what remains undone. When this happens on your "
+    "first turn, your result returns to the parent marked as capped (exit_reason max_iterations, truncated), so "
+    "the parent can continue from it; a cap reached on a later correction turn is not marked."
 )
 
 
