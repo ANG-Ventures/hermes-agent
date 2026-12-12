@@ -240,12 +240,12 @@ def test_row_bump_never_lowers_a_larger_catalog_window(home):
     assert _codex_ctx(ID, live=live) == 1_000_000
 
 
-def _wire_reasoning(model, base_url, reasoning_config, provider=None):
+def _wire_reasoning(model, base_url, reasoning_config, provider=None, **params):
     from agent.transports.codex import ResponsesApiTransport
 
     kw = ResponsesApiTransport().build_kwargs(
         model=model, messages=[{"role": "user", "content": "Hi"}], tools=[], base_url=base_url,
-        provider=provider, reasoning_config=reasoning_config)
+        provider=provider, reasoning_config=reasoning_config, **params)
     return (kw.get("reasoning") or {}).get("effort")
 
 
@@ -253,6 +253,13 @@ def test_relay_ladder_with_none_is_limited_to_the_row(home):
     _write(home, "model-meta.json", {"models": {ID: {"family": "astra", "efforts": ["none", "low"]}}})
     assert _wire_reasoning(ID, "https://relay.example/v1", {"effort": "high"}) == "low"
     assert _wire_reasoning(ID, "https://relay.example/v1", {"enabled": False}) == "none"
+
+
+def test_row_never_widens_the_native_codex_vocabulary(home):
+    # Native Codex rejects ``minimal`` for an Astra: a row listing it narrows nothing, ``minimal`` clamps to low.
+    _write(home, "model-meta.json", {"models": {"gpt-6.3-astra": {"efforts": ["minimal", "low"]}}})
+    assert codex_supported_efforts("gpt-6.3-astra") == ("low",)
+    assert _wire_reasoning("gpt-6.3-astra", CODEX_URL, {"effort": "minimal"}, is_codex_backend=True) == "low"
 
 
 def test_custom_relay_declaration_never_widens_the_row_ladder(view):

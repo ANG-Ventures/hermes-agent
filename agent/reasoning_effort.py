@@ -188,18 +188,17 @@ def registry_effort_default(model: Optional[str]) -> Optional[str]:
 
 
 def codex_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
-    """Supported effort set for an OpenAI/Codex Responses model (a view row's ``efforts`` first)."""
-    row_ladder = registry_effort_ladder(model)
-    if row_ladder is not None:
-        return row_ladder
+    """Supported effort set for an OpenAI/Codex Responses model. A view row's ``efforts`` may only
+    narrow the built-in vocabulary, never add a level the native wire rejects."""
     bare = (model or "").strip().lower().rsplit("/", 1)[-1]
     if is_astra_model(model) or bare.startswith(NO_DISABLE_TIER_PREFIXES):
-        return CODEX_ASTRA_EFFORTS
-    return (
-        CODEX_GPT56_EFFORTS
-        if "gpt-5.6" in bare or bare.startswith(GPT6_TIER_PREFIXES) or bare in DAYBREAK_MODEL_IDS
-        else CODEX_LEGACY_EFFORTS
-    )
+        native = CODEX_ASTRA_EFFORTS
+    elif "gpt-5.6" in bare or bare.startswith(GPT6_TIER_PREFIXES) or bare in DAYBREAK_MODEL_IDS:
+        native = CODEX_GPT56_EFFORTS
+    else:
+        native = CODEX_LEGACY_EFFORTS
+    row_ladder = registry_effort_ladder(model)
+    return native if row_ladder is None else tuple(level for level in native if level in row_ladder)
 
 
 def kimi_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
