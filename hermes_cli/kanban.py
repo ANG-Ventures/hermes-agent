@@ -983,10 +983,15 @@ def _cmd_create(args: argparse.Namespace) -> int:
                                            project_id=getattr(args, "project", None),
                                            workspace_of=getattr(args, "workspace_of", None),
                                            continues=getattr(args, "continues", None))
-        if (factory := kb.factory_first_refusal(args.title, _scratch[0] if _scratch else args.body,
-                                                creator_task_id)):
-            problems.append(f"body: {factory}")
         with kbc.connect_closing() as conn:
+            # An idempotency hit returns the existing card before the factory-first check runs (Prism 72276d12c496).
+            _ikey = getattr(args, "idempotency_key", None)
+            _replay = _ikey and conn.execute(
+                "SELECT 1 FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1", (_ikey,),
+            ).fetchone()
+            if not _replay and (factory := kb.factory_first_refusal(
+                    args.title, _scratch[0] if _scratch else args.body, creator_task_id)):
+                problems.append(f"body: {factory}")
             print(kvi.why_report(conn, "create", None, problems))
         return 0
     if not (args.title or "").strip():

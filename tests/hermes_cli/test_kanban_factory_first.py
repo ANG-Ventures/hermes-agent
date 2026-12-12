@@ -388,3 +388,18 @@ def test_why_sees_repo_line_the_scratch_rewrite_adds(cli_board, tmp_path, capsys
             kb.create_task(conn, title="relay gate flake", body=body, created_by="apollo",
                            workspace_kind="worktree", workspace_path=str(co))
         assert _count(conn) == 0
+
+
+def test_why_skips_factory_check_on_idempotent_replay(cli_board, capsys):
+    """Prism 72276d12c496: an idempotency hit returns the existing card before the factory-first check,
+    so --why predicts no factory refusal for it."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="relay gate flake", body="Ask: fix it.\nkind: review",
+                             created_by="apollo", idempotency_key="relay-flake")
+        assert kb.create_task(conn, title="relay gate flake", body=FOS, created_by="apollo",
+                              idempotency_key="relay-flake") == tid
+    assert _why(FOS, "--idempotency-key", "relay-flake") == 0
+    out = capsys.readouterr().out
+    assert "factory first" not in out
+    assert _why(FOS, "--idempotency-key", "other-key") == 0
+    assert "factory first" in capsys.readouterr().out
