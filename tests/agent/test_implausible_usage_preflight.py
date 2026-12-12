@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -137,8 +138,11 @@ def test_plausible_reading_restores_deferral(monkeypatch, tmp_path):
         agent.close()
 
 
-@pytest.mark.parametrize("subcalls", [1, 2], ids=["per-request", "summed"])
-def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, caplog, subcalls):
+@pytest.mark.parametrize(("subcalls", "rewrite"), [
+    (1, None), (2, None), (2, "request"), (2, "execution"), (2, "calibrated"), (2, "replacement"),
+], ids=["per-request", "summed", "request-rewrite", "execution-rewrite", "calibrated", "replacement"])
+def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, caplog, subcalls, rewrite):
+    from hermes_cli import plugins
     from plugins.context_engine.lcm.config import LCMConfig
     from plugins.context_engine.lcm.engine import LCMEngine
 
@@ -152,6 +156,11 @@ def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, caplog, subc
     statuses = []
     rounds = 0
     billed_prompt = 0
+    dispatched_rewrites = []
+    replacements = []
+    # The first committed compaction in this replay follows four successful calls.
+    # Stop on its reply in rewrite cases so the budget verdict can be checked directly.
+    tool_rounds = 4 if rewrite else 16
 
     def respond(request):
         nonlocal rounds, billed_prompt
@@ -164,8 +173,11 @@ def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, caplog, subc
         statuses.append(200)
         # The bridge executes the same prompt twice (e.g. a retry), then reports the sum.
         prompt = (len(request.content) * 2 // 7) * subcalls
+        body = json.loads(request.content)
+        if any(row.get("name") == "rewrite_probe" for row in body["messages"]):
+            dispatched_rewrites.append(prompt)
         billed_prompt += prompt
-        if rounds == 16:
+        if rounds == tool_rounds:
             message = {"role": "assistant", "content": "done"}
             finish_reason = "stop"
         else:
@@ -195,6 +207,34 @@ def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, caplog, subc
     agent.max_compression_attempts = 3
     agent.valid_tool_names = {"read_file"}
 
+    def grow_compacted_request(request):
+        if not engine._verify_compaction_cleared_threshold:
+            return request
+        # Use a known calibration history. With this padding the dispatched prompt
+        # is ~40K raw: above 35K at 1.0x, below it at 0.7x.
+        engine.reset_skew_calibration()
+        engine.seed_skew_calibration([0.7 if rewrite == "calibrated" else 1.0])
+        return {**request, "messages": [*request["messages"], {
+            "role": "user", "name": "rewrite_probe", "content": "extra " * 5300,
+        }]}
+
+    if rewrite == "replacement":
+        def replace_response(request, next_call, **_):
+            response = next_call(request)
+            if engine._verify_compaction_cleared_threshold:
+                replacements.append(response)
+                return response.model_copy()
+            return response
+
+        monkeypatch.setattr(plugins._delivery_manager(), "_middleware", {"llm_execution": [replace_response]})
+    elif rewrite:
+        middleware = (
+            {"llm_execution": [lambda request, next_call, **_: next_call(grow_compacted_request(request))]}
+            if rewrite == "execution" else
+            {"llm_request": [lambda request, **_: {"request": grow_compacted_request(request)}]}
+        )
+        monkeypatch.setattr(plugins._delivery_manager(), "_middleware", middleware)
+
     def make_client(**_kwargs):
         return OpenAI(api_key="test-key", base_url="https://provider.invalid/v1", max_retries=0,
                       http_client=httpx.Client(transport=httpx.MockTransport(respond)))
@@ -211,9 +251,19 @@ def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, caplog, subc
         assert result["completed"] and result["final_response"] == "done", (
             f"HTTP {statuses}; {result['final_response']}"
         )
-        assert statuses == [200] * 17
+        assert statuses == [200] * (tool_rounds + 1)
         assert agent.session_prompt_tokens == billed_prompt
-        local_rearm = "Compression budget rearmed after recovery: local estimate="
-        assert (local_rearm in caplog.text) == (subcalls == 2)
+        if rewrite and rewrite != "replacement":
+            assert len(dispatched_rewrites) == 1
+            assert 35_000 < dispatched_rewrites[0] // subcalls < window
+        rearm_lines = [line for line in caplog.messages if line.startswith(
+            "Compression budget rearmed after recovery: local estimate="
+        )]
+        assert len(replacements) == (1 if rewrite == "replacement" else 0)
+        assert bool(rearm_lines) == (subcalls == 2 and rewrite in (None, "calibrated"))
+        if rewrite == "calibrated":
+            assert len(rearm_lines) == 1
+            pressure = int(rearm_lines[0].split("=", 1)[1].split(" <", 1)[0].replace(",", ""))
+            assert 27_000 < pressure < 30_000  # ~40K dispatched, scaled by 0.7
     finally:
         agent.close()

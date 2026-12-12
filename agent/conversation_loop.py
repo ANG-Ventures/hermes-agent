@@ -1553,6 +1553,7 @@ class _LoopState:
     # mid-turn model switch cannot misprice the call; and the per-call request composition
     # (turn_request_assembly), attached to the per-call ``_turn_calls`` entry.
     _call_route: Any = None
+    _dispatched_pressure: int = 0
     _call_composition: Any = None
     thinking_spinner: Any = None
     api_start_time: Any = None

@@ -88,7 +88,7 @@ def record_response_usage(
     agent: Any, response: Any, *, messages: List[Dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
     turn_calls: Optional[List[Dict[str, Any]]] = None, call_route: Optional[Dict[str, str]] = None,
-    call_composition: Any = None, turn_id: Any = None,
+    call_composition: Any = None, turn_id: Any = None, dispatched_pressure: int = 0,
 ) -> ResponseUsageOutcome:
     """Fold ``response.usage`` into compressor, anchors, session counters, state.db
     and the API-call log line (see module docstring). No-usage responses only
@@ -209,8 +209,8 @@ def record_response_usage(
                 "context accounting (%s provider=%s model=%s)",
                 _implausible_context_reading, agent.provider, agent.model,
             )
-    # Capture the boundary latch before update_from_response() consumes it: only the real
-    # prompt count right after a compaction rearms the budget.
+    # Capture the boundary latch before update_from_response() consumes it: only the
+    # first response after a completed compaction can rearm the budget.
     _completed_compaction_pending = bool(
         getattr(compressor, "_verify_compaction_cleared_threshold", False)
     )
@@ -264,13 +264,9 @@ def record_response_usage(
     if _new_anchor is not None:
         set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)
     _compression_threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
-    # A successful request after a real rewrite confirms that the compacted prompt fit.
-    # If its reported count was rejected, use the assembled request's local estimate to
-    # decide whether pressure cleared. Never use the estimate to rearm a no-op.
-    _rearm_tokens = (
-        getattr(agent, "_request_pressure_rough", 0) or 0
-        if _implausible_context_reading else prompt_tokens
-    )
+    # A rejected count can only rearm from the calibrated estimate of the dispatch
+    # that produced this response. No estimate (e.g. cached reply) means no refund.
+    _rearm_tokens = dispatched_pressure if _implausible_context_reading else prompt_tokens
     if has_usage and _loop._should_rearm_compression_budget(
         compression_attempts, completed_compaction_pending=_completed_compaction_pending,
         prompt_tokens=_rearm_tokens, threshold_tokens=_compression_threshold,

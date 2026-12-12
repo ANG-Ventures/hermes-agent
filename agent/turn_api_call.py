@@ -44,6 +44,39 @@ class ApiCallVerdict:
     interrupted: Any
     # Fork (Blackbox): the route that served this call, captured at dispatch (t_0c5c3822).
     _call_route: Any = None
+    _dispatched_pressure: int = 0
+
+
+def _dispatched_prompt_pressure(agent: Any, request: dict) -> int:
+    """Local trigger pressure for the provider payload, not the pre-middleware transcript."""
+    from agent.context_engine import trigger_compare_tokens_for
+    from agent.model_metadata import estimate_request_tokens_rough
+
+    try:
+        # SDK extra_body overrides typed request fields on the wire.
+        extra = request.get("extra_body")
+        if isinstance(extra, dict):
+            request = {**request, **extra}
+        if agent.api_mode == "codex_responses":
+            messages = request.get("input")
+            system = request.get("instructions")
+        elif agent.api_mode in ("chat_completions", "anthropic_messages"):
+            messages = request.get("messages")
+            system = request.get("system")
+        else:
+            return 0  # no comparable estimate for this wire shape
+        if not isinstance(messages, list):
+            return 0
+        if isinstance(system, list):
+            messages = [{"role": "system", "content": system}, *messages]
+            system = None
+        rough = estimate_request_tokens_rough(
+            messages, system_prompt=system or "", tools=request.get("tools"),
+        )
+        return trigger_compare_tokens_for(agent.context_compressor, rough, messages)
+    except Exception:
+        logger.debug("Dispatched prompt estimate unavailable", exc_info=True)
+        return 0
 
 
 def _should_stream(agent: Any) -> bool:
@@ -86,13 +119,14 @@ def perform_api_call(
     # dispatch) leaves no model a sign grant could bind: never an earlier call's (Prism e306c1d110a0).
     agent._dispatched_model = None
     _dispatch_record: dict = {}
+    _dispatched_pressure = 0
     if isinstance(api_kwargs, dict) and isinstance(api_kwargs.get("model"), str) and api_kwargs["model"]:
         _call_route["model"] = api_kwargs["model"]
 
     def _verdict(action: str) -> ApiCallVerdict:
         return ApiCallVerdict(
             action=action, response=response, thinking_spinner=thinking_spinner,
-            interrupted=interrupted, _call_route=_call_route,
+            interrupted=interrupted, _call_route=_call_route, _dispatched_pressure=_dispatched_pressure,
         )
 
     def _stop_spinner():
@@ -100,6 +134,8 @@ def perform_api_call(
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
 
     _use_streaming = _should_stream(agent)
+    compressor = getattr(agent, "context_compressor", None)
+    verify_compaction = getattr(compressor, "_verify_compaction_cleared_threshold", False) is True
 
     def _perform_api_call(next_api_kwargs):
         # Execution middleware may replace the payload after the regular request preflight:
@@ -125,25 +161,45 @@ def perform_api_call(
 
             revoke_on_model_drift(agent, _call_route["model"])
         agent._inflight_request_route = _dispatch_route_snapshot(agent, _call_route)
+        dispatch_pressure = 0
         if _use_streaming:
+            # A managed Relay stream can rewrite the payload inside the transport.
+            # In that case the terminal middleware kwargs do not prove headroom.
+            if verify_compaction:
+                from agent.relay_runtime import get_runtime
+
+                runtime = get_runtime(create=False)
+                if runtime is None or not runtime.managed_execution_enabled():
+                    dispatch_pressure = _dispatched_prompt_pressure(agent, next_api_kwargs)
             served = agent._interruptible_streaming_api_call(
                 next_api_kwargs, on_first_delta=_stop_spinner
             )
         else:
-            served = _relay_execute(next_api_kwargs)
+            dispatched_response = None
+
+            def _dispatch(request):
+                nonlocal dispatch_pressure, dispatched_response
+                pressure = _dispatched_prompt_pressure(agent, request)
+                dispatched_response = agent._interruptible_api_call(request)
+                dispatch_pressure = pressure
+                return dispatched_response
+
+            served = _relay_execute(next_api_kwargs, _dispatch if verify_compaction else agent._interruptible_api_call)
+            if served is not dispatched_response:
+                dispatch_pressure = 0
         # The model this call was actually served on (middleware may differ from agent.model): a
         # delegation this response produces mints its sign grant against it (Prism c37b9eed0ae3).
         # Recorded with the response it produced; published only if the middleware returns that same
         # object (Prism e306c1d110a0, 30358ce63550).
-        _dispatch_record["response"], _dispatch_record["model"] = served, _call_route["model"]
+        _dispatch_record.update(response=served, model=_call_route["model"], pressure=dispatch_pressure)
         return served
 
-    def _relay_execute(next_api_kwargs):
+    def _relay_execute(next_api_kwargs, dispatch):
         from agent import relay_llm
 
         return relay_llm.execute(
             next_api_kwargs,
-            agent._interruptible_api_call,
+            dispatch,
             session_id=str(agent.session_id or ""),
             name=str(agent.provider or "provider"),
             model_name=str(agent.model or ""),
@@ -206,6 +262,7 @@ def perform_api_call(
     # known model, so it stays None and a mint from it is refused (Prism 30358ce63550).
     if _dispatch_record and response is _dispatch_record["response"]:
         agent._dispatched_model = _dispatch_record["model"]
+        _dispatched_pressure = _dispatch_record["pressure"]
     # The model answered a request carrying every steer injected so far: only now are they delivered
     # (fork #1585/#1595, I1). An interrupt that ends the turn before this point leaves them missed.
     from agent.agent_runtime_helpers import note_steer_consumed
