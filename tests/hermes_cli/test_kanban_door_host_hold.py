@@ -27,6 +27,10 @@ def _drop_pair(fleet, host):
     (fleet.root / alloc_client.TOKENS_REL / f"kanban@{host}").unlink()
 
 
+# A measured capacity fact: only then does the publisher send publish_demand (Prism f229a77ce7cb).
+_MEASURED = {POOL: priority.door_verdict(True, "cpu", {}, 16)}
+
+
 def _status(tid):
     with kbc.connect_closing() as conn:
         return kb.get_task(conn, tid)
@@ -96,7 +100,7 @@ def test_a_refusal_with_the_pair_token_present_still_latches(door_fleet, monkeyp
     monkeypatch.setattr(alloc_client, "publish_demand", refuse)
     tid = _card()
     with kbc.connect_closing() as conn:
-        priority.publish_waiting(conn, {POOL: [{"id": tid, "asap": False}]})
+        priority.publish_waiting(conn, {POOL: [{"id": tid, "asap": False}]}, verdicts=_MEASURED)
     assert faults.latched() and "door publish refused" in faults.latched()
 
 
@@ -295,7 +299,7 @@ def test_a_locally_refused_publish_does_not_clear_transport_state(door_fleet, mo
     _drop_pair(door_fleet, POOL)
     tid = _card()
     with kbc.connect_closing() as conn:
-        errors = priority.publish_waiting(conn, {POOL: [{"id": tid, "asap": False}]})
+        errors = priority.publish_waiting(conn, {POOL: [{"id": tid, "asap": False}]}, verdicts=_MEASURED)
     assert (POOL, None) in errors, errors
     assert len(door_fleet.allocd.calls) == calls, "no request reached allocd"
     assert faults.latched() is None
@@ -329,3 +333,7 @@ def test_a_waiting_fallback_card_keeps_its_unit_and_arrival_on_the_healthy_host(
     pub = [b for p, b in door_fleet.allocd.calls if p == "/demand/publish"]
     assert not any(b.get("host") == POOL for b in pub), "no door call aimed at the held host"
     assert not any(b.get("op") == "withdraw" and b.get("host") == POOL2 for b in pub), pub
+    # Prism f229a77ce7cb: no signal = no measured verdict, so the door keeps its conservative cpu fallback, the one
+    # admission.plan orders behind; an "unknown" verdict let every later workload pass the card.
+    verdict = door_fleet.allocd.store()["by_host"][POOL2]["verdict"]
+    assert verdict["binding"] == "cpu" and verdict["admittable"] is False, verdict

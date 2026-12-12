@@ -336,14 +336,17 @@ def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
 def _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows) -> bool:
     """Publish one host's capacity fact and units. True when allocd answered at least one call."""
     answered = False
-    # The capacity fact only (last writer wins); units are managed per id below.
-    try:
-        client.publish_demand("kanban", hid, [], (verdicts or {}).get(host, {
-            "admittable": False, "binding": "unknown", "deficit_cpu": 0.0}))
-        answered = True
-    except (client.Refused, client.Unreachable) as exc:
-        errors[(hid, None)] = str(exc)
-        _classify(client, faults, exc, errors, hid)
+    # The capacity fact only (last writer wins); units are managed per id below. No measured verdict (no signal, no
+    # table): publish none, so store_door keeps its conservative binding="cpu" fallback and the waiting unit holds
+    # its FCFS place; an "unknown" verdict made admission.plan skip it (Prism f229a77ce7cb).
+    verdict = (verdicts or {}).get(host)
+    if verdict is not None:
+        try:
+            client.publish_demand("kanban", hid, [], verdict)
+            answered = True
+        except (client.Refused, client.Unreachable) as exc:
+            errors[(hid, None)] = str(exc)
+            _classify(client, faults, exc, errors, hid)
     for card, uid in rows:
         try:
             receipt = door.enqueue_here(client, conn, hid, uid)
