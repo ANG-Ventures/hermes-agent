@@ -6675,6 +6675,45 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             anchor_ms = 0
         return _Snowflake(anchor_ms << 22)
 
+    def _restart_backfill_quiet_channel_ids(
+        self, anchor: "_Snowflake", *, exclude: set, now: float
+    ) -> List[str]:
+        """Known channels/threads outside the lookback that received a message
+        after ``anchor``, newest first.
+
+        Bounded by construction: candidates come only from the persisted
+        active-channel map (capped), the new-message test reads the client
+        cache's ``last_message_id`` (filled by the fresh gateway connect), so a
+        channel costs a history scan only when it actually has something newer
+        than the anchor. Uncached channels (DMs after a restart, archived
+        threads) are skipped rather than REST-fetched. The allow/ignore channel
+        gates run BEFORE any history read so an unserved channel is never read.
+        """
+        client = self._client
+        if client is None:
+            return []
+        allowed = self._get_allowed_channels()
+        ignored = self._get_ignored_channels()
+        hits: List[tuple] = []
+        for cid in self._restart_recovery.recent_channels(math.inf, now=now):
+            if cid in exclude:
+                continue
+            try:
+                channel = client.get_channel(int(cid))
+                last_id = int(getattr(channel, "last_message_id", None) or 0)
+            except (TypeError, ValueError):
+                continue
+            if channel is None or last_id <= anchor.id:
+                continue
+            keys = self._discord_channel_keys_from_channel(channel)
+            if allowed and "*" not in allowed and not (keys & allowed):
+                continue
+            if "*" in ignored or (keys & ignored):
+                continue
+            hits.append((last_id, cid))
+        hits.sort(reverse=True)
+        return [cid for _, cid in hits]
+
     def _resolve_session_id_for_message(self, msg: Any) -> Optional[str]:
         """Resolve a fetched history message to its current session_id (D-7).
 
@@ -6758,12 +6797,17 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             per_channel_limit = self._discord_restart_backfill_limit()
             max_channels = self._discord_restart_backfill_max_channels()
 
+            anchor = self._restart_backfill_anchor_snowflake(now, lookback_s)
             channel_ids = self._restart_recovery.recent_channels(lookback_s, now=now)
+            # Channels quiet for longer than the lookback can still have a message
+            # sent DURING the restart. Add the known ones the client cache says
+            # hold a message newer than the anchor (cache-only, no REST, no scan).
+            channel_ids = channel_ids + self._restart_backfill_quiet_channel_ids(
+                anchor, exclude=set(channel_ids), now=now
+            )
             if not channel_ids:
                 return  # first boot / no recent activity (D-9)
             channel_ids = channel_ids[:max_channels]
-
-            anchor = self._restart_backfill_anchor_snowflake(now, lookback_s)
 
             reinject_attempts = 0
             skipped_in_transcript = 0
