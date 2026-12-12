@@ -6291,7 +6291,7 @@ def _signature_history(conn: sqlite3.Connection, signature: str, limit: int) -> 
 
 
 def resolve_signature(conn: sqlite3.Connection, signature: Optional[str], created_by: Optional[str], *,
-                      now: Optional[int] = None, reuse: bool = True) -> Optional[str]:
+                      now: Optional[int] = None, reuse: bool = True, record: bool = True) -> Optional[str]:
     """The card that already owns ``signature`` (open, or closed within the quiet window), else None.
 
     Raises :class:`MintBreakerError` when the last :func:`signature_flap_n` cards for it all closed with no code
@@ -6299,6 +6299,7 @@ def resolve_signature(conn: sqlite3.Connection, signature: Optional[str], create
     ``reuse=False`` (``kanban create --no-signature-reuse``): the caller has proven it needs a FRESH card (a possible
     regression after the signature's card closed), so the open/quiet-window reuse is skipped while the breaker still
     applies and the new card still stores the signature, keeping it in the breaker's history.
+    ``record=False`` (``kanban create --why``): same answer, no ``signature_remint`` event written.
     """
     sig = (signature or "").strip()
     if not sig or not signature_dedup_on() or not mint_cap_applies(created_by):
@@ -6310,11 +6311,14 @@ def resolve_signature(conn: sqlite3.Connection, signature: Optional[str], create
         return None
     newest = hist[0]
     if reuse and newest["closed_at"] is None:
-        _append_event(conn, newest["id"], "signature_remint", {"signature": sig, "created_by": created_by, "at": now})
+        if record:
+            _append_event(conn, newest["id"], "signature_remint",
+                          {"signature": sig, "created_by": created_by, "at": now})
         return newest["id"]
     if reuse and newest["closed_at"] is not None and now - newest["closed_at"] < signature_quiet_s():
-        _append_event(conn, newest["id"], "signature_remint",
-                      {"signature": sig, "created_by": created_by, "at": now, "quiet_window": True})
+        if record:
+            _append_event(conn, newest["id"], "signature_remint",
+                          {"signature": sig, "created_by": created_by, "at": now, "quiet_window": True})
         return newest["id"]
     if mint_breaker_on() and len(hist) >= n and all(h["no_code"] for h in hist[:n]):
         ids = [h["id"] for h in hist[:n]]

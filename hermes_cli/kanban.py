@@ -989,6 +989,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
             _replay = _ikey and conn.execute(
                 "SELECT 1 FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1", (_ikey,),
             ).fetchone()
+            # A signature hit also returns the existing card first (Prism 72276d12c496); read-only lookup.
+            if not _replay and getattr(args, "signature", None):
+                try:
+                    _replay = kb.resolve_signature(conn, args.signature, args.created_by or _profile_author(),
+                                                   reuse=getattr(args, "signature_reuse", True), record=False)
+                except kb.MintBreakerError:
+                    _replay = None
             if not _replay and (factory := kb.factory_first_refusal(
                     args.title, _scratch[0] if _scratch else args.body, creator_task_id)):
                 problems.append(f"body: {factory}")

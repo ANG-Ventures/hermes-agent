@@ -403,3 +403,21 @@ def test_why_skips_factory_check_on_idempotent_replay(cli_board, capsys):
     assert "factory first" not in out
     assert _why(FOS, "--idempotency-key", "other-key") == 0
     assert "factory first" in capsys.readouterr().out
+
+
+def test_why_skips_factory_check_on_signature_replay(cli_board, capsys):
+    """Prism 72276d12c496: a signature hit also returns the existing card before the factory-first check;
+    --why predicts no refusal for it, writes no signature_remint event, and honors --no-signature-reuse."""
+    flags = ("--created-by", "noise-census", "--signature", "relay-flake")
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="relay gate flake", body="Ask: fix it.\nkind: review",
+                             created_by="noise-census", signature="relay-flake")
+        assert kb.create_task(conn, title="relay gate flake", body=FOS, created_by="noise-census",
+                              signature="relay-flake") == tid
+        before = conn.execute("SELECT count(*) FROM task_events WHERE kind='signature_remint'").fetchone()[0]
+    assert _why(FOS, *flags) == 0
+    assert "factory first" not in capsys.readouterr().out
+    with kb.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM task_events WHERE kind='signature_remint'").fetchone()[0] == before
+    assert _why(FOS, *flags, "--no-signature-reuse") == 0
+    assert "factory first" in capsys.readouterr().out
