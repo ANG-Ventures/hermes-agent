@@ -3302,7 +3302,10 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             # A `flagship override:` body is the authorization record itself;
             # only flagship authority writes one (Prism 7a9e431141ad).
             return _err(f"kanban: comment not posted: {exc}", 2)
-    print(f"Comment added to {args.task_id}")
+        from hermes_cli.kanban_live_comments import poster_receipt
+
+        receipt = poster_receipt(conn, args.task_id, author)
+    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else ""))
     return 0
 
 
