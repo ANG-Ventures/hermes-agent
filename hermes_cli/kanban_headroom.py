@@ -563,6 +563,25 @@ def _door_host_hold(plan, hid: str) -> Optional[str]:
     return memo[hid]
 
 
+def door_held(plan, n: str) -> Optional[str]:
+    """The door hold for pool host ``n`` on ANY placement path (t_c2702888, Prism 35486eaf83ed): legacy admission
+    and the no-signal pickers never reach _class_verdict, so take() asks this before it selects a host. The host id
+    comes from the plan's table, else the door's own table, else ``n``. Memoised per plan; never raises."""
+    memo = getattr(plan, "__dict__", {}).setdefault("_door_held_names", {})
+    if n not in memo:
+        try:
+            from hermes_cli import kanban_priority_door as door
+            if not door.enabled():               # spawn-only never reads pair tokens
+                memo[n] = None
+                return None
+            table = getattr(getattr(plan, "signal", None), "placement_table", None)
+            hid = (table.resolve(n) if table is not None else None) or door.canonical_host(n)
+        except Exception:
+            hid = n
+        memo[n] = _door_host_hold(plan, hid)
+    return memo[n]
+
+
 def _class_verdict(plan, n: str, job: Optional[placement.Job], *, now: float, leases=None,
                    admitted: Optional[float] = None) -> Tuple[bool, str]:
     """``placement.may_start(host, "kanban")`` over the plan's probe sample. ``leases`` / ``admitted`` default to the

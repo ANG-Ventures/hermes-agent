@@ -321,29 +321,38 @@ def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
         door.save_published(conn, current, pending_withdrawals=pending)
     for host, hid, rows in plan:
         try:
-            _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows)
+            answered |= _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows)
         except _HostHeld:
             continue                                 # that host's own credential: the others still publish
-    if plan or answered:
-        faults.note_success("publish")               # only a real answer proves publish health
+    if answered:
+        # only a real allocd answer proves publish health: a refusal raised locally (a held host, a token gone
+        # between the check and the call) is no answer and must not clear transport state (Prism 964b534f2a16)
+        faults.note_success("publish")
     return errors
 
 
-def _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows):
+def _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows) -> bool:
+    """Publish one host's capacity fact and units. True when allocd answered at least one call."""
+    answered = False
     # The capacity fact only (last writer wins); units are managed per id below.
     try:
         client.publish_demand("kanban", hid, [], (verdicts or {}).get(host, {
             "admittable": False, "binding": "unknown", "deficit_cpu": 0.0}))
+        answered = True
     except (client.Refused, client.Unreachable) as exc:
         errors[(hid, None)] = str(exc)
         _classify(client, faults, exc, errors, hid)
     for card, uid in rows:
         try:
             receipt = door.enqueue_here(client, conn, hid, uid)
+            answered = True
             door.sync_asap(client, conn, hid, uid, card["id"], receipt)
+        except door.UnitHeld as exc:
+            errors[(hid, uid)] = str(exc)            # that unit only (t_c2702888): no latch, the others publish
         except (client.Refused, client.Unreachable) as exc:
             errors[(hid, uid)] = str(exc)
             _classify(client, faults, exc, errors, hid)
+    return answered
 
 
 def verdicts_for_plan(plan):

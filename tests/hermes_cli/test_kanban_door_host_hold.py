@@ -154,3 +154,157 @@ def test_a_path_specific_pair_token_latch_is_retired_too(door_fleet, tail):
 def test_an_owner_token_or_root_latch_is_not_retired(door_fleet, reason):
     faults.latch(reason)
     assert faults.latched() == reason
+
+
+# -- t_c2702888 (Prism 35486eaf83ed): the hold applies before host selection on EVERY placement path ---------------
+
+POOL2 = "ace-media"
+
+
+def _two_pool_hosts(fleet):
+    """Add a second pool host to the door fleet's table, with its pair token."""
+    import json
+    p = fleet.root / "config" / "fleet-hosts.json"
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    doc["hosts"][POOL2] = {**doc["hosts"][POOL], "aliases": []}
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    (fleet.root / alloc_client.TOKENS_REL / f"kanban@{POOL2}").write_text("pair-token\n", encoding="utf-8")
+
+
+def _plan2(signal=None):
+    """Legacy plan: two pool hosts ordered [ace-ai, ace-media], both free, both serving the assignee."""
+    from hermes_cli import kanban_worker_pool as kwp
+    hosts = [kwp.PoolHost(name=n, ssh_host=n, ssh_user=kwp.SSH_USER, slots=4, capacity_pct=0.8,
+                          absence="required", profiles=("default",), state="active", enabled=True, priority=0)
+             for n in (POOL, POOL2)]
+    cfg = kwp.PoolConfig(hosts=(POOL, POOL2), profiles=("default",), pool_hosts=tuple(hosts))
+    p = kwp.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg)
+    p.band, p.spill_reason, p.default_remote = "admitting", None, True
+    return p
+
+
+def test_legacy_placement_skips_the_held_host_and_the_card_starts_on_the_next(door_fleet):
+    """Prism 35486eaf83ed. Legacy mode (no placement table, no unified admission): the first pool host has no pair
+    token. RED before t_c2702888: the picker chose ace-ai every tick, start() returned the claim, nothing started."""
+    _two_pool_hosts(door_fleet)
+    _drop_pair(door_fleet, POOL)
+    tid, spawned = _card(), []
+    for _ in range(2):
+        _tick(spawned, _plan2(), local_full=True)
+        if spawned:
+            break
+    assert spawned == [(tid, POOL2)], spawned
+    assert faults.latched() is None
+
+
+def test_every_take_path_skips_the_held_host(door_fleet):
+    """The pool's own take(): the no-signal picker, the signal-without-table picker and a pin all refuse the held
+    host before selection; the healthy host is chosen instead."""
+    from hermes_cli import kanban_worker_pool as kwp
+    _two_pool_hosts(door_fleet)
+    _drop_pair(door_fleet, POOL)
+    p = _plan2()
+    assert p.take("default").name == POOL2                  # signal None: first-fit loop
+    p = _plan2()
+    p.signal = kwp.TargetSignal(policy=None, ledger_dir=door_fleet.root / "var" / "placement")
+    for n in (POOL, POOL2):
+        p.detail.setdefault(n, {})["band"] = kwp.BAND_OK   # both cool: ace-ai would win on order alone
+    assert p.take("default").name == POOL2                  # signal, no table: the band picker
+    p = _plan2()
+    assert p.take("default", pin=POOL) is None
+    assert POOL in str(p.refusal) and "kanban@" in str(p.refusal), p.refusal
+    assert p.take("default", pin=POOL2).name == POOL2
+
+
+def test_spawn_only_never_reads_pair_tokens_for_placement(door_fleet):
+    """The hold is the door's: with the door off (spawn-only) a tokenless host is placeable as before."""
+    door_fleet.registry("spawn-only")
+    _two_pool_hosts(door_fleet)
+    _drop_pair(door_fleet, POOL)
+    assert _plan2().take("default").name == POOL
+
+
+# -- t_c2702888 (Prism 8d81179389d7): a card moving off a host whose token went missing holds that unit only -------
+
+def test_a_card_moved_off_a_tokenless_host_holds_only_its_unit_never_the_fleet(door_fleet):
+    """The card's unit waits on ace-ai; ace-ai's pair token then goes missing and the card moves to the Studio. The
+    withdrawal on ace-ai cannot be sent, so allocd answers the Studio enqueue 409 invalid (one live id on two hosts).
+    RED before t_c2702888: that answer latched the whole door. Now only that unit is held (publish error, start
+    returns the claim without penalty), another card still publishes and starts, and minting the token completes
+    the move."""
+    moved, other = _card(), _card("Local card: placeable on the Studio.")
+    with kbc.connect_closing() as conn:
+        assert priority.publish_waiting(conn, {POOL: [{"id": moved, "asap": False}]}) == {}
+    uid = _uid_now(moved)
+    assert uid in door_fleet.allocd.waiting(POOL)
+    _drop_pair(door_fleet, POOL)
+    with kbc.connect_closing() as conn:
+        errors = priority.publish_waiting(conn, {"mac-studio": [{"id": moved, "asap": False},
+                                                                {"id": other, "asap": False}]})
+    assert faults.latched() is None, faults.latched()
+    assert ("mac-studio", uid) in errors and POOL in errors[("mac-studio", uid)], errors
+    with kbc.connect_closing() as conn:
+        assert door.unit_id(conn, other) in door_fleet.allocd.waiting("mac-studio")
+    spawned = []
+    _tick(spawned, _plan(remote=False))
+    assert faults.latched() is None, faults.latched()
+    assert (other, "local") in spawned and (moved, "local") not in spawned, spawned
+    task = _status(moved)
+    assert task.status == "ready" and task.block_kind is None
+    (door_fleet.root / alloc_client.TOKENS_REL / f"kanban@{POOL}").write_text("pair-token\n", encoding="utf-8")
+    _tick(spawned, _plan(remote=False))
+    assert (moved, "local") in spawned, spawned
+    assert uid not in door_fleet.allocd.waiting(POOL)
+
+
+def _uid_now(tid):
+    with kbc.connect_closing() as conn:
+        return door.unit_id(conn, tid)
+
+
+# -- t_c2702888 (Prism 964b534f2a16): only a real allocd answer clears transport state ---------------------------
+
+def _expired_publish_backoff():
+    """A publish transport fault whose backoff has run out: the next tick publishes again."""
+    faults.note_transport("allocd timed out", "publish")
+    with faults._state() as doc:
+        doc["transport"]["publish"]["next_at"] = 0.0
+    assert faults.hold_reason() is None
+
+
+def _transport_verbs():
+    with faults._state() as doc:
+        return set((doc.get("transport") or {}).keys())
+
+
+def test_a_locally_refused_publish_does_not_clear_transport_state(door_fleet, monkeypatch):
+    """The pair token goes missing between the host-hold check and the call: alloc_client refuses before any request
+    reaches allocd. RED before t_c2702888: the non-empty plan counted as a success and cleared the publish backoff."""
+    _expired_publish_backoff()
+    assert "publish" in _transport_verbs()
+    real = faults.host_hold
+    seen = []
+
+    def racing_hold(hid):
+        seen.append(hid)
+        if len(seen) == 1:
+            return None                              # the pre-check sees a token; it is gone by the call
+        return real(hid)
+    monkeypatch.setattr(faults, "host_hold", racing_hold)
+    calls = len(door_fleet.allocd.calls)
+    _drop_pair(door_fleet, POOL)
+    tid = _card()
+    with kbc.connect_closing() as conn:
+        errors = priority.publish_waiting(conn, {POOL: [{"id": tid, "asap": False}]})
+    assert (POOL, None) in errors, errors
+    assert len(door_fleet.allocd.calls) == calls, "no request reached allocd"
+    assert faults.latched() is None
+    assert "publish" in _transport_verbs(), "a local refusal is no answer: the publish backoff stays"
+
+
+def test_a_real_publish_answer_clears_transport_state(door_fleet):
+    _expired_publish_backoff()
+    tid = _card()
+    with kbc.connect_closing() as conn:
+        assert priority.publish_waiting(conn, {POOL: [{"id": tid, "asap": False}]}) == {}
+    assert "publish" not in _transport_verbs()

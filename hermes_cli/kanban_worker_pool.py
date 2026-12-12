@@ -2492,6 +2492,10 @@ class SpilloverPlan:
                     else "pin_unknown_host")
         if host_fault(pin) is not None:
             return "pin_host_unreachable"   # a spawn's ssh failed at the transport (t_62763de9)
+        from hermes_cli import kanban_headroom as _kh
+        held = _kh.door_held(self, pin)
+        if held:
+            return f"pin_host_door_held ({pin}: {held})"   # t_c2702888: start() would refund it every tick
         if skip_admission:
             # kanban admit (t_32e8796a): no slot / band / pressure verdict; the
             # host's fleet-roles state still binds.
@@ -2614,6 +2618,16 @@ class SpilloverPlan:
             if not allowed:
                 self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
                     f"{n}: spawn unreachable, backoff: {w}" for n, w in sorted(faulted.items())) + ")"
+                return None
+        # t_c2702888: a host the kanban door holds (its kanban@<host> pair token is bad) is skipped BEFORE selection
+        # on every path (legacy, no-signal, unified), so the next host takes the card instead of a refund loop.
+        from hermes_cli import kanban_headroom as _kh
+        door_held = {n: w for n in allowed if n in self.hosts for w in [_kh.door_held(self, n)] if w}
+        if door_held:
+            allowed = allowed - set(door_held)
+            if not allowed:
+                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
+                    f"{n}: {w}" for n, w in sorted(door_held.items())) + ")"
                 return None
         unhostable = {n: w for n in allowed if n in self.hosts
                       for w in [self.board_refusal(n, board)] if w is not None}
