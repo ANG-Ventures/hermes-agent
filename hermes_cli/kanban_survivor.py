@@ -604,10 +604,9 @@ def _git_marker(entry):
     try:
         if entry.is_dir(follow_symlinks=False):
             return True
-        with open(entry.path, "rb") as fh:
-            return fh.read(7) == b"gitdir:"
     except OSError:
         return True
+    return _gitfile_or_unreadable(entry.path)
 
 
 def _walk(workspace, prune=None):
