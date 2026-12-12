@@ -2767,6 +2767,10 @@ DEFAULT_CONFIG = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
+        # Per-board storage backend, ``boards.<slug>: hermes``. Read ONLY from the board owner's
+        # file (kanban_home()/config.yaml) by hermes_cli/kanban_backend_setting.py; a profile's
+        # own entry, a default-wide entry or an unbuilt value resolves to hermes (SQLite).
+        "backend": {"boards": {}},
     },
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
