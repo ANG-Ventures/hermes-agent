@@ -2413,7 +2413,8 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         bumped = _verified_codex_ctx_for_slug(model_bare)
         stale = _CODEX_OAUTH_STALE_ADVERTISED_EXACT.get(lookup_bare.lower(), _CODEX_OAUTH_STALE_ADVERTISED_CTX)
         row_advertised = row_window.get("advertised")  # the view row's advertised window is stale the same way
-        if bumped is not None and ctx in (_CODEX_OAUTH_STALE_ADVERTISED_CTX, stale, row_advertised):
+        # Only a raise: a catalogue that already grants more than the verification keeps its window.
+        if bumped is not None and bumped > ctx and ctx in (_CODEX_OAUTH_STALE_ADVERTISED_CTX, stale, row_advertised):
             bumped = min(bumped, catalog_max) if catalog_max else bumped
             logger.debug("Codex OAuth context for %s: advertised %d raised to live-verified %d", model_bare, ctx, bumped)
             return bumped, source
@@ -2436,7 +2437,14 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
     if "advertised" in row_window:
         return _apply_verified_bump(row_window["advertised"], "fallback")
     hit = _longest_key_match(_CODEX_OAUTH_CONTEXT_FALLBACK, lookup_bare.lower())
-    return _apply_verified_bump(hit[1], "fallback") if hit else (None, "")
+    if hit:
+        return _apply_verified_bump(hit[1], "fallback")
+    # A row with only ``verified``: the last Codex fallback when the policy or a ``-900k`` alias selects it.
+    if "verified" in row_window:
+        verified = _verified_codex_ctx_for_slug(model_bare)
+        if verified is not None:
+            return verified, "fallback"
+    return None, ""
 
 
 def _resolve_codex_oauth_context_length(

@@ -1600,6 +1600,9 @@ def _native_fast_route(model_id: Optional[str]) -> Optional[tuple[str, str]]:
     for family, provider, api_mode in _NATIVE_FAST_ROUTES:
         if base in FAST_MODE_CAPABILITY_CATALOG[family]["models"]:
             return provider, api_mode
+    # An OpenAI id whose view row lists the Priority tier is documented on the same native route.
+    if _is_openai_fast_model(model_id) and _fast_tier_listed(model_id, False):
+        return "openai-api", "codex_responses"
     return None
 
 
@@ -1687,7 +1690,8 @@ def model_supports_fast_mode(model_id: Optional[str]) -> bool:
 
     tiers = _view_speed_tiers(model_id)
     if tiers is not None:
-        return bool(tiers & (_VIEW_FAST_TIERS | {"ultrafast"}))
+        # A row enables Priority/Fast only; Ultrafast stays with the built-in tables, which carry its tariff.
+        return bool(tiers & _VIEW_FAST_TIERS) or model_supports_ultrafast(model_id)
     return (
         _is_anthropic_fast_model(model_id)
         or _is_openai_fast_model(model_id)
@@ -1730,8 +1734,7 @@ def model_supports_ultrafast(model_id: Optional[str]) -> bool:
     from agent.model_metadata import strip_codex_context_variant_suffix
 
     base = _strip_vendor_prefix(strip_codex_context_variant_suffix(str(model_id or ""))).split(":")[0]
-    tiers = _view_speed_tiers(model_id)
-    return base in _OPENAI_ULTRAFAST_MODELS if tiers is None else "ultrafast" in tiers
+    return base in _OPENAI_ULTRAFAST_MODELS
 
 
 def resolve_fast_mode_overrides(
@@ -1757,7 +1760,7 @@ def resolve_fast_mode_overrides(
         return None
     if normalized_tier == "ultrafast":
         return {"service_tier": "ultrafast"} if model_supports_ultrafast(model_id) else None
-    if not _fast_tier_listed(model_id, True):  # a view row that lists only ``ultrafast``
+    if not _fast_tier_listed(model_id, True):  # a view row with no Priority/Fast tier
         return None
     return {"speed": "fast"} if _is_anthropic_fast_model(model_id) else {"service_tier": "priority"}
 

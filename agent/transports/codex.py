@@ -336,8 +336,10 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
         declared = None
         if not (is_codex_backend or _is_openai_api_origin(base_url)):
             declared = _profile_declared_efforts(params.get("provider"), model, base_url)
-        supported = declared if declared is not None else _codex_efforts_for_route(
-            model, base_url, is_codex_backend=is_codex_backend)
+        if declared is not None:
+            supported = _limit_to_row_ladder(declared, model)
+        else:
+            supported = _codex_efforts_for_route(model, base_url, is_codex_backend=is_codex_backend)
         if not supported:
             return None, False
     if not reasoning_enabled:
@@ -419,8 +421,18 @@ def _codex_efforts_for_route(model: Any, base_url: Any, *, is_codex_backend: boo
     if is_astra_model(model) and not no_disable and not (
         is_codex_backend or _is_official_openai_responses_route(model, base_url)
     ):
-        return CODEX_LEGACY_EFFORTS
-    return codex_supported_efforts(str(model or ""))
+        return _limit_to_row_ladder(CODEX_LEGACY_EFFORTS, model)
+    return _limit_to_row_ladder(codex_supported_efforts(str(model or "")), model)
+
+
+def _limit_to_row_ladder(supported: tuple, model: Any) -> tuple:
+    """The one effort gate for an id whose view row lists ``efforts``: that ladder holds on every route,
+    and a route's own vocabulary (or an endpoint's declaration) may only narrow it. An id with no row
+    ladder gets ``supported`` back unchanged."""
+    row_ladder = registry_effort_ladder(model)
+    if row_ladder is None:
+        return supported
+    return tuple(level for level in supported if str(level).strip().lower() in row_ladder)
 
 
 def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url: Any) -> None:

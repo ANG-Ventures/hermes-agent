@@ -183,8 +183,9 @@ def test_row_speed_tiers(view):
     assert not model_supports_ultrafast(ID)
     cap = resolve_fast_mode_capability(model=ID, provider="openai-codex", api_mode="codex_responses")
     assert cap.supported and cap.request_overrides == {"service_tier": "fast"}
-    assert model_supports_ultrafast(OTHER)
-    assert resolve_fast_mode_overrides(OTHER, provider="openai-codex", tier="ultrafast") == {"service_tier": "ultrafast"}
+    # A row's ``ultrafast`` is ignored: Ultrafast stays with the built-in tables, which carry its tariff.
+    assert not model_supports_ultrafast(OTHER)
+    assert resolve_fast_mode_overrides(OTHER, provider="openai-codex", tier="ultrafast") is None
 
 
 def test_empty_speed_tiers_offers_no_fast(home):
@@ -221,3 +222,63 @@ def test_builtin_astra_without_row_keeps_its_tables(view):
     assert is_astra_model("gpt-6.3-astra") and codex_supported_efforts("gpt-6.3-astra") == CODEX_ASTRA_EFFORTS
     assert codex_supported_efforts("gpt-6-sol") == CODEX_GPT56_EFFORTS
     assert not is_astra_model("gpt-9.2-sol")
+
+
+# ── Prism round 1 ────────────────────────────────────────────────────────
+
+
+def test_verified_only_row_is_the_last_codex_fallback(home):
+    _write(home, "model-meta.json", {"models": {ID: {"family": "astra", "context": 1050000,
+                                                     "lane_context": {"codex-oauth": {"verified": 900000}}}}})
+    assert mm._resolve_codex_oauth_context_length_with_source(ID) == (900_000, "fallback")
+
+
+def test_row_bump_never_lowers_a_larger_catalog_window(home):
+    _write(home, "model-meta.json", {"models": {ID: {**ROW, "lane_context": {"codex-oauth": {
+        "advertised": 1_000_000, "verified": 900_000}}}}})
+    live = [{"slug": ID, "context_window": 1_000_000, "max_context_window": 1_000_000}]
+    assert _codex_ctx(ID, live=live) == 1_000_000
+
+
+def _wire_reasoning(model, base_url, reasoning_config, provider=None):
+    from agent.transports.codex import ResponsesApiTransport
+
+    kw = ResponsesApiTransport().build_kwargs(
+        model=model, messages=[{"role": "user", "content": "Hi"}], tools=[], base_url=base_url,
+        provider=provider, reasoning_config=reasoning_config)
+    return (kw.get("reasoning") or {}).get("effort")
+
+
+def test_relay_ladder_with_none_is_limited_to_the_row(home):
+    _write(home, "model-meta.json", {"models": {ID: {"family": "astra", "efforts": ["none", "low"]}}})
+    assert _wire_reasoning(ID, "https://relay.example/v1", {"effort": "high"}) == "low"
+    assert _wire_reasoning(ID, "https://relay.example/v1", {"enabled": False}) == "none"
+
+
+def test_custom_relay_declaration_never_widens_the_row_ladder(view):
+    # The custom profile declares ``none``; the row omits it, so the disable is not sent.
+    assert _wire_reasoning(ID, "http://127.0.0.1:18812/v1", {"enabled": False}, provider="custom:relay") is None
+    assert _wire_reasoning(ID, "http://127.0.0.1:18812/v1", {"effort": "max"}, provider="custom:relay") in ROW["efforts"]
+
+
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6-astra", "gpt-5.5"])
+@pytest.mark.parametrize("cfg", [{"enabled": False}, {"effort": "high"}, None])
+def test_ids_without_a_row_ladder_keep_their_relay_wire(home, model, cfg):
+    before = _wire_reasoning(model, "http://127.0.0.1:18812/v1", cfg, provider="custom:relay")
+    _write(home, "model-meta.json", {"models": {ID: ROW, OTHER: OTHER_ROW}})
+    assert _wire_reasoning(model, "http://127.0.0.1:18812/v1", cfg, provider="custom:relay") == before
+
+
+@pytest.mark.parametrize("tiers,expect", [([], frozenset()), ([1, None, " "], None), (["Priority"], frozenset({"priority"}))])
+def test_speed_tiers_parsing(home, tiers, expect):
+    from hermes_cli.model_registry import registry_speed_tiers
+
+    _write(home, "model-meta.json", {"models": {ID: {**ROW, "speed_tiers": tiers}}})
+    assert registry_speed_tiers(ID) == expect
+
+
+def test_auto_provider_fast_honours_the_row(view):
+    from hermes_cli.models import resolve_fast_mode_capability_for_configured_route
+
+    cap = resolve_fast_mode_capability_for_configured_route(model=ID, provider="auto", api_mode="chat_completions")
+    assert cap.supported

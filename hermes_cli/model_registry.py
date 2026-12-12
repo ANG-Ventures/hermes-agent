@@ -603,12 +603,13 @@ def registry_lane_context(model: Optional[str], lane: str) -> dict[str, int]:
 
 def registry_speed_tiers(model: Optional[str]) -> Optional[frozenset[str]]:
     """The row's ``speed_tiers`` (lower-cased), else None. A row that lists ``[]`` is an empty set:
-    the id has no fast tier."""
+    the id has no fast tier; a non-empty list with no usable string is None (built-in tables)."""
     row = _meta_row_or_base(model)
     tiers = row.get("speed_tiers") if row else None
     if not isinstance(tiers, list):
         return None
-    return frozenset(t.strip().lower() for t in tiers if isinstance(t, str) and t.strip())
+    out = frozenset(t.strip().lower() for t in tiers if isinstance(t, str) and t.strip())
+    return out if out or not tiers else None  # ``[]`` opts out; a list with no usable word is unreadable
 
 
 __all__ = [
