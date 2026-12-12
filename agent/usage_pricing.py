@@ -2855,9 +2855,10 @@ _GEMINI_BRIDGE_SLUG_ALIASES = {
 
 def billing_provider_with_requested(provider: Optional[str], requested_provider: Optional[str]) -> Optional[str]:
     """A ``providers.gemini-bridge`` config dispatches as runtime provider ``custom`` and keeps the
-    name only as ``requested_provider``; price that route as ``gemini-bridge``. Only the exact
-    requested name on a ``custom`` dispatch, never base_url, so other custom endpoints are untouched."""
-    if (provider or "").strip().lower() == "custom" and (requested_provider or "").strip().lower() == "gemini-bridge":
+    name only as ``requested_provider`` (``gemini-bridge``, or ``custom:gemini-bridge`` as model setup
+    saves it); price that route as ``gemini-bridge``. Only those exact
+    requested names on a ``custom`` dispatch, never base_url, so other custom endpoints are untouched."""
+    if (provider or "").strip().lower() == "custom" and (requested_provider or "").strip().lower() in ("gemini-bridge", "custom:gemini-bridge"):
         return "gemini-bridge"
     return provider
 

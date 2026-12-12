@@ -2301,3 +2301,13 @@ def test_gpt_5_6_sol_272k_tier_crossing():
     )
     assert below.amount_usd == Decimal("0.42")  # 100k*$4 + 1k*$20 per M
     assert above.amount_usd == Decimal("2.43")  # 300k*$8 + 1k*$30 per M (whole-request tier)
+
+
+def test_billing_provider_accepts_model_setup_spelling():
+    # Prism 5def86d32cb5: model setup saves model.provider custom:gemini-bridge.
+    from agent.usage_pricing import billing_provider_with_requested as b
+    assert b("custom", "gemini-bridge") == "gemini-bridge"
+    assert b("custom", "custom:gemini-bridge") == "gemini-bridge"
+    assert b("custom", "custom:other") == "custom"
+    assert b("custom", "custom") == "custom"
+    assert b("openrouter", "custom:gemini-bridge") == "openrouter"
