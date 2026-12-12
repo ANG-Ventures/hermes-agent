@@ -25,8 +25,10 @@ event arriving while the recovered note is mid-STT, live delivery then restart, 
 boot, speech-service failure, Discord download failure, restart between download and
 transcription, unauthorized author, quiet channel.  Synthetic ids and audio only.
 
-One scenario is a strict xfail: it reproduces a gap on main and turns into an XPASS
-(a failure) once its fix lands, so the marker must be removed with the fix.
+No scenario is marked xfail. Three scenarios are red without sibling gateway fixes:
+Discord download failure and speech-service retry need the STT retry fix (ca62d9cb),
+and restart between download and transcription needs the voice-cancel recovery fix
+(d2ec60bb).
 """
 from __future__ import annotations
 
@@ -606,13 +608,6 @@ async def test_speech_service_failure_is_reported_with_the_downloaded_audio(env)
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason="on main the cancelled turn's post-stop hand-off persists the user row (later upgraded "
-           "to the transcript) under the Discord message id, so the next boot's sweep skips it and "
-           "no turn ever carries the transcript to the model. Needs a gateway/STT decision; drop "
-           "this marker when a fix lands.",
-)
 async def test_interruption_after_download_before_transcription_delivers_one_transcript(env):
     """Restart lands after the voice note is downloaded and while STT is in flight.
 
