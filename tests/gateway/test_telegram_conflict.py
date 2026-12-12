@@ -114,12 +114,13 @@ async def test_polling_conflict_retries_before_fatal(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_conflict_retry_drops_pending_updates(monkeypatch):
-    """Conflict recovery must use drop_pending_updates=True (#75017).
+async def test_conflict_retry_preserves_pending_updates(monkeypatch):
+    """Conflict recovery keeps Telegram's queue (drop_pending_updates=False).
 
-    Without this, each retry starts a new getUpdates session that
-    immediately gets 409'd by the previous still-expiring session,
-    creating the very conflict we are trying to recover from.
+    Messages sent while the zombie session held getUpdates are real backlog.
+    PTB's polling bootstrap calls deleteWebhook whatever the flag; the flag
+    only adds the discard. The retry ladder stays bounded (see
+    test_polling_conflict_becomes_fatal_after_retries).
     """
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***"))
     adapter.set_fatal_error_handler(AsyncMock())
@@ -143,9 +144,8 @@ async def test_conflict_retry_drops_pending_updates(monkeypatch):
         conflict("Conflict: terminated by other getUpdates request")
     )
 
-    assert captured.get("drop_pending_updates") is True, (
-        "Conflict retry must use drop_pending_updates=True to terminate "
-        "stale getUpdates sessions on Telegram's servers (#75017)"
+    assert captured.get("drop_pending_updates") is False, (
+        "Conflict retry must not discard updates queued during the conflict"
     )
 
 
