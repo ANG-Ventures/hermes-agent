@@ -38,7 +38,55 @@ tests that exercise Keychain resolution set it explicitly.
 
 from __future__ import annotations
 
+import errno
+import socket
+
 import pytest
+
+
+# Tests here use ``http://localhost:4000/v1`` (the LiteLLM default) as a "nothing listens there"
+# base URL. A shared test host may run an unrelated service on 4000, and an unmocked context-length /
+# server-type probe then sends it real requests carrying the test's api key. Refuse that one
+# loopback port only, without opening a socket; other ports stay open for tests that run local servers.
+_GUARDED_PORT = 4000
+
+
+def _is_loopback_guarded_port(address) -> bool:
+    if not (isinstance(address, tuple) and len(address) >= 2 and address[1] == _GUARDED_PORT):
+        return False
+    host = str(address[0]).lower()
+    return host in ("localhost", "::1", "0.0.0.0") or host.startswith(("127.", "::ffff:127."))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_connect_to_localhost_4000(monkeypatch):
+    """Refuse any connect() to loopback port 4000 and fail the test that tried: the probes swallow
+    the error, so without the failure a new unmocked probe would go unnoticed. Mock the probe
+    (e.g. ``agent.context_compressor.get_model_context_length``) instead of reaching the port."""
+    attempts = []
+    real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
+
+    def connect(self, address):
+        if _is_loopback_guarded_port(address):
+            attempts.append(address)
+            raise ConnectionRefusedError(errno.ECONNREFUSED, f"tests/agent guard: real connect to {address!r} refused")
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        if _is_loopback_guarded_port(address):
+            attempts.append(address)
+            return errno.ECONNREFUSED
+        return real_connect_ex(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    yield
+    if attempts:
+        pytest.fail(
+            f"test attempted {len(attempts)} real connection(s) to loopback port {_GUARDED_PORT} "
+            f"(first: {attempts[0]!r}); mock the network probe instead",
+            pytrace=False,
+        )
 
 
 @pytest.fixture(autouse=True)
