@@ -24617,3 +24617,181 @@ from hermes_cli.kanban_db_notify import (  # noqa: E402
     dedupe_notify_subs,
     notify_chat_is_live,
 )
+
+
+# --- Record store seam (store slice 1, S1-B) ---
+# The default card-record adapter lives here, beside the functions it delegates to, so a
+# caller that adopts it imports nothing new on a default verb path. It wraps a connection
+# the CALLER already opened and selected (board scope, pin, readonly, close behaviour stay
+# the caller's); it never opens, commits, begins a transaction, closes or caches. Each
+# method resolves its function through this module's globals at CALL time, so a test's
+# ``monkeypatch.setattr(kanban_db, "<fn>", ...)`` reaches it. Claims, runs, heartbeats,
+# events and card-local settings are not on it: SQLite owns them in every backend, and
+# callers keep calling ``kb.<fn>(conn, ...)`` for those. The per-board backend setting is
+# parsed by ``hermes_cli.kanban_backend_setting`` (imported by nothing on a verb path).
+class SqliteRecordStore:
+    """Card-record operations on a caller-selected SQLite board handle.
+
+    Every method is ``<fn>(conn, *args, **kwargs)`` of the same-named ``kanban_db``
+    function (``set_asap``: ``kanban_priority.set_asap``) with ``conn`` bound: same
+    arguments, return value and exceptions. The method set is exactly the ``record``
+    class of the audited call-site map (tests/hermes_cli/fixtures/kanban_callsite_map.json).
+    """
+
+    __slots__ = ("conn",)
+
+    # Connection-taking functions the surfaces call that are existing LOCAL POLICY (a
+    # validation or dedupe over local rows, owning no card record): never adapter methods.
+    LOCAL_POLICY = frozenset({"_validate_comment_args", "dedupe_notify_subs"})
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def add_comment(self, *args: Any, **kwargs: Any) -> int:
+        return add_comment(self.conn, *args, **kwargs)
+
+    def archive_task(self, *args: Any, **kwargs: Any) -> bool:
+        return archive_task(self.conn, *args, **kwargs)
+
+    def assign_task(self, *args: Any, **kwargs: Any) -> bool:
+        return assign_task(self.conn, *args, **kwargs)
+
+    def block_task(self, *args: Any, **kwargs: Any) -> bool:
+        return block_task(self.conn, *args, **kwargs)
+
+    def board_stats(self, *args: Any, **kwargs: Any) -> dict:
+        return board_stats(self.conn, *args, **kwargs)
+
+    def build_worker_context(self, *args: Any, **kwargs: Any) -> str:
+        return build_worker_context(self.conn, *args, **kwargs)
+
+    def child_ids(self, *args: Any, **kwargs: Any) -> list[str]:
+        return child_ids(self.conn, *args, **kwargs)
+
+    def child_links(self, *args: Any, **kwargs: Any) -> list[tuple[str, str]]:
+        return child_links(self.conn, *args, **kwargs)
+
+    def complete_task(self, *args: Any, **kwargs: Any) -> bool:
+        return complete_task(self.conn, *args, **kwargs)
+
+    def create_task(self, *args: Any, **kwargs: Any) -> str:
+        return create_task(self.conn, *args, **kwargs)
+
+    def delete_archived_task(self, *args: Any, **kwargs: Any) -> bool:
+        return delete_archived_task(self.conn, *args, **kwargs)
+
+    def delete_attachment(self, *args: Any, **kwargs: Any) -> Optional[Attachment]:
+        return delete_attachment(self.conn, *args, **kwargs)
+
+    def edit_task(self, *args: Any, **kwargs: Any) -> bool:
+        return edit_task(self.conn, *args, **kwargs)
+
+    def explain_complete_refusal(self, *args: Any, **kwargs: Any) -> str:
+        return explain_complete_refusal(self.conn, *args, **kwargs)
+
+    def get_attachment(self, *args: Any, **kwargs: Any) -> Optional[Attachment]:
+        return get_attachment(self.conn, *args, **kwargs)
+
+    def get_task(self, *args: Any, **kwargs: Any) -> Optional[Task]:
+        return get_task(self.conn, *args, **kwargs)
+
+    def known_assignees(self, *args: Any, **kwargs: Any) -> list[dict]:
+        return known_assignees(self.conn, *args, **kwargs)
+
+    def latest_run(self, *args: Any, **kwargs: Any) -> Optional[Run]:
+        return latest_run(self.conn, *args, **kwargs)
+
+    def latest_summary(self, *args: Any, **kwargs: Any) -> Optional[str]:
+        return latest_summary(self.conn, *args, **kwargs)
+
+    def link_tasks(self, *args: Any, **kwargs: Any) -> bool:
+        return link_tasks(self.conn, *args, **kwargs)
+
+    def list_attachments(self, *args: Any, **kwargs: Any) -> list[Attachment]:
+        return list_attachments(self.conn, *args, **kwargs)
+
+    def list_comments(self, *args: Any, **kwargs: Any) -> list[Comment]:
+        return list_comments(self.conn, *args, **kwargs)
+
+    def list_comments_after(self, *args: Any, **kwargs: Any) -> list[Comment]:
+        return list_comments_after(self.conn, *args, **kwargs)
+
+    def list_events(self, *args: Any, **kwargs: Any) -> list[Event]:
+        return list_events(self.conn, *args, **kwargs)
+
+    def list_runs(self, *args: Any, **kwargs: Any) -> list[Run]:
+        return list_runs(self.conn, *args, **kwargs)
+
+    def list_tasks(self, *args: Any, **kwargs: Any) -> list[Task]:
+        return list_tasks(self.conn, *args, **kwargs)
+
+    def max_event_id(self, *args: Any, **kwargs: Any) -> int:
+        return max_event_id(self.conn, *args, **kwargs)
+
+    def near_duplicate_warning(self, *args: Any, **kwargs: Any) -> Optional[dict]:
+        return near_duplicate_warning(self.conn, *args, **kwargs)
+
+    def parent_ids(self, *args: Any, **kwargs: Any) -> list[str]:
+        return parent_ids(self.conn, *args, **kwargs)
+
+    def parent_links(self, *args: Any, **kwargs: Any) -> list[tuple[str, str]]:
+        return parent_links(self.conn, *args, **kwargs)
+
+    def promote_task(self, *args: Any, **kwargs: Any) -> tuple[bool, Optional[str]]:
+        return promote_task(self.conn, *args, **kwargs)
+
+    def reassign_task(self, *args: Any, **kwargs: Any) -> bool:
+        return reassign_task(self.conn, *args, **kwargs)
+
+    def recompute_ready(self, *args: Any, **kwargs: Any) -> int:
+        return recompute_ready(self.conn, *args, **kwargs)
+
+    def reopen_review_task(self, *args: Any, **kwargs: Any) -> bool:
+        return reopen_review_task(self.conn, *args, **kwargs)
+
+    def reopen_task(self, *args: Any, **kwargs: Any) -> tuple[bool, Optional[str]]:
+        return reopen_task(self.conn, *args, **kwargs)
+
+    def request_changes(self, *args: Any, **kwargs: Any) -> tuple[bool, Optional[str]]:
+        return request_changes(self.conn, *args, **kwargs)
+
+    def request_review(self, *args: Any, **kwargs: Any) -> Any:
+        return request_review(self.conn, *args, **kwargs)
+
+    def request_sendback(self, *args: Any, **kwargs: Any) -> tuple[bool, Optional[str]]:
+        return request_sendback(self.conn, *args, **kwargs)
+
+    def requeue_task(self, *args: Any, **kwargs: Any) -> tuple[bool, Optional[str]]:
+        return requeue_task(self.conn, *args, **kwargs)
+
+    def schedule_task(self, *args: Any, **kwargs: Any) -> bool:
+        return schedule_task(self.conn, *args, **kwargs)
+
+    def set_task_priority(self, *args: Any, **kwargs: Any) -> tuple[bool, Optional[int]]:
+        return set_task_priority(self.conn, *args, **kwargs)
+
+    def store_attachment_bytes(self, *args: Any, **kwargs: Any) -> int:
+        return store_attachment_bytes(self.conn, *args, **kwargs)
+
+    def task_graph_context(self, *args: Any, **kwargs: Any) -> dict:
+        return task_graph_context(self.conn, *args, **kwargs)
+
+    def task_graph_contexts(self, *args: Any, **kwargs: Any) -> dict[str, dict]:
+        return task_graph_contexts(self.conn, *args, **kwargs)
+
+    def triage_resolve_task(self, *args: Any, **kwargs: Any) -> tuple[bool, Optional[str]]:
+        return triage_resolve_task(self.conn, *args, **kwargs)
+
+    def unblock_task(self, *args: Any, **kwargs: Any) -> bool:
+        return unblock_task(self.conn, *args, **kwargs)
+
+    def unlink_tasks(self, *args: Any, **kwargs: Any) -> bool:
+        return unlink_tasks(self.conn, *args, **kwargs)
+
+    def unsatisfied_parents(self, *args: Any, **kwargs: Any) -> list[tuple[str, str]]:
+        return unsatisfied_parents(self.conn, *args, **kwargs)
+
+    def set_asap(self, *args: Any, **kwargs: Any) -> bool:
+        from hermes_cli import kanban_priority
+
+        return kanban_priority.set_asap(self.conn, *args, **kwargs)
