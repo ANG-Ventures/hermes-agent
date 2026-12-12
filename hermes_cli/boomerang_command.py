@@ -7,7 +7,7 @@ and is refused with one line naming the replacement (t_cbd87e59).
 """
 from __future__ import annotations
 
-from typing import Callable, Optional, Tuple
+from typing import Tuple
 
 USAGE = (
     "Usage: /boomerang [--fork|--branch] <task>\n"
@@ -39,23 +39,23 @@ def parse_boomerang_args(raw: str) -> Tuple[str, str]:
     return "fork", rest
 
 
-def build_boomerang_seed(
-    mode: str, task: str, skill_message: Callable[[str], Optional[str]],
-) -> str:
-    """The user-turn text that drives the boomerang. ``skill_message(instruction)`` renders the
-    boomerang skill invocation (None when the skill is not installed)."""
-    directive = (
-        f'Dispatch with delegate_task(inherit_context=true, inherit_mode="{mode}").'
-    )
-    msg = skill_message(f"{task}\n\n{directive}")
-    if msg:
-        return msg
+def build_boomerang_seed(mode: str, task: str) -> str:
+    """The user-turn text that drives the boomerang: this inline instruction is the only seed.
+
+    The boomerang skill is never loaded here: its name collides with this built-in command, so it is
+    not a slash command (agent/skill_commands.py), and a 68 KB skill load per boomerang is ruled out
+    (t_c0d70ff1). The runtime enforces the fork rules (delegate_tool refuses an ineligible fork).
+    """
     return (
         f"Boomerang this task: {task}\n\n"
         f'Use delegate_task with inherit_context=true and inherit_mode="{mode}" so the subagent '
-        "inherits this conversation's context. Instruct it to execute autonomously (make "
+        "inherits this conversation's context. "
+        "Pass the task as the goal word for word, with anything you worked out this turn; the fork "
+        "cannot see this turn. Instruct it to execute autonomously (make "
         "reasonable assumptions, do NOT stop to ask; if blocked, complete what you can and report "
         "the blocker), and to end with a structured summary (Outcome / Changed / "
         "Commands+validation / Blockers). Its summary will re-enter this session when it "
-        "finishes — acknowledge the dispatch and continue."
+        "finishes — acknowledge the dispatch and continue. "
+        "If delegate_task returns a 'fork refused:' line, report that line and do not dispatch "
+        "this task again without inherit_context; still do anything else this turn asks."
     )

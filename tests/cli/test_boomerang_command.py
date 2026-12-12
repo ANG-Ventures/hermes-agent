@@ -71,10 +71,8 @@ class _Event:
 
 
 def _gateway_rewrite(args, monkeypatch):
-    """Drive the real gateway handler with the skill absent (inline fallback seed)."""
-    import agent.skill_commands as sc
+    """Drive the real gateway handler (the inline seed is the only seed, t_c0d70ff1)."""
     from gateway.run_inbound import GatewayInboundMixin
-    monkeypatch.setattr(sc, "resolve_skill_command_key", lambda _name: None)
     ev = _Event(args)
     handled, reply = asyncio.run(GatewayInboundMixin._hm_cmd_boomerang(None, ev, None, "k"))
     return handled, reply, ev.text
@@ -97,3 +95,29 @@ class TestGatewayBoomerangSeed:
     def test_gateway_refuses_summary_flag(self, monkeypatch):
         handled, reply, _ = _gateway_rewrite("--summary do x", monkeypatch)
         assert handled and "--summary was removed" in reply
+
+
+# ── t_c0d70ff1 (main's ruling A+2, 2026-12-12 01:50): the inline seed is the only seed ──
+
+from hermes_cli.boomerang_command import build_boomerang_seed
+
+_FORK_REFUSED = ("If delegate_task returns a 'fork refused:' line, report that line and do not dispatch "
+                 "this task again without inherit_context; still do anything else this turn asks.")
+_GOAL = ("Pass the task as the goal word for word, with anything you worked out this turn; "
+         "the fork cannot see this turn.")
+
+
+class TestInlineSeedSentences:
+    def test_seed_carries_the_fork_refused_sentence_word_for_word(self):
+        assert _FORK_REFUSED in build_boomerang_seed("fork", "do x")
+
+    def test_seed_carries_the_goal_sentence_word_for_word(self):
+        assert _GOAL in build_boomerang_seed("fork", "do x")
+
+    def test_seed_takes_no_skill_hook(self):
+        import inspect
+        assert list(inspect.signature(build_boomerang_seed).parameters) == ["mode", "task"]
+
+    def test_gateway_seed_is_the_inline_seed(self, monkeypatch):
+        _, _, text = _gateway_rewrite("do x", monkeypatch)
+        assert text == build_boomerang_seed("fork", "do x")
