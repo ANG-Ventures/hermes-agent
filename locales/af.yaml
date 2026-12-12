@@ -285,8 +285,6 @@ gateway:
       limit_minutes: "sy limiet van {minutes} minute"
       limit_generic: "sy tydslimiet"
       timed_out: "⏱ {head} het {span} oorskry en is gestop; dit sal outomaties herprobeer word."
-      capped: "⏱ {head} het sy iterasielimiet van {turns} beurte bereik en is gestop; dit sal outomaties herprobeer word."
-      capped_generic: "⏱ {head} het sy iterasielimiet bereik en is gestop; dit sal outomaties herprobeer word."
       blocked: "⏸ {head} geblokkeer{reason}"
       crashed: "✖ {head} — sy werker het onverwags gestop; dit sal outomaties herprobeer word."
       status: "🔄 {head} → {status}"

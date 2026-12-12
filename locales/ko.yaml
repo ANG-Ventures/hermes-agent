@@ -285,8 +285,6 @@ gateway:
       limit_minutes: "{minutes}분 제한"
       limit_generic: "시간 제한"
       timed_out: "⏱ {head}이(가) {span}을(를) 넘겨 중지됐어요. 자동으로 다시 시도할게요."
-      capped: "⏱ {head}이(가) {turns}턴 반복 한도에 도달해 중지되었습니다. 자동으로 다시 시도됩니다."
-      capped_generic: "⏱ {head}이(가) 반복 한도에 도달해 중지되었습니다. 자동으로 다시 시도됩니다."
       blocked: "⏸ {head} 차단됨{reason}"
       crashed: "✖ {head} — 워커가 예기치 않게 중지됐어요. 자동으로 다시 시도할게요."
       status: "🔄 {head} → {status}"

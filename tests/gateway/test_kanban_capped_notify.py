@@ -81,6 +81,45 @@ def test_capped_worker_notifies_and_wakes_the_origin(tmp_path, monkeypatch):
 
     assert len(adapter.sent) == 1, adapter.sent
     assert "iteration cap (300 turns)" in adapter.sent[0]["text"]
+    assert "the dispatcher retries it until the consecutive-failure limit is reached" in adapter.sent[0]["text"], adapter.sent[0]["text"]
     assert len(adapter.handled) == 1, "a capped worker must wake the origin session"
     wake = getattr(adapter.handled[0], "text", "") or ""
     assert tid in wake
+
+
+def test_capped_run_that_trips_the_failure_limit_is_not_called_a_spawn_failure(tmp_path, monkeypatch):
+    """max_retries=1: the cap trips the breaker, the stored kind stays gave_up, the notice names the cap."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "capped-gave-up.db"))
+    kb.init_db()
+    from agent.turn_finalizer import _record_kanban_budget_exhausted
+
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(
+            conn, boomerang_wake=False, title="runs out of turns once", assignee="worker",
+            session_id="agent:main:telegram:dm:chat-1",
+        )
+        conn.execute("UPDATE tasks SET max_retries = 1 WHERE id = ?", (tid,))
+        conn.commit()
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-1",
+            chat_type="dm", delivery_mode="notify",
+        )
+        assert kb.claim_task(conn, tid) is not None
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    _record_kanban_budget_exhausted(tid, 300, 300, logging.getLogger("test"))
+    with kbc.connect_closing() as conn:
+        kinds = [r["kind"] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ?", (tid,))]
+    assert "gave_up" in kinds and "capped" not in kinds, kinds
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    texts = [s["text"] for s in adapter.sent]
+    gave_up = [t for t in texts if "gave up" in t]
+    assert len(gave_up) == 1, texts
+    assert "spawn failures" not in gave_up[0], gave_up[0]
+    assert "gave up after 1 failed runs" in gave_up[0], gave_up[0]
+    assert "iteration cap (300 turns)" in gave_up[0], gave_up[0]
+    assert "no further automatic retry" in gave_up[0], gave_up[0]

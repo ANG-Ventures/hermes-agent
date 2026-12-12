@@ -184,9 +184,12 @@ def format_timed_out_notice(
     if is_capped_error(error):
         turns = capped_turns(error)
         cap = f" ({turns} turns)" if turns else ""
+        # A capped run counts toward the consecutive-failure limit; past it the card blocks.
+        back = f"back to {retry}, " if retry else ""
         return (
             f"⏱ {board_tag}{tag}Kanban {task_id} hit its iteration cap"
-            f"{cap}; work on its branch is kept{nxt}"
+            f"{cap}; work on its branch is kept; {back}"
+            "the dispatcher retries it until the consecutive-failure limit is reached"
         )
     limit = 0
     try:
@@ -250,7 +253,17 @@ def format_failure_notice(
     if kind == "gave_up":
         failures = payload.get("failures")
         count = f"{int(failures)} " if isinstance(failures, int) and failures > 0 else "repeated "
-        msg = f"✖ {board_tag}{tag}Kanban {task_id} gave up after {count}spawn failures{suffix}"
+        error = payload.get("error")
+        if is_capped_error(error):
+            # A run that ended on its cap and tripped the failure limit is not a spawn failure.
+            turns = capped_turns(error)
+            cap = f" ({turns} turns)" if turns else ""
+            msg = (
+                f"✖ {board_tag}{tag}Kanban {task_id} gave up after {count}failed runs; "
+                f"the last one stopped at its iteration cap{cap}; no further automatic retry"
+            )
+        else:
+            msg = f"✖ {board_tag}{tag}Kanban {task_id} gave up after {count}spawn failures{suffix}"
     else:
         msg = (
             f"✖ {board_tag}{tag}Kanban {task_id} worker crashed (pid gone); "

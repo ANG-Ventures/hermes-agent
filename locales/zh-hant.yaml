@@ -285,8 +285,6 @@ gateway:
       limit_minutes: "{minutes} 分鐘的限制"
       limit_generic: "時間限制"
       timed_out: "⏱ {head} 超過{span}而被停止；將自動重試。"
-      capped: "⏱ {head} 已達到 {turns} 輪迭代上限並被停止；將自動重試。"
-      capped_generic: "⏱ {head} 已達到迭代上限並被停止；將自動重試。"
       blocked: "⏸ {head} 已被阻擋{reason}"
       crashed: "✖ {head} — 其工作者意外停止；將自動重試。"
       status: "🔄 {head} → {status}"
