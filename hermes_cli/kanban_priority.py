@@ -204,12 +204,19 @@ class _Stop(Exception):
         self.errors = errors
 
 
-def _classify(client, faults, exc, errors):
-    """Class 2 (missing token, typed auth/invalid) latches and stops; class 3 (transport) backs off and stops."""
+class _HostHeld(Exception):
+    """One host's pair credential is bad (t_6ff42ed1): skip that host, keep publishing the others."""
+
+
+def _classify(client, faults, exc, errors, hid=None):
+    """Class 2 (typed auth/invalid, missing owner token) latches and stops; class 3 (transport) backs off and stops.
+    A refusal on a host whose own kanban@<host> pair token is bad holds that host only (t_6ff42ed1)."""
     if isinstance(exc, client.Unreachable):
         faults.note_transport(str(exc), "publish")
         raise _Stop(errors)
     if isinstance(exc, client.Refused):
+        if hid is not None and faults.host_hold(hid):
+            raise _HostHeld(hid)
         faults.latch(f"door publish refused: {exc}")
         raise _Stop(errors)
 
@@ -241,6 +248,7 @@ def _drop_stale(current, hid, uid, why) -> None:
 def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
     from hermes_cli import kanban_priority_faults as faults
     plan = []
+    held_errors = {}
     for host, cards in waiting.items():
         if not cards:
             continue                                 # nothing waits there: no destination to validate
@@ -249,6 +257,10 @@ def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
         except door.DoorFault as exc:
             faults.latch(f"door publish: {exc}")
             raise _Stop({(host, None): str(exc)}) from exc
+        held = faults.host_hold(hid)
+        if held:
+            held_errors[(hid, None)] = held          # one host's credential: no door call there, others publish
+            continue
         plan.append((host, hid, [(card, door.unit_id(conn, card["id"])) for card in cards]))
     current = door.load_published(conn)
     pending = door.load_pending_withdrawals(conn)
@@ -259,8 +271,8 @@ def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
         wanted = set()
     wanted |= {(hid, uid) for _, hid, rows in plan for _, uid in rows}
     if not plan and not current and not pending:
-        return {}                # no allocd call made: proves nothing about publish health (Prism 0056dc604414)
-    errors = {}
+        return held_errors       # no allocd call made: proves nothing about publish health (Prism 0056dc604414)
+    errors = dict(held_errors)
     known = _table_hosts()
     import time
     now = time.time()
@@ -308,23 +320,30 @@ def _publish_waiting(conn, waiting, verdicts, client, door, withdraw_only=None):
     finally:
         door.save_published(conn, current, pending_withdrawals=pending)
     for host, hid, rows in plan:
-        # The capacity fact only (last writer wins); units are managed per id below.
         try:
-            client.publish_demand("kanban", hid, [], (verdicts or {}).get(host, {
-                "admittable": False, "binding": "unknown", "deficit_cpu": 0.0}))
-        except (client.Refused, client.Unreachable) as exc:
-            errors[(hid, None)] = str(exc)
-            _classify(client, faults, exc, errors)
-        for card, uid in rows:
-            try:
-                receipt = door.enqueue_here(client, conn, hid, uid)
-                door.sync_asap(client, conn, hid, uid, card["id"], receipt)
-            except (client.Refused, client.Unreachable) as exc:
-                errors[(hid, uid)] = str(exc)
-                _classify(client, faults, exc, errors)
+            _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows)
+        except _HostHeld:
+            continue                                 # that host's own credential: the others still publish
     if plan or answered:
         faults.note_success("publish")               # only a real answer proves publish health
     return errors
+
+
+def _publish_host(client, conn, door, faults, errors, verdicts, host, hid, rows):
+    # The capacity fact only (last writer wins); units are managed per id below.
+    try:
+        client.publish_demand("kanban", hid, [], (verdicts or {}).get(host, {
+            "admittable": False, "binding": "unknown", "deficit_cpu": 0.0}))
+    except (client.Refused, client.Unreachable) as exc:
+        errors[(hid, None)] = str(exc)
+        _classify(client, faults, exc, errors, hid)
+    for card, uid in rows:
+        try:
+            receipt = door.enqueue_here(client, conn, hid, uid)
+            door.sync_asap(client, conn, hid, uid, card["id"], receipt)
+        except (client.Refused, client.Unreachable) as exc:
+            errors[(hid, uid)] = str(exc)
+            _classify(client, faults, exc, errors, hid)
 
 
 def verdicts_for_plan(plan):

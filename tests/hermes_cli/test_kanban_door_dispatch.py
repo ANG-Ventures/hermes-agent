@@ -194,7 +194,9 @@ def test_missing_registry_is_spawn_only_and_pages_once_across_two_ticks(fleet):
     assert len(fleet.pages) == 2 and "back" in fleet.pages[1]
 
 
-@pytest.mark.parametrize("arm", ["missing_token", "missing_table", "auth"])
+# "missing_token" (no kanban@<host> pair token) left this list in t_6ff42ed1: one host's pair token holds that host
+# only, never the fleet (2026-12-11 50-min latch). Its behaviour is test_kanban_door_host_hold.py.
+@pytest.mark.parametrize("arm", ["missing_table", "auth"])
 def test_config_fault_blocks_capability_latches_and_is_not_reclaimed(fleet, monkeypatch, arm):
     """Class 2 (reader arms, door.py:132-151, 185-201): the card is blocked kind=capability (not returned to ready
     and reclaimed every tick), the door is latched (no door call on the next tick), ONE page; changing the

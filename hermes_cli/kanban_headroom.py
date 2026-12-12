@@ -548,6 +548,21 @@ def unified_active(plan) -> bool:
                 or placement.admission_mode() != "utilization")
 
 
+def _door_host_hold(plan, hid: str) -> Optional[str]:
+    """The door's per-host credential hold for ``hid`` (kanban_priority_faults.host_hold), only while the door is
+    armed (fcfs/classes); spawn-only never reads pair tokens. Memoised per plan (one tick); never raises."""
+    memo = getattr(plan, "__dict__", {}).setdefault("_door_host_holds", {})
+    if hid not in memo:
+        try:
+            from hermes_cli import kanban_priority_door as door
+            from hermes_cli import kanban_priority_faults as faults
+            memo[hid] = faults.host_hold(hid) if door.enabled() else None
+        except Exception as exc:                    # a read fault here must not close every host: the door decides
+            _log.debug("kanban door host hold check failed for %s: %s", hid, exc)
+            memo[hid] = None
+    return memo[hid]
+
+
 def _class_verdict(plan, n: str, job: Optional[placement.Job], *, now: float, leases=None,
                    admitted: Optional[float] = None) -> Tuple[bool, str]:
     """``placement.may_start(host, "kanban")`` over the plan's probe sample. ``leases`` / ``admitted`` default to the
@@ -556,6 +571,9 @@ def _class_verdict(plan, n: str, job: Optional[placement.Job], *, now: float, le
     table = sig.placement_table
     root = Path(sig.placement_reservations).parents[2] if sig.placement_reservations else None
     hid = table.resolve(n) or n
+    held = _door_host_hold(plan, hid)
+    if held:
+        return False, f"closed:{held}"            # t_6ff42ed1: no placement on a host the door cannot authorize
     s = sample_from_detail(plan.detail.get(n) or {})
     stale_after = float(sig.policy.stale_after_s)
     # t_1e097d62: the plan's sample is stamped when plan_pool ran; a take minutes later (2026-11-02 Studio: plan ->

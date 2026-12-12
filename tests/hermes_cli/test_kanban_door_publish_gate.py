@@ -87,6 +87,7 @@ def fleet(tmp_path, monkeypatch):
     for name in ("check_registry", "check_credentials", "note_success"):
         monkeypatch.setattr(faults, name, lambda *a, **k: None)
     monkeypatch.setattr(faults, "hold_reason", lambda: None)
+    monkeypatch.setattr(faults, "host_hold", lambda hid: None)   # every host's pair token is fine here
 
     @contextlib.contextmanager
     def held_start(conn, task, host=None, **kw):
