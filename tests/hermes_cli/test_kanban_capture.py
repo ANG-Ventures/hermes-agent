@@ -63,6 +63,11 @@ def _logical(path: Path, *, retained: bool = True) -> dict[tuple[str, str], tupl
                 out.setdefault(("comment", str(row[0])), tuple(row[1:]))
         for row in conn.execute("SELECT parent_id, child_id, kind FROM task_links"):
             out[("link", f"{row[0]}>{row[1]}")] = (row[2],)
+        # A comment or link whose card is gone is logically gone (a raw card delete orphans it).
+        cards = {key for kind, key in out if kind == "card"}
+        out = {k: v for k, v in out.items()
+               if (k[0] != "comment" or v[0] in cards)
+               and (k[0] != "link" or set(k[1].split(">")) <= cards)}
     return out
 
 
@@ -189,6 +194,15 @@ def test_capture_writer_commit_and_ack_matrix(tmp_path, monkeypatch, all_assigne
         ("hard delete A", lambda p, c: kb.delete_archived_task(c, ids[p]["A"]), True),
         ("archive B", lambda p, c: kb.archive_task(c, ids[p]["B"]), True),
         ("hard delete B (retained comment)", lambda p, c: kb.delete_archived_task(c, ids[p]["B"]), True),
+        ("create C", lambda p, c: ids[p].__setitem__("C", kb.create_task(c, title="gamma", assignee="lane-a")), True),
+        ("create D", lambda p, c: ids[p].__setitem__("D", kb.create_task(c, title="delta", assignee="lane-a")), True),
+        ("link C->D", lambda p, c: kb.link_tasks(c, ids[p]["C"], ids[p]["D"]), True),
+        ("comment on C", lambda p, c: kb.add_comment(c, ids[p]["C"], "tester", "gamma comment"), True),
+        ("ack all", lambda p, c: p == enrolled_path and cap.ack(
+            c, cap.read_batch(c, namespace=NS, enrollment_id=enrollment.enrollment_id, limit=10_000)[1],
+            namespace=NS, enrollment_id=enrollment.enrollment_id), False),
+        ("raw card-only delete of C (orphans comment, link)", lambda p, c: raw_exec(
+            p, "DELETE FROM tasks WHERE id = ?", (ids[p]["C"],)), True),
     ]
 
     retained_body = None
@@ -204,6 +218,9 @@ def test_capture_writer_commit_and_ack_matrix(tmp_path, monkeypatch, all_assigne
         changed = {k for k in before_logical.keys() | after_logical.keys()
                    if before_logical.get(k) != after_logical.get(k)}
         bumped = {k for k, g in after_dirty.items() if g != before_dirty.get(k)}
+        if label == "ack all":
+            assert not after_dirty and after_rev == before_rev
+            continue
         assert bool(changed) is logical_change, (label, changed)
         assert bumped == changed, (label, "captured", bumped, "logical", changed)
         assert (after_rev > before_rev) is logical_change, label
@@ -241,6 +258,11 @@ def test_capture_writer_commit_and_ack_matrix(tmp_path, monkeypatch, all_assigne
             a = ids[enrolled_path]["A"]
             assert ("card", a) in gone and ("link", f"{a}>{ids[enrolled_path]['B']}") in gone
             assert any(k == "comment" for k, _ in gone)
+        if label.startswith("raw card-only delete"):
+            c_id = ids[enrolled_path]["C"]
+            gone = {(i.kind, i.key) for i in items if i.state is None}
+            assert ("card", c_id) in gone and ("link", f"{c_id}>{ids[enrolled_path]['D']}") in gone
+            assert any(k == "comment" for k, _ in gone), items
         if label.startswith("hard delete B"):
             assert ("comment", retained_id) in {(i.kind, i.key) for i in items if i.state is None}
             with _raw(enrolled_path) as raw:
@@ -252,6 +274,7 @@ def test_capture_writer_commit_and_ack_matrix(tmp_path, monkeypatch, all_assigne
     conn = boards[enrolled_path]
     eid = enrollment.enrollment_id
     s_id = ids[enrolled_path]["S"]
+    kb.edit_task(conn, s_id, title="seed v1")
     rev, items = cap.read_batch(conn, namespace=NS, enrollment_id=eid, limit=10_000)
     assert items
     # A newer change committed after the read: acking the delivered generation must not clear it.

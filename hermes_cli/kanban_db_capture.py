@@ -28,8 +28,9 @@ Card record = ``title, body, status, assignee, priority``. A write that changes 
 (heartbeats, claim lock/expiry, worker pid, run pointer, model/workspace fields...) captures
 nothing; a status transition (claim ``ready -> running``, block, complete, archive) is captured.
 
-Tombstones are read-time: a dirty key whose source row is gone reads as ``state=None``. A card
-hard delete also tombstones the card's comments (hot and retained) and links.
+Tombstones are read-time: a dirty key whose source row is gone, or whose card is gone, reads as
+``state=None``. A card delete (through the verbs or a raw ``DELETE FROM tasks`` that leaves orphan
+rows) also tombstones the card's comments (hot and retained) and links.
 
 :func:`read_batch` returns dirty keys with their generation and current state from ONE read
 transaction; :func:`ack` clears a key only if its generation is still the one delivered (CAS), so
@@ -117,7 +118,8 @@ CAPTURE_TRIGGERS: dict[str, str] = {
         f"CREATE TRIGGER kanban_capture_card_update AFTER UPDATE OF {', '.join(CARD_COLUMNS)} ON tasks "
         f"WHEN {_CARD_CHANGED} BEGIN " + _mark("card", "NEW.id") + "END"
     ),
-    # A card hard delete: tombstone the card and every comment a retention move kept for it.
+    # A card hard delete: tombstone the card, every comment a retention move kept for it, and
+    # every comment and link still referencing it.
     "kanban_capture_card_delete": (
         "CREATE TRIGGER kanban_capture_card_delete AFTER DELETE ON tasks BEGIN "
         + _mark("card", "OLD.id")
@@ -126,7 +128,19 @@ CAPTURE_TRIGGERS: dict[str, str] = {
         "SELECT 'comment', CAST(r.comment_id AS TEXT), m.revision "
         "FROM kanban_capture_retained r, kanban_capture_meta m WHERE r.task_id = OLD.id "
         "ON CONFLICT (kind, key) DO UPDATE SET generation = excluded.generation; "
-        "DELETE FROM kanban_capture_retained WHERE task_id = OLD.id; END"
+        "DELETE FROM kanban_capture_retained WHERE task_id = OLD.id; "
+        # Comments and links still in the hot tables: a raw card delete leaves them orphaned
+        # (no foreign keys), and they are logically gone with their card.
+        "UPDATE kanban_capture_meta SET revision = revision + 1; "
+        "INSERT INTO kanban_capture_dirty (kind, key, generation) "
+        "SELECT 'comment', CAST(c.id AS TEXT), m.revision "
+        "FROM task_comments c, kanban_capture_meta m WHERE c.task_id = OLD.id "
+        "ON CONFLICT (kind, key) DO UPDATE SET generation = excluded.generation; "
+        "UPDATE kanban_capture_meta SET revision = revision + 1; "
+        "INSERT INTO kanban_capture_dirty (kind, key, generation) "
+        "SELECT 'link', l.parent_id || '>' || l.child_id, m.revision "
+        "FROM task_links l, kanban_capture_meta m WHERE l.parent_id = OLD.id OR l.child_id = OLD.id "
+        "ON CONFLICT (kind, key) DO UPDATE SET generation = excluded.generation; END"
     ),
     "kanban_capture_comment_insert": (
         "CREATE TRIGGER kanban_capture_comment_insert AFTER INSERT ON task_comments BEGIN "
@@ -291,8 +305,8 @@ def _state(conn: sqlite3.Connection, kind: str, key: str) -> Optional[dict]:
                 "WHERE comment_id = ?", (int(key),)
             ).fetchone()
             retained = row is not None
-        if row is None:
-            return None
+        if row is None or not conn.execute("SELECT 1 FROM tasks WHERE id = ?", (row[1],)).fetchone():
+            return None  # gone, or orphaned by a raw card delete
         state = dict(zip(("id", "task_id", "author", "body", "created_at"), tuple(row)))
         state["retained"] = retained
         return state
@@ -301,7 +315,11 @@ def _state(conn: sqlite3.Connection, kind: str, key: str) -> Optional[dict]:
         "SELECT parent_id, child_id, kind FROM task_links WHERE parent_id = ? AND child_id = ?",
         (parent_id, child_id),
     ).fetchone()
-    return None if row is None else dict(zip(("parent_id", "child_id", "kind"), tuple(row)))
+    if row is None or conn.execute(
+        "SELECT count(*) FROM tasks WHERE id IN (?, ?)", (parent_id, child_id)
+    ).fetchone()[0] != 2:
+        return None  # gone, or an endpoint card was deleted under it
+    return dict(zip(("parent_id", "child_id", "kind"), tuple(row)))
 
 
 def read_batch(
