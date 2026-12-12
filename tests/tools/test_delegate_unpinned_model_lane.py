@@ -139,10 +139,20 @@ def test_unreadable_parent_lane_named_by_an_alias_is_unchanged(home, spawn, unre
     assert spawn["routes"] == [{"model": SOL, "provider": ""}]
 
 
-@pytest.mark.parametrize("parent_list", [(), (OPUS,)])
-def test_sole_unreadable_candidate_is_refused_never_picked(home, spawn, monkeypatch, parent_list):
+def test_unreadable_parent_and_only_unreadable_candidates_is_unchanged(home, spawn, monkeypatch):
+    """A Claude id on an unreadable Claude lane whose aliases name only another unreadable lane
+    (claude-apr vs claude-alr on the Studio) must keep running where it runs today."""
+    monkeypatch.setitem(LISTS, "claude-alr", ())
+    monkeypatch.setitem(LISTS, "cpa", ())
+    _write_config(home, {"sol": "cpa/sol"})
+    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
+    assert "stop: route captured" in out
+    assert spawn["routes"] == [{"model": SOL, "provider": ""}]
+
+
+def test_sole_unreadable_candidate_is_refused_never_picked(home, spawn, monkeypatch):
     """Prism c55b8b4a5d66: an unreadable candidate is named in the refusal, never chosen."""
-    monkeypatch.setitem(LISTS, "claude-alr", parent_list)
+    monkeypatch.setitem(LISTS, "claude-alr", (OPUS,))
     monkeypatch.setitem(LISTS, "cpa", ())
     _write_config(home, {"sol": "cpa/sol"})
     out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())

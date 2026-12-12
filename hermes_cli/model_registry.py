@@ -239,7 +239,7 @@ def route_unpinned(
     """``(lane, refusal)`` for a model named WITHOUT a provider that would run on ``lane``.
 
     ``(None, None)``: ``lane`` serves it, or its list cannot be read and the routing config names
-    no lane for the model or names ``lane`` itself. ``(other, None)``: ``lane`` does not serve it
+    no lane for the model, names ``lane`` itself, or names no other lane with a readable list that has it. ``(other, None)``: ``lane`` does not serve it
     (list lacks it, or is unreadable while the config names only other lanes) and exactly one
     such lane has a readable list containing it. ``(None, text)``: refuse, naming the
     model, ``lane`` and the serving lanes (t_91d3ca1d: ``gpt-6.2-sol`` on claude-alr died as a
@@ -263,6 +263,10 @@ def route_unpinned(
     others = [o for o in routed if o != lane]
     # Only a lane whose list was read and contains the model is picked (Prism c55b8b4a5d66).
     known = [o for o in others if resolve(o, model, resolve_aliases=False).reason == "known"]
+    # Unreadable lane and no other lane proven to serve the model: nothing shows it is not served
+    # here (a Claude id on claude-apr while the aliases name only claude-alr, both unreadable).
+    if verdict.ok and not known:
+        return None, None
     if len(known) == 1:
         return known[0], None
     named = ", ".join(known or others) if (known or others) else "none"
