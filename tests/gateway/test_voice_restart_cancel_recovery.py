@@ -50,10 +50,10 @@ def _runner(tmp_path):
     return runner
 
 
-def _voice():
+def _voice(message_id=_MID):
     return MessageEvent(
         text="(The user sent a message with no text content)", message_type=MessageType.VOICE,
-        source=_source(), media_urls=["/cache/audio/note.ogg"], media_types=["audio/ogg"], message_id=_MID,
+        source=_source(), media_urls=["/cache/audio/note.ogg"], media_types=["audio/ogg"], message_id=message_id,
     )
 
 
@@ -65,13 +65,13 @@ def _slow_stt(started):
     return stt
 
 
-async def _turn_cancelled_mid_stt(runner, *, person_stop: bool):
+async def _turn_cancelled_mid_stt(runner, *, person_stop: bool, message_id=_MID):
     """Start a turn (as run_turn does: claim its generation), cancel it once STT is in flight."""
     runner._begin_turn_run_generation(runner.key)
     started = asyncio.Event()
     with patch(_STT, side_effect=_slow_stt(started)):
         task = asyncio.ensure_future(runner._prepare_inbound_message_text(
-            event=_voice(), source=_source(), history=[], session_key=runner.key, session_id=runner.sid,
+            event=_voice(message_id), source=_source(), history=[], session_key=runner.key, session_id=runner.sid,
         ))
         await asyncio.wait_for(started.wait(), 5)
         if person_stop:  # /stop bumps the generation (_interrupt_running_turn) BEFORE it cancels the task
@@ -248,3 +248,12 @@ async def test_unknown_session_state_keeps_the_row_final(tmp_path):
         await runner._await_voice_persist_barrier(runner.sid)
     assert _flags(runner) == [{POST_STOP_VOICE_NOTE_KEY: True}]
     assert _redelivery_sees(runner) is True
+
+
+@pytest.mark.asyncio
+async def test_unkeyed_note_cut_by_a_drain_stays_visible_history(tmp_path):
+    """No platform message id: redelivery could never replay it, so it is not hidden."""
+    runner = _runner(tmp_path)
+    await _turn_cancelled_mid_stt(runner, person_stop=False, message_id=None)
+    assert _flags(runner) == [{POST_STOP_VOICE_NOTE_KEY: True}]
+    assert _notes_in(_model_view(runner)) == 1
