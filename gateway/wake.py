@@ -149,6 +149,11 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
         raise WakeNotAccepted("internal wake not accepted by adapter")
 
 
+# Marks a deliver_wake event, so the busy path admits it as the gateway's own wake (identityless,
+# ahead of auth) although allow_gateway_control is False (t_11ed88d7).
+GATEWAY_WAKE_META = "hermes_gateway_wake"
+
+
 async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source: Any = None,
                        notification_category: str = "result", profile: Optional[str] = None,
                        metadata: Optional[dict] = None, wake_kind: Optional[str] = None) -> None:
@@ -169,7 +174,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
                                    allow_gateway_control=False, wake_kind=wake_kind,
                                    metadata={**(metadata or {}),
-                                             "notification_category": notification_category})
+                                             "notification_category": notification_category,
+                                             GATEWAY_WAKE_META: True})
         await admit_internal_event(adapter, synth_event)
         return
     if not session_id:

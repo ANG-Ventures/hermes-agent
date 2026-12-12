@@ -237,3 +237,100 @@ async def test_a_person_typed_slash_new_is_still_a_command(monkeypatch):
                                                   message_id="m1"))
     await _settle(rig.adapter)
     assert rig.commands == ["new"] and rig.turns == []
+
+
+async def _deliver_wake_event(monkeypatch, text="/new"):
+    """The MessageEvent deliver_wake builds, captured at admission."""
+    import gateway.wake as wake
+    seen = []
+
+    async def _capture(_adapter, event):
+        seen.append(event)
+    monkeypatch.setattr(wake, "admit_internal_event", _capture)
+    await deliver_wake(_Adapter(), text=text, source=_source(), wake_kind="watcher")
+    return seen[0]
+
+
+def _owner_wake_event(text="/new card t_x"):
+    from gateway.wake_kind import KANBAN
+    return MessageEvent(text=text, message_type=MessageType.TEXT, source=_source(), internal=True,
+                        allow_gateway_control=False, wake_kind=KANBAN, metadata={"kanban_owner_wake": True})
+
+
+def _plugin_injection_event(text="/new"):
+    return MessageEvent(text=text, message_type=MessageType.TEXT, source=_source(), internal=True,
+                        allow_gateway_control=False, wake_kind="plugin",
+                        metadata={"hermes_plugin_id": "p", "hermes_plugin_injection": True})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer,early_on_main", [
+    ("deliver_wake", True),            # allow_gateway_control True on main; marked hermes_gateway_wake now
+    ("kanban_owner_wake", False),      # allow_gateway_control False on main too
+    ("plugin_injection", False),
+    ("internal_flag_true", True),
+])
+async def test_busy_early_admission_membership_is_mains(monkeypatch, producer, early_on_main):
+    """Prism a6f7df6196ce: the busy 'gateway wake, admit before auth' branch admits exactly main's set.
+    The early branch never asks auth; the path below it drops an unauthorized sender."""
+    if producer == "deliver_wake":
+        event = await _deliver_wake_event(monkeypatch)
+    else:
+        event = {
+            "kanban_owner_wake": _owner_wake_event,
+            "plugin_injection": _plugin_injection_event,
+            "internal_flag_true": lambda: MessageEvent(text="/new", message_type=MessageType.TEXT,
+                                                       source=_source(), internal=True),
+        }[producer]()
+    rig = _rig(monkeypatch)
+    auth_asked = []
+    rig.runner._is_user_authorized_for_source = lambda *_a, **_k: auth_asked.append(1) or False
+    rig.adapter._active_sessions[rig.key] = asyncio.Event()
+    handled = await rig.runner._handle_active_session_busy_message(event, rig.key)
+    took_early = (handled is False) and not auth_asked
+    assert took_early is early_on_main, (handled, auth_asked)
+
+
+@pytest.mark.asyncio
+async def test_owner_wake_with_an_empty_slot_queues_behind_older_overflow(monkeypatch):
+    """Prism a6f7df6196ce: slot empty (its head just popped to run), older wakes in overflow. The owner wake
+    takes main's FIFO path: the oldest is re-armed into the slot and the owner wake goes to the back."""
+    rig = _rig(monkeypatch)
+    rig.adapter._active_sessions[rig.key] = asyncio.Event()
+    older = [MessageEvent(text=f"older {i}", message_type=MessageType.TEXT, source=_source(), internal=True,
+                          allow_gateway_control=False, metadata={"hermes_gateway_wake": True})
+             for i in (1, 2)]
+    rig.runner._session_state(rig.key).conversation.queued_events.extend(older)
+    owner = _owner_wake_event("owner wake")
+    await rig.runner._handle_active_session_busy_message(owner, rig.key)
+    assert rig.adapter._pending_messages.get(rig.key) is older[0]
+    assert rig.runner._overflow_queue(rig.key) == [older[1], owner]
+
+
+async def _ledgered(monkeypatch, event):
+    import gateway.delivery_ledger as dl
+    recorded = []
+
+    async def _noop(*_a, **_k):
+        return None
+    monkeypatch.setattr(dl, "ledger_enabled", lambda: True)
+    monkeypatch.setattr(dl, "record_obligation", lambda **kw: recorded.append(kw))
+    monkeypatch.setattr(dl, "mark_attempting", lambda *_a, **_k: None)
+    adapter = _Adapter()
+    oid = await adapter._record_delivery_obligation(event, "k", "ANSWER", adapter, False)
+    return oid, recorded
+
+
+@pytest.mark.asyncio
+async def test_a_slash_led_wakes_final_reply_is_ledgered(monkeypatch):
+    """Prism 3865a9b30ecf: the wake ran as a turn, so its reply gets delivery recovery like any turn's."""
+    event = await _deliver_wake_event(monkeypatch, "/model mid-turn queue: step 1 done")
+    oid, recorded = await _ledgered(monkeypatch, event)
+    assert oid and len(recorded) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_persons_slash_command_reply_is_still_not_ledgered(monkeypatch):
+    event = MessageEvent(text="/model x", message_type=MessageType.TEXT, source=_source(), message_id="m1")
+    oid, recorded = await _ledgered(monkeypatch, event)
+    assert oid is None and recorded == []
