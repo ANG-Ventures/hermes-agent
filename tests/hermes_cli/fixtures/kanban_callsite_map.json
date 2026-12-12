@@ -73,6 +73,7 @@
    "hermes_cli.kanban_handback_new_head.bounced_note",
    "hermes_cli.kanban_live_comments.handback_refusal",
    "hermes_cli.kanban_live_comments.poster_receipt",
+   "hermes_cli.kanban_live_comments.record_context",
    "hermes_cli.kanban_parser.live_band_default",
    "hermes_cli.kanban_requires_inherit.not_inherited_note",
    "hermes_cli.kanban_verb_input.build_coverage",
@@ -271,6 +272,7 @@
   "hermes_cli.kanban_handback_new_head.bounced_note": "local_policy",
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
   "hermes_cli.kanban_live_comments.poster_receipt": "local_policy",
+  "hermes_cli.kanban_live_comments.record_context": "local_policy",
   "hermes_cli.kanban_open_pr.find_done_with_open_pr": "admin",
   "hermes_cli.kanban_parser.live_band_default": "local_policy",
   "hermes_cli.kanban_pause_hold.clear_card": "local_only",
@@ -2457,6 +2459,12 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_live_comments.record_context",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
