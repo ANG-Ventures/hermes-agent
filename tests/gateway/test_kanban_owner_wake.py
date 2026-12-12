@@ -1538,3 +1538,80 @@ def test_routed_recipient_reads_both_producer_kinds():
     assert ow.routed_recipient({"kind": "mechanical_wake", "payload": p}) == "k"
     assert ow.routed_recipient({"kind": "review_deadman", "payload": p}) == "k"
     assert ow.routed_recipient({"kind": "mechanical_wake", "payload": dict(p, recipient_route="home")}) == ""
+
+
+# --- t_b087ccd7: a foreign session's comment on a parked card -------------------
+
+FOREIGN = "20261115_203225_eaba8156"
+
+
+def _parked(tid, status="scheduled"):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = ?, next_eligible_at = ? WHERE id = ?",
+                     (status, int(time.time()) + 6 * 3600, tid))
+
+
+def _comment(env, tid, body, *, session=FOREIGN, author="default"):
+    env["monkeypatch"].setenv("HERMES_SESSION_ID", session)
+    try:
+        with kb.connect_closing() as conn:
+            kb.add_comment(conn, tid, author, body)
+    finally:
+        env["monkeypatch"].delenv("HERMES_SESSION_ID", raising=False)
+
+
+def _comment_state(env):
+    state = ow.WakeState(Path(get_hermes_home()) / "gateway" / "c.json")
+    state.cursors = {"default": 0}
+    return state
+
+
+def test_foreign_comment_on_deferred_card_wakes_owner_once(env):
+    tid = _card(env, title="review desk card")
+    _parked(tid)
+    ruling = "Filer ruling: hold lifted, the desk lands it. " + "x" * 400
+    _comment(env, tid, ruling)
+    state = _comment_state(env)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=state)) == 1
+    text = _one_turn(env, env["adapter"].handled)
+    assert tid in text and FOREIGN in text and "commented while the card is scheduled" in text
+    assert ruling[:300] in text and ruling[:301] not in text, "first 300 chars only"
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0 + ow.COALESCE_SECONDS + 1, state=state)) == 0
+
+
+def test_second_foreign_comment_within_debounce_does_not_wake(env):
+    tid = _card(env)
+    _parked(tid, "blocked")
+    _comment(env, tid, "first ruling")
+    state = _comment_state(env)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=state)) == 1
+    _comment(env, tid, "second ruling, a minute later")
+    assert asyncio.run(ow.tick(env["runner"], now=1060.0, state=state)) == 0
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0 + ow.COALESCE_SECONDS + 1, state=state)) == 0
+    assert len(env["adapter"].handled) == 1 and not state.pending
+
+
+@pytest.mark.parametrize(("author", "session"), [
+    ("kanban", FOREIGN), ("obligations", FOREIGN), ("detached-run", FOREIGN),
+    ("unverified:default", FOREIGN), ("default", "cron_abc123_20261211"),
+])
+def test_machine_comment_on_parked_card_does_not_wake(env, author, session):
+    tid = _card(env)
+    _parked(tid)
+    _comment(env, tid, "automation line", session=session, author=author)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 0
+    assert env["adapter"].handled == []
+
+
+def test_own_session_comment_on_parked_card_does_not_wake(env):
+    tid = _card(env)
+    _parked(tid)
+    _comment(env, tid, "note to self", session=env["owner"].session_id)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 0
+    assert env["adapter"].handled == []
+
+
+def test_foreign_comment_on_running_card_does_not_wake(env):
+    tid = _card(env)
+    _comment(env, tid, "fyi")
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 0
