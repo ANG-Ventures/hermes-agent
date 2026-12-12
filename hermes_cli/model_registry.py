@@ -550,7 +550,7 @@ def _pricing_rates(pricing: Any) -> Optional[dict[str, str]]:
     return out if "input" in out and "output" in out else None
 
 
-#: Hermes-side picker alias of a Codex id; it shares its base id's row for family, efforts,
+#: Hermes-side picker alias of a Codex id; it shares its base id's row for family,
 #: lane windows and speed tiers (pricing and the API context keep their exact-id lookup).
 _PICKER_ALIAS_SUFFIX = "-900k"
 
@@ -567,24 +567,6 @@ def registry_family(model: Optional[str]) -> Optional[str]:
     row = _meta_row_or_base(model)
     family = row.get("family") if row else None
     return family.strip().lower() if isinstance(family, str) and family.strip() else None
-
-
-def registry_efforts(model: Optional[str]) -> Optional[tuple[str, ...]]:
-    """The row's ``efforts`` list as given (lower-cased strings), else None. The caller drops the
-    levels it does not know; an empty or malformed list is None."""
-    row = _meta_row_or_base(model)
-    efforts = row.get("efforts") if row else None
-    if not isinstance(efforts, list):
-        return None
-    out = tuple(e.strip().lower() for e in efforts if isinstance(e, str) and e.strip())
-    return out or None
-
-
-def registry_default_effort(model: Optional[str]) -> Optional[str]:
-    """The row's ``default_effort`` (lower-cased), else None."""
-    row = _meta_row_or_base(model)
-    value = row.get("default_effort") if row else None
-    return value.strip().lower() if isinstance(value, str) and value.strip() else None
 
 
 def registry_lane_context(model: Optional[str], lane: str) -> dict[str, int]:
@@ -617,8 +599,6 @@ __all__ = [
     "PRICING_KEYS",
     "model_meta_view",
     "registry_context_length",
-    "registry_default_effort",
-    "registry_efforts",
     "registry_family",
     "registry_lane_context",
     "registry_pricing",

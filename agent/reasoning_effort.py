@@ -163,42 +163,16 @@ def _registry_read(name: str, model: str):
         return None
 
 
-#: Levels a view row's ``efforts`` may put on a ladder: every ``EFFORT_LADDER`` level except the
-#: Hermes-internal ``ultra``, which no wire accepts. Anything else the row lists is ignored.
-_VIEW_WIRE_EFFORTS: tuple[str, ...] = tuple(level for level in EFFORT_LADDER if level != "ultra")
-
-
-def registry_effort_ladder(model: Optional[str]) -> Optional[tuple[str, ...]]:
-    """The effort ladder of ``model``'s view row (``efforts``), low->high, unknown levels dropped;
-    None when the row has no usable ``efforts``."""
-    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
-    listed = _registry_read("registry_efforts", bare) if bare else None
-    if not listed:
-        return None
-    ladder = tuple(level for level in _VIEW_WIRE_EFFORTS if level in listed)
-    return ladder or None
-
-
-def registry_effort_default(model: Optional[str]) -> Optional[str]:
-    """``model``'s view-row ``default_effort`` when it is on the row's ladder, else None."""
-    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
-    default = _registry_read("registry_default_effort", bare) if bare else None
-    ladder = registry_effort_ladder(bare) or ()
-    return default if default in ladder else None
-
-
 def codex_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
-    """Supported effort set for an OpenAI/Codex Responses model. A view row's ``efforts`` may only
-    narrow the built-in vocabulary, never add a level the native wire rejects."""
+    """Supported effort set for an OpenAI/Codex Responses model."""
     bare = (model or "").strip().lower().rsplit("/", 1)[-1]
     if is_astra_model(model) or bare.startswith(NO_DISABLE_TIER_PREFIXES):
-        native = CODEX_ASTRA_EFFORTS
-    elif "gpt-5.6" in bare or bare.startswith(GPT6_TIER_PREFIXES) or bare in DAYBREAK_MODEL_IDS:
-        native = CODEX_GPT56_EFFORTS
-    else:
-        native = CODEX_LEGACY_EFFORTS
-    row_ladder = registry_effort_ladder(model)
-    return native if row_ladder is None else tuple(level for level in native if level in row_ladder)
+        return CODEX_ASTRA_EFFORTS
+    return (
+        CODEX_GPT56_EFFORTS
+        if "gpt-5.6" in bare or bare.startswith(GPT6_TIER_PREFIXES) or bare in DAYBREAK_MODEL_IDS
+        else CODEX_LEGACY_EFFORTS
+    )
 
 
 def kimi_supported_efforts(model: Optional[str]) -> tuple[str, ...]:

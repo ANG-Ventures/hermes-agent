@@ -1,9 +1,10 @@
 """One-row rollout: a new model id needs no runtime code edit.
 
 The registry view (``<root>/config/model-meta.json``) already carried ``context`` and four price keys. This
-extends the read to ``family``, ``efforts`` / ``default_effort``, ``pricing.tiers``, ``lane_context`` and
-``speed_tiers``, so an id in no built-in table (``gpt-9.1-astra`` below) behaves like a built-in Astra from its
-row alone. Ids with no row keep the built-in answers.
+extends the read to ``family``, ``pricing.tiers``, ``lane_context`` and ``speed_tiers``, so an id in no
+built-in table (``gpt-9.1-astra`` below) behaves like a built-in Astra from its row alone. Ids with no row keep
+the built-in answers. A row's ``efforts`` / ``default_effort`` are not read: every effort decision follows the
+built-in tables, reached through ``family`` for a row-only Astra.
 """
 import json
 import os
@@ -92,6 +93,15 @@ def _reasoning(model, effort=None, **params):
     return _resolve_reasoning(model, {"reasoning_config": cfg, "is_codex_backend": True, "base_url": CODEX_URL, **params})
 
 
+def _wire_reasoning(model, base_url, reasoning_config, provider=None, **params):
+    from agent.transports.codex import ResponsesApiTransport
+
+    kw = ResponsesApiTransport().build_kwargs(
+        model=model, messages=[{"role": "user", "content": "Hi"}], tools=[], base_url=base_url,
+        provider=provider, reasoning_config=reasoning_config, **params)
+    return (kw.get("reasoning") or {}).get("effort")
+
+
 # ── family ───────────────────────────────────────────────────────────────
 
 
@@ -114,27 +124,42 @@ def test_native_compaction_follows(view):
     assert is_native_compaction_model(ID, provider="openai-codex", base_url=CODEX_URL)
 
 
-# ── efforts / default_effort ─────────────────────────────────────────────
+# ── efforts: built-in tables only; ``family`` is the one row input ───────
 
 
 @pytest.mark.parametrize("model", [ID, f"openai-codex/{ID}", f"{ID}-900k"])
-def test_row_ladder(view, model):
-    # ``ultra`` is Hermes-internal (never a wire level), so the row's ladder sends low..max.
+def test_family_row_gets_the_builtin_astra_ladder(view, model):
+    # Same ladder and sanitizer as gpt-6.2-astra: the row's ``efforts`` / ``default_effort`` play no part.
     assert codex_supported_efforts(model) == CODEX_ASTRA_EFFORTS
+    assert codex_supported_efforts(model) == codex_supported_efforts("gpt-6.2-astra")
+    assert _reasoning(model) == _reasoning("gpt-6.2-astra")
+    assert _reasoning(model, "none") == _reasoning("gpt-6.2-astra", "none")
 
 
-def test_row_ladder_without_none_keeps_no_disable_on_a_relay(view):
+def _effort_decisions(model):
     from agent.transports.codex import _codex_efforts_for_route
+    from hermes_cli.models import github_model_reasoning_efforts
 
-    assert _codex_efforts_for_route(ID, "http://127.0.0.1:18812/v1") == CODEX_ASTRA_EFFORTS
+    relay = "http://127.0.0.1:18812/v1"
+    return (
+        is_astra_model(model), codex_supported_efforts(model), _codex_efforts_for_route(model, relay),
+        _reasoning(model), _reasoning(model, "xhigh"), _reasoning(model, "minimal"),
+        _wire_reasoning(model, relay, {"enabled": False}, provider="custom:relay"),
+        _wire_reasoning(model, relay, {"effort": "max"}, provider="custom:relay"),
+        _wire_reasoning(model, CODEX_URL, {"effort": "minimal"}, is_codex_backend=True),
+        github_model_reasoning_efforts(model),
+        _wire_reasoning(model, "https://api.githubcopilot.com", {"effort": "high"}, is_github_responses=True,
+                        github_reasoning_extra={"effort": "high"}),
+    )
 
 
-def test_row_default_and_unknown_levels(view):
-    assert codex_supported_efforts(OTHER) == ("none", "low", "medium", "high")  # ``persistent`` ignored
-    assert _reasoning(OTHER) == ("high", True)  # row default when unset
-    assert _reasoning(OTHER, "xhigh") == ("high", True)  # clamped onto the row ladder
-    assert _reasoning(ID) == ("medium", True)
-    assert _reasoning(ID, "ultra") == ("max", True)
+@pytest.mark.parametrize("model", [OTHER, "gpt-6.3-astra", "gpt-6-astra", "gpt-5.5"])
+def test_row_efforts_and_default_effort_are_ignored(home, model):
+    # A row with no ``family`` but with ``efforts`` / ``default_effort``: every effort decision is main's.
+    before = _effort_decisions(model)  # no view file at all
+    _write(home, "model-meta.json", {"models": {model: {
+        "efforts": ["minimal", "low", "persistent"], "default_effort": "low", "context": 400000}}})
+    assert _effort_decisions(model) == before
 
 
 # ── pricing.tiers ────────────────────────────────────────────────────────
@@ -240,42 +265,6 @@ def test_row_bump_never_lowers_a_larger_catalog_window(home):
     assert _codex_ctx(ID, live=live) == 1_000_000
 
 
-def _wire_reasoning(model, base_url, reasoning_config, provider=None, **params):
-    from agent.transports.codex import ResponsesApiTransport
-
-    kw = ResponsesApiTransport().build_kwargs(
-        model=model, messages=[{"role": "user", "content": "Hi"}], tools=[], base_url=base_url,
-        provider=provider, reasoning_config=reasoning_config, **params)
-    return (kw.get("reasoning") or {}).get("effort")
-
-
-def test_relay_ladder_with_none_is_limited_to_the_row(home):
-    _write(home, "model-meta.json", {"models": {ID: {"family": "astra", "efforts": ["none", "low"]}}})
-    assert _wire_reasoning(ID, "https://relay.example/v1", {"effort": "high"}) == "low"
-    assert _wire_reasoning(ID, "https://relay.example/v1", {"enabled": False}) == "none"
-
-
-def test_row_never_widens_the_native_codex_vocabulary(home):
-    # Native Codex rejects ``minimal`` for an Astra: a row listing it narrows nothing, ``minimal`` clamps to low.
-    _write(home, "model-meta.json", {"models": {"gpt-6.3-astra": {"efforts": ["minimal", "low"]}}})
-    assert codex_supported_efforts("gpt-6.3-astra") == ("low",)
-    assert _wire_reasoning("gpt-6.3-astra", CODEX_URL, {"effort": "minimal"}, is_codex_backend=True) == "low"
-
-
-def test_custom_relay_declaration_never_widens_the_row_ladder(view):
-    # The custom profile declares ``none``; the row omits it, so the disable is not sent.
-    assert _wire_reasoning(ID, "http://127.0.0.1:18812/v1", {"enabled": False}, provider="custom:relay") is None
-    assert _wire_reasoning(ID, "http://127.0.0.1:18812/v1", {"effort": "max"}, provider="custom:relay") in ROW["efforts"]
-
-
-@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6-astra", "gpt-5.5"])
-@pytest.mark.parametrize("cfg", [{"enabled": False}, {"effort": "high"}, None])
-def test_ids_without_a_row_ladder_keep_their_relay_wire(home, model, cfg):
-    before = _wire_reasoning(model, "http://127.0.0.1:18812/v1", cfg, provider="custom:relay")
-    _write(home, "model-meta.json", {"models": {ID: ROW, OTHER: OTHER_ROW}})
-    assert _wire_reasoning(model, "http://127.0.0.1:18812/v1", cfg, provider="custom:relay") == before
-
-
 @pytest.mark.parametrize("tiers,expect", [([], frozenset()), ([1, None, " "], None), (["Priority"], frozenset({"priority"}))])
 def test_speed_tiers_parsing(home, tiers, expect):
     from hermes_cli.model_registry import registry_speed_tiers
@@ -289,32 +278,3 @@ def test_auto_provider_fast_honours_the_row(view):
 
     cap = resolve_fast_mode_capability_for_configured_route(model=ID, provider="auto", api_mode="chat_completions")
     assert cap.supported
-
-
-def test_copilot_efforts_are_narrowed_to_the_row(home):
-    # Copilot's own list may only be narrowed by a row ladder, never widened.
-    from hermes_cli.models import github_model_reasoning_efforts
-
-    before = github_model_reasoning_efforts("gpt-6-astra")
-    assert "high" in before
-    _write(home, "model-meta.json", {"models": {"gpt-6-astra": {"efforts": ["low", "minimal"]}}})
-    assert github_model_reasoning_efforts("gpt-6-astra") == [lvl for lvl in before if lvl == "low"]
-
-
-def test_copilot_responses_extra_is_held_to_the_row(home):
-    _write(home, "model-meta.json", {"models": {"gpt-6-astra": {"efforts": ["low"]}}})
-    assert _wire_reasoning("gpt-6-astra", "https://api.githubcopilot.com", {"effort": "high"},
-                           is_github_responses=True, github_reasoning_extra={"effort": "high"}) == "low"
-
-
-@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-5.5"])
-def test_copilot_without_a_row_ladder_is_unchanged(home, model):
-    from hermes_cli.models import github_model_reasoning_efforts
-
-    before = (github_model_reasoning_efforts(model), _wire_reasoning(
-        model, "https://api.githubcopilot.com", {"effort": "high"}, is_github_responses=True,
-        github_reasoning_extra={"effort": "high"}))
-    _write(home, "model-meta.json", {"models": {ID: ROW, OTHER: OTHER_ROW}})
-    assert (github_model_reasoning_efforts(model), _wire_reasoning(
-        model, "https://api.githubcopilot.com", {"effort": "high"}, is_github_responses=True,
-        github_reasoning_extra={"effort": "high"})) == before

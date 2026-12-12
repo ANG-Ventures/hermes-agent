@@ -15,7 +15,7 @@ from agent.reasoning_effort import (
     XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, is_astra_model,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
-    codex_supported_efforts, registry_effort_default, registry_effort_ladder,
+    codex_supported_efforts,
 )
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall
@@ -309,8 +309,7 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     resolves to ``("none", False)`` so the disable goes on the wire instead of being omitted — omitting
     it re-enables the model's default effort (gpt-5.6 defaults to ``medium``, #75227).
     """
-    # Unset effort: the model's view-row ``default_effort`` when it has one, else medium.
-    reasoning_effort, reasoning_enabled = registry_effort_default(model) or "medium", True
+    reasoning_effort, reasoning_enabled = "medium", True
     reasoning_config = params.get("reasoning_config")
     if reasoning_config and isinstance(reasoning_config, dict):
         if reasoning_config.get("enabled") is False:
@@ -336,10 +335,8 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
         declared = None
         if not (is_codex_backend or _is_openai_api_origin(base_url)):
             declared = _profile_declared_efforts(params.get("provider"), model, base_url)
-        if declared is not None:
-            supported = _limit_to_row_ladder(declared, model)
-        else:
-            supported = _codex_efforts_for_route(model, base_url, is_codex_backend=is_codex_backend)
+        supported = declared if declared is not None else _codex_efforts_for_route(
+            model, base_url, is_codex_backend=is_codex_backend)
         if not supported:
             return None, False
     if not reasoning_enabled:
@@ -414,35 +411,12 @@ def _codex_efforts_for_route(model: Any, base_url: Any, *, is_codex_backend: boo
             return ()
     # An id in NO_DISABLE_TIER_PREFIXES (gpt-6.2-astra, gpt-6.3-astra) keeps its own ladder on a relay: the legacy set
     # carries ``none``, which both origins 400 for it (measured 2026-11-18, t_eb830c20).
-    # A view row whose ``efforts`` omit ``none`` is the same no-disable case.
     bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
-    row_ladder = registry_effort_ladder(model)
-    no_disable = bare.startswith(NO_DISABLE_TIER_PREFIXES) or (row_ladder is not None and "none" not in row_ladder)
-    if is_astra_model(model) and not no_disable and not (
+    if is_astra_model(model) and not bare.startswith(NO_DISABLE_TIER_PREFIXES) and not (
         is_codex_backend or _is_official_openai_responses_route(model, base_url)
     ):
-        return _limit_to_row_ladder(CODEX_LEGACY_EFFORTS, model)
-    return _limit_to_row_ladder(codex_supported_efforts(str(model or "")), model)
-
-
-def _limit_to_row_ladder(supported: tuple, model: Any) -> tuple:
-    """The one effort gate for an id whose view row lists ``efforts``: that ladder holds on every route,
-    and a route's own vocabulary (or an endpoint's declaration) may only narrow it. An id with no row
-    ladder gets ``supported`` back unchanged."""
-    row_ladder = registry_effort_ladder(model)
-    if row_ladder is None:
-        return supported
-    return tuple(level for level in supported if str(level).strip().lower() in row_ladder)
-
-
-def _github_extra_on_row_ladder(extra: Any, model: Any) -> Any:
-    """Copilot's verbatim reasoning payload, its ``effort`` held to the row ladder (clamped, never escalated
-    past the row); None when no row level fits. An id with no row ladder gets ``extra`` back unchanged."""
-    row_ladder = registry_effort_ladder(model)
-    if row_ladder is None or not isinstance(extra, dict) or extra.get("effort") is None:
-        return extra
-    effort = clamp_effort(str(extra["effort"]).strip().lower(), row_ladder)
-    return {**extra, "effort": effort} if effort in row_ladder else None
+        return CODEX_LEGACY_EFFORTS
+    return codex_supported_efforts(str(model or ""))
 
 
 def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url: Any) -> None:
@@ -644,9 +618,8 @@ def _reasoning_fields(
             fields["reasoning"] = {"effort": effort}
     elif enabled:
         if is_github_responses:
-            extra = _github_extra_on_row_ladder(params.get("github_reasoning_extra"), model)
-            if extra is not None:
-                fields["reasoning"] = extra
+            if params.get("github_reasoning_extra") is not None:
+                fields["reasoning"] = params["github_reasoning_extra"]
         else:
             fields["reasoning"] = {"effort": effort, "summary": "auto"}
             fields["include"] = include
