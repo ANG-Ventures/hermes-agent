@@ -380,3 +380,58 @@ async def test_restart_replayed_textless_voice_reaches_model_input_after_retry(t
     assert all("restart_replay=yes" in line for line in lines)
     assert "outcome=transcribed" in lines[2]
     _assert_metadata_only(caplog, "what did I miss", "/cache/audio", "m-restart")
+
+
+# --- Prism round 1 (ab1a225fb96a, b49f8b9ffe33, f7171a16af96): classification and attempt counting ---
+
+
+@pytest.mark.parametrize("error", [
+    "HTTP Error 502: Bad Gateway",          # urllib's wording for a 5xx
+    "Model is still loading, retry later",  # server up, model not loaded yet
+])
+@pytest.mark.asyncio
+async def test_urllib_5xx_and_model_still_loading_are_retried(error):
+    runner = _bare_runner()
+    err = {"success": False, "transcript": "", "error": error}
+    stt = _Script({"/cache/audio/a.ogg": [err, _ok("open the garage")]})
+    with patch(_STT, side_effect=stt), patch(_LOCAL, return_value=_NO_LOCAL):
+        text, transcripts = await runner._enrich_message_with_transcription(_PLACEHOLDER, ["/cache/audio/a.ogg"])
+    assert stt.calls == ["/cache/audio/a.ogg"] * 2
+    assert transcripts == ["open the garage"] and text == '"open the garage"'
+
+
+@pytest.mark.asyncio
+async def test_missing_file_whose_name_contains_timeout_is_not_retried_nor_called_available():
+    """The path is not error wording: 'Audio file not found: .../timeout.ogg' is a missing file."""
+    runner = _bare_runner()
+    path = "/cache/audio/timeout.ogg"
+    err = {"success": False, "transcript": "", "error": f"Audio file not found: {path}"}
+    stt = _Script({path: [err]})
+    clips = []
+    token = run_inbound._STT_CLIPS.set(clips)
+    try:
+        with patch(_STT, side_effect=stt), patch(_LOCAL, return_value=err):
+            text, transcripts = await runner._enrich_message_with_transcription(_PLACEHOLDER, [path])
+    finally:
+        run_inbound._STT_CLIPS.reset(token)
+    assert stt.calls == [path]
+    assert transcripts == [] and "missing" in text and "Do not guess" in text
+    assert "available at" not in text and "unavailable" not in text
+    assert [c["retry_class"] for c in clips] == ["missing"] and clips[0]["attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_503_then_raised_value_error_counts_two_attempts():
+    runner = _bare_runner()
+    err = {"success": False, "transcript": "", "error": "Mistral STT API error (HTTP 503): overloaded"}
+    stt = _Script({"/cache/audio/a.ogg": [err, ValueError("decoder rejected the stream")]})
+    clips = []
+    token = run_inbound._STT_CLIPS.set(clips)
+    try:
+        with patch(_STT, side_effect=stt), patch(_LOCAL, return_value=_NO_LOCAL):
+            text, transcripts = await runner._enrich_message_with_transcription(_PLACEHOLDER, ["/cache/audio/a.ogg"])
+    finally:
+        run_inbound._STT_CLIPS.reset(token)
+    assert stt.calls == ["/cache/audio/a.ogg"] * 2
+    assert transcripts == [] and "could not be transcribed" in text
+    assert len(clips) == 1 and clips[0]["attempts"] == 2 and clips[0]["retry_class"] == "error"
