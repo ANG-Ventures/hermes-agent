@@ -135,3 +135,34 @@ def test_foreground_wait_is_what_is_left_of_the_deadline_after_setup(monkeypatch
         terminal_mod.terminal_tool(command="echo started; sleep 30")
     assert len(waits) == 1
     assert 1 <= waits[0] <= 4, waits  # 7 s budget minus >= 3 s of setup, never the full 7
+
+
+def test_human_approval_wait_does_not_shorten_the_foreground_wait(monkeypatch, tmp_path):
+    """Prism 04b20f17df3b: the executor extends its deadline by the human approval wait, so the
+    remaining-budget clamp must not count it. Approval answered after 8 s, executor deadline 12 s
+    (safe wait 7 s), timeout 6: the command gets its 6 s, not a 1 s floor."""
+    import time as _time
+
+    import tools.terminal_tool as terminal_mod
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "12")
+
+    def _approval_after_8s(command, env_type, config, *, force):
+        _time.sleep(8)
+        return terminal_mod._ApprovalVerdict(approved_run=True)
+
+    waits = []
+
+    def _capture(command, env, plan, **kwargs):
+        waits.append(plan.effective_timeout)
+        return json.dumps({"output": "done", "exit_code": 0, "error": None})
+
+    monkeypatch.setattr(terminal_mod, "_run_approval_guards", _approval_after_8s)
+    monkeypatch.setattr(terminal_mod, "_run_foreground", _capture)
+    with patch("tools.terminal_tool._get_env_config", return_value=_env_config(str(tmp_path))), \
+         patch("tools.terminal_tool._start_cleanup_thread"), \
+         patch("tools.terminal_tool._check_all_guards", return_value={"approved": True}):
+        out = terminal_mod.terminal_tool(command="sleep 2; echo done", timeout=6)
+    assert json.loads(out)["output"] == "done"
+    assert waits == [6], waits
