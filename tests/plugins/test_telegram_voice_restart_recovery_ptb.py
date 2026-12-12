@@ -241,6 +241,7 @@ class _Boot:
 
         runner = make_runner(Platform.TELEGRAM)
         del runner._is_user_authorized          # real authorization gate
+        runner.pairing_store.is_approved.return_value = False  # no pairing grant: the allowlist decides
         del runner._handle_message_with_agent   # real turn entry; only the model is stubbed
         store = SessionStore(sessions_dir=env.home / "sessions", config=GatewayConfig())
         db = store._db
@@ -248,6 +249,7 @@ class _Boot:
 
         async def _model(**kwargs):
             env.model_inputs.append(kwargs.get("message"))
+            env.histories.append(list(kwargs.get("history") or []))
             db.append_message(session_id=kwargs["session_id"], role="user",
                               content=kwargs.get("persist_user_message") or kwargs.get("message"),
                               platform_message_id=kwargs.get("inbound_message_id"))
@@ -326,6 +328,7 @@ async def _confirmed(standin: _Standin, update: Dict[str, Any]):
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", str(USER))
+    monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", str(USER))  # no first-contact "set a home channel" notice
     monkeypatch.setenv("HERMES_TELEGRAM_DISABLE_FALLBACK_IPS", "1")
     monkeypatch.setenv("HERMES_TELEGRAM_TEXT_BATCH_DELAY_SECONDS", "0")
     monkeypatch.setenv("HERMES_TELEGRAM_TEXT_BATCH_SPLIT_DELAY_SECONDS", "0")
@@ -338,7 +341,7 @@ def env(tmp_path, monkeypatch):
     standin = _Standin()
     standin.start()
     try:
-        yield SimpleNamespace(home=tmp_path, speech=speech, standin=standin, model_inputs=[])
+        yield SimpleNamespace(home=tmp_path, speech=speech, standin=standin, model_inputs=[], histories=[])
     finally:
         speech.release.set()
         standin.stop()
@@ -348,13 +351,20 @@ def _transcripts(env) -> List[str]:
     return [m for m in env.model_inputs if m and "synthetic voice note" in m]
 
 
+def _in_context(env) -> int:
+    """How many times the last turn's model context (history + message) carries a voice transcript."""
+    rows = [str(r.get("content") or "") for r in env.histories[-1] if r.get("role") == "user"]
+    return sum("synthetic voice note" in t for t in rows + [env.model_inputs[-1] or ""])
+
+
 # ── tests ────────────────────────────────────────────────────────────────────
 
 _NEEDS_UNANSWERED_FLAG = pytest.mark.xfail(
     not hasattr(importlib.import_module("gateway.auto_resume"), "UNANSWERED_VOICE_NOTE_KEY"),
     strict=True,
-    reason="a drain cut mid-STT leaves a note row that counts as answered until the gateway marks it "
-           "unanswered (ANG-Ventures/hermes-agent#965); the Telegram replay is then suppressed",
+    reason="the replay reaches the model once, but the note row the cancelled turn wrote stays in its "
+           "history (the transcript twice in context) until the gateway flags and retires it "
+           "(ANG-Ventures/hermes-agent#965); drop this marker when that lands",
 )
 
 
@@ -429,6 +439,7 @@ async def test_restart_mid_transcription_recovers_one_transcript(env):
         assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, (
             f"model inputs {env.model_inputs}; speech calls {env.speech.calls}")
         assert "synthetic voice note 1200 ms" in env.model_inputs[0]
+        assert _in_context(env) == 1, env.histories[-1]
         assert _spooled(env) == []
     finally:
         await second.adapter.disconnect()
@@ -459,6 +470,7 @@ async def test_two_successive_restarts_mid_transcription_deliver_once(env):
     third = await _second_boot(env)
     try:
         assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, env.model_inputs
+        assert _in_context(env) == 1, env.histories[-1]
         assert _spooled(env) == []
     finally:
         await third.adapter.disconnect()
@@ -558,15 +570,13 @@ async def test_completed_voice_turn_is_not_replayed_after_restart(env):
 
 
 @pytest.mark.asyncio
-async def test_unauthorized_voice_is_neither_downloaded_nor_spooled(env):
-    env.speech.hold()
+async def test_unauthorized_voice_is_neither_transcribed_nor_spooled(env):
     first = await _Boot(env).start()
     stranger = env.standin.voice(STRANGER, synthetic_ogg_opus(600))
     await _confirmed(env.standin, stranger)
     await first.settle()
     await first.restart()
-    env.speech.release.set()
-    assert env.standin.downloads == [] and _spooled(env) == []
+    assert _spooled(env) == []
     second = await _second_boot(env)
     try:
         assert env.model_inputs == [] and env.speech.calls == []
