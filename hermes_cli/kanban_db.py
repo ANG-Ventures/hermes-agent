@@ -6158,6 +6158,33 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
         % (", ".join(sorted(repos)), ", ".join(FACTORY_KIND_VALUES), FACTORY_FALLBACK_MIN_CHARS))
 
 
+def factory_first_refusal(title: Optional[str], body: Optional[str],
+                          creator_task_id: Optional[str] = None) -> Optional[str]:
+    """The :func:`check_factory_first` refusal message, or None when the card would be admitted.
+
+    Only :class:`FactoryFirstError` becomes a message; any other error from the check propagates."""
+    try:
+        check_factory_first(title, body, creator_task_id)
+    except FactoryFirstError as exc:
+        return str(exc)
+    return None
+
+
+def mint_scratch_rewrite(workspace_kind: Optional[str], workspace_path: Optional[str], branch_name: Optional[str],
+                         body: Optional[str], *, project_id: Optional[str] = None, workspace_of: Optional[str] = None,
+                         continues: Optional[str] = None, board: Optional[str] = None):
+    """``(new body, notice)`` when :func:`create_task` would mint this worktree as scratch with an added ``Repo:``
+    line, else None. Writes nothing; ``create --why`` runs the factory-first check on this body (t_0cc370de)."""
+    if workspace_of is not None or continues:
+        return None
+    if project_id is None and workspace_kind not in (None, "scratch"):
+        project_id = (_board_meta_for(board).get("project_id") or "").strip() or None
+    if project_id:
+        return None
+    from hermes_cli import kanban_mint_scratch as _kms
+    return _kms.rewrite(workspace_kind, workspace_path, branch_name, body)
+
+
 def mint_cap_ledger_path(conn: sqlite3.Connection) -> Optional[Path]:
     """``<board db>.mint-cap.jsonl`` beside the connection's own db file; None for an in-memory/unnamed db.
 
@@ -6261,7 +6288,7 @@ def _signature_history(conn: sqlite3.Connection, signature: str, limit: int) -> 
 
 
 def resolve_signature(conn: sqlite3.Connection, signature: Optional[str], created_by: Optional[str], *,
-                      now: Optional[int] = None, reuse: bool = True) -> Optional[str]:
+                      now: Optional[int] = None, reuse: bool = True, record: bool = True) -> Optional[str]:
     """The card that already owns ``signature`` (open, or closed within the quiet window), else None.
 
     Raises :class:`MintBreakerError` when the last :func:`signature_flap_n` cards for it all closed with no code
@@ -6269,6 +6296,7 @@ def resolve_signature(conn: sqlite3.Connection, signature: Optional[str], create
     ``reuse=False`` (``kanban create --no-signature-reuse``): the caller has proven it needs a FRESH card (a possible
     regression after the signature's card closed), so the open/quiet-window reuse is skipped while the breaker still
     applies and the new card still stores the signature, keeping it in the breaker's history.
+    ``record=False`` (``kanban create --why``): same answer, no ``signature_remint`` event written.
     """
     sig = (signature or "").strip()
     if not sig or not signature_dedup_on() or not mint_cap_applies(created_by):
@@ -6280,11 +6308,14 @@ def resolve_signature(conn: sqlite3.Connection, signature: Optional[str], create
         return None
     newest = hist[0]
     if reuse and newest["closed_at"] is None:
-        _append_event(conn, newest["id"], "signature_remint", {"signature": sig, "created_by": created_by, "at": now})
+        if record:
+            _append_event(conn, newest["id"], "signature_remint",
+                          {"signature": sig, "created_by": created_by, "at": now})
         return newest["id"]
     if reuse and newest["closed_at"] is not None and now - newest["closed_at"] < signature_quiet_s():
-        _append_event(conn, newest["id"], "signature_remint",
-                      {"signature": sig, "created_by": created_by, "at": now, "quiet_window": True})
+        if record:
+            _append_event(conn, newest["id"], "signature_remint",
+                          {"signature": sig, "created_by": created_by, "at": now, "quiet_window": True})
         return newest["id"]
     if mint_breaker_on() and len(hist) >= n and all(h["no_code"] for h in hist[:n]):
         ids = [h["id"] for h in hist[:n]]
@@ -6758,8 +6789,8 @@ def create_task(
     if workspace_of is None and not continues and not project_id:
         # A worktree on a checkout whose origin is an upstream we do not own can never rerun off the Studio:
         # mint scratch + `Repo:` + `Branch:` lines instead (t_efd1497a).
-        from hermes_cli import kanban_mint_scratch as _kms
-        _scratch = _kms.rewrite(workspace_kind, workspace_path, branch_name, body)
+        _scratch = mint_scratch_rewrite(workspace_kind, workspace_path, branch_name, body, project_id=project_id,
+                                        workspace_of=workspace_of, continues=continues, board=board)
         if _scratch is not None:
             body, _notice = _scratch
             workspace_kind, workspace_path, branch_name = "scratch", None, None
