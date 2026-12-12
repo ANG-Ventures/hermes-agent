@@ -1209,6 +1209,41 @@ def _stamp_api_content_sidecar(
             logger.warning("api_content backfill failed for session=%s", agent.session_id or "none", exc_info=True)
 
 
+def quarantine_oversized_user_prompt(
+    agent: Any, row: Dict[str, Any], typed: str, handoff: Optional[Dict[str, Any]],
+) -> bool:
+    """Keep the original in display metadata and atomically replace both replay sources."""
+    from agent.message_metadata import OVERSIZED_USER_PROMPT, WITHHELD_PROMPT
+    from agent.session_persistence import _content_with_turn_override, _persist_lock, PENDING_USER_CONTENT_REWRITE
+
+    placeholder = OVERSIZED_USER_PROMPT
+    if handoff is not None:
+        handoff_text = flatten_message_text(handoff.get("content")).strip()
+        if handoff_text:
+            placeholder = f"{handoff_text}\n\n{placeholder}"
+    else:
+        placeholder = _content_with_turn_override(row, row.get("content"), placeholder)
+    metadata = {WITHHELD_PROMPT: typed}
+    with _persist_lock(agent):
+        db = getattr(agent, "_session_db", None)
+        row_id = row.get("_row_id") or row.get("_db_persisted_row_id")
+        if db is not None and isinstance(row_id, int):
+            try:
+                if not db.set_user_message_content(agent.session_id, row_id, placeholder,
+                                                   display_metadata_patch=metadata, clear_api_content=True):
+                    return False
+            except Exception:
+                logger.warning("Oversized user prompt rewrite failed for session=%s row=%s",
+                               agent.session_id, row_id, exc_info=True)
+                return False
+        row.pop(PENDING_USER_CONTENT_REWRITE, None)
+        row.pop("api_content", None)
+        row["content"] = placeholder
+        row["display_metadata"] = {**(row.get("display_metadata") or {}), **metadata}
+        agent._persist_user_message_override = OVERSIZED_USER_PROMPT
+    return True
+
+
 def _append_multimodal_context(
     agent: Any, turn_user_msg: Dict[str, Any], ext_prefetch_cache: str, plugin_user_context: str,
     *, preflight_compressed: bool,

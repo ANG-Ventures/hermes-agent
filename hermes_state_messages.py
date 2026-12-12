@@ -19,7 +19,8 @@ from agent.context_compressor import (
 from agent.memory_manager import sanitize_context
 from agent.message_metadata import (
     CANONICAL_ROW, DB_ROW_SNAPSHOT, MESSAGE_UID, TOOL_CALL_UID, TOOL_CALL_UIDS,
-    index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid, mint_uid, stamp_message_uid)
+    index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid, mint_uid, stamp_message_uid,
+    OVERSIZED_USER_PROMPT, WITHHELD_PROMPT)
 from agent.message_sanitization import _sanitize_surrogates, coalesce_tool_call_id
 from hermes_cli.timefmt import coerce_epoch
 from hermes_state_common import (
@@ -1365,15 +1366,17 @@ class SessionMessagesMixin:
             row_id, display_metadata_patch)
 
     def set_user_message_content(self, session_id: str, row_id: int, content: Any,
-                                 display_metadata_patch: Optional[Dict[str, Any]] = None) -> int:
+                                 display_metadata_patch: Optional[Dict[str, Any]] = None, *,
+                                 clear_api_content: bool = False) -> int:
         """Rewrite the content of ONE known active user row. Used when a user turn was written at submit
         time (before the agent ran) and the turn prologue then rewrote the prompt it persists (@-file
         expansion, native image parts): the early row must show what the transcript will replay, not the
         raw keystrokes, and the turn must not append a second row for the same input."""
         if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
             return 0
+        clear_sidecar = ", api_content = NULL" if clear_api_content else ""
         return self._update_row_with_metadata(
-            "UPDATE messages SET content = ? WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
+            f"UPDATE messages SET content = ?{clear_sidecar} WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
             (self._encode_content(content), row_id, session_id), row_id, display_metadata_patch)
 
     def deactivate_message(self, session_id: str, row_id: int) -> int:
@@ -1694,7 +1697,8 @@ class SessionMessagesMixin:
         if conn.execute(_DISPLAY_INDEX_MISSING_SQL, (session_id,)).fetchone():
             return None
         return [
-            self._row_to_message_dict(row, warn_context="verified delete", summary_flag=True)
+            self._restore_withheld_display_prompt(
+                self._row_to_message_dict(row, warn_context="verified delete", summary_flag=True))
             for row in self._display_rows_from_conn(conn, session_id)
         ]
 
@@ -1702,6 +1706,16 @@ class SessionMessagesMixin:
     def _active_clause(include_inactive: bool, include_compacted: bool) -> str:
         """Audit: every row; display: active plus compaction-archived (never Undo/Rewind rows); default: live."""
         return "" if include_inactive else (_DISPLAY_ACTIVE_CLAUSE if include_compacted else " AND active = 1")
+
+    @staticmethod
+    def _restore_withheld_display_prompt(message: Dict[str, Any]) -> Dict[str, Any]:
+        """Restore the original only on explicit display-history reads, never on model replay."""
+        content = message.get("content")
+        if message.get("role") == "user" and isinstance(content, str) and content.endswith(OVERSIZED_USER_PROMPT):
+            original = (message.get("display_metadata") or {}).get(WITHHELD_PROMPT)
+            if isinstance(original, str):
+                message["content"] = content[:-len(OVERSIZED_USER_PROMPT)] + original
+        return message
 
     def get_messages(self, session_id: str, include_inactive: bool = False, include_compacted: bool = False,
                      limit: Optional[int] = None, offset: int = 0,
@@ -1752,9 +1766,13 @@ class SessionMessagesMixin:
             rows = self._read_all(sql, params)
             if latest:
                 rows.reverse()
-        return [self._row_to_message_dict(
+        messages = [self._row_to_message_dict(
             row, warn_context="get_messages", summary_flag=True,
             preserve_unparseable_tool_calls=preserve_unparseable_tool_calls) for row in rows]
+        if include_compacted:
+            for message in messages:
+                self._restore_withheld_display_prompt(message)
+        return messages
 
     def get_messages_by_ids(self, session_id: str, row_ids: List[int]) -> List[Dict[str, Any]]:
         """The ACTIVE rows of *session_id* among *row_ids*, in id order (the same rows ``get_messages`` returns
@@ -1860,9 +1878,13 @@ class SessionMessagesMixin:
             self._active_clause(include_inactive, include_compacted), with_session_id=False)
         if include_compacted:
             rows = self._dedupe_display_generations(rows)
-        return self._rows_to_conversation(rows, session_id=session_id, include_ancestors=include_ancestors,
+        messages = self._rows_to_conversation(rows, session_id=session_id, include_ancestors=include_ancestors,
             repair_alternation=repair_alternation, include_timestamp=include_timestamp,
             include_row_ids=include_row_ids, include_summary_markers=repair_alternation)
+        if include_compacted:
+            for message in messages:
+                self._restore_withheld_display_prompt(message)
+        return messages
 
     def _dedupe_replayed_user(self, messages, msg, exact_user_clones, row_timestamp: Any) -> Tuple[bool, Any]:
         """Ancestor-lineage dedupe of one decoded user *msg* -> ``(skip, exact_clone_key)``. Rotation

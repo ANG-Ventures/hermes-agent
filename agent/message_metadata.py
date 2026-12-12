@@ -52,6 +52,12 @@ def recorded_route_note_prefix(msg: Mapping[str, Any]) -> Optional[str]:
     entry = meta.get(ROUTE_NOTE_PREFIX) if isinstance(meta, Mapping) else None
     text = entry.get("text") if isinstance(entry, Mapping) else None
     return text if isinstance(text, str) and text else None
+
+
+# The stored content is model-facing; only transcript displays restore this metadata.
+OVERSIZED_USER_PROMPT = "[Oversized message omitted. The original is saved in the transcript.]"
+WITHHELD_PROMPT = "withheld_prompt"
+
 PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset(
     # Membership is the real contract, NOT the leading underscore: the chat-completions transport happens
     # to sweep underscore keys, but turn_context.py pops this set from every outgoing copy and a strict
