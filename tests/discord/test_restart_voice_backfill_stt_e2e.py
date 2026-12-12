@@ -25,7 +25,7 @@ event arriving while the recovered note is mid-STT, live delivery then restart, 
 boot, speech-service failure, Discord download failure, restart between download and
 transcription, unauthorized author, quiet channel.  Synthetic ids and audio only.
 
-Two scenarios are strict xfails: each reproduces a gap on main and turns into an XPASS
+One scenario is a strict xfail: it reproduces a gap on main and turns into an XPASS
 (a failure) once its fix lands, so the marker must be removed with the fix.
 """
 from __future__ import annotations
@@ -347,8 +347,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
     monkeypatch.setenv("DISCORD_AUTO_THREAD", "false")
     monkeypatch.setenv("DISCORD_HISTORY_BACKFILL", "false")
-    for var in ("DISCORD_ALLOW_ALL_USERS", "GATEWAY_ALLOW_ALL_USERS", "GATEWAY_ALLOWED_USERS"):
+    for var in ("DISCORD_ALLOW_ALL_USERS", "GATEWAY_ALLOW_ALL_USERS", "GATEWAY_ALLOWED_USERS",
+                "TERMINAL_ENV"):  # local backend: the agent-visible cache path is the host path
         monkeypatch.delenv(var, raising=False)
+    # Transient-STT retry backoff (2 s, 5 s) collapsed to zero; the attempt count is unchanged.
+    monkeypatch.setattr("gateway.run_inbound._STT_RETRY_DELAYS_S", (0.0, 0.0), raising=False)
     speech = _SpeechStub()
     monkeypatch.setattr("tools.transcription_tools.transcribe_audio", speech.transcribe)
     monkeypatch.setattr("tools.transcription_tools.transcribe_audio_local_fallback", speech.no_fallback)
@@ -463,13 +466,6 @@ async def test_repeated_boot_recovers_voice_note_once(env):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason="on main a failed attachment download falls back to the CDN URL as the media path: "
-           "STT is handed the URL, the model is told the audio is 'available at' <cwd>/https:/..., "
-           "and the transcript row then stops the next boot from retrying. Fix belongs to the "
-           "Discord recovery change; drop this marker then.",
-)
 async def test_download_failure_does_not_silently_lose_voice_note(env):
     """Attachment download fails on the first boot (read() and the CDN URL both fail).
 
@@ -561,10 +557,14 @@ async def test_voice_note_in_quiet_channel_is_recovered(env):
 
 
 def _claimed_audio_path(text: str):
+    """The exact path after "the audio is available at: ", without any trailing instruction
+    ("<path>. Do not guess ...]") or the closing bracket."""
     marker = "the audio is available at: "
     if marker not in text:
         return None
-    return text.split(marker, 1)[1].split("]", 1)[0].strip()
+    rest = text.split(marker, 1)[1]
+    end = min(i for i in (rest.find("]"), rest.find(". "), len(rest)) if i >= 0)
+    return rest[:end]
 
 
 async def _drain_other_tasks(timeout=10.0):
@@ -580,7 +580,8 @@ async def _drain_other_tasks(timeout=10.0):
 
 @pytest.mark.asyncio
 async def test_speech_service_failure_is_reported_with_the_downloaded_audio(env):
-    """Download succeeds, the speech service fails: the model is told once, with a real file."""
+    """Download succeeds, the speech service answers HTTP 503 every time: three attempts on
+    the same cached file, then exactly one terminal input reaches the model, naming that file."""
     env.speech.fail_with = "synthetic speech-service outage (HTTP 503)"
     boot = _boot(env)
     msg = _voice_message(env.channel, _Author(_ALLOWED_USER_ID, "owner"),
@@ -590,12 +591,16 @@ async def test_speech_service_failure_is_reported_with_the_downloaded_audio(env)
     await boot.adapter._backfill_missed_messages()
     await boot.settle()
 
-    assert len(env.speech.calls) == 1 and os.path.isfile(env.speech.calls[0]), env.speech.calls
+    assert len(env.speech.calls) == 3, env.speech.calls
+    assert len(set(env.speech.calls)) == 1, f"retries must reuse the same file: {env.speech.calls}"
+    stt_path = env.speech.calls[0]
+    assert os.path.isfile(stt_path), stt_path
     assert not _transcripts(env), env.model_inputs
     assert len(env.model_inputs) == 1, env.model_inputs
     assert "could not be transcribed" in env.model_inputs[0]
+    assert "unavailable after 3 attempts" in env.model_inputs[0], env.model_inputs[0]
     claimed = _claimed_audio_path(env.model_inputs[0])
-    assert claimed and os.path.isfile(claimed), env.model_inputs[0]
+    assert claimed == os.path.abspath(stt_path), (claimed, stt_path, env.model_inputs[0])
     with open(claimed, "rb") as fh:
         assert decode_ogg_opus(fh.read())["duration_ms"] == 1200
 
