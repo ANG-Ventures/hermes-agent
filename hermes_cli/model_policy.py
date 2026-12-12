@@ -264,25 +264,31 @@ def assignee_default_model(assignee: Optional[str]) -> Optional[str]:
         return f"{UNRESOLVED_ROUTE_PREFIX} {type(exc).__name__} reading {name} config>"
 
 
-def assignee_route_config(assignee: Optional[str]) -> Optional[dict]:
-    """``assignee``'s effective profile config, read now in its own scope (its ``model.provider``
-    is the lane an unpinned-provider card runs on, its aliases the routing). ``None`` for no
-    runnable profile or an unreadable one (no gate)."""
+def assignee_route_unpinned(assignee: Optional[str], model: Optional[str], **kw) -> tuple:
+    """:func:`route_unpinned` for a card whose ``model`` has no provider, read entirely in the
+    ``assignee``'s scope: its ``model.provider`` is the lane, its aliases the routing, and every
+    lane list is read with its home, endpoints and secrets (Prism f959b38a2d68). ``(None, None)``
+    for no runnable profile or an unreadable one (no gate)."""
     name = str(assignee or "").strip()
     if not name or name == "human" or name.startswith("human:"):
-        return None
+        return None, None
     from pathlib import Path
 
+    from hermes_cli.model_registry import route_unpinned
     from hermes_cli.profiles import resolve_profile_env
 
     try:
         home = resolve_profile_env(name)
         from hermes_cli.kanban_db_dispatch import _worker_profile_scope
 
-        with _worker_profile_scope(home, bind_home=False):
-            return _profile_effective_config(Path(home) / "config.yaml")
+        with _worker_profile_scope(home):
+            cfg = _profile_effective_config(Path(home) / "config.yaml")
+            section = cfg.get("model") if isinstance(cfg, dict) else None
+            if not isinstance(section, dict):
+                return None, None
+            return route_unpinned(model, section.get("provider"), config=cfg, **kw)
     except Exception:
-        return None
+        return None, None
 
 
 def _resolve_profile_default_model(profile_home: str) -> Optional[str]:

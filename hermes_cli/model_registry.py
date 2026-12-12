@@ -248,6 +248,9 @@ def route_unpinned(
     lane = str(lane or "").strip().lower()
     if not model or not lane:
         return None, None
+    # A slot name (``sol``) is checked as its current id; the caller stores what it was given
+    # (Prism d0bf9d95e728).
+    model = str(slot_resolve(model)[0] or model)
     verdict = resolve(lane, model, resolve_aliases=False)
     if verdict.ok:
         return None, None

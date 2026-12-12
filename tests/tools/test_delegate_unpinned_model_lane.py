@@ -23,8 +23,8 @@ OPUS = "claude-opus-5-5"
 LISTS = {"claude-alr": (OPUS,), "cpa": (SOL,), "openai-elr": (SOL,)}
 
 
-def _config(aliases: dict) -> str:
-    lines = ["model:", "  default: opus", "  provider: claude-alr", "  aliases:"]
+def _config(aliases: dict, provider: str = "claude-alr") -> str:
+    lines = ["model:", "  default: opus", f"  provider: {provider}", "  aliases:"]
     lines += [f"    {k}: {v}" for k, v in aliases.items()] or ["    {}"]
     lines += ["delegation:", "  provider: ''", "  model: ''"]
     return "\n".join(lines) + "\n"
@@ -121,10 +121,10 @@ def test_orchestrator_only_hint_names_no_retired_id(home):
     assert f"openai-codex/{SOL}" in text and f"{OPUS}/claude-apr" in text
 
 
-def _profile(home: Path, name: str, aliases: dict) -> None:
+def _profile(home: Path, name: str, aliases: dict, provider: str = "claude-alr") -> None:
     profile = home / "profiles" / name
     profile.mkdir(parents=True, exist_ok=True)
-    (profile / "config.yaml").write_text(_config(aliases), encoding="utf-8")
+    (profile / "config.yaml").write_text(_config(aliases, provider), encoding="utf-8")
 
 
 def test_kanban_create_model_without_provider_routes_or_refuses(home):
@@ -138,3 +138,29 @@ def test_kanban_create_model_without_provider_routes_or_refuses(home):
             kb.create_task(conn, title="ambiguous", assignee="worker-two", model_override=SOL)
         same = kb.create_task(conn, title="on lane", assignee="worker-one", model_override=OPUS)
         assert kb.get_task(conn, same).provider_override is None
+
+
+def test_kanban_create_slot_name_checked_as_its_current_id(home):
+    """Prism d0bf9d95e728: ``--model sol`` on a lane listing the sol slot's id is admitted."""
+    kb.init_db()
+    _profile(home, "worker-cpa", {}, provider="cpa")
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="slot", assignee="worker-cpa", model_override="sol")
+        assert kb.get_task(conn, tid).provider_override is None
+
+
+def test_kanban_create_reads_lane_lists_in_the_assignees_scope(home, monkeypatch):
+    """Prism f959b38a2d68: the same lane name serves a different list in the assignee's home."""
+    from hermes_constants import get_hermes_home
+
+    def per_home(provider, force_refresh=False):
+        if provider == "claude-alr" and Path(get_hermes_home()).name == "worker-own-relay":
+            return (OPUS, SOL)
+        return LISTS.get(provider, ())
+
+    monkeypatch.setattr(model_registry, "_fetch_catalog", per_home)
+    kb.init_db()
+    _profile(home, "worker-own-relay", {"sol": "cpa/sol"})
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="own relay", assignee="worker-own-relay", model_override=SOL)
+        assert kb.get_task(conn, tid).provider_override is None
