@@ -30,7 +30,7 @@ class TestWaitTimeoutClarity:
         sid = _spawn_sleeper(registry, notify=False)
         try:
             r = registry.wait(sid, timeout=1)
-            assert "process(action='wait'" in r["timeout_note"]
+            assert "process_manage(action='wait'" in r["timeout_note"]
             assert "notify_on_complete=true" not in r["timeout_note"]
         finally:
             registry.kill_process(sid)
@@ -39,7 +39,7 @@ class TestWaitTimeoutClarity:
         sid = _spawn_sleeper(registry, notify=True)
         try:
             r = registry.wait(sid, timeout=1)
-            assert "process(action='wait')" in r["timeout_note"]
+            assert "process_manage(action='wait')" in r["timeout_note"]
             assert "you will be notified" not in r["timeout_note"]
         finally:
             registry.kill_process(sid)

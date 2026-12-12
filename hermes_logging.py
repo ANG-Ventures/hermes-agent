@@ -275,7 +275,8 @@ def _install_session_record_factory() -> None:
         # t_6561e4ed: while some session holds op-cached-read values, stamp the emitting session so the
         # formatter on the listener thread can mask them. Otherwise one dict lookup and a falsy check.
         served = sys.modules.get("agent.secret_served")
-        if served is not None and served._SID_INDEX:
+        # getattr: another thread may be mid-import of it (half-initialised, no _SID_INDEX yet).
+        if served is not None and getattr(served, "_SID_INDEX", None):
             try:
                 record.hermes_session_ids = served.log_session_ids()  # type: ignore[attr-defined]
             except Exception:
