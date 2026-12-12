@@ -4517,7 +4517,7 @@ def mutation_actor(
 
 
 @contextlib.contextmanager
-def event_actor(profile: str):
+def event_actor(profile: str, *, session_id: Optional[str] = None):
     """Stamp ``profile`` as ``task_events.actor_profile`` on every event written
     inside the block, WITHOUT binding the home-session guard (no caller session).
 
@@ -4527,12 +4527,16 @@ def event_actor(profile: str):
     completion summary's prose (t_7de359d9: "(CI gate, …)" read as the
     closer, the owner-wake was delivered). The guard's own binding
     (:func:`mutation_actor`) is untouched: an already-bound actor wins.
+
+    ``session_id`` stamps ``task_events.actor_session_id`` too (a ``/kanban comment``
+    from an idle gateway chat), still without binding the guard.
     """
     name = (str(profile).strip() or None) if profile else None
     if name is None or _EVENT_ACTOR.get() is not None:
         yield None
         return
-    actor = MutationActor(session_ids=(), profile=name)
+    sid = (str(session_id).strip() or None) if session_id else None
+    actor = MutationActor(session_ids=(sid,) if sid else (), profile=name)
     token = _EVENT_ACTOR.set(actor)
     try:
         yield actor
@@ -9256,9 +9260,10 @@ def _add_comment_txn(
             # A grant's expiry is judged when the write lock is held, not when the caller asked
             # (Prism 4b338b50d765).
             now = int(time.time())
-        if not conn.execute(
-            "SELECT 1 FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone():
+        status_row = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if not status_row:
             raise ValueError(f"unknown task {task_id}")
         signer = author.strip()
         if grant_id is not None:
@@ -9301,6 +9306,10 @@ def _add_comment_txn(
             {
                 "author": author,
                 "len": len(body),
+                # t_b087ccd7: the card's status when the comment was written; owner-wake decides
+                # "comment on a parked card" from this, not from the status at scan time.
+                "status": status_row[0],
+                "comment_id": int(cur.lastrowid or 0),
                 # Non-secret fingerprint only, so the event log stays
                 # attributable even if a comment row is later pruned.
                 **({"session_ref": session_ref} if session_ref else {}),

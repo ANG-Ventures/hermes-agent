@@ -26,6 +26,7 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
     import agent.auxiliary_client as auxiliary
     import model_tools
     from tools import delegate_tool as dt
+    from tools import delegate_tool_fork as dt_fork
     from gateway import kanban_home_route as hr
 
     previous = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError("auto wake 30s")))
@@ -76,9 +77,16 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
             monkeypatch.setattr(wake, "state_path", lambda: state.path)
             monkeypatch.setattr(wake, "_INFLIGHT", {})
             # Only wait duration is shortened; real busy/cold resolver and snapshot remain.
+            # t_8e5ac5a5 (#793): the busy-parent wait is a hard bound and no cut starts past it, so
+            # wait_s=0 fails a busy parent before its cut. snapshot-timeout keeps 1 s (< the 2 s
+            # route-lock timeout), so its only cut times out and the bound ends the wait.
             async def resolve_parent(runner, entry):
-                return await wake.resolve_parent(runner, entry, wait_s=0)
+                return await wake.resolve_parent(runner, entry, wait_s=1 if scenario == "snapshot-timeout" else 10)
             monkeypatch.setattr(wake, "parent_resolver", resolve_parent)
+            # t_8e5ac5a5 (#793): a child of a LIVE parent is always a fork; the synthetic claude-alr lane
+            # is not a pool-affinity lane, so admit it, as test_boomerang_parent_routing_http does.
+            if scenario != "cold":
+                monkeypatch.setattr(dt_fork, "fork_eligible", lambda *a, **kw: (True, ""))
             sent, turns = [], []
             class Adapter:
                 async def send(self, chat_id, text, **kw):
@@ -125,7 +133,8 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
             if scenario == "snapshot-timeout":
                 assert not trace
                 assert claim["outcome"] == "failed"
-                assert "route activation is still in progress" in claim["reason"]
+                # t_8e5ac5a5 (#793): a held route lock is one more reason to wait; the wait's bound ends it.
+                assert "live parent not forkable after 1 s" in claim["reason"], claim["reason"]
                 assert claim["resurfaced"] and claim["resurface_delivered"] is False
                 assert turns == ["original owner obligation"]
                 assert state.handbacks()[claim["delegation_id"]]["parts"] == [wake.PART_TURN]
@@ -139,6 +148,19 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
                 assert turns == ["original owner obligation"] * 2
                 assert state.handbacks() == {}
                 assert state.get_claim(claim["key"])["resurface_delivered"] is True
+            elif scenario in ("busy", "owner-wake"):
+                # t_855481e7 (#793 follow-on, 52562be213): a live parent's child is a fork and a fork never
+                # falls back. The first call's refusal on the parent's lane ends it; no fallback lane is
+                # called and the original wake goes to the parent, as in test_boomerang_parent_routing_http.
+                assert claim["outcome"] == "failed", claim.get("reason")
+                assert "no fork (pin_refused:" in claim["reason"], claim["reason"]
+                assert [r["lane"] for r in trace] == ["primary"], trace
+                assert [r["auth"] for r in trace] == ["ALR-KEY"]
+                assert len(turns) == 1, turns
+                if scenario == "busy":
+                    assert turns == ["original owner obligation"], turns
+                else:
+                    assert f"Card {tid} " in turns[0] and "completed" in turns[0], turns
             else:
                 assert claim["outcome"] == "complete", claim
                 assert [r["lane"] for r in trace] == ["primary", "second", "cross-vendor"], trace

@@ -147,14 +147,50 @@ def gemini_thinking_config(model: Optional[str], reasoning_config: object) -> Op
 def is_astra_model(model: Optional[str]) -> bool:
     """An ``ASTRA_BASE_IDS`` slug or its Hermes-side ``-900k`` picker alias, with or without a ``vendor/``
     prefix. The single home for the slug set: picker gating, effort vocabulary and the request sanitizer
-    all key off it, so a new Astra is one edit to ``ASTRA_BASE_IDS``."""
-    return (model or "").strip().lower().rsplit("/", 1)[-1] in ASTRA_MODEL_IDS
+    all key off it, so a new Astra is one edit to ``ASTRA_BASE_IDS``, or a ``family: astra`` row in the
+    model facts view (``config/model-meta.json``) with no runtime edit at all. The row is read only for an
+    id the built-in tables do not know (:func:`_builtin_knows_family`): it adds a model, never changes one."""
+    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    if bare in ASTRA_MODEL_IDS:
+        return True
+    return bool(bare) and _registry_read("registry_family", bare) == "astra" and not _builtin_knows_family(bare)
+
+
+def _builtin_knows_family(bare: str) -> bool:
+    """The built-in tables already decide ``bare``'s effort family: a GPT-5.6 / GPT-6 tier prefix, a
+    Daybreak alias, or an id the built-in price snapshot carries. Fails closed (True) when unreadable."""
+    if bare.startswith(NO_DISABLE_TIER_PREFIXES + GPT6_TIER_PREFIXES) or "gpt-5.6" in bare or bare in DAYBREAK_MODEL_IDS:
+        return True
+    try:
+        from agent.usage_pricing import builtin_prices_model
+
+        return builtin_prices_model(bare)
+    except Exception:
+        return True
+
+
+def is_no_disable_model(model: Optional[str]) -> bool:
+    """The id's Responses ladder has no disable level on ANY route (a relay included): a
+    ``NO_DISABLE_TIER_PREFIXES`` id, or a ``family: astra`` row id the built-in tables do not know,
+    which is treated exactly as ``gpt-6.2-astra``. The built-in ``gpt-6-astra`` keeps its relay ladder."""
+    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    return bare.startswith(NO_DISABLE_TIER_PREFIXES) or (bare not in ASTRA_MODEL_IDS and is_astra_model(bare))
+
+
+def _registry_read(name: str, model: str):
+    """``hermes_cli.model_registry.<name>(model)``; None when the view cannot be read (fail open)."""
+    try:
+        from hermes_cli import model_registry
+
+        return getattr(model_registry, name)(model)
+    except Exception:
+        return None
 
 
 def codex_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
     """Supported effort set for an OpenAI/Codex Responses model."""
     bare = (model or "").strip().lower().rsplit("/", 1)[-1]
-    if is_astra_model(model) or bare.startswith(NO_DISABLE_TIER_PREFIXES):
+    if is_astra_model(model) or is_no_disable_model(model):
         return CODEX_ASTRA_EFFORTS
     return (
         CODEX_GPT56_EFFORTS

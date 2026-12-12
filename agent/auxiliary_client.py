@@ -1056,6 +1056,9 @@ def _get_aux_model_for_provider(provider_id: str, *, prefer_fast: bool = False) 
         picked = profile.default_aux_model
     if not picked:
         picked = _API_KEY_PROVIDER_AUX_MODELS_FALLBACK.get(provider_id, "")
+    # A slot name (``astra``) in default_aux_model goes out as the slot's current id (t_70c4376b).
+    from hermes_cli.model_registry import slot_resolve
+    picked = slot_resolve(picked)[0] or ""
     # Rungs 2-4 are policy-blind; a blocked pick is refused at request time, so drop it and
     # let the caller keep the main model.
     if picked and provider_id.strip().lower() == "nous":
@@ -5485,6 +5488,10 @@ def _normalize_resolved_model(model_name: Optional[str], provider: str) -> Optio
     """Normalize a resolved model for the provider that will receive it."""
     if not model_name:
         return model_name
+    # Branch defaults (custom_providers[].model, the main model read for aux) are filled in after
+    # resolve_provider_client resolved the caller's model: a slot name becomes its id here (t_70c4376b).
+    from hermes_cli.model_registry import slot_resolve
+    model_name = slot_resolve(model_name)[0] or model_name
     try:
         from hermes_cli.model_normalize import normalize_model_for_provider
         return normalize_model_for_provider(model_name, provider)

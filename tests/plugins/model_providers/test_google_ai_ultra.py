@@ -43,7 +43,7 @@ def test_vendored_pin_and_versions_agree():
 def test_registers_ultra_and_leaves_fork_gemini_alone(ultra):
     import providers
 
-    assert type(ultra).__name__ == "GoogleAccountProfile"
+    assert "GoogleAccountProfile" in {cls.__name__ for cls in type(ultra).__mro__}
     assert ultra.auth_type == "oauth_external"
     assert ultra.single_use_refresh_token is True
     for alias in ("google-account", "solstice", "solstice-oauth"):
@@ -123,3 +123,91 @@ def test_vendored_plugin_own_test_suite_passes(tmp_path):
         cwd=VENDORED, env=env, capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-2000:]
     assert re.search(r"\b9 passed\b", proc.stdout), proc.stdout[-2000:]
+
+
+# ── Family-slot ids (t_d29fb2fd, R9 option B) ─────────────────────────────────────────────────────────
+# ``google-ai-ultra/neon`` resolves through the registry slots to ``gemini-4-neon-high`` (the bridge-style
+# id). The ultra lane serves only the bare id, so the shim sends ``<base>`` with the suffix as thinkingLevel.
+
+_SLOT_CASES = [
+    (family, suffix, expected)
+    for family, ladder in (("hydrogen", ("low", "medium", "high", "xhigh")),
+                           ("neon", ("low", "medium", "high", "xhigh")),
+                           ("carbon", ("low", "medium", "high")))
+    for suffix, expected in (("low", "low"), ("medium", "medium"), ("high", "high"),
+                             ("xhigh", "xhigh" if "xhigh" in ladder else "high"))
+]
+
+
+def _wire(ultra, model: str, reasoning_config=None, *, extra_body=None) -> dict:
+    """Send one turn through the real profile + client against a fake transport; return the request body."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "i-1", "status": "completed", "usage": {
+            "total_input_tokens": 5, "total_output_tokens": 1, "total_tokens": 6},
+            "steps": [{"type": "model_output", "content": [{"type": "text", "text": "OK"}]}]})
+
+    client = ultra.create_client(api_key="ya29.test", base_url=ultra.base_url,
+                                 http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    if extra_body is None:
+        extra_body = ultra.build_extra_body(model=model, reasoning_config=reasoning_config)
+    client.chat.completions.create(model=model, messages=[{"role": "user", "content": "hi"}], extra_body=extra_body)
+    (req,) = seen
+    return json.loads(req.content)
+
+
+@pytest.mark.parametrize(("family", "suffix", "expected"), _SLOT_CASES)
+def test_slot_id_sends_bare_id_with_suffix_level(ultra, family, suffix, expected):
+    body = _wire(ultra, f"gemini-4-{family}-{suffix}")
+    assert body["model"] == f"gemini-4-{family}"
+    assert body["generation_config"]["thinking_level"] == expected
+
+
+@pytest.mark.parametrize(("family", "suffix", "expected"), _SLOT_CASES)
+def test_slot_id_level_applied_by_client_when_extra_body_has_none(ultra, family, suffix, expected):
+    body = _wire(ultra, f"gemini-4-{family}-{suffix}", extra_body={})
+    assert body["model"] == f"gemini-4-{family}"
+    assert body["generation_config"]["thinking_level"] == expected
+
+
+def test_slot_registry_resolution_feeds_the_normaliser(ultra, monkeypatch):
+    """``google-ai-ultra/<family>`` through the real slot resolver (targets as rendered on the Studio
+    2026-12-12) goes out as the bare id at the slot's level."""
+    from hermes_cli import model_registry
+
+    monkeypatch.setattr(model_registry, "slot_view", lambda: {
+        "carbon": "gemini-4-carbon-high", "hydrogen": "gemini-4-hydrogen-medium", "neon": "gemini-4-neon-high"})
+    for family, level in (("carbon", "high"), ("hydrogen", "medium"), ("neon", "high")):
+        resolved, slot = model_registry.slot_resolve(f"google-ai-ultra/{family}")
+        assert slot == f"google-ai-ultra/{family}"
+        provider, model = resolved.split("/", 1)
+        assert provider == "google-ai-ultra"
+        body = _wire(ultra, model)
+        assert body["model"] == f"gemini-4-{family}"
+        assert body["generation_config"]["thinking_level"] == level
+
+
+def test_explicit_effort_wins_over_suffix(ultra):
+    body = _wire(ultra, "gemini-4-neon-high", {"enabled": True, "effort": "low"})
+    assert body["model"] == "gemini-4-neon"
+    assert body["generation_config"]["thinking_level"] == "low"
+    body = _wire(ultra, "gemini-4-carbon-low", {"enabled": True, "effort": "xhigh"})
+    assert body["model"] == "gemini-4-carbon"
+    assert body["generation_config"]["thinking_level"] == "high"  # clamped to carbon's own ladder
+    assert ultra.build_extra_body(model="gemini-4-neon-high", reasoning_config={"enabled": False}) == {
+        "thinking_config": {"includeThoughts": False, "thinkingLevel": "low"}}
+
+
+@pytest.mark.parametrize("model", ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"])
+def test_bare_id_unchanged(ultra, model):
+    body = _wire(ultra, model)
+    assert body["model"] == model
+    default = {"gemini-4-carbon": "medium"}.get(model, "high")
+    assert body["generation_config"]["thinking_level"] == default
+
+
+@pytest.mark.parametrize("model", ["gemini-9-zinc-high", "gemini-4-neon-max", "gemini-4-neon-high-x"])
+def test_unknown_id_unchanged(ultra, model):
+    assert _wire(ultra, model)["model"] == model
