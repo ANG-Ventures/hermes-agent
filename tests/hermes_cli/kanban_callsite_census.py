@@ -99,6 +99,8 @@ _cls("record", "hermes_cli.kanban_priority.", "set_asap")
 _cls("claim_liveness", _KB,
      "claim_task", "claim_review_task", "reclaim_task", "release_unbound_review_claim", "heartbeat_claim")
 _cls("claim_liveness", "hermes_cli.kanban_db_dispatch.", "heartbeat_worker", "adopt_worker_pid")
+# the auto-heartbeat bridge loops ``fn(conn, ...)`` over (kb.heartbeat_claim, kbd.heartbeat_worker)
+_cls("claim_liveness", "tools.kanban_tools.", "<dynamic:fn>")
 
 _cls("local_only", _KB,
      "apply_batch_route_writes", "arm_review_stale_alerts", "backfill_notify_sub_user_ids",
@@ -142,6 +144,8 @@ def classify(callee: str) -> str:
     two surface files is ``surface_helper`` (its own calls are censused under its name)."""
     if callee in CALLEE_CLASS:
         return CALLEE_CLASS[callee]
+    if "<dynamic:" in callee:
+        return "UNCLASSIFIED"
     if any(callee.startswith(_module_of(rel) + ".") for rel in SURFACES):
         return "surface_helper"
     return "UNCLASSIFIED"
@@ -195,6 +199,11 @@ class Census(ast.NodeVisitor):
         self._defined.add(node.name)
         self.func.append(node.name)
         self.scope = _Scope(self.scope)
+        if self.module == "tools.kanban_tools":
+            # the tools' helpers take ``(kb, conn, ...)``: ``kb`` is the kanban_db module ``_board`` yields
+            for a in node.args.args:
+                if a.arg == "kb":
+                    self.scope.aliases["kb"] = "hermes_cli.kanban_db"
         self.generic_visit(node)
         self.scope = self.scope.parent
         self.func.pop()
@@ -252,7 +261,11 @@ class Census(ast.NodeVisitor):
                 head = "fstring"
             self.rows.append({"function": where, "kind": "raw_sql", "callee": f"conn.{node.func.attr}:{head}",
                               "line": node.lineno})
-        elif callee is not None and callee not in CONNECTION_OPENERS:
+        elif callee not in CONNECTION_OPENERS:
+            if callee is None:
+                # a call the aliases cannot name (``fn(conn, ...)`` over a tuple of functions):
+                # still recorded, under its expression, so it needs an audited class too
+                callee = f"{self.module}.<dynamic:{ast.unparse(node.func)}>"
             mode = None
             for i, arg in enumerate(node.args):
                 if isinstance(arg, ast.Name) and _is_handle_name(arg.id):
@@ -314,6 +327,15 @@ def census(repo: Path = REPO) -> dict:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 c.visit(node)
             _lazy_handler_aliases(node, c.scope)
+            # ``kbd = Module("hermes_cli.kanban_db_dispatch")``: the CLI's lazy module binding
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)
+                    and c.scope.resolve(node.value.func.id) == "hermes_cli.kanban_lazy.Module"
+                    and node.value.args and isinstance(node.value.args[0], ast.Constant)):
+                c.scope.aliases[node.targets[0].id] = node.value.args[0].value
+            # functions defined later in the file are still this file's helpers
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                c._defined.add(node.name)
         c.visit(tree)
         counts: Counter = Counter()
         for r in c.rows:

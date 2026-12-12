@@ -37,6 +37,13 @@ def test_kanban_callsite_census_resolves_the_shapes_the_review_named():
     assert has(tools["_handle_create"], kind="raw_sql", callee="conn.execute:SELECT")
     # the auto-heartbeat bridge opens its board through ``_board``
     assert has(tools["heartbeat_current_worker_from_env"], kind="open", callee="tools.kanban_tools._board")
+    # ... and its two heartbeat writes, made through ``fn(conn, ...)``, are recorded, not dropped
+    assert has(tools["heartbeat_current_worker_from_env"], kind="handle",
+               callee="tools.kanban_tools.<dynamic:fn>")
+    # a helper's ``kb`` parameter is the kanban_db module
+    assert has(tools["_existing_task"], kind="handle", callee="hermes_cli.kanban_db.get_task")
+    # the CLI's lazy ``kbd = Module("hermes_cli.kanban_db_dispatch")`` binding
+    assert has(cli["_cmd_heartbeat"], kind="handle", callee="hermes_cli.kanban_db_dispatch.heartbeat_worker")
     # keyword ``conn=`` is a handle too
     assert any(has(v, callee="hermes_cli.kanban_db._validate_comment_args", mode="keyword") for v in cli.values())
     # an in-file helper handed the connection, and the separate operator-gate open

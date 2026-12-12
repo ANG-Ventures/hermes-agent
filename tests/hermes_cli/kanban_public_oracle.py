@@ -406,8 +406,8 @@ class Runner:
         proc = subprocess.run(
             [sys.executable, "-m", "tests.hermes_cli.kanban_public_oracle",
              "--cli-child", json.dumps(argv), "--clock", repr(self.clock.now)],
+            # same cwd and env as this process, so the child resolves imports exactly as the arm did
             capture_output=True, text=True, encoding="utf-8", env=dict(os.environ), timeout=300,
-            cwd=str(Path(__file__).resolve().parents[2]),
         )
         if proc.returncode != 0:
             raise RuntimeError(f"cli child failed rc={proc.returncode}: {proc.stderr[-2000:]}")
@@ -657,11 +657,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--clock", type=float, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     home = Path(os.environ["HERMES_HOME"])
+    if a.cli_child is None:
+        if not a.out:
+            ap.error("--out is required")
+        if not home.is_dir() or any(home.iterdir()):
+            # a full arm writes config.yaml and mutates boards: only ever into a fresh scratch home
+            # (checked before anything is imported; a ``--cli-child`` shares its parent's home)
+            ap.error(f"HERMES_HOME must be an existing EMPTY scratch directory: {home}")
     _apply_module_overrides()
     if a.cli_child is not None:
         return _cli_child_main(home, json.loads(a.cli_child), a.clock)
-    if not a.out:
-        ap.error("--out is required")
     trace = run_arm(home, Path(a.scenario))
     Path(a.out).write_text(json.dumps(trace, sort_keys=True, default=str), encoding="utf-8")
     return 0

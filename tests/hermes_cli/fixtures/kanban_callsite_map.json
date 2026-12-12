@@ -16,7 +16,8 @@
    "hermes_cli.kanban_db.reclaim_task",
    "hermes_cli.kanban_db.release_unbound_review_claim",
    "hermes_cli.kanban_db_dispatch.adopt_worker_pid",
-   "hermes_cli.kanban_db_dispatch.heartbeat_worker"
+   "hermes_cli.kanban_db_dispatch.heartbeat_worker",
+   "tools.kanban_tools.<dynamic:fn>"
   ],
   "local_only": [
    "hermes_cli.kanban_boomerang_default.wake_route",
@@ -278,6 +279,7 @@
   "hermes_cli.kanban_swarm.create_swarm": "admin",
   "hermes_cli.kanban_verb_input.build_coverage": "local_policy",
   "hermes_cli.kanban_verb_input.why_report": "local_policy",
+  "tools.kanban_tools.<dynamic:fn>": "claim_liveness",
   "tools.kanban_tools._existing_task": "surface_helper",
   "tools.kanban_tools._goal_gate": "surface_helper",
   "tools.kanban_tools._goal_mode_handoff_rejection": "surface_helper",
@@ -805,6 +807,12 @@
     }
    ],
    "_cmd_heartbeat": [
+    {
+     "callee": "hermes_cli.kanban_db_dispatch.heartbeat_worker",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
     {
      "callee": "hermes_cli.kanban_db_connect.connect_closing",
      "count": 1,
@@ -1831,6 +1839,14 @@
      "kind": "open"
     }
    ],
+   "_existing_task": [
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    }
+   ],
    "_goal_gate": [
     {
      "callee": "tools.kanban_tools._goal_mode_handoff_rejection",
@@ -2267,6 +2283,14 @@
      "kind": "open"
     }
    ],
+   "_latest_review": [
+    {
+     "callee": "hermes_cli.kanban_db.list_events",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    }
+   ],
    "_loud_refusal": [
     {
      "callee": "hermes_cli.kanban_db.add_comment",
@@ -2278,6 +2302,36 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    }
+   ],
+   "_maybe_auto_subscribe": [
+    {
+     "callee": "tools.kanban_tools.subscribe_calling_session",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    }
+   ],
+   "_ok_landed": [
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.latest_run",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    }
+   ],
+   "_readable_task_ids": [
+    {
+     "callee": "hermes_cli.kanban_db.parent_ids",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
     }
    ],
    "_store_attachment": [
@@ -2293,6 +2347,20 @@
      "kind": "open"
     }
    ],
+   "_task_summary_dict": [
+    {
+     "callee": "hermes_cli.kanban_db.child_ids",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.parent_ids",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    }
+   ],
    "_tool_default_priority": [
     {
      "callee": "hermes_cli.kanban_parser.live_band_default",
@@ -2301,7 +2369,21 @@
      "mode": "positional"
     }
    ],
+   "_worker_context_or_error": [
+    {
+     "callee": "hermes_cli.kanban_db.build_worker_context",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    }
+   ],
    "heartbeat_current_worker_from_env": [
+    {
+     "callee": "tools.kanban_tools.<dynamic:fn>",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
     {
      "callee": "tools.kanban_tools._board",
      "count": 1,
