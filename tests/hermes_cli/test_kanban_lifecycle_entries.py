@@ -232,3 +232,42 @@ def test_worker_todo_card_still_refuses_complete(conn):
     assert kb.get_task(conn, tid).status == "todo"
     assert not kb.complete_task(conn, tid, result="x", summary="x")
     assert "complete needs running/ready/blocked/review" in kb.explain_complete_refusal(conn, tid)
+
+
+def _replay_t_5950d921_to_reopen(conn):
+    """t_5950d921 (board events 3283718..3285991): a parked review card resumed by an
+    ``unblocked`` row (resume_status=review), completed, then reopened to ready while
+    still assigned to ``human:apollo`` (the human-ready guard parks it in todo)."""
+    tid = kb.create_task(conn, title="Reopened review card", assignee="daedalus")
+    kb._append_event(conn, tid, "review_requested", {
+        "implementer": "daedalus", "reviewer": "human:apollo", "source": "lifecycle_entry_repair"})
+    kb._append_event(conn, tid, "unblocked", {
+        "status": "review", "resume_status": "review", "status_after": "review"})
+    kb._append_event(conn, tid, "schedule_elapsed", {"wake_at": 1796436000})
+    conn.execute("UPDATE tasks SET status='done', assignee='human:apollo' WHERE id=?", (tid,))
+    kb._append_event(conn, tid, "completed", {"result_len": 122, "summary": "PR merged and live"})
+    conn.commit()
+    ok, why = kb.reopen_task(conn, tid, actor="default",
+                             reason="two of three self-test verdicts starved after the p0 mint")
+    assert ok, why
+    return tid
+
+
+def test_reopened_card_does_not_resume_into_review_from_a_pre_completion_unblock(conn):
+    tid = _replay_t_5950d921_to_reopen(conn)
+    assert kb.get_task(conn, tid).status == "todo"
+    assert kb._resume_status_from_events(conn, tid) == "ready"
+    kb.recompute_ready(conn)
+    assert kb.get_task(conn, tid).status == "todo"
+    assert kb.assign_task(conn, tid, "daedalus")
+    kb.recompute_ready(conn)
+    assert kb.get_task(conn, tid).status == "ready"
+
+
+def test_unblock_after_the_reopen_still_resumes_into_review(conn):
+    tid = _replay_t_5950d921_to_reopen(conn)
+    kb._append_event(conn, tid, "unblocked", {
+        "status": "review", "resume_status": "review", "status_after": "review"})
+    assert kb._resume_status_from_events(conn, tid) == "review"
+    kb.recompute_ready(conn)
+    assert kb.get_task(conn, tid).status == "review"
