@@ -4233,7 +4233,7 @@ def try_activate_fallback(
             # re-gate itself fails, drop the tier keys rather than carry them.
             try:
                 from agent.agent_init import _regate_service_tier_overrides
-                _regate_service_tier_overrides(agent)
+                _regate_service_tier_overrides(agent, fb.get("service_tier"))
             except Exception:
                 logger.warning(
                     "Fallback %s: service_tier re-gate failed; dropping tier overrides",

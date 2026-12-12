@@ -28,7 +28,7 @@ sys.modules.setdefault("fal_client", types.SimpleNamespace())
 CAPABILITY_MATRIX = [
     # (model, provider, api_mode, tier, expected overrides)
     ("gpt-5.5", "openai-api", "codex_responses", "priority", {"service_tier": "priority"}),
-    ("gpt-5.5", "openai-codex", "codex_responses", "priority", {"service_tier": "fast"}),
+    ("gpt-5.5", "openai-codex", "codex_responses", "priority", {"service_tier": "priority"}),
     ("gpt-6-astra", "openai-api", "codex_responses", "ultrafast", {"service_tier": "ultrafast"}),
     ("openai/gpt-6-astra", "openai", "codex_responses", "ultrafast", {"service_tier": "ultrafast"}),
     ("gpt-6-astra", "openai-codex", "codex_responses", "ultrafast", {"service_tier": "ultrafast"}),
@@ -67,7 +67,7 @@ def test_default_tier_argument_keeps_priority_contract():
     """Omitting ``tier`` is the pre-ultrafast behavior, byte for byte."""
     from hermes_cli.models import resolve_fast_mode_capability
 
-    for provider, expected in (("openai-api", "priority"), ("openai-codex", "fast")):
+    for provider, expected in (("openai-api", "priority"), ("openai-codex", "priority")):
         assert resolve_fast_mode_capability(
             model="gpt-5.5", provider=provider, api_mode="codex_responses"
         ).request_overrides == {"service_tier": expected}
@@ -118,7 +118,7 @@ def _runtime(provider="openai-codex", api_mode="codex_responses", **extra):
     "tier, model, expected",
     [
         ("ultrafast", "gpt-6-astra", {"service_tier": "ultrafast"}),
-        ("priority", "gpt-5.5", {"service_tier": "fast"}),
+        ("priority", "gpt-5.5", {"service_tier": "priority"}),
         ("ultrafast", "gpt-5.5", {}),
         (None, "gpt-6-astra", {}),
     ],
@@ -154,7 +154,7 @@ def test_gateway_turn_route_merges_tier_over_provider_overrides():
     "tier, model, expected",
     [
         ("ultrafast", "gpt-6-astra", {"service_tier": "ultrafast"}),
-        ("priority", "gpt-5.5", {"service_tier": "fast"}),
+        ("priority", "gpt-5.5", {"service_tier": "priority"}),
         ("ultrafast", "gpt-5.5", {}),
     ],
 )

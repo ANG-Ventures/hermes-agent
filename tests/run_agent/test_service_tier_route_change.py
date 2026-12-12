@@ -99,3 +99,40 @@ def test_switch_model_regates_tier_both_directions():
     agent.model = "gpt-6-astra"
     _apply_switched_provider_request_overrides(agent, "openai-codex")
     assert agent.request_overrides.get("service_tier") == "ultrafast"
+
+
+def test_fallback_rung_service_tier_wins_over_session_tier():
+    """A rung's own ``service_tier`` is gated against the rung's route (t_6513f937).
+
+    The Clanker voice seat runs ultrafast on its primary; its codex fallback rung
+    (gpt-6.3-astra) has no Ultrafast contract but does offer Priority, so the
+    session tier alone sends nothing on the rung.
+    """
+    agent = _make_agent(fallback_model={
+        "provider": "openai-codex", "model": "gpt-6.3-astra", "service_tier": "priority",
+    })
+    _ultrafast_primary(agent)
+    _activate(agent, "gpt-6.3-astra")
+    assert agent.model == "gpt-6.3-astra"
+    assert agent.request_overrides.get("service_tier") == "priority"
+    # The session's requested tier is untouched (primary restore re-applies it).
+    assert agent.service_tier == "ultrafast"
+
+
+def test_fallback_rung_normal_tier_drops_session_tier():
+    agent = _make_agent(fallback_model={
+        "provider": "openai-codex", "model": "gpt-6.3-astra", "service_tier": "normal",
+    })
+    _ultrafast_primary(agent)
+    agent.service_tier = "priority"
+    agent.request_overrides = {"service_tier": "priority"}
+    _activate(agent, "gpt-6.3-astra")
+    assert "service_tier" not in agent.request_overrides
+
+
+def test_fallback_rung_without_tier_regates_session_tier():
+    agent = _make_agent(fallback_model={"provider": "openai-codex", "model": "gpt-6.3-astra"})
+    _ultrafast_primary(agent)
+    _activate(agent, "gpt-6.3-astra")
+    # No Ultrafast contract for gpt-6.3-astra: the session tier sends nothing.
+    assert "service_tier" not in agent.request_overrides

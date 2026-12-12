@@ -343,16 +343,26 @@ def _merge_custom_provider_extra_body(agent, custom_providers: List[Dict[str, An
 _SERVICE_TIER_OVERRIDE_KEYS = ("service_tier", "speed")
 
 
-def _regate_service_tier_overrides(agent) -> None:
+def _regate_service_tier_overrides(agent, entry_tier: Any = None) -> None:
     """Re-derive the tier override for the agent's CURRENT route.
 
     A tier override is gated against the route it was attached on. Any in-place route change
     (fallback activation, ``switch_model``) must drop it and re-attach only what the new route
     documents; otherwise e.g. ``service_tier: "ultrafast"`` rides onto OpenRouter or a custom
     endpoint. ``agent.service_tier`` (the session's request) is left untouched, so a later hop
-    back onto a supporting route re-attaches the tier."""
+    back onto a supporting route re-attaches the tier.
+
+    ``entry_tier`` is a fallback rung's own ``service_tier`` word (``priority``, ``normal``, ...).
+    When it is a known tier word it replaces the session tier for this route, still gated by the
+    route's contract; an unknown word is ignored with a warning (t_6513f937)."""
     overrides = dict(getattr(agent, "request_overrides", {}) or {})
     tier_raw = getattr(agent, "service_tier", None)
+    if entry_tier is not None:
+        from hermes_cli.fast_mode_contracts import is_known_service_tier_word, parse_service_tier
+        if is_known_service_tier_word(entry_tier):
+            tier_raw = parse_service_tier(entry_tier)
+        else:
+            logger.warning("fallback service_tier %r is not a tier word; using the session tier", entry_tier)
     if not tier_raw and not any(k in overrides for k in _SERVICE_TIER_OVERRIDE_KEYS):
         return
     for key in _SERVICE_TIER_OVERRIDE_KEYS:
