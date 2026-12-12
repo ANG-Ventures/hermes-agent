@@ -452,6 +452,13 @@ def kanban_command(args: argparse.Namespace) -> int:
                 home=getattr(args, "takeover_home", None),
             )
         event_actor_scope = contextlib.nullcontext()
+        if action == "comment":
+            # Not home-guarded, but the event still names the caller's session: an idle-gateway
+            # ``/kanban comment`` runs before a turn binds one, so only the explicit slash caller
+            # identifies it (owner-wake's foreign_comment trigger reads it; Prism b66c38ca1d47).
+            comment_sid = _caller_session_id()
+            if comment_sid:
+                event_actor_scope = kb.event_actor(_profile_author(), session_id=comment_sid)
         closer = (getattr(args, "event_actor", None) or "").strip()
         if closer:
             from hermes_cli.kanban_identity import is_operator_label

@@ -36,6 +36,7 @@ OWNER_WAKE_TRIGGER_EVENTS = {
     ow.TRIGGER_REVIEW_DEADMAN: [("review_deadman", {"waiting_min": 25})],
     ow.TRIGGER_MECHANICAL_WAKE: [("mechanical_wake", {"source": "detached-run", "text": "rc=1"})],
     ow.TRIGGER_PARKED_HANDBACK: [("scheduled", {"kind": "deferred", "reason": "handed back #5", "until": 1})],
+    ow.TRIGGER_FOREIGN_COMMENT: [("commented", {"author": "default", "len": 42})],
 }
 
 PLAIN = {"id": "t_1", "title": "plain card", "body": "do the thing"}
@@ -57,6 +58,7 @@ EXPECTED = {
     "mechanical_wake": AUTO,   # t_6a70430e: a producer's mechanical wake -> the acknowledge/surface child
     "scheduled": SURFACE,   # t_83fe8bf2: a worker's parked handback -> the owner's own turn, no child
     "schedule_elapsed": SURFACE,   # t_a3fdba7e: a timed wake on a non-spawnable card -> the owner's own turn
+    "commented": SURFACE,   # t_b087ccd7: another session's comment on a parked card -> the owner's own turn
 }
 
 
@@ -92,7 +94,7 @@ def test_every_owner_wake_reason_is_dispositioned(trigger):
     for kind, payload in OWNER_WAKE_TRIGGER_EVENTS[trigger]:
         verdict = wake_disposition(kind, payload, PLAIN, retries=0)
         if kind != "blocked" and trigger in (ow.TRIGGER_NEEDS_INPUT, ow.TRIGGER_PRECONDITION, ow.TRIGGER_WOKE_NONSPAWNABLE,
-                                            ow.TRIGGER_PARKED_HANDBACK):
+                                            ow.TRIGGER_PARKED_HANDBACK, ow.TRIGGER_FOREIGN_COMMENT):
             assert verdict == SURFACE, (trigger, kind)
         elif trigger == ow.TRIGGER_RED_HANDBACK and payload["pr_state"] == "red":
             assert verdict == NONE, (trigger, kind)   # t_88864f95: an unconflicted red takes no fork

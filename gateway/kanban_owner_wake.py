@@ -81,7 +81,7 @@ STATE_FILENAME = "kanban_owner_wake.json"
 SCAN_KINDS = (
     "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
-    "mechanical_wake", "scheduled", "schedule_elapsed",
+    "mechanical_wake", "scheduled", "schedule_elapsed", "commented",
 )
 STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
@@ -110,6 +110,17 @@ TRIGGER_MECHANICAL_WAKE = "mechanical_wake"
 # ``scheduled``, not ``blocked``, so its handback woke nobody (42 of 45 in 7 d, none in 15 min). Only the
 # worker's own park wakes: operator parks, mint ``--until`` and dispatcher re-schedules do not (see worker_park).
 TRIGGER_PARKED_HANDBACK = "parked_handback"
+# t_b087ccd7: a comment from ANOTHER session on a parked (blocked / scheduled) card woke nobody; three filer rulings
+# on the review desk's parked cards sat ~6 h until each card's own timer fired (7 d: 588 such comments on 223 cards,
+# median 70 min to the owner's next event). One wake per card per COMMENT_DEBOUNCE_SECONDS (by comment time).
+TRIGGER_FOREIGN_COMMENT = "foreign_comment"
+COMMENT_DEBOUNCE_SECONDS = 600
+COMMENT_TEXT_MAX = 300
+PARKED_STATUSES = frozenset({"blocked", "scheduled"})
+# Automation that posts with a session-less or cron identity, or under one of these author names, is not a ruling.
+_MACHINE_COMMENT_AUTHORS = frozenset({
+    "detached-run", "review-hold", "deadman", "review-deadman", "obligations", "agent-inbox-triage", "pr-only-ci-reds",
+})
 # Event kinds whose producer resolves the recipient itself and may carry an alerts-home / fallback session key
 # (t_3151f3fd review deadman; t_6a70430e mechanical wake). hermes-home card_mechanical_wake.consumer_ready() reads
 # this name in the LOADED tree before a producer puts a routed recipient on a mechanical_wake event.
@@ -156,6 +167,48 @@ def classify_block(payload: Optional[dict]) -> Optional[str]:
     if names_precondition(str(p.get("reason") or "")):
         return TRIGGER_PRECONDITION
     return None
+
+
+def machine_comment(author: Any, actor_sid: Any) -> bool:
+    """t_b087ccd7: a comment no person or operator session wrote: kernel automation (``MACHINE_AUTHORS``), an
+    unverified script (``unverified:*``), a named producer (:data:`_MACHINE_COMMENT_AUTHORS`), a cron session, or no
+    session at all."""
+    from hermes_cli.kanban_close_on_guard import MACHINE_AUTHORS
+
+    a = str(author or "").strip().lower()
+    sid = str(actor_sid or "").strip()
+    return (not sid or sid.startswith("cron_") or a in MACHINE_AUTHORS or a in _MACHINE_COMMENT_AUTHORS
+            or a.startswith("unverified:"))
+
+
+def comment_text(conn: Any, task_id: str, comment_id: Any) -> str:
+    """The first :data:`COMMENT_TEXT_MAX` characters of the comment a ``commented`` event records, by the
+    ``comment_id`` the kernel puts on the event. A legacy event without one gets no excerpt: matching by author and
+    second could quote another session's comment (Prism 7f4eb61c7063)."""
+    try:
+        cid = int(comment_id or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    if cid <= 0:
+        return ""
+    from hermes_cli import kanban_db as kb
+
+    body = next((c.body for c in kb.list_comments_after(conn, task_id, after_id=cid - 1) if c.id == cid), "")
+    return str(body or "").strip()[:COMMENT_TEXT_MAX]
+
+
+def debounce_comments(items: list[dict], last_ts: Optional[float]) -> list[dict]:
+    """Comment items minus those within :data:`COMMENT_DEBOUNCE_SECONDS` (by comment time) of the card's last
+    delivered comment wake or of a comment kept before them. Other items pass unchanged."""
+    kept = []
+    for i in items:
+        if i.get("trigger") == TRIGGER_FOREIGN_COMMENT:
+            ts = float(i.get("event_ts") or 0)
+            if last_ts is not None and ts - last_ts < COMMENT_DEBOUNCE_SECONDS:
+                continue
+            last_ts = ts
+        kept.append(i)
+    return kept
 
 
 def worker_park(conn: Any, run_id: Any, actor_profile: Any) -> bool:
@@ -377,6 +430,11 @@ def describe(item: dict) -> str:
                 else "an event")
         out = (f"its worker ended the run and parked the card until {when}: read the handback "
                "(and any PR it names) now, do not wait for the wake")
+    elif trig == TRIGGER_FOREIGN_COMMENT:
+        out = (f"another session ({item.get('actor_sid') or '?'}) commented while the card is "
+               f"{item.get('status') or 'parked'}: read the comment and act on it now, do not wait for the "
+               "card's timer")
+        return out + (f'. Comment, first {COMMENT_TEXT_MAX} chars: "{reason}"' if reason else "")
     else:
         out = str(item.get("kind"))
     if reason:
@@ -669,6 +727,10 @@ class WakeState:
         self.last_wake: dict[str, float] = {}
         self.row_failures: dict[str, int] = {}  # "board|event" -> failed classifications
         self.red_seen: dict[str, float] = {}  # S5: red_key -> when it last woke an owner
+        self.comment_wake: dict[str, float] = {}  # t_b087ccd7: card key -> comment time of its last comment wake
+        # t_b087ccd7 (Prism eff0ec0a3b73): board -> last event id at the first tick that scanned comments. Comments
+        # at or below it are history (588 in 7 d, 177 never answered) and never wake; the lifecycle cursor is untouched.
+        self.comment_floor: dict[str, int] = {}
         self._persisted: Optional[str] = None
         self._load()
 
@@ -682,18 +744,22 @@ class WakeState:
             self.pending = dict(raw.get("pending") or {})
             self.last_wake = {str(k): float(v) for k, v in (raw.get("last_wake") or {}).items()}
             self.red_seen = {str(k): float(v) for k, v in (raw.get("red_seen") or {}).items()}
+            self.comment_wake = {str(k): float(v) for k, v in (raw.get("comment_wake") or {}).items()}
+            self.comment_floor = {str(k): int(v) for k, v in (raw.get("comment_floor") or {}).items()}
             self._persisted = self._serialize()
 
     def _serialize(self) -> str:
         # Compare immutable snapshots: pending items can be edited in place.
         return json.dumps({"cursors": self.cursors, "pending": self.pending,
-                           "last_wake": self.last_wake, "red_seen": self.red_seen},
+                           "last_wake": self.last_wake, "red_seen": self.red_seen,
+                           "comment_wake": self.comment_wake, "comment_floor": self.comment_floor},
                           sort_keys=True)
 
     def write_owner_wake_state(self, now: float) -> None:
         """Checkpoint changed state. Blocking: call via ``asyncio.to_thread``."""
         self.last_wake = {k: v for k, v in self.last_wake.items() if now - v < COALESCE_SECONDS * 6}
         _ns.note_red_seen(self.red_seen, (), now)
+        self.comment_wake = {k: v for k, v in self.comment_wake.items() if now - v < COMMENT_DEBOUNCE_SECONDS * 6}
         snapshot = self._serialize()
         if snapshot == self._persisted:
             return
@@ -882,6 +948,9 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
             if slug not in state.cursors:
                 state.cursors[slug] = _initial_cursor(conn, now)
             cursor = state.cursors[slug]
+            if slug not in state.comment_floor:
+                state.comment_floor[slug] = kb.max_event_id(conn)
+            comment_floor = state.comment_floor[slug]
             cols = {r[1] for r in conn.execute("PRAGMA table_info(task_events)")}
             actor = "e.actor_session_id" if "actor_session_id" in cols else "NULL"
             actor_profile = "e.actor_profile" if "actor_profile" in cols else "NULL"
@@ -899,7 +968,8 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                 # queued; a failure leaves it for the next tick (Prism P1).
                 fkey = f"{slug}|{r['id']}"
                 try:
-                    item = _classify_row(kb, conn, r, pr_health, memo)
+                    item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
+                            else _classify_row(kb, conn, r, pr_health, memo))
                 except Exception as exc:
                     n = state.row_failures.get(fkey, 0) + 1
                     state.row_failures[fkey] = n
@@ -1021,6 +1091,17 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
             return None
         p = payload or {}
         item.update(trigger=TRIGGER_PARKED_HANDBACK, reason=_clip(p.get("reason")), until=p.get("until"))
+    elif kind == "commented":
+        p = payload or {}
+        # The status recorded WITH the comment (kernel payload), never the current row: a card that crossed the
+        # parked boundary between the comment and this scan must not misclassify it. No recorded status: no wake.
+        status = p.get("status")
+        if status not in PARKED_STATUSES or machine_comment(p.get("author"), item["actor_sid"]):
+            return None
+        if item["actor_sid"] == str(r["home_sid"] or ""):
+            return None   # the owner's own comment
+        item.update(trigger=TRIGGER_FOREIGN_COMMENT, status=status,
+                    reason=comment_text(conn, r["task_id"], p.get("comment_id")))
     else:
         return None
     return item
@@ -1161,6 +1242,9 @@ def _drop_redundant(kb: Any, card: dict, items: list[dict], own: set, owner_prof
     ctx = None
     kept = []
     for i in items:
+        if i.get("trigger") == TRIGGER_FOREIGN_COMMENT:
+            kept.append(i)   # foreign by construction; an operator-profile author is the point, not redundancy
+            continue
         ev = _Ev(i)
         if ctx is None:
             try:
@@ -1363,6 +1447,9 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                  if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS
                  or not (i.get("actor_sid") and i["actor_sid"] in own)]
         _log_needs_input_cut(key, card["items"], items, "made by the owner session itself")
+        # t_b087ccd7: one comment wake per card per debounce window, by comment time, counted only after the
+        # owner's own comments are cut so one cannot reserve the window (Prism d393bbec54a2).
+        items = debounce_comments(items, state.comment_wake.get(key))
         # t_4c7da648: the shared redundancy predicate (operator profile / closer
         # after the operator's APPROVE). Protected triggers never drop here.
         if items:
@@ -1430,6 +1517,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             state.last_wake[key] = now
             for i in card.get("items") or []:
                 _ns.note_red_seen(state.red_seen, i.get("red_keys") or (), now)
+                if i.get("trigger") == TRIGGER_FOREIGN_COMMENT:
+                    state.comment_wake[key] = max(state.comment_wake.get(key, 0.0), float(i.get("event_ts") or 0))
         logger.info(
             "kanban owner-wake: woke %s for %s",
             session_key,
