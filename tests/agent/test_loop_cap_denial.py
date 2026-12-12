@@ -27,7 +27,8 @@ def test_web_search_cap_message_names_tool_and_keeps_other_tools():
     assert ctl.halt_decision is None
     # Other tools are not affected by the cap.
     assert ctl.before_call("read_file", {"path": "/x"}).allows_execution
-    # A second over-cap call to the capped tool ends the turn, as before.
+    # Once the model has seen the denial (a later batch), calling the capped tool again ends the turn.
+    ctl.begin_tool_batch()
     again = ctl.before_call("web_search", {"query": "c"})
     assert again.should_halt and ctl.halt_decision is again
 
@@ -68,3 +69,44 @@ def test_run_conversation_continues_after_first_web_search_cap_denial():
     assert [c.args[0] for c in mock_hfc.call_args_list] == ["web_search", "read_file"]
     tool_msgs = {m["tool_call_id"]: m["content"] for m in result["messages"] if m.get("role") == "tool"}
     assert "loop_web_search_cap" in tool_msgs["c2"]
+
+
+def test_over_cap_calls_in_one_batch_are_denied_not_halted():
+    """Prism 76f994b9135d: the repeat rule applies only after the denial was returned to the model."""
+    ctl = _ctl(max_web_searches=1)
+    ctl.begin_tool_batch()
+    assert ctl.before_call("web_search", {"query": "q1"}).action == "allow"
+    ctl.begin_tool_batch()
+    assert ctl.before_call("web_search", {"query": "q2"}).action == "deny"
+    assert ctl.before_call("delegate_task", {"action": "list"}).allows_execution
+    third = ctl.before_call("web_search", {"query": "q3"})
+    assert third.action == "deny" and not third.should_halt
+    assert ctl.halt_decision is None
+    ctl.begin_tool_batch()
+    assert ctl.before_call("web_search", {"query": "q4"}).should_halt
+
+
+def test_run_conversation_same_batch_repeat_does_not_halt():
+    agent = _make_agent("web_search", "read_file", max_iterations=10,
+                        config={"tool_loop_guardrails": {"loop_caps": {"max_web_searches": 1}}})
+    responses = [
+        _mock_response(content="", finish_reason="tool_calls",
+                       tool_calls=[_mock_tool_call("web_search", json.dumps({"query": "q1"}), "c1")]),
+        _mock_response(content="", finish_reason="tool_calls", tool_calls=[
+            _mock_tool_call("web_search", json.dumps({"query": "q2"}), "c2"),
+            _mock_tool_call("read_file", json.dumps({"path": "/x"}), "c3"),
+            _mock_tool_call("web_search", json.dumps({"query": "q3"}), "c4"),
+        ]),
+        _mock_response(content="done", finish_reason="stop", tool_calls=None),
+    ]
+    agent.client.chat.completions.create.side_effect = responses
+    with (
+        patch("model_tools.handle_function_call", return_value=json.dumps({"ok": True})),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("search")
+
+    assert result["turn_exit_reason"] != "guardrail_halt"
+    assert result["final_response"] == "done"
