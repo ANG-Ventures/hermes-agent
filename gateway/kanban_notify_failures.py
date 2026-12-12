@@ -253,7 +253,17 @@ def format_failure_notice(
     if kind == "gave_up":
         failures = payload.get("failures")
         count = f"{int(failures)} " if isinstance(failures, int) and failures > 0 else "repeated "
-        msg = f"✖ {board_tag}{tag}Kanban {task_id} gave up after {count}spawn failures{suffix}"
+        error = payload.get("error")
+        if is_capped_error(error):
+            # A run that ended on its cap and tripped the failure limit is not a spawn failure.
+            turns = capped_turns(error)
+            cap = f" ({turns} turns)" if turns else ""
+            msg = (
+                f"✖ {board_tag}{tag}Kanban {task_id} gave up after {count}failed runs; "
+                f"the last one stopped at its iteration cap{cap}; no further automatic retry"
+            )
+        else:
+            msg = f"✖ {board_tag}{tag}Kanban {task_id} gave up after {count}spawn failures{suffix}"
     else:
         msg = (
             f"✖ {board_tag}{tag}Kanban {task_id} worker crashed (pid gone); "
