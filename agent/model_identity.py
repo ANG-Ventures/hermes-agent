@@ -37,16 +37,16 @@ class ModelIdentity:
 
 
 @functools.lru_cache(maxsize=1)
-def builtin_model_ids() -> frozenset[str]:
-    """Every model key of the built-in per-fact tables (price, API and Codex window, Fast, effort family),
-    lower-cased. Built once per process; the tables are module constants."""
+def _static_builtin_ids() -> frozenset[str]:
+    """The keys of the built-in tables that are module constants (price, Codex window, endpoint-scoped
+    window, Fast, effort family), lower-cased. Built once per process."""
     from agent.model_metadata import (
         _ANTHROPIC_FAST_MODE_MODELS,
         _CODEX_900K_ELIGIBLE_BASES,
         _CODEX_OAUTH_CONTEXT_FALLBACK,
         _CODEX_OAUTH_STALE_ADVERTISED_EXACT,
         _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT,
-        DEFAULT_CONTEXT_LENGTHS,
+        _ENDPOINT_SCOPED_CONTEXT,
     )
     from agent.reasoning_effort import ASTRA_BASE_IDS, DAYBREAK_MODEL_IDS
     from agent.usage_pricing import _OFFICIAL_DOCS_PRICING
@@ -56,13 +56,39 @@ def builtin_model_ids() -> frozenset[str]:
     ids: set[str] = {model for _provider, model in _OFFICIAL_DOCS_PRICING}
     for table in (
         _CODEX_OAUTH_CONTEXT_FALLBACK, _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT,
-        _CODEX_OAUTH_STALE_ADVERTISED_EXACT, _CODEX_900K_ELIGIBLE_BASES, DEFAULT_CONTEXT_LENGTHS,
+        _CODEX_OAUTH_STALE_ADVERTISED_EXACT, _CODEX_900K_ELIGIBLE_BASES,
         _ANTHROPIC_FAST_MODE_MODELS, _OPENAI_ULTRAFAST_MODELS, ASTRA_BASE_IDS, DAYBREAK_MODEL_IDS,
     ):
         ids.update(table)
+    for _host, _paths, models, _ctx in _ENDPOINT_SCOPED_CONTEXT:  # k3, k3-256k, kimi-k3-cot, ...
+        ids.update(models)
+        ids.update(m.rsplit("/", 1)[-1] for m in models)  # model_identity compares the bare id
     for contract in FAST_MODE_CAPABILITY_CATALOG.values():
         ids.update(contract["models"])
     return frozenset(str(i).strip().lower() for i in ids if str(i).strip())
+
+
+#: (Anthropic catalog object the union was built against, the union). DEFAULT_CONTEXT_LENGTHS is not a
+#: constant: its Anthropic rows follow the fleet catalog and change in place when the catalog's mtime
+#: changes, so the union is rebuilt whenever the applied catalog object changes (never cached across it).
+_union_cache: tuple = (object(), frozenset())
+
+
+def builtin_model_ids() -> frozenset[str]:
+    """Every model key of the built-in per-fact tables (price, API, Codex and endpoint-scoped window, Fast,
+    effort family), lower-cased. The DEFAULT_CONTEXT_LENGTHS part tracks the Anthropic context overlay: the
+    overlay is synced first and the union is rebuilt when the applied catalog changes."""
+    global _union_cache
+    from agent.model_metadata import DEFAULT_CONTEXT_LENGTHS, _anthropic_rows_applied, _sync_anthropic_context_rows
+
+    _sync_anthropic_context_rows()
+    catalog = _anthropic_rows_applied["catalog"]
+    applied, ids = _union_cache
+    if applied is catalog:
+        return ids
+    ids = _static_builtin_ids() | frozenset(str(k).strip().lower() for k in list(DEFAULT_CONTEXT_LENGTHS) if str(k).strip())
+    _union_cache = (catalog, ids)
+    return ids
 
 
 _ANTHROPIC_RELEASE_DATE_RE = re.compile(r"^(claude-.+)-\d{8}$")

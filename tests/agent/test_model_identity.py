@@ -265,3 +265,64 @@ def test_a13_slot_answers_as_its_id(home, slot):
     ident = model_identity(slot)
     assert (ident.canonical, ident.builtin, ident.row) == ("gpt-6.3-astra", True, None)
     assert _facts("gpt-6.3-astra") == want
+
+
+# ---- P5a: the endpoint-scoped exact context table is part of the union ------------------------------
+
+KIMI_CODING = "https://api.kimi.com/coding/v1"
+
+
+@pytest.mark.parametrize("model", ["k3", "k3-256k", "kimi-k3", "kimi-k3-cot"])
+def test_endpoint_scoped_ids_are_builtin_and_ignore_contradicting_row(home, model):
+    assert model in builtin_model_ids()
+    want = (_facts(model), get_model_context_length(model, base_url=KIMI_CODING, provider="kimi-coding"))
+    _meta(home, {model: CONTRADICTING_ROW})
+    assert model_identity(model).row is None
+    assert (_facts(model), get_model_context_length(model, base_url=KIMI_CODING, provider="kimi-coding")) == want
+
+
+# ---- P5b: the union follows the Anthropic context overlay across a refresh ---------------------------
+
+def test_union_follows_anthropic_overlay_refresh_without_restart(home, monkeypatch):
+    import agent.anthropic_limits as al
+    from agent.model_metadata import _sync_anthropic_context_rows
+
+    fresh = "claude-zephyr-9"  # made up: in no built-in table until the overlay adds it
+    _meta(home, {fresh: CONTRADICTING_ROW})
+    assert fresh not in builtin_model_ids()  # the union is built (and cached) before the refresh
+    assert model_identity(fresh).row is not None
+    assert get_model_context_length(fresh, provider="anthropic") == 200_000  # the row decides
+
+    catalog = {"models": []}  # a new catalog object = a refreshed overlay
+    try:
+        monkeypatch.setattr(al, "load_catalog", lambda: catalog)
+        monkeypatch.setattr(al, "context_rows", lambda cat=None: {fresh: 640_000})
+        assert fresh in builtin_model_ids()
+        assert model_identity(fresh) == mi.ModelIdentity(fresh, True, None)
+        assert get_model_context_length(fresh, provider="anthropic") == 640_000  # the overlay, not the row
+    finally:
+        monkeypatch.undo()
+        _sync_anthropic_context_rows()  # restore the literal Anthropic rows for later tests
+    assert fresh not in builtin_model_ids()
+
+
+# ---- #917 fold: the family check asks model_identity; one answer --------------------------------------
+
+def test_family_builtin_check_is_model_identity():
+    import agent.usage_pricing as up
+    from agent.reasoning_effort import GPT6_TIER_PREFIXES, NO_DISABLE_TIER_PREFIXES, _builtin_knows_family
+
+    assert not hasattr(up, "builtin_prices_model")
+    for model in [*LIVE_META, "k3", "kimi-k3-cot", "gpt-9.1-astra", "glm-5.3-cyber", "gemini-4-neon-high"]:
+        if model.startswith(NO_DISABLE_TIER_PREFIXES + GPT6_TIER_PREFIXES) or "gpt-5.6" in model:
+            continue  # the family rule's own tier prefixes, kept as #917 has them
+        assert _builtin_knows_family(model) is model_identity(model).builtin, model
+
+
+def test_a2_installed_view_family_decisions_match_builtin(home):
+    """The installed rows decide no family for a built-in id: Astra is exactly the built-in Astras."""
+    from agent.reasoning_effort import is_astra_model
+
+    _meta(home, LIVE_META)
+    _write(home, "model-slots.json", {"slots": LIVE_SLOTS})
+    assert {m for m in LIVE_META if is_astra_model(m)} == {"gpt-6.2-astra", "gpt-6.3-astra"}
