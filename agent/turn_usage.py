@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 from agent.image_token_cost import calibrate_from_usage
 from agent.usage_anchor import implausible_prompt_reading, set_usage_anchor
 from agent.usage_pricing import (
-    USAGE_UNKNOWN_FIELDS, cache_stats_line, estimate_usage_cost, prompt_tokens_unknown,
+    USAGE_UNKNOWN_FIELDS, billing_provider_with_requested, cache_stats_line, estimate_usage_cost, prompt_tokens_unknown,
     verbose_token_usage_log_args, with_served_service_tier,
 )
 from agent.usage_pricing_relay import _count as _relay_count
@@ -393,7 +393,9 @@ def record_response_usage(
     # MoA: agent.model/provider are the virtual preset/"moa" with no pricing entry, silently
     # dropping aggregator spend. Price at the REAL model/provider from the aggregator slot.
     _agg_cost_model = _route["model"]
-    _agg_cost_provider = _route["provider"] or None
+    _agg_cost_provider = billing_provider_with_requested(
+        _route["provider"], getattr(agent, "requested_provider", None),
+    ) or None
     _agg_cost_base_url = _route["base_url"] or None
     # Only the real MoA client carries a resolved aggregator slot (a plain dict); a MagicMock
     # synthesizes every attribute, so gate on the slot actually being a dict.

@@ -2853,6 +2853,15 @@ _GEMINI_BRIDGE_SLUG_ALIASES = {
 }
 
 
+def billing_provider_with_requested(provider: Optional[str], requested_provider: Optional[str]) -> Optional[str]:
+    """A ``providers.gemini-bridge`` config dispatches as runtime provider ``custom`` and keeps the
+    name only as ``requested_provider``; price that route as ``gemini-bridge``. Only the exact
+    requested name on a ``custom`` dispatch, never base_url, so other custom endpoints are untouched."""
+    if (provider or "").strip().lower() == "custom" and (requested_provider or "").strip().lower() == "gemini-bridge":
+        return "gemini-bridge"
+    return provider
+
+
 def _strip_gemini_effort_suffix(name: str) -> Optional[str]:
     """gemini-3.8-flash-medium → gemini-3.8-flash; None when there is no suffix."""
     m = _GEMINI_EFFORT_SUFFIX_RE.match(name)

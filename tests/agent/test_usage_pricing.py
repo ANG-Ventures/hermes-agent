@@ -1789,6 +1789,27 @@ def test_gemini_bridge_orchestrator_argon_prices_as_gemini_4_argon():
     assert estimate_usage_cost("orchestrator-zeta", usage, provider="gemini-bridge").amount_usd is None
 
 
+def test_gemini_bridge_requested_provider_prices_orchestrator_argon():
+    from agent.usage_pricing import billing_provider_with_requested as bp
+
+    usage = CanonicalUsage(input_tokens=12_345, output_tokens=6_789)
+    want = estimate_usage_cost("gemini-4-argon", usage, provider="google").amount_usd
+    assert want is not None
+
+    def cost(model, provider, requested):
+        return estimate_usage_cost(model, usage, provider=bp(provider, requested)).amount_usd
+
+    # (a) configured providers.gemini-bridge: dispatch "custom", requested "gemini-bridge"
+    assert cost("orchestrator-argon", "custom", "gemini-bridge") == want
+    # (b) direct provider=gemini-bridge stays priced
+    assert cost("orchestrator-argon", "gemini-bridge", "gemini-bridge") == want
+    # (c) plain custom / other-named endpoints stay unpriced
+    assert cost("orchestrator-argon", "custom", "custom") is None
+    assert cost("orchestrator-argon", "custom", "my-proxy") is None
+    # (d) unknown bridge alias stays unpriced
+    assert cost("orchestrator-zeta", "custom", "gemini-bridge") is None
+
+
 def test_gemini_25_pro_tiered_rates_with_cache_read_fallback():
     """gemini-2.5-pro tiers at the same 200k threshold ($2.50 input / $15
     output above). Its snapshot has no tiered cache-read rate, so cache reads
