@@ -1,0 +1,381 @@
+"""Durable revisioned capture of card-record changes on an ENROLLED board (store slice 2, S2-B).
+
+A board is captured only after :func:`enroll` ran on it. Nothing in the runtime calls
+:func:`enroll` and nothing on a kanban verb path imports this module: an unenrolled board has no
+capture table, no capture trigger and pays no DDL, init or per-write cost. This module sends
+nothing anywhere; it is the local half a later one-way mirror would read.
+
+What enrollment installs, in ONE ``BEGIN IMMEDIATE`` transaction (schema + snapshot together, so a
+crash leaves either a fully enrolled board or an untouched one):
+
+* ``kanban_capture_meta``      one row: the stable enrollment ``namespace`` (given by the caller),
+  a random ``enrollment_id``, the board ``revision`` counter and a ``paused`` flag.
+* ``kanban_capture_dirty``     one row per logical key with changes not yet acknowledged:
+  ``(kind, key, generation)``; ``kind`` is ``card`` (``tasks.id``), ``comment``
+  (``task_comments.id``) or ``link`` (``<parent_id>><child_id>``).
+* ``kanban_capture_retained``  comment rows a same-source retention move took out of
+  ``task_comments`` while their card still exists. A retention move is not a delete: the logical
+  comment is kept here and its key is not marked dirty.
+* triggers on ``tasks``, ``task_comments`` and ``task_links`` (``CAPTURE_TRIGGERS``).
+* the snapshot: every existing card, comment and link marked dirty at generation 1.
+
+Capture is in the writer's own transaction (SQLite triggers), so it covers every producer that
+writes the tables (the verbs, worker tools, CLI, and raw SQL from any other connection) and commits
+or rolls back with the change. Each captured change bumps ``revision`` and stamps the key with it:
+a key's ``generation`` names the newest committed state of that key.
+
+Card record = ``title, body, status, assignee, priority``. A write that changes none of them
+(heartbeats, claim lock/expiry, worker pid, run pointer, model/workspace fields...) captures
+nothing; a status transition (claim ``ready -> running``, block, complete, archive) is captured.
+
+Tombstones are read-time: a dirty key whose source row is gone, or whose card is gone, reads as
+``state=None``. A card delete (through the verbs or a raw ``DELETE FROM tasks`` that leaves orphan
+rows) also tombstones the card's comments (hot and retained) and links.
+
+:func:`read_batch` returns dirty keys with their generation and current state from ONE read
+transaction; :func:`ack` clears a key only if its generation is still the one delivered (CAS), so
+a newer change committed after the read stays dirty. Pausing (:func:`set_paused`) is a flag for a
+sender; capture never consults it and nothing is skipped while paused.
+
+Fail closed: :func:`read_batch` and :func:`ack` raise :class:`CaptureUnsupported` when the
+enrollment is missing, belongs to another namespace or enrollment id, any capture trigger is
+missing or altered (a table rebuild, a restore of an older or foreign file, a hand edit), or an
+acknowledged generation is newer than the board's revision (the file went back in time). They
+never guess past an epoch they cannot prove.
+"""
+from __future__ import annotations
+
+import re
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional
+
+KINDS = ("card", "comment", "link")
+CARD_COLUMNS = ("title", "body", "status", "assignee", "priority")
+_NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+class CaptureError(RuntimeError):
+    """Enrollment refused (bad namespace, already enrolled elsewhere, open transaction)."""
+
+
+class CaptureUnsupported(CaptureError):
+    """The board's capture state cannot be trusted for this caller: fail closed."""
+
+
+@dataclass(frozen=True)
+class Enrollment:
+    namespace: str
+    enrollment_id: str
+    revision: int
+    paused: bool
+
+
+@dataclass(frozen=True)
+class Item:
+    kind: str
+    key: str
+    generation: int
+    state: Optional[dict]  # None = tombstone (the logical record is gone)
+
+
+_SCHEMA = (
+    "CREATE TABLE kanban_capture_meta ("
+    " singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
+    " namespace TEXT NOT NULL, enrollment_id TEXT NOT NULL,"
+    " revision INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0, enrolled_at INTEGER NOT NULL)",
+    "CREATE TABLE kanban_capture_dirty ("
+    " kind TEXT NOT NULL CHECK (kind IN ('card','comment','link')),"
+    " key TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (kind, key))",
+    "CREATE TABLE kanban_capture_retained ("
+    " comment_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, author TEXT NOT NULL,"
+    " body TEXT NOT NULL, created_at INTEGER NOT NULL)",
+)
+
+
+def _mark(kind: str, key_sql: str) -> str:
+    """Trigger body statements: bump the revision, stamp ``(kind, key)`` with it."""
+    return (
+        "UPDATE kanban_capture_meta SET revision = revision + 1; "
+        "INSERT INTO kanban_capture_dirty (kind, key, generation) "
+        f"SELECT '{kind}', {key_sql}, revision FROM kanban_capture_meta WHERE 1 "
+        "ON CONFLICT (kind, key) DO UPDATE SET generation = excluded.generation; "
+    )
+
+
+_CARD_CHANGED = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in CARD_COLUMNS)
+_LINK_KEY_NEW = "NEW.parent_id || '>' || NEW.child_id"
+_LINK_KEY_OLD = "OLD.parent_id || '>' || OLD.child_id"
+
+CAPTURE_TRIGGERS: dict[str, str] = {
+    "kanban_capture_card_insert": (
+        "CREATE TRIGGER kanban_capture_card_insert AFTER INSERT ON tasks BEGIN "
+        + _mark("card", "NEW.id") + "END"
+    ),
+    "kanban_capture_card_update": (
+        f"CREATE TRIGGER kanban_capture_card_update AFTER UPDATE OF {', '.join(CARD_COLUMNS)} ON tasks "
+        f"WHEN {_CARD_CHANGED} BEGIN " + _mark("card", "NEW.id") + "END"
+    ),
+    # A card hard delete: tombstone the card, every comment a retention move kept for it, and
+    # every comment and link still referencing it.
+    "kanban_capture_card_delete": (
+        "CREATE TRIGGER kanban_capture_card_delete AFTER DELETE ON tasks BEGIN "
+        + _mark("card", "OLD.id")
+        + "UPDATE kanban_capture_meta SET revision = revision + 1; "
+        "INSERT INTO kanban_capture_dirty (kind, key, generation) "
+        "SELECT 'comment', CAST(r.comment_id AS TEXT), m.revision "
+        "FROM kanban_capture_retained r, kanban_capture_meta m WHERE r.task_id = OLD.id "
+        "ON CONFLICT (kind, key) DO UPDATE SET generation = excluded.generation; "
+        "DELETE FROM kanban_capture_retained WHERE task_id = OLD.id; "
+        # Comments and links still in the hot tables: a raw card delete leaves them orphaned
+        # (no foreign keys), and they are logically gone with their card.
+        "UPDATE kanban_capture_meta SET revision = revision + 1; "
+        "INSERT INTO kanban_capture_dirty (kind, key, generation) "
+        "SELECT 'comment', CAST(c.id AS TEXT), m.revision "
+        "FROM task_comments c, kanban_capture_meta m WHERE c.task_id = OLD.id "
+        "ON CONFLICT (kind, key) DO UPDATE SET generation = excluded.generation; "
+        "UPDATE kanban_capture_meta SET revision = revision + 1; "
+        "INSERT INTO kanban_capture_dirty (kind, key, generation) "
+        "SELECT 'link', l.parent_id || '>' || l.child_id, m.revision "
+        "FROM task_links l, kanban_capture_meta m WHERE l.parent_id = OLD.id OR l.child_id = OLD.id "
+        "ON CONFLICT (kind, key) DO UPDATE SET generation = excluded.generation; END"
+    ),
+    "kanban_capture_comment_insert": (
+        "CREATE TRIGGER kanban_capture_comment_insert AFTER INSERT ON task_comments BEGIN "
+        + _mark("comment", "CAST(NEW.id AS TEXT)") + "END"
+    ),
+    "kanban_capture_comment_update": (
+        "CREATE TRIGGER kanban_capture_comment_update AFTER UPDATE OF task_id, author, body ON task_comments "
+        "WHEN OLD.task_id IS NOT NEW.task_id OR OLD.author IS NOT NEW.author OR OLD.body IS NOT NEW.body "
+        "BEGIN " + _mark("comment", "CAST(NEW.id AS TEXT)") + "END"
+    ),
+    # Card still there: a same-source retention move. Keep the logical row; nothing is dirty.
+    "kanban_capture_comment_retain": (
+        "CREATE TRIGGER kanban_capture_comment_retain AFTER DELETE ON task_comments "
+        "WHEN EXISTS (SELECT 1 FROM tasks WHERE id = OLD.task_id) BEGIN "
+        "INSERT OR REPLACE INTO kanban_capture_retained (comment_id, task_id, author, body, created_at) "
+        "VALUES (OLD.id, OLD.task_id, OLD.author, OLD.body, OLD.created_at); END"
+    ),
+    # Card already gone (hard delete removes the card row first): a logical delete.
+    "kanban_capture_comment_delete": (
+        "CREATE TRIGGER kanban_capture_comment_delete AFTER DELETE ON task_comments "
+        "WHEN NOT EXISTS (SELECT 1 FROM tasks WHERE id = OLD.task_id) BEGIN "
+        + _mark("comment", "CAST(OLD.id AS TEXT)") + "END"
+    ),
+    "kanban_capture_link_insert": (
+        "CREATE TRIGGER kanban_capture_link_insert AFTER INSERT ON task_links BEGIN "
+        + _mark("link", _LINK_KEY_NEW) + "END"
+    ),
+    "kanban_capture_link_update": (
+        "CREATE TRIGGER kanban_capture_link_update AFTER UPDATE ON task_links "
+        "WHEN OLD.kind IS NOT NEW.kind OR OLD.parent_id IS NOT NEW.parent_id "
+        "OR OLD.child_id IS NOT NEW.child_id BEGIN "
+        + _mark("link", _LINK_KEY_OLD) + _mark("link", _LINK_KEY_NEW) + "END"
+    ),
+    "kanban_capture_link_delete": (
+        "CREATE TRIGGER kanban_capture_link_delete AFTER DELETE ON task_links BEGIN "
+        + _mark("link", _LINK_KEY_OLD) + "END"
+    ),
+}
+
+_SNAPSHOT = (
+    "INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'card', id, 1 FROM tasks",
+    "INSERT INTO kanban_capture_dirty (kind, key, generation) "
+    "SELECT 'comment', CAST(id AS TEXT), 1 FROM task_comments",
+    "INSERT INTO kanban_capture_dirty (kind, key, generation) "
+    "SELECT 'link', parent_id || '>' || child_id, 1 FROM task_links",
+)
+
+
+def _meta(conn: sqlite3.Connection) -> Optional[Enrollment]:
+    has = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_capture_meta'"
+    ).fetchone()
+    if not has:
+        return None
+    row = conn.execute(
+        "SELECT namespace, enrollment_id, revision, paused FROM kanban_capture_meta WHERE singleton = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    return Enrollment(str(row[0]), str(row[1]), int(row[2]), bool(row[3]))
+
+
+def _triggers_intact(conn: sqlite3.Connection) -> list[str]:
+    """Names of capture triggers that are missing or whose SQL is not the canonical text."""
+    have = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
+    return sorted(n for n, sql in CAPTURE_TRIGGERS.items() if have.get(n) != sql)
+
+
+def enrollment(conn: sqlite3.Connection) -> Optional[Enrollment]:
+    """The board's enrollment, or None when it is not enrolled. Read only."""
+    return _meta(conn)
+
+
+def enroll(conn: sqlite3.Connection, namespace: str) -> Enrollment:
+    """Enroll the board under ``namespace``: schema, triggers and snapshot in one transaction.
+
+    Re-enrolling under the same namespace returns the existing enrollment with no write (the
+    triggers must be intact; otherwise :class:`CaptureUnsupported`). A different namespace is
+    refused: one board, one stable namespace.
+    """
+    if not isinstance(namespace, str) or not _NAMESPACE_RE.match(namespace):
+        raise CaptureError(f"capture namespace must match {_NAMESPACE_RE.pattern}: {namespace!r}")
+    if conn.in_transaction:
+        raise CaptureError("enroll needs a connection with no open transaction")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = _meta(conn)
+        if existing is not None:
+            conn.execute("ROLLBACK")
+            if existing.namespace != namespace:
+                raise CaptureError(
+                    f"board already enrolled under namespace {existing.namespace!r}, not {namespace!r}"
+                )
+            broken = _triggers_intact(conn)
+            if broken:
+                raise CaptureUnsupported(f"capture triggers missing or altered: {', '.join(broken)}")
+            return existing
+        for sql in _SCHEMA:
+            conn.execute(sql)
+        for sql in CAPTURE_TRIGGERS.values():
+            conn.execute(sql)
+        enrollment_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO kanban_capture_meta (singleton, namespace, enrollment_id, revision, paused, enrolled_at) "
+            "VALUES (1, ?, ?, 1, 0, ?)",
+            (namespace, enrollment_id, int(time.time())),
+        )
+        for sql in _SNAPSHOT:
+            conn.execute(sql)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return Enrollment(namespace, enrollment_id, 1, False)
+
+
+def _verify(conn: sqlite3.Connection, namespace: str, enrollment_id: str) -> Enrollment:
+    meta = _meta(conn)
+    if meta is None:
+        raise CaptureUnsupported("board is not enrolled for capture")
+    if meta.namespace != namespace or meta.enrollment_id != enrollment_id:
+        raise CaptureUnsupported(
+            f"capture enrollment is {meta.namespace!r}/{meta.enrollment_id}, "
+            f"not {namespace!r}/{enrollment_id} (replaced or foreign board file)"
+        )
+    broken = _triggers_intact(conn)
+    if broken:
+        raise CaptureUnsupported(f"capture triggers missing or altered: {', '.join(broken)}")
+    return meta
+
+
+def set_paused(conn: sqlite3.Connection, paused: bool, *, namespace: str, enrollment_id: str) -> None:
+    """Set the sender pause flag. Capture continues while paused; nothing is skipped or cleared."""
+    if conn.in_transaction:
+        raise CaptureError("set_paused needs a connection with no open transaction")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _verify(conn, namespace, enrollment_id)
+        conn.execute("UPDATE kanban_capture_meta SET paused = ? WHERE singleton = 1", (1 if paused else 0,))
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _state(conn: sqlite3.Connection, kind: str, key: str) -> Optional[dict]:
+    if kind == "card":
+        row = conn.execute(
+            f"SELECT id, {', '.join(CARD_COLUMNS)} FROM tasks WHERE id = ?", (key,)
+        ).fetchone()
+        return None if row is None else dict(zip(("id", *CARD_COLUMNS), tuple(row)))
+    if kind == "comment":
+        row = conn.execute(
+            "SELECT id, task_id, author, body, created_at FROM task_comments WHERE id = ?", (int(key),)
+        ).fetchone()
+        retained = False
+        if row is None:
+            row = conn.execute(
+                "SELECT comment_id, task_id, author, body, created_at FROM kanban_capture_retained "
+                "WHERE comment_id = ?", (int(key),)
+            ).fetchone()
+            retained = row is not None
+        if row is None or not conn.execute("SELECT 1 FROM tasks WHERE id = ?", (row[1],)).fetchone():
+            return None  # gone, or orphaned by a raw card delete
+        state = dict(zip(("id", "task_id", "author", "body", "created_at"), tuple(row)))
+        state["retained"] = retained
+        return state
+    parent_id, _, child_id = key.partition(">")
+    row = conn.execute(
+        "SELECT parent_id, child_id, kind FROM task_links WHERE parent_id = ? AND child_id = ?",
+        (parent_id, child_id),
+    ).fetchone()
+    if row is None or conn.execute(
+        "SELECT count(*) FROM tasks WHERE id IN (?, ?)", (parent_id, child_id)
+    ).fetchone()[0] != 2:
+        return None  # gone, or an endpoint card was deleted under it
+    return dict(zip(("parent_id", "child_id", "kind"), tuple(row)))
+
+
+def read_batch(
+    conn: sqlite3.Connection, *, namespace: str, enrollment_id: str, limit: int = 100,
+) -> tuple[int, list[Item]]:
+    """``(revision, items)``: up to ``limit`` dirty keys, oldest generation first, each with the
+    state committed at its generation, all from ONE read transaction. Writes nothing."""
+    if conn.in_transaction:
+        raise CaptureError("read_batch needs a connection with no open transaction")
+    conn.execute("BEGIN")
+    try:
+        meta = _verify(conn, namespace, enrollment_id)
+        rows = conn.execute(
+            "SELECT kind, key, generation FROM kanban_capture_dirty ORDER BY generation, kind, key LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        items = [Item(str(k), str(key), int(g), _state(conn, str(k), str(key))) for k, key, g in rows]
+    finally:
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+    return meta.revision, items
+
+
+def ack(
+    conn: sqlite3.Connection, delivered: Iterable[Any], *, namespace: str, enrollment_id: str,
+) -> int:
+    """Clear each delivered ``(kind, key, generation)`` only if that generation is still current.
+
+    Returns how many keys were cleared. A key re-dirtied after the read keeps its newer
+    generation. A generation newer than the board's revision raises :class:`CaptureUnsupported`
+    (the file is older than what was delivered) and clears nothing.
+    """
+    triples = [
+        (d.kind, d.key, d.generation) if isinstance(d, Item) else (str(d[0]), str(d[1]), int(d[2]))
+        for d in delivered
+    ]
+    if conn.in_transaction:
+        raise CaptureError("ack needs a connection with no open transaction")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        meta = _verify(conn, namespace, enrollment_id)
+        ahead = [t for t in triples if t[2] > meta.revision]
+        if ahead:
+            raise CaptureUnsupported(
+                f"delivered generation {max(t[2] for t in ahead)} is newer than board revision "
+                f"{meta.revision} (restored or replaced board file)"
+            )
+        cleared = 0
+        for kind, key, generation in triples:
+            cleared += conn.execute(
+                "DELETE FROM kanban_capture_dirty WHERE kind = ? AND key = ? AND generation = ?",
+                (kind, key, generation),
+            ).rowcount
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return cleared
