@@ -510,6 +510,9 @@ class WebhookAdapter(BasePlatformAdapter):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _DELIVER_ONLY_WAIT_SECONDS
         while (in_flight := self._deliver_only_in_flight.get(delivery_id)) is not None:
+            if in_flight.done():  # finished but its done-callback has not run yet (or never will): settle it now
+                self._deliver_only_settle(delivery_id, in_flight)
+                continue
             done, _ = await asyncio.wait({in_flight}, timeout=max(0.0, deadline - loop.time()))
             if not done:
                 logger.info("[webhook] direct-deliver %s still in flight; answering 409", delivery_id)
@@ -524,8 +527,11 @@ class WebhookAdapter(BasePlatformAdapter):
         self._deliver_only_in_flight[delivery_id] = send
         self._background_tasks.add(send)
         send.add_done_callback(self._background_tasks.discard)
+        # Settle from a done-callback, not the coroutine's finally: a task cancelled before its first step never
+        # runs its body, and its in-flight entry would otherwise stay forever.
+        send.add_done_callback(lambda task: self._deliver_only_settle(delivery_id, task))
         await asyncio.wait({send})
-        if not send.cancelled() and send.result():
+        if not send.cancelled() and send.exception() is None and send.result():
             return web.json_response({"status": "delivered", "route": route_name, "target": delivery["deliver"],
                                       "delivery_id": delivery_id}, status=200)
         # 502 with a generic error (don't leak adapter detail).
@@ -533,25 +539,29 @@ class WebhookAdapter(BasePlatformAdapter):
                                  status=502)
 
     async def _deliver_only_send(self, prompt: str, delivery: dict, delivery_id: str) -> bool:
-        """One deliver_only send. True only on a confirmed send; any other outcome (rejected, raised,
-        cancelled) forgets the id so the same delivery id is sent again on retry."""
-        sent = False
+        """One deliver_only send. True only on a confirmed send; a rejected or raised send returns False.
+        Bookkeeping (in-flight entry, dedup id) is done by ``_deliver_only_settle``."""
         try:
             result = await self._direct_deliver(prompt, delivery)
-            sent = bool(result.success)
-            if not sent:
-                logger.warning("[webhook] direct-deliver target rejected route=%s target=%s error=%s",
-                               delivery["route"], delivery["deliver"], result.error)
         except Exception:
             logger.exception("[webhook] direct-deliver failed route=%s delivery=%s", delivery["route"], delivery_id)
-        finally:
-            if self._deliver_only_in_flight.get(delivery_id) is asyncio.current_task():
-                del self._deliver_only_in_flight[delivery_id]
-            if sent:
-                self._seen_deliveries[delivery_id] = time.time()  # dedup window runs from the confirmed send
-            else:
-                self._seen_deliveries.pop(delivery_id, None)
-        return sent
+            return False
+        if not result.success:
+            logger.warning("[webhook] direct-deliver target rejected route=%s target=%s error=%s",
+                           delivery["route"], delivery["deliver"], result.error)
+        return bool(result.success)
+
+    def _deliver_only_settle(self, delivery_id: str, task: "asyncio.Task") -> None:
+        """Retire a finished deliver_only send. Idempotent, and acts only while ``task`` is still the id's
+        in-flight entry, so a late call for an old task cannot touch a replacement send's state. A confirmed
+        send keeps the id (dedup window from now); a rejected, raised or cancelled one releases it."""
+        if self._deliver_only_in_flight.get(delivery_id) is not task:
+            return
+        del self._deliver_only_in_flight[delivery_id]
+        if not task.cancelled() and task.exception() is None and task.result():
+            self._seen_deliveries[delivery_id] = time.time()
+        else:
+            self._seen_deliveries.pop(delivery_id, None)
 
     def _handle_cron_trigger(self, prompt: str, route_config: dict, route_name: str, event_type: str,
                              delivery_id: str, profile: Optional[str] = None) -> "web.Response":

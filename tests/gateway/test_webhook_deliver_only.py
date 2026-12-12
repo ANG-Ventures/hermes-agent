@@ -396,3 +396,59 @@ class TestDeliverOnlyIdempotency:
             assert target.send.await_count == 1
             assert (await _post(cli, "d-sig"))[0] == 200
         assert target.send.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_send_cancelled_before_its_first_step_leaves_no_stale_entry(self):
+        """A send task cancelled before it ever runs never enters its body; the id must still be released."""
+        adapter = _make_adapter(_signed_route())
+        target = _wire_mock_target(adapter)
+        route = adapter._routes["r"]
+        handler = asyncio.create_task(adapter._handle_deliver_only("m", {}, route, "r", "push", "d-pre"))
+        await asyncio.sleep(0)  # handler has created the send task; the send's first step is still queued
+        send = adapter._deliver_only_in_flight["d-pre"]
+        assert not send.done()
+        send.cancel()
+        assert (await asyncio.wait_for(handler, 2)).status == 502
+        assert "d-pre" not in adapter._deliver_only_in_flight
+        assert "d-pre" not in adapter._seen_deliveries
+        retry = await asyncio.wait_for(adapter._handle_deliver_only("m", {}, route, "r", "push", "d-pre"), 2)
+        assert retry.status == 200
+        target.send.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_stale_done_entry_does_not_hang_a_same_id_request(self, monkeypatch):
+        """A finished task left in the in-flight map (its done-callback not yet run) is settled, not spun on."""
+        monkeypatch.setattr(webhook_mod, "_DELIVER_ONLY_WAIT_SECONDS", 0.1)
+        adapter = _make_adapter(_signed_route())
+        target = _wire_mock_target(adapter)
+        stale = asyncio.get_running_loop().create_future()
+        stale.cancel()  # done, never had a done-callback
+        adapter._deliver_only_in_flight["d-stale"] = stale
+        adapter._seen_deliveries["d-stale"] = 0.0
+        resp = await asyncio.wait_for(
+            adapter._handle_deliver_only("m", {}, adapter._routes["r"], "r", "push", "d-stale"), 2)
+        assert resp.status == 200
+        target.send.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_late_settle_of_old_send_does_not_touch_replacement(self):
+        """Settling an old task again after a replacement send owns the id changes nothing."""
+        adapter = _make_adapter(_signed_route())
+        target = _wire_mock_target(adapter)
+        target.send = AsyncMock(side_effect=[SendResult(success=False, error="x")])
+        route = adapter._routes["r"]
+        first = asyncio.create_task(adapter._handle_deliver_only("m", {}, route, "r", "push", "d-id"))
+        await asyncio.sleep(0)
+        old = adapter._deliver_only_in_flight["d-id"]
+        assert (await first).status == 502
+        target.send = gated = _GatedSend(SendResult(success=True))
+        second = asyncio.create_task(adapter._handle_deliver_only("m", {}, route, "r", "push", "d-id"))
+        await asyncio.wait_for(gated.started.wait(), 2)
+        replacement = adapter._deliver_only_in_flight["d-id"]
+        assert replacement is not old
+        adapter._deliver_only_settle("d-id", old)  # late/duplicate settle of the failed send
+        assert adapter._deliver_only_in_flight["d-id"] is replacement
+        assert "d-id" in adapter._seen_deliveries
+        gated.release.set()
+        assert (await second).status == 200
+        assert "d-id" in adapter._seen_deliveries and not adapter._deliver_only_in_flight
