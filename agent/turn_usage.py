@@ -36,8 +36,7 @@ def _agent_session_source(agent: Any) -> str:
 
 @dataclass
 class ResponseUsageOutcome:
-    """``compression_attempts`` is the (possibly rearmed-to-zero) budget counter;
-    ``rearmed`` tells the loop to also clear its preflight-block latch."""
+    """The updated budget and whether the loop must clear its preflight-block latch."""
 
     compression_attempts: int
     rearmed: bool = False
@@ -89,7 +88,7 @@ def record_response_usage(
     agent: Any, response: Any, *, messages: List[Dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
     turn_calls: Optional[List[Dict[str, Any]]] = None, call_route: Optional[Dict[str, str]] = None,
-    call_composition: Any = None, turn_id: Any = None,
+    call_composition: Any = None, turn_id: Any = None, dispatched_pressure: int = 0,
 ) -> ResponseUsageOutcome:
     """Fold ``response.usage`` into compressor, anchors, session counters, state.db
     and the API-call log line (see module docstring). No-usage responses only
@@ -196,13 +195,22 @@ def record_response_usage(
             after_usage_gap=bool(getattr(agent, "_usage_gap_pending", False)),
         )
         if _implausible_context_reading:
+            # With no usage gap, an earlier anchor may also be a sum that was small
+            # enough to pass the window bound. Discard it and its progress verdict.
+            if (
+                _implausible_context_reading.startswith("exceeds_window")
+                and not getattr(agent, "_usage_gap_pending", False)
+                and getattr(agent, "_usage_anchor", None) is not None
+            ):
+                set_usage_anchor(agent, None)
+                rearmed = True
             logger.warning(
                 "Usage reading is not one request's context size; kept for billing, ignored for "
                 "context accounting (%s provider=%s model=%s)",
                 _implausible_context_reading, agent.provider, agent.model,
             )
-    # Capture the boundary latch before update_from_response() consumes it: only the real
-    # prompt count right after a compaction rearms the budget.
+    # Capture the boundary latch before update_from_response() consumes it: only the
+    # first response after a completed compaction can rearm the budget.
     _completed_compaction_pending = bool(
         getattr(compressor, "_verify_compaction_cleared_threshold", False)
     )
@@ -256,14 +264,17 @@ def record_response_usage(
     if _new_anchor is not None:
         set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)
     _compression_threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
-    if has_usage and not _implausible_context_reading and _loop._should_rearm_compression_budget(
+    # A rejected count can only rearm from the calibrated estimate of the dispatch
+    # that produced this response. No estimate (e.g. cached reply) means no refund.
+    _rearm_tokens = dispatched_pressure if _implausible_context_reading else prompt_tokens
+    if has_usage and _loop._should_rearm_compression_budget(
         compression_attempts, completed_compaction_pending=_completed_compaction_pending,
-        prompt_tokens=prompt_tokens, threshold_tokens=_compression_threshold,
+        prompt_tokens=_rearm_tokens, threshold_tokens=_compression_threshold,
     ):
         logger.info(
-            "Compression budget rearmed after provider-confirmed "
-            "recovery: prompt=%s < threshold=%s (attempts were %s/%s)",
-            f"{prompt_tokens:,}",
+            "Compression budget rearmed after recovery: %s=%s < threshold=%s (attempts were %s/%s)",
+            "local estimate" if _implausible_context_reading else "provider prompt",
+            f"{_rearm_tokens:,}",
             f"{_compression_threshold:,}",
             compression_attempts,
             max_compression_attempts,

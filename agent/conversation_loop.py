@@ -228,9 +228,11 @@ INTERRUPT_WAITING_FOR_MODEL_PREFIX = "Operation interrupted: waiting for model r
 def _should_rearm_compression_budget(
     compression_attempts: int, *, completed_compaction_pending: bool, prompt_tokens: int, threshold_tokens: int
 ) -> bool:
-    """True once a provider proves a completed compaction worked: rough estimates cannot
-    rearm the anti-thrash budget, only the completed-compaction latch plus a positive
-    normalized prompt count below the threshold."""
+    """True when a completed compaction is followed by a positive, below-threshold count.
+
+    Callers use measured provider usage normally, and may substitute the local estimate
+    for a successfully sent request when the provider count was rejected as implausible.
+    """
     return bool(
         compression_attempts and completed_compaction_pending and 0 < prompt_tokens < threshold_tokens
     )
@@ -1551,6 +1553,7 @@ class _LoopState:
     # mid-turn model switch cannot misprice the call; and the per-call request composition
     # (turn_request_assembly), attached to the per-call ``_turn_calls`` entry.
     _call_route: Any = None
+    _dispatched_pressure: int = 0
     _call_composition: Any = None
     thinking_spinner: Any = None
     api_start_time: Any = None
