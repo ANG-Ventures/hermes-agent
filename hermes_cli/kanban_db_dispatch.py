@@ -3270,7 +3270,6 @@ def _record_task_failure(
     expected_run_id: Optional[int] = None,
     precondition: Optional[Callable[[sqlite3.Connection], bool]] = None,
     restore_origin: Optional[tuple] = None,
-    count_failure: bool = True,
 ) -> bool:
     """Record a non-success outcome (spawn_failed / crashed / timed_out / capped)
     and maybe trip the circuit breaker.
@@ -3348,9 +3347,7 @@ def _record_task_failure(
         # ``infrastructure=True``: the host refused the spawn (no restart-safe
         # scope, #114720) — the run is closed with ``infrastructure: true`` but
         # ``consecutive_failures`` is left alone and the breaker never trips.
-        # ``count_failure=False``: a run that ended on its own cap (``capped``) is not a fault, so it is
-        # recorded like ``infrastructure`` (run closed, counter unchanged, breaker never trips).
-        failures = int(row["consecutive_failures"]) + (0 if infrastructure or not count_failure else 1)
+        failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
 
         # Per-task override wins over both caller-supplied and default
         # thresholds. None (the common case) falls through.
@@ -3364,7 +3361,7 @@ def _record_task_failure(
             effective_limit = int(failure_limit)
             limit_source = "dispatcher"
 
-        if not infrastructure and count_failure and (force_trip or failures >= effective_limit):
+        if not infrastructure and (force_trip or failures >= effective_limit):
             # Trip the breaker.
             # ``block_kind`` types the resulting block when the caller knows
             # WHY it is unrecoverable (e.g. an unusable workspace anchor is a
@@ -3491,7 +3488,7 @@ def _record_task_failure(
             # Below threshold.
             if release_claim:
                 # Spawn path: restore the claimed source phase + clear claim.
-                # A ``count_failure=False`` (capped) run is not a failure: it leaves the previous
+                # A ``capped`` run counts toward the breaker but leaves the previous
                 # ``last_failure_error`` in the task diagnostics as it was.
                 conn.execute(
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -3500,14 +3497,14 @@ def _record_task_failure(
                     "last_failure_error = CASE WHEN ? THEN ? ELSE last_failure_error END "
                     "WHERE id = ? AND status = 'running'",
                     (_kdb.requeue_status(conn, retry_status), failures,
-                     int(count_failure), error[:500], task_id),
+                     int(outcome != "capped"), error[:500], task_id),
                 )
             else:
                 # Timeout/crash path: caller already restored the source phase.
                 conn.execute(
                     "UPDATE tasks SET consecutive_failures = ?, "
                     "last_failure_error = CASE WHEN ? THEN ? ELSE last_failure_error END WHERE id = ?",
-                    (failures, int(count_failure), error[:500], task_id),
+                    (failures, int(outcome != "capped"), error[:500], task_id),
                 )
             if end_run:
                 # Spawn path: close the open run with outcome.

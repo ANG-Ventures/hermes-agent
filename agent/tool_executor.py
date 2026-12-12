@@ -424,9 +424,6 @@ class _ToolCallRef:
         return result
 
     def emit_invalid_arguments(self, agent, result: str) -> None:
-        # Counted per tool round: a batch whose every call is rejected here ran nothing, so a final
-        # iteration that ends on it is not a clean cap (agent/turn_tool_round.py).
-        agent._tool_round_arg_rejections = int(getattr(agent, "_tool_round_arg_rejections", 0) or 0) + 1
         self.emit_post(
             agent, result, trace=[],
             status="error", error_type="invalid_tool_arguments", error_message="Tool arguments must be a valid JSON object",

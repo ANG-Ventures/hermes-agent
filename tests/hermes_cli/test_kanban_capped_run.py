@@ -1,9 +1,9 @@
-"""A kanban worker that ends on its iteration cap is booked ``capped``, not a failure.
+"""A kanban worker that ends on its iteration cap is booked ``capped``, not ``timed_out``.
 
-It used to be booked ``timed_out`` through ``_record_task_failure``, counting toward the
-consecutive-failure circuit breaker, so a card that capped ``failure_limit`` times was blocked as if
-it had crashed. Now the run closes with outcome ``capped``, the claim is released, and
-``consecutive_failures`` is unchanged.
+Only the label changes (run outcome, event kind, error wording). A capped run still goes through
+the failure path and counts toward the consecutive-failure circuit breaker, so a worker that keeps
+hitting its cap is blocked. A capped run leaves the previous ``last_failure_error`` in the task
+diagnostics.
 """
 from __future__ import annotations
 
@@ -26,95 +26,98 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
-def test_iteration_cap_is_recorded_capped_and_never_trips_the_breaker(kanban_home: Path) -> None:
+def _outcomes(conn, tid: str) -> list[str]:
+    return [r["outcome"] for r in conn.execute(
+        "SELECT outcome FROM task_runs WHERE task_id = ? ORDER BY id", (tid,))]
+
+
+def _event_kinds(conn, tid: str) -> list[str]:
+    return [r["kind"] for r in conn.execute(
+        "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,))]
+
+
+def test_iteration_cap_is_recorded_capped(kanban_home: Path) -> None:
     from agent.turn_finalizer import _record_kanban_budget_exhausted
 
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="capped worker")
-        # Three caps in a row; the default breaker limit would block on timed_out failures.
-        for _ in range(3):
-            assert kb.claim_task(conn, tid) is not None
-            _record_kanban_budget_exhausted(tid, 300, 300, logging.getLogger("test"))
-            task = kb.get_task(conn, tid)
-            assert task.status == "ready"
-            assert task.consecutive_failures == 0
-        outcomes = [r["outcome"] for r in conn.execute(
-            "SELECT outcome FROM task_runs WHERE task_id = ? ORDER BY id", (tid,))]
-        assert outcomes == ["capped", "capped", "capped"]
-        kinds = {r["kind"] for r in conn.execute("SELECT kind FROM task_events WHERE task_id = ?", (tid,))}
-        assert "capped" in kinds and "gave_up" not in kinds and "timed_out" not in kinds
+        conn.execute("UPDATE tasks SET max_retries = 99 WHERE id = ?", (tid,))
+        conn.commit()
+        assert kb.claim_task(conn, tid) is not None
+        _record_kanban_budget_exhausted(tid, 300, 300, logging.getLogger("test"))
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 1
+        assert _outcomes(conn, tid) == ["capped"]
+        kinds = _event_kinds(conn, tid)
+        assert "capped" in kinds and "timed_out" not in kinds
+        err = conn.execute("SELECT error FROM task_runs WHERE task_id = ?", (tid,)).fetchone()["error"]
+        assert "capped" in err
 
 
-def test_timed_out_still_counts_toward_the_breaker(kanban_home: Path) -> None:
-    from hermes_cli import kanban_db_dispatch as kbd
+def test_repeated_caps_trip_the_breaker(kanban_home: Path) -> None:
+    from agent.turn_finalizer import _record_kanban_budget_exhausted
 
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="real failure")
-        kb.claim_task(conn, tid)
-        kbd._record_task_failure(conn, tid, error="boom", outcome="timed_out",
-                                 release_claim=True, end_run=True)
-        assert kb.get_task(conn, tid).consecutive_failures == 1
-
-
-def _finalize_at_limit(monkeypatch, tid: str, *, failed: bool, exit_reason: str,
-                       last_round_rejected: bool = False) -> None:
-    """Drive the real finalizer's budget path at 60/60 against the real board."""
-    from types import SimpleNamespace
-
-    from agent import turn_finalizer as tf
-
-    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
-    monkeypatch.setattr(tf, "is_dispatcher_owned_worker_context", lambda: True)
-    agent = SimpleNamespace(
-        max_iterations=60, iteration_budget=SimpleNamespace(remaining=0),
-        _memory_write_origin=None, _last_tool_round_rejected=last_round_rejected,
-    )
-    tf._resolve_budget_fallback(
-        agent, final_response="x", api_call_count=60, interrupted=False, failed=failed,
-        messages=[], _turn_exit_reason=exit_reason, _pending_verification_response=None,
-        _pending_verification_response_previewed=False, logger=logging.getLogger("test"),
-    )
-
-
-def test_real_failure_on_the_last_iteration_still_trips_the_breaker(
-    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Prism 2d2891b40c9c repro: max_retries=2, two failed finalizations at 60/60 must block the card."""
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="fails on the last iteration")
+        tid = kb.create_task(conn, title="caps every run")
         conn.execute("UPDATE tasks SET max_retries = 2 WHERE id = ?", (tid,))
         conn.commit()
         for _ in range(2):
             assert kb.claim_task(conn, tid) is not None
-            _finalize_at_limit(monkeypatch, tid, failed=True, exit_reason="repeated_output")
+            _record_kanban_budget_exhausted(tid, 300, 300, logging.getLogger("test"))
         task = kb.get_task(conn, tid)
-        assert task.consecutive_failures == 2
         assert task.status == "blocked"
-        outcomes = [r["outcome"] for r in conn.execute(
-            "SELECT outcome FROM task_runs WHERE task_id = ? ORDER BY id", (tid,))]
-        assert "capped" not in outcomes
+        assert task.consecutive_failures == 2
+        gave_up = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'gave_up'", (tid,)
+        ).fetchone()
+        assert gave_up is not None and '"trigger_outcome": "capped"' in gave_up["payload"]
 
 
-def test_cap_reached_without_error_is_capped(
-    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("failed", "exit_reason"), [
+    (False, "max_iterations_reached(60/60)"),
+    (True, "repeated_output"),
+])
+def test_finalizer_at_the_limit_books_capped_and_counts(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, failed: bool, exit_reason: str,
 ) -> None:
+    """Every budget-exhausted settlement is ``capped`` and counted, whatever the final turn did."""
+    from types import SimpleNamespace
+
+    from agent import turn_finalizer as tf
+
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="stopped by the cap")
-        assert kb.claim_task(conn, tid) is not None
-        _finalize_at_limit(monkeypatch, tid, failed=False, exit_reason="max_iterations_reached(60/60)")
+        tid = kb.create_task(conn, title="at the limit")
+        conn.execute("UPDATE tasks SET max_retries = 2 WHERE id = ?", (tid,))
+        conn.commit()
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        monkeypatch.setattr(tf, "is_dispatcher_owned_worker_context", lambda: True)
+        for _ in range(2):
+            assert kb.claim_task(conn, tid) is not None
+            agent = SimpleNamespace(
+                max_iterations=60, iteration_budget=SimpleNamespace(remaining=0),
+                _memory_write_origin=None,
+            )
+            tf._resolve_budget_fallback(
+                agent, final_response="x", api_call_count=60, interrupted=False, failed=failed,
+                messages=[], _turn_exit_reason=exit_reason, _pending_verification_response=None,
+                _pending_verification_response_previewed=False, logger=logging.getLogger("test"),
+            )
         task = kb.get_task(conn, tid)
-        assert task.status == "ready" and task.consecutive_failures == 0
-        assert conn.execute("SELECT outcome FROM task_runs WHERE task_id = ?",
-                            (tid,)).fetchone()["outcome"] == "capped"
+        assert task.status == "blocked"
+        assert task.consecutive_failures == 2
+        assert _outcomes(conn, tid)[0] == "capped"
 
 
 def test_capped_run_keeps_the_previous_failure_in_diagnostics(kanban_home: Path) -> None:
-    """Prism 60676c765e71: a capped run must not overwrite last_failure_error."""
+    """A capped run must not overwrite last_failure_error (Prism 60676c765e71)."""
     from agent.turn_finalizer import _record_kanban_budget_exhausted
     from hermes_cli import kanban_db_dispatch as kbd
 
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="failed, then capped")
+        conn.execute("UPDATE tasks SET max_retries = 99 WHERE id = ?", (tid,))
+        conn.commit()
         kb.claim_task(conn, tid)
         kbd._record_task_failure(conn, tid, error="real crash: boom", outcome="crashed",
                                  release_claim=True, end_run=True)
@@ -123,22 +126,16 @@ def test_capped_run_keeps_the_previous_failure_in_diagnostics(kanban_home: Path)
         row = conn.execute("SELECT last_failure_error, consecutive_failures FROM tasks WHERE id = ?",
                            (tid,)).fetchone()
         assert row["last_failure_error"] == "real crash: boom"
-        assert row["consecutive_failures"] == 1
+        assert row["consecutive_failures"] == 2
 
 
-def test_rejected_tool_batch_on_the_last_iteration_still_trips_the_breaker(
-    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Prism edc811d29505: an invalid-JSON / unknown-tool batch on the last iteration is not a clean cap."""
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="bad tool call on the last iteration")
-        conn.execute("UPDATE tasks SET max_retries = 2 WHERE id = ?", (tid,))
-        conn.commit()
-        for _ in range(2):
-            assert kb.claim_task(conn, tid) is not None
-            _finalize_at_limit(monkeypatch, tid, failed=False,
-                               exit_reason="max_iterations_reached(60/60)", last_round_rejected=True)
-        task = kb.get_task(conn, tid)
-        assert task.consecutive_failures == 2
-        assert task.status == "blocked"
+def test_repeated_caps_diagnostic_names_the_cap() -> None:
+    """The repeated-failures diagnostic labels a capped streak ``cap`` and points at the worker log."""
+    from hermes_cli.kanban_diagnostics import _rule_repeated_failures
 
+    task = {"id": "t_cap", "status": "blocked", "consecutive_failures": 3, "assignee": "coder",
+            "last_failure_error": "Iteration budget exhausted (300/300) — run capped before the task completed"}
+    runs = [{"outcome": "capped", "started_at": 3}, {"outcome": "capped", "started_at": 2}]
+    [diag] = _rule_repeated_failures(task, [], runs, 0, {"failure_threshold": 3})
+    assert diag.title.startswith("Agent cap x3")
+    assert any("hermes kanban log t_cap" in (a.label or "") for a in diag.actions)

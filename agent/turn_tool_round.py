@@ -78,9 +78,6 @@ def run_tool_round(
         conversation_history=conversation_history, api_call_count=api_call_count,
         effective_task_id=effective_task_id,
     )
-    # A rejected batch (unknown tool / invalid JSON) asks for another iteration without failing the
-    # turn; if that was the last allowed iteration, settlement must not book it as a clean cap.
-    agent._last_tool_round_rejected = _tvv.action == "continue"
     if _tvv.action == "return":
         return _verdict("return", _tvv.result)
     if _tvv.action == "continue":
@@ -156,11 +153,7 @@ def run_tool_round(
         with suppress(Exception):
             agent.stream_delta_callback(None)
 
-    agent._tool_round_arg_rejections = 0
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
-    # Every call rejected for non-object arguments before dispatch: nothing ran this round.
-    _batch = len(assistant_message.tool_calls or ())
-    agent._last_tool_round_rejected = bool(_batch) and agent._tool_round_arg_rejections >= _batch
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)

@@ -122,19 +122,14 @@ def _assistant_row_missing_visible_text(msg: dict) -> bool:
 
 
 def _record_kanban_budget_exhausted(
-    kanban_task: str, api_call_count: int, max_iterations: int, logger: logging.Logger,
-    *, capped: bool = True,
+    kanban_task: str, api_call_count: int, max_iterations: int, logger: logging.Logger
 ) -> None:
-    """Record a terminal outcome for a kanban worker out of iteration budget.
+    """Record a terminal ``capped`` outcome for a kanban worker out of iteration budget.
 
-    ``capped=True`` (the run ended because it reached the cap, with no error in its final turn):
-    outcome ``capped`` via ``_record_task_failure(count_failure=False)``, so the run is closed and
-    the claim released, but ``consecutive_failures`` and ``last_failure_error`` are unchanged and
-    the circuit breaker never trips on it.
-
-    ``capped=False`` (the final turn failed or ended for another reason while the counter happened
-    to sit at the limit): outcome ``timed_out``, counted toward the breaker like any failure, so a
-    repeatable fault on the last iteration cannot respawn forever. Idempotent via the ``_end_run`` CAS
+    Routed via ``_record_task_failure`` (not ``kanban_block``) so it counts toward the
+    consecutive-failure circuit breaker exactly as ``timed_out`` did: a worker that keeps hitting
+    its cap trips the breaker. Only the label differs (and a capped run leaves the previous
+    ``last_failure_error`` in the diagnostics). Idempotent via the ``_end_run`` CAS
     (``WHERE ended_at IS NULL``), so safe from multiple exit paths.
 
     This is a bounded fallback (#87096): the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``)
@@ -152,11 +147,9 @@ def _record_kanban_budget_exhausted(
                 kanban_task,
                 error=(
                     f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
-                    + ("run capped before the task completed" if capped
-                       else "task could not complete within the allowed iterations")
+                    "run capped before the task completed"
                 ),
-                outcome="capped" if capped else "timed_out",
-                count_failure=not capped,
+                outcome="capped",
                 release_claim=True,
                 end_run=True,
                 event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
@@ -270,7 +263,7 @@ def _resolve_budget_fallback(
     # If running as a kanban worker, signal the dispatcher that the worker could not complete (rather than
     # treating it as a protocol violation). This applies whether the user-facing fallback came from the
     # summary call or an explicitly pending continuation; both exhausted the task budget and must advance
-    # the failure circuit. We route through ``_record_task_failure(outcome="timed_out")`` rather than
+    # the failure circuit. We route through ``_record_task_failure(outcome="capped")`` rather than
     # ``kanban_block`` so this counts toward the dispatcher's consecutive-failure circuit breaker (#29747
     # gap 2).
     # Bounded fallback (#87096): budget was exhausted but none of the normal fallback paths were eligible
@@ -278,23 +271,8 @@ def _resolve_budget_fallback(
     # terminal outcome so the task does not remain in an ambiguous lifecycle state. The worker's run is
     # closed via ``_record_task_failure`` (compare-and-swap receipt path) which is a no-op if another path
     # closed it — the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``) guarantees idempotence.
-    _last_round_rejected = getattr(agent, "_last_tool_round_rejected", False) is True
-    agent._last_tool_round_rejected = False  # per-turn: never leaks into the next turn's settlement
     if _kanban_task:
-        # Booked ``capped`` only when the turn ended BECAUSE it reached the cap with no error in it:
-        # the loop spends the iteration before it processes the response, so reaching the number alone
-        # does not prove the cap stopped the turn. A failed or interrupted final turn, or one that
-        # ended for another reason, is still a failure and counts toward the breaker.
-        # A tool batch rejected on the last iteration (unknown tool / invalid JSON) never ran:
-        # that is a failed final turn too, or a provider repeating a bad reply retries forever.
-        _capped = (
-            not failed and not interrupted
-            and str(_turn_exit_reason).startswith("max_iterations_reached(")
-            and not _last_round_rejected
-        )
-        _record_kanban_budget_exhausted(
-            _kanban_task, api_call_count, agent.max_iterations, logger, capped=_capped,
-        )
+        _record_kanban_budget_exhausted(_kanban_task, api_call_count, agent.max_iterations, logger)
     return final_response, _turn_exit_reason, preserved_verification_fallback, interrupted
 
 

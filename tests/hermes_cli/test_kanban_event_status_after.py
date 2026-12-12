@@ -507,7 +507,7 @@ def test_timed_out(dead_board):
 def test_capped(conn):
     task = _worker(conn, "capped", 99999735, max_retries=99)
     kbd._record_task_failure(conn, task.id, "Iteration budget exhausted (3/3)", outcome="capped",
-                             count_failure=False, release_claim=True, end_run=True)
+                             release_claim=True, end_run=True)
     _assert_after(conn, task.id, "capped", "ready")
 
 

@@ -187,7 +187,6 @@ def test_pending_response_records_kanban_timeout(monkeypatch):
         "task-123",
         error=ANY,
         outcome="capped",
-        count_failure=False,
         release_claim=True,
         end_run=True,
         event_payload_extra={"budget_used": 60, "budget_max": 60},
@@ -268,9 +267,7 @@ def test_bounded_fallback_records_kanban_failure_when_interrupted(monkeypatch):
     record.assert_called_once()
     args, kwargs = record.call_args
     assert args[1] == "task-456"
-    # Interrupted at the limit: the cap did not stop the turn, so it is a counted failure.
-    assert kwargs["outcome"] == "timed_out"
-    assert kwargs["count_failure"] is True
+    assert kwargs["outcome"] == "capped"
     assert kwargs["release_claim"] is True
     assert kwargs["end_run"] is True
     assert kwargs["event_payload_extra"]["budget_used"] == 60
@@ -308,9 +305,7 @@ def test_bounded_fallback_records_kanban_failure_when_failed(monkeypatch):
     record.assert_called_once()
     args, kwargs = record.call_args
     assert args[1] == "task-789"
-    # A real failure on the last allowed iteration still counts toward the breaker (Prism 2d2891b40c9c).
-    assert kwargs["outcome"] == "timed_out"
-    assert kwargs["count_failure"] is True
+    assert kwargs["outcome"] == "capped"
 
 
 def test_bounded_fallback_does_not_fire_without_kanban_task(monkeypatch):

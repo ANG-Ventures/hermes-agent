@@ -10006,7 +10006,7 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
         "'unblocked', 'changes_requested', 'sendback', 'status', 'reclaimed', "
         # 'review_reopened' is historical (verb retired); legacy rows still count.
         "'review_reopened', "
-        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', "
+        "'stale', 'timed_out', 'capped', 'crashed', 'spawn_failed', 'rate_limited', "
         "'infra_unavailable', 'provider_rejected', 'scheduled'"
         ") ORDER BY id DESC LIMIT 1",
         (task_id,),
