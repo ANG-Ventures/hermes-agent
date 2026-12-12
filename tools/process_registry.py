@@ -664,10 +664,14 @@ _CHECKPOINT_DEFAULTS = {
 }
 
 
-def wait_max_timeout() -> int:
-    """Longest one ``process_manage(action="wait")`` call blocks: TERMINAL_TIMEOUT (default 180 s),
-    read through the session's terminal scope like the terminal tool's own timeout (Prism 1100dde88cc1).
-    A larger requested ``timeout`` is clamped to it."""
+# Seconds a wait leaves between its own end and the tool executor's deadline: the wait loop can
+# overshoot by one poll slice plus the output snapshot, and the result still has to reach the executor.
+_EXECUTOR_DEADLINE_MARGIN_S = 5
+
+
+def _terminal_wait_limit() -> int:
+    """TERMINAL_TIMEOUT (default 180 s), read through the session's terminal scope like the terminal
+    tool's own timeout (Prism 1100dde88cc1)."""
     from tools.terminal_scope import TerminalPolicyUnavailable, terminal_env
 
     try:
@@ -676,6 +680,29 @@ def wait_max_timeout() -> int:
         return 180
     # A nonpositive limit would clamp every wait to 0 s and skip the exit check (Prism 701caa8b6c05).
     return value if value >= 1 else 180
+
+
+def _executor_deadline() -> float | None:
+    """The tool executor's per-call deadline (the shorter of the sequential and concurrent bounds, 420 s
+    by default), or None when both are disabled. A wait that outlives it is abandoned by the executor and
+    the model gets a generic tool error instead of status timeout (Prism aee0e16b54cc)."""
+    try:
+        from agent.tool_executor import _resolve_concurrent_tool_timeout, _resolve_sequential_tool_timeout
+
+        deadlines = [d for d in (_resolve_sequential_tool_timeout(), _resolve_concurrent_tool_timeout()) if d]
+    except Exception:
+        return None
+    return min(deadlines) if deadlines else None
+
+
+def wait_max_timeout() -> int:
+    """Longest one ``process_manage(action="wait")`` call blocks: TERMINAL_TIMEOUT, clamped to just
+    under the tool executor's deadline. A larger requested ``timeout`` is clamped to it."""
+    limit = _terminal_wait_limit()
+    deadline = _executor_deadline()
+    if deadline is None:
+        return limit
+    return min(limit, max(1, int(deadline) - _EXECUTOR_DEADLINE_MARGIN_S))
 
 
 class ProcessRegistry(ProcessCheckpointMixin):
@@ -2444,10 +2471,16 @@ class ProcessRegistry(ProcessCheckpointMixin):
         if timeout is not None and timeout <= 0:
             return {"status": "error", "error": f"timeout must be positive (got {timeout})"}
         timeout_note = None
-        effective_timeout = timeout or max_timeout
-        if timeout and timeout > max_timeout:
-            effective_timeout = max_timeout
-            timeout_note = f"Requested wait of {timeout}s was clamped to configured limit of {max_timeout}s"
+        terminal_limit = _terminal_wait_limit()
+        requested = timeout or terminal_limit
+        effective_timeout = min(requested, max_timeout)
+        if requested > max_timeout:
+            if max_timeout < terminal_limit:  # the executor deadline, not TERMINAL_TIMEOUT, is binding
+                timeout_note = (
+                    f"Requested wait of {requested}s was clamped to {max_timeout}s, just under the tool "
+                    f"executor's {_executor_deadline():.0f}s deadline")
+            else:
+                timeout_note = f"Requested wait of {timeout}s was clamped to configured limit of {max_timeout}s"
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
