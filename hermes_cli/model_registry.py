@@ -211,6 +211,63 @@ def require(
     return verdict
 
 
+def routing_lanes_for(model: Optional[str], config: Optional[dict] = None) -> tuple[str, ...]:
+    """Lanes the routing config names for ``model``: every ``model_aliases`` / ``model.aliases``
+    entry whose target (a slot resolves to its id) is ``model``. ``config`` is the profile config
+    to read (default: the active profile's, read now). Sorted, no duplicates."""
+    bare = _split_prefixed(str(model or "").strip())[1].lower()
+    if not bare:
+        return ()
+    from hermes_cli.model_switch import _load_direct_aliases
+
+    aliases, _ok = _load_direct_aliases(config)
+    lanes = set()
+    for alias in aliases.values():
+        lane = str(getattr(alias, "provider", "") or "").strip().lower()
+        if not lane or lane in ("custom", "auto") or getattr(alias, "base_url", ""):
+            continue
+        target = str(slot_resolve(str(alias.model or "").strip())[0] or "")
+        if _split_prefixed(target)[1].lower() == bare:
+            lanes.add(lane)
+    return tuple(sorted(lanes))
+
+
+def unpinned_lane_refusal(model: Optional[str], lane: Optional[str], *, config: Optional[dict] = None) -> Optional[str]:
+    """Refusal text for a model named WITHOUT a provider that would run on ``lane``, else ``None``.
+
+    Refused only when all hold: ``lane`` is not shown to serve the model (its list is readable and
+    lacks it, or cannot be read); the routing config (``model.aliases`` / ``model_aliases``, slots
+    resolved; ``config`` default: the active profile's, read now) does not name ``lane`` for it;
+    and at least one other lane the routing config names has a readable list containing it. The
+    text names the model, ``lane`` and those lanes. It never picks a lane (t_91d3ca1d:
+    ``gpt-6.2-sol`` on claude-alr died as a false context-length error). A spelling the runtime
+    normalizes later (``claude-sonnet-4.6``) is compared as given. delegate_task does not call it
+    when delegation.base_url is set, with credentials_cfg, or on a recovery replay: those paths
+    are not covered.
+    """
+    model = str(model or "").strip()
+    lane = str(lane or "").strip().lower()
+    if not model or not lane:
+        return None
+    # A slot name (``sol``) is checked as its current id (Prism d0bf9d95e728).
+    model = str(slot_resolve(model)[0] or model)
+    verdict = resolve(lane, model, resolve_aliases=False)
+    if verdict.ok and verdict.reason != "unverifiable":
+        return None
+    routed = routing_lanes_for(model, config)
+    if lane in routed:
+        return None
+    serving = [o for o in routed if resolve(o, model, resolve_aliases=False).reason == "known"]
+    if not serving:
+        return None
+    why = (f"{lane}'s model list cannot be read" if verdict.ok
+           else f"{model} is not on {lane}'s model list")
+    return (
+        f"{why}. No provider was given, so {model} would run on {lane}; lanes that list it: "
+        f"[{', '.join(serving)}]. Pass provider=<lane>."
+    )
+
+
 def invalid_pin_reason(provider: Optional[str], model: Optional[str]) -> Optional[str]:
     """``model_override_invalid: <id> not on <lane>`` for a stored pin, else None.
 
@@ -539,4 +596,6 @@ __all__ = [
     "resolve",
     "retired_resolve",
     "retired_rewrite",
+    "routing_lanes_for",
+    "unpinned_lane_refusal",
 ]

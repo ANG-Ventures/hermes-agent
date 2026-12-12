@@ -118,7 +118,7 @@ async def test_model_sent_during_stop_runs_after_the_slot_frees():
 @pytest.mark.asyncio
 async def test_reject_command_without_a_stop_still_rejects_immediately():
     runner = _make_runner()
-    model_event = _event("/model fable")
+    model_event = _event("/model")  # "/model X" mid-turn is kept for the next idle moment (t_a8df7897)
     key = build_session_key(model_event.source)
     _start_running_turn(runner, key)
     calls = []
@@ -135,7 +135,7 @@ async def test_stop_that_never_settles_gets_an_honest_reply(monkeypatch):
     import gateway.run_inbound as run_inbound
     monkeypatch.setattr(run_inbound, "_STOP_SETTLE_WAIT_S", 0.2, raising=False)
     runner = _make_runner()
-    model_event = _event("/model fable")
+    model_event = _event("/model")  # "/model X" mid-turn is kept for the next idle moment (t_a8df7897)
     key = build_session_key(model_event.source)
     _start_running_turn(runner, key)
     calls = []

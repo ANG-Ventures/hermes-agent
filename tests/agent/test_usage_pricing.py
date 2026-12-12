@@ -1778,6 +1778,91 @@ def test_gemini_bridge_effort_suffix_prices_as_base_model():
     assert lite.amount_usd != estimate_usage_cost("gemini-3.5-flash", usage, provider="google").amount_usd
 
 
+def test_gemini_bridge_orchestrator_argon_prices_as_gemini_4_argon():
+    usage = CanonicalUsage(input_tokens=12_345, output_tokens=6_789, cache_read_tokens=1_000)
+    want = estimate_usage_cost("gemini-4-argon", usage, provider="google")
+    assert want.amount_usd is not None and want.amount_usd > 0
+    got = estimate_usage_cost("orchestrator-argon", usage, provider="gemini-bridge")
+    assert got.amount_usd == want.amount_usd
+    # Alias is bridge-only; an unknown bridge alias stays unpriced.
+    assert estimate_usage_cost("orchestrator-argon", usage, provider="custom").amount_usd is None
+    assert estimate_usage_cost("orchestrator-zeta", usage, provider="gemini-bridge").amount_usd is None
+
+
+def test_gemini_bridge_requested_provider_prices_orchestrator_argon():
+    from agent.usage_pricing import billing_provider_with_requested as bp
+
+    usage = CanonicalUsage(input_tokens=12_345, output_tokens=6_789)
+    want = estimate_usage_cost("gemini-4-argon", usage, provider="google").amount_usd
+    assert want is not None
+
+    def cost(model, provider, requested):
+        return estimate_usage_cost(model, usage, provider=bp(provider, requested)).amount_usd
+
+    # (a) configured providers.gemini-bridge: dispatch "custom", requested "gemini-bridge"
+    assert cost("orchestrator-argon", "custom", "gemini-bridge") == want
+    # (b) direct provider=gemini-bridge stays priced
+    assert cost("orchestrator-argon", "gemini-bridge", "gemini-bridge") == want
+    # (c) plain custom / other-named endpoints stay unpriced
+    assert cost("orchestrator-argon", "custom", "custom") is None
+    assert cost("orchestrator-argon", "custom", "my-proxy") is None
+    # (d) unknown bridge alias stays unpriced
+    assert cost("orchestrator-zeta", "custom", "gemini-bridge") is None
+
+
+def _argon_turn(tmp_path, monkeypatch, model, requested):
+    """One measured turn on a custom-dispatch route; returns (agent, turn_calls)."""
+    from openai._models import construct_type
+    from openai.types.chat import ChatCompletion
+
+    from agent import turn_usage
+    from run_agent import AIAgent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    resp = construct_type(type_=ChatCompletion, value={
+        "id": "c", "object": "chat.completion", "created": 1, "model": model,
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "x"}}],
+        "usage": {"prompt_tokens": 12_345, "completion_tokens": 6_789, "total_tokens": 19_134},
+    })
+    a = AIAgent(api_key="k", base_url="http://127.0.0.1:18813/v1", provider="custom",
+                api_mode="chat_completions", model=model, session_id="t", platform="cli",
+                quiet_mode=True, skip_context_files=True, skip_memory=True,
+                save_trajectories=False, enabled_toolsets=["file"])
+    a.requested_provider = requested
+    calls: list = []
+    try:
+        turn_usage.record_response_usage(
+            a, resp, messages=[{"role": "user", "content": "go"}], api_call_count=1, api_duration=1.0,
+            compression_attempts=0, max_compression_attempts=3, turn_calls=calls)
+        session_cost = a.session_estimated_cost_usd
+    finally:
+        a.close()
+    return session_cost, calls
+
+
+def test_gemini_bridge_argon_blackbox_matches_session_estimate(tmp_path, monkeypatch):
+    from plugins.blackbox.cost import compute_turn_cost
+
+    want = float(estimate_usage_cost(
+        "gemini-4-argon", CanonicalUsage(input_tokens=12_345, output_tokens=6_789),
+        provider="google").amount_usd)
+    # (a)+(b) configured bridge: custom dispatch, requested gemini-bridge
+    session, calls = _argon_turn(tmp_path, monkeypatch, "orchestrator-argon", "gemini-bridge")
+    assert calls[0]["provider"] == "custom" and calls[0]["billing_provider"] == "gemini-bridge"
+    cost, status, _ = compute_turn_cost("orchestrator-argon", "custom", "http://127.0.0.1:18813/v1", calls)
+    assert cost == pytest.approx(want) and status != "unknown"
+    assert session == pytest.approx(cost)
+    # (c) plain custom endpoint stays unpriced in both
+    session, calls = _argon_turn(tmp_path, monkeypatch, "orchestrator-argon", "custom")
+    assert "billing_provider" not in calls[0]
+    cost, status, _ = compute_turn_cost("orchestrator-argon", "custom", "http://127.0.0.1:18813/v1", calls)
+    assert cost is None and status == "unknown"
+    assert not session
+    # (d) an old row with no billing_provider prices exactly as before
+    old = {k: v for k, v in calls[0].items() if k != "billing_provider"}
+    assert compute_turn_cost("orchestrator-argon", "custom", None, [old])[0] is None
+
+
 def test_gemini_25_pro_tiered_rates_with_cache_read_fallback():
     """gemini-2.5-pro tiers at the same 200k threshold ($2.50 input / $15
     output above). Its snapshot has no tiered cache-read rate, so cache reads
@@ -2216,3 +2301,13 @@ def test_gpt_5_6_sol_272k_tier_crossing():
     )
     assert below.amount_usd == Decimal("0.42")  # 100k*$4 + 1k*$20 per M
     assert above.amount_usd == Decimal("2.43")  # 300k*$8 + 1k*$30 per M (whole-request tier)
+
+
+def test_billing_provider_accepts_model_setup_spelling():
+    # Prism 5def86d32cb5: model setup saves model.provider custom:gemini-bridge.
+    from agent.usage_pricing import billing_provider_with_requested as b
+    assert b("custom", "gemini-bridge") == "gemini-bridge"
+    assert b("custom", "custom:gemini-bridge") == "gemini-bridge"
+    assert b("custom", "custom:other") == "custom"
+    assert b("custom", "custom") == "custom"
+    assert b("openrouter", "custom:gemini-bridge") == "openrouter"

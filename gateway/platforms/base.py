@@ -5095,6 +5095,19 @@ class BasePlatformAdapter(ABC):
         self._release_session_guard(session_key, guard=command_guard)
         if pending_event is not None:
             self._start_session_processing(pending_event, session_key)
+        elif session_key not in self._active_sessions and (  # no guard, no live owner task (a live
+                (owner := self._session_tasks.get(session_key)) is None or owner.done()):  # one starts it)
+            deferred = self._take_deferred_setting(session_key)
+            if deferred is not None:
+                self._start_session_processing(deferred, session_key)
+
+    def _take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
+        """Pop one mid-turn /model, /reasoning, /fast the runner kept for the next idle moment; none
+        while the runner drains for a restart (a pending setting is dropped at shutdown, never replayed)."""
+        runner = self.gateway_runner
+        if getattr(runner, "_draining", False) is not False or not hasattr(runner, "take_deferred_setting"):
+            return None
+        return runner.take_deferred_setting(session_key)
 
     async def _dispatch_active_session_command(self, event: MessageEvent, session_key: str, cmd: str) -> None:
         """Dispatch a reset-like bypass command (/stop, /new, /reset): keep a guard installed while
@@ -5682,6 +5695,7 @@ class BasePlatformAdapter(ABC):
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         """Background task that actually processes the message."""
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
+        _ended_by_error = False  # the finally starts a kept mid-turn setting after an error ending
         from gateway import model_cmd_timing as _model_timing
 
         with contextlib.suppress(Exception):
@@ -5801,6 +5815,16 @@ class BasePlatformAdapter(ABC):
                 await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_thread_metadata)
                 self._spawn_drain_task(pending_event, session_key, delay=delay)
                 return  # Drain task owns the session now.
+            # Nothing queued: a kept mid-turn setting runs now as the command, under this task's own
+            # guard (or none, a /stop tail it adopted released it), with NO await between take and spawn.
+            _guard = self._active_sessions.get(session_key)
+            if _guard is interrupt_event or (
+                    _guard is None and self._session_tasks.get(session_key) is asyncio.current_task()):
+                deferred = self._take_deferred_setting(session_key)
+                if deferred is not None:
+                    self._active_sessions.setdefault(session_key, interrupt_event)
+                    self._spawn_drain_task(deferred, session_key)
+                    return
         except asyncio.CancelledError:
             _model_timing.delivery_finished(event, "cancelled")
             expected = asyncio.current_task() in self._expected_cancelled_tasks
@@ -5809,6 +5833,7 @@ class BasePlatformAdapter(ABC):
                 ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE)
             raise
         except BaseException as e:
+            _ended_by_error = not isinstance(e, (SystemExit, KeyboardInterrupt))
             _model_timing.delivery_finished(event, "error")
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
@@ -5828,6 +5853,12 @@ class BasePlatformAdapter(ABC):
                 event.source.chat_id, None, metadata=_thread_metadata, stop_attempts=1)
             # Flush any timer that missed the in-band drain, then reconcile ownership.
             await self._flush_text_debounce_now(session_key)
+            if (_ended_by_error and self._session_tasks.get(session_key) is asyncio.current_task()
+                    and self._active_sessions.get(session_key) is interrupt_event
+                    and session_key not in self._pending_messages):
+                deferred = self._take_deferred_setting(session_key)  # as at the slot-empty exit, no await
+                if deferred is not None:
+                    self._spawn_drain_task(deferred, session_key)
             self._finish_session_task(session_key, interrupt_event)
 
     _REQUEUE_BACKOFF_INITIAL_SECONDS = 0.25

@@ -144,8 +144,8 @@ def _record_kanban_budget_exhausted(
                 _conn,
                 kanban_task,
                 error=(
-                    f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
-                    "task could not complete within the allowed iterations"
+                    f"capped: run stopped at its iteration cap ({api_call_count}/{max_iterations}) "
+                    "before the task completed"
                 ),
                 outcome="timed_out",
                 release_claim=True,

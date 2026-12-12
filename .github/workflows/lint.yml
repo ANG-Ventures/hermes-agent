@@ -282,6 +282,21 @@ jobs:
       - name: Forbid readers of the kanban lineage reap tag
         run: python scripts/check_kanban_lineage_readers.py
 
+      # Kanban store slice 1 (S1-D): raw board access (opens, SQL on board tables, handle escapes,
+      # dynamic SQL) outside the store modules only shrinks. Each use is a reviewed exception keyed
+      # by call site in scripts/kanban_board_access_exceptions.json; on a pull request the file is
+      # graded against the base copy, so a widening needs a new approval reference.
+      - name: Ratchet raw kanban board access in the runtime
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set --
+          if [ -n "$BASE_SHA" ]; then
+            git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            set -- --base-ref "$BASE_SHA"
+          fi
+          python scripts/check_kanban_board_access.py "$@"
+
       # A test that spawns `hermes kanban create|promote|claim` states its caller identity
       # (kanban_identity fixture or --parent/--session/--home/--unhomed); an ambient one made
       # #1825 green in a worker shell and red off-box (t_f4c584e2).

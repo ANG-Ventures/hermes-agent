@@ -3238,9 +3238,9 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
         raise RuntimeError(result.get("error") or final_response_text or "agent reported failure")
     if max_iteration_summary:
         logger.warning(
-            "Job '%s' reached the iteration limit but produced a final fallback response; "
-            "delivering the response instead of failing the cron run",
-            job_name)
+            "Job '%s' reached the iteration limit (%s); recording the run as failed (capped) and delivering "
+            "its partial response through the failure route",
+            job_name, turn_exit_reason)
 
     final_response = result.get("final_response", "") or ""
     # Repair model-mangled computer_use media paths before delivery (fail-open, as in gateway).
@@ -3785,6 +3785,9 @@ def run_job(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        if is_max_iteration_handoff(result):
+            # Ended on the turn cap: run_one_job records it as failed ("capped: ...") and routes it as a failure.
+            job["_capped"] = str(result.get("turn_exit_reason") or "max_iterations_reached")
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
@@ -4355,7 +4358,7 @@ def _classify_delivery_outcome(
 
 def _compose_run_delivery(
     job: dict, *, success: bool, error, final_response: str, output_file,
-    agent_declared: bool = False,
+    agent_declared: bool = False, capped: bool = False,
 ) -> tuple[str, bool, bool, bool, Optional[str]]:
     """Text to deliver for a finished run. Returns ``(deliver_content, blocked_config,
     silent_alert, incident_acked, failure_incident_id)``; ``silent_alert``: an alert-once marker
@@ -4403,6 +4406,14 @@ def _compose_run_delivery(
             # Fork (t_04822736): a no_agent job repeating the identical error pages ONCE in the
             # house shape ("" = already paged, stay silent).
             deliver_content = _stuck_page
+        elif capped:
+            # Turn cap: the failure path in full; only the notice head differs, with the partial
+            # report beneath. A silent partial reply is a control token: the notice head only.
+            from cron.scheduler_failure_copy import capped_notice
+            _partial = "" if _is_cron_silence_response(final_response) else final_response
+            deliver_content = capped_notice(
+                job.get("name") or job["id"], job["id"], _partial, output_file,
+            ) + _failure_streak_nudge(job)
         elif agent_declared:
             # The agent already diagnosed the failure in prose; the summarizer's substring
             # heuristics would re-diagnose it ("timed out" -> blame the model service, "401" ->
@@ -4493,6 +4504,9 @@ class _RunDelivery:
     # True when ``error`` is the agent's own ``[CRON_FAILURE]`` evidence rather than a runtime
     # error string, so composition must not run it through the provider-error heuristics.
     agent_declared: bool = False
+    # The run ended on its turn cap: a failed run (last_status "error", last_error "capped: ..."),
+    # with the capped notice head.
+    capped: bool = False
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
@@ -4528,7 +4542,7 @@ def _save_compose_deliver(
         deliver_content, d.blocked_config, _silent_alert, d.incident_acked, d.failure_incident_id,
     ) = _compose_run_delivery(
         job, success=d.success, error=d.error, final_response=final_response,
-        output_file=output_file, agent_declared=d.agent_declared)
+        output_file=output_file, agent_declared=d.agent_declared, capped=d.capped)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
     if d.should_deliver and not d.success and job.get("_model_unreachable"):
@@ -4882,10 +4896,14 @@ def _run_one_job_body(
             marker_error = _cron_failure_marker_error(final_response)
             if marker_error is not None:
                 success, error, agent_declared = False, marker_error, True
+        capped_reason = job.pop("_capped", None)
+        capped = bool(success and capped_reason)
+        if capped:
+            success, error = False, f"capped: the run ended on its turn limit ({capped_reason})"
 
         # Agent is still live through delivery; wrap ALL of save/compose/deliver in try/finally so a
         # raise anywhere still tears the deferred agent down.
-        d = _RunDelivery(job=job, success=success, error=error, agent_declared=agent_declared)
+        d = _RunDelivery(job=job, success=success, error=error, agent_declared=agent_declared, capped=capped)
         try:
             _save_compose_deliver(
                 d, fence, final_response, output, adapters=adapters, loop=loop, verbose=verbose,
