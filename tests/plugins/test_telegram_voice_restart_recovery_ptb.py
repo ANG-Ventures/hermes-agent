@@ -368,6 +368,14 @@ _NEEDS_UNANSWERED_FLAG = pytest.mark.xfail(
 )
 
 
+_NEEDS_STT_RETRY = pytest.mark.xfail(
+    not hasattr(importlib.import_module("gateway.run_inbound"), "_STT_RETRY_DELAYS_S"),
+    strict=True,
+    reason="a speech service still starting is not retried until the shared STT retry lands "
+           "(ANG-Ventures/hermes-agent#961); drop this marker when that lands",
+)
+
+
 def _spooled(env) -> List[str]:
     d = env.home / "gateway" / "restart_followups"
     return sorted(p.name for p in d.glob("*.json")) if d.exists() else []
@@ -614,5 +622,49 @@ async def test_permanent_download_failure_one_visible_error_no_guess(env):
         assert not _transcripts(env)
         errors = [t for t in env.standin.chat_texts(USER) if "ack" != t.strip()]
         assert len(errors) == 1, env.standin.chat_texts(USER)
+    finally:
+        await boot.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@_NEEDS_STT_RETRY
+async def test_speech_service_still_starting_after_restart_is_retried_once(env, monkeypatch):
+    """Restart before STT; on the next boot the speech service answers 503 once (still loading)."""
+    from gateway.run import GatewayRunner
+
+    gate, parked = asyncio.Event(), asyncio.Event()
+    original = GatewayRunner._await_voice_persist_barrier
+
+    async def _parked(self, session_id):
+        parked.set()
+        await gate.wait()
+
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", _parked)
+    first = await _Boot(env).start()
+    env.standin.voice(USER, synthetic_ogg_opus(1000))
+    await asyncio.wait_for(parked.wait(), 15)
+    await first.restart()
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", original)
+
+    env.speech.fail_with = ["speech service unavailable (HTTP 503): model is still loading"]
+    second = await _second_boot(env)
+    try:
+        assert len(env.speech.calls) == 2 and len(set(env.speech.calls)) == 1, env.speech.calls
+        assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, env.model_inputs
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_speech_failure_gives_one_terminal_note_and_no_guess(env):
+    boot = await _Boot(env).start()
+    try:
+        env.speech.fail_with = ["speech stub: invalid audio data"] * 5
+        env.standin.voice(USER, synthetic_ogg_opus(1000))
+        await _wait(lambda: env.model_inputs, "model input")
+        await boot.settle()
+        assert not _transcripts(env)
+        assert len(env.model_inputs) == 1 and "could not be transcribed" in env.model_inputs[0], env.model_inputs
+        assert env.standin.chat_texts(USER) == ["ack"], "the model's reply is the only message the user sees"
     finally:
         await boot.adapter.disconnect()
