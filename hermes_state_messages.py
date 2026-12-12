@@ -2256,16 +2256,24 @@ class SessionMessagesMixin:
             "THEN json_extract(display_metadata, '$.gateway_input_owner') END = ? LIMIT 1",
             (session_id, owner)) is not None
 
-    def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
+    def has_platform_message_id(self, session_id: str, platform_message_id: str,
+                                unless_flag: Optional[str] = None) -> bool:
         """True when *platform_message_id* exists (partial-index probe; the gateway's transient-failure dedupe).
 
         Uses the idx_messages_platform_msg_id partial index for efficient lookup. Used by the gateway's
         transient-failure dedupe guard (#47237) to skip re-persisting a user message that was already saved
-        on a prior retry of the same inbound platform message.
+        on a prior retry of the same inbound platform message. ``unless_flag``: rows whose
+        ``display_metadata`` sets that flag do not count (restart redelivery: an unanswered voice note).
         """
+        if not unless_flag:
+            return self._read_one(
+                "SELECT 1 FROM messages WHERE session_id = ? AND platform_message_id = ? LIMIT 1",
+                (session_id, platform_message_id)) is not None
         return self._read_one(
-            "SELECT 1 FROM messages WHERE session_id = ? AND platform_message_id = ? LIMIT 1",
-            (session_id, platform_message_id)) is not None
+            "SELECT 1 FROM messages WHERE session_id = ? AND platform_message_id = ? "
+            "AND NOT COALESCE(CASE WHEN json_valid(display_metadata) "
+            "THEN json_extract(display_metadata, '$.' || ?) END, 0) LIMIT 1",
+            (session_id, platform_message_id, unless_flag)) is not None
 
     def active_user_row_ids_flagged(self, session_id: str, platform_message_id: str, flag: str) -> List[int]:
         """Ids of the active user rows carrying *platform_message_id* whose ``display_metadata`` sets

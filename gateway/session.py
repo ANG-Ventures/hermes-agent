@@ -2584,8 +2584,11 @@ class SessionStore(
         if not self._db:
             return (False, False)
         try:
+            from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
+            # A voice note whose turn a drain cut mid-STT has a row but never reached the model:
+            # that row alone is not "delivered", so redelivery replays the message once.
             present = self._db.has_platform_message_id(
-                session_id, platform_message_id
+                session_id, platform_message_id, unless_flag=UNANSWERED_VOICE_NOTE_KEY
             )
             _steered = getattr(self._db, "has_steered_platform_message_id", None)
             if not present and callable(_steered):

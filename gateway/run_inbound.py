@@ -2012,6 +2012,25 @@ class GatewayInboundMixin:
         except asyncio.CancelledError:
             await self._persist_voice_event_on_cancel(event, session_id, owner_key)
             raise
+        if session_id and getattr(event, "message_id", None):
+            # A restart replay of a note an earlier drain cut mid-STT: this turn carries it now, so the
+            # unanswered row leaves the history it is about to read (kept inactive, not deleted).
+            try:
+                await self.async_session_store.retire_unanswered_voice_note(session_id, str(event.message_id))
+            except Exception:
+                logger.warning("stt replay: unanswered voice note row not retired in session %s", session_id,
+                               exc_info=True)
+
+    def _voice_cancel_was_invalidation(self, owner_key: Optional[str]) -> bool:
+        """True when the cancelled turn's run generation was invalidated (/stop, /new, /reset, /queue
+        run, eviction): its note row is the final record. False only on positive evidence that no
+        invalidation covers the last turn started (a shutdown or restart drain cancelled it)."""
+        try:
+            persistent = self._peek_session_state(owner_key).persistent
+            turn = int(persistent.last_turn_generation)
+            return turn <= 0 or int(persistent.invalidated_run_generation) >= turn
+        except Exception:
+            return True  # unknown: keep the row final, never risk replaying a stopped note
 
     async def _persist_voice_event_on_cancel(
         self, event: MessageEvent, session_id: Optional[str], owner_key: Optional[str],
@@ -2051,6 +2070,10 @@ class GatewayInboundMixin:
         if session_id and owner_key:
             # A /new may already have moved the route: the old session's store stays resolvable.
             self.session_store.hint_session_owner(session_id, owner_key)
+        if not self._voice_cancel_was_invalidation(owner_key):
+            event._gateway_voice_note_unanswered = True
+            logger.info("stt after cancel: chat=%s no stop/reset invalidated the turn; note stays recoverable",
+                        _STT_LOG_CHAT.get())
         keyed = bool(getattr(event, "message_id", None))
         marker = asyncio.ensure_future(self._append_post_stop_voice_marker(
             event, self._untranscribed_voice_text(audio_paths, message_text, {}), session_id, keyed,
@@ -2094,7 +2117,7 @@ class GatewayInboundMixin:
         return await self.async_session_store.transcript_route(session_id)
 
     def _post_stop_voice_row(self, event: MessageEvent, text: str) -> Dict[str, Any]:
-        from gateway.auto_resume import POST_STOP_VOICE_NOTE_KEY
+        from gateway.auto_resume import POST_STOP_VOICE_NOTE_KEY, UNANSWERED_VOICE_NOTE_KEY
         from gateway.response_filters import display_kind_for_event
         content, persist_ts = self._post_stop_voice_content(event, text)
         row: Dict[str, Any] = {
@@ -2104,6 +2127,8 @@ class GatewayInboundMixin:
             # Not "the user spoke after /stop": must leave the user_stopped marker in force.
             "display_metadata": {POST_STOP_VOICE_NOTE_KEY: True},
         }
+        if getattr(event, "_gateway_voice_note_unanswered", False):
+            row["display_metadata"][UNANSWERED_VOICE_NOTE_KEY] = True
         if display_kind_for_event(event):
             row["display_kind"] = display_kind_for_event(event)
         if getattr(event, "message_id", None):

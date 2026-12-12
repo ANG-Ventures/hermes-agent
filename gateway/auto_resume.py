@@ -210,6 +210,10 @@ def has_resumable_work(messages: Iterable[dict[str, Any]]) -> bool:
 # ``_persist_voice_after_stop``). It is the user's speech but not a message sent after the stop,
 # so it must not supersede the ``user_stopped`` marker (t_2f936364).
 POST_STOP_VOICE_NOTE_KEY = "post_stop_voice_note"
+# Set next to it when no /stop, /new, /reset or eviction invalidated the turn (a shutdown or
+# restart drain cancelled the handler): no model turn ever carried the note, so restart redelivery treats
+# the row as absent and replays the message once; the replayed turn retires this row.
+UNANSWERED_VOICE_NOTE_KEY = "voice_note_unanswered"
 
 
 def user_stop_blocks_resume(

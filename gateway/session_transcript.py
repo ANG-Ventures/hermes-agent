@@ -491,6 +491,19 @@ class SessionTranscriptMixin:
             row_ids = db.active_user_row_ids_flagged(session_id, str(message_id), POST_STOP_VOICE_NOTE_KEY)
             return bool(row_ids) and db.set_user_message_content(session_id, row_ids[-1], content) > 0
 
+    def retire_unanswered_voice_note(self, session_id: str, message_id: str) -> int:
+        """Deactivate the unanswered voice-note rows (a drain cut their turn mid-STT) carrying
+        *message_id* on the route ``load_transcript`` reads: the restart replay of that message now
+        carries the note, so the earlier row must not also sit in its history. Returns rows retired."""
+        from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
+        with self._get_transcript_drain_lock():
+            session_id = self.transcript_route(session_id)
+            db = self._db_for_session_id(session_id)
+            if db is None:
+                return 0
+            row_ids = db.active_user_row_ids_flagged(session_id, str(message_id), UNANSWERED_VOICE_NOTE_KEY)
+            return sum(db.deactivate_message(session_id, row_id) for row_id in row_ids)
+
     def transcript_tail_role(self, session_id: str) -> Optional[str]:
         """Role of the newest live conversation row on the route ``load_transcript`` reads (``None``
         when empty, no DB, or the read fails — the boundary write would fail the same way)."""
