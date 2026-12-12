@@ -94,6 +94,24 @@ def _profile_writes_backend() -> bool:
         return False
 
 
+def _board_owner_kanban_section() -> dict:
+    """The board owner's ``kanban`` section as written (managed overlay applied, NO ``${VAR}``
+    expansion: the value is validated literally, the same in every profile). Raises when unparseable."""
+    from hermes_cli import kanban_db as kb
+
+    cfg = kb._board_home_config_raw(kb.kanban_home() / "config.yaml")
+    if not isinstance(cfg, dict):
+        cfg = {}
+    try:
+        from hermes_cli import managed_scope
+
+        cfg = managed_scope.apply_managed_overlay(cfg)
+    except Exception:
+        pass
+    section = cfg.get("kanban") if isinstance(cfg, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
 def resolve_backend(board: Optional[str]) -> BackendSetting:
     """Resolve ``kanban.backend.boards.<board>`` from the board owner's config; never raises."""
     from hermes_cli import kanban_db as kb
@@ -103,7 +121,7 @@ def resolve_backend(board: Optional[str]) -> BackendSetting:
     except ValueError:
         return BackendSetting(str(board), DEFAULT_BACKEND, INVALID_BOARD)
     try:
-        section = kb._board_home_kanban_cfg()
+        section = _board_owner_kanban_section()
     except Exception:
         return BackendSetting(slug, DEFAULT_BACKEND, UNREADABLE)
     status, requested = _entry(section, slug)

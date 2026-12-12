@@ -66,6 +66,8 @@ SETTING_CASES = (
     ("unknown_case_variant", {"backend": {"boards": {"alpha": "Hermes"}}}, None, "alpha", "unknown", "Hermes"),
     ("unknown_padded", {"backend": {"boards": {"alpha": " hermes"}}}, None, "alpha", "unknown", " hermes"),
     ("typo_value", {"backend": {"boards": {"alpha": "velorn"}}}, None, "alpha", "unknown", "velorn"),
+    ("env_reference_literal", {"backend": {"boards": {"alpha": "${KANBAN_SEAM_TEST_BACKEND}"}}}, None, "alpha",
+     "unknown", "${KANBAN_SEAM_TEST_BACKEND}"),
     ("unbuilt_mirror", {"backend": {"boards": {"alpha": "linear-mirror"}}}, None, "alpha", "unknown",
      "linear-mirror"),
     ("unbuilt_store", {"backend": {"boards": {"alpha": "linear"}}}, None, "alpha", "unknown", "linear"),
@@ -104,6 +106,7 @@ def _check_setting_matrix(tmp_path: Path, monkeypatch) -> None:
     def refuse_open(*_a, **_k):
         raise AssertionError("resolving the backend setting opened a board")
 
+    monkeypatch.setenv("KANBAN_SEAM_TEST_BACKEND", "hermes")  # validated literally, never expanded
     seen = set()
     for case, home_section, profile_section, board, status, requested in SETTING_CASES:
         assert case not in seen
