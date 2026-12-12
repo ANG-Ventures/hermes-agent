@@ -7,11 +7,16 @@ comment can still miss the run. This module is the guarantee: the worker's ``kan
 the refusal carries their text. The refusal records a ``live_comments_delivered`` event for the run;
 the next handback attempt proceeds.
 
-"Newer than its context": past the comment id the run's first own-card ``kanban_show`` saw (event
-``live_comments_context``, t_b79643c0) and past the run's newest ``live_comments_delivered`` watermark.
-A run with no recorded snapshot falls back to ``created_at > started_at``: whole seconds, so a comment
-in ``started_at``'s second is not counted there. Only operator/human authors count
-(:func:`hermes_cli.kanban_identity.is_operator_label`); bot, notifier and ``unverified:`` authors do not.
+"Newer than its context": past the comment id the run's first own-card ``kanban_show`` saw and past the
+run's newest ``live_comments_delivered`` watermark. ``kanban_show`` stays read-only (t_5c9cda6b): that
+first-show boundary is kept in this process, keyed by board file, card and run. A handback from a
+process that never showed the card falls back to the durable boundary the claim wrote
+(``claimed.context_through_comment_id``, the newest comment id when the run started): comment ids
+only, so a comment posted after the claim is never skipped, at the cost of re-showing one the run
+already read. Rows of the old show-written ``live_comments_context`` event (t_b79643c0) still count.
+A run with neither falls back to ``created_at > started_at`` (whole seconds). Only operator/human
+authors count (:func:`hermes_cli.kanban_identity.is_operator_label`); bot, notifier and
+``unverified:`` authors do not.
 """
 
 from __future__ import annotations
@@ -49,22 +54,45 @@ def _watermark(conn: sqlite3.Connection, task_id: str, run_id: int, kind: str = 
     return None if row[0] is None else int(row[0])
 
 
+# This process's first-show boundary per run: {(board file, task id, run id): through_comment_id}.
+_CONTEXT: dict[tuple[str, str, int], int] = {}
+
+
+def _board_file(conn: sqlite3.Connection) -> str:
+    for _seq, name, path in conn.execute("PRAGMA database_list").fetchall():
+        if name == "main":
+            return str(path or "")
+    return ""
+
+
 def record_context(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], through_comment_id: int) -> None:
-    """Record the newest comment id run ``run_id``'s context holds; the first snapshot of a run wins.
-    Never raises: a failed write leaves the ``started_at`` fallback."""
+    """Remember the newest comment id run ``run_id``'s context holds; the first snapshot of a run wins.
+    In-process only: a card read writes nothing (t_5c9cda6b). Never raises."""
     if run_id is None:
         return
     try:
-        if _watermark(conn, task_id, run_id, CONTEXT_EVENT) is not None:
-            return
-        from hermes_cli.kanban_db import _append_event
-        from hermes_cli.kanban_db_connect import write_txn
-
-        with write_txn(conn, allow_nested=True):
-            _append_event(conn, task_id, CONTEXT_EVENT,
-                          {"through_comment_id": int(through_comment_id)}, run_id=run_id)
+        _CONTEXT.setdefault((_board_file(conn), task_id, int(run_id)), int(through_comment_id))
     except Exception:  # noqa: BLE001 -- a card read must never fail on this
         return
+
+
+def _context_boundary(conn: sqlite3.Connection, task_id: str, run_id: int) -> Optional[int]:
+    """The run's context boundary: this process's first show, else a legacy show event, else the claim's."""
+    try:
+        seen = _CONTEXT.get((_board_file(conn), task_id, int(run_id)))
+    except Exception:  # noqa: BLE001
+        seen = None
+    if seen is not None:
+        return seen
+    legacy = _watermark(conn, task_id, run_id, CONTEXT_EVENT)
+    if legacy is not None:
+        return legacy
+    row = conn.execute(
+        "SELECT MAX(CAST(json_extract(payload, '$.context_through_comment_id') AS INTEGER)) "
+        "FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'claimed' AND json_valid(payload)",
+        (task_id, run_id),
+    ).fetchone()
+    return None if row[0] is None else int(row[0])
 
 
 def unread(conn: sqlite3.Connection, task_id: str, run_id: int) -> list[sqlite3.Row]:
@@ -75,9 +103,9 @@ def unread(conn: sqlite3.Connection, task_id: str, run_id: int) -> list[sqlite3.
     ).fetchone()
     if started is None or started[0] is None:
         return []
-    snapshot = _watermark(conn, task_id, run_id, CONTEXT_EVENT)
+    snapshot = _context_boundary(conn, task_id, run_id)
     after_id = max(snapshot or 0, _watermark(conn, task_id, run_id) or 0)
-    # With a snapshot the id boundary alone decides; created_at is whole seconds (t_b79643c0).
+    # With a boundary the comment id alone decides; created_at is whole seconds (t_b79643c0).
     after_ts = -1 if snapshot is not None else int(started[0])
     prev = conn.row_factory
     conn.row_factory = sqlite3.Row
