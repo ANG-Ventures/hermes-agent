@@ -151,13 +151,7 @@ def _boomerang_seed(event) -> Tuple[Optional[str], Optional[str]]:
     if not boomerang_task:
         return USAGE, None
     try:
-        from agent.skill_commands import build_skill_invocation_message, resolve_skill_command_key
-        cmd_key = resolve_skill_command_key("boomerang")
-        # Skill not installed -> build_boomerang_seed degrades to an inline instruction.
-        return None, build_boomerang_seed(
-            mode, boomerang_task,
-            lambda instr: build_skill_invocation_message(cmd_key, instr) if cmd_key else None,
-        )
+        return None, build_boomerang_seed(mode, boomerang_task)
     except Exception as _boom_exc:
         logger.warning("boomerang command rewrite failed: %s", _boom_exc)
         return "Failed to prepare the boomerang turn.", None
@@ -1270,10 +1264,10 @@ class GatewayInboundMixin:
         return False, None
 
     async def _hm_cmd_boomerang(self, event, source, _quick_key):
-        # Fork: /boomerang <task> rewrites into a boomerang skill invocation and falls through to
-        # normal dispatch so it runs as an agent turn (the /moa event.text-rewrite pattern). The skill
-        # tells the agent to delegate_task(inherit_context=true, ...) with the autonomous-execution
-        # contract; the child's summary re-enters this session asynchronously when it finishes.
+        # Fork: /boomerang <task> rewrites event.text into the inline boomerang instruction and falls
+        # through to normal dispatch so it runs as an agent turn (the /moa event.text-rewrite pattern).
+        # The instruction tells the agent to delegate_task(inherit_context=true, ...) with the
+        # autonomous-execution contract; the child's summary re-enters this session when it finishes.
         reply, text = _boomerang_seed(event)
         if reply is not None:
             return True, reply

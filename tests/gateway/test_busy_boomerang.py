@@ -21,13 +21,6 @@ from tests.gateway.test_gateway_queue_mgmt import KEY, _Adapter, _source
 BOOM = resolve_command("boomerang")
 
 
-@pytest.fixture(autouse=True)
-def _no_skill(monkeypatch):
-    """The seed under test is the inline fallback (the installed skill is not a /boomerang command)."""
-    import agent.skill_commands as sc
-    monkeypatch.setattr(sc, "resolve_skill_command_key", lambda name: None)
-
-
 @pytest.fixture
 def rig():
     gateway_run = importlib.import_module("gateway.run")
@@ -117,6 +110,18 @@ async def test_t4_at_the_cap_the_cap_reply_and_nothing_queued(rig):
     reply = await _busy(runner, "/boomerang two")
     assert reply == qm.cap_reply(runner, KEY, adapter) and "queue is full (1 items)" in reply
     assert len(_queued(runner, adapter)) == 1
+
+
+@pytest.mark.asyncio
+async def test_idle_and_mid_turn_seed_are_the_same_text_for_the_same_task(rig):
+    """t_c0d70ff1: one seed for both paths, and it carries both ruled sentences."""
+    from hermes_cli.boomerang_command import build_boomerang_seed
+    runner, adapter = rig
+    idle = await _idle_text(runner, "/boomerang rotate the logs")
+    await _busy(runner, "/boomerang rotate the logs")
+    assert _queued(runner, adapter) == [idle] == [build_boomerang_seed("fork", "rotate the logs")]
+    assert "'fork refused:' line, report that line and stop" in idle
+    assert "the fork cannot see this turn." in idle
 
 
 @pytest.mark.asyncio
