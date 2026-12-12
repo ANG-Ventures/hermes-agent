@@ -112,7 +112,19 @@ def test_real_background_child_never_arms_parent_delivery(tmp_path, monkeypatch,
 
 
 def _launch_with_mode(tmp_path, monkeypatch, mode, *, notify, patterns=None):
-    """Launch a real gateway-routed background process with the agent-notify mode pinned."""
+    """Launch a real gateway-routed background process with the gateway's agent-notify loader
+    pinned to *mode*. The raw-config resolver is pinned to the opposite answer, so a hint that
+    consults it instead of the gateway loader (what delivery uses) fails these tests."""
+    import tools.process_registry as pr
+
+    monkeypatch.setattr(pr, "resolve_agent_notify_mode",
+                        lambda: "off" if mode == "empty-success" else "empty-success")
+    runner = SimpleNamespace(arm_process_watcher=lambda w: True,
+                             _load_background_agent_notify_mode=lambda: mode)
+    return _launch(tmp_path, monkeypatch, runner, notify=notify, patterns=patterns)
+
+
+def _launch(tmp_path, monkeypatch, runner, *, notify=True, patterns=None):
     import json
 
     import tools.process_registry as pr
@@ -122,8 +134,7 @@ def _launch_with_mode(tmp_path, monkeypatch, mode, *, notify, patterns=None):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     reg = ProcessRegistry()
     monkeypatch.setattr(pr, "process_registry", reg)
-    monkeypatch.setattr(pr, "resolve_agent_notify_mode", lambda: mode)
-    _install_runner(monkeypatch, SimpleNamespace(arm_process_watcher=lambda w: True))
+    _install_runner(monkeypatch, runner)
     tokens = set_session_vars(platform="telegram", chat_id="123", session_id="parent",
                               session_key="agent:main:telegram:dm:123")
     try:
@@ -202,3 +213,78 @@ def test_suggested_ending_keeps_a_failing_jobs_exit_status(tmp_path):
 
     assert done.returncode == 1
     assert done.stdout.strip() == "done rc=1"
+
+
+def _real_config(tmp_path, monkeypatch, user_yaml, *, managed_yaml=None):
+    """Write a REAL config.yaml under the test's HERMES_HOME (and optionally a managed-scope
+    overlay) and point both the raw reader and the gateway's effective loader at it."""
+    import gateway.run as gateway_run
+    from hermes_cli import managed_scope
+
+    (tmp_path / "config.yaml").write_text(user_yaml, encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    if managed_yaml is None:
+        monkeypatch.delenv("HERMES_MANAGED_DIR", raising=False)
+    else:
+        managed = tmp_path / "managed"
+        managed.mkdir()
+        (managed / "config.yaml").write_text(managed_yaml, encoding="utf-8")
+        monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    managed_scope.invalidate_managed_cache()
+
+
+def _real_gateway_runner():
+    """A serving runner whose notify-mode loader is the real GatewayRunner one delivery calls."""
+    from gateway.run import GatewayRunner
+
+    return SimpleNamespace(arm_process_watcher=lambda w: True,
+                           _load_background_agent_notify_mode=GatewayRunner._load_background_agent_notify_mode)
+
+
+def test_managed_off_over_raw_empty_success_gives_no_hint(tmp_path, monkeypatch):
+    """The raw file says empty-success, but the managed overlay pins off: delivery reads the
+    effective config (off, nothing wakes), so the launch must not promise empty-success."""
+    from tools.process_registry import resolve_agent_notify_mode
+
+    _real_config(tmp_path, monkeypatch, "display:\n  background_process_agent_notify: empty-success\n",
+                 managed_yaml="display:\n  background_process_agent_notify: 'off'\n")
+    assert resolve_agent_notify_mode() == "empty-success"  # the raw reader disagrees with delivery
+
+    result = _launch(tmp_path, monkeypatch, _real_gateway_runner())
+
+    assert result["notify_on_complete"] is True
+    assert "hint" not in result
+
+
+def test_env_reference_resolving_to_empty_success_gives_the_hint(tmp_path, monkeypatch):
+    """``${WAKE_MODE}`` is expanded by the gateway's effective loader, not by the raw reader."""
+    from tools.process_registry import resolve_agent_notify_mode
+    from tools.terminal_tool_background import _EMPTY_SUCCESS_NOTIFY_HINT
+
+    monkeypatch.setenv("WAKE_MODE", "empty-success")
+    _real_config(tmp_path, monkeypatch, "display:\n  background_process_agent_notify: ${WAKE_MODE}\n")
+    assert resolve_agent_notify_mode() == "off"  # raw "${WAKE_MODE}" is not a known mode
+
+    result = _launch(tmp_path, monkeypatch, _real_gateway_runner())
+
+    assert result["hint"] == _EMPTY_SUCCESS_NOTIFY_HINT
+
+
+def test_without_a_gateway_the_raw_resolver_decides(tmp_path, monkeypatch):
+    from tools.terminal_tool_background import _EMPTY_SUCCESS_NOTIFY_HINT
+
+    _real_config(tmp_path, monkeypatch, "display:\n  background_process_agent_notify: empty-success\n")
+
+    result = _launch(tmp_path, monkeypatch, None)
+
+    assert result["hint"] == _EMPTY_SUCCESS_NOTIFY_HINT
+
+
+def test_process_sessions_own_mode_wins_over_the_gateway_loader(monkeypatch):
+    from tools.terminal_tool_background import _delivery_agent_notify_mode
+
+    _install_runner(monkeypatch, SimpleNamespace(_load_background_agent_notify_mode=lambda: "off"))
+
+    assert _delivery_agent_notify_mode(SimpleNamespace(agent_notify_mode="empty-success")) == "empty-success"
+    assert _delivery_agent_notify_mode(SimpleNamespace(agent_notify_mode="")) == "off"
