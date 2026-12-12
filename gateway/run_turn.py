@@ -278,7 +278,6 @@ class GatewayTurnMixin:
 
         persisted_identity = None
         route_lookup = None
-        retired_notice = None
         if skey:
             route_lookup = (
                 persisted_route_lookup if persisted_route_lookup is not None
@@ -292,10 +291,8 @@ class GatewayTurnMixin:
                 )
             persisted_identity = route_lookup.identity
             if persisted_identity and not background:  # background turns could not show the notice
-                persisted_identity, retired_notice = self._rewrite_retired_session_model(
-                    skey, persisted_identity)
+                persisted_identity, _notice = self._rewrite_retired_session_model(skey, persisted_identity)
                 route_lookup = route_lookup._replace(identity=persisted_identity)
-                self._pre_agent_fallback_notice = retired_notice  # the override fast path returns early
             cached_override = self._session_model_overrides.get(skey)
             if persisted_identity and cached_override:
                 def _identity(o):
@@ -383,9 +380,6 @@ class GatewayTurnMixin:
             from hermes_cli.fallback_config import pre_agent_fallback_notice
             fallback_notice = pre_agent_fallback_notice(
                 unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
-        if retired_notice:
-            fallback_notice = [retired_notice] + (
-                fallback_notice if isinstance(fallback_notice, list) else [fallback_notice] if fallback_notice else [])
         if not background:
             self._pre_agent_fallback_notice = fallback_notice
 
@@ -448,8 +442,9 @@ class GatewayTurnMixin:
 
     def _rewrite_retired_session_model(self, session_key: str, identity: dict) -> tuple[dict, Optional[str]]:
         """``(identity, notice)``: a stored model the registry RETIRED with a successor becomes the
-        successor, persisted (chat pin + entry) so it is rewritten once; anything else is returned as
-        is. A failed write keeps the stored id for this turn (fail open, t_fabc3108)."""
+        successor, persisted where it was read (an existing chat pin, else the entry) so it is
+        rewritten once; anything else is returned as is. The notice waits, keyed by session, for the
+        turn that runs. A failed write keeps the stored id for this turn (fail open, t_fabc3108)."""
         from hermes_cli.model_registry import retired_rewrite
 
         old = identity.get("model")
@@ -457,18 +452,33 @@ class GatewayTurnMixin:
         if not note or not new or new == old:
             return identity, None
         rewritten = {**identity, "model": new}
-        try:
+        try:  # rewrite where the lookup read it: an existing chat pin, else this entry; create nothing
             store = self.session_store
-            store.set_model_override(session_key, rewritten)
-            entry = store.entry_for(session_key)
-            if entry is not None and entry.model_override_identity is not None:
-                entry.model_override_identity = dict(rewritten)
-                store.persist()
+            present, pin = store.get_chat_model_pin(session_key)
+            if present:
+                if not pin or pin.get("model") != old:
+                    return identity, None
+                from gateway.chat_model_pins import ChatModelPins
+                ChatModelPins(store.sessions_dir).set(*store._chat_pin_key(session_key), rewritten)
+            else:
+                def _mutate(entry):
+                    hits = [f for f in ("model_override_identity", "model_override")
+                            if (getattr(entry, f) or {}).get("model") == old]
+                    for field in hits:
+                        setattr(entry, field, {**getattr(entry, field), "model": new})
+                    return bool(hits)
+                if not store._update_entry(session_key, _mutate):
+                    return identity, None
         except Exception:
             logger.warning("retired model rewrite not persisted for %s; keeping %s", session_key, old, exc_info=True)
             return identity, None
         logger.info("session %s: %s", session_key, note)
-        return rewritten, f"{old} was retired; this chat now uses {new}."
+        notice = f"{old} was retired; this chat now uses {new}."
+        notices = getattr(self, "_retired_model_notices", None)
+        if not isinstance(notices, dict):
+            notices = self._retired_model_notices = {}
+        notices[session_key] = notice  # popped by the turn that runs on the successor (run_turn_runner)
+        return rewritten, notice
 
     def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict) -> dict:
         """Effective model/runtime config for one turn. With `/fast` priority on, fast-mode
