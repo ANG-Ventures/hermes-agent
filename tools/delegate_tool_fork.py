@@ -555,11 +555,15 @@ def log_ineligible(reason: str, parent: Any, *, delegation_id: Any = None, task_
 # Spec §5.2 + the v1 autonomous-execution contract (boomerang skill); this exact framing
 # passed the INV-4 gate (AC-5, docs/boomerang-v2/evidence/inv4-probes, 19/20, 0/20).
 def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any,
-                     turn_in_flight: bool = False) -> str:
+                     turn_in_flight: bool = False, max_iterations: Any = None) -> str:
     # t_b32a173f: a fork cut from a mid-turn parent (_busy_fork_parent) is told so; the idle frame
     # is unchanged byte for byte. The sentence is in the frame, never the cached prefix.
     in_flight = ("A turn is in flight in the parent and its content is not visible to you.\n"
                  if turn_in_flight else "")
+    # The fork's iteration cap: the inherited prompt is the parent's, so the frame (uncached) says it.
+    from tools.delegate_tool_progress import iteration_cap_note
+    cap_note = iteration_cap_note(max_iterations)
+    cap_line = f"{cap_note}\n" if cap_note else ""
     return (
         "[BOOMERANG FORK — you are a forked continuation of this same conversation, running in the\n"
         f"background. The turns above are yours. Parent session: {parent_session_id or '-'}. "
@@ -568,6 +572,7 @@ def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any,
         f"Your task now: {goal} Execute\n"
         "autonomously: make reasonable assumptions, do NOT stop to ask questions. If you hit a genuine\n"
         "blocker, complete what you can and report the blocker in your summary.\n"
+        f"{cap_line}"
         "End with the structured handoff: Outcome / Changed / Commands-validation / Blockers.]"
     )
 
@@ -579,7 +584,8 @@ def fork_run_inputs(child: Any, goal: Any) -> Tuple[Any, Optional[List[Dict[str,
     if not isinstance(history, list) or not isinstance(goal, str):
         return goal, None
     frame = build_fork_frame(goal, getattr(child, "_fork_parent_session_id", None), getattr(child, "_delegation_id", None),
-                             turn_in_flight=getattr(child, "_fork_turn_in_flight", False) is True)
+                             turn_in_flight=getattr(child, "_fork_turn_in_flight", False) is True,
+                             max_iterations=getattr(child, "max_iterations", None))
     return frame, copy.deepcopy(history)
 
 

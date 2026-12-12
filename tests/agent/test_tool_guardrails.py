@@ -268,6 +268,7 @@ def test_web_search_cap_blocks_after_limit_regardless_of_hard_stop():
     assert decision.action == "deny"  # this call refused; the turn continues
     assert decision.code == "loop_web_search_cap"
     assert decision.should_halt is False
+    controller.begin_tool_batch()  # the model has seen the denial
     again = controller.before_call("web_search", {"query": "q5"})
     assert again.action == "block" and again.code == "loop_web_search_cap"
     assert again.should_halt is True

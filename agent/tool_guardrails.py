@@ -346,7 +346,16 @@ class ToolCallGuardrailController:
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
+        # Tools whose cap denial the model has seen (a later batch began after it). Only a call made after
+        # that halts the turn; a denial still queued in the current batch is pending, not yet reported.
         self._loop_cap_denied: set[str] = set()
+        self._loop_cap_pending: set[str] = set()
+
+    def begin_tool_batch(self) -> None:
+        """A new model response's tool batch starts: the denials of earlier batches have been returned
+        to the model, so a further over-cap call to those tools now halts the turn."""
+        self._loop_cap_denied |= self._loop_cap_pending
+        self._loop_cap_pending.clear()
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -557,8 +566,8 @@ class ToolCallGuardrailController:
     def _check_loop_cap(
         self, tool_name: str, args: Mapping[str, Any], signature: ToolCallSignature,
     ) -> ToolGuardrailDecision | None:
-        """Refuse once a per-turn cap is reached (BEFORE the call: the (cap+1)-th is denied and the turn
-        continues; a further over-cap call halts it), else advance the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
+        """Refuse once a per-turn cap is reached (BEFORE the call: an over-cap call is denied and the turn
+        continues; an over-cap call in a later batch, after the model saw the denial, halts it), else advance the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
         spec = _LOOP_CAPS.get(tool_name)
         if spec is None:
             return None
@@ -570,7 +579,7 @@ class ToolCallGuardrailController:
             if tool_name in self._loop_cap_denied:
                 return self._decide("block", code, tool_name, count, signature,
                                     message=_LOOP_CAP_REPEAT_MESSAGE.format(tool_name=tool_name, cap=cap))
-            self._loop_cap_denied.add(tool_name)
+            self._loop_cap_pending.add(tool_name)
             return self._decide("deny", code, tool_name, count, signature, cap=cap)
         setattr(self, count_attr, count + increment)
         return None
