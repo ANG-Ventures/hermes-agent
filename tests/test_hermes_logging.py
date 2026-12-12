@@ -863,3 +863,14 @@ class TestRolloverPreservesLogOwnership:
         monkeypatch.setattr(os, "chown", _refuse)
         self._rolled_handler(log_path)
         assert log_path.exists()
+
+
+def test_record_factory_tolerates_half_imported_secret_served(monkeypatch):
+    """A record built while another thread is mid-import of agent.secret_served (module in sys.modules,
+    _SID_INDEX not yet set) must not raise: the cleanup thread's first import of tools.process_registry
+    pulls it in while the main thread logs (test_ensure_task_env CI red at hermes-agent#930 b9fd1de2)."""
+    import types
+    monkeypatch.setitem(sys.modules, "agent.secret_served", types.ModuleType("agent.secret_served"))
+    record = logging.getLogRecordFactory()("t", logging.WARNING, __file__, 1, "msg", (), None)
+    assert record.getMessage() == "msg"
+    assert not hasattr(record, "hermes_session_ids")
