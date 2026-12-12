@@ -57,7 +57,7 @@ DEFAULT_CLOSERS = ("review-card closer", "land-autopilot", "merge-pass",
 # Kinds that hand a decision back. Never suppressed, whatever the config says.
 NEVER_SUPPRESS = frozenset({
     "review_requested", "changes_requested", "blocked", "block_loop_detected",
-    "crashed", "timed_out", "capped", "gave_up", "stalled", "skipped_nonspawnable",
+    "crashed", "timed_out", "gave_up", "stalled", "skipped_nonspawnable",
 })
 # Owner-wake triggers that are never suppressed (the last blocker of open
 # children going done is a decision for the owner, not an echo).

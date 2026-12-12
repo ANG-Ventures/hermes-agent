@@ -10006,7 +10006,7 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
         "'unblocked', 'changes_requested', 'sendback', 'status', 'reclaimed', "
         # 'review_reopened' is historical (verb retired); legacy rows still count.
         "'review_reopened', "
-        "'stale', 'timed_out', 'capped', 'crashed', 'spawn_failed', 'rate_limited', "
+        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', "
         "'infra_unavailable', 'provider_rejected', 'scheduled'"
         ") ORDER BY id DESC LIMIT 1",
         (task_id,),
@@ -19321,7 +19321,7 @@ _RESPAWN_GUARD_FAILURE_RESET_KINDS: tuple[str, ...] = (
 # other outcome (completed / review_requested / changes_requested / blocked /
 # reclaimed / stale ...) supersedes the stamped text: it belongs to history.
 _RESPAWN_GUARD_FAILURE_OUTCOMES: frozenset[str] = frozenset(
-    {"crashed", "timed_out", "capped", "spawn_failed", "gave_up", "rate_limited",
+    {"crashed", "timed_out", "spawn_failed", "gave_up", "rate_limited",
      "infra_unavailable", "provider_rejected"}
 )
 _RESPAWN_GUARD_PR_QUERY_LIMIT = 5

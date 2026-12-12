@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
+from gateway.kanban_notify_failures import capped_turns, is_capped_error
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
 
@@ -33,15 +34,15 @@ def _kbn():
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
-TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "capped", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
+TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
-_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "capped", "blocked", "review_requested", "changes_requested", "block_loop_detected")
+_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
 
 
 def diagnostic_event(ev) -> bool:
     """Infrastructure attention is distinct from an explicit owner decision."""
-    if ev.kind in {"crashed", "timed_out", "capped", "gave_up"}:
+    if ev.kind in {"crashed", "timed_out", "gave_up"}:
         return True
     if ev.kind in {"blocked", "block_loop_detected"}:
         return (ev.payload or {}).get("kind") != "needs_input"
@@ -482,18 +483,17 @@ def _fmt_gave_up(ev, n) -> tuple:
 
 
 def _fmt_timed_out(ev, n) -> tuple:
+    error = _payload(ev, "error")
+    if is_capped_error(error):
+        # Iteration cap, not the wall clock: name the cap (the outcome stays timed_out).
+        turns = capped_turns(error)
+        if turns:
+            return t("gateway.kanban.ping.capped", head=n.head, turns=turns), None, None
+        return t("gateway.kanban.ping.capped_generic", head=n.head), None, None
     limit = int(_payload(ev, "limit_seconds") or 0)
     minutes = max(1, round(limit / 60)) if limit else 0
     span = t("gateway.kanban.ping.limit_minutes", minutes=minutes) if minutes else t("gateway.kanban.ping.limit_generic")
     return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
-
-
-def _fmt_capped(ev, n) -> tuple:
-    # The iteration-cap error carries "(used/max)"; name the cap when it is there.
-    m = re.search(r"\((\d+)/(\d+)\)", str(_payload(ev, "error") or ""))
-    if m:
-        return t("gateway.kanban.ping.capped", head=n.head, turns=m.group(2)), None, None
-    return t("gateway.kanban.ping.capped_generic", head=n.head), None, None
 
 
 # archived / unblocked are claimed (so the cursor advances past them) but
@@ -508,7 +508,6 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, "_KanbanNotification"], tuple]] = {
     "gave_up": _fmt_gave_up,
     "crashed": lambda ev, n: (t("gateway.kanban.ping.crashed", head=n.head), None, None),
     "timed_out": _fmt_timed_out,
-    "capped": _fmt_capped,
     "status": lambda ev, n: (t("gateway.kanban.ping.status", head=n.head, status=_payload(ev, "status") or ""), None, None),
     "review_requested": _fmt_review_requested,
     "changes_requested": _fmt_changes_requested,

@@ -140,6 +140,26 @@ class LaneFailureDedupe:
             self._sent[key] = time.time() if now is None else now
 
 
+# A ``timed_out`` run whose error starts ``capped:`` ended on its iteration cap (agent/turn_finalizer.py),
+# not on the wall clock. The stored outcome stays ``timed_out``; readable surfaces name the cap by
+# reading this text. Rows written before the rewording start "Iteration budget exhausted (".
+_CAP_PREFIXES = ("capped:", "Iteration budget exhausted (")
+_CAP_TURNS_RE = re.compile(r"\((\d+)/(\d+)\)")
+
+
+def is_capped_error(text) -> bool:
+    """True when a run error says the run stopped at its iteration cap."""
+    return str(text or "").lstrip().startswith(_CAP_PREFIXES)
+
+
+def capped_turns(text) -> Optional[str]:
+    """The cap (``max`` of ``(used/max)``) named in a capped error, else None."""
+    if not is_capped_error(text):
+        return None
+    m = _CAP_TURNS_RE.search(str(text))
+    return m.group(2) if m else None
+
+
 def format_timed_out_notice(
     payload,
     *,
@@ -151,8 +171,8 @@ def format_timed_out_notice(
 
     Two different things end a run with ``timed_out``: the wall-clock
     ``max_runtime_seconds`` guard (payload carries ``limit_seconds``) and the
-    per-run iteration cap (``agent.max_turns``; payload ``error`` starts with
-    "Iteration budget exhausted"). The old line printed ``max_runtime=0s`` for
+    per-run iteration cap (``agent.max_turns``; ``is_capped_error`` on the payload
+    ``error``). The old line printed ``max_runtime=0s`` for
     the second case, which reads as a broken timer and paged the operator for a
     non-event. Name the cap, say the work is kept (the worker pushes before the
     cap; the retry resumes from its branch), and say what happens next.
@@ -161,11 +181,12 @@ def format_timed_out_notice(
     error = str(payload.get("error") or "")
     retry = str(payload.get("retry_status") or "")
     nxt = f"; back to {retry}, dispatcher retries" if retry else "; will retry"
-    m = re.search(r"Iteration budget exhausted \((\d+)/(\d+)\)", error)
-    if m:
+    if is_capped_error(error):
+        turns = capped_turns(error)
+        cap = f" ({turns} turns)" if turns else ""
         return (
-            f"⏱ {board_tag}{tag}Kanban {task_id} hit its iteration cap "
-            f"({m.group(2)} turns); work on its branch is kept{nxt}"
+            f"⏱ {board_tag}{tag}Kanban {task_id} hit its iteration cap"
+            f"{cap}; work on its branch is kept{nxt}"
         )
     limit = 0
     try:

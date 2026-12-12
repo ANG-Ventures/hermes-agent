@@ -165,4 +165,4 @@ def test_real_worker_still_records_failure():
         "real worker budget exhaustion must still advance the dispatcher's "
         "consecutive-failure circuit"
     )
-    assert rec.call_args.kwargs.get("outcome") == "capped"
+    assert rec.call_args.kwargs.get("outcome") == "timed_out"

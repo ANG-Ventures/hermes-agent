@@ -256,7 +256,6 @@ gateway:
       gave_up: "استسلم (نفدت المحاولات)"
       crashed: "تعطّل (خرج العامل)؛ سيعيد المُوزّع المحاولة"
       timed_out: "انتهت المهلة؛ سيعيد المُوزّع المحاولة"
-      capped: "hit its iteration cap; dispatcher will retry"
       blocked: "محجوبة؛ تحتاج إلى انتباه"
       review_requested: "أُحيلت للمراجعة؛ اكتمل التنفيذ"
       changes_requested: "طلبت المراجعة تغييرات (BLOCK)؛ التنفيذ غير معتمد"

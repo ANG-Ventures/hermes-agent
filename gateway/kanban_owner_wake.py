@@ -79,17 +79,17 @@ DEFAULT_OWNER_PROFILES = ("default", "aegis")
 STATE_FILENAME = "kanban_owner_wake.json"
 
 SCAN_KINDS = (
-    "blocked", "stalled", "crashed", "gave_up", "timed_out", "capped", "reclaimed",
+    "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
     "mechanical_wake", "scheduled", "schedule_elapsed",
 )
-STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out", "capped"})
+STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
 # defers to it only when that wake was DELIVERED into the owner's chat
 # (mark_carried), never on the sub's existence: under host load the contention
 # gate sends the sub's wake as a plain notify, and the block then reached no
 # session (t_156cc147: t_e248dbe7's needs_input block, 2026-10-19 08:52, 1h40m).
-SUB_WAKE_KINDS = frozenset({"blocked", "crashed", "gave_up", "timed_out", "capped"})
+SUB_WAKE_KINDS = frozenset({"blocked", "crashed", "gave_up", "timed_out"})
 # (e) red handback: the notifier's wake carries the red-PR state itself and
 # marks the event (mark_carried); only an uncarried one wakes from here.
 # (d) children-ready rides the notifier's ``completed`` wake the same way.

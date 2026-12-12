@@ -49,7 +49,7 @@ PAYLOAD_CLASSES = (
 EXPECTED = {
     # kind: verdict on a plain card, first occurrence, for a payload with no review fields
     "completed": AUTO, "changes_requested": AUTO,
-    "crashed": AUTO, "timed_out": AUTO, "capped": AUTO, "gave_up": AUTO, "stalled": AUTO,
+    "crashed": AUTO, "timed_out": AUTO, "gave_up": AUTO, "stalled": AUTO,
     "blocked": AUTO, "block_loop_detected": SURFACE,
     "review_requested": SURFACE,   # no own_repo/pr_state -> upstream row -> surface
     "reclaimed": SURFACE, "skipped_nonspawnable": SURFACE,

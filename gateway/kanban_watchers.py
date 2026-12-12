@@ -1119,7 +1119,7 @@ def _resolve_needs_input_pager_settings(load_config: Callable[[], Any]) -> "tupl
 LIFECYCLE_CHANNEL_KINDS = frozenset({"completed", "review_requested", "blocked"})
 # Event kinds the notifier turns into a wake turn (see ``_WAKE_KINDS`` in the loop).
 _NOTIFIER_WAKE_KINDS = (
-    "completed", "gave_up", "crashed", "timed_out", "capped",
+    "completed", "gave_up", "crashed", "timed_out",
     "blocked", "review_requested", "changes_requested",
     "block_loop_detected",
 )
@@ -2008,7 +2008,7 @@ class GatewayKanbanWatchersMixin:
         # but is not a block (see kanban_db.request_review); the task is not
         # archived, so the subscription stays alive and later review
         # cycles keep notifying.
-        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "capped", "stalled", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
+        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "stalled", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
         # Subscriptions are removed after delivery once the task is done or
         # archived (kanban_db.NOTIFY_SUB_FINAL_STATUSES, t_6d6e9467). We used
         # to also unsub on any terminal
@@ -2799,8 +2799,7 @@ class GatewayKanbanWatchersMixin:
                                 assignee=who or "", directive=directive,
                             )
                             lane_key = directive.get("lane_key")
-                        elif kind in ("timed_out", "capped"):
-                            # capped: the iteration-cap error is the case the renderer names.
+                        elif kind == "timed_out":
                             msg = format_timed_out_notice(
                                 ev.payload, task_id=sub["task_id"],
                                 board_tag=board_tag, tag=tag,
@@ -3374,7 +3373,6 @@ class GatewayKanbanWatchersMixin:
                             if "gave_up" in _wake_kinds: _parts.append(t("gateway.kanban.wake.gave_up"))
                             if "crashed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.crashed"))
                             if "timed_out" in _wake_kinds: _parts.append(t("gateway.kanban.wake.timed_out"))
-                            if "capped" in _wake_kinds: _parts.append(t("gateway.kanban.wake.capped"))
                             if "blocked" in _wake_kinds: _parts.append(t("gateway.kanban.wake.blocked"))
                             if "review_requested" in _wake_kinds: _parts.append(t("gateway.kanban.wake.review_requested"))
                             if "changes_requested" in _wake_kinds: _parts.append(t("gateway.kanban.wake.changes_requested"))

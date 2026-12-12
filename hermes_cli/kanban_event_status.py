@@ -57,7 +57,7 @@ STATUS_CHANGING_KINDS: frozenset[str] = frozenset({
     "requeued", "reopened", "demoted", "archived", "triage_resolved", "specified", "decomposed",
     "status", "descendant_invalidated", "quota_crash_repaired",
     # claim release (dispatcher, retry status)
-    "reclaimed", "gave_up", "crashed", "rate_limited", "timed_out", "capped", "stale", "spawn_failed",
+    "reclaimed", "gave_up", "crashed", "rate_limited", "timed_out", "stale", "spawn_failed",
     "protocol_violation", "cohort_death", "infra_unavailable", "system_interrupted", "provider_rejected",
     "workspace_refused", "stranded_by_mount_loss", "stalled_reclaimed", "reconciled",
     "door_held", "door_fault", "placement_reroute",

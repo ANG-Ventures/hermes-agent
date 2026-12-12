@@ -186,7 +186,7 @@ def test_pending_response_records_kanban_timeout(monkeypatch):
         conn,
         "task-123",
         error=ANY,
-        outcome="capped",
+        outcome="timed_out",
         release_claim=True,
         end_run=True,
         event_payload_extra={"budget_used": 60, "budget_max": 60},
@@ -267,7 +267,7 @@ def test_bounded_fallback_records_kanban_failure_when_interrupted(monkeypatch):
     record.assert_called_once()
     args, kwargs = record.call_args
     assert args[1] == "task-456"
-    assert kwargs["outcome"] == "capped"
+    assert kwargs["outcome"] == "timed_out"
     assert kwargs["release_claim"] is True
     assert kwargs["end_run"] is True
     assert kwargs["event_payload_extra"]["budget_used"] == 60
@@ -305,7 +305,7 @@ def test_bounded_fallback_records_kanban_failure_when_failed(monkeypatch):
     record.assert_called_once()
     args, kwargs = record.call_args
     assert args[1] == "task-789"
-    assert kwargs["outcome"] == "capped"
+    assert kwargs["outcome"] == "timed_out"
 
 
 def test_bounded_fallback_does_not_fire_without_kanban_task(monkeypatch):

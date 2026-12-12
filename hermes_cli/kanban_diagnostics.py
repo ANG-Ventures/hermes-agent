@@ -364,7 +364,7 @@ def _failure_threshold(cfg: dict) -> Any:
     return cfg.get("failure_threshold", cfg.get("spawn_failure_threshold", 3))
 
 
-_OUTCOME_LABELS = {"spawn_failed": "spawn", "timed_out": "timeout", "capped": "cap", "crashed": "crash"}
+_OUTCOME_LABELS = {"spawn_failed": "spawn", "timed_out": "timeout", "crashed": "crash"}
 
 
 def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -393,7 +393,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     # Most recent failure outcome makes the title/action specific.
     most_recent_outcome = next(
         (oc for oc in (_task_field(r, "outcome") for r in _runs_newest_first(runs))
-         if oc in {"spawn_failed", "timed_out", "capped", "crashed"}),
+         if oc in {"spawn_failed", "timed_out", "crashed"}),
         None,
     )
 
@@ -403,7 +403,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
         doctor, auth = f"hermes -p {assignee} doctor", f"hermes -p {assignee} auth"
         actions.append(_cli_hint(f"Verify profile: {doctor}", doctor, suggested=True))
         actions.append(_cli_hint(f"Fix profile auth: {auth}", auth))
-    elif most_recent_outcome in {"timed_out", "capped", "crashed"}:
+    elif most_recent_outcome in {"timed_out", "crashed"}:
         # Worker got off the ground but died: logs diagnose, reclaim/reassign recover.
         task_id = _task_field(task, "id")
         if task_id:
@@ -413,6 +413,10 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     severity = "critical" if failures >= threshold * 2 else "error"
     err_snippet = _error_snippet(last_err)
     outcome_label = _OUTCOME_LABELS.get(most_recent_outcome or "", "failure")
+    if most_recent_outcome == "timed_out":
+        from gateway.kanban_notify_failures import is_capped_error
+        if is_capped_error(last_err):
+            outcome_label = "cap"  # iteration cap, not the wall clock; the outcome stays timed_out
     if terminal_trip:
         title = "Provider rejected this profile's credential or model — blocked after one attempt"
         detail = (

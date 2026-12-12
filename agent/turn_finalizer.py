@@ -124,11 +124,10 @@ def _assistant_row_missing_visible_text(msg: dict) -> bool:
 def _record_kanban_budget_exhausted(
     kanban_task: str, api_call_count: int, max_iterations: int, logger: logging.Logger
 ) -> None:
-    """Record a terminal ``capped`` outcome for a kanban worker out of iteration budget.
+    """Record a terminal ``timed_out`` outcome for a kanban worker out of budget.
 
     Routed via ``_record_task_failure`` (not ``kanban_block``) so it counts toward the
-    consecutive-failure circuit breaker exactly as ``timed_out`` did: a worker that keeps hitting
-    its cap trips the breaker. Only the label differs. Idempotent via the ``_end_run`` CAS
+    consecutive-failure circuit breaker. Idempotent via the ``_end_run`` CAS
     (``WHERE ended_at IS NULL``), so safe from multiple exit paths.
 
     This is a bounded fallback (#87096): the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``)
@@ -145,10 +144,10 @@ def _record_kanban_budget_exhausted(
                 _conn,
                 kanban_task,
                 error=(
-                    f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
-                    "run capped before the task completed"
+                    f"capped: run stopped at its iteration cap ({api_call_count}/{max_iterations}) "
+                    "before the task completed"
                 ),
-                outcome="capped",
+                outcome="timed_out",
                 release_claim=True,
                 end_run=True,
                 event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
@@ -262,7 +261,7 @@ def _resolve_budget_fallback(
     # If running as a kanban worker, signal the dispatcher that the worker could not complete (rather than
     # treating it as a protocol violation). This applies whether the user-facing fallback came from the
     # summary call or an explicitly pending continuation; both exhausted the task budget and must advance
-    # the failure circuit. We route through ``_record_task_failure(outcome="capped")`` rather than
+    # the failure circuit. We route through ``_record_task_failure(outcome="timed_out")`` rather than
     # ``kanban_block`` so this counts toward the dispatcher's consecutive-failure circuit breaker (#29747
     # gap 2).
     # Bounded fallback (#87096): budget was exhausted but none of the normal fallback paths were eligible

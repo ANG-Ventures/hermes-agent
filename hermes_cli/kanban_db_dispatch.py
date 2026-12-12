@@ -3271,7 +3271,7 @@ def _record_task_failure(
     precondition: Optional[Callable[[sqlite3.Connection], bool]] = None,
     restore_origin: Optional[tuple] = None,
 ) -> bool:
-    """Record a non-success outcome (spawn_failed / crashed / timed_out / capped)
+    """Record a non-success outcome (spawn_failed / crashed / timed_out)
     and maybe trip the circuit breaker.
 
     Unified replacement for the old spawn-only ``_record_spawn_failure``.
