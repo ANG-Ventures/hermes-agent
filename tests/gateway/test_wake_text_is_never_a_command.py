@@ -153,6 +153,49 @@ async def test_busy_wake_starting_with_a_slash_is_queued_and_runs_as_a_turn(monk
     assert rig.turns == [text]
 
 
+async def _drain(rig):
+    """The running turn ends: production's drain pops the slot (_run_agent_drain_pending)."""
+    return await rig.runner._run_agent_drain_pending({"final_response": "x"}, rig.adapter, _source(), rig.key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", WAKES + ("/boomerang t",))
+async def test_busy_wake_starting_with_a_slash_survives_the_real_drain_as_its_text(monkeypatch, text):
+    """F182: the drain's safety net discarded any pending text whose first word is a command, so a busy
+    slash wake was neither a command nor a prompt. It runs once, as its text."""
+    rig = _rig(monkeypatch)
+    rig.adapter._active_sessions[rig.key] = asyncio.Event()
+    await deliver_wake(rig.adapter, text=text, source=_source(), wake_kind="watcher")
+    pending_event, pending = await _drain(rig)
+    assert pending == text and pending_event is not None and pending_event.text == text
+    assert pending_event.internal and pending_event.get_command() is None
+    assert rig.commands == []
+    assert await _drain(rig) == (None, None), "the wake runs once"
+
+
+@pytest.mark.asyncio
+async def test_a_persons_queued_slash_command_is_still_discarded_at_the_drain(monkeypatch):
+    rig = _rig(monkeypatch)
+    rig.adapter._pending_messages[rig.key] = MessageEvent(text="/model x", message_type=MessageType.TEXT,
+                                                          source=_source(), message_id="m2")
+    assert await _drain(rig) == (None, None)
+    assert rig.commands == [] and rig.turns == []
+
+
+@pytest.mark.asyncio
+async def test_a_kanban_owner_wake_with_slash_text_runs_as_a_prompt_at_the_drain(monkeypatch):
+    """kanban_owner_wake already builds its event with allow_gateway_control=False; main discarded its text
+    at the drain when it began with a command word. It is a wake: its text runs."""
+    from gateway.wake_kind import KANBAN
+    rig = _rig(monkeypatch)
+    ev = MessageEvent(text="/new card t_x is ready", message_type=MessageType.TEXT, source=_source(),
+                      internal=True, allow_gateway_control=False, wake_kind=KANBAN,
+                      metadata={"kanban_owner_wake": True})
+    rig.adapter._pending_messages[rig.key] = ev
+    pending_event, pending = await _drain(rig)
+    assert pending_event is ev and pending == ev.text and rig.commands == []
+
+
 @pytest.mark.asyncio
 async def test_busy_identityless_wake_is_still_admitted(monkeypatch):
     """The busy path admits a gateway wake without external-user auth (test_busy_wake_admission); a wake
