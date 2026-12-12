@@ -671,9 +671,11 @@ def wait_max_timeout() -> int:
     from tools.terminal_scope import TerminalPolicyUnavailable, terminal_env
 
     try:
-        return int(terminal_env("TERMINAL_TIMEOUT", "180"))
+        value = int(terminal_env("TERMINAL_TIMEOUT", "180"))
     except (ValueError, TypeError, TerminalPolicyUnavailable):
         return 180
+    # A nonpositive limit would clamp every wait to 0 s and skip the exit check (Prism 701caa8b6c05).
+    return value if value >= 1 else 180
 
 
 class ProcessRegistry(ProcessCheckpointMixin):
@@ -2492,9 +2494,9 @@ class ProcessRegistry(ProcessCheckpointMixin):
         base_note += (
             " notify_on_complete is set, but exit notifications may be "
             "off (display.background_process_agent_notify) — call "
-            "process(action='wait') again to collect the result."
+            "process_manage(action='wait') again to collect the result."
             if session.notify_on_complete else
-            " Call process(action='wait', timeout=...) again to collect "
+            " Call process_manage(action='wait', timeout=...) again to collect "
             "the result.")
         result["timeout_note"] = f"{timeout_note}. {base_note}" if timeout_note else base_note
         return result
