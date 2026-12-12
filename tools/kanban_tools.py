@@ -301,6 +301,13 @@ def _worker_run_id(task_id: str) -> Optional[int]:
         return None
 
 
+def _live_comments_refusal(conn, tid: str, verb: str) -> Optional[str]:
+    """Operator comments posted after this worker's run started, refused once into the handback (t_b2884e4e)."""
+    from hermes_cli.kanban_live_comments import handback_refusal
+
+    return handback_refusal(conn, tid, _worker_run_id(tid), verb)
+
+
 def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Optional[dict]:
     """Add trusted worker session id metadata for this worker's own task."""
     if _owned_worker_task_id() != task_id:
@@ -1079,6 +1086,9 @@ def _handle_complete(args: dict, **kw) -> str:
         # Goal-mode pre-completion judge gate (Issue #38367). Prevent workers from bypassing the auxiliary
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
+        refusal = _live_comments_refusal(conn, tid, "kanban_complete")
+        if refusal:
+            return tool_error(refusal)
         store = kb.SqliteRecordStore(conn)
         task = store.get_task(tid)
         # A superseded close asserts the card's premise no longer holds — there is
@@ -1250,6 +1260,9 @@ def _handle_request_review(args: dict, **kw) -> str:
                f"reviewer profile {reviewer!r} is not installed. "
                f"Installed profiles: {', '.join(list_profile_names())}")
     with _board(args.get("board"), verb="request-review", card_ids=(tid,)) as (kb, conn):
+        refusal = _live_comments_refusal(conn, tid, "kanban_request_review")
+        if refusal:
+            return tool_error(refusal)
         store = kb.SqliteRecordStore(conn)
         _goal_gate("kanban_request_review", store.get_task(tid), tid, summary, conn=conn)
         try:

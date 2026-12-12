@@ -142,6 +142,8 @@ _cls("local_policy", "hermes_cli.kanban_verb_input.", "build_coverage", "why_rep
 _cls("local_policy", "hermes_cli.kanban_requires_inherit.", "not_inherited_note")
 _cls("local_policy", "hermes_cli.kanban_handback_new_head.", "bounce_receipt", "bounced_note")
 _cls("local_policy", "hermes_cli.kanban_parser.", "live_band_default")
+# operator comments posted during a live run, held into the handback (t_b2884e4e)
+_cls("local_policy", "hermes_cli.kanban_live_comments.", "handback_refusal", "poster_receipt")
 
 # the record adapter itself, built on the surface's own handle (S1-B; routed by S1-C1/S1-C2)
 _cls("record_store", _KB, "SqliteRecordStore")
