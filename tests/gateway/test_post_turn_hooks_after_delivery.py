@@ -380,7 +380,7 @@ async def test_pause_during_the_status_send_drops_the_continuation(goal_db, monk
     """Prism a3be91a7b685: /goal pause completing during the status notice wins."""
     from tests.gateway.test_goal_continuation_turn_effect import _runner
 
-    runner, adapter, entry, src = _runner()
+    runner, adapter, entry, src = _runner({"announce_continuations": True})  # the race needs the routine notice posted
     goals.GoalManager(entry.session_id).set("finish")
     real_send = adapter.send
 
@@ -402,7 +402,7 @@ async def test_replacement_goal_at_the_same_revision_gets_no_continuation(goal_d
     revision. Revision equality is not identity: A's continuation is not enqueued onto B."""
     from tests.gateway.test_goal_continuation_turn_effect import _runner
 
-    runner, adapter, entry, src = _runner()
+    runner, adapter, entry, src = _runner({"announce_continuations": True})  # the race needs the routine notice posted
     sid = entry.session_id
     goals.GoalManager(sid).set("A")
     real_send = adapter.send
@@ -530,7 +530,8 @@ async def test_subgoal_during_the_status_send_keeps_the_continuation(goal_db, mo
     """Same class at the enqueue recheck: a nonterminal edit during the status notice keeps the loop going."""
     from tests.gateway.test_goal_continuation_turn_effect import _runner
 
-    runner, adapter, entry, src = _runner({"checkin_minutes": 0})
+    # the race needs the routine notice posted
+    runner, adapter, entry, src = _runner({"checkin_minutes": 0, "announce_continuations": True})
     sid = entry.session_id
     goals.GoalManager(sid).set("A")
     real_send = adapter.send

@@ -50,7 +50,7 @@ What you'll see:
 1. **Goal accepted** — `⊙ Goal set (20-turn budget): <your goal>`
 2. **Turn 1 runs** — Hermes starts working as if you'd sent the goal as a normal message.
 3. **Judge runs** — after the turn, the judge model decides `done`, `continue`, or `blocked`.
-4. **Loop fires if needed** — if `continue`, you'll see `↻ Continuing toward goal (1/20): <judge's reason>` and Hermes takes the next step automatically.
+4. **Loop fires if needed** — if `continue`, you'll see `↻ Continuing toward goal (1/20): <judge's reason>` and Hermes takes the next step automatically. In the gateway this line is not posted to chat unless `goals.announce_continuations` is on.
 5. **Terminates** — eventually you see either `✓ Goal achieved: <reason>` or `⏸ Goal paused — N/20 turns used`.
 
 ## Commands
@@ -187,7 +187,7 @@ A goal can carry its own interval (`GoalManager.set_checkin_minutes(n)`; `0` = o
 
 After a turn the user did not author (a kanban wake, a page, a worker result), the gateway queues the next continuation only if that turn had a side effect: at least one write-class tool call (a kanban create/comment/complete/block, a file write, a `git commit`/`push`, a `gh` mutation, a cron change, an unknown tool or shell command). A turn whose tool calls were all reads (`kanban_show`, `read_file`, `git status`, `gh pr view`, a `gh api` GET) or that made none (a NO_REPLY) still gets the judge's done/blocked/wait/budget verdicts, but no continuation; the idle check-in above is the next nudge, and the turn does not count against `max_turns`. A message from you always continues, and so does the goal's own continuation or check-in turn (the hold is for wakes and pages, not the loop's heartbeat). A held turn is never the last word: when no idle check-in can follow it (`checkin_minutes` 0 in config or on the goal, or the check-in budget spent), the continuation is queued anyway and the gateway log says `held: read-only turn, no check-in configured`. A turn during which the session was compacted counts as unknown and always continues, because the compacted transcript no longer shows where the turn began. The table lives in `hermes_cli/goal_turn_effects.py::TOOL_EFFECTS`; `goals.nudge_on_read_only_turns: true` restores a continuation after every judged-continue turn.
 
-A continuation the goal queued itself does not queue the next one: the next goal turn comes from your message, a completion event (a delegation batch, a background job, a kanban handback) or the idle check-in, and the gateway log says `goal continuation held for <session> (self_chain)`. When no idle check-in can follow (check-ins off, or the check-in budget spent) the continuation is queued anyway, as above. `goals.self_chain: true` restores the old chaining.
+A continuation the goal queued itself does not queue the next one: the next goal turn comes from your message, a completion event (a delegation batch, a background job, a kanban handback) or the idle check-in, and the gateway log says `goal continuation held for <session> (self_chain)`. This holds even when no idle check-in can follow (check-ins off, or the check-in budget spent): the goal stays active and waits for your message or a completion event, which also re-arms the check-ins, and the log says `(next nudge: a real event or a message)`. `goals.self_chain: true` restores the old chaining.
 
 ### Failed turns pause the goal (gateway)
 
@@ -272,6 +272,9 @@ goals:
   nudge_on_read_only_turns: false
   # true = a continuation the goal queued itself may queue the next one (old behaviour).
   self_chain: false
+  # Gateway: true = post the routine "↻ Continuing toward goal" line in chat.
+  # Default false: chat sees pauses, parks and completions.
+  announce_continuations: false
 ```
 
 ### Choosing the judge model

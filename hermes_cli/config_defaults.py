@@ -1686,6 +1686,9 @@ DEFAULT_CONFIG = {
         # Gateway: true lets a continuation the goal queued itself queue the next one (old behaviour).
         # False: the next goal turn is a message, a completion event or the idle check-in.
         "self_chain": False,
+        # Gateway: true posts the routine "↻ Continuing toward goal (n/m)" line in chat after every
+        # judged-continue turn. False (default) keeps it in the log; pauses, parks and completions post.
+        "announce_continuations": False,
         # Gateway: once an hour, an ACTIVE goal/loop whose session no routed key holds and that
         # was idle this many days is retired as ``orphaned`` (/goal resume restores). 0 = off.
         "orphan_gc_days": 7,
