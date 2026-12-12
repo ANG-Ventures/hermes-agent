@@ -2219,7 +2219,9 @@ class GoalManager:
         ``nudge_on_read_only_turns`` (config ``goals.nudge_on_read_only_turns``) disables the gate.
         A held turn is never the last word: when no idle check-in can follow it (``checkin_minutes``
         is the gateway's config value; 0 means the idle poller is off; see ``_idle_checkin_can_follow``)
-        the continuation is queued anyway and the decision carries ``hold_overridden``."""
+        the continuation is queued anyway and the decision carries ``hold_overridden``.
+        ``goal_self_turn`` (a continuation the gateway loop queued itself) is always held, check-in or
+        not (``checkin_left`` says which): the next goal turn is a person, a real event or a check-in."""
         state = self._state
         if state is None or state.status != "active":
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
@@ -2379,12 +2381,18 @@ class GoalManager:
                 return {**_decision("active", False, None, "continue", reason, ""), "held": turn_effect}
             hold_overridden = f"held: {turn_effect}-only turn, no check-in configured"
         # t_1e82dd00: a continuation the loop queued itself queues no successor; the next goal turn is a
-        # person, a completion event or the idle check-in. Held only while a check-in can follow.
-        if goal_self_turn and not hold_overridden:
-            if self._idle_checkin_can_follow(state.last_turn_at, checkin_minutes, max_checkins):
+        # person, a completion event or the idle check-in. Held also when no check-in can follow (off, or
+        # the budget spent): queuing it then made every such turn queue the next one, a chain that only
+        # max_turns ended (22 in a row after a 3/3 check-in, 12-12). The goal stays active and waits.
+        if goal_self_turn:
+            if not hold_overridden:
                 self._save()
-                return {**_decision("active", False, None, "continue", reason, ""), "held": "self_chain"}
-            hold_overridden = "held: goal-started turn, no check-in left"
+            else:  # a read-only self turn: the read-only hold's accounting (no turn charged)
+                state.turns_used, state.last_turn_at = prior_turns_used, prior_last_turn_at
+                self._save()
+            checkin_left = self._idle_checkin_can_follow(state.last_turn_at, checkin_minutes, max_checkins)
+            return {**_decision("active", False, None, "continue", reason, ""), "held": "self_chain",
+                    "checkin_left": checkin_left}
 
         if made_tool_calls is not None:
             state.toolless_turns = 0 if made_tool_calls else state.toolless_turns + 1

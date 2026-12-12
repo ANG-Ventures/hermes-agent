@@ -432,6 +432,16 @@ class GatewayGoalsMixin:
             and not getattr(event, "_absorbed_person_input", False)
             and not getattr(event, "_goal_chain_not_self", False)
         )
+        # The loop's own continuation with real turns drained in-band after it: the loop's part queues
+        # nothing (above), so the chain is judged by what was drained, as if each had run alone: a person
+        # speaks, a wake is a wake (its effect decides). Without this the opener's goal text exempted the
+        # chain from the effect gate, so a wake answered without tools re-queued the loop.
+        if (event is not None and not self._goals_config().get("self_chain", False)
+                and getattr(event, "_goal_self_continuation", False)
+                and not getattr(event, "_absorbed_person_input", False)
+                and getattr(event, "_goal_chain_not_self", False)):
+            _goal_turn, _real_event = False, True
+            _user_spoke = _user_spoke or bool(getattr(event, "_goal_chain_person", False))
         decision = await self._run_in_executor_with_context(
             lambda: mgr.evaluate_after_turn(
                 final_response or "", **({"baseline": goal_pin[0]} if goal_pin else {}), user_initiated=True, background_processes=_bg_procs,
@@ -447,8 +457,9 @@ class GatewayGoalsMixin:
         _sid = getattr(session_entry, "session_id", "?")
         if decision.get("held"):
             logger.info(
-                "goal continuation held for %s%s: turn effect %s, user_spoke=%s (next nudge: idle check-in)",
+                "goal continuation held for %s%s: turn effect %s, user_spoke=%s (next nudge: %s)",
                 _sid, " (self_chain)" if decision["held"] == "self_chain" else "", _effect, _user_spoke,
+                "idle check-in" if decision.get("checkin_left", True) else "a real event or a message",
             )
         elif decision.get("should_continue"):
             logger.info(
@@ -457,6 +468,11 @@ class GatewayGoalsMixin:
                 f" ({decision['hold_overridden']})" if decision.get("hold_overridden") else "",
             )
         msg = decision.get("message") or ""
+        # The plain "↻ Continuing toward goal (n/m)" line is loop bookkeeping (the log line above keeps
+        # it); goals.announce_continuations: true posts it again. Pauses, parks, completions still post.
+        from gateway.goal_status_delivery import is_routine_continuation_notice
+        if msg and is_routine_continuation_notice(decision) and not self._goals_config().get("announce_continuations"):
+            msg = ""
         # Deferred until the visible final response is delivered, else "✓ Goal achieved" precedes it.
         if msg and source is not None:
             await self._defer_goal_status_notice_after_delivery(source, msg)

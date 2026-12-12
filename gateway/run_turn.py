@@ -2245,6 +2245,7 @@ class GatewayTurnMixin:
             event._goal_turn_effect = turn_effect_for_result(agent_result, agent_messages)
         # A turn drained in-band after this event was not the goal loop's own (t_1e82dd00).
         event._goal_chain_not_self = bool(agent_result.get("goal_chain_not_self"))
+        event._goal_chain_person = bool(agent_result.get("goal_chain_person"))
         if diagnostic_wake_muted(event):
             return None
         # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).
@@ -4818,6 +4819,10 @@ class GatewayTurnMixin:
         if isinstance(merged, dict) and (not getattr(pending_event, "_goal_self_continuation", False)
                                          or getattr(pending_event, "_absorbed_person_input", False)):
             merged = {**merged, "goal_chain_not_self": True}
+        # ...and whether a person's input was among the drained turns: a wake drained behind the
+        # loop's own continuation is judged as a wake, not as the person the chain never had.
+        if isinstance(merged, dict) and (pending_event is None or queue_mgmt.is_person_item(self, pending_event)):
+            merged = {**merged, "goal_chain_person": True}
         return merged
 
     async def _run_agent_cleanup_turn_tasks(

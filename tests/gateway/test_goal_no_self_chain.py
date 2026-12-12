@@ -5,14 +5,17 @@ continuation, then 8 more were queued by the goal's own turns with no human mess
 were ``write`` turns, so the read-only hold (t_c4ac59ae) never applied.
 
 "The loop's own turn" is provenance: the mark the continuation enqueue sets on the event, never the
-text. When no idle check-in can follow, the existing held-turn rule queues the continuation anyway.
-``goals.self_chain: true`` restores the old chaining.
+text. The hold stands when no idle check-in can follow (check-ins off, or the check-in budget spent):
+a session logged 22 queued continuations ``held: goal-started turn, no
+check-in left`` after the third idle check-in, each queued by the one before. The goal then stays
+active and waits for a real event or a person. ``goals.self_chain: true`` restores the old chaining.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
 import json
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -146,15 +149,33 @@ async def test_kill_switch_self_chain_true_is_base_behaviour(hermes_home):
 @pytest.mark.parametrize("cfg, goal_kw", [
     ({"checkin_minutes": 0}, {}),                               # check-ins off
     ({"checkin_minutes": 30, "max_idle_checkins": 0}, {}),     # no check-in budget
+    ({"checkin_minutes": 30}, {"checkin_minutes": 0}),          # check-ins off on the goal
 ])
-async def test_no_check_in_can_follow_so_the_goal_turn_still_continues(hermes_home, cfg, goal_kw):
-    """Item 2: the existing rule that a held turn is never the last word; no new timer."""
-    assert await _replay(cfg, **goal_kw) == [1] * 9
+async def test_no_check_in_can_follow_the_goal_turn_is_still_held(hermes_home, cfg, goal_kw):
+    """Check-ins off: the loop's own continuation queues nothing; the goal waits, active, for a real
+    event or a person (both still continue it)."""
+    from hermes_cli.goals import GoalManager
+
+    runner, adapter, entry, src = _runner(cfg)
+    await asyncio.to_thread(_set_goal, entry.session_id, **goal_kw)
+    counts, event = [], _event(_DELEGATION)
+    for _ in range(9):   # base: [1] * 9, each goal-started turn queued the next
+        queued = await _turn(runner, adapter, entry, src, event)
+        counts.append(len(queued))
+        if not queued:
+            break
+        event = _ran(queued[0])
+    assert counts == [1, 0]
+    state = await asyncio.to_thread(lambda: GoalManager(entry.session_id).state)
+    assert state.status == "active" and state.turns_used == 2   # nothing more spends the budget
+    [goal_turn] = await _turn(runner, adapter, entry, src, _event(_DELEGATION))      # real completion
+    assert await _turn(runner, adapter, entry, src, _ran(goal_turn)) == []
+    assert len(await _turn(runner, adapter, entry, src, _event("any news?", internal=False, src=src))) == 1
 
 
 @pytest.mark.asyncio
-async def test_check_in_budget_spent_so_the_goal_turn_still_continues(hermes_home):
-    """Item 2, budget spent: the check-ins since the last real event used it up (a real event resets it)."""
+async def test_check_in_budget_spent_the_goal_turn_is_still_held(hermes_home):
+    """Budget spent: the check-ins since the last real event used it up (a real event resets it)."""
     from hermes_cli.goals import GoalManager
 
     runner, adapter, entry, src = _runner({"checkin_minutes": 30, "max_idle_checkins": 3})
@@ -167,7 +188,100 @@ async def test_check_in_budget_spent_so_the_goal_turn_still_continues(hermes_hom
         mgr._save()
 
     await asyncio.to_thread(_spend)
-    assert len(await _turn(runner, adapter, entry, src, _ran(goal_turn))) == 1
+    assert await _turn(runner, adapter, entry, src, _ran(goal_turn)) == []
+
+
+def _fire_check_in(sid, checkin_minutes=30, max_checkins=3):
+    """The idle poller's wake once the backed-off interval has passed: returns its prompt or None."""
+    from hermes_cli.goals import _CHECKIN_BACKOFF_CAP, GoalManager
+
+    mgr = GoalManager(sid)
+    s = mgr.state
+    interval = checkin_minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
+    now = max(s.last_turn_at, s.last_idle_wake_at, s.created_at, time.time()) + interval + 5
+    return mgr.idle_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins)
+
+
+def _check_in_event(runner, src, prompt, sid, max_checkins=3):
+    """The event ``_goal_idle_wake_tick`` builds for a check-in, as the turn that ran it leaves it."""
+    from gateway.run_goals import _goal_idle_wake_sub
+    from hermes_cli.goals import GoalManager
+
+    sub = _goal_idle_wake_sub(prompt, GoalManager(sid), max_checkins)
+    event = runner._synthetic_prompt_event(src, prompt, internal=True, wake_kind="goal", wake_sub=sub)
+    event._goal_idle_wake = True
+    return _ran(event)
+
+
+@pytest.mark.asyncio
+async def test_three_of_three_check_ins_spent_no_runaway(hermes_home):
+    """After the third idle check-in (3/3) its continuation
+    queued the next and so on, 22 times ("held: goal-started turn, no check-in left"). Each check-in
+    gets one continuation; that continuation holds, the 3/3 one too, and nothing more is queued or
+    posted until a real event or a person; both re-arm the loop."""
+    from unittest.mock import AsyncMock
+
+    from hermes_cli.goals import GoalManager
+
+    runner, adapter, entry, src = _runner({"checkin_minutes": 30, "max_idle_checkins": 3})
+    notices = runner._defer_goal_status_notice_after_delivery = AsyncMock()
+    sid = entry.session_id
+    await asyncio.to_thread(_set_goal, sid)
+    [goal_turn] = await _turn(runner, adapter, entry, src, _event(_DELEGATION))
+    assert await _turn(runner, adapter, entry, src, _ran(goal_turn)) == []
+    for n in (1, 2, 3):
+        prompt = await asyncio.to_thread(_fire_check_in, sid)
+        assert prompt, f"check-in {n} did not fire"
+        [goal_turn] = await _turn(runner, adapter, entry, src, _check_in_event(runner, src, prompt, sid))
+        assert await _turn(runner, adapter, entry, src, _ran(goal_turn)) == [], f"check-in {n}/3 chained"
+    # The runaway's next step was 22 more goal-started turns, each queued by the one before. Nothing is
+    # queued now, no check-in can fire, and the budget stays where the 3/3 turn left it.
+    state = await asyncio.to_thread(lambda: GoalManager(sid).state)
+    assert state.idle_wakes == 3 and state.status == "active" and state.turns_used == 8
+    assert await asyncio.to_thread(_fire_check_in, sid) is None
+    assert notices.await_count == 0
+    # A real completion re-arms the check-ins and continues once; its continuation holds again.
+    [goal_turn] = await _turn(runner, adapter, entry, src, _event(_DELEGATION))
+    state = await asyncio.to_thread(lambda: GoalManager(sid).state)
+    assert state.idle_wakes == 0 and state.turns_used == 9
+    assert await _turn(runner, adapter, entry, src, _ran(goal_turn)) == []
+    # A person always continues.
+    assert len(await _turn(runner, adapter, entry, src, _event("status?", internal=False, src=src))) == 1
+    assert notices.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("person, effect, expected", [
+    (True, "none", 1),     # a person drained behind the loop's turn: a person spoke
+    (False, "write", 1),   # an internal notification that did something: a real event with an effect
+    (False, "none", 0),    # an internal notification answered without tools: held for the check-in
+])
+async def test_mixed_turn_notification_vs_person_with_check_ins_spent(hermes_home, person, effect, expected):
+    """A goal-started turn with a turn drained in-band behind it is judged by the drained turn, also once
+    the check-in budget is spent: the drained turn is a real event, so it re-arms the check-ins; only a
+    person or an effect continues, and that continuation then holds."""
+    from hermes_cli.goals import GoalManager
+
+    runner, adapter, entry, src = _runner({"checkin_minutes": 30, "max_idle_checkins": 3})
+    await asyncio.to_thread(_set_goal, entry.session_id)
+    [goal_turn] = await _turn(runner, adapter, entry, src, _event(_DELEGATION))
+    goal_turn = _ran(goal_turn)
+    goal_turn._goal_chain_not_self, goal_turn._goal_chain_person = True, person
+    if effect == "none":
+        goal_turn._goal_turn_api_calls, goal_turn._goal_turn_effect = 1, "none"
+    assert len(await _turn(runner, adapter, entry, src, copy.copy(goal_turn))) == expected
+
+    def _spend():
+        mgr = GoalManager(entry.session_id)
+        mgr.state.idle_wakes = 3
+        mgr._save()
+
+    await asyncio.to_thread(_spend)
+    queued = await _turn(runner, adapter, entry, src, copy.copy(goal_turn))
+    assert len(queued) == expected
+    assert (await asyncio.to_thread(lambda: GoalManager(entry.session_id).state)).idle_wakes == 0
+    for continuation in queued:
+        assert await _turn(runner, adapter, entry, src, _ran(continuation)) == []
 
 
 @pytest.mark.asyncio
@@ -200,6 +314,73 @@ async def test_a_real_turn_drained_in_band_after_a_goal_turn_continues(hermes_ho
     goal_turn = _ran(goal_turn)
     goal_turn._goal_chain_not_self = True
     assert len(await _turn(runner, adapter, entry, src, goal_turn)) == 1
+
+
+def _no_effect(event, *, person):
+    """``event`` as a goal turn leaves it after a drained follow-up answered without tools."""
+    event._goal_turn_api_calls, event._goal_turn_effect = 1, "none"
+    event._goal_chain_not_self, event._goal_chain_person = True, person
+    return event
+
+
+@pytest.mark.asyncio
+async def test_a_person_steer_drained_after_a_goal_turn_continues_as_the_person(hermes_home, caplog):
+    """A user steer landed as a leftover
+    follow-up of the loop's own continuation; the chain (effect none) is judged as a person spoke."""
+    runner, adapter, entry, src = _runner()
+    await asyncio.to_thread(_set_goal, entry.session_id)
+    [goal_turn] = await _turn(runner, adapter, entry, src, _event(_DELEGATION))
+    caplog.set_level("INFO", logger="gateway.run")
+    assert len(await _turn(runner, adapter, entry, src, _no_effect(goal_turn, person=True))) == 1
+    assert "turn effect none, user_spoke=True, goal_turn=False" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_wake_drained_after_a_goal_turn_without_effect_is_held(hermes_home):
+    """The loop's own continuation plus a drained
+    delegation wake answered without tools queued the next continuation. A wake alone with no effect
+    is held for the idle check-in; draining it in-band behind the loop's turn must not change that."""
+    runner, adapter, entry, src = _runner()
+    await asyncio.to_thread(_set_goal, entry.session_id)
+    [goal_turn] = await _turn(runner, adapter, entry, src, _event(_DELEGATION))
+    assert await _turn(runner, adapter, entry, src, _no_effect(goal_turn, person=False)) == []
+
+
+@pytest.mark.asyncio
+async def test_a_check_in_turn_with_a_drained_wake_still_continues(hermes_home):
+    """Idle liveness: a check-in the loop did not mark as its own continuation keeps continuing."""
+    from hermes_cli.goals import GoalManager
+
+    runner, adapter, entry, src = _runner()
+    await asyncio.to_thread(_set_goal, entry.session_id)
+    text = await asyncio.to_thread(lambda: GoalManager(entry.session_id).next_continuation_prompt())
+    check_in = _no_effect(MessageEvent(text=text, message_type=MessageType.TEXT, source=src, internal=True), person=False)
+    assert len(await _turn(runner, adapter, entry, src, check_in)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending, expected", [
+    ("person", True), ("eventless", True), ("wake", None), ("self", None), ("self_absorbed", True)])
+async def test_in_band_drain_marks_a_person_in_the_chain(pending, expected):
+    from tests.gateway.test_queued_final_ledger import _chain_runner_and_ctx
+    from gateway.queue_mgmt import mark_inflight
+
+    GatewayRunner, runner, turn_ctx, pending_event = _chain_runner_and_ctx({"final_response": "ok", "messages": []})
+    if pending.startswith("self"):
+        pending_event._goal_self_continuation = True
+        pending_event.internal = True
+        pending_event._absorbed_person_input = pending == "self_absorbed"
+    elif pending == "wake":
+        pending_event.internal = True
+    turn_ctx.channel_prompt = None
+    if pending == "eventless":
+        pending_event = None
+    else:
+        mark_inflight(runner, turn_ctx.session_key, pending_event)
+    merged = await GatewayRunner._run_agent_queued_followup(
+        runner, turn_ctx, adapter=None, pending="next", pending_event=pending_event,
+        response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
+    assert merged.get("goal_chain_person") is expected
 
 
 @pytest.mark.asyncio
