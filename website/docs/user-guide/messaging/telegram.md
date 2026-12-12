@@ -85,34 +85,45 @@ Notes:
 
 ### Cold-boot pending queue (Optional)
 
-By default the adapter drops server-side pending updates on a cold boot
-(`drop_pending_updates=True` on the first `start_polling`). That fits
-always-on servers: a restart means "clean up," and the queue is treated as
-stale. It does not fit hosts that turn off (a desktop shut down overnight):
-messages sent while the gateway is offline sit in Telegram's Bot API queue,
-and the next boot discards them before Hermes ever sees them — silently, no
-log, no retry.
+Messages sent while the gateway is offline sit in Telegram's Bot API queue.
+By default the adapter keeps them: on a cold boot it receives that backlog in
+order, so text and voice notes sent during a restart or an overnight
+shutdown are answered.
 
-Set `drop_pending_on_cold_boot: false` to receive that backlog in order on
-startup instead:
+Commands in the backlog are not run. A `/restart` or `/stop` typed while the
+gateway was down is skipped on the next boot (the log line says why).
+Telegram dates messages to the whole second, so a command dated in the same
+second the new polling session started cannot be told apart from a live one.
+It is also skipped, and an allowlisted sender gets a reply asking them to send
+it again.
+
+To drop the queue on a cold boot instead (the old default):
 
 ```yaml
 platforms:
   telegram:
     extra:
-      drop_pending_on_cold_boot: false
+      drop_pending_on_cold_boot: true
 ```
+
+Settings under `platforms.telegram.extra`:
+
+| Key | Default | Effect |
+|---|---|---|
+| `drop_pending_on_cold_boot` | `false` | `true` discards the queue on a cold boot. |
+| `pending_command_max_age_seconds` | `0` | A backlog command younger than this runs; `0` skips every backlog command. |
+| `pending_message_max_age_seconds` | `43200` (12 h) | A backlog message older than this is skipped; `0` means no limit. |
 
 Notes:
 
-- Default is `true`: existing behavior is unchanged unless you opt in.
+- "Command" means what the gateway routes as one: a leading `/name`. Text
+  such as `/ is the root directory` is an ordinary message.
 - Watcher reconnects (brief network outages with the process still alive)
   always preserve the queue regardless of this setting.
-- Conflict recovery still drops pending updates to terminate the competing
-  `getUpdates` session — that path is unrelated to this knob.
-- After a crash, a preserved queue can redeliver an update the crashed
-  instance partially processed. Telegram's offset usually prevents this,
-  but time-sensitive commands sent during a long outage will run on boot.
+- Conflict recovery (a 409 from a competing `getUpdates` session) also
+  preserves the queue and retries at most 5 times. Updates already received
+  before the conflict are handled as live traffic.
+- A redelivered update that was already handled is not delivered twice.
 
 ### Repeated inbound updates
 
