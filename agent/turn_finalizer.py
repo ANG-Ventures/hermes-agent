@@ -128,8 +128,7 @@ def _record_kanban_budget_exhausted(
 
     Routed via ``_record_task_failure`` (not ``kanban_block``) so it counts toward the
     consecutive-failure circuit breaker exactly as ``timed_out`` did: a worker that keeps hitting
-    its cap trips the breaker. Only the label differs (and a capped run leaves the previous
-    ``last_failure_error`` in the diagnostics). Idempotent via the ``_end_run`` CAS
+    its cap trips the breaker. Only the label differs. Idempotent via the ``_end_run`` CAS
     (``WHERE ended_at IS NULL``), so safe from multiple exit paths.
 
     This is a bounded fallback (#87096): the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``)

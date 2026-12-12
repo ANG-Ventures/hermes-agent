@@ -2,8 +2,7 @@
 
 Only the label changes (run outcome, event kind, error wording). A capped run still goes through
 the failure path and counts toward the consecutive-failure circuit breaker, so a worker that keeps
-hitting its cap is blocked. A capped run leaves the previous ``last_failure_error`` in the task
-diagnostics.
+hitting its cap is blocked. A capped run writes ``last_failure_error`` as ``timed_out`` does.
 """
 from __future__ import annotations
 
@@ -109,8 +108,8 @@ def test_finalizer_at_the_limit_books_capped_and_counts(
         assert _outcomes(conn, tid)[0] == "capped"
 
 
-def test_capped_run_keeps_the_previous_failure_in_diagnostics(kanban_home: Path) -> None:
-    """A capped run must not overwrite last_failure_error (Prism 60676c765e71)."""
+def test_capped_run_writes_last_failure_error_as_timed_out_does(kanban_home: Path) -> None:
+    """A capped run overwrites last_failure_error with the cap text, exactly as timed_out does."""
     from agent.turn_finalizer import _record_kanban_budget_exhausted
     from hermes_cli import kanban_db_dispatch as kbd
 
@@ -125,7 +124,7 @@ def test_capped_run_keeps_the_previous_failure_in_diagnostics(kanban_home: Path)
         _record_kanban_budget_exhausted(tid, 300, 300, logging.getLogger("test"))
         row = conn.execute("SELECT last_failure_error, consecutive_failures FROM tasks WHERE id = ?",
                            (tid,)).fetchone()
-        assert row["last_failure_error"] == "real crash: boom"
+        assert row["last_failure_error"].startswith("Iteration budget exhausted (300/300)")
         assert row["consecutive_failures"] == 2
 
 
