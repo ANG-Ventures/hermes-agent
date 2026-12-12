@@ -12,7 +12,9 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
   MATRIX_SESSION_SCOPE auto|room|thread; MATRIX_MAX_MESSAGE_LENGTH (default 16000),
   MATRIX_MAX_MEDIA_BYTES, MATRIX_ROOM_IDENTITY_TTL_SECONDS; MATRIX_APPROVAL_REQUIRE_SENDER (default
-  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300).
+  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300); MATRIX_OFFLINE_CATCHUP_SECONDS (default 86400:
+  messages sent while the gateway was down are delivered on restart from a persisted /sync cursor
+  no older than this; 0 = off, the old drop-everything-before-startup behaviour).
 
 Note: any room with <=2 joined members is auto-classified as a DM (see
 ``_resolve_room_identity``), regardless of ``m.direct`` account data or an explicit room name —
@@ -28,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import array
 import inspect
+import json
 from contextlib import suppress
 import logging
 import mimetypes
@@ -405,6 +408,11 @@ def _resolve_max_message_length(config) -> int:
 from hermes_constants import get_hermes_dir as _get_hermes_dir
 
 _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds before startup
+# Persisted /sync cursor: a restart resumes from it, so messages sent while the gateway was down
+# are delivered once instead of dropped by the startup grace filter. A cursor older than
+# MATRIX_OFFLINE_CATCHUP_SECONDS (default 24h; 0 disables persistence) is not used.
+_SYNC_CURSOR_FILE = "sync_cursor.json"
+_DEFAULT_OFFLINE_CATCHUP_SECONDS = 86400
 
 _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
 
@@ -869,6 +877,9 @@ class MatrixAdapter(BasePlatformAdapter):
         self._invite_join_tasks: Dict[str, asyncio.Task] = {}
         self._closing = False
         self._startup_ts: float = 0.0
+        self._catchup_since_ts: float = 0.0  # >0 when connect() resumed from a persisted cursor
+        self._offline_catchup_seconds = _env_number(
+            "MATRIX_OFFLINE_CATCHUP_SECONDS", _DEFAULT_OFFLINE_CATCHUP_SECONDS, float)
         self._reset_clock_skew_detector()
         self._last_sync_ts: float = 0.0
         self._dm_rooms: Dict[str, bool] = {}
@@ -1319,10 +1330,60 @@ class MatrixAdapter(BasePlatformAdapter):
                             "Matrix: cross-signing bootstrap failed (non-fatal — Element will show "
                             "'not verified by its owner'): %s", exc)
 
-    async def _connect_initial_sync(self, client: Any) -> None:
-        """Full initial sync: seed joined rooms, DM cache, and dispatch queued to-device events."""
+    def _sync_cursor_path(self) -> Path:
+        return (self._store_dir or self._resolve_store_dir()) / _SYNC_CURSOR_FILE
+
+    def _load_sync_cursor(self) -> tuple[Optional[str], float]:
+        """(next_batch, saved_at) persisted by this account within the catch-up window, else (None, 0)."""
+        if getattr(self, "_offline_catchup_seconds", 0) <= 0:
+            return None, 0.0
         try:
-            sync_data = await client.sync(timeout=10000, full_state=True)
+            data = json.loads(self._sync_cursor_path().read_text(encoding="utf-8"))
+            token, saved_at = data.get("next_batch"), float(data.get("saved_at") or 0)
+        except FileNotFoundError:
+            return None, 0.0
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            logger.warning("Matrix: ignoring unreadable sync cursor: %s", exc)
+            return None, 0.0
+        if not token or not isinstance(token, str) or data.get("user_id") != self._user_id:
+            return None, 0.0
+        age = time.time() - saved_at
+        if not 0 <= age <= self._offline_catchup_seconds:
+            logger.info("Matrix: sync cursor is %.0fs old (window %.0fs); starting fresh", age,
+                        self._offline_catchup_seconds)
+            return None, 0.0
+        return token, saved_at
+
+    def _save_sync_cursor(self, token: Optional[str]) -> None:
+        """Atomically persist the cursor (0600) AFTER its events were dispatched: a crash replays, never skips."""
+        if not token or getattr(self, "_offline_catchup_seconds", 0) <= 0 or not self._user_id:
+            return
+        path = self._sync_cursor_path()
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"user_id": self._user_id, "next_batch": token, "saved_at": self._last_sync_ts or time.time()}, fh)
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.warning("Matrix: could not persist sync cursor: %s", exc)
+            with suppress(OSError):
+                tmp.unlink()
+
+    async def _connect_initial_sync(self, client: Any, since: Optional[str] = None) -> None:
+        """Full initial sync: seed joined rooms, DM cache, and dispatch queued to-device events.
+        With *since* (a persisted cursor) it also delivers what arrived while we were down; a
+        cursor the homeserver rejects falls back to a fresh sync with the startup grace filter."""
+        try:
+            try:
+                sync_data = await client.sync(since=since, timeout=10000, full_state=True)
+            except Exception as exc:
+                if not since:
+                    raise
+                logger.warning("Matrix: homeserver rejected the saved sync cursor (%s); fresh sync", exc)
+                self._catchup_since_ts = 0.0
+                sync_data = await client.sync(timeout=10000, full_state=True)
             if isinstance(sync_data, dict):
                 self._joined_rooms.clear()
                 await self._absorb_sync(client, sync_data, initial=True)
@@ -1367,7 +1428,9 @@ class MatrixAdapter(BasePlatformAdapter):
         self._startup_ts = time.time()
         self._reset_clock_skew_detector()  # a reconnect after an NTP fix starts clean
         self._closing = False
-        await self._connect_initial_sync(client)
+        cursor, saved_at = self._load_sync_cursor()
+        self._catchup_since_ts = saved_at if cursor else 0.0
+        await self._connect_initial_sync(client, since=cursor)
         if self._encryption and getattr(client, "crypto", None):
             try:
                 await client.crypto.share_keys()
@@ -1905,6 +1968,7 @@ class MatrixAdapter(BasePlatformAdapter):
             await self._dispatch_sync(sync_data)
         except Exception as exc:
             logger.warning("Matrix: %s: %s", "initial sync event dispatch error" if initial else "sync event dispatch error", exc)
+        self._save_sync_cursor(nb)
         self._schedule_pending_invite_joins(sync_data)
         return nb
 
@@ -2019,9 +2083,12 @@ class MatrixAdapter(BasePlatformAdapter):
         event_id = str(getattr(event, "event_id", ""))
         if self._is_duplicate_event(event_id):
             return
-        # Startup grace: ignore old messages replayed by the initial sync.
+        # Startup grace: ignore old messages replayed by the initial sync. After a restart from a
+        # persisted cursor the floor is the cursor's save time, so offline messages pass while a
+        # room joined meanwhile still drops its older history.
         event_ts = _matrix_event_timestamp_seconds(event)
-        if event_ts and event_ts < self._startup_ts - _STARTUP_GRACE_SECONDS:
+        floor_ts = getattr(self, "_catchup_since_ts", 0.0) or self._startup_ts
+        if event_ts and event_ts < floor_ts - _STARTUP_GRACE_SECONDS:
             self._note_late_grace_drop(event_ts)
             return
         content = getattr(event, "content", None)
