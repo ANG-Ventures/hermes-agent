@@ -100,8 +100,8 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOCD_URL", _closed_port())
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
-    pages = []
-    monkeypatch.setattr(faults, "_page", lambda text: pages.append(text) or True)
+    pages, sevs = [], []
+    monkeypatch.setattr(faults, "_page", lambda text, sev="warn": pages.append(text) or sevs.append(sev) or True)
     # Provision the root now, as the operator does before any runtime: conftest's lazy provisioning otherwise writes
     # the root generation file mid-tick, after a publish-pass latch fingerprinted it absent, so the start path reads
     # "config changed", clears the latch and pages a second time (t_e7bb19cf).
@@ -118,7 +118,7 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.setattr(kb, "sweep_terminal_workspace_orphans", lambda conn, **kw: {})
     kb.init_db()
     ns = type("Fleet", (), {})()
-    ns.root, ns.pages = root, pages
+    ns.root, ns.pages, ns.sevs = root, pages, sevs
 
     def registry(mode):
         (root / "fleet" / "admission-priority.json").write_text(
@@ -568,7 +568,7 @@ def test_credential_check_pages_once_per_bad_file_with_the_mint_command(fleet, m
     fleet.token()
     assert faults.check_credentials() == {}
     pages = _cred_pages(fleet)
-    assert len(pages) == 2 and "is back" in pages[1]
+    assert len(pages) == 2 and "credentials back (1)" in pages[1]
 
 
 def test_credential_check_is_off_while_the_door_is_spawn_only(fleet):
@@ -622,7 +622,7 @@ def test_credential_check_reports_an_absent_pair_token_for_a_configured_host(fle
     assert faults.check_credentials() == {str(p): "empty"}
     p.unlink()                                        # ... then deleted
     assert faults.check_credentials() == {str(p): "missing"}
-    assert len(_cred_pages(fleet)) == 1 and not any("is back" in x for x in _cred_pages(fleet))
+    assert len(_cred_pages(fleet)) == 1 and not any("credentials back" in x for x in _cred_pages(fleet))
 
 
 def test_credential_check_retries_a_page_the_notifier_failed_to_send(fleet, monkeypatch):
@@ -634,7 +634,7 @@ def test_credential_check_retries_a_page_the_notifier_failed_to_send(fleet, monk
     p = fleet.root / alloc_client.TOKENS_REL / "kanban"
     p.unlink()
     sent, fail = [], [True]
-    monkeypatch.setattr(faults, "_page", lambda text: (not fail[0]) and (sent.append(text) or True))
+    monkeypatch.setattr(faults, "_page", lambda text, sev="warn": (not fail[0]) and (sent.append(text) or True))
     faults.check_credentials()
     assert sent == []
     fail[0] = False
@@ -648,7 +648,98 @@ def test_credential_check_retries_a_page_the_notifier_failed_to_send(fleet, monk
     fail[0] = False
     faults.check_credentials()
     faults.check_credentials()
-    assert len(sent) == 2 and "is back" in sent[1]
+    assert len(sent) == 2 and "credentials back (1): kanban" in sent[1]
+
+
+#: the eight hosts of the 2026-12-11 21:14 page and its eight 22:05 "is back" pages (t_5dd25015)
+EIGHT = ("edgexpert-25cb", "edgexpert-3b7c", "spark-19d2", "spark-2249", "spark-35f4", "spark-7756", "spark-e047",
+         "spark-f514")
+
+
+def _eight(fleet, text):
+    d = fleet.root / alloc_client.TOKENS_REL
+    for host in EIGHT:
+        (d / f"kanban@{host}").write_text(text, encoding="utf-8")
+    return [d / f"kanban@{host}" for host in EIGHT]
+
+
+def _paged(fleet):
+    state = fleet.root / faults.STATE_REL
+    return json.loads(state.read_text(encoding="utf-8")).get("credentials_paged", {}) if state.exists() else {}
+
+
+def _armed(fleet):
+    fleet.registry("fcfs")
+    fleet.table()
+    fleet.token()
+
+
+def test_eight_pair_tokens_going_bad_in_one_tick_send_one_warn_page(fleet):
+    """t_5dd25015: eight pair files bad in one tick are ONE warn page naming all eight, the pair mint form once.
+    RED on main: eight pages."""
+    _armed(fleet)
+    paths = _eight(fleet, "\n")
+    assert len(faults.check_credentials()) == 8
+    assert len(fleet.pages) == 1 and fleet.sevs == ["warn"], fleet.pages
+    page = fleet.pages[0]
+    assert "credentials bad (8)" in page
+    assert all(f"credential empty: {p}" in page for p in paths), page
+    assert page.count("--mint-demand kanban") == 1 and "--mint-demand kanban <host>" in page, page
+    faults.check_credentials()
+    assert len(fleet.pages) == 1
+
+
+def test_eight_pair_tokens_recovering_in_one_tick_send_one_info_record(fleet):
+    """t_5dd25015 (the 22:05 screenshot): eight recoveries in one tick are ONE info record to #logs naming all
+    eight, and the paged state is cleared. RED on main: eight warn pages."""
+    _armed(fleet)
+    _eight(fleet, "\n")
+    faults.check_credentials()
+    fleet.pages.clear(), fleet.sevs.clear()
+    _eight(fleet, "pair-token\n")
+    assert faults.check_credentials() == {}
+    assert len(fleet.pages) == 1 and fleet.sevs == ["info"], fleet.pages
+    assert fleet.pages[0] == "kanban door credentials back (8): " + ", ".join(EIGHT)
+    assert _paged(fleet) == {}
+    faults.check_credentials()
+    assert len(fleet.pages) == 1
+
+
+def test_a_failed_batched_send_records_nothing_and_retries_in_one_message(fleet, monkeypatch):
+    """t_5dd25015 + Prism a492fc587bb2: a failed batched send records no path (fault) and clears no path
+    (recovery); the next tick retries the whole batch in one message."""
+    _armed(fleet)
+    sent, fail = [], [True]
+    monkeypatch.setattr(faults, "_page", lambda text, sev="warn": (not fail[0]) and (sent.append((text, sev)) or True))
+    _eight(fleet, "\n")
+    faults.check_credentials()
+    assert sent == []
+    assert _paged(fleet) == {}
+    fail[0] = False
+    faults.check_credentials()
+    assert len(sent) == 1 and sent[0][1] == "warn" and "credentials bad (8)" in sent[0][0]
+    _eight(fleet, "pair-token\n")
+    fail[0] = True
+    faults.check_credentials()
+    assert len(sent) == 1
+    assert len(_paged(fleet)) == 8
+    fail[0] = False
+    faults.check_credentials()
+    assert len(sent) == 2 and sent[1] == ("kanban door credentials back (8): " + ", ".join(EIGHT), "info")
+    assert _paged(fleet) == {}
+
+
+def test_a_single_bad_pair_file_pages_as_a_one_item_batch(fleet):
+    """t_5dd25015: one bad file is a one-item batch: one warn page, its line, its concrete mint command."""
+    _armed(fleet)
+    p = fleet.root / alloc_client.TOKENS_REL / "kanban@spark-e047"
+    p.write_text("\n", encoding="utf-8")
+    faults.check_credentials()
+    assert fleet.sevs == ["warn"] and len(fleet.pages) == 1
+    page = fleet.pages[0]
+    assert page.startswith("kanban door credentials bad (1):\n")
+    assert f"credential empty: {p}" in page and "--mint-demand kanban spark-e047 " in page
+    assert "holds only that host" in page
 
 
 def test_credential_check_uses_the_alloc_client_token_shape():
