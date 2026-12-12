@@ -1,0 +1,81 @@
+"""A foreground terminal call longer than the tool executor's deadline is promoted, not killed.
+
+Follow-up to hermes-agent#939: the terminal tool accepts foreground timeouts up to 600 s, but the
+executor abandons any call at its per-call deadline (420 s by default). A foreground command that ran
+past it came back as "Error executing tool 'terminal': timed out after 420.0s", with its output lost and
+the worker interrupted. The foreground cap is now clamped to just under that deadline, so the over-cap
+call takes the existing promotion to a tracked background process.
+"""
+import json
+import threading
+from unittest.mock import patch
+
+import pytest
+
+import agent.tool_executor as tool_executor
+from agent.tool_executor import _ManagedToolResult, _ToolTimeoutResult, _run_sequential_tool_execution_middleware
+
+
+class _FakeAgent:
+    def __init__(self):
+        self._tool_worker_threads = set()
+        self._tool_worker_threads_lock = threading.Lock()
+        self._interrupt_requested = False
+
+    def _touch_activity(self, msg):
+        pass
+
+    def interrupt(self, reason=None):
+        self._interrupt_requested = True
+
+
+@pytest.fixture(autouse=True)
+def _no_post_hooks(monkeypatch):
+    monkeypatch.setattr(tool_executor, "_emit_terminal_post_tool_call", lambda agent, **kw: None)
+
+
+def _env_config(cwd, timeout=180):
+    return {"env_type": "local", "timeout": timeout, "cwd": cwd, "host_cwd": None, "modal_mode": "auto",
+            "docker_image": "", "singularity_image": "", "modal_image": "", "daytona_image": ""}
+
+
+def test_foreground_timeout_above_executor_deadline_is_promoted_not_killed(monkeypatch, tmp_path):
+    from tools.process_registry import process_registry
+    from tools.terminal_tool import terminal_tool
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "8")
+    marker = tmp_path / "ran"
+
+    def _terminal_through_middleware(agent_arg, **kwargs):
+        result = terminal_tool(command=f"sleep 12; echo done > {marker}", timeout=30)
+        return _ManagedToolResult(result=result, args={}, middleware_trace=[], blocked=False, dispatched=True)
+
+    monkeypatch.setattr(tool_executor, "_run_agent_tool_execution_middleware", _terminal_through_middleware)
+    with patch("tools.terminal_tool._get_env_config", return_value=_env_config(str(tmp_path))), \
+         patch("tools.terminal_tool._start_cleanup_thread"), \
+         patch("tools.terminal_tool._check_all_guards", return_value={"approved": True}):
+        managed = _run_sequential_tool_execution_middleware(
+            _FakeAgent(), function_name="terminal", function_args={"command": "sleep 12"},
+            effective_task_id="t", tool_call_id="call_fg", execute=lambda a: "unused",
+        )
+    assert not isinstance(managed.result, _ToolTimeoutResult), managed.result
+    result = json.loads(managed.result)
+    try:
+        assert result.get("error") is None, result
+        assert result["session_id"].startswith("proc_")
+        assert "30s exceeds the 3s cap" in result["promoted_from_foreground"]
+    finally:
+        process_registry.kill_process(result["session_id"])
+
+
+def test_default_timeout_above_executor_deadline_is_clamped(monkeypatch, tmp_path):
+    """No ``timeout`` argument and a configured terminal.timeout above the deadline: clamp, like the
+    messaging-gateway cap, so the command's own timeout fires before the executor abandons it."""
+    from tools.terminal_tool import _plan_execution
+
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "8")
+    with patch("tools.terminal_tool._get_env_config", return_value=_env_config(str(tmp_path), timeout=900)):
+        plan = _plan_execution("make build", task_id=None, timeout=None, background=False, _host_local=False)
+    assert plan.effective_timeout == 3
+    assert plan.promoted_from_foreground_timeout is None

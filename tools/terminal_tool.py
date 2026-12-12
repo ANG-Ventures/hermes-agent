@@ -138,6 +138,14 @@ def _effective_foreground_max_timeout() -> "tuple[int, bool]":
     is handled differently here.
     """
     cap = _foreground_max_timeout()
+    # A foreground call that outlives the tool executor's per-call deadline (420 s by default) is
+    # abandoned by the executor: the model gets "Error executing tool 'terminal': timed out" and the
+    # output is lost. Clamp just under it so an over-deadline timeout takes the promotion path (#939).
+    from tools.process_registry import _EXECUTOR_DEADLINE_MARGIN_S, _executor_deadline
+
+    deadline = _executor_deadline()
+    if deadline is not None:
+        cap = min(cap, max(1, int(deadline) - _EXECUTOR_DEADLINE_MARGIN_S))
     if _is_messaging_gateway_turn():
         gw = _gateway_foreground_max_timeout()
         if 0 < gw < cap:
@@ -1552,9 +1560,9 @@ def _plan_execution(
                 ))
             promoted = timeout
     effective_timeout = timeout or config["timeout"]
-    if not background and promoted is None and gw_capped and effective_timeout > fg_max:
+    if not background and promoted is None and fg_max < _foreground_max_timeout() and effective_timeout > fg_max:
         # A long configured default (terminal.timeout) must not smuggle an over-cap wait into a
-        # messaging turn when the model omits timeout.
+        # messaging turn, or past the executor deadline, when the model omits timeout.
         effective_timeout = fg_max
 
     return _ExecPlan(
