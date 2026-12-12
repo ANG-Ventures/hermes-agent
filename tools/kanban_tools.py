@@ -253,8 +253,9 @@ def _loud_refusal(tool_name: str, args: dict, error: str) -> str:
         run_id, session_ref = safe_comment_provenance(str(tid))
         with _board(args.get("board") if isinstance(args.get("board"), str) else None,
                     verb=tool_name.removeprefix("kanban_"), card_ids=(tid,)) as (kb, conn):
-            kb.add_comment(conn, str(tid), author=_persisted_identity(), body=body,
-                           run_id=run_id, session_ref=session_ref)
+            store = kb.SqliteRecordStore(conn)
+            store.add_comment(str(tid), author=_persisted_identity(), body=body,
+                              run_id=run_id, session_ref=session_ref)
     except Exception:
         logger.warning("%s refusal could not be recorded on %s", tool_name, tid, exc_info=True)
     return error
@@ -413,7 +414,8 @@ def _board(board: Optional[str], *, verb: str, card_ids: Iterable[Optional[str]]
 
 
 def _existing_task(kb, conn, tid: str):
-    task = kb.get_task(conn, tid)
+    store = kb.SqliteRecordStore(conn)
+    task = store.get_task(tid)
     _check(task is not None, f"task {tid} not found")
     return task
 
@@ -425,8 +427,9 @@ def _ok(**fields: Any) -> str:
 def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
     """Success payload reporting where the task actually landed (routing may
     not leave it in the requested status)."""
-    run = kb.latest_run(conn, tid)
-    landed = kb.get_task(conn, tid)
+    store = kb.SqliteRecordStore(conn)
+    run = store.latest_run(tid)
+    landed = store.get_task(tid)
     return _ok(task_id=tid, run_id=run.id if run else None,
                status=landed.status if landed else default_status, **extra)
 
@@ -533,8 +536,9 @@ def _fields(obj: Any, names: tuple[str, ...]) -> dict[str, Any]:
 
 
 def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
-    parents = kb.parent_ids(conn, task.id)
-    children = kb.child_ids(conn, task.id)
+    store = kb.SqliteRecordStore(conn)
+    parents = store.parent_ids(task.id)
+    children = store.child_ids(task.id)
     return {
         **_fields(task, _TASK_SUMMARY_FIELDS), "parents": parents, "children": children,
         "parent_count": len(parents), "child_count": len(children)}
@@ -752,7 +756,8 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     seen = _comment_watermark.get(tid)
     try:
         with _board(None, verb="worker", card_ids=(tid,), quiet_close=True) as (kb, conn):
-            rows = kb.list_comments_after(conn, tid, after_id=seen or 0)
+            store = kb.SqliteRecordStore(conn)
+            rows = store.list_comments_after(tid, after_id=seen or 0)
     except Exception:
         logger.debug("comment-inject: bridge failed", exc_info=True)
         return False
@@ -825,12 +830,13 @@ def _cap_jsonish(value: Any, limit: int) -> Any:
 def _latest_review(kb, conn, tid: str, runs: list) -> Optional[dict[str, Any]]:
     """The newest ``changes_requested`` run, in full, with its reviewer and whether a later handback
     already answered it. Rendered FIRST so it never sits behind the card's history."""
+    store = kb.SqliteRecordStore(conn)
     reviewed = [r for r in runs if r.outcome == "changes_requested"]
     if not reviewed:
         return None
     run = reviewed[-1]
     reviewer = None
-    for event in reversed(kb.list_events(conn, tid)):
+    for event in reversed(store.list_events(tid)):
         if event.kind == "changes_requested" and event.run_id == run.id:
             reviewer = (event.payload or {}).get("reviewer") if isinstance(event.payload, dict) else None
             break
@@ -885,23 +891,24 @@ def _handle_show(args: dict, **kw) -> str:
     from hermes_cli.kanban_artifact_pointer import read as _read_pointer
     tid = _require_task_id(args)
     with _board(args.get("board"), verb="show", card_ids=(tid,)) as (kb, conn):
+        store = kb.SqliteRecordStore(conn)
         task = _existing_task(kb, conn, tid)
-        runs = kb.list_runs(conn, tid)
-        comments = kb.list_comments(conn, tid)
-        events = kb.list_events(conn, tid)
+        runs = store.list_runs(tid)
+        comments = store.list_comments(tid)
+        events = store.list_events(tid)
         spans: dict = {}
         out: dict[str, Any] = {
             "latest_review": _latest_review(kb, conn, tid, runs),
             "task": {**_fields(task, _TASK_FIELDS),
                      "artifact_pointer": _read_pointer(getattr(task, "artifact_pointer", None))},
-            "parents": kb.parent_ids(conn, tid),
+            "parents": store.parent_ids(tid),
             # Non-terminal parents; on a running card this means the dependency
             # gate is not holding it and kanban_complete will refuse.
             "unsatisfied_parents": [
-                {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
-            "children": kb.child_ids(conn, tid),
-            "parent_links": [{"id": pid, "kind": kind} for pid, kind in kb.parent_links(conn, tid)],
-            "child_links": [{"id": cid, "kind": kind} for cid, kind in kb.child_links(conn, tid)],
+                {"id": pid, "status": status} for pid, status in store.unsatisfied_parents(tid)],
+            "children": store.child_ids(tid),
+            "parent_links": [{"id": pid, "kind": kind} for pid, kind in store.parent_links(tid)],
+            "child_links": [{"id": cid, "kind": kind} for cid, kind in store.child_links(tid)],
             "comments": [
                 {**_fields(c, _COMMENT_FIELDS), "body": _cap_text(c.body, _SHOW_COMMENT_CHARS),
                  "author_display": kb.format_comment_author(
@@ -946,8 +953,9 @@ def _worker_context_or_error(kb, conn, tid: str, spans: Optional[dict] = None) -
     """An unreadable kanban-archive.db is named in place of the context, never rendered as less history."""
     from hermes_cli import kanban_archive_read as kar
 
+    store = kb.SqliteRecordStore(conn)
     try:
-        return kb.build_worker_context(conn, tid, spans)
+        return store.build_worker_context(tid, spans)
     except kar.ArchiveUnreadable as exc:
         return "worker context unavailable: archived history unreadable (%s)" % exc
 
@@ -968,10 +976,11 @@ def _handle_list(args: dict, **kw) -> str:
     with _board(args.get("board"), verb="list", card_ids=()) as (kb, conn):
         # Match CLI list: dependencies cleared since the last dispatcher tick
         # should be visible to orchestrators immediately.
-        promoted = kb.recompute_ready(conn)
+        store = kb.SqliteRecordStore(conn)
+        promoted = store.recompute_ready()
         # One extra row lets the output report truncation without dumping the board.
-        rows = kb.list_tasks(
-            conn, assignee=args.get("assignee"), status=args.get("status"),
+        rows = store.list_tasks(
+            assignee=args.get("assignee"), status=args.get("status"),
             tenant=args.get("tenant"), include_archived=include_archived, limit=limit + 1)
         truncated = len(rows) > limit
         tasks = rows[:limit]
@@ -1070,15 +1079,16 @@ def _handle_complete(args: dict, **kw) -> str:
         # Goal-mode pre-completion judge gate (Issue #38367). Prevent workers from bypassing the auxiliary
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
-        task = kb.get_task(conn, tid)
+        store = kb.SqliteRecordStore(conn)
+        task = store.get_task(tid)
         # A superseded close asserts the card's premise no longer holds — there is
         # no work for the judge to grade, and gating it would put the worker
         # straight back in the "no honest verb, exit silently" trap.
         if superseded_by is None:
             _goal_gate("kanban_complete", task, tid, (summary or result or "").strip(), conn=conn)
         try:
-            ok = kb.complete_task(
-                conn, tid, result=result, summary=summary, metadata=metadata,
+            ok = store.complete_task(
+                tid, result=result, summary=summary, metadata=metadata,
                 created_cards=created_cards, expected_run_id=_worker_run_id(tid),
                 survivor_pr=survivor_pr, survivor_ref=survivor_ref,
                 superseded_by=superseded_by, draft_ok=draft_ok, draft_kind=draft_kind,
@@ -1126,12 +1136,12 @@ def _handle_complete(args: dict, **kw) -> str:
                 f"kanban_complete blocked: {empty_err}. Your task is still in-flight (no state "
                 f"change). Retry kanban_complete with a non-empty summary or result describing "
                 f"what was done.")
-        task = kb.get_task(conn, tid)
+        task = store.get_task(tid)
         if not ok:
             # complete_task reports every refusal as bare False; a reopened or
             # never-finished parent is the actionable one. Name the blockers so
             # the worker/operator completes the parents instead of re-running.
-            blockers = kb.unsatisfied_parents(conn, tid)
+            blockers = store.unsatisfied_parents(tid)
             if blockers:
                 detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
                 raise _Reject(
@@ -1139,14 +1149,14 @@ def _handle_complete(args: dict, **kw) -> str:
                     f"{detail}; complete the parents first (done or archived)")
             _check(False, (task.last_failure_error if task else None) or
                    f"could not complete {tid}: "
-                   f"{kb.explain_complete_refusal(conn, tid, expected_run_id=_worker_run_id(tid))}")
+                   f"{store.explain_complete_refusal(tid, expected_run_id=_worker_run_id(tid))}")
         from hermes_cli import kanban_handback_new_head as _nh
         # From THIS run's ended row, before the card's status: a successor can be claimed or reach
         # review right after a bounce (Prism bec5d5358114, 35bc66834b1d). t_f716021d: NOT a handback.
         receipt = _nh.bounce_receipt(conn, tid, _worker_run_id(tid))
         if receipt is not None:
             return _ok(**receipt)
-        run = kb.latest_run(conn, tid)
+        run = store.latest_run(tid)
         if getattr(task, "status", None) == "review":
             return _ok(
                 task_id=tid, run_id=run.id if run else None, status="review",
@@ -1159,7 +1169,7 @@ def _handle_complete(args: dict, **kw) -> str:
         return _ok(task_id=tid, run_id=run.id if run else None,
                    attachments=[
                        _fields(a, _ATTACHMENT_FIELDS)
-                       for a in kb.list_attachments(conn, tid)])
+                       for a in store.list_attachments(tid)])
 
 
 @_kanban_handler("kanban_block")
@@ -1171,6 +1181,7 @@ def _handle_block(args: dict, **kw) -> str:
     kind = args.get("kind")
     until_raw = args.get("until")
     with _board(args.get("board"), verb="block", card_ids=(tid,)) as (kb, conn):
+        store = kb.SqliteRecordStore(conn)
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
         from hermes_cli import kanban_human_ask
@@ -1192,19 +1203,19 @@ def _handle_block(args: dict, **kw) -> str:
         # loop instead. Restrict goal_mode tasks to the kinds that represent a genuine external blocker the
         # worker cannot resolve itself; `capability` and `transient` (or an unset kind) route back through
         # kanban_complete, which the judge now gates.
-        task = kb.get_task(conn, tid)
+        task = store.get_task(tid)
         _check(not (task and task.goal_mode and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS),
                f"goal_mode tasks can only block with kind in "
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
         try:
-            ok = kb.block_task(conn, tid, reason=reason, kind=kind,
-                               expected_run_id=_worker_run_id(tid), until=until)
+            ok = store.block_task(tid, reason=reason, kind=kind,
+                                  expected_run_id=_worker_run_id(tid), until=until)
         except kb.BlockRefused as exc:
             raise _Reject(str(exc))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
-        landed = kb.get_task(conn, tid)
+        landed = store.get_task(tid)
         extra: dict = {"block_kind": landed.block_kind}
         if landed.status == "scheduled":
             extra["until"] = landed.next_eligible_at
@@ -1239,10 +1250,11 @@ def _handle_request_review(args: dict, **kw) -> str:
                f"reviewer profile {reviewer!r} is not installed. "
                f"Installed profiles: {', '.join(list_profile_names())}")
     with _board(args.get("board"), verb="request-review", card_ids=(tid,)) as (kb, conn):
-        _goal_gate("kanban_request_review", kb.get_task(conn, tid), tid, summary, conn=conn)
+        store = kb.SqliteRecordStore(conn)
+        _goal_gate("kanban_request_review", store.get_task(tid), tid, summary, conn=conn)
         try:
-            ok, fail_reason = kb.request_review(
-                conn, tid, summary=summary, metadata=metadata, reviewer=reviewer,
+            ok, fail_reason = store.request_review(
+                tid, summary=summary, metadata=metadata, reviewer=reviewer,
                 expected_run_id=_worker_run_id(tid), with_reason=True)
         except kb.ArtifactPreservationError as artifact_err:
             # Same contract as kanban_complete (#22923): the transition rolled
@@ -1276,10 +1288,11 @@ def _handle_request_changes(args: dict, **kw) -> str:
     elif coverage is not None:
         coverage = str(coverage)
     with _board(args.get("board"), verb="request-changes", card_ids=(tid,)) as (kb, conn):
+        store = kb.SqliteRecordStore(conn)
         worker_run = _worker_run_id(tid)
         parked_session = None
         if worker_run is None:
-            task = kb.get_task(conn, tid)
+            task = store.get_task(tid)
             if task is not None and task.status == "review":
                 # Same provenance rule as the CLI (``_cmd_request_changes``): only a
                 # session that could hold a human-lane review claim may open one.
@@ -1292,8 +1305,8 @@ def _handle_request_changes(args: dict, **kw) -> str:
                        f"could not request changes for {tid}: this caller cannot hold a "
                        f"human-lane review claim (no bindable chat session; cron jobs and "
                        f"delegate children are refused)")
-        ok, detail = kb.request_changes(
-            conn, tid, reason=reason, expected_run_id=worker_run,
+        ok, detail = store.request_changes(
+            tid, reason=reason, expected_run_id=worker_run,
             # A non-worker reviewer (human-lane orchestrator) on a parked review card
             # opens the review run as itself, atomically. Gateway sessions carry no
             # worker marker: fall back to the active profile, never a literal that
@@ -1343,8 +1356,9 @@ def _handle_comment(args: dict, **kw) -> str:
     # different run or session; the DB write path re-validates their shape.
     run_id, session_ref = safe_comment_provenance(str(tid))
     with _board(args.get("board"), verb="comment", card_ids=(tid,)) as (kb, conn):
-        cid = kb.add_comment(
-            conn, tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref)
+        store = kb.SqliteRecordStore(conn)
+        cid = store.add_comment(
+            tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref)
         return _ok(task_id=tid, comment_id=cid)
 
 
@@ -1352,8 +1366,9 @@ def _store_attachment(board, tid, filename, data, content_type, **extra: Any) ->
     """Store via ``kanban_db.store_attachment_bytes`` (shared size cap, per-task
     dir, metadata row) so agent, dashboard, and CLI surfaces stay in lockstep."""
     with _board(board, verb="attach", card_ids=(tid,)) as (kb, conn):
-        att_id = kb.store_attachment_bytes(
-            conn, tid, str(filename), data,
+        store = kb.SqliteRecordStore(conn)
+        att_id = store.store_attachment_bytes(
+            tid, str(filename), data,
             content_type=content_type, uploaded_by="agent", board=board)
         return _ok(task_id=tid, attachment_id=att_id, size=len(data), **extra)
 
@@ -1506,11 +1521,12 @@ def _handle_attachments(args: dict, **kw) -> str:
     """List a task's attachments (read-only; no ownership restriction)."""
     tid = _require_task_id(args)
     with _board(args.get("board"), verb="attachments", card_ids=(tid,)) as (kb, conn):
+        store = kb.SqliteRecordStore(conn)
         _existing_task(kb, conn, tid)
         return json.dumps({
             "ok": True, "task_id": tid,
             "attachments": [
-                _fields(a, _ATTACHMENT_FIELDS) for a in kb.list_attachments(conn, tid)]})
+                _fields(a, _ATTACHMENT_FIELDS) for a in store.list_attachments(tid)]})
 
 
 # One read returns at most this many bytes. Base64 of 64 KiB is ~87K chars, under the
@@ -1522,7 +1538,8 @@ KANBAN_ATTACHMENT_READ_MAX_BYTES = 64 * 1024
 def _readable_task_ids(kb, conn, own_tid: str) -> set[str]:
     """Cards a dispatcher-owned worker may read attachment bytes from: its own card
     and its direct parents (handoff files)."""
-    return {own_tid, *kb.parent_ids(conn, own_tid)}
+    store = kb.SqliteRecordStore(conn)
+    return {own_tid, *store.parent_ids(own_tid)}
 
 
 @_kanban_handler("kanban_attachment_read")
@@ -1551,13 +1568,14 @@ def _handle_attachment_read(args: dict, **kw) -> str:
     tid = _require_task_id(args)
     owned = _owned_worker_task_id()
     with _board(args.get("board"), verb="attachment_read", card_ids=(tid,)) as (kb, conn):
+        store = kb.SqliteRecordStore(conn)
         _existing_task(kb, conn, tid)
         if owned:
             allowed = _readable_task_ids(kb, conn, owned)
             _check(tid in allowed,
                    f"kanban_attachment_read refused: a worker on {owned} may read attachments of its "
                    f"own card and its parents ({', '.join(sorted(allowed))}), not {tid}")
-        att = kb.get_attachment(conn, att_id)
+        att = store.get_attachment(att_id)
         _check(att is not None and att.task_id == tid,
                f"attachment {att_id} is not an attachment of {tid}")
         # The row's path must resolve inside the card's own attachments dir.
@@ -1699,6 +1717,7 @@ def _handle_create(args: dict, **kw) -> str:
     # judged by create_task itself, before any write.
     with _board(args.get("board"), verb="create",
                 card_ids=(*parents, args.get("continues"), args.get("workspace_of"))) as (kb, conn):
+        store = kb.SqliteRecordStore(conn)
         until = None
         if until_raw not in (None, ""):
             try:
@@ -1709,7 +1728,7 @@ def _handle_create(args: dict, **kw) -> str:
         from tools.async_delegation import _current_origin_session_id
         self_tid = (os.environ.get("HERMES_KANBAN_TASK")
                     if _is_dispatcher_owned_worker() else None)
-        self_task = kb.get_task(conn, self_tid) if self_tid else None
+        self_task = store.get_task(self_tid) if self_tid else None
         # The worker/API runtime may be transient; the owning task's origin is durable.
         # The ambient id is the request-scoped ContextVar binding, not the process-global
         # os.environ: in a multi-session gateway the env holds the LAST agent built, and an
@@ -1738,8 +1757,8 @@ def _handle_create(args: dict, **kw) -> str:
             or bool(not unhomed and args.get("session_id") and session_id
                     and routable_home_target(session_id) is not None))
         try:
-            new_tid = kb.create_task(
-                conn, title=str(title).strip(), body=args.get("body"), assignee=str(assignee),
+            new_tid = store.create_task(
+                title=str(title).strip(), body=args.get("body"), assignee=str(assignee),
                 parents=tuple(parents), parents_kind=parents_kind, continues=args.get("continues"),
                 workspace_of=args.get("workspace_of") or None,
                 tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
@@ -1781,17 +1800,17 @@ def _handle_create(args: dict, **kw) -> str:
                 raise _Reject(f"kanban_create: home {raw} is not a session of this profile: "
                               f"create it from the CLI with --session {raw}") from exc
             raise ValueError(str(exc).replace("--session ", "session_id=")) from exc
-        dup_warning = kb.near_duplicate_warning(conn, new_tid)
-        scope_warning = kb.inferred_scope_warning(kb.get_task(conn, new_tid).body)
+        dup_warning = store.near_duplicate_warning(new_tid)
+        scope_warning = kb.inferred_scope_warning(store.get_task(new_tid).body)
         # Placeholder-assignee lint (``default``/``apollo``/``human:x``) runs inside
         # ``create_task`` so it can see the parent's lane (r16 K); read the remap back.
         _remap_row = conn.execute(
             "SELECT payload FROM task_events WHERE task_id = ? AND "
             "kind = 'assignee_remapped' ORDER BY id DESC LIMIT 1", (new_tid,)).fetchone()
         assignee_remap = json.loads(_remap_row[0]) if _remap_row and _remap_row[0] else None
-        landed = _fields(kb.get_task(conn, new_tid),
+        landed = _fields(store.get_task(new_tid),
                          _CREATED_FIELDS + ("reasoning_effort", "boomerang_wake"))
-        wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
+        wait = [e for e in store.list_events(new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
         subscribed = _maybe_auto_subscribe(
             conn, new_tid,
@@ -1801,7 +1820,7 @@ def _handle_create(args: dict, **kw) -> str:
             # t_ea40ff83: an explicit foreign home subscribes the home, not this chat.
             # Prism 8efbb3c7ece2: the PERSISTED home (an idempotency hit or an
             # inherited home can differ from the session_id argument).
-            explicit_home=((kb.get_task(conn, new_tid).session_id or "",
+            explicit_home=((store.get_task(new_tid).session_id or "",
                             _current_session_id()
                             or get_session_env("HERMES_SESSION_ID", "") or None)
                            if args.get("session_id") and session_id else None),
@@ -1820,10 +1839,10 @@ def _handle_create(args: dict, **kw) -> str:
                    **({"requires_not_inherited": not_inherited} if not_inherited else {}),
                    **({"assignee_remapped": assignee_remap} if assignee_remap else {}),
                    **({"model_rewritten": model_rewritten}
-                      if model_rewritten and kb.get_task(conn, new_tid).model_override
+                      if model_rewritten and store.get_task(new_tid).model_override
                       in (model_override, model_override.partition("/")[2]) else {}),
                    **({"model_canonicalised": _canon} if (_canon := _slot_note(
-                       model_override, kb.get_task(conn, new_tid).model_override)) else {}),
+                       model_override, store.get_task(new_tid).model_override)) else {}),
                    **({"near_duplicates": dup_warning.get("duplicates", [])} if dup_warning else {}),
                    **({"scope_warning": scope_warning} if scope_warning else {}))
 
@@ -2097,8 +2116,9 @@ def _handle_unblock(args: dict, **kw) -> str:
     tid = str(tid)
     _enforce_worker_task_ownership(tid)
     with _board(args.get("board"), verb="unblock", card_ids=(tid,)) as (kb, conn):
-        _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
-        return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
+        store = kb.SqliteRecordStore(conn)
+        _check(store.unblock_task(tid), f"could not unblock {tid} (not blocked or unknown)")
+        return _ok(task_id=tid, **_fields(store.get_task(tid), ("status",)))
 
 
 @_kanban_handler("kanban_link")
@@ -2113,8 +2133,9 @@ def _handle_link(args: dict, **kw) -> str:
     kind = args.get("kind")
     with _board(args.get("board"), verb="link", card_ids=(parent_id, child_id)) as (kb, conn):
         # ValueError also covers an unknown kind.
-        gated = kb.link_tasks(
-            conn, parent_id=parent_id, child_id=child_id, kind=kind,
+        store = kb.SqliteRecordStore(conn)
+        gated = store.link_tasks(
+            parent_id=parent_id, child_id=child_id, kind=kind,
             expected_child_run_id=_worker_run_id(str(child_id)))
         from hermes_cli import kanban_after_merge
         kind = kb.normalize_link_kind(kind)

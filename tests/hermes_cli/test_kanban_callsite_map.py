@@ -31,8 +31,10 @@ def test_kanban_callsite_census_resolves_the_shapes_the_review_named():
     def has(fn_rows, **want):
         return any(all(r.get(k) == v for k, v in want.items()) for r in fn_rows)
 
-    # ``with _board(...) as (kb, conn)`` binds kb to kanban_db
-    assert has(tools["_handle_comment"], kind="handle", callee="hermes_cli.kanban_db.add_comment")
+    # ``with _board(...) as (kb, conn)`` binds kb to kanban_db; the record adapter is built on that
+    # handle and a record call through it lands on the kanban_db function it forwards to (S1-C1)
+    assert has(tools["_handle_comment"], kind="handle", callee="hermes_cli.kanban_db.SqliteRecordStore")
+    assert has(tools["_handle_comment"], kind="store", callee="hermes_cli.kanban_db.add_comment")
     # the one raw read in the worker tools (the assignee_remapped event payload)
     assert has(tools["_handle_create"], kind="raw_sql", callee="conn.execute:SELECT")
     # the auto-heartbeat bridge opens its board through ``_board``
@@ -41,7 +43,8 @@ def test_kanban_callsite_census_resolves_the_shapes_the_review_named():
     assert has(tools["heartbeat_current_worker_from_env"], kind="handle",
                callee="tools.kanban_tools.<dynamic:fn>")
     # a helper's ``kb`` parameter is the kanban_db module
-    assert has(tools["_existing_task"], kind="handle", callee="hermes_cli.kanban_db.get_task")
+    assert has(tools["_existing_task"], kind="handle", callee="hermes_cli.kanban_db.SqliteRecordStore")
+    assert has(tools["_existing_task"], kind="store", callee="hermes_cli.kanban_db.get_task")
     # the CLI's lazy ``kbd = Module("hermes_cli.kanban_db_dispatch")`` binding
     assert has(cli["_cmd_heartbeat"], kind="handle", callee="hermes_cli.kanban_db_dispatch.heartbeat_worker")
     # keyword ``conn=`` is a handle too

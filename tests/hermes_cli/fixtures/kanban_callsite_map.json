@@ -127,6 +127,9 @@
    "hermes_cli.kanban_db.unsatisfied_parents",
    "hermes_cli.kanban_priority.set_asap"
   ],
+  "record_store": [
+   "hermes_cli.kanban_db.SqliteRecordStore"
+  ],
   "surface_helper": [
    "hermes_cli.kanban._completion_outcome",
    "hermes_cli.kanban._draft_override_of",
@@ -170,6 +173,7 @@
   "hermes_cli.kanban_archive_read.archived_rows": "admin",
   "hermes_cli.kanban_boomerang_default.wake_route": "local_only",
   "hermes_cli.kanban_create_placement.preview_line": "admin",
+  "hermes_cli.kanban_db.SqliteRecordStore": "record_store",
   "hermes_cli.kanban_db._validate_comment_args": "local_policy",
   "hermes_cli.kanban_db.add_comment": "record",
   "hermes_cli.kanban_db.apply_batch_route_writes": "local_only",
@@ -1849,10 +1853,15 @@
    ],
    "_existing_task": [
     {
-     "callee": "hermes_cli.kanban_db.get_task",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_goal_gate": [
@@ -1873,7 +1882,7 @@
    ],
    "_handle_attachment_read": [
     {
-     "callee": "hermes_cli.kanban_db.get_attachment",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -1894,11 +1903,16 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_attachment",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_attachments": [
     {
-     "callee": "hermes_cli.kanban_db.list_attachments",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -1913,18 +1927,17 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_attachments",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_block": [
     {
-     "callee": "hermes_cli.kanban_db.block_task",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.get_task",
-     "count": 2,
      "kind": "handle",
      "mode": "positional"
     },
@@ -1938,11 +1951,21 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.block_task",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 2,
+     "kind": "store"
     }
    ],
    "_handle_comment": [
     {
-     "callee": "hermes_cli.kanban_db.add_comment",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -1951,41 +1974,16 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.add_comment",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_complete": [
     {
-     "callee": "hermes_cli.kanban_db.complete_task",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.explain_complete_refusal",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.get_task",
-     "count": 2,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.latest_run",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.list_attachments",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.unsatisfied_parents",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2006,6 +2004,36 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.complete_task",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.explain_complete_refusal",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 2,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.latest_run",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_attachments",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.unsatisfied_parents",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_create": [
@@ -2022,25 +2050,7 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_db.create_task",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.get_task",
-     "count": 6,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.list_events",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.near_duplicate_warning",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2072,6 +2082,26 @@
      "callee": "conn.execute:SELECT",
      "count": 1,
      "kind": "raw_sql"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.create_task",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 6,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_events",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.near_duplicate_warning",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_heartbeat": [
@@ -2095,7 +2125,7 @@
    ],
    "_handle_link": [
     {
-     "callee": "hermes_cli.kanban_db.link_tasks",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2104,17 +2134,16 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.link_tasks",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_list": [
     {
-     "callee": "hermes_cli.kanban_db.list_tasks",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.recompute_ready",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2129,17 +2158,21 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_tasks",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.recompute_ready",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_request_changes": [
     {
-     "callee": "hermes_cli.kanban_db.get_task",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.request_changes",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2154,17 +2187,21 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.request_changes",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_request_review": [
     {
-     "callee": "hermes_cli.kanban_db.get_task",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.request_review",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2191,6 +2228,16 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.request_review",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_show": [
@@ -2201,49 +2248,7 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_db.child_ids",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.child_links",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.list_comments",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.list_events",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.list_runs",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.parent_ids",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.parent_links",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.unsatisfied_parents",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2270,38 +2275,87 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.child_ids",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.child_links",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_comments",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_events",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_runs",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.parent_ids",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.parent_links",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.unsatisfied_parents",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_handle_unblock": [
     {
-     "callee": "hermes_cli.kanban_db.get_task",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
+    },
+    {
+     "callee": "tools.kanban_tools._board",
+     "count": 1,
+     "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 1,
+     "kind": "store"
     },
     {
      "callee": "hermes_cli.kanban_db.unblock_task",
      "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "tools.kanban_tools._board",
-     "count": 1,
-     "kind": "open"
+     "kind": "store"
     }
    ],
    "_latest_review": [
     {
-     "callee": "hermes_cli.kanban_db.list_events",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_events",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_loud_refusal": [
     {
-     "callee": "hermes_cli.kanban_db.add_comment",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2310,6 +2364,11 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.add_comment",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_maybe_auto_subscribe": [
@@ -2322,29 +2381,38 @@
    ],
    "_ok_landed": [
     {
-     "callee": "hermes_cli.kanban_db.get_task",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 1,
+     "kind": "store"
+    },
+    {
      "callee": "hermes_cli.kanban_db.latest_run",
      "count": 1,
-     "kind": "handle",
-     "mode": "positional"
+     "kind": "store"
     }
    ],
    "_readable_task_ids": [
     {
-     "callee": "hermes_cli.kanban_db.parent_ids",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.parent_ids",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_store_attachment": [
     {
-     "callee": "hermes_cli.kanban_db.store_attachment_bytes",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2353,20 +2421,29 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.store_attachment_bytes",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "_task_summary_dict": [
     {
-     "callee": "hermes_cli.kanban_db.child_ids",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_db.child_ids",
+     "count": 1,
+     "kind": "store"
+    },
+    {
      "callee": "hermes_cli.kanban_db.parent_ids",
      "count": 1,
-     "kind": "handle",
-     "mode": "positional"
+     "kind": "store"
     }
    ],
    "_tool_default_priority": [
@@ -2379,10 +2456,15 @@
    ],
    "_worker_context_or_error": [
     {
-     "callee": "hermes_cli.kanban_db.build_worker_context",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.build_worker_context",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "heartbeat_current_worker_from_env": [
@@ -2400,7 +2482,7 @@
    ],
    "inject_new_comments_from_env": [
     {
-     "callee": "hermes_cli.kanban_db.list_comments_after",
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2409,6 +2491,11 @@
      "callee": "tools.kanban_tools._board",
      "count": 1,
      "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.list_comments_after",
+     "count": 1,
+     "kind": "store"
     }
    ],
    "register_current_worker_from_env": [

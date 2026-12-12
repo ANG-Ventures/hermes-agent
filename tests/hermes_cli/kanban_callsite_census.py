@@ -26,7 +26,13 @@ Each connection-taking callee carries ONE audited class (``CALLEE_CLASS``):
 * ``admin``           board-wide or multi-card administration that stays off any
                       record adapter (dispatcher tick, repair, gc, placement, import);
 * ``surface_helper``  a helper defined in one of the two surface files; its own
-                      calls are censused under its own name.
+                      calls are censused under its own name;
+* ``record_store``    ``SqliteRecordStore(conn)``: the record adapter built on the
+                      handle the surface already holds (store slice 1, S1-C1/S1-C2).
+
+A record call routed through that adapter (``store = kb.SqliteRecordStore(conn)``
+then ``store.get_task(tid)``, or the inline ``kb.SqliteRecordStore(conn).get_task``)
+is a ``store`` row whose callee is the ``kanban_db`` function the method forwards to.
 
 ``imported_handlers`` lists the CLI verbs whose handler lives in another module
 (``dispatch`` -> ``kanban_ops``); their connection use is not in this census.
@@ -63,6 +69,10 @@ CONNECTION_OPENERS = {
 }
 
 # Names a function parameter or local may carry a board connection under.
+STORE_CLASS = "hermes_cli.kanban_db.SqliteRecordStore"
+STORE_ALIAS = "<store:hermes_cli.kanban_db>"
+
+
 def _is_handle_name(name: str) -> bool:
     return name == "conn" or name.endswith("_conn")
 
@@ -132,6 +142,9 @@ _cls("local_policy", "hermes_cli.kanban_verb_input.", "build_coverage", "why_rep
 _cls("local_policy", "hermes_cli.kanban_requires_inherit.", "not_inherited_note")
 _cls("local_policy", "hermes_cli.kanban_handback_new_head.", "bounce_receipt", "bounced_note")
 _cls("local_policy", "hermes_cli.kanban_parser.", "live_band_default")
+
+# the record adapter itself, built on the surface's own handle (S1-B; routed by S1-C1/S1-C2)
+_cls("record_store", _KB, "SqliteRecordStore")
 
 _cls("admin", "hermes_cli.kanban_archive_read.", "archived_rows")
 _cls("admin", "hermes_cli.kanban_open_pr.", "find_done_with_open_pr")
@@ -223,7 +236,25 @@ class Census(ast.NodeVisitor):
                 self.scope.aliases[target.elts[0].id] = "hermes_cli.kanban_db"
         self.generic_visit(node)
 
+    def visit_Assign(self, node: ast.Assign) -> None:
+        # ``store = kb.SqliteRecordStore(conn)``: ``store.<fn>(...)`` forwards to ``kanban_db.<fn>``
+        if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Call) and self._callee(node.value.func) == STORE_CLASS):
+            self.scope.aliases[node.targets[0].id] = STORE_ALIAS
+        self.generic_visit(node)
+
     # -- calls -------------------------------------------------------------
+    def _store_call(self, fn: ast.expr) -> Optional[str]:
+        """The ``kanban_db`` function a record call through the store adapter forwards to."""
+        if not isinstance(fn, ast.Attribute):
+            return None
+        base = fn.value
+        if isinstance(base, ast.Name) and self.scope.resolve(base.id) == STORE_ALIAS:
+            return _KB + fn.attr
+        if isinstance(base, ast.Call) and self._callee(base.func) == STORE_CLASS:
+            return _KB + fn.attr
+        return None
+
     def _callee(self, fn: ast.expr) -> Optional[str]:
         if isinstance(fn, ast.Name):
             target = self.scope.resolve(fn.id)
@@ -248,8 +279,13 @@ class Census(ast.NodeVisitor):
         return ".".join(self.func) or "<module>"
 
     def visit_Call(self, node: ast.Call) -> None:
-        callee = self._callee(node.func)
         where = self._where()
+        routed = self._store_call(node.func)
+        if routed is not None:
+            self.rows.append({"function": where, "kind": "store", "callee": routed, "line": node.lineno})
+            self.generic_visit(node)
+            return
+        callee = self._callee(node.func)
         if callee in CONNECTION_OPENERS:
             self.rows.append({"function": where, "kind": "open", "callee": callee, "line": node.lineno})
         # raw SQL on a handle: <handle>.execute / executemany / executescript
@@ -343,7 +379,7 @@ def census(repo: Path = REPO) -> dict:
         for r in c.rows:
             key = (r["function"], r["kind"], r["callee"], r.get("mode", ""))
             counts[key] += 1
-            if r["kind"] == "handle":
+            if r["kind"] in ("handle", "store"):
                 all_callees.add(r["callee"])
         per_fn: dict = defaultdict(list)
         for (fn, kind, callee, mode), n in sorted(counts.items()):
@@ -383,7 +419,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         c = census()
         for rel, s in c["surfaces"].items():
             for r in s["rows"]:
-                cls = c["callee_class"].get(r["callee"], "") if r["kind"] == "handle" else ""
+                cls = c["callee_class"].get(r["callee"], "") if r["kind"] in ("handle", "store") else ""
                 print(f"{rel}:{r['line']}\t{r['function']}\t{r['kind']}\t{r['callee']}\t{r.get('mode', '')}\t{cls}")
         return 0
     m = frozen_map()
