@@ -27,11 +27,13 @@ _SILENT_BACKGROUND_HINT = (
 
 # display.background_process_agent_notify=empty-success drops a completion that exits 0
 # with empty output. Jobs launched as `( cmd > log 2>&1; echo EXIT=$? >> log )` look exactly
-# like that, so the agent waits for a wake that never comes; say so at launch.
+# like that, so the agent waits for a wake that never comes; say so at launch. The suggested
+# ending re-exits with the saved status: a bare trailing `echo` would make every job exit 0.
 _EMPTY_SUCCESS_NOTIFY_HINT = (
     'Completion wake mode is empty-success: this job wakes you only if it exits non-zero or '
     'prints output. If its output is redirected to a file, end the command with a final echo '
-    'to stdout (for example: ; echo "done rc=$?") or it will finish silently.'
+    'to stdout that keeps the exit status (for example: `; rc=$?; echo "done rc=$rc"; exit $rc`) '
+    'or it will finish silently.'
 )
 
 # Homebrewed CI pollers built on `gh pr view --json statusCheckRollup` or

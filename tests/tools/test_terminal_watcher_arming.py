@@ -171,3 +171,34 @@ def test_pattern_list_notify_gets_no_empty_success_hint(tmp_path, monkeypatch):
 
     assert result["watch_patterns"] == ["READY"]
     assert "hint" not in result
+
+
+def _suggested_ending():
+    """The command ending the empty-success hint tells the agent to append."""
+    import re
+
+    from tools.terminal_tool_background import _EMPTY_SUCCESS_NOTIFY_HINT
+
+    m = re.search(r"for example: `([^`]+)`", _EMPTY_SUCCESS_NOTIFY_HINT)
+    assert m, _EMPTY_SUCCESS_NOTIFY_HINT
+    return m.group(1)
+
+
+def test_empty_success_hint_suggests_a_status_preserving_ending():
+    """A bare trailing `echo "done rc=$?"` makes echo's 0 the job's exit status, so a failed
+    job is reported as completed normally; the suggestion must re-exit with the saved status."""
+    from tools.terminal_tool_background import _EMPTY_SUCCESS_NOTIFY_HINT
+
+    ending = _suggested_ending()
+    assert "rc=$?" in ending and "exit $rc" in ending
+    assert 'echo "done rc=$?"' not in _EMPTY_SUCCESS_NOTIFY_HINT
+
+
+def test_suggested_ending_keeps_a_failing_jobs_exit_status(tmp_path):
+    import subprocess
+
+    command = f"false >{tmp_path / 'log'} 2>&1" + _suggested_ending()
+    done = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=30)
+
+    assert done.returncode == 1
+    assert done.stdout.strip() == "done rc=1"
