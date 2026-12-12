@@ -2,19 +2,17 @@
 
 When a phase raised before _stop_release_runtime_state set _shutdown_event, the process sat in
 wait_for_shutdown for good: not running, draining, watchdog disarmed by _stop_impl's finally. The fix
-logs one error line, runs the existing restart spool sweep once (bounded, best effort), sets the event,
-leaves the hard-exit watchdog ARMED as the exit backstop, and re-raises. A raise after the event, and a
+logs one error line, sets the event, leaves the hard-exit watchdog ARMED as the exit backstop, and
+re-raises. It writes nothing to the restart spool. A raise after the event, and a
 stop that does not raise, behave as before (watchdog disarmed).
 """
 
-import asyncio
 import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 import gateway.run as gateway_run
-import gateway.run_shutdown as run_shutdown
 from gateway.run import GatewayRunner
 from tests.gateway.restart_test_helpers import make_restart_runner
 
@@ -102,10 +100,11 @@ async def test_in_band_restart_whose_stop_phase_raises_sets_event(runner, monkey
 
 
 @pytest.mark.asyncio
-async def test_early_raise_spools_held_item_once(runner, monkeypatch):
+async def test_early_raise_handler_writes_nothing_to_the_restart_spool(runner, monkeypatch):
+    # The handler must not spool: a sweep here can write an item a running turn's drain also spools,
+    # and the next boot replays both (F174 / Prism 1a4cbe4bf9c7). An early raise exits without spooling.
     _raise_early(monkeypatch)
-    held = object()
-    runner._held_queues = {"sess-1": [held]}
+    runner._held_queues = {"sess-1": [object()]}
     preserve = AsyncMock(return_value=True)
     runner._preserve_followup_across_restart = preserve
     monkeypatch.setattr("gateway.queue_mgmt.log_items", lambda *a, **k: None)
@@ -113,48 +112,8 @@ async def test_early_raise_spools_held_item_once(runner, monkeypatch):
     with pytest.raises(RuntimeError, match="early boom"):
         await runner.stop()
 
-    held_calls = [c for c in preserve.await_args_list if c.kwargs.get("reason") == "queue_held"]
-    assert len(held_calls) == 1 and held_calls[0].args[:2] == ("sess-1", held)
     assert runner._shutdown_event.is_set()
-
-
-@pytest.mark.asyncio
-async def test_spool_sweep_raising_still_sets_event(runner, monkeypatch, caplog):
-    _raise_early(monkeypatch)
-    sweep = AsyncMock(side_effect=OSError("spool disk gone"))
-    runner._spool_adapter_pending_for_restart = sweep
-
-    with caplog.at_level(logging.WARNING, logger="gateway.run"), pytest.raises(RuntimeError, match="early boom"):
-        await runner.stop()
-
-    assert sweep.await_count == 1
-    assert runner._shutdown_event.is_set()
-    assert any("spool sweep after the failed shutdown phase" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_spool_sweep_timing_out_still_sets_event(runner, monkeypatch, caplog):
-    _raise_early(monkeypatch)
-    calls = []
-
-    async def _hang():
-        calls.append(1)
-        await asyncio.sleep(3600)
-
-    runner._spool_adapter_pending_for_restart = _hang
-    _orig_wait_for = asyncio.wait_for
-
-    async def _short_wait_for(aw, timeout):
-        return await _orig_wait_for(aw, 0.05 if timeout == 5.0 else timeout)
-
-    monkeypatch.setattr(run_shutdown.asyncio, "wait_for", _short_wait_for)
-
-    with caplog.at_level(logging.WARNING, logger="gateway.run"), pytest.raises(RuntimeError, match="early boom"):
-        await runner.stop()
-
-    assert calls == [1]
-    assert runner._shutdown_event.is_set()
-    assert any("spool sweep after the failed shutdown phase" in r.getMessage() for r in caplog.records)
+    assert preserve.await_count == 0
 
 
 @pytest.mark.asyncio

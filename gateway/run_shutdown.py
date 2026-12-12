@@ -2845,16 +2845,6 @@ class GatewayShutdownMixin:
                     type(exc).__name__, exc, exc_info=True,
                 )
                 _keep_watchdog_armed = True
-                # Best effort: the release phase's late spool sweep may not have run; it is idempotent.
-                _spool = getattr(self, "_spool_adapter_pending_for_restart", None)
-                if callable(_spool):
-                    try:
-                        await asyncio.wait_for(_spool(), timeout=5.0)
-                    except Exception as _sweep_exc:  # the original exception is the one re-raised
-                        logger.warning(
-                            "Restart spool sweep after the failed shutdown phase did not finish (%s: %s)",
-                            type(_sweep_exc).__name__, _sweep_exc,
-                        )
                 self._shutdown_event.set()
             raise
         finally:
