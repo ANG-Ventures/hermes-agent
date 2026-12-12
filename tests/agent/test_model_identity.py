@@ -283,7 +283,7 @@ def test_endpoint_scoped_ids_are_builtin_and_ignore_contradicting_row(home, mode
 
 # ---- P5b: the union follows the Anthropic context overlay across a refresh ---------------------------
 
-def test_union_follows_anthropic_overlay_refresh_without_restart(home, monkeypatch):
+def test_union_follows_anthropic_overlay_refresh_without_restart(home):
     import agent.anthropic_limits as al
     from agent.model_metadata import _sync_anthropic_context_rows
 
@@ -295,13 +295,14 @@ def test_union_follows_anthropic_overlay_refresh_without_restart(home, monkeypat
 
     catalog = {"models": []}  # a new catalog object = a refreshed overlay
     try:
-        monkeypatch.setattr(al, "load_catalog", lambda: catalog)
-        monkeypatch.setattr(al, "context_rows", lambda cat=None: {fresh: 640_000})
-        assert fresh in builtin_model_ids()
-        assert model_identity(fresh) == mi.ModelIdentity(fresh, True, None)
-        assert get_model_context_length(fresh, provider="anthropic") == 640_000  # the overlay, not the row
+        # A scoped patcher: undoing it leaves the fixtures' HERMES_HOME and socket guards in place.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(al, "load_catalog", lambda: catalog)
+            mp.setattr(al, "context_rows", lambda cat=None: {fresh: 640_000})
+            assert fresh in builtin_model_ids()
+            assert model_identity(fresh) == mi.ModelIdentity(fresh, True, None)
+            assert get_model_context_length(fresh, provider="anthropic") == 640_000  # the overlay, not the row
     finally:
-        monkeypatch.undo()
         _sync_anthropic_context_rows()  # restore the literal Anthropic rows for later tests
     assert fresh not in builtin_model_ids()
 

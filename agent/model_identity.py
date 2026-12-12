@@ -61,7 +61,6 @@ def _static_builtin_ids() -> frozenset[str]:
     ):
         ids.update(table)
     for _host, _paths, models, _ctx in _ENDPOINT_SCOPED_CONTEXT:  # k3, k3-256k, kimi-k3-cot, ...
-        ids.update(models)
         ids.update(m.rsplit("/", 1)[-1] for m in models)  # model_identity compares the bare id
     for contract in FAST_MODE_CAPABILITY_CATALOG.values():
         ids.update(contract["models"])
