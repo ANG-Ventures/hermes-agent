@@ -7,6 +7,15 @@ re-sent lower/split/background, 251 of them test suites).
 import json
 from unittest.mock import patch, MagicMock
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_executor_deadline(monkeypatch):
+    """These tests measure the terminal cap alone; the executor-deadline clamp has its own tests
+    (test_terminal_executor_deadline.py)."""
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "0")
+
 # ---------------------------------------------------------------------------
 # Shared test config dict — mirrors _get_env_config() return shape.
 # ---------------------------------------------------------------------------

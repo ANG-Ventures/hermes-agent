@@ -28,7 +28,7 @@ import time
 import threading
 import atexit
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Dict, Any, List, Tuple
 
 logger = logging.getLogger(__name__)
@@ -130,6 +130,37 @@ def _gateway_foreground_max_timeout() -> int:
         "TERMINAL_GATEWAY_MAX_FOREGROUND_TIMEOUT", GATEWAY_FOREGROUND_MAX_TIMEOUT_DEFAULT, int, "integer")
 
 
+def _executor_safe_foreground_timeout() -> "int | None":
+    """Longest foreground wait that fits the tool executor's per-call deadline, or None when it is off.
+
+    A foreground call that outlives that deadline (420 s by default) is abandoned by the executor: the
+    model gets "Error executing tool 'terminal': timed out" and the output is lost (#939 follow-up).
+    ``terminal`` is never parallel-safe, so the planner always runs it on the SEQUENTIAL executor:
+    use ``timeouts.tools.sequential_call``, not the shorter of it and the concurrent batch bound.
+    """
+    from tools.process_registry import _EXECUTOR_DEADLINE_MARGIN_S
+
+    try:
+        from agent.tool_executor import _resolve_sequential_tool_timeout
+
+        deadline = _resolve_sequential_tool_timeout()
+    except Exception:
+        return None
+    if not deadline:
+        return None
+    return max(1, int(deadline) - _EXECUTOR_DEADLINE_MARGIN_S)
+
+
+def _human_wait_seconds() -> float:
+    """This session's recorded human-approval wait, the counter the executor's deadline excludes."""
+    try:
+        from tools.approval_human_wait import human_wait_seconds
+
+        return human_wait_seconds()
+    except Exception:
+        return 0.0
+
+
 def _effective_foreground_max_timeout() -> "tuple[int, bool]":
     """Return ``(cap, gateway_capped)`` for THIS call's session.
 
@@ -138,6 +169,9 @@ def _effective_foreground_max_timeout() -> "tuple[int, bool]":
     is handled differently here.
     """
     cap = _foreground_max_timeout()
+    safe = _executor_safe_foreground_timeout()
+    if safe is not None:
+        cap = min(cap, safe)
     if _is_messaging_gateway_turn():
         gw = _gateway_foreground_max_timeout()
         if 0 < gw < cap:
@@ -1552,10 +1586,14 @@ def _plan_execution(
                 ))
             promoted = timeout
     effective_timeout = timeout or config["timeout"]
-    if not background and promoted is None and gw_capped and effective_timeout > fg_max:
+    if not background and promoted is None:
         # A long configured default (terminal.timeout) must not smuggle an over-cap wait into a
-        # messaging turn when the model omits timeout.
-        effective_timeout = fg_max
+        # messaging turn, or past the executor deadline, when the model omits timeout.
+        if gw_capped and effective_timeout > fg_max:
+            effective_timeout = fg_max
+        safe = _executor_safe_foreground_timeout()
+        if safe is not None and effective_timeout > safe:
+            effective_timeout = safe
 
     return _ExecPlan(
         config=config, env_type=env_type, effective_task_id=effective_task_id,
@@ -1840,6 +1878,8 @@ def terminal_tool(
     children (kept in a separate env cache from the configured backend).
     """
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
+    entered = time.monotonic()
+    human_wait_baseline = _human_wait_seconds()
     plan = None
     shell = contextlib.ExitStack()
     try:
@@ -1928,6 +1968,16 @@ def terminal_tool(
             if plan.promoted_from_foreground_timeout is not None:
                 result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
             return _metered(None if _host_local else plan, result)
+        safe = _executor_safe_foreground_timeout()
+        if safe is not None:
+            # The executor's clock started before env setup and the guards above; wait only for
+            # what is left of it, so the command's own timeout fires first (Prism bea8fe830239). The
+            # human approval wait is not spent budget: the executor excludes the same counter's delta
+            # (authorization_gate.excluded_seconds); automated checks stay charged (Prism 04b20f17df3b).
+            human_wait = max(0.0, _human_wait_seconds() - human_wait_baseline)
+            left = max(1, int(safe - (time.monotonic() - entered - human_wait)))
+            if plan.effective_timeout > left:
+                plan = replace(plan, effective_timeout=left)
         return _metered(None if _host_local else plan, _run_foreground(
             command, env, plan,
             task_id=task_id, session_id=session_id, session_key=session_key,
