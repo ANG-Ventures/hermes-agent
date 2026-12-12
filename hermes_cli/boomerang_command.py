@@ -56,6 +56,6 @@ def build_boomerang_seed(mode: str, task: str) -> str:
         "the blocker), and to end with a structured summary (Outcome / Changed / "
         "Commands+validation / Blockers). Its summary will re-enter this session when it "
         "finishes — acknowledge the dispatch and continue. "
-        "If delegate_task returns a 'fork refused:' line, report that line and stop; do not "
-        "dispatch again without inherit_context."
+        "If delegate_task returns a 'fork refused:' line, report that line and do not dispatch "
+        "this task again without inherit_context; still do anything else this turn asks."
     )

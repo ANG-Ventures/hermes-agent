@@ -101,8 +101,8 @@ class TestGatewayBoomerangSeed:
 
 from hermes_cli.boomerang_command import build_boomerang_seed
 
-_FORK_REFUSED = ("If delegate_task returns a 'fork refused:' line, report that line and stop; "
-                 "do not dispatch again without inherit_context.")
+_FORK_REFUSED = ("If delegate_task returns a 'fork refused:' line, report that line and do not dispatch "
+                 "this task again without inherit_context; still do anything else this turn asks.")
 _GOAL = ("Pass the task as the goal word for word, with anything you worked out this turn; "
          "the fork cannot see this turn.")
 

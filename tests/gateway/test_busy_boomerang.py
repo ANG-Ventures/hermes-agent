@@ -120,7 +120,7 @@ async def test_idle_and_mid_turn_seed_are_the_same_text_for_the_same_task(rig):
     idle = await _idle_text(runner, "/boomerang rotate the logs")
     await _busy(runner, "/boomerang rotate the logs")
     assert _queued(runner, adapter) == [idle] == [build_boomerang_seed("fork", "rotate the logs")]
-    assert "'fork refused:' line, report that line and stop" in idle
+    assert "'fork refused:' line, report that line and do not dispatch this task again" in idle
     assert "the fork cannot see this turn." in idle
 
 
