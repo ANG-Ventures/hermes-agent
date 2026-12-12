@@ -111,6 +111,45 @@ def test_explicit_provider_is_unchanged(home, spawn):
     assert spawn["routes"] == [{"model": SOL, "provider": "openai-elr"}]
 
 
+@pytest.fixture
+def unreadable(monkeypatch):
+    """The live Claude relays: catalog_for('claude-alr') reads 0 ids (operator 2026-12-11 18:3x)."""
+    monkeypatch.setitem(LISTS, "claude-alr", ())
+    return LISTS
+
+
+def test_unreadable_parent_lane_routes_to_the_one_readable_aliased_lane(home, spawn, unreadable):
+    _write_config(home, {"sol": "cpa/sol", "opus": "claude-alr/opus"})
+    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
+    assert "stop: route captured" in out
+    assert spawn["routes"] == [{"model": SOL, "provider": "cpa"}]
+
+
+def test_unreadable_parent_lane_two_readable_aliased_lanes_refused(home, spawn, unreadable):
+    _write_config(home, {"sol": "cpa/sol", "sol-e": "openai-elr/sol"})
+    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
+    assert spawn["routes"] == [] and spawn["children"] == 0
+    assert SOL in out and "claude-alr" in out and "[cpa, openai-elr]" in out
+
+
+def test_unreadable_parent_lane_named_by_an_alias_is_unchanged(home, spawn, unreadable):
+    _write_config(home, {"sol": "cpa/sol", "sol-a": "claude-alr/sol"})
+    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
+    assert "stop: route captured" in out
+    assert spawn["routes"] == [{"model": SOL, "provider": ""}]
+
+
+@pytest.mark.parametrize("parent_list", [(), (OPUS,)])
+def test_sole_unreadable_candidate_is_refused_never_picked(home, spawn, monkeypatch, parent_list):
+    """Prism c55b8b4a5d66: an unreadable candidate is named in the refusal, never chosen."""
+    monkeypatch.setitem(LISTS, "claude-alr", parent_list)
+    monkeypatch.setitem(LISTS, "cpa", ())
+    _write_config(home, {"sol": "cpa/sol"})
+    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
+    assert spawn["routes"] == [] and spawn["children"] == 0
+    assert SOL in out and "claude-alr" in out and "[cpa]" in out
+
+
 def test_orchestrator_only_hint_names_no_retired_id(home):
     from hermes_cli.model_policy import flagship_model_error
 

@@ -238,9 +238,10 @@ def route_unpinned(
 ) -> tuple[Optional[str], Optional[str]]:
     """``(lane, refusal)`` for a model named WITHOUT a provider that would run on ``lane``.
 
-    ``(None, None)``: ``lane`` serves it, or its list cannot be read (unchanged). ``(other, None)``:
-    ``lane``'s list lacks it and the routing config names exactly one lane that serves it
-    (a verified lane beats one whose list cannot be read). ``(None, text)``: refuse, naming the
+    ``(None, None)``: ``lane`` serves it, or its list cannot be read and the routing config names
+    no lane for the model or names ``lane`` itself. ``(other, None)``: ``lane`` does not serve it
+    (list lacks it, or is unreadable while the config names only other lanes) and exactly one
+    such lane has a readable list containing it. ``(None, text)``: refuse, naming the
     model, ``lane`` and the serving lanes (t_91d3ca1d: ``gpt-6.2-sol`` on claude-alr died as a
     false context-length error).
     """
@@ -252,25 +253,25 @@ def route_unpinned(
     # (Prism d0bf9d95e728).
     model = str(slot_resolve(model)[0] or model)
     verdict = resolve(lane, model, resolve_aliases=False)
-    if verdict.ok:
+    if verdict.ok and verdict.reason != "unverifiable":
         return None, None
-    known, unverified = [], []
-    for other in routing_lanes_for(model, config):
-        if other == lane:
-            continue
-        reason = resolve(other, model, resolve_aliases=False).reason
-        if reason == "known":
-            known.append(other)
-        elif reason == "unverifiable":
-            unverified.append(other)
-    serving = known or unverified
-    if len(serving) == 1:
-        return serving[0], None
-    named = ", ".join(serving) if serving else "none"
+    routed = routing_lanes_for(model, config)
+    # An unreadable list (the Claude relays read 0 ids) counts as "not served" only when the
+    # routing config names lanes for the model and none of them is this lane (operator r3).
+    if verdict.ok and (lane in routed or not routed):
+        return None, None
+    others = [o for o in routed if o != lane]
+    # Only a lane whose list was read and contains the model is picked (Prism c55b8b4a5d66).
+    known = [o for o in others if resolve(o, model, resolve_aliases=False).reason == "known"]
+    if len(known) == 1:
+        return known[0], None
+    named = ", ".join(known or others) if (known or others) else "none"
+    why = (f"{lane}'s model list cannot be read" if verdict.ok
+           else str(UnknownModel(lane, model, verdict.valid_ids, flag=flag)))
     return None, (
-        f"{UnknownModel(lane, model, verdict.valid_ids, flag=flag)}. No provider was given, so it "
-        f"would run on {lane}; lanes the routing config names for {model}: [{named}]. "
-        f"Pass {provider_flag}."
+        f"{why}. No provider was given, so {model} would run on {lane}; lanes the routing config "
+        f"names for {model}{'' if known else ' (none with a readable list that has it)'}: "
+        f"[{named}]. Pass {provider_flag}."
     )
 
 
