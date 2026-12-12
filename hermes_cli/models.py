@@ -1388,46 +1388,6 @@ def _fast_model_base(model_id: Optional[str]) -> str:
     return normalize_fast_model_id(model_id)
 
 
-#: Model facts view ``speed_tiers`` words for the Priority / Codex Fast tier.
-_VIEW_FAST_TIERS = frozenset({"priority", "fast"})
-
-
-def _view_speed_tiers(model_id: Optional[str]) -> Optional[frozenset[str]]:
-    """``model_id``'s view-row ``speed_tiers`` (``config/model-meta.json``), else None. Read only for an
-    id the built-in Fast lists and price tables do not know, and only with a price on the same row:
-    for such an id the row IS its Fast contract. A row never changes a built-in id's Fast answer."""
-    try:
-        if _builtin_fast_known(model_id):
-            return None
-        from hermes_cli.model_registry import registry_speed_tiers
-
-        return registry_speed_tiers(str(model_id or ""))
-    except Exception:
-        return None
-
-
-def _builtin_fast_known(model_id: Optional[str]) -> bool:
-    """A built-in table answers ``model_id``'s Fast tier: a fast-mode contract list, the Ultrafast /
-    Anthropic Fast / Grok 4.6 checks, or the built-in price snapshot."""
-    from agent.model_metadata import is_grok_46_family
-    from agent.usage_pricing import builtin_prices_model
-
-    base = _fast_model_base(model_id)
-    return (
-        any(base in contract["models"] for contract in FAST_MODE_CAPABILITY_CATALOG.values())
-        or model_supports_ultrafast(model_id)
-        or _is_anthropic_fast_model(model_id)
-        or is_grok_46_family(str(model_id or ""))
-        or builtin_prices_model(model_id)
-    )
-
-
-def _fast_tier_listed(model_id: Optional[str], builtin: bool) -> bool:
-    """The view row's Priority/Fast answer for ``model_id`` when it has ``speed_tiers``, else ``builtin``."""
-    tiers = _view_speed_tiers(model_id)
-    return builtin if tiers is None else bool(tiers & _VIEW_FAST_TIERS)
-
-
 def _resolve_ultrafast_capability(
     *, provider: str, api_mode: str, model: Optional[str], route: str
 ) -> FastModeCapability:
@@ -1525,7 +1485,7 @@ def resolve_fast_mode_capability(
         "codex_responses",
     }:
         models = openai_contract["models"]
-        supported = _fast_tier_listed(model, base in models)
+        supported = base in models
         return FastModeCapability(
             supported=supported,
             family="openai_priority",
@@ -1541,7 +1501,7 @@ def resolve_fast_mode_capability(
         and normalized_mode == "codex_responses"
     ):
         models = codex_contract["models"]
-        supported = _fast_tier_listed(model, base in models)
+        supported = base in models
         return FastModeCapability(
             supported=supported,
             family="codex_fast",
@@ -1619,9 +1579,6 @@ def _native_fast_route(model_id: Optional[str]) -> Optional[tuple[str, str]]:
     for family, provider, api_mode in _NATIVE_FAST_ROUTES:
         if base in FAST_MODE_CAPABILITY_CATALOG[family]["models"]:
             return provider, api_mode
-    # An OpenAI id whose view row lists the Priority tier is documented on the same native route.
-    if _is_openai_fast_model(model_id) and _fast_tier_listed(model_id, False):
-        return "openai-api", "codex_responses"
     return None
 
 
@@ -1707,10 +1664,6 @@ def model_supports_fast_mode(model_id: Optional[str]) -> bool:
     """Return whether Hermes should expose the /fast toggle for this model."""
     from agent.model_metadata import is_grok_46_family
 
-    tiers = _view_speed_tiers(model_id)
-    if tiers is not None:
-        # A row enables Priority/Fast only; Ultrafast stays with the built-in tables, which carry its tariff.
-        return bool(tiers & _VIEW_FAST_TIERS) or model_supports_ultrafast(model_id)
     return (
         _is_anthropic_fast_model(model_id)
         or _is_openai_fast_model(model_id)
@@ -1779,8 +1732,6 @@ def resolve_fast_mode_overrides(
         return None
     if normalized_tier == "ultrafast":
         return {"service_tier": "ultrafast"} if model_supports_ultrafast(model_id) else None
-    if not _fast_tier_listed(model_id, True):  # a view row with no Priority/Fast tier
-        return None
     return {"speed": "fast"} if _is_anthropic_fast_model(model_id) else {"service_tier": "priority"}
 
 

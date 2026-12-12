@@ -497,49 +497,8 @@ def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
     """``{input, output[, cache_read, cache_write]}`` USD per million tokens as decimal strings,
     from the registry view, else None (also None when ``input`` or ``output`` is missing or any
     rate is not a non-negative number)."""
-    priced = registry_pricing_with_tier(model)
-    return priced[0] if priced else None
-
-
-def registry_pricing_tier(model: Optional[str]) -> Optional[tuple[int, dict[str, str]]]:
-    """``(above_input_tokens, rates)`` from the row's ``pricing.tiers``, else None (see
-    :func:`registry_pricing_with_tier`)."""
-    priced = registry_pricing_with_tier(model)
-    return priced[1] if priced else None
-
-
-def registry_pricing_with_tier(
-    model: Optional[str],
-) -> Optional[tuple[dict[str, str], Optional[tuple[int, dict[str, str]]]]]:
-    """``(rates, tier)`` from ONE read of the row: :func:`registry_pricing`'s rates and the
-    ``pricing.tiers`` entry, else None when the row has no usable base rates.
-
-    The runtime's price entry holds one tier, so the lowest-threshold valid tier is the one read
-    (``None`` when there is none); a tier's rates follow the base rates' rules (``input`` and
-    ``output`` required, decimal strings). A malformed tier is skipped. Both come from the same row
-    object, so a rewrite of the view between two reads cannot pair a validated row with another.
-    """
     row = _meta_row(model)
     pricing = row.get("pricing") if row else None
-    rates = _pricing_rates(pricing)
-    if rates is None:
-        return None
-    tiers = pricing.get("tiers")
-    best: Optional[tuple[int, dict[str, str]]] = None
-    for tier in tiers if isinstance(tiers, list) else ():
-        if not isinstance(tier, dict):
-            continue
-        threshold = tier.get("above_input_tokens")
-        if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold <= 0:
-            continue
-        tier_rates = _pricing_rates(tier)
-        if tier_rates is not None and (best is None or threshold < best[0]):
-            best = (threshold, tier_rates)
-    return rates, best
-
-
-def _pricing_rates(pricing: Any) -> Optional[dict[str, str]]:
-    """Validated ``{input, output[, cache_read, cache_write]}`` decimal strings of one rates dict, else None."""
     if not isinstance(pricing, dict):
         return None
     out: dict[str, str] = {}
@@ -561,49 +520,17 @@ def _pricing_rates(pricing: Any) -> Optional[dict[str, str]]:
     return out if "input" in out and "output" in out else None
 
 
-#: Hermes-side picker alias of a Codex id; it shares its base id's row for family,
-#: lane windows and speed tiers (pricing and the API context keep their exact-id lookup).
+#: Hermes-side picker alias of a Codex id; for ``family`` it reads its base id's row.
 _PICKER_ALIAS_SUFFIX = "-900k"
-
-
-def _meta_row_or_base(model: Optional[str]) -> Optional[dict]:
-    row = _meta_row(model)
-    if row is None and isinstance(model, str) and model.strip().lower().endswith(_PICKER_ALIAS_SUFFIX):
-        row = _meta_row(model.strip()[: -len(_PICKER_ALIAS_SUFFIX)])
-    return row
 
 
 def registry_family(model: Optional[str]) -> Optional[str]:
     """The row's ``family`` (lower-cased), else None. A ``-900k`` alias reads its base id's row."""
-    row = _meta_row_or_base(model)
+    row = _meta_row(model)
+    if row is None and isinstance(model, str) and model.strip().lower().endswith(_PICKER_ALIAS_SUFFIX):
+        row = _meta_row(model.strip()[: -len(_PICKER_ALIAS_SUFFIX)])
     family = row.get("family") if row else None
     return family.strip().lower() if isinstance(family, str) and family.strip() else None
-
-
-def registry_lane_context(model: Optional[str], lane: str) -> dict[str, int]:
-    """``{"advertised": int, "verified": int}`` (each optional) from the row's ``lane_context[lane]``.
-    Non-positive or non-integer values are dropped; no row is ``{}``."""
-    row = _meta_row_or_base(model)
-    lanes = row.get("lane_context") if row else None
-    entry = lanes.get(lane) if isinstance(lanes, dict) else None
-    if not isinstance(entry, dict):
-        return {}
-    return {
-        key: value for key in ("advertised", "verified")
-        if isinstance(value := entry.get(key), int) and not isinstance(value, bool) and value > 0
-    }
-
-
-def registry_speed_tiers(model: Optional[str]) -> Optional[frozenset[str]]:
-    """The row's ``speed_tiers`` (lower-cased), else None. A row that lists ``[]`` is an empty set:
-    the id has no fast tier; a non-empty list with no usable string is None (built-in tables).
-    A paid tier needs a price on the same row: a row without usable base rates is None too."""
-    row = _meta_row_or_base(model)
-    tiers = row.get("speed_tiers") if row else None
-    if not isinstance(tiers, list) or _pricing_rates(row.get("pricing")) is None:
-        return None
-    out = frozenset(t.strip().lower() for t in tiers if isinstance(t, str) and t.strip())
-    return out if out or not tiers else None  # ``[]`` opts out; a list with no usable word is unreadable
 
 
 __all__ = [
@@ -612,11 +539,7 @@ __all__ = [
     "model_meta_view",
     "registry_context_length",
     "registry_family",
-    "registry_lane_context",
     "registry_pricing",
-    "registry_pricing_tier",
-    "registry_pricing_with_tier",
-    "registry_speed_tiers",
     "slot_canonicalise",
     "slot_resolve",
     "slot_store_note",

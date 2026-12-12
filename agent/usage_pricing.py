@@ -3213,19 +3213,10 @@ def _effective_pricing_entry(
     return entry
 
 
-def _builtin_snapshot_entry(route: BillingRoute) -> Optional[PricingEntry]:
-    """The built-in snapshot entry the route would read with no registry row (the openrouter
-    branch of ``_resolve_pricing_entry`` reads its own snapshot, then OpenAI's official one)."""
-    if route.provider == "openrouter":
-        return _OFFICIAL_DOCS_PRICING.get(("openrouter", route.model.lower())) or _lookup_official_docs_pricing(
-            BillingRoute(provider="openai", model=route.model, base_url=route.base_url,
-                         billing_mode="official_docs_snapshot"))
-    return _lookup_official_docs_pricing(route)
-
-
 def builtin_prices_model(model: Optional[str]) -> bool:
     """True when the built-in snapshot tables price ``model`` (or its ``-900k`` picker base) on its
-    vendor's route. The registry view adds facts only for ids this answers False for."""
+    vendor's route. Read-only; ``agent.reasoning_effort`` uses it so a registry row's ``family`` is
+    read only for an id the built-in tables do not know."""
     bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
     if not bare:
         return False
@@ -3237,19 +3228,13 @@ def builtin_prices_model(model: Optional[str]) -> bool:
 
 
 def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
-    """Slot aliases P7 (t_efde9d1a): the registry row's price (config/model-meta.json) for an id the
-    built-in snapshot tables do not price; None (built-in entry, no view, no row, no input+output)
-    falls back. A row adds a price, it never changes a built-in one (operator ruling 2026-12-11)."""
-    from hermes_cli.model_registry import registry_pricing_with_tier
+    """Slot aliases P7 (t_efde9d1a): the registry row's price (config/model-meta.json), read
+    before the built-in snapshot tables; None (no view, no row, no input+output) falls back."""
+    from hermes_cli.model_registry import registry_pricing
 
-    if _builtin_snapshot_entry(route) is not None:
+    rates = registry_pricing(route.model)
+    if rates is None:
         return None
-    priced = registry_pricing_with_tier(route.model)
-    if priced is None:
-        return None
-    # ``pricing.tiers``: the row's above-threshold rates (one tier), read with the rates in one go.
-    rates, tier = priced
-    above = tier[1] if tier else {}
     return PricingEntry(
         input_cost_per_million=Decimal(rates["input"]),
         output_cost_per_million=Decimal(rates["output"]),
@@ -3257,11 +3242,6 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
         cache_write_cost_per_million=Decimal(rates["cache_write"]) if "cache_write" in rates else None,
         source="official_docs_snapshot",
         pricing_version="model-registry",
-        tier_threshold_tokens=tier[0] if tier else None,
-        input_cost_per_million_above=Decimal(above["input"]) if "input" in above else None,
-        output_cost_per_million_above=Decimal(above["output"]) if "output" in above else None,
-        cache_read_cost_per_million_above=Decimal(above["cache_read"]) if "cache_read" in above else None,
-        cache_write_cost_per_million_above=Decimal(above["cache_write"]) if "cache_write" in above else None,
     )
 
 

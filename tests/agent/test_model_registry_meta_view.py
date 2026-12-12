@@ -61,13 +61,11 @@ def test_slot_name_reads_its_ids_row(home):
 
 
 def test_registry_row_wins_over_builtin_table(home):
-    builtin = get_pricing_entry("claude-sonnet-5-5", provider="anthropic")
     _meta(home, {KNOWN: {"context": 123_456}, "claude-sonnet-5-5": {"pricing": {"input": 9, "output": 99}}})
     assert get_model_context_length(KNOWN, provider="cpa") == 123_456
     assert get_model_context_length(f"cpa/{KNOWN}", provider="cpa") == 123_456
-    # a direct route: a row prices only an id the built-in snapshot does not (operator ruling 2026-12-11,
-    # hermes-agent#917): the built-in price stands
-    assert builtin is not None and get_pricing_entry("claude-sonnet-5-5", provider="anthropic") == builtin
+    # a direct route: the registry row replaces the built-in snapshot price
+    assert get_pricing_entry("claude-sonnet-5-5", provider="anthropic").output_cost_per_million == Decimal("99")
 
 
 # Prism df9e5fd55d0d (Apollo 2026-11-20): on a metered relay route (provider openrouter: cpa,
