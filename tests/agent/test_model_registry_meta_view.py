@@ -17,6 +17,7 @@ from hermes_cli.model_registry import registry_context_length, registry_pricing
 
 FRESH = "gpt-9-sol"  # in no built-in table
 KNOWN = "gpt-6.2-sol"  # in the built-in tables
+PREFIXED = "gpt-6.2-sol-pro"  # in no table as an exact key; built-in windows match it by substring
 
 
 def _write(root, name, body):
@@ -60,12 +61,22 @@ def test_slot_name_reads_its_ids_row(home):
     assert get_pricing_entry("sol", provider="cpa").input_cost_per_million == Decimal("3")
 
 
-def test_registry_row_wins_over_builtin_table(home):
+def test_registry_row_wins_over_builtin_prefix_match(home):
+    _meta(home, {PREFIXED: {"context": 123_456, "pricing": {"input": 9, "output": 99}}})
+    assert get_model_context_length(PREFIXED, provider="cpa") == 123_456
+    assert get_model_context_length(f"cpa/{PREFIXED}", provider="cpa") == 123_456
+    assert get_pricing_entry(PREFIXED, provider="openai").output_cost_per_million == Decimal("99")
+
+
+def test_builtin_id_ignores_registry_row(home):
+    """One-row rollout PR1 (t_856b2f96): a row adds an id, it never changes a built-in one."""
+    want_ctx = get_model_context_length(KNOWN, provider="cpa")
+    want_price = get_pricing_entry("claude-sonnet-5-5", provider="anthropic")
     _meta(home, {KNOWN: {"context": 123_456}, "claude-sonnet-5-5": {"pricing": {"input": 9, "output": 99}}})
-    assert get_model_context_length(KNOWN, provider="cpa") == 123_456
-    assert get_model_context_length(f"cpa/{KNOWN}", provider="cpa") == 123_456
-    # a direct route: the registry row replaces the built-in snapshot price
-    assert get_pricing_entry("claude-sonnet-5-5", provider="anthropic").output_cost_per_million == Decimal("99")
+    assert get_model_context_length(KNOWN, provider="cpa") == want_ctx != 123_456
+    assert get_model_context_length(f"cpa/{KNOWN}", provider="cpa") == want_ctx
+    assert get_pricing_entry("claude-sonnet-5-5", provider="anthropic") == want_price
+    assert want_price.output_cost_per_million != Decimal("99")
 
 
 # Prism df9e5fd55d0d (Apollo 2026-11-20): on a metered relay route (provider openrouter: cpa,
@@ -146,26 +157,26 @@ BIG_ROW = {"context": 1_100_000}
 
 
 def test_codex_oauth_lane_window_beats_registry_row(home):
-    want = get_model_context_length(KNOWN, provider="openai-codex")
+    want = get_model_context_length(PREFIXED, provider="openai-codex")
     assert want != 1_100_000
-    _meta(home, {KNOWN: BIG_ROW})
-    assert get_model_context_length(KNOWN, provider="openai-codex") == want
+    _meta(home, {PREFIXED: BIG_ROW})
+    assert get_model_context_length(PREFIXED, provider="openai-codex") == want
 
 
 def test_codex_subscription_proxy_lane_window_beats_registry_row(home, monkeypatch):
     import agent.model_metadata as mm
     monkeypatch.setattr(mm, "provider_serves_codex_subscription", lambda p: p == "cpa")
-    want = get_model_context_length(KNOWN, provider="cpa")
+    want = get_model_context_length(PREFIXED, provider="cpa")
     assert want != 1_100_000
-    _meta(home, {KNOWN: BIG_ROW})
-    assert get_model_context_length(KNOWN, provider="cpa") == want
+    _meta(home, {PREFIXED: BIG_ROW})
+    assert get_model_context_length(PREFIXED, provider="cpa") == want
 
 
 def test_copilot_lane_window_beats_registry_row(home, monkeypatch):
     import hermes_cli.models as models
     monkeypatch.setattr(models, "get_copilot_model_context", lambda model, api_key=None: 128_000)
-    _meta(home, {KNOWN: BIG_ROW})
-    assert get_model_context_length(KNOWN, provider="copilot") == 128_000
+    _meta(home, {PREFIXED: BIG_ROW})
+    assert get_model_context_length(PREFIXED, provider="copilot") == 128_000
 
 
 def test_lane_window_provider_uses_registry_row_when_lane_has_none(home):
