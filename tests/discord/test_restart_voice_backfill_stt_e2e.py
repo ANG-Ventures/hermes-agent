@@ -25,7 +25,7 @@ event arriving while the recovered note is mid-STT, live delivery then restart, 
 boot, speech-service failure, Discord download failure, restart between download and
 transcription, unauthorized author, quiet channel.  Synthetic ids and audio only.
 
-Three scenarios are strict xfails: each reproduces a gap on main and turns into an XPASS
+Two scenarios are strict xfails: each reproduces a gap on main and turns into an XPASS
 (a failure) once its fix lands, so the marker must be removed with the fix.
 """
 from __future__ import annotations
@@ -241,6 +241,7 @@ class _Channel:
         self.topic = None
         self.messages: list = []
         self.history_calls = 0
+        self.last_message_id = None
         self.send = AsyncMock(return_value=SimpleNamespace(id=1, channel=None))
 
     def history(self, *, after=None, oldest_first=True, limit=50, before=None):
@@ -541,12 +542,6 @@ async def test_unauthorized_voice_note_is_neither_downloaded_nor_transcribed(env
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason="quiet-channel recovery is not on main yet: a channel last active more than "
-           "restart_backfill_lookback_seconds (900 s) ago is never scanned. Lands with the Discord "
-           "quiet-channel recovery change; drop this marker then.",
-)
 async def test_voice_note_in_quiet_channel_is_recovered(env):
     """Restart after 31 min of channel silence; the voice note itself is seconds old."""
     boot = _Boot(env.home, env.channel, env.speech, env.model_inputs)
@@ -554,6 +549,8 @@ async def test_voice_note_in_quiet_channel_is_recovered(env):
     msg = _voice_message(env.channel, _Author(_ALLOWED_USER_ID, "owner"),
                          _VoiceAttachment(synthetic_ogg_opus(1200)), offset_s=-5.0)
     env.channel.messages = [msg]
+    # What the fresh gateway connect fills into the client cache: the channel's newest message.
+    env.channel.last_message_id = msg.id
 
     await boot.adapter._backfill_missed_messages()
     await boot.settle()
