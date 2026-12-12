@@ -532,11 +532,11 @@ def model_meta_view() -> dict[str, dict]:
 
 
 def _meta_row(model: Optional[str]) -> Optional[dict]:
-    if not isinstance(model, str) or not model.strip():
-        return None
-    resolved = slot_resolve(model.strip())[0] or ""
-    view = model_meta_view()
-    return view.get(resolved.lower()) or view.get(_split_prefixed(resolved)[1].lower())
+    """The registry row of ``model`` (a slot resolves first), or None. A built-in id has no row: the
+    built-in tables answer for it alone (:func:`agent.model_identity.model_identity`, t_856b2f96)."""
+    from agent.model_identity import model_identity
+
+    return model_identity(model).row
 
 
 def registry_context_length(model: Optional[str]) -> Optional[int]:

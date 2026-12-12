@@ -157,16 +157,14 @@ def is_astra_model(model: Optional[str]) -> bool:
 
 
 def _builtin_knows_family(bare: str) -> bool:
-    """The built-in tables already decide ``bare``'s effort family: a GPT-5.6 / GPT-6 tier prefix, a
-    Daybreak alias, or an id the built-in price snapshot carries. Fails closed (True) when unreadable."""
-    if bare.startswith(NO_DISABLE_TIER_PREFIXES + GPT6_TIER_PREFIXES) or "gpt-5.6" in bare or bare in DAYBREAK_MODEL_IDS:
+    """The built-in tables already decide ``bare``'s effort family: a GPT-5.6 / GPT-6 tier prefix (the family
+    rule keys on those prefixes, not on table keys), or a built-in id per the one answer,
+    :func:`agent.model_identity.model_identity` (never raises; an error there is built-in)."""
+    if bare.startswith(NO_DISABLE_TIER_PREFIXES + GPT6_TIER_PREFIXES) or "gpt-5.6" in bare:
         return True
-    try:
-        from agent.usage_pricing import builtin_prices_model
+    from agent.model_identity import model_identity
 
-        return builtin_prices_model(bare)
-    except Exception:
-        return True
+    return model_identity(bare).builtin
 
 
 def is_no_disable_model(model: Optional[str]) -> bool:
