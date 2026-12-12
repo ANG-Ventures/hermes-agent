@@ -86,3 +86,59 @@ def test_typed_block_still_refuses_typed_or_live_blocked_cards(kanban_home, monk
         assert kb.block_task(conn, live, reason="race", kind="needs_input") is False
         assert kb.block_task(conn, live, reason="no kind") is False
         assert kb.get_task(conn, live).block_kind is None
+
+
+@pytest.mark.parametrize("parent_first", [True, False])
+def test_dependency_block_on_creation_hold_routes_to_todo(kanban_home, parent_first):
+    """t_9ce6e597 / t_8b6a1648: created blocked, linked to an open blocks parent,
+    then ``block --kind dependency``. The card goes to ``todo`` (not classified
+    in place into a sticky explicit block) and is promoted when the parent closes."""
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
+        if parent_first:
+            child = kb.create_task(conn, title="child", assignee="worker",
+                                   parents=[parent], initial_status="blocked")
+        else:
+            child = kb.create_task(conn, title="child", assignee="worker",
+                                   initial_status="blocked")
+            kb.link_tasks(conn, parent, child)
+        assert kb.get_task(conn, child).status == "blocked"
+
+        assert kb.block_task(conn, child, reason="waits on parent", kind="dependency") is True
+
+        after = kb.get_task(conn, child)
+        assert (after.status, after.block_kind) == ("todo", "dependency")
+        kinds = [e.kind for e in kb.list_events(conn, child)]
+        assert "dependency_wait" in kinds
+        assert not any(
+            e.kind == "blocked" and (e.payload or {}).get("classified_in_place")
+            for e in kb.list_events(conn, child)
+        )
+        assert kb.recompute_ready(conn) == 0  # parent still open
+
+        kb.claim_task(conn, parent)
+        kb.complete_task(conn, parent, result="done")
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, child).status == "ready"
+
+
+def test_dependency_block_on_breaker_park_still_classified_in_place(kanban_home, monkeypatch):
+    """Control: an untyped, run-free breaker park keeps the classify-in-place
+    path even for kind=dependency with an open parent."""
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
+        tid = kb.create_task(conn, title="ceiling", assignee="worker", max_runtime_seconds=1)
+        _time_out_once(conn, tid)
+        _time_out_once(conn, tid)
+        assert kb.get_task(conn, tid).status == "blocked"
+        kb.link_tasks(conn, parent, tid)
+        assert kb.get_task(conn, tid).status == "blocked"
+
+        assert kb.block_task(conn, tid, reason="waits", kind="dependency") is True
+
+        after = kb.get_task(conn, tid)
+        assert (after.status, after.block_kind, after.block_recurrences) == ("blocked", "dependency", 1)
+        classified = [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+        assert len(classified) == 1 and classified[0].payload.get("classified_in_place") is True
+        assert "dependency_wait" not in [e.kind for e in kb.list_events(conn, tid)]

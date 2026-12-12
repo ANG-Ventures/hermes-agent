@@ -14660,7 +14660,16 @@ def block_task(
         # later (#117363). Classify in place; never re-type or flap status. A
         # caller asserting run ownership (``expected_run_id``) cannot own a
         # parked card -- its run is over -- so it is refused like any stale worker.
-        if cur_row["status"] == "blocked":
+        # A creation hold (initial_status=blocked) typed as a dependency wait is
+        # not a breaker park: classifying it would make it an explicit sticky
+        # block recompute_ready never releases. It takes the todo route below
+        # (an open parent is guaranteed by the refusal above; t_d1fe37b3).
+        creation_dependency_wait = (
+            kind == "dependency" and cur_row["status"] == "blocked"
+            and expected_run_id is None and _row_get(cur_row, "block_kind") is None
+            and _latest_block_source(conn, task_id) == "initial_status"
+        )
+        if cur_row["status"] == "blocked" and not creation_dependency_wait:
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
             classified = conn.execute(
@@ -14704,7 +14713,7 @@ def block_task(
                        worker_pid    = NULL,
                        block_kind    = ?
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'review')
+                   AND status IN ('running', 'ready', 'review', 'blocked')
                 """ + ("" if expected_run_id is None else " AND current_run_id = ?"),
                 (kind, task_id) if expected_run_id is None
                 else (kind, task_id, int(expected_run_id)),
