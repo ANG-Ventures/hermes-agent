@@ -343,6 +343,11 @@ def record_response_usage(
                 "latency_s": api_duration,
                 "composition": call_composition,
                 "provider": _route["provider"],
+                # Pricing identity only; `provider` stays the dispatch provider. Set only when
+                # it differs, so a row on any other route is byte-identical to before.
+                **({"billing_provider": _bp} if (_bp := billing_provider_with_requested(
+                    _route["provider"], getattr(agent, "requested_provider", None),
+                )) != _route["provider"] else {}),
                 "model": _route["model"],
                 "base_url": _route["base_url"],
             })
