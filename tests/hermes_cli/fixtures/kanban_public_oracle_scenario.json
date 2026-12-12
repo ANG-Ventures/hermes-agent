@@ -1,0 +1,1697 @@
+{
+ "clock_start": 1900000000,
+ "steps": [
+  {
+   "id": "write_config",
+   "surface": "write_file",
+   "path": "{home}/config.yaml",
+   "content": "kanban:\n  dispatch_load_gate:\n    enabled: false\nproviders:\n  oracle-provider:\n    base_url: http://127.0.0.1:9/v1\n    api_key: test\n"
+  },
+  {
+   "id": "create_unhomed_refused",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Oracle unhomed",
+    "--assignee",
+    "oracle-worker"
+   ],
+   "expect": {
+    "exit": 2,
+    "out_contains": [
+     "no home session"
+    ],
+    "no_writes": true,
+    "row_delta": {
+     "tasks": 0
+    }
+   }
+  },
+  {
+   "id": "create_parent",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Oracle parent",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--json"
+   ],
+   "capture": {
+    "P": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "P": "ready"
+    },
+    "new_events": [
+     {
+      "card": "P",
+      "kind": "created"
+     }
+    ],
+    "row_delta": {
+     "tasks": 1
+    }
+   }
+  },
+  {
+   "id": "create_child",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Oracle child",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--parent",
+    "{P}",
+    "--json"
+   ],
+   "capture": {
+    "C": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "todo"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "created"
+     },
+     {
+      "card": "C",
+      "kind": "dependency_wait"
+     }
+    ],
+    "row_delta": {
+     "tasks": 1,
+     "task_links": 1
+    }
+   }
+  },
+  {
+   "id": "claim_child_gated",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 1,
+    "out_contains": [
+     "cannot claim"
+    ],
+    "status": {
+     "C": "todo"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "claim_rejected"
+     }
+    ],
+    "row_delta": {
+     "task_runs": 0
+    }
+   }
+  },
+  {
+   "id": "claim_parent",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{P}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "P": "running"
+    },
+    "new_events": [
+     {
+      "card": "P",
+      "kind": "claimed"
+     }
+    ],
+    "row_delta": {
+     "task_runs": 1
+    }
+   }
+  },
+  {
+   "id": "claim_parent_again",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{P}"
+   ],
+   "expect": {
+    "exit": 1,
+    "out_contains": [
+     "cannot claim"
+    ],
+    "status": {
+     "P": "running"
+    },
+    "row_delta": {
+     "task_runs": 0
+    }
+   }
+  },
+  {
+   "id": "complete_parent",
+   "surface": "cli",
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "argv": [
+    "--board",
+    "default",
+    "complete",
+    "{P}",
+    "--summary",
+    "parent done",
+    "--force"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "P": "done",
+     "C": "ready"
+    },
+    "new_events": [
+     {
+      "card": "P",
+      "kind": "completed"
+     },
+     {
+      "card": "C",
+      "kind": "promoted"
+     }
+    ]
+   }
+  },
+  {
+   "id": "claim_child_after_gate",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "claimed"
+     }
+    ],
+    "row_delta": {
+     "task_runs": 1
+    }
+   }
+  },
+  {
+   "id": "tool_show",
+   "surface": "tool",
+   "tool": "kanban_show",
+   "args": {},
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "Oracle child"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_heartbeat",
+   "surface": "tool",
+   "tool": "kanban_heartbeat",
+   "args": {
+    "note": "half way"
+   },
+   "advance": 30,
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "heartbeat"
+     }
+    ]
+   }
+  },
+  {
+   "id": "bridge_auto_heartbeat",
+   "surface": "bridge",
+   "bridge": "heartbeat",
+   "advance": 30,
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "returned": true,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "heartbeat"
+     }
+    ]
+   }
+  },
+  {
+   "id": "bridge_inject_seed",
+   "surface": "bridge",
+   "bridge": "inject_comments",
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "returned": false,
+    "no_writes": true
+   }
+  },
+  {
+   "id": "cli_operator_comment",
+   "surface": "cli",
+   "env": {
+    "HERMES_PROFILE": "oracle-operator"
+   },
+   "argv": [
+    "--board",
+    "default",
+    "comment",
+    "{C}",
+    "please also check the edge case"
+   ],
+   "expect": {
+    "exit": 0,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "commented"
+     }
+    ],
+    "row_delta": {
+     "task_comments": 1
+    }
+   }
+  },
+  {
+   "id": "bridge_inject_steer",
+   "surface": "bridge",
+   "bridge": "inject_comments",
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "returned": true,
+    "out_contains": [
+     "please also check the edge case"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_comment",
+   "surface": "tool",
+   "tool": "kanban_comment",
+   "args": {
+    "task_id": "{C}",
+    "body": "worker note"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "commented"
+     }
+    ],
+    "row_delta": {
+     "task_comments": 1
+    }
+   }
+  },
+  {
+   "id": "write_attachment_src",
+   "surface": "write_file",
+   "path": "{home}/src/evidence.txt",
+   "content": "oracle evidence bytes\n"
+  },
+  {
+   "id": "tool_attach",
+   "surface": "tool",
+   "tool": "kanban_attach",
+   "args": {
+    "path": "{home}/src/evidence.txt"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "attached"
+     }
+    ],
+    "row_delta": {
+     "task_attachments": 1
+    },
+    "files": {
+     "/evidence.txt": true
+    }
+   }
+  },
+  {
+   "id": "tool_attachments",
+   "surface": "tool",
+   "tool": "kanban_attachments",
+   "args": {},
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "evidence.txt"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "cli_attach",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "attach",
+    "{C}",
+    "{home}/src/evidence.txt",
+    "--name",
+    "second.txt"
+   ],
+   "expect": {
+    "exit": 0,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "attached"
+     }
+    ],
+    "row_delta": {
+     "task_attachments": 1
+    },
+    "files": {
+     "/second.txt": true
+    }
+   }
+  },
+  {
+   "id": "cli_attachments",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "attachments",
+    "{C}",
+    "--json"
+   ],
+   "expect": {
+    "exit": 0,
+    "out_contains": [
+     "evidence.txt",
+     "second.txt"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_block_refused_shape",
+   "surface": "tool",
+   "tool": "kanban_block",
+   "args": {
+    "reason": "need a decision on the edge case",
+    "kind": "needs_input"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "out_contains": [
+     "Need:"
+    ],
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_attachment_read",
+   "surface": "tool",
+   "tool": "kanban_attachment_read",
+   "args": {
+    "attachment_id": 1
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "oracle evidence bytes"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "cli_attach_rm",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "attach-rm",
+    "2"
+   ],
+   "expect": {
+    "exit": 0,
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "attachment_removed"
+     }
+    ],
+    "row_delta": {
+     "task_attachments": -1
+    },
+    "files": {
+     "/second.txt": false,
+     "/evidence.txt": true
+    }
+   }
+  },
+  {
+   "id": "tool_block",
+   "surface": "tool",
+   "tool": "kanban_block",
+   "args": {
+    "kind": "needs_input",
+    "reason": "Need: pick option A or B for the edge case\nWhy: the fix differs per option\nHow to reply: 'A' or 'B'\n  A) keep   B) drop"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "blocked"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "blocked"
+     }
+    ]
+   }
+  },
+  {
+   "id": "unblock_foreign_session_refused",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "unblock",
+    "{C}"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s2"
+   },
+   "expect": {
+    "exit": 1,
+    "out_contains": [
+     "home session is oracle-s1"
+    ],
+    "status": {
+     "C": "blocked"
+    },
+    "no_writes": true
+   }
+  },
+  {
+   "id": "unblock_home_session",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "unblock",
+    "{C}"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "ready"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "unblocked"
+     }
+    ]
+   }
+  },
+  {
+   "id": "show_read_only",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "show",
+    "{C}",
+    "--json"
+   ],
+   "expect": {
+    "exit": 0,
+    "no_writes": true
+   }
+  },
+  {
+   "id": "claim_child_second_run",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    },
+    "row_delta": {
+     "task_runs": 1
+    }
+   }
+  },
+  {
+   "id": "tool_request_review",
+   "surface": "tool",
+   "tool": "kanban_request_review",
+   "args": {
+    "summary": "implemented and verified"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "review"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "review_requested"
+     }
+    ]
+   }
+  },
+  {
+   "id": "show_after_review",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "show",
+    "{C}",
+    "--json"
+   ],
+   "expect": {
+    "exit": 0,
+    "out_contains": [
+     "review"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "claim_review_sessionless_refused",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}",
+    "--review"
+   ],
+   "expect": {
+    "exit": 1,
+    "out_contains": [
+     "no session identity"
+    ],
+    "status": {
+     "C": "review"
+    },
+    "no_writes": true
+   }
+  },
+  {
+   "id": "claim_review",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}",
+    "--review"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1",
+    "HERMES_PROFILE": "oracle-reviewer"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "claimed"
+     }
+    ],
+    "row_delta": {
+     "task_runs": 1
+    }
+   }
+  },
+  {
+   "id": "request_changes",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "request-changes",
+    "{C}",
+    "edge case unhandled",
+    "--finding",
+    "edge case unhandled",
+    "--lens",
+    "all=done"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1",
+    "HERMES_PROFILE": "oracle-reviewer"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "ready"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "changes_requested"
+     },
+     {
+      "card": "C",
+      "kind": "commented"
+     }
+    ]
+   }
+  },
+  {
+   "id": "claim_child_third_run",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "complete_operator_untokened_refused",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "complete",
+    "{C}",
+    "--summary",
+    "done",
+    "--operator",
+    "oracle: closing"
+   ],
+   "expect": {
+    "exit": 1,
+    "out_contains": [
+     "operator token"
+    ],
+    "status": {
+     "C": "running"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "takeover_refused"
+     }
+    ]
+   }
+  },
+  {
+   "id": "cli_request_review",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "request-review",
+    "{C}",
+    "--summary",
+    "fixed the edge case",
+    "--force"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "review"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "review_requested"
+     }
+    ]
+   }
+  },
+  {
+   "id": "request_changes_operator_parked",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "request-changes",
+    "{C}",
+    "needs one more test",
+    "--operator",
+    "oracle: rework"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "ready"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "changes_requested"
+     },
+     {
+      "card": "C",
+      "kind": "operator_override"
+     }
+    ]
+   }
+  },
+  {
+   "id": "claim_child_fourth_run",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_request_review_again",
+   "surface": "tool",
+   "tool": "kanban_request_review",
+   "args": {
+    "summary": "added the test"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "review"
+    }
+   }
+  },
+  {
+   "id": "sendback_ci_red",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "sendback",
+    "{C}",
+    "--payload",
+    "{\"source\": \"ci-red\", \"reason\": \"ci_red\", \"summary\": \"unit test red\", \"evidence\": \"run 1\"}"
+   ],
+   "expect": {
+    "exit": 0,
+    "out_contains": [
+     "requeued"
+    ],
+    "status": {
+     "C": "ready"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "sendback"
+     }
+    ]
+   }
+  },
+  {
+   "id": "create_link_target",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Oracle link target",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--json"
+   ],
+   "capture": {
+    "D": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "D": "ready"
+    }
+   }
+  },
+  {
+   "id": "link_derived",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "link",
+    "{C}",
+    "{D}",
+    "--kind",
+    "derived-from"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "D": "ready"
+    },
+    "new_events": [
+     {
+      "card": "D",
+      "kind": "linked"
+     }
+    ],
+    "row_delta": {
+     "task_links": 1
+    }
+   }
+  },
+  {
+   "id": "link_kind_update",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "link",
+    "{C}",
+    "{D}",
+    "--kind",
+    "blocks"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "D": "todo"
+    },
+    "new_events": [
+     {
+      "card": "D",
+      "kind": "linked"
+     }
+    ],
+    "row_delta": {
+     "task_links": 0
+    }
+   }
+  },
+  {
+   "id": "unlink",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "unlink",
+    "{C}",
+    "{D}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "D": "ready"
+    },
+    "new_events": [
+     {
+      "card": "D",
+      "kind": "unlinked"
+     },
+     {
+      "card": "D",
+      "kind": "promoted"
+     }
+    ],
+    "row_delta": {
+     "task_links": -1
+    }
+   }
+  },
+  {
+   "id": "create_scheduled",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Oracle scheduled",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--json"
+   ],
+   "capture": {
+    "E": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "E": "ready"
+    }
+   }
+  },
+  {
+   "id": "schedule_timed",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "schedule",
+    "{E}",
+    "wait for the window",
+    "--at",
+    "{now+60}"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "E": "scheduled"
+    },
+    "new_events": [
+     {
+      "card": "E",
+      "kind": "scheduled"
+     },
+     {
+      "card": "E",
+      "kind": "schedule_wake_set"
+     }
+    ]
+   }
+  },
+  {
+   "id": "dispatch_before_due",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "dispatch",
+    "--max",
+    "0",
+    "--json"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "E": "scheduled"
+    },
+    "out_contains": [
+     "\\\"spawned\\\": []"
+    ]
+   }
+  },
+  {
+   "id": "dispatch_after_due",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "dispatch",
+    "--max",
+    "0",
+    "--json"
+   ],
+   "advance": 120,
+   "expect": {
+    "exit": 0,
+    "status": {
+     "E": "ready"
+    },
+    "new_events": [
+     {
+      "card": "E",
+      "kind": "schedule_elapsed"
+     }
+    ]
+   }
+  },
+  {
+   "id": "create_stale",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Oracle dead claimer",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--json"
+   ],
+   "capture": {
+    "F": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "F": "ready"
+    }
+   }
+  },
+  {
+   "id": "claim_by_exited_process",
+   "surface": "cli_child",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{F}",
+    "--ttl",
+    "60"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "F": "running"
+    },
+    "new_events": [
+     {
+      "card": "F",
+      "kind": "claimed"
+     }
+    ]
+   }
+  },
+  {
+   "id": "create_dead_operator",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "create",
+    "Oracle operator reclaim",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--json"
+   ],
+   "capture": {
+    "H": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "H": "ready"
+    }
+   }
+  },
+  {
+   "id": "claim_h_by_exited_process",
+   "surface": "cli_child",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{H}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "H": "running"
+    }
+   }
+  },
+  {
+   "id": "reclaim_unexpired_dead_claim_refused",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "reclaim",
+    "{H}",
+    "--reason",
+    "claimer exited"
+   ],
+   "expect": {
+    "exit": 1,
+    "status": {
+     "H": "running"
+    },
+    "new_events": [
+     {
+      "card": "H",
+      "kind": "reclaim_refused"
+     }
+    ]
+   }
+  },
+  {
+   "id": "dispatch_reclaims_dead",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "dispatch",
+    "--max",
+    "0",
+    "--json"
+   ],
+   "advance": 300,
+   "expect": {
+    "exit": 0,
+    "status": {
+     "F": "ready",
+     "H": "running"
+    },
+    "new_events": [
+     {
+      "card": "F",
+      "kind": "reclaimed"
+     }
+    ]
+   }
+  },
+  {
+   "id": "reclaim_expired_dead_claim",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "reclaim",
+    "{H}",
+    "--reason",
+    "claimer exited"
+   ],
+   "advance": 1000,
+   "expect": {
+    "exit": 0,
+    "status": {
+     "H": "ready"
+    },
+    "new_events": [
+     {
+      "card": "H",
+      "kind": "reclaimed"
+     }
+    ]
+   }
+  },
+  {
+   "id": "archive_active",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "archive",
+    "{D}"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "D": "archived"
+    },
+    "new_events": [
+     {
+      "card": "D",
+      "kind": "archived"
+     }
+    ]
+   }
+  },
+  {
+   "id": "archive_terminal",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "archive",
+    "{P}"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "P": "archived"
+    },
+    "new_events": [
+     {
+      "card": "P",
+      "kind": "archived"
+     }
+    ]
+   }
+  },
+  {
+   "id": "hard_delete_archived",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "archive",
+    "--rm",
+    "{P}"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "absent": [
+     "P"
+    ],
+    "row_delta": {
+     "tasks": -1
+    }
+   }
+  },
+  {
+   "id": "set_model_batch_refused",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "set-model",
+    "{E}",
+    "{D}",
+    "oracle-model",
+    "--provider",
+    "oracle-provider"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 2,
+    "out_contains": [
+     "archived"
+    ],
+    "no_writes": true,
+    "fields": {
+     "E": {
+      "model_override": null
+     }
+    }
+   }
+  },
+  {
+   "id": "set_model_batch",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "set-model",
+    "{E}",
+    "{F}",
+    "oracle-model",
+    "--provider",
+    "oracle-provider"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "fields": {
+     "E": {
+      "model_override": "oracle-model"
+     },
+     "F": {
+      "model_override": "oracle-model"
+     }
+    },
+    "new_events": [
+     {
+      "card": "E",
+      "kind": "model_override_set"
+     },
+     {
+      "card": "F",
+      "kind": "model_override_set"
+     }
+    ]
+   }
+  },
+  {
+   "id": "boards_create",
+   "surface": "cli",
+   "argv": [
+    "boards",
+    "create",
+    "oracle-b"
+   ],
+   "expect": {
+    "exit": 0,
+    "out_contains": [
+     "oracle-b"
+    ]
+   }
+  },
+  {
+   "id": "pinned_board_divergence_refused",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "oracle-b",
+    "show",
+    "{C}"
+   ],
+   "env": {
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "exit": 2,
+    "out_contains": [
+     "contradicts"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "create_other_board",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "oracle-b",
+    "create",
+    "Oracle other board",
+    "--assignee",
+    "oracle-worker",
+    "--session",
+    "oracle-s1",
+    "--json"
+   ],
+   "capture": {
+    "G": "first_new_id"
+   },
+   "expect": {
+    "exit": 0,
+    "board_tasks": {
+     "kanban/boards/oracle-b/kanban.db": 1
+    },
+    "row_delta": {
+     "tasks": 0
+    }
+   }
+  },
+  {
+   "id": "claim_child_fifth_run",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "claim",
+    "{C}"
+   ],
+   "expect": {
+    "exit": 0,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
+   "id": "tool_create",
+   "surface": "tool",
+   "tool": "kanban_create",
+   "args": {
+    "title": "Write the release notes draft",
+    "assignee": "oracle-worker",
+    "body": "made by the worker"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "capture": {
+    "K": "first_new_id"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "K": "triage"
+    },
+    "new_events": [
+     {
+      "card": "K",
+      "kind": "created"
+     }
+    ]
+   }
+  },
+  {
+   "id": "tool_link",
+   "surface": "tool",
+   "tool": "kanban_link",
+   "args": {
+    "parent_id": "{C}",
+    "child_id": "{K}",
+    "kind": "derived-from"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "new_events": [
+     {
+      "card": "K",
+      "kind": "linked"
+     }
+    ],
+    "row_delta": {
+     "task_links": 1
+    }
+   }
+  },
+  {
+   "id": "tool_list",
+   "surface": "tool",
+   "tool": "kanban_list",
+   "args": {
+    "board": "default",
+    "limit": 20
+   },
+   "env": {
+    "HERMES_PROFILE": "oracle-orchestrator",
+    "HERMES_KANBAN_TASK": ""
+   },
+   "expect": {
+    "tool_ok": true,
+    "out_contains": [
+     "Oracle child"
+    ],
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_complete_empty_refused",
+   "surface": "tool",
+   "tool": "kanban_complete",
+   "args": {},
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "status": {
+     "C": "running"
+    },
+    "no_writes": true
+   }
+  },
+  {
+   "id": "tool_complete",
+   "surface": "tool",
+   "tool": "kanban_complete",
+   "args": {
+    "summary": "child finished",
+    "metadata": {
+     "tests_run": 1
+    }
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": true,
+    "status": {
+     "C": "done"
+    },
+    "new_events": [
+     {
+      "card": "C",
+      "kind": "completed"
+     }
+    ]
+   }
+  },
+  {
+   "id": "show_final",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "show",
+    "{C}",
+    "--json"
+   ],
+   "expect": {
+    "exit": 0,
+    "no_writes": true
+   }
+  }
+ ]
+}
