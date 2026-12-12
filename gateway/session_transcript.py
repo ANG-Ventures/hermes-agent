@@ -458,16 +458,20 @@ class SessionTranscriptMixin:
             self._dirty_transcripts.pop(session_id, None)
             self._transcript_append_failures.pop(session_id, None)
 
-    def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
+    def has_platform_message_id(self, session_id: str, platform_message_id: str,
+                                unless_flag: Optional[str] = None) -> bool:
         """Whether a message with this platform_message_id is persisted (False without a DB).
 
         Thin wrapper over SessionDB.has_platform_message_id(). Returns False when no DB is available
         (in-memory sessions). Used by the gateway's transient-failure dedupe guard (#47237).
+        ``unless_flag``: rows whose ``display_metadata`` sets that flag do not count.
         """
         db = self._db_for_session_id(session_id)
         if not db:
             return False
         try:
+            if unless_flag:
+                return db.has_platform_message_id(session_id, platform_message_id, unless_flag=unless_flag)
             return db.has_platform_message_id(session_id, platform_message_id)
         except Exception:
             logger.debug("has_platform_message_id lookup failed", exc_info=True)
@@ -490,19 +494,6 @@ class SessionTranscriptMixin:
                 return False
             row_ids = db.active_user_row_ids_flagged(session_id, str(message_id), POST_STOP_VOICE_NOTE_KEY)
             return bool(row_ids) and db.set_user_message_content(session_id, row_ids[-1], content) > 0
-
-    def retire_unanswered_voice_note(self, session_id: str, message_id: str) -> int:
-        """Deactivate the unanswered voice-note rows (a drain cut their turn mid-STT) carrying
-        *message_id* on the route ``load_transcript`` reads: the restart replay of that message now
-        carries the note, so the earlier row must not also sit in its history. Returns rows retired."""
-        from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
-        with self._get_transcript_drain_lock():
-            session_id = self.transcript_route(session_id)
-            db = self._db_for_session_id(session_id)
-            if db is None:
-                return 0
-            row_ids = db.active_user_row_ids_flagged(session_id, str(message_id), UNANSWERED_VOICE_NOTE_KEY)
-            return sum(db.deactivate_message(session_id, row_id) for row_id in row_ids)
 
     def transcript_tail_role(self, session_id: str) -> Optional[str]:
         """Role of the newest live conversation row on the route ``load_transcript`` reads (``None``

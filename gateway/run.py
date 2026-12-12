@@ -1335,6 +1335,7 @@ def _build_gateway_agent_history(
     from agent.message_metadata import MERGED_TURN_PREFIX, recorded_route_note_prefix
     from agent.prompt_builder import STEER_DISPLAY_KIND
     from agent.route_identity import ROUTE_NOTE_DISPLAY_KIND
+    from gateway.auto_resume import is_unanswered_voice_note
     from gateway.message_timestamps import (
         render_user_content_with_timestamp as _render_msg_ts,
         strip_leading_message_timestamps as _strip_msg_ts,
@@ -1349,6 +1350,10 @@ def _build_gateway_agent_history(
         role = msg.get("role")
         # session_meta rows are transcript logging, not LLM input; the agent rebuilds its own system prompt.
         if not role or role in {"session_meta", "system"}:
+            continue
+        # A voice note a drain cut mid-STT: restart redelivery replays it as its own turn, whose row
+        # carries it. Never in another turn's history, so no turn answers it twice.
+        if role == "user" and is_unanswered_voice_note(msg):
             continue
 
         content = msg.get("content")

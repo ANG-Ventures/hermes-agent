@@ -184,6 +184,8 @@ def has_resumable_work(messages: Iterable[dict[str, Any]]) -> bool:
         for row in messages
         if isinstance(row, dict)
         and row.get("role") not in _TRANSCRIPT_METADATA_ROLES
+        # Restart redelivery replays it as its own turn; a resume turn could not see it.
+        and not is_unanswered_voice_note(row)
     ]
     if not rows:
         # No conversational transcript to reason about — keep today's behaviour.
@@ -211,9 +213,16 @@ def has_resumable_work(messages: Iterable[dict[str, Any]]) -> bool:
 # so it must not supersede the ``user_stopped`` marker (t_2f936364).
 POST_STOP_VOICE_NOTE_KEY = "post_stop_voice_note"
 # Set next to it when no /stop, /new, /reset or eviction invalidated the turn (a shutdown or
-# restart drain cancelled the handler): no model turn ever carried the note, so restart redelivery treats
-# the row as absent and replays the message once; the replayed turn retires this row.
+# restart drain cancelled the handler): no model turn ever carried the note. Restart redelivery treats
+# the row as absent and replays the message once; until then (and after) the row stays out of model
+# history and out of the boot-resume tail, so only the replay's own row carries the note.
 UNANSWERED_VOICE_NOTE_KEY = "voice_note_unanswered"
+
+
+def is_unanswered_voice_note(row: Any) -> bool:
+    """True for a voice-note row whose turn a drain cut mid-STT (``UNANSWERED_VOICE_NOTE_KEY``)."""
+    meta = row.get("display_metadata") if isinstance(row, dict) else None
+    return isinstance(meta, dict) and bool(meta.get(UNANSWERED_VOICE_NOTE_KEY))
 
 
 def user_stop_blocks_resume(

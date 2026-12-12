@@ -2012,14 +2012,6 @@ class GatewayInboundMixin:
         except asyncio.CancelledError:
             await self._persist_voice_event_on_cancel(event, session_id, owner_key)
             raise
-        if session_id and getattr(event, "message_id", None):
-            # A restart replay of a note an earlier drain cut mid-STT: this turn carries it now, so the
-            # unanswered row leaves the history it is about to read (kept inactive, not deleted).
-            try:
-                await self.async_session_store.retire_unanswered_voice_note(session_id, str(event.message_id))
-            except Exception:
-                logger.warning("stt replay: unanswered voice note row not retired in session %s", session_id,
-                               exc_info=True)
 
     def _voice_cancel_was_invalidation(self, owner_key: Optional[str]) -> bool:
         """True when the cancelled turn's run generation was invalidated (/stop, /new, /reset, /queue
