@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -137,12 +136,17 @@ def test_plausible_reading_restores_deferral(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("subcalls", [1, 2], ids=["per-request", "summed"])
-def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, subcalls):
+def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, caplog, subcalls):
     from plugins.context_engine.lcm.config import LCMConfig
     from plugins.context_engine.lcm.engine import LCMEngine
 
     window = 50_000
     body_limit = 175_000
+
+    def no_network(*_args, **_kwargs):
+        pytest.fail("unexpected real HTTP request")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
     statuses = []
     rounds = 0
     billed_prompt = 0
@@ -207,5 +211,7 @@ def test_long_lcm_tool_turn_does_not_hit_413(monkeypatch, tmp_path, subcalls):
         )
         assert statuses == [200] * 17
         assert agent.session_prompt_tokens == billed_prompt
+        local_rearm = "Compression budget rearmed after recovery: local estimate="
+        assert (local_rearm in caplog.text) == (subcalls == 2)
     finally:
         agent.close()
