@@ -23,6 +23,9 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOCATION_HOME", str(tmp_path / "fleet-root"))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    # the pair tokens are provisioned (t_6ff42ed1 holds a host without one); the fake Client is the credential here
+    from hermes_cli import kanban_priority_faults as faults
+    monkeypatch.setattr(faults, "host_hold", lambda hid: None)
     kb.init_db()
     with kb.connect_closing() as conn:
         yield conn

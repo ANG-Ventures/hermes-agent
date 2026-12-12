@@ -278,6 +278,10 @@ def start(conn, task, host=None, *, reservation_id=None, client=None):
         raise DoorUnreachable(held)                  # class 3 backoff: no door call, same id
     try:
         hid = canonical_host(host)
+        hold = faults.host_hold(hid)
+        if hold:
+            # t_6ff42ed1: one host's pair credential holds that host only. No door call, no latch, no block.
+            raise DoorHeld(f"door host {hid} held: {hold}")
         # claim_task opened this run: the waiting id is the one the publisher used before the claim.
         uid = unit_id(conn, task.id, offset=-1)
         if reservation_owned(conn, task.id, task.current_run_id):
@@ -291,9 +295,11 @@ def start(conn, task, host=None, *, reservation_id=None, client=None):
             if exc.reason == "spent_expired":
                 # kanban's existence check is the run row: this run holds no door_authorized receipt, so no start.
                 raise DoorCancelled(f"unit {uid} spent_expired; retry with new ID") from exc
+            _hold_host(faults, hid, exc)
             raise DoorFault(exc.reason, exc.detail or str(exc)) from exc
         except client.Refused as exc:
-            # missing / empty / unreadable pair token, a malformed request: config, never transport
+            # a pair token that went bad since the check above holds the host; anything else is config, never transport
+            _hold_host(faults, hid, exc)
             raise DoorFault("config", str(exc)) from exc
         except client.Unreachable as exc:
             raise DoorUnreachable(f"door unreachable: {exc}") from exc
@@ -325,6 +331,13 @@ def start(conn, task, host=None, *, reservation_id=None, client=None):
         except (client.Refused, client.Unreachable):
             _log.exception("door release failed; durable receipt retained for sweep")
         raise
+
+
+def _hold_host(faults, hid, exc):
+    """A refusal while ``hid``'s own pair credential is bad is that host's hold, never the fleet latch (t_6ff42ed1)."""
+    hold = faults.host_hold(hid)
+    if hold:
+        raise DoorHeld(f"door host {hid} held: {hold}") from exc
 
 
 def spawn(conn, task, workspace, *, host, spawn, spawn_kwargs, state, reservation_id=None):

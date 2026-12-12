@@ -2,9 +2,12 @@
 
 1. REGISTRY absent or unreadable (fleet/admission-priority.json): spawn-only, i.e. today's behaviour, but loud: a
    warning every tick and ONE page while door config exists on the box, cleared when the file is back.
-2. CONFIG fault in fcfs/classes (pair token missing/empty, host table missing or without the host, typed
-   auth/invalid): refuse every start, the card that hit it is blocked kind=capability, and the door is LATCHED (no
-   further door calls) until the token, table or registry changes. ONE page.
+2. CONFIG fault in fcfs/classes (host table missing or without the host, typed auth/invalid with the pair token
+   present, owner token, root provisioning): refuse every start, the card that hit it is blocked kind=capability,
+   and the door is LATCHED (no further door calls) until the token, table or registry changes. ONE page.
+   2h. HOST hold (t_6ff42ed1): ONE host's kanban@<host> pair token missing/empty/unreadable/malformed holds that
+   host only (host_hold): no placement and no door call there, the card returns without penalty, every other host
+   starts. check_credentials() names it once. Minting the token releases it on the next read.
 3. TRANSPORT fault in fcfs/classes (allocd unreachable, timeout, 5xx, malformed reply): refuse new starts, the unit
    keeps its id, no latch. Retry on a capped backoff (doubling from the tick interval to at most 5 min); ONE page
    past 10 min, cleared on the first success.
@@ -20,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -98,6 +102,14 @@ def _door_credentials():
     return [*_kanban_tokens(), *(d / name for name in _OTHER_TOKENS)]
 
 
+#: alloc_client's refusal text for a missing pair token (one host's credential: never a fleet latch, t_6ff42ed1)
+_TOKENLESS = "provisioned demand publisher token required"
+#: alloc_client._token()'s path-specific refusal for one host's pair token (protected marker present, empty,
+#: malformed, unreadable): also that host's hold, never a fleet latch (Prism 83af11610b2b). Never matches the
+#: owner token ``tokens/kanban:`` or a root fault.
+_PAIR_REFUSAL = re.compile(r"/kanban@[^/\s:]+: (missing for a protected consumer|empty|malformed|unreadable)")
+#: what a missing kanban@<host> pair token costs (t_6ff42ed1: it used to latch the whole door)
+_PAIR_EFFECT = "holds only that host: no kanban placement or door call there until it is minted; other hosts start"
 #: what a missing credential costs, for the page (t_793ef0f6)
 _CREDENTIAL_EFFECT = {
     "kanban": "the first reservation upgrade (authorize_start existing_consumer=kanban) latches the door",
@@ -156,6 +168,18 @@ def credential_problems() -> dict:
     return bad
 
 
+def host_hold(host_id):
+    """Why ``host_id`` takes no kanban door work, or None (t_6ff42ed1). A ``kanban@<host>`` pair token is a per-host
+    credential: missing / empty / unreadable / malformed holds that host only (no placement, no door call there),
+    and check_credentials() names it once. It is never a fleet-wide latch: the 2026-12-11 latch held 78 cards for
+    50 min because eight new hosts had no pair token. Read live each call, so minting the token releases the host."""
+    if not host_id or "/" in str(host_id):
+        return None
+    p = _root() / TOKENS_REL / f"kanban@{host_id}"
+    problem = _credential_problem(p)
+    return f"door credential {problem}: {p.name} ({_PAIR_EFFECT})" if problem else None
+
+
 def preflight() -> int:
     """The P7 pre-flip check (t_dd8c53c4): run it in spawn-only BEFORE setting priority_mode fcfs. Prints each bad
     credential with its effect and mint command, never a value; no page, no state. 0 green, 1 a credential is bad."""
@@ -164,7 +188,7 @@ def preflight() -> int:
     bad = credential_problems()
     for path, problem in sorted(bad.items()):
         name = Path(path).name
-        effect = _CREDENTIAL_EFFECT.get(name, "every door verb for that host is refused and latches the door")
+        effect = _CREDENTIAL_EFFECT.get(name, _PAIR_EFFECT)
         print(f"{problem} {path}: {effect}; mint: {_mint_command(name)}")
     verdict = "RED %d of %d" % (len(bad), len(names)) if bad else "GREEN %d of %d" % (len(names), len(names))
     print(f"fcfs preflight: {verdict} credentials under {d}")
@@ -184,7 +208,7 @@ def check_credentials() -> dict:
         paged = dict(paged) if isinstance(paged, dict) else {}
         for path, problem in sorted(bad.items()):
             name = Path(path).name
-            effect = _CREDENTIAL_EFFECT.get(name, "every door verb for that host is refused and latches the door")
+            effect = _CREDENTIAL_EFFECT.get(name, _PAIR_EFFECT)
             _log.warning("kanban door: credential %s %s; %s; mint: %s", path, problem, effect, _mint_command(name))
             # recorded only once the page went out: a failed notifier retries next tick (Prism a492fc587bb2)
             if path not in paged and _page(f"kanban door credential {problem}: {path}; {effect}. "
@@ -338,6 +362,15 @@ def latched():
         if cfg.get("fingerprint") != fingerprint():
             doc.pop("config", None)
             _log.warning("kanban door: config changed; latch cleared (%s)", cfg.get("reason"))
+            return None
+        reason = str(cfg.get("reason") or "")
+        if _TOKENLESS in reason or _PAIR_REFUSAL.search(reason):
+            # t_6ff42ed1: a latch recorded for a missing pair token (by a build before host_hold, or a race with a
+            # token removed after the hold check) is that host's hold, never the fleet's: retire it; the next door
+            # call re-checks every host and holds only the one whose token is bad.
+            doc.pop("config", None)
+            _log.warning("kanban door: pair-token latch retired; the host without a token is held instead (%s)",
+                         cfg.get("reason"))
             return None
         return cfg.get("reason") or "config fault"
 
