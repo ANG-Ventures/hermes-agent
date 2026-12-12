@@ -3,11 +3,13 @@
 The cancel path (``_stt_surviving_stop``) persists the note row under the platform message id
 before the handler re-raises. For a person's /stop that row is the final record: the note is
 heard with the next turn and never replayed. A shutdown/restart drain cancels the handler with no
-run-generation invalidation; then the row was never carried to the model, and restart redelivery
-(``has_platform_message_id_answerable``) must treat it as absent so the message replays once. The
-replayed turn retires that row before it reads history, and its own row is the delivered record.
+run-generation invalidation; then the row was never carried to the model. Restart redelivery
+(``has_platform_message_id_answerable``) treats it as absent so the message replays once, and no
+turn's model history carries that row: only the replay's own row (written by the production
+persist path, ``_hmwa_persist_turn_transcript``) does.
 
-Real SessionStore + SessionDB; only the speech service is stubbed.
+Each boot is a fresh GatewayRunner + SessionStore over the same sessions dir and state.db; only the
+speech service and the model call are stubbed.
 """
 
 import asyncio
@@ -16,10 +18,10 @@ from unittest.mock import patch
 
 import pytest
 
-from gateway.auto_resume import POST_STOP_VOICE_NOTE_KEY, UNANSWERED_VOICE_NOTE_KEY
+from gateway.auto_resume import POST_STOP_VOICE_NOTE_KEY, UNANSWERED_VOICE_NOTE_KEY, has_resumable_work
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.run import GatewayRunner
+from gateway.run import GatewayRunner, _build_gateway_agent_history
 from gateway.session import SessionSource, SessionStore
 from hermes_state import SessionDB
 
@@ -40,6 +42,7 @@ def _runner(tmp_path):
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     store._db = SessionDB(db_path=tmp_path / "state.db")
     runner.session_store = store
+    runner._session_db = store._db
     runner._has_setup_skill = lambda: False
     runner._should_echo_stt_transcripts = lambda: False
     entry = store.get_or_create_session(_source())
@@ -85,15 +88,53 @@ def _redelivery_sees(runner):
     return present
 
 
-async def _replayed_turn_reaches_model(runner):
-    """The restart replay: run_turn's pre-history hook, then the agent persists the delivered row."""
+def _fast_stt(path, *a, **k):
+    return {"success": True, "transcript": "the words"}
+
+
+async def _replay_turn(runner, *, outcome="ok"):
+    """One boot's restart redelivery of the note: the backfill's authority check, then the turn as
+    run_turn runs it (barrier, history load, STT, model, production transcript persist).
+
+    Returns ``None`` when redelivery skips the message, else the history the model was given."""
+    if _redelivery_sees(runner):
+        return None
+    event = _voice()
     runner._begin_turn_run_generation(runner.key)
-    await runner._await_voice_persist_barrier_for_turn(_voice(), runner.sid, runner.key)
-    history = runner.session_store.load_transcript_rows(runner.sid)
-    runner.session_store._db.append_message(
-        session_id=runner.sid, role="user", content='"the words"', platform_message_id=_MID,
+    await runner._await_voice_persist_barrier_for_turn(event, runner.sid, runner.key)
+    history = await runner.async_session_store.load_transcript(runner.sid)
+    model_history, _ = _build_gateway_agent_history(history)
+    with patch(_STT, side_effect=_fast_stt):
+        text = await runner._prepare_inbound_message_text(
+            event=event, source=_source(), history=history, session_key=runner.key, session_id=runner.sid,
+        )
+    if outcome == "raise":  # the turn dies before anything is persisted
+        return model_history
+    if outcome == "failed":  # transient provider failure before the agent's turn-start flush
+        result = {"failed": True, "final_response": "provider down", "messages": [], "agent_persisted": False}
+    else:
+        result = {"final_response": "ack", "agent_persisted": False, "history_offset": len(model_history),
+                  "messages": [*model_history, {"role": "user", "content": text},
+                               {"role": "assistant", "content": "ack"}]}
+    entry = runner.session_store.get_or_create_session(_source())
+    prepared = GatewayRunner._PreparedTurn(history, "", text, None, None, None, runner.sid, "owner")
+    await runner._hmwa_persist_turn_transcript(
+        event=event, source=_source(), session_entry=entry, session_key=runner.key, agent_result=result,
+        agent_messages=result["messages"], prepared=prepared, response=result["final_response"],
+        agent_failed_early=outcome == "failed", hidden_reasoning_incomplete=False,
+        is_context_overflow_failure=False,
     )
-    return history
+    return model_history
+
+
+def _model_view(runner):
+    """What the next turn's model would be given as history."""
+    rows = runner.session_store.load_transcript(runner.sid)
+    return [m.get("content") for m in _build_gateway_agent_history(rows)[0]]
+
+
+def _notes_in(contents):
+    return sum('"the words"' in (c or "") for c in contents)
 
 
 def _flags(runner):
@@ -108,7 +149,7 @@ async def test_restart_cancel_mid_stt_leaves_note_recoverable(tmp_path):
     rows = runner.session_store.load_transcript_rows(runner.sid)
     assert len(rows) == 1 and '"the words"' in rows[0]["content"]          # still upgraded in place
     assert rows[0]["display_metadata"] == {POST_STOP_VOICE_NOTE_KEY: True, UNANSWERED_VOICE_NOTE_KEY: True}
-    assert _redelivery_sees(runner) is False                                 # replayed on the next boot
+    assert _redelivery_sees(_runner(tmp_path)) is False                     # a fresh boot replays it
 
 
 @pytest.mark.asyncio
@@ -117,47 +158,78 @@ async def test_person_stop_mid_stt_is_final_and_never_replayed(tmp_path):
     await _turn_cancelled_mid_stt(runner, person_stop=True)
 
     assert _flags(runner) == [{POST_STOP_VOICE_NOTE_KEY: True}]
-    assert _redelivery_sees(runner) is True
+    boot = _runner(tmp_path)
+    assert await _replay_turn(boot) is None
+    assert _notes_in(_model_view(boot)) == 1                                # heard as history, once
 
 
 @pytest.mark.asyncio
-async def test_replay_retires_the_unanswered_row_and_is_delivered_once(tmp_path):
-    runner = _runner(tmp_path)
-    await _turn_cancelled_mid_stt(runner, person_stop=False)
+async def test_replay_persists_one_answerable_row_and_the_next_boot_skips(tmp_path):
+    await _turn_cancelled_mid_stt(_runner(tmp_path), person_stop=False)    # boot 1: drain mid-STT
 
-    history = await _replayed_turn_reaches_model(runner)
-    assert history == [], "the replayed turn must not also read the unanswered row"
-    rows = runner.session_store.load_transcript_rows(runner.sid)
-    assert [r["content"] for r in rows] == ['"the words"']
-    assert _redelivery_sees(runner) is True                                  # the next boot skips it
+    boot2 = _runner(tmp_path)
+    model_history = await _replay_turn(boot2)
+    assert model_history == [], "the replay must not also read the unanswered row"
+    rows = boot2.session_store.load_transcript_rows(boot2.sid)
+    answerable = [r for r in rows if (r.get("platform_message_id") or r.get("message_id")) == _MID
+                  and not (r.get("display_metadata") or {}).get(UNANSWERED_VOICE_NOTE_KEY)]
+    assert [r["content"] for r in answerable] == ['"the words"']  # one answerable row
+
+    boot3 = _runner(tmp_path)
+    assert boot3.sid == boot2.sid
+    assert await _replay_turn(boot3) is None                                # second boot skips it
+    assert _notes_in(_model_view(boot3)) == 1
+
+
+@pytest.mark.asyncio
+async def test_replay_failing_before_persistence_stays_recoverable(tmp_path):
+    await _turn_cancelled_mid_stt(_runner(tmp_path), person_stop=False)
+
+    assert await _replay_turn(_runner(tmp_path), outcome="raise") == []    # boot 2: dies, writes nothing
+    boot3 = _runner(tmp_path)
+    assert _flags(boot3) == [{POST_STOP_VOICE_NOTE_KEY: True, UNANSWERED_VOICE_NOTE_KEY: True}]
+    assert await _replay_turn(boot3) == []                                  # boot 3 replays it again
+    assert await _replay_turn(_runner(tmp_path)) is None                    # boot 4 skips it
+    assert _notes_in(_model_view(boot3)) == 1
+
+
+@pytest.mark.asyncio
+async def test_replay_failed_early_writes_its_own_row_once(tmp_path):
+    """The #47237 dedupe guard must not take the unanswered row for this turn's own row."""
+    await _turn_cancelled_mid_stt(_runner(tmp_path), person_stop=False)
+
+    boot2 = _runner(tmp_path)
+    assert await _replay_turn(boot2, outcome="failed") == []
+    assert _notes_in(_model_view(boot2)) == 1                               # note kept in live context
+    assert await _replay_turn(_runner(tmp_path)) is None                    # not replayed again
 
 
 @pytest.mark.asyncio
 async def test_two_successive_restarts_then_one_delivery(tmp_path):
-    runner = _runner(tmp_path)
-    await _turn_cancelled_mid_stt(runner, person_stop=False)                 # restart 1 mid-STT
-    assert _redelivery_sees(runner) is False
+    await _turn_cancelled_mid_stt(_runner(tmp_path), person_stop=False)    # restart 1 mid-STT
+    boot2 = _runner(tmp_path)
+    assert _redelivery_sees(boot2) is False
+    await _turn_cancelled_mid_stt(boot2, person_stop=False)                 # restart 2 cuts the replay too
 
-    # Boot 2 replays it, and restart 2 cuts that replay mid-STT as well.
-    runner._begin_turn_run_generation(runner.key)
-    await runner._await_voice_persist_barrier_for_turn(_voice(), runner.sid, runner.key)
-    await _turn_cancelled_mid_stt(runner, person_stop=False)
-    assert _redelivery_sees(runner) is False
-    assert len(runner.session_store.load_transcript_rows(runner.sid)) == 1  # one live row, not two
-
-    await _replayed_turn_reaches_model(runner)                               # boot 3 delivers it
-    assert _redelivery_sees(runner) is True
-    assert [r["content"] for r in runner.session_store.load_transcript_rows(runner.sid)] == ['"the words"']
+    boot3 = _runner(tmp_path)
+    assert await _replay_turn(boot3) == []                                  # boot 3 delivers it
+    assert await _replay_turn(_runner(tmp_path)) is None                    # boot 4 skips it
+    assert _notes_in(_model_view(boot3)) == 1
 
 
 @pytest.mark.asyncio
-async def test_normal_turn_for_another_message_leaves_the_row_alone(tmp_path):
+async def test_intervening_turn_and_boot_resume_do_not_consume_the_note(tmp_path):
+    """Before the replay runs, another turn's history and the boot-resume tail leave the row out:
+    only the replay's own row carries it, so it is answered once."""
     runner = _runner(tmp_path)
     await _turn_cancelled_mid_stt(runner, person_stop=False)
-    other = MessageEvent(text="hi", message_type=MessageType.TEXT, source=_source(), message_id="m-other")
-    await runner._await_voice_persist_barrier_for_turn(other, runner.sid, runner.key)
-    assert len(runner.session_store.load_transcript_rows(runner.sid)) == 1
-    assert _redelivery_sees(runner) is False
+    assert _notes_in(_model_view(runner)) == 0
+    rows = runner.session_store.load_transcript_rows(runner.sid)
+    done = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello", "finish_reason": "stop"}]
+    assert has_resumable_work(done + rows) is False
+
+    await _replay_turn(_runner(tmp_path))
+    assert _notes_in(_model_view(runner)) == 1
 
 
 @pytest.mark.asyncio

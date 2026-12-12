@@ -57,6 +57,10 @@ def recorded_route_note_prefix(msg: Mapping[str, Any]) -> Optional[str]:
 # The stored content is model-facing; only transcript displays restore this metadata.
 OVERSIZED_USER_PROMPT = "[Oversized message omitted. The original is saved in the transcript.]"
 WITHHELD_PROMPT = "withheld_prompt"
+# A gateway voice note whose turn a shutdown/restart drain cut mid-STT: the row is stored but no
+# model turn carried it. Live replay (``repair_alternation`` loads) leaves it out; restart
+# redelivery replays the platform message as its own turn (gateway/auto_resume.py).
+UNANSWERED_VOICE_NOTE_KEY = "voice_note_unanswered"
 
 PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset(
     # Membership is the real contract, NOT the leading underscore: the chat-completions transport happens

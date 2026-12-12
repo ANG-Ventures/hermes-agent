@@ -20,7 +20,7 @@ from agent.memory_manager import sanitize_context
 from agent.message_metadata import (
     CANONICAL_ROW, DB_ROW_SNAPSHOT, MESSAGE_UID, TOOL_CALL_UID, TOOL_CALL_UIDS,
     index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid, mint_uid, stamp_message_uid,
-    OVERSIZED_USER_PROMPT, WITHHELD_PROMPT)
+    OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY, WITHHELD_PROMPT)
 from agent.message_sanitization import _sanitize_surrogates, coalesce_tool_call_id
 from hermes_cli.timefmt import coerce_epoch
 from hermes_state_common import (
@@ -1984,6 +1984,11 @@ class SessionMessagesMixin:
                 unindexed_tool_owners.clear()
                 if tool_uid := resolve_tool_call_uid(tool_uid_index, row["tool_call_id"]):
                     msg[TOOL_CALL_UID] = tool_uid
+            if repair_alternation and row["role"] == "user" and (msg.get("display_metadata") or {}).get(
+                    UNANSWERED_VOICE_NOTE_KEY):
+                # Never sent to a model; its replay carries it. Out before repair, which would merge it
+                # into the next user row (the replay's own, or an unrelated message) under its flag.
+                continue
             if include_ancestors:
                 skip, exact_clone_key = self._dedupe_replayed_user(
                     messages, msg, exact_user_clones, row["timestamp"])
