@@ -6160,13 +6160,13 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
 
 def factory_first_refusal(title: Optional[str], body: Optional[str],
                           creator_task_id: Optional[str] = None) -> Optional[str]:
-    """The :func:`check_factory_first` refusal message, or None when the card would be admitted. Never raises."""
+    """The :func:`check_factory_first` refusal message, or None when the card would be admitted.
+
+    Only :class:`FactoryFirstError` becomes a message; any other error from the check propagates."""
     try:
         check_factory_first(title, body, creator_task_id)
     except FactoryFirstError as exc:
         return str(exc)
-    except Exception:
-        return None
     return None
 
 
@@ -6178,10 +6178,7 @@ def mint_scratch_rewrite(workspace_kind: Optional[str], workspace_path: Optional
     if workspace_of is not None or continues:
         return None
     if project_id is None and workspace_kind not in (None, "scratch"):
-        try:
-            project_id = (_board_meta_for(board).get("project_id") or "").strip() or None
-        except Exception:
-            pass
+        project_id = (_board_meta_for(board).get("project_id") or "").strip() or None
     if project_id:
         return None
     from hermes_cli import kanban_mint_scratch as _kms

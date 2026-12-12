@@ -359,6 +359,20 @@ def test_why_reports_factory_first_refusal(cli_board, capsys):
         assert _count(conn) == 0
 
 
+def test_why_reports_factory_first_check_error(cli_board, capsys, monkeypatch):
+    """A check that errors is a problem line, never "no refusal predicted" (P2 7397ef4911c4)."""
+    def boom(*_a, **_k):
+        raise RuntimeError("config unreadable")
+
+    monkeypatch.setattr(kb, "check_factory_first", boom)
+    with pytest.raises(RuntimeError):
+        kb.factory_first_refusal("t", FOS)
+    assert _why(FOS) == 0
+    out = capsys.readouterr().out
+    assert "factory-first check could not run: RuntimeError: config unreadable" in out
+    assert "no refusal predicted" not in out
+
+
 @pytest.mark.parametrize("extra", ["\nfactory-fallback: factory poller is down until the NAS is back",
                                    "\nkind: review"])
 def test_why_no_factory_problem_with_fallback_or_exempt_kind(cli_board, capsys, extra):

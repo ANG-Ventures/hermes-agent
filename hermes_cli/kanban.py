@@ -996,9 +996,14 @@ def _cmd_create(args: argparse.Namespace) -> int:
                                                    reuse=getattr(args, "signature_reuse", True), record=False)
                 except kb.MintBreakerError:
                     _replay = None
-            if not _replay and (factory := kb.factory_first_refusal(
-                    args.title, _scratch[0] if _scratch else args.body, creator_task_id)):
-                problems.append(f"body: {factory}")
+            if not _replay:
+                try:
+                    factory = kb.factory_first_refusal(args.title, _scratch[0] if _scratch else args.body,
+                                                       creator_task_id)
+                except Exception as exc:  # noqa: BLE001 - reported, never read as "no refusal"
+                    factory = f"factory-first check could not run: {type(exc).__name__}: {exc}"
+                if factory:
+                    problems.append(f"body: {factory}")
             print(kvi.why_report(conn, "create", None, problems))
         return 0
     if not (args.title or "").strip():
