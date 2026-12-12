@@ -152,7 +152,7 @@ def compute_turn_cost(
             result = estimate_usage_cost(
                 call.get("model") or model,
                 usage,
-                provider=call.get("provider") or provider,
+                provider=call.get("billing_provider") or call.get("provider") or provider,
                 base_url=call.get("base_url") or base_url,
                 **tier_kw,
             )
