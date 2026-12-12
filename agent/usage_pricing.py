@@ -3213,16 +3213,42 @@ def _effective_pricing_entry(
     return entry
 
 
-def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
-    """Slot aliases P7 (t_efde9d1a): the registry row's price (config/model-meta.json), read
-    before the built-in snapshot tables; None (no view, no row, no input+output) falls back."""
-    from hermes_cli.model_registry import registry_pricing, registry_pricing_tier
+def _builtin_snapshot_entry(route: BillingRoute) -> Optional[PricingEntry]:
+    """The built-in snapshot entry the route would read with no registry row (the openrouter
+    branch of ``_resolve_pricing_entry`` reads its own snapshot, then OpenAI's official one)."""
+    if route.provider == "openrouter":
+        return _OFFICIAL_DOCS_PRICING.get(("openrouter", route.model.lower())) or _lookup_official_docs_pricing(
+            BillingRoute(provider="openai", model=route.model, base_url=route.base_url,
+                         billing_mode="official_docs_snapshot"))
+    return _lookup_official_docs_pricing(route)
 
-    rates = registry_pricing(route.model)
-    if rates is None:
+
+def builtin_prices_model(model: Optional[str]) -> bool:
+    """True when the built-in snapshot tables price ``model`` (or its ``-900k`` picker base) on its
+    vendor's route. The registry view adds facts only for ids this answers False for."""
+    bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    if not bare:
+        return False
+    for slug in {bare, bare.removesuffix("-900k")}:
+        route = BillingRoute(provider="openai", model=slug, billing_mode="official_docs_snapshot")
+        if _lookup_official_docs_pricing(route) is not None:
+            return True
+    return False
+
+
+def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
+    """Slot aliases P7 (t_efde9d1a): the registry row's price (config/model-meta.json) for an id the
+    built-in snapshot tables do not price; None (built-in entry, no view, no row, no input+output)
+    falls back. A row adds a price, it never changes a built-in one (operator ruling 2026-12-11)."""
+    from hermes_cli.model_registry import registry_pricing_with_tier
+
+    if _builtin_snapshot_entry(route) is not None:
         return None
-    # ``pricing.tiers``: the row's above-threshold rates (one tier; see registry_pricing_tier).
-    tier = registry_pricing_tier(route.model)
+    priced = registry_pricing_with_tier(route.model)
+    if priced is None:
+        return None
+    # ``pricing.tiers``: the row's above-threshold rates (one tier), read with the rates in one go.
+    rates, tier = priced
     above = tier[1] if tier else {}
     return PricingEntry(
         input_cost_per_million=Decimal(rates["input"]),

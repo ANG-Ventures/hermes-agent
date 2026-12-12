@@ -497,34 +497,45 @@ def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
     """``{input, output[, cache_read, cache_write]}`` USD per million tokens as decimal strings,
     from the registry view, else None (also None when ``input`` or ``output`` is missing or any
     rate is not a non-negative number)."""
-    row = _meta_row(model)
-    return _pricing_rates(row.get("pricing") if row else None)
+    priced = registry_pricing_with_tier(model)
+    return priced[0] if priced else None
 
 
 def registry_pricing_tier(model: Optional[str]) -> Optional[tuple[int, dict[str, str]]]:
-    """``(above_input_tokens, rates)`` from the row's ``pricing.tiers``, else None.
+    """``(above_input_tokens, rates)`` from the row's ``pricing.tiers``, else None (see
+    :func:`registry_pricing_with_tier`)."""
+    priced = registry_pricing_with_tier(model)
+    return priced[1] if priced else None
 
-    Only when :func:`registry_pricing` has a row for ``model``. The runtime's price entry holds one
-    tier, so the lowest-threshold valid tier is the one read; ``rates`` follows :func:`registry_pricing`
-    (``input`` and ``output`` required, decimal strings). A malformed tier is skipped.
+
+def registry_pricing_with_tier(
+    model: Optional[str],
+) -> Optional[tuple[dict[str, str], Optional[tuple[int, dict[str, str]]]]]:
+    """``(rates, tier)`` from ONE read of the row: :func:`registry_pricing`'s rates and the
+    ``pricing.tiers`` entry, else None when the row has no usable base rates.
+
+    The runtime's price entry holds one tier, so the lowest-threshold valid tier is the one read
+    (``None`` when there is none); a tier's rates follow the base rates' rules (``input`` and
+    ``output`` required, decimal strings). A malformed tier is skipped. Both come from the same row
+    object, so a rewrite of the view between two reads cannot pair a validated row with another.
     """
-    if registry_pricing(model) is None:
-        return None
     row = _meta_row(model)
-    tiers = row.get("pricing", {}).get("tiers") if row else None
-    if not isinstance(tiers, list):
+    pricing = row.get("pricing") if row else None
+    rates = _pricing_rates(pricing)
+    if rates is None:
         return None
+    tiers = pricing.get("tiers")
     best: Optional[tuple[int, dict[str, str]]] = None
-    for tier in tiers:
+    for tier in tiers if isinstance(tiers, list) else ():
         if not isinstance(tier, dict):
             continue
         threshold = tier.get("above_input_tokens")
         if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold <= 0:
             continue
-        rates = _pricing_rates(tier)
-        if rates is not None and (best is None or threshold < best[0]):
-            best = (threshold, rates)
-    return best
+        tier_rates = _pricing_rates(tier)
+        if tier_rates is not None and (best is None or threshold < best[0]):
+            best = (threshold, tier_rates)
+    return rates, best
 
 
 def _pricing_rates(pricing: Any) -> Optional[dict[str, str]]:
@@ -585,10 +596,11 @@ def registry_lane_context(model: Optional[str], lane: str) -> dict[str, int]:
 
 def registry_speed_tiers(model: Optional[str]) -> Optional[frozenset[str]]:
     """The row's ``speed_tiers`` (lower-cased), else None. A row that lists ``[]`` is an empty set:
-    the id has no fast tier; a non-empty list with no usable string is None (built-in tables)."""
+    the id has no fast tier; a non-empty list with no usable string is None (built-in tables).
+    A paid tier needs a price on the same row: a row without usable base rates is None too."""
     row = _meta_row_or_base(model)
     tiers = row.get("speed_tiers") if row else None
-    if not isinstance(tiers, list):
+    if not isinstance(tiers, list) or _pricing_rates(row.get("pricing")) is None:
         return None
     out = frozenset(t.strip().lower() for t in tiers if isinstance(t, str) and t.strip())
     return out if out or not tiers else None  # ``[]`` opts out; a list with no usable word is unreadable
@@ -603,6 +615,7 @@ __all__ = [
     "registry_lane_context",
     "registry_pricing",
     "registry_pricing_tier",
+    "registry_pricing_with_tier",
     "registry_speed_tiers",
     "slot_canonicalise",
     "slot_resolve",

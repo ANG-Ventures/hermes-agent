@@ -1393,14 +1393,33 @@ _VIEW_FAST_TIERS = frozenset({"priority", "fast"})
 
 
 def _view_speed_tiers(model_id: Optional[str]) -> Optional[frozenset[str]]:
-    """``model_id``'s view-row ``speed_tiers`` (``config/model-meta.json``), else None. When a row lists
-    them they ARE the id's Fast contract: the built-in lists below are not consulted for it."""
+    """``model_id``'s view-row ``speed_tiers`` (``config/model-meta.json``), else None. Read only for an
+    id the built-in Fast lists and price tables do not know, and only with a price on the same row:
+    for such an id the row IS its Fast contract. A row never changes a built-in id's Fast answer."""
     try:
+        if _builtin_fast_known(model_id):
+            return None
         from hermes_cli.model_registry import registry_speed_tiers
 
         return registry_speed_tiers(str(model_id or ""))
     except Exception:
         return None
+
+
+def _builtin_fast_known(model_id: Optional[str]) -> bool:
+    """A built-in table answers ``model_id``'s Fast tier: a fast-mode contract list, the Ultrafast /
+    Anthropic Fast / Grok 4.6 checks, or the built-in price snapshot."""
+    from agent.model_metadata import is_grok_46_family
+    from agent.usage_pricing import builtin_prices_model
+
+    base = _fast_model_base(model_id)
+    return (
+        any(base in contract["models"] for contract in FAST_MODE_CAPABILITY_CATALOG.values())
+        or model_supports_ultrafast(model_id)
+        or _is_anthropic_fast_model(model_id)
+        or is_grok_46_family(str(model_id or ""))
+        or builtin_prices_model(model_id)
+    )
 
 
 def _fast_tier_listed(model_id: Optional[str], builtin: bool) -> bool:

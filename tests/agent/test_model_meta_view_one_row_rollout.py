@@ -278,3 +278,117 @@ def test_auto_provider_fast_honours_the_row(view):
 
     cap = resolve_fast_mode_capability_for_configured_route(model=ID, provider="auto", api_mode="chat_completions")
     assert cap.supported
+
+
+# ── operator ruling 2026-12-11 19:10: a row adds a new id, never changes a built-in one ──
+
+
+def _codex_resolve(model, live_ctx=None, live_max=None):
+    if live_ctx is None:
+        return mm._resolve_codex_oauth_context_length_with_source(model)
+    with patch.object(mm, "_fetch_codex_oauth_context_lengths_with_source", return_value=({model: live_ctx}, True)), \
+         patch.object(mm, "_codex_oauth_max_context_cache", {"f": {model: live_max}}), \
+         patch.object(mm, "_codex_oauth_token_fingerprint", return_value="f"):
+        return mm._resolve_codex_oauth_context_length_with_source(model, "test-token")
+
+
+def _codex_windows(model):
+    return (mm.is_codex_900k_base(model), _codex_resolve(model), _codex_resolve(f"{model}-900k"),
+            _codex_resolve(model, 272_000, 872_000), _codex_resolve(model, 500_000, 872_000))
+
+
+@pytest.mark.parametrize("window", [
+    {"advertised": 200000}, {"advertised": 272000}, {"advertised": 500000}, {"verified": 300000},
+    {"verified": 900000}, {"verified": 950000}, {"advertised": 500000, "verified": 900000},
+])
+@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-5.4", "gpt-5.5"])
+def test_row_never_changes_a_builtin_codex_window(home, model, window):
+    before = _codex_windows(model)
+    _write(home, "model-meta.json", {"models": {model: {"lane_context": {"codex-oauth": window}}}})
+    assert _codex_windows(model) == before
+
+
+def test_row_bump_never_lowers_the_live_catalog_window(home):
+    _write(home, "model-meta.json", {"models": {ID: {"lane_context": {"codex-oauth": {
+        "advertised": 500000, "verified": 900000}}}}})
+    assert _codex_resolve(ID, 500_000, 400_000) == (500_000, "live")
+
+
+def _costs(model):
+    return tuple(
+        estimate_usage_cost(model, CanonicalUsage(input_tokens=i, output_tokens=100_000), provider=p).amount_usd
+        for i in (100_000, 300_000) for p in ("openai", "openrouter"))
+
+
+@pytest.mark.parametrize("pricing", [
+    {"input": 8, "output": 40, "tiers": [{"above_input_tokens": 272000, "input": 1, "output": 1}]},
+    {"input": 1, "output": 1},
+])
+@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-5.4"])
+def test_row_never_changes_a_builtin_price(home, model, pricing):
+    with patch("agent.usage_pricing._trusted_models_dev_pricing_entry", return_value=None), \
+         patch("agent.usage_pricing._external_pricing_entry", return_value=None):
+        before = (get_pricing_entry(model, provider="openai"), _costs(model))
+        _write(home, "model-meta.json", {"models": {model: {"pricing": pricing}}})
+        assert (get_pricing_entry(model, provider="openai"), _costs(model)) == before
+
+
+def _fast(model, provider, mode):
+    from hermes_cli.models import model_supports_fast_mode, resolve_fast_mode_capability, resolve_fast_mode_overrides
+
+    return (resolve_fast_mode_capability(model=model, provider=provider, api_mode=mode),
+            resolve_fast_mode_overrides(model, provider=provider), model_supports_fast_mode(model))
+
+
+@pytest.mark.parametrize("tiers", [[], [1, None, " "], ["ultrafast"], ["priority"]])
+@pytest.mark.parametrize("model,provider,mode", [
+    ("gpt-5.4", "openai", "codex_responses"), ("gpt-5.4", "openai-codex", "codex_responses"),
+    ("claude-opus-4-8", "anthropic", "anthropic_messages"), ("gpt-4o", "openai", "chat_completions"),
+])
+def test_row_never_changes_a_builtin_fast_tier(home, model, provider, mode, tiers):
+    before = _fast(model, provider, mode)
+    _write(home, "model-meta.json", {"models": {model: {"speed_tiers": tiers, "pricing": {"input": 1, "output": 1}}}})
+    assert _fast(model, provider, mode) == before
+
+
+@pytest.mark.parametrize("model", ["gpt-5.4", "gpt-5.5", "gpt-6-sol"])
+def test_row_never_changes_a_builtin_family(home, model):
+    before = (is_astra_model(model), codex_supported_efforts(model), _reasoning(model, "none"))
+    _write(home, "model-meta.json", {"models": {model: {"family": "astra"}}})
+    assert (is_astra_model(model), codex_supported_efforts(model), _reasoning(model, "none")) == before
+
+
+def test_row_astra_gets_the_builtin_no_disable_treatment_on_a_relay(view):
+    relay = "http://127.0.0.1:18812/v1"
+    for cfg in ({"effort": "none"}, {"enabled": False}, {"effort": "minimal"}, {"effort": "max"}):
+        assert _wire_reasoning(ID, relay, cfg, provider="custom:relay") == _wire_reasoning(
+            "gpt-6.2-astra", relay, cfg, provider="custom:relay"), cfg
+    from agent.reasoning_effort import is_no_disable_model
+
+    assert is_no_disable_model(ID) and is_no_disable_model(f"{ID}-900k") and is_no_disable_model("gpt-6.2-astra")
+    assert not is_no_disable_model("gpt-6-astra") and not is_no_disable_model("gpt-9.9-unknown")
+
+
+def test_price_tier_reads_one_snapshot_of_the_row(view):
+    import itertools
+
+    from hermes_cli import model_registry
+
+    # The outside read's sequence: a valid row on the first two reads, ``pricing: []`` after (a rewrite mid-call).
+    good = {"pricing": {"input": 1, "output": 1}}
+    with patch.object(model_registry, "_meta_row", side_effect=itertools.chain([good, good], itertools.repeat({"pricing": []}))):
+        cost = estimate_usage_cost(ID, CanonicalUsage(input_tokens=1_000_000, output_tokens=0), provider="openai")
+    assert cost.amount_usd == Decimal("1")
+
+
+def test_row_priority_needs_a_row_price(home):
+    from hermes_cli.model_registry import registry_speed_tiers
+    from hermes_cli.models import resolve_fast_mode_capability, resolve_fast_mode_capability_for_configured_route
+
+    before = (resolve_fast_mode_capability(model=ID, provider="openai", api_mode="codex_responses"),
+              resolve_fast_mode_capability_for_configured_route(model=ID, provider="auto", api_mode="chat_completions"))
+    _write(home, "model-meta.json", {"models": {ID: {"family": "astra", "speed_tiers": ["priority"]}}})
+    assert registry_speed_tiers(ID) is None
+    after = (resolve_fast_mode_capability(model=ID, provider="openai", api_mode="codex_responses"),
+             resolve_fast_mode_capability_for_configured_route(model=ID, provider="auto", api_mode="chat_completions"))
+    assert after == before and not after[0].supported

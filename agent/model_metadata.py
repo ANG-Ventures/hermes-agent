@@ -2122,13 +2122,29 @@ def _bare_codex_slug(model: Optional[str]) -> str:
 
 def _registry_codex_window(slug: str) -> Dict[str, int]:
     """``{"advertised", "verified"}`` from the model facts view row's ``lane_context["codex-oauth"]``
-    (each optional); ``{}`` with no row or no readable view. Read before the Codex tables below."""
+    (each optional); ``{}`` with no row, no readable view, or a slug the built-in Codex tables already
+    answer (:func:`_builtin_codex_window_known`): a row adds a model's window, never changes one."""
+    if _builtin_codex_window_known(slug):
+        return {}
     try:
         from hermes_cli.model_registry import registry_lane_context
 
         return registry_lane_context(slug, "codex-oauth")
     except Exception:
         return {}
+
+
+def _builtin_codex_window_known(slug: str) -> bool:
+    """A built-in Codex table answers ``slug``'s window: the advertised fallback, the verified tables,
+    or the ``-900k`` eligibility list (dated snapshots included)."""
+    slug = _bare_codex_slug(slug)
+    return bool(
+        _longest_key_match(_CODEX_OAUTH_CONTEXT_FALLBACK, slug)
+        or slug in _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT
+        or any(slug == key or slug.startswith((key + "-", key + ".")) for key in _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_PREFIXES)
+        or slug in _CODEX_900K_ELIGIBLE_BASES
+        or any(slug.startswith(base + "-") for base in _CODEX_900K_SNAPSHOT_BASES)
+    )
 
 
 def is_codex_900k_base(model: Optional[str]) -> bool:
@@ -2413,11 +2429,12 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         bumped = _verified_codex_ctx_for_slug(model_bare)
         stale = _CODEX_OAUTH_STALE_ADVERTISED_EXACT.get(lookup_bare.lower(), _CODEX_OAUTH_STALE_ADVERTISED_CTX)
         row_advertised = row_window.get("advertised")  # the view row's advertised window is stale the same way
-        # Only a raise: a catalogue that already grants more than the verification keeps its window.
-        if bumped is not None and bumped > ctx and ctx in (_CODEX_OAUTH_STALE_ADVERTISED_CTX, stale, row_advertised):
+        if bumped is not None and ctx in (_CODEX_OAUTH_STALE_ADVERTISED_CTX, stale, row_advertised):
             bumped = min(bumped, catalog_max) if catalog_max else bumped
-            logger.debug("Codex OAuth context for %s: advertised %d raised to live-verified %d", model_bare, ctx, bumped)
-            return bumped, source
+            # Only a raise, after the catalogue cap: never below the window the catalogue grants.
+            if bumped > ctx:
+                logger.debug("Codex OAuth context for %s: advertised %d raised to live-verified %d", model_bare, ctx, bumped)
+                return bumped, source
         return ctx, source
     # The Codex catalog only knows the base slug (no -900k, no vendor/).
     # ``-900k`` variants are Hermes picker aliases — the Codex catalog only knows the base slug, so resolve
@@ -2433,7 +2450,7 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         slug = lookup_bare if lookup_bare in live else next((s for s in live if s.lower() == lookup_bare.lower()), None)
         if slug is not None:
             return _apply_verified_bump(live[slug], "live" if fresh_probe else "memory", live_max.get(slug))
-    # The view row's advertised window is read before the static table.
+    # A row-only id's advertised window (``row_window`` is empty for a slug the static table knows).
     if "advertised" in row_window:
         return _apply_verified_bump(row_window["advertised"], "fallback")
     hit = _longest_key_match(_CODEX_OAUTH_CONTEXT_FALLBACK, lookup_bare.lower())
