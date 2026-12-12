@@ -27,6 +27,10 @@
    "reason": "the SQLite store, split out of kanban_db.py",
    "approved": "legacy-baseline"
   },
+  "hermes_cli/kanban_db_capture.py": {
+   "reason": "the SQLite store: capture schema, triggers and reader for an enrolled board (store slice 2, S2-B)",
+   "approved": "t_7d5d6547"
+  },
   "hermes_cli/kanban_db_connect.py": {
    "reason": "the SQLite store: connection, init and migrations",
    "approved": "legacy-baseline"
