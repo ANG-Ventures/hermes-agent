@@ -51,6 +51,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 SCENARIO_PATH = Path(__file__).parent / "fixtures" / "kanban_public_oracle_scenario.json"
+# path pins the runtime honours ahead of HERMES_HOME (kanban_db._KANBAN_PATH_PIN_ENV_VARS);
+# a full arm refuses to start with any of them inherited. Per-step pins in the fixture stay.
+KANBAN_PATH_PINS = ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB",
+                    "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_ATTACHMENTS_ROOT")
 
 # Columns whose value comes from a clock the harness cannot pin: SQLite's own
 # strftime('%s','now') in the status-audit trigger. Masked to presence only.
@@ -504,6 +508,13 @@ class Runner:
         _time.time_ns = self.clock.time_ns
         self.trace.install()
         from hermes_cli import kanban_db as kb
+        # every board path must resolve inside the scratch home before anything is created there
+        home = self.home.resolve()
+        for what, path in (("kanban home", kb.kanban_home()), ("boards root", kb.boards_root()),
+                           ("board db", kb.kanban_db_path()), ("workspaces root", kb.workspaces_root()),
+                           ("attachments root", kb.attachments_root())):
+            if not Path(path).resolve().is_relative_to(home):
+                raise RuntimeError(f"{what} {path} resolves outside the scratch home {home}")
         kb.init_db()
         steps = [self.run_step(s) for s in self.scenario["steps"]]
         return {"steps": steps, "vars": {k: self.norm.text(v) for k, v in self.vars.items()}}
@@ -664,6 +675,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             # a full arm writes config.yaml and mutates boards: only ever into a fresh scratch home
             # (checked before anything is imported; a ``--cli-child`` shares its parent's home)
             ap.error(f"HERMES_HOME must be an existing EMPTY scratch directory: {home}")
+        pinned = [k for k in KANBAN_PATH_PINS if k in os.environ]
+        if pinned:
+            # the runtime resolves these ahead of HERMES_HOME: a full arm would write a real board
+            ap.error(f"refusing a full arm with kanban path pins in the environment: {', '.join(pinned)}")
     _apply_module_overrides()
     if a.cli_child is not None:
         return _cli_child_main(home, json.loads(a.cli_child), a.clock)

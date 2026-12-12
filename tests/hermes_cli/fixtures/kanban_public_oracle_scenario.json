@@ -1679,6 +1679,173 @@
    }
   },
   {
+   "id": "edit_title_priority",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "edit",
+    "{E}",
+    "--title",
+    "Oracle scheduled renamed",
+    "--priority",
+    "3"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "fields": {
+     "E": {
+      "title": "Oracle scheduled renamed",
+      "priority": 3
+     }
+    },
+    "new_events": [
+     {
+      "card": "E",
+      "kind": "priority_set"
+     },
+     {
+      "card": "E",
+      "kind": "edited"
+     }
+    ]
+   }
+  },
+  {
+   "id": "assign_other_profile",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "assign",
+    "{E}",
+    "oracle-worker-2"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "fields": {
+     "E": {
+      "assignee": "oracle-worker-2"
+     }
+    },
+    "new_events": [
+     {
+      "card": "E",
+      "kind": "assigned"
+     }
+    ]
+   }
+  },
+  {
+   "id": "triage_resolve_to_todo",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "triage-resolve",
+    "{K}",
+    "--to",
+    "todo",
+    "--reason",
+    "oracle: accepted"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "K": "ready"
+    },
+    "new_events": [
+     {
+      "card": "K",
+      "kind": "triage_resolved"
+     }
+    ]
+   }
+  },
+  {
+   "id": "block_for_promote",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "block",
+    "{H}",
+    "oracle: waiting on the operator",
+    "--kind",
+    "capability"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "H": "blocked"
+    }
+   }
+  },
+  {
+   "id": "promote_blocked",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "promote",
+    "{H}",
+    "oracle: answer arrived"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "H": "ready"
+    },
+    "new_events": [
+     {
+      "card": "H",
+      "kind": "promoted_manual"
+     }
+    ]
+   }
+  },
+  {
+   "id": "requeue_ready",
+   "surface": "cli",
+   "argv": [
+    "--board",
+    "default",
+    "requeue",
+    "{H}",
+    "oracle: fresh start"
+   ],
+   "env": {
+    "HERMES_SESSION_ID": "oracle-s1"
+   },
+   "expect": {
+    "exit": 0,
+    "status": {
+     "H": "ready"
+    },
+    "new_events": [
+     {
+      "card": "H",
+      "kind": "requeued"
+     }
+    ]
+   }
+  },
+  {
    "id": "show_final",
    "surface": "cli",
    "argv": [

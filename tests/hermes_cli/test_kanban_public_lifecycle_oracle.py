@@ -81,6 +81,28 @@ def _mutant_file(tmp_path: Path, rel: str, old: str, new: str) -> Path:
     return dst
 
 
+@pytest.mark.parametrize("pin", ["HERMES_KANBAN_DB", "HERMES_KANBAN_HOME"])
+def test_full_arm_refuses_inherited_kanban_path_pin(tmp_path, pin):
+    """A pin the runtime honours ahead of HERMES_HOME would point the arm at a real board."""
+    home = tmp_path / "scratch"
+    home.mkdir()
+    real = tmp_path / "real-board"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "HERMES_HOME": str(home),
+        "PYTHONPATH": str(REPO),
+        pin: str(real / "kanban.db") if pin == "HERMES_KANBAN_DB" else str(real),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-m", "tests.hermes_cli.kanban_public_oracle", "--out", str(tmp_path / "t.json")],
+        cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8", timeout=120,
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert f"kanban path pins in the environment: {pin}" in proc.stderr
+    assert not real.exists() and not any(home.iterdir()) and not (tmp_path / "t.json").exists()
+
+
 @pytest.mark.platforms("linux")
 def test_public_lifecycle_oracle_on_frozen_runtime(tmp_path):
     scenario = json.loads(oracle.SCENARIO_PATH.read_text(encoding="utf-8-sig"))
