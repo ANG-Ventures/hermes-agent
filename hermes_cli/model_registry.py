@@ -232,50 +232,39 @@ def routing_lanes_for(model: Optional[str], config: Optional[dict] = None) -> tu
     return tuple(sorted(lanes))
 
 
-def route_unpinned(
-    model: Optional[str], lane: Optional[str], *, config: Optional[dict] = None, flag: str = "force_model",
-    provider_flag: str = "provider=<lane>",
-) -> tuple[Optional[str], Optional[str]]:
-    """``(lane, refusal)`` for a model named WITHOUT a provider that would run on ``lane``.
+def unpinned_lane_refusal(model: Optional[str], lane: Optional[str], *, config: Optional[dict] = None) -> Optional[str]:
+    """Refusal text for a model named WITHOUT a provider that would run on ``lane``, else ``None``.
 
-    ``(None, None)``: ``lane`` serves it, or its list cannot be read and the routing config names
-    no lane for the model, names ``lane`` itself, or names no other lane with a readable list that has it. ``(other, None)``: ``lane`` does not serve it
-    (list lacks it, or is unreadable while the config names only other lanes) and exactly one
-    such lane has a readable list containing it. ``(None, text)``: refuse, naming the
-    model, ``lane`` and the serving lanes (t_91d3ca1d: ``gpt-6.2-sol`` on claude-alr died as a
-    false context-length error).
+    Refused only when all hold: ``lane`` is not shown to serve the model (its list is readable and
+    lacks it, or cannot be read); the routing config (``model.aliases`` / ``model_aliases``, slots
+    resolved; ``config`` default: the active profile's, read now) does not name ``lane`` for it;
+    and at least one other lane the routing config names has a readable list containing it. The
+    text names the model, ``lane`` and those lanes. It never picks a lane (t_91d3ca1d:
+    ``gpt-6.2-sol`` on claude-alr died as a false context-length error). A spelling the runtime
+    normalizes later (``claude-sonnet-4.6``) is compared as given. delegate_task does not call it
+    when delegation.base_url is set, with credentials_cfg, or on a recovery replay: those paths
+    are not covered.
     """
     model = str(model or "").strip()
     lane = str(lane or "").strip().lower()
     if not model or not lane:
-        return None, None
-    # A slot name (``sol``) is checked as its current id; the caller stores what it was given
-    # (Prism d0bf9d95e728).
+        return None
+    # A slot name (``sol``) is checked as its current id (Prism d0bf9d95e728).
     model = str(slot_resolve(model)[0] or model)
     verdict = resolve(lane, model, resolve_aliases=False)
     if verdict.ok and verdict.reason != "unverifiable":
-        return None, None
+        return None
     routed = routing_lanes_for(model, config)
-    # An unreadable list (the Claude relays read 0 ids) counts as "not served" only when the
-    # routing config names lanes for the model and none of them is this lane (operator r3).
-    if verdict.ok and (lane in routed or not routed):
-        return None, None
-    others = [o for o in routed if o != lane]
-    # Only a lane whose list was read and contains the model is picked (Prism c55b8b4a5d66).
-    known = [o for o in others if resolve(o, model, resolve_aliases=False).reason == "known"]
-    # Unreadable lane and no other lane proven to serve the model: nothing shows it is not served
-    # here (a Claude id on claude-apr while the aliases name only claude-alr, both unreadable).
-    if verdict.ok and not known:
-        return None, None
-    if len(known) == 1:
-        return known[0], None
-    named = ", ".join(known or others) if (known or others) else "none"
+    if lane in routed:
+        return None
+    serving = [o for o in routed if resolve(o, model, resolve_aliases=False).reason == "known"]
+    if not serving:
+        return None
     why = (f"{lane}'s model list cannot be read" if verdict.ok
-           else str(UnknownModel(lane, model, verdict.valid_ids, flag=flag)))
-    return None, (
-        f"{why}. No provider was given, so {model} would run on {lane}; lanes the routing config "
-        f"names for {model}{'' if known else ' (none with a readable list that has it)'}: "
-        f"[{named}]. Pass {provider_flag}."
+           else f"{model} is not on {lane}'s model list")
+    return (
+        f"{why}. No provider was given, so {model} would run on {lane}; lanes that list it: "
+        f"[{', '.join(serving)}]. Pass provider=<lane>."
     )
 
 
@@ -607,6 +596,6 @@ __all__ = [
     "resolve",
     "retired_resolve",
     "retired_rewrite",
-    "route_unpinned",
     "routing_lanes_for",
+    "unpinned_lane_refusal",
 ]

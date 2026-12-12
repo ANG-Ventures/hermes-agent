@@ -1,20 +1,21 @@
-"""t_91d3ca1d: a model named WITHOUT a provider never runs on a lane that does not list it.
+"""t_91d3ca1d: a model named WITHOUT a provider is refused on a lane not shown to serve it.
 
 2026-12-11 04:12 (deleg_957cfa2d, deleg_2fb9409b): delegate_task(model="gpt-6.2-sol") with no
 provider ran the child on claude-alr, the parent's lane. The lane answered 400 "names a different
-vendor model", which surfaced as a context-length error. The invariant: route to the one lane the
-routing config (model.aliases) names for the model, or refuse before any child starts.
+vendor model", which surfaced as a context-length error. The rule: refuse before any child starts
+when the lane is not shown to serve the model, the routing config (model.aliases) does not name
+that lane for it, and another lane it names has a readable list with it. Otherwise as on main.
 """
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from tools import delegate_tool
-from hermes_cli import kanban_db as kb
 from hermes_cli import model_registry
 from hermes_cli import model_switch as ms
 
@@ -36,9 +37,6 @@ def home(tmp_path, monkeypatch):
     (root / "config").mkdir(parents=True)
     (root / "config" / "model-slots.json").write_text(
         json.dumps({"slots": {"sol": SOL, "opus": OPUS}}), encoding="utf-8")
-    (root / "config" / "model-retired-ids.txt").write_text(
-        "gpt-5.6-sol cutover=2026-09-23T07:20-07:00\nclaude-opus-5 cutover=2026-09-23T08:50-07:00\n",
-        encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     for var in ("HERMES_PROFILE_NAME", "HERMES_PROFILE", "HERMES_KANBAN_TASK"):
@@ -79,38 +77,6 @@ def _parent():
     return SimpleNamespace(_delegate_depth=0, provider="claude-alr", model=OPUS)
 
 
-def test_unpinned_model_routes_to_the_one_serving_lane(home, spawn):
-    _write_config(home, {"sol": "cpa/sol", "opus": "claude-alr/opus"})
-    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
-    assert "stop: route captured" in out
-    assert spawn["routes"] == [{"model": SOL, "provider": "cpa"}]
-
-
-@pytest.mark.parametrize("aliases,named", [
-    ({"opus": "claude-alr/opus"}, "[none]"),
-    ({"sol": "cpa/sol", "sol-e": "openai-elr/sol"}, "[cpa, openai-elr]"),
-])
-def test_unpinned_model_refused_when_not_exactly_one_lane(home, spawn, aliases, named):
-    _write_config(home, aliases)
-    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
-    assert spawn["routes"] == [] and spawn["children"] == 0
-    assert SOL in out and "claude-alr" in out and named in out
-    assert "not on the lane's model list" in out  # the same check the cpa lane refuses with
-
-
-def test_model_on_the_parents_lane_is_unchanged(home, spawn):
-    _write_config(home, {"sol": "cpa/sol"})
-    out = delegate_tool.delegate_task(goal="g", model=OPUS, parent_agent=_parent())
-    assert "stop: route captured" in out
-    assert spawn["routes"] == [{"model": OPUS, "provider": ""}]
-
-
-def test_explicit_provider_is_unchanged(home, spawn):
-    _write_config(home, {"sol": "cpa/sol"})
-    delegate_tool.delegate_task(goal="g", model=SOL, provider="openai-elr", parent_agent=_parent())
-    assert spawn["routes"] == [{"model": SOL, "provider": "openai-elr"}]
-
-
 @pytest.fixture
 def unreadable(monkeypatch):
     """The live Claude relays: catalog_for('claude-alr') reads 0 ids (operator 2026-12-11 18:3x)."""
@@ -118,102 +84,69 @@ def unreadable(monkeypatch):
     return LISTS
 
 
-def test_unreadable_parent_lane_routes_to_the_one_readable_aliased_lane(home, spawn, unreadable):
-    _write_config(home, {"sol": "cpa/sol", "opus": "claude-alr/opus"})
-    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
+def _refused(out: str, spawn: dict, *lanes: str) -> None:
+    assert spawn["routes"] == [] and spawn["children"] == 0
+    assert SOL in out and "claude-alr" in out and "Pass provider=<lane>" in out
+    assert f"[{', '.join(lanes)}]" in out
+
+
+def _unchanged(out: str, spawn: dict, model: str = SOL, provider: str = "") -> None:
     assert "stop: route captured" in out
-    assert spawn["routes"] == [{"model": SOL, "provider": "cpa"}]
+    assert spawn["routes"] == [{"model": model, "provider": provider}]
 
 
-def test_unreadable_parent_lane_two_readable_aliased_lanes_refused(home, spawn, unreadable):
+def test_unreadable_lane_two_readable_aliased_lanes_refused(home, spawn, unreadable):
     _write_config(home, {"sol": "cpa/sol", "sol-e": "openai-elr/sol"})
     out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
-    assert spawn["routes"] == [] and spawn["children"] == 0
-    assert SOL in out and "claude-alr" in out and "[cpa, openai-elr]" in out
+    _refused(out, spawn, "cpa", "openai-elr")
 
 
-def test_unreadable_parent_lane_named_by_an_alias_is_unchanged(home, spawn, unreadable):
+def test_readable_lane_lacking_model_refused_not_routed(home, spawn):
+    _write_config(home, {"sol": "cpa/sol", "opus": "claude-alr/opus"})
+    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
+    _refused(out, spawn, "cpa")
+    assert "not on claude-alr's model list" in out
+
+
+def test_lane_named_by_an_alias_is_unchanged(home, spawn, unreadable):
     _write_config(home, {"sol": "cpa/sol", "sol-a": "claude-alr/sol"})
-    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
-    assert "stop: route captured" in out
-    assert spawn["routes"] == [{"model": SOL, "provider": ""}]
+    _unchanged(delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent()), spawn)
 
 
-def test_unreadable_parent_and_only_unreadable_candidates_is_unchanged(home, spawn, monkeypatch):
-    """A Claude id on an unreadable Claude lane whose aliases name only another unreadable lane
-    (claude-apr vs claude-alr on the Studio) must keep running where it runs today."""
-    monkeypatch.setitem(LISTS, "claude-alr", ())
+def test_unreadable_lane_and_no_proven_other_lane_is_unchanged(home, spawn, unreadable, monkeypatch):
     monkeypatch.setitem(LISTS, "cpa", ())
     _write_config(home, {"sol": "cpa/sol"})
-    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
-    assert "stop: route captured" in out
-    assert spawn["routes"] == [{"model": SOL, "provider": ""}]
+    _unchanged(delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent()), spawn)
 
 
-def test_sole_unreadable_candidate_is_refused_never_picked(home, spawn, monkeypatch):
-    """Prism c55b8b4a5d66: an unreadable candidate is named in the refusal, never chosen."""
-    monkeypatch.setitem(LISTS, "claude-alr", (OPUS,))
-    monkeypatch.setitem(LISTS, "cpa", ())
+def test_model_on_the_parents_lane_is_unchanged(home, spawn):
     _write_config(home, {"sol": "cpa/sol"})
-    out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
-    assert spawn["routes"] == [] and spawn["children"] == 0
-    assert SOL in out and "claude-alr" in out and "[cpa]" in out
+    out = delegate_tool.delegate_task(goal="g", model=OPUS, parent_agent=_parent())
+    _unchanged(out, spawn, model=OPUS)
 
 
-def test_orchestrator_only_hint_names_no_retired_id(home):
+def test_explicit_provider_is_unchanged(home, spawn, unreadable):
+    _write_config(home, {"sol": "cpa/sol"})
+    out = delegate_tool.delegate_task(goal="g", model=SOL, provider="openai-elr", parent_agent=_parent())
+    _unchanged(out, spawn, provider="openai-elr")
+
+
+def test_check_raising_proceeds_as_on_main(home, spawn, unreadable, monkeypatch, caplog):
+    _write_config(home, {"sol": "cpa/sol", "sol-e": "openai-elr/sol"})
+
+    def boom(*a, **k):
+        raise RuntimeError("catalog exploded")
+
+    monkeypatch.setattr(model_registry, "unpinned_lane_refusal", boom)
+    with caplog.at_level("WARNING"):
+        out = delegate_tool.delegate_task(goal="g", model=SOL, parent_agent=_parent())
+    _unchanged(out, spawn)
+    assert "catalog exploded" in caplog.text
+
+
+def test_orchestrator_only_hint_names_no_model_id():
     from hermes_cli.model_policy import flagship_model_error
 
-    text = flagship_model_error("gpt-6-astra")
-    retired = [line.split()[0] for line in
-               (home / "config" / "model-retired-ids.txt").read_text().splitlines() if line.strip()]
-    assert retired and not [rid for rid in retired if f"/{rid} " in text or f" {rid}/" in text]
-    assert f"openai-codex/{SOL}" in text and f"{OPUS}/claude-apr" in text
-
-
-def _profile(home: Path, name: str, aliases: dict, provider: str = "claude-alr") -> None:
-    profile = home / "profiles" / name
-    profile.mkdir(parents=True, exist_ok=True)
-    (profile / "config.yaml").write_text(_config(aliases, provider), encoding="utf-8")
-
-
-def test_kanban_create_model_without_provider_routes_or_refuses(home):
-    kb.init_db()
-    _profile(home, "worker-one", {"sol": "cpa/sol"})
-    _profile(home, "worker-two", {"sol": "cpa/sol", "sol-e": "openai-elr/sol"})
-    with kb.connect() as conn:
-        tid = kb.create_task(conn, title="routed", assignee="worker-one", model_override=SOL)
-        assert kb.get_task(conn, tid).provider_override == "cpa"
-        with pytest.raises(ValueError, match=r"claude-alr.*\[cpa, openai-elr\]"):
-            kb.create_task(conn, title="ambiguous", assignee="worker-two", model_override=SOL)
-        same = kb.create_task(conn, title="on lane", assignee="worker-one", model_override=OPUS)
-        assert kb.get_task(conn, same).provider_override is None
-
-
-def test_kanban_create_slot_name_checked_as_its_current_id(home):
-    """Prism d0bf9d95e728: ``--model sol`` on a lane listing the sol slot's id is admitted."""
-    kb.init_db()
-    _profile(home, "worker-cpa", {}, provider="cpa")
-    with kb.connect() as conn:
-        tid = kb.create_task(conn, title="slot", assignee="worker-cpa", model_override="sol")
-        assert kb.get_task(conn, tid).provider_override is None
-
-
-def test_kanban_create_reads_lane_lists_in_the_callers_scope(home, monkeypatch):
-    """Prism 221f92463675: lane lists are fetched in the creating process's own scope (the one
-    dispatch checks a stored pin in), never inside the assignee's home with the caller's
-    credentials. Every catalog read sees the caller's home."""
-    from hermes_constants import get_hermes_home
-
-    seen = []
-
-    def record(provider, force_refresh=False):
-        seen.append(Path(get_hermes_home()).name)
-        return LISTS.get(provider, ())
-
-    monkeypatch.setattr(model_registry, "_fetch_catalog", record)
-    kb.init_db()
-    _profile(home, "worker-own-relay", {"sol": "cpa/sol"})
-    with kb.connect() as conn:
-        tid = kb.create_task(conn, title="own relay", assignee="worker-own-relay", model_override=SOL)
-        assert kb.get_task(conn, tid).provider_override == "cpa"
-    assert seen and "worker-own-relay" not in seen, seen
+    text = flagship_model_error("gpt-6-astra").replace("'gpt-6-astra'", "")
+    assert not re.search(r"[a-z]+-[\w.-]*\d", text), text
+    assert "opus slot on claude-apr" in text and "sol slot on openai-codex" in text

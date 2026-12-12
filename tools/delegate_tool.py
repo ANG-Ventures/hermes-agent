@@ -4203,21 +4203,21 @@ def _delegate_task_impl(
 
             _require_known_model(provider, model, force_reason=force_model, flag="force_model")
             if not provider and not (force_model or "").strip() and credentials_cfg is None and not _recovery_spec:
-                # No provider: the child runs on delegation.provider or the parent's lane. Never send it a
-                # model that lane does not list (t_91d3ca1d): route to the one lane the routing config
-                # names for it, or refuse before any child starts.
-                _dcfg = _load_config()
-                if not str(_dcfg.get("base_url") or "").strip():
-                    from hermes_cli.model_registry import route_unpinned
+                # No provider: the child runs on delegation.provider or the parent's lane. Refuse a model
+                # that lane is not shown to serve when another lane the routing config names lists it
+                # (t_91d3ca1d). Not covered: delegation.base_url, credentials_cfg, recovery replays.
+                _refusal = None
+                try:
+                    _dcfg = _load_config()
+                    if not str(_dcfg.get("base_url") or "").strip():
+                        from hermes_cli.model_registry import unpinned_lane_refusal
 
-                    _lane = str(_dcfg.get("provider") or "").strip() or getattr(parent_agent, "provider", None)
-                    _routed, _refusal = route_unpinned(model, _lane)
-                    if _refusal:
-                        return tool_error(_refusal)
-                    if _routed:
-                        logger.info("delegate_task: %s is not on %s; routed to %s (routing config)",
-                                    model, _lane, _routed)
-                        provider = _routed
+                        _lane = str(_dcfg.get("provider") or "").strip() or getattr(parent_agent, "provider", None)
+                        _refusal = unpinned_lane_refusal(model, _lane)
+                except Exception as exc:
+                    logger.warning("delegate_task: unpinned-lane check failed, proceeding: %s", exc)
+                if _refusal:
+                    return tool_error(_refusal)
         except ValueError as exc:
             return tool_error(str(exc))
         if flagship_model_match(model):
