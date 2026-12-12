@@ -3243,13 +3243,24 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     rates = registry_pricing(route.model)
     if rates is None:
         return None
+
+    def rate(key: str) -> Optional[Decimal]:
+        return Decimal(rates[key]) if key in rates else None
+
+    threshold = rates.get("tier_threshold_tokens")
     return PricingEntry(
         input_cost_per_million=Decimal(rates["input"]),
         output_cost_per_million=Decimal(rates["output"]),
-        cache_read_cost_per_million=Decimal(rates["cache_read"]) if "cache_read" in rates else None,
-        cache_write_cost_per_million=Decimal(rates["cache_write"]) if "cache_write" in rates else None,
+        cache_read_cost_per_million=rate("cache_read"),
+        cache_write_cost_per_million=rate("cache_write"),
         source="official_docs_snapshot",
         pricing_version="model-registry",
+        # pricing.tiers (one-row rollout PR2, t_7864c5a1): the same whole-request tier as a built-in entry.
+        tier_threshold_tokens=int(threshold) if threshold is not None else None,
+        input_cost_per_million_above=rate("input_above"),
+        output_cost_per_million_above=rate("output_above"),
+        cache_read_cost_per_million_above=rate("cache_read_above"),
+        cache_write_cost_per_million_above=rate("cache_write_above"),
     )
 
 
