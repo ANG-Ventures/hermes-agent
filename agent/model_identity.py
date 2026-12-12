@@ -53,7 +53,15 @@ def _static_builtin_ids() -> frozenset[str]:
     from hermes_cli.fast_mode_contracts import FAST_MODE_CAPABILITY_CATALOG
     from hermes_cli.models_catalog_static import _OPENAI_ULTRAFAST_MODELS
 
-    ids: set[str] = {model for _provider, model in _OFFICIAL_DOCS_PRICING}
+    # The price table's canonical keys only. Its spelling aliases (``-pro`` / ``-900k`` / ``-preview``, the
+    # dated cpa grok ids) are later keys bound to the SAME entry object as an earlier key: a spelling, not a
+    # built-in model, so a row still decides their other facts (grok-4.20-0309-non-reasoning keeps its 1M).
+    seen: set[int] = set()
+    ids: set[str] = set()
+    for (_provider, model), entry in _OFFICIAL_DOCS_PRICING.items():
+        if id(entry) not in seen:
+            seen.add(id(entry))
+            ids.add(model)
     for table in (
         _CODEX_OAUTH_CONTEXT_FALLBACK, _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT,
         _CODEX_OAUTH_STALE_ADVERTISED_EXACT, _CODEX_900K_ELIGIBLE_BASES,

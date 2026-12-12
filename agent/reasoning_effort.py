@@ -149,8 +149,9 @@ def is_astra_model(model: Optional[str]) -> bool:
     prefix. The single home for the slug set: picker gating, effort vocabulary and the request sanitizer
     all key off it, so a new Astra is one edit to ``ASTRA_BASE_IDS``, or a ``family: astra`` row in the
     model facts view (``config/model-meta.json``) with no runtime edit at all. The row is read only for an
-    id the built-in tables do not know (:func:`_builtin_knows_family`): it adds a model, never changes one."""
-    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    id the built-in tables do not know (:func:`_builtin_knows_family`): it adds a model, never changes one.
+    A slot name resolves first (``astra`` answers as the id the slot points at)."""
+    bare = _slot_bare(model)
     if bare in ASTRA_MODEL_IDS:
         return True
     return bool(bare) and _registry_read("registry_family", bare) == "astra" and not _builtin_knows_family(bare)
@@ -170,9 +171,17 @@ def _builtin_knows_family(bare: str) -> bool:
 def is_no_disable_model(model: Optional[str]) -> bool:
     """The id's Responses ladder has no disable level on ANY route (a relay included): a
     ``NO_DISABLE_TIER_PREFIXES`` id, or a ``family: astra`` row id the built-in tables do not know,
-    which is treated exactly as ``gpt-6.2-astra``. The built-in ``gpt-6-astra`` keeps its relay ladder."""
-    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    which is treated exactly as ``gpt-6.2-astra``. The built-in ``gpt-6-astra`` keeps its relay ladder.
+    A slot name resolves first, as in :func:`is_astra_model`."""
+    bare = _slot_bare(model)
     return bare.startswith(NO_DISABLE_TIER_PREFIXES) or (bare not in ASTRA_MODEL_IDS and is_astra_model(bare))
+
+
+def _slot_bare(model: Optional[str]) -> str:
+    """The bare lower-cased id ``model`` names after its slot resolves (``cpa/astra`` -> ``gpt-6.3-astra``),
+    the same resolver :func:`agent.model_identity.model_identity` uses; the raw id when the view is unreadable."""
+    resolved = (_registry_read("slot_resolve", model) or (model, None))[0]
+    return (resolved if isinstance(resolved, str) else model or "").strip().lower().rsplit("/", 1)[-1]
 
 
 def _registry_read(name: str, model: str):

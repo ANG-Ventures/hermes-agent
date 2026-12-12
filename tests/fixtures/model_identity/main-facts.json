@@ -1,0 +1,4626 @@
+{
+"astra": {
+"astra": true,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 272000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"low",
+"medium",
+"high",
+"xhigh",
+"max"
+],
+"no_disable": true,
+"price/None": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/anthropic": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/copilot": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/cpa": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/google": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/moonshot": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/openai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/openai-api": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/openai-codex": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/openrouter": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/xai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/zai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+]
+},
+"carbon": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+]
+},
+"claude-fable-5-2": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/anthropic": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/copilot": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/cpa": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/google": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/moonshot": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/openai": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/openai-api": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/openai-codex": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/openrouter": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/xai": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/zai": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+]
+},
+"claude-haiku-5-5": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/anthropic": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/copilot": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/cpa": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/google": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/moonshot": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/openai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/openai-api": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/openai-codex": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/openrouter": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/xai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/zai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+]
+},
+"claude-opus-5-5": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+]
+},
+"claude-sonnet-5-5": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/anthropic": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/copilot": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/cpa": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/google": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/moonshot": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/openai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/openai-api": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/openai-codex": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/openrouter": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/xai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/zai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+]
+},
+"fable": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/anthropic": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/copilot": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/cpa": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/google": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/moonshot": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/openai": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/openai-api": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/openai-codex": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/openrouter": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/xai": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+],
+"price/zai": [
+"8.00",
+"40.00",
+"0.20",
+"10.00",
+"anthropic-pricing-2026-11"
+]
+},
+"gemini-4-carbon-high": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+]
+},
+"gemini-4-carbon-low": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+]
+},
+"gemini-4-carbon-medium": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+]
+},
+"gemini-4-hydrogen-high": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/anthropic": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/copilot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/cpa": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/google": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/moonshot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-api": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-codex": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openrouter": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/xai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/zai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+]
+},
+"gemini-4-hydrogen-low": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/anthropic": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/copilot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/cpa": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/google": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/moonshot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-api": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-codex": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openrouter": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/xai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/zai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+]
+},
+"gemini-4-hydrogen-medium": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/anthropic": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/copilot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/cpa": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/google": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/moonshot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-api": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-codex": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openrouter": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/xai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/zai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+]
+},
+"gemini-4-hydrogen-xhigh": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": null,
+"price/anthropic": null,
+"price/copilot": null,
+"price/cpa": null,
+"price/google": null,
+"price/moonshot": null,
+"price/openai": null,
+"price/openai-api": null,
+"price/openai-codex": null,
+"price/openrouter": null,
+"price/xai": null,
+"price/zai": null
+},
+"gemini-4-neon-high": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/anthropic": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/copilot": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/cpa": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/google": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/moonshot": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai-api": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai-codex": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openrouter": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/xai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/zai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+]
+},
+"gemini-4-neon-low": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/anthropic": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/copilot": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/cpa": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/google": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/moonshot": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai-api": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai-codex": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openrouter": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/xai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/zai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+]
+},
+"gemini-4-neon-medium": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/anthropic": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/copilot": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/cpa": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/google": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/moonshot": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai-api": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai-codex": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openrouter": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/xai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/zai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+]
+},
+"gemini-4-neon-xhigh": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": null,
+"price/anthropic": null,
+"price/copilot": null,
+"price/cpa": null,
+"price/google": null,
+"price/moonshot": null,
+"price/openai": null,
+"price/openai-api": null,
+"price/openai-codex": null,
+"price/openrouter": null,
+"price/xai": null,
+"price/zai": null
+},
+"gemini-flash": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/anthropic": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/copilot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/cpa": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/google": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/moonshot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-api": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-codex": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openrouter": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/xai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/zai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+]
+},
+"gemini-pro": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+]
+},
+"glm-5.3-cyber": {
+"astra": false,
+"context/None": 524288,
+"context/anthropic": 524288,
+"context/copilot": 524288,
+"context/cpa": 524288,
+"context/google": 524288,
+"context/moonshot": 524288,
+"context/openai": 524288,
+"context/openai-api": 524288,
+"context/openai-codex": 524288,
+"context/openrouter": 524288,
+"context/xai": 524288,
+"context/zai": 524288,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/anthropic": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/copilot": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/cpa": null,
+"price/google": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/moonshot": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/openai": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/openai-api": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/openai-codex": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/openrouter": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/xai": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/zai": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+]
+},
+"glm-5.3-nvfp4": {
+"astra": false,
+"context/None": 524288,
+"context/anthropic": 524288,
+"context/copilot": 524288,
+"context/cpa": 524288,
+"context/google": 524288,
+"context/moonshot": 524288,
+"context/openai": 524288,
+"context/openai-api": 524288,
+"context/openai-codex": 524288,
+"context/openrouter": 524288,
+"context/xai": 524288,
+"context/zai": 524288,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/anthropic": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/copilot": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/cpa": null,
+"price/google": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/moonshot": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/openai": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/openai-api": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/openai-codex": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/openrouter": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/xai": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+],
+"price/zai": [
+"1.4",
+"4.4",
+"0.26",
+null,
+"model-registry"
+]
+},
+"gpt-6-luna": {
+"astra": false,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 272000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh",
+"max"
+],
+"no_disable": false,
+"price/None": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/anthropic": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/copilot": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/cpa": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/google": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/moonshot": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/openai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/openai-api": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/openai-codex": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/openrouter": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/xai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/zai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+]
+},
+"gpt-6.1-terra": {
+"astra": false,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 500000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh",
+"max"
+],
+"no_disable": false,
+"price/None": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/anthropic": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/copilot": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/cpa": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/google": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/moonshot": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/openai": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/openai-api": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/openai-codex": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/openrouter": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/xai": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/zai": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+]
+},
+"gpt-6.2-astra": {
+"astra": true,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 272000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"low",
+"medium",
+"high",
+"xhigh",
+"max"
+],
+"no_disable": true,
+"price/None": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/anthropic": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/copilot": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/cpa": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/google": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/moonshot": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai-api": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai-codex": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openrouter": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/xai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/zai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.2-2026-11-17"
+]
+},
+"gpt-6.2-sol": {
+"astra": false,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 500000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"low",
+"medium",
+"high",
+"xhigh",
+"max"
+],
+"no_disable": true,
+"price/None": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/anthropic": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/copilot": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/cpa": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/google": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/moonshot": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai-api": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai-codex": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openrouter": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/xai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/zai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+]
+},
+"gpt-6.3-astra": {
+"astra": true,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 272000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"low",
+"medium",
+"high",
+"xhigh",
+"max"
+],
+"no_disable": true,
+"price/None": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/anthropic": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/copilot": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/cpa": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/google": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/moonshot": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/openai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/openai-api": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/openai-codex": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/openrouter": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/xai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+],
+"price/zai": [
+"8.00",
+"40.00",
+"0.40",
+"10.00",
+"models-dev-gpt-6.3-astra-2026-12-11"
+]
+},
+"grok": {
+"astra": false,
+"context/None": 500000,
+"context/anthropic": 500000,
+"context/copilot": 500000,
+"context/cpa": 500000,
+"context/google": 500000,
+"context/moonshot": 500000,
+"context/openai": 500000,
+"context/openai-api": 500000,
+"context/openai-codex": 500000,
+"context/openrouter": 500000,
+"context/xai": 500000,
+"context/zai": 500000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/anthropic": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/copilot": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/cpa": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/google": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/moonshot": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/openai": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/openai-api": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/openai-codex": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/openrouter": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/xai": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/zai": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+]
+},
+"grok-4.20-0309-non-reasoning": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/anthropic": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/copilot": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/cpa": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/google": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/moonshot": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/openai": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/openai-api": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/openai-codex": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/openrouter": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/xai": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/zai": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+]
+},
+"grok-4.20-reasoning": {
+"astra": false,
+"context/None": 2000000,
+"context/anthropic": 2000000,
+"context/copilot": 2000000,
+"context/cpa": 2000000,
+"context/google": 2000000,
+"context/moonshot": 2000000,
+"context/openai": 2000000,
+"context/openai-api": 2000000,
+"context/openai-codex": 2000000,
+"context/openrouter": 2000000,
+"context/xai": 2000000,
+"context/zai": 2000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": null,
+"price/anthropic": null,
+"price/copilot": null,
+"price/cpa": null,
+"price/google": null,
+"price/moonshot": null,
+"price/openai": null,
+"price/openai-api": null,
+"price/openai-codex": null,
+"price/openrouter": null,
+"price/xai": null,
+"price/zai": null
+},
+"grok-4.7": {
+"astra": false,
+"context/None": 500000,
+"context/anthropic": 500000,
+"context/copilot": 500000,
+"context/cpa": 500000,
+"context/google": 500000,
+"context/moonshot": 500000,
+"context/openai": 500000,
+"context/openai-api": 500000,
+"context/openai-codex": 500000,
+"context/openrouter": 500000,
+"context/xai": 500000,
+"context/zai": 500000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/anthropic": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/copilot": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/cpa": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/google": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/moonshot": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/openai": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/openai-api": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/openai-codex": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/openrouter": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/xai": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+],
+"price/zai": [
+"2.00",
+"6.00",
+"0.50",
+null,
+"xai-pricing-2026-09"
+]
+},
+"grok-fast": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/anthropic": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/copilot": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/cpa": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/google": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/moonshot": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/openai": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/openai-api": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/openai-codex": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/openrouter": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/xai": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+],
+"price/zai": [
+"1.25",
+"2.50",
+"0.20",
+null,
+"xai-pricing-2026-07"
+]
+},
+"grok-search": {
+"astra": false,
+"context/None": 2000000,
+"context/anthropic": 2000000,
+"context/copilot": 2000000,
+"context/cpa": 2000000,
+"context/google": 2000000,
+"context/moonshot": 2000000,
+"context/openai": 2000000,
+"context/openai-api": 2000000,
+"context/openai-codex": 2000000,
+"context/openrouter": 2000000,
+"context/xai": 2000000,
+"context/zai": 2000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": null,
+"price/anthropic": null,
+"price/copilot": null,
+"price/cpa": null,
+"price/google": null,
+"price/moonshot": null,
+"price/openai": null,
+"price/openai-api": null,
+"price/openai-codex": null,
+"price/openrouter": null,
+"price/xai": null,
+"price/zai": null
+},
+"haiku": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/anthropic": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/copilot": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/cpa": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/google": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/moonshot": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/openai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/openai-api": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/openai-codex": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/openrouter": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/xai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+],
+"price/zai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"anthropic-pricing-2026-10"
+]
+},
+"hydrogen": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/anthropic": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/copilot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/cpa": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/google": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/moonshot": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-api": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openai-codex": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/openrouter": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/xai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+],
+"price/zai": [
+"1.50",
+"7.50",
+"0.075",
+null,
+"google-gemini-4-hydrogen-2026-11-26"
+]
+},
+"kimi": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/anthropic": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/copilot": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/cpa": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/google": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/moonshot": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/openai": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/openai-api": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/openai-codex": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/openrouter": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/xai": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/zai": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+]
+},
+"kimi-fast": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+]
+},
+"kimi-k3.1-pro": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/anthropic": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/copilot": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/cpa": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/google": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/moonshot": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/openai": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/openai-api": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/openai-codex": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/openrouter": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/xai": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+],
+"price/zai": [
+"2.00",
+"10.00",
+"0.20",
+null,
+"openrouter-kimi-k3.1-pro-2026-10-28"
+]
+},
+"kimi-k3.1-pro-highspeed": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.40",
+null,
+"moonshot-kimi-k3.1-pro-highspeed-2026-10-28"
+]
+},
+"luna": {
+"astra": false,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 272000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/anthropic": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/copilot": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/cpa": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/google": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/moonshot": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/openai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/openai-api": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/openai-codex": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/openrouter": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/xai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+],
+"price/zai": [
+"0.10",
+"0.50",
+"0.01",
+"0.125",
+"openai-gpt-6-luna-2026-09"
+]
+},
+"neon": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/anthropic": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/copilot": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/cpa": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/google": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/moonshot": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai-api": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openai-codex": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/openrouter": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/xai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+],
+"price/zai": [
+"3.00",
+"15.00",
+"0.15",
+null,
+"google-gemini-4-neon-2026-11-26"
+]
+},
+"opus": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.20",
+"5.00",
+"anthropic-opus-5-5-2026-09"
+]
+},
+"sol": {
+"astra": false,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 500000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/anthropic": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/copilot": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/cpa": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/google": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/moonshot": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai-api": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openai-codex": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/openrouter": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/xai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+],
+"price/zai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"models-dev-gpt-6.2-2026-11-17"
+]
+},
+"sonnet": {
+"astra": false,
+"context/None": 1000000,
+"context/anthropic": 1000000,
+"context/copilot": 1000000,
+"context/cpa": 1000000,
+"context/google": 1000000,
+"context/moonshot": 1000000,
+"context/openai": 1000000,
+"context/openai-api": 1000000,
+"context/openai-codex": 1000000,
+"context/openrouter": 1000000,
+"context/xai": 1000000,
+"context/zai": 1000000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/anthropic": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/copilot": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/cpa": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/google": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/moonshot": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/openai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/openai-api": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/openai-codex": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/openrouter": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/xai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+],
+"price/zai": [
+"2.00",
+"10.00",
+"0.10",
+"2.50",
+"anthropic-pricing-2026-10"
+]
+},
+"terra": {
+"astra": false,
+"context/None": 1050000,
+"context/anthropic": 1050000,
+"context/copilot": 1050000,
+"context/cpa": 1050000,
+"context/google": 1050000,
+"context/moonshot": 1050000,
+"context/openai": 1050000,
+"context/openai-api": 1050000,
+"context/openai-codex": 500000,
+"context/openrouter": 1050000,
+"context/xai": 1050000,
+"context/zai": 1050000,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/anthropic": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/copilot": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/cpa": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/google": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/moonshot": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/openai": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/openai-api": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/openai-codex": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/openrouter": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/xai": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+],
+"price/zai": [
+"1.00",
+"5.00",
+"0.05",
+"1.25",
+"openai-gpt-6.1-terra-2026-11"
+]
+},
+"writer": {
+"astra": false,
+"context/None": 1048576,
+"context/anthropic": 1048576,
+"context/copilot": 1048576,
+"context/cpa": 1048576,
+"context/google": 1048576,
+"context/moonshot": 1048576,
+"context/openai": 1048576,
+"context/openai-api": 1048576,
+"context/openai-codex": 1048576,
+"context/openrouter": 1048576,
+"context/xai": 1048576,
+"context/zai": 1048576,
+"effort": [
+"none",
+"low",
+"medium",
+"high",
+"xhigh"
+],
+"no_disable": false,
+"price/None": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/anthropic": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/copilot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/cpa": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/google": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/moonshot": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-api": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openai-codex": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/openrouter": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/xai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+],
+"price/zai": [
+"4.00",
+"20.00",
+"0.20",
+null,
+"google-gemini-4-carbon-2026-12-01"
+]
+}
+}
