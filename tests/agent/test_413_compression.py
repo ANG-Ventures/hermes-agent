@@ -185,6 +185,8 @@ def test_oversize_user_message_does_not_poison_followup(monkeypatch, tmp_path, r
 
     monkeypatch.setattr(httpx.Client, "send", no_real_http)
     monkeypatch.setattr(httpx.AsyncClient, "send", no_real_http)
+    monkeypatch.setattr("agent.context_compressor.get_model_context_length", lambda *a, **k: 128_000)
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length", lambda *a, **k: 128_000)
     store = SessionDB(tmp_path / "state.db")
     agent = _new_test_agent(session_db=store, model="test/model")
     cap = 8192
