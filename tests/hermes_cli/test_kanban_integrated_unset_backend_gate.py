@@ -268,8 +268,62 @@ def _have_commits() -> bool:
                and _git("cat-file", "-e", f"{c}~1^{{commit}}").returncode == 0 for c in SLICE_COMMITS)
 
 
+def _blob(rev: str, rel: str) -> str | None:
+    proc = subprocess.run(["git", "-C", str(REPO), "show", f"{rev}:{rel}"], capture_output=True, timeout=120)
+    return proc.stdout.decode("utf-8") if proc.returncode == 0 else None
+
+
+_MARK = 37  # conflict-marker width; no source line starts with 37 '<', '|', '=' or '>'
+
+
+def revert_onto(current: str, post: str, pre: str, label: str) -> str:
+    """Undo one commit's change of a file (``post`` back to ``pre``) on top of ``current``, keeping later edits.
+
+    A three-way merge, ``git merge-file --diff3`` with the commit's own version as the base. Git calls it a conflict
+    when a later edit touches a hunk the commit changed OR only adjoins it: #944 added a guard right above two lines
+    slice 1 wrote in tools/kanban_tools.py, and a context-line ``git apply -R`` stopped applying there. The one
+    conflict resolved here is a later edit that only ADDED lines around the commit's lines, unchanged: those added
+    lines stay where they are, around the reverted lines. Any other conflict fails and names the lines (a later edit
+    changed a line the commit wrote, or one next to it): the gate goes red rather than guess a baseline."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        files = []
+        for name, text in (("current", current), ("post", post), ("pre", pre)):
+            (Path(d) / name).write_bytes(text.encode("utf-8"))
+            files.append(str(Path(d) / name))
+        proc = subprocess.run(["git", "merge-file", "-p", "--diff3", f"--marker-size={_MARK}",
+                               "-L", "current", "-L", "post", "-L", "pre", *files], capture_output=True, timeout=60)
+    assert 0 <= proc.returncode < 127, f"{label}: git merge-file failed rc={proc.returncode}: {proc.stderr!r}"
+    open_, mid_base, mid_theirs, close = (ch * _MARK for ch in "<|=>")
+    out: list[str] = []
+    part, parts, resolved = None, {}, 0
+    for line in proc.stdout.decode("utf-8").splitlines(keepends=True):
+        head = line.rstrip("\n").split(" ", 1)[0]
+        if head == open_:
+            part, parts = "ours", {"ours": [], "base": [], "theirs": []}
+        elif part is not None and head == mid_base:
+            part = "base"
+        elif part is not None and head == mid_theirs:
+            part = "theirs"
+        elif part is not None and head == close:
+            ours, base, theirs = parts["ours"], parts["base"], parts["theirs"]
+            at = [i for i in range(len(ours) - len(base) + 1) if base and ours[i:i + len(base)] == base]
+            assert len(at) == 1, (f"{label}: a later edit changed lines the commit wrote; no faithful revert:\n"
+                                  f"now:\n{''.join(ours)}commit wrote:\n{''.join(base)}before it:\n{''.join(theirs)}")
+            out += ours[:at[0]] + theirs + ours[at[0] + len(base):]
+            part, resolved = None, resolved + 1
+        elif part is not None:
+            parts[part].append(line)
+        else:
+            out.append(line)
+    assert part is None, f"{label}: unterminated conflict in git merge-file output"
+    assert resolved == proc.returncode, f"{label}: git merge-file reported {proc.returncode} conflicts, parsed {resolved}"
+    return "".join(out)
+
+
 def _frozen_overrides(root: Path) -> dict:
-    """The checkout's runtime files with the slice commits' diffs reverted, newest first."""
+    """The checkout's runtime files with the slice commits' changes reverted, newest first (``revert_onto``)."""
     paths: set[str] = set()
     for c in SLICE_RUNTIME_COMMITS:
         names = _git("diff-tree", "--no-commit-id", "--name-only", "-r", c).stdout.split()
@@ -277,12 +331,16 @@ def _frozen_overrides(root: Path) -> dict:
     assert paths, "slice commits touched no runtime file"
     for rel in sorted(paths):
         if (REPO / rel).exists():
-            _write(root, rel, (REPO / rel).read_text(encoding="utf-8-sig"))
+            _write(root, rel, (REPO / rel).read_text(encoding="utf-8"))
     for c in reversed(SLICE_RUNTIME_COMMITS):
-        patch = _git("diff", "--binary", f"{c}^", c, "--", *sorted(paths)).stdout
-        proc = subprocess.run(["git", "apply", "-R", "--whitespace=nowarn", "-"], cwd=str(root), input=patch,
-                              capture_output=True, text=True, timeout=60)
-        assert proc.returncode == 0, f"reverting {c[:12]} on the checkout failed: {proc.stderr[-2000:]}"
+        names = _git("diff-tree", "--no-commit-id", "--name-only", "-r", c).stdout.split()
+        for rel in sorted(p for p in names if p in paths):
+            post, pre = _blob(c, rel), _blob(f"{c}^", rel)
+            assert post is not None, f"{c[:12]} deleted {rel}; a revert would restore it"
+            if pre is None:  # added by the slice: not in the frozen tree
+                (root / rel).unlink()
+                continue
+            _write(root, rel, revert_onto((root / rel).read_text(encoding="utf-8"), post, pre, f"{c[:12]} {rel}"))
     out = {}
     # load order matters: a module loaded first imports the CHECKOUT's copy of any module not yet
     # overridden, leaving two copies of it in the process. Leaves first (MODULE_OF order).
@@ -314,3 +372,24 @@ def test_frozen_pre_slice_runtime_differential(tmp_path):
     _assert_parity({s: traces[f"frozen-{s}"] for s in SCENARIOS},
                    {s: traces[f"post-{s}"] for s in SCENARIOS}, "frozen", frozen)
     assert set(frozen) == set(MODULE_OF.values()), sorted(frozen)
+
+
+@pytest.mark.platforms("linux")
+def test_revert_onto_keeps_adjoining_later_edits_and_refuses_overlap():
+    """The frozen baseline's revert (#944 shape): later lines added right next to the commit's lines are kept in
+    place, unrelated later edits are kept, and a later edit OF a line the commit wrote fails instead of guessing."""
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
+    pre = "def f(conn, tid):\n    # gate\n    task = kb.get_task(conn, tid)\n    return task\n"
+    post = "def f(conn, tid):\n    # gate\n    store = kb.SqliteRecordStore(conn)\n    task = store.get_task(tid)\n    return task\n"
+    later = ("def f(conn, tid):  # see #947\n    # gate\n    refusal = guard(conn, tid)\n    if refusal:\n"
+             "        return refusal\n    store = kb.SqliteRecordStore(conn)\n    task = store.get_task(tid)\n"
+             "    return task\n")
+    assert revert_onto(later, post, pre, "t") == (
+        "def f(conn, tid):  # see #947\n    # gate\n    refusal = guard(conn, tid)\n    if refusal:\n"
+        "        return refusal\n    task = kb.get_task(conn, tid)\n    return task\n")
+    assert revert_onto(post, post, pre, "t") == pre
+    assert revert_onto(post + "    # tail\n", post, pre, "t") == pre + "    # tail\n"
+    edited = later.replace("store.get_task(tid)", "store.get_task(tid, fresh=True)")
+    with pytest.raises(AssertionError, match="changed lines the commit wrote"):
+        revert_onto(edited, post, pre, "t")
