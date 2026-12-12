@@ -137,19 +137,32 @@ def test_foreground_wait_is_what_is_left_of_the_deadline_after_setup(monkeypatch
     assert 1 <= waits[0] <= 4, waits  # 7 s budget minus >= 3 s of setup, never the full 7
 
 
-def test_human_approval_wait_does_not_shorten_the_foreground_wait(monkeypatch, tmp_path):
-    """Prism 04b20f17df3b: the executor extends its deadline by the human approval wait, so the
-    remaining-budget clamp must not count it. Approval answered after 8 s, executor deadline 12 s
-    (safe wait 7 s), timeout 6: the command gets its 6 s, not a 1 s floor."""
-    import time as _time
+@pytest.mark.parametrize(("human_s", "automated_s", "expected_wait"), [
+    (8.0, 0.0, 6),  # human approval answered after 8 s: excluded, the command gets its full timeout=6
+    (0.0, 8.0, 1),  # an equal 8 s automated check: charged, only the 1 s floor is left of the 7 s budget
+    (3.5, 3.5, 3),  # mixed: only the 3.5 s human part is excluded, 7 - 3.5 leaves 3 s
+], ids=["human", "automated", "mixed"])
+def test_only_the_human_approval_wait_is_left_out_of_the_budget(monkeypatch, tmp_path, human_s, automated_s,
+                                                                 expected_wait):
+    """Prism 04b20f17df3b: the executor extends its deadline by the session's human-wait counter delta
+    (authorization_gate.excluded_seconds), not by the elapsed guard time. The remaining-budget clamp must
+    exclude exactly that delta and keep automated check time charged. Executor deadline 12 s (safe wait 7 s),
+    timeout 6. The clock and the human-wait counter are fakes, so the result does not depend on host load."""
+    import time as _real_time
+    import types
 
     import tools.terminal_tool as terminal_mod
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))
     monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "12")
+    clock = {"offset": 0.0}
+    human = {"seconds": 100.0}  # non-zero baseline: the clamp must use the delta, not the total
+    fake_time = types.SimpleNamespace(**{k: getattr(_real_time, k) for k in dir(_real_time) if not k.startswith("__")})
+    fake_time.monotonic = lambda: _real_time.monotonic() + clock["offset"]
 
-    def _approval_after_8s(command, env_type, config, *, force):
-        _time.sleep(8)
+    def _guards(command, env_type, config, *, force):
+        clock["offset"] += human_s + automated_s
+        human["seconds"] += human_s
         return terminal_mod._ApprovalVerdict(approved_run=True)
 
     waits = []
@@ -158,11 +171,12 @@ def test_human_approval_wait_does_not_shorten_the_foreground_wait(monkeypatch, t
         waits.append(plan.effective_timeout)
         return json.dumps({"output": "done", "exit_code": 0, "error": None})
 
-    monkeypatch.setattr(terminal_mod, "_run_approval_guards", _approval_after_8s)
+    monkeypatch.setattr(terminal_mod, "time", fake_time)
+    monkeypatch.setattr(terminal_mod, "_human_wait_seconds", lambda: human["seconds"])
+    monkeypatch.setattr(terminal_mod, "_run_approval_guards", _guards)
     monkeypatch.setattr(terminal_mod, "_run_foreground", _capture)
     with patch("tools.terminal_tool._get_env_config", return_value=_env_config(str(tmp_path))), \
-         patch("tools.terminal_tool._start_cleanup_thread"), \
-         patch("tools.terminal_tool._check_all_guards", return_value={"approved": True}):
+         patch("tools.terminal_tool._start_cleanup_thread"):
         out = terminal_mod.terminal_tool(command="sleep 2; echo done", timeout=6)
     assert json.loads(out)["output"] == "done"
-    assert waits == [6], waits
+    assert waits == [expected_wait], waits

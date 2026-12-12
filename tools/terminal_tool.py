@@ -151,6 +151,16 @@ def _executor_safe_foreground_timeout() -> "int | None":
     return max(1, int(deadline) - _EXECUTOR_DEADLINE_MARGIN_S)
 
 
+def _human_wait_seconds() -> float:
+    """This session's recorded human-approval wait, the counter the executor's deadline excludes."""
+    try:
+        from tools.approval_human_wait import human_wait_seconds
+
+        return human_wait_seconds()
+    except Exception:
+        return 0.0
+
+
 def _effective_foreground_max_timeout() -> "tuple[int, bool]":
     """Return ``(cap, gateway_capped)`` for THIS call's session.
 
@@ -1869,6 +1879,7 @@ def terminal_tool(
     """
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
     entered = time.monotonic()
+    human_wait_baseline = _human_wait_seconds()
     plan = None
     shell = contextlib.ExitStack()
     try:
@@ -1930,10 +1941,7 @@ def terminal_tool(
             ))
         # Pre-exec security checks (tirith + dangerous command detection);
         # force=True means the user already confirmed.
-        approval_started = time.monotonic()
         verdict = _run_approval_guards(command, env_type, plan.config, force=force)
-        # The executor extends its deadline by the human approval wait; leave it out of the budget below.
-        approval_wait = time.monotonic() - approval_started
 
         pty_disabled = pty and _command_requires_pipe_stdin(command)
         if plan.promoted_from_foreground_timeout is not None:
@@ -1964,8 +1972,10 @@ def terminal_tool(
         if safe is not None:
             # The executor's clock started before env setup and the guards above; wait only for
             # what is left of it, so the command's own timeout fires first (Prism bea8fe830239). The
-            # approval wait is not spent budget: the executor excludes it (Prism 04b20f17df3b).
-            left = max(1, int(safe - (time.monotonic() - entered - approval_wait)))
+            # human approval wait is not spent budget: the executor excludes the same counter's delta
+            # (authorization_gate.excluded_seconds); automated checks stay charged (Prism 04b20f17df3b).
+            human_wait = max(0.0, _human_wait_seconds() - human_wait_baseline)
+            left = max(1, int(safe - (time.monotonic() - entered - human_wait)))
             if plan.effective_timeout > left:
                 plan = replace(plan, effective_timeout=left)
         return _metered(None if _host_local else plan, _run_foreground(
