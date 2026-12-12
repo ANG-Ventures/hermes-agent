@@ -149,18 +149,22 @@ def test_kanban_create_slot_name_checked_as_its_current_id(home):
         assert kb.get_task(conn, tid).provider_override is None
 
 
-def test_kanban_create_reads_lane_lists_in_the_assignees_scope(home, monkeypatch):
-    """Prism f959b38a2d68: the same lane name serves a different list in the assignee's home."""
+def test_kanban_create_reads_lane_lists_in_the_callers_scope(home, monkeypatch):
+    """Prism 221f92463675: lane lists are fetched in the creating process's own scope (the one
+    dispatch checks a stored pin in), never inside the assignee's home with the caller's
+    credentials. Every catalog read sees the caller's home."""
     from hermes_constants import get_hermes_home
 
-    def per_home(provider, force_refresh=False):
-        if provider == "claude-alr" and Path(get_hermes_home()).name == "worker-own-relay":
-            return (OPUS, SOL)
+    seen = []
+
+    def record(provider, force_refresh=False):
+        seen.append(Path(get_hermes_home()).name)
         return LISTS.get(provider, ())
 
-    monkeypatch.setattr(model_registry, "_fetch_catalog", per_home)
+    monkeypatch.setattr(model_registry, "_fetch_catalog", record)
     kb.init_db()
     _profile(home, "worker-own-relay", {"sol": "cpa/sol"})
     with kb.connect() as conn:
         tid = kb.create_task(conn, title="own relay", assignee="worker-own-relay", model_override=SOL)
-        assert kb.get_task(conn, tid).provider_override is None
+        assert kb.get_task(conn, tid).provider_override == "cpa"
+    assert seen and "worker-own-relay" not in seen, seen
