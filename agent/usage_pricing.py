@@ -2845,6 +2845,14 @@ _ANTIGRAVITY_GEMINI_ALIASES = {
 }
 
 
+# gemini-bridge model slugs that carry no "gemini-" prefix, mapped to the Google
+# row they serve. bridge docs/http/limits.md: "Orchestrator (Argon)", id
+# gemini-pro-orchestrator-argon, slug orchestrator-argon (t_5f7001d0).
+_GEMINI_BRIDGE_SLUG_ALIASES = {
+    "orchestrator-argon": "gemini-4-argon",
+}
+
+
 def _strip_gemini_effort_suffix(name: str) -> Optional[str]:
     """gemini-3.8-flash-medium → gemini-3.8-flash; None when there is no suffix."""
     m = _GEMINI_EFFORT_SUFFIX_RE.match(name)
@@ -2937,6 +2945,10 @@ def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]
     # guarded by ``vendor != route.provider`` so the inner call (provider == vendor)
     # cannot re-infer-and-recurse (RC-5 termination). Fixes Class A (openai/claude-*)
     # and every future proxy/bridge lane with a vendor-named model.
+    if route.provider == "gemini-bridge":
+        served = _GEMINI_BRIDGE_SLUG_ALIASES.get((route.model or "").lower().strip())
+        if served:
+            return _OFFICIAL_DOCS_PRICING.get(("google", served))
     vendor = _infer_vendor_from_model(route.model)
     if vendor and vendor != route.provider:
         return _lookup_official_docs_pricing(

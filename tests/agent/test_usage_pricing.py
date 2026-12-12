@@ -1778,6 +1778,17 @@ def test_gemini_bridge_effort_suffix_prices_as_base_model():
     assert lite.amount_usd != estimate_usage_cost("gemini-3.5-flash", usage, provider="google").amount_usd
 
 
+def test_gemini_bridge_orchestrator_argon_prices_as_gemini_4_argon():
+    usage = CanonicalUsage(input_tokens=12_345, output_tokens=6_789, cache_read_tokens=1_000)
+    want = estimate_usage_cost("gemini-4-argon", usage, provider="google")
+    assert want.amount_usd is not None and want.amount_usd > 0
+    got = estimate_usage_cost("orchestrator-argon", usage, provider="gemini-bridge")
+    assert got.amount_usd == want.amount_usd
+    # Alias is bridge-only; an unknown bridge alias stays unpriced.
+    assert estimate_usage_cost("orchestrator-argon", usage, provider="custom").amount_usd is None
+    assert estimate_usage_cost("orchestrator-zeta", usage, provider="gemini-bridge").amount_usd is None
+
+
 def test_gemini_25_pro_tiered_rates_with_cache_read_fallback():
     """gemini-2.5-pro tiers at the same 200k threshold ($2.50 input / $15
     output above). Its snapshot has no tiered cache-read rate, so cache reads
