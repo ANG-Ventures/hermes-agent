@@ -42,6 +42,15 @@ OPENAI_PRIORITY_SOURCE_MODELS: tuple[str, ...] = (
 )
 
 
+# Codex Fast models admitted from the live Codex backend, not the docs page above.
+# gpt-6.3-astra (t_6513f937, 2026-12-12, ACE-AI, clanker codex seat): /codex/models lists
+# service_tiers [{"id": "priority", "name": "Fast"}] for it, and service_tier="priority"
+# answers 200 on /codex/responses. The wire value is "priority": the backend answers
+# 400 "Unsupported service_tier: fast" to "fast" for every model (gpt-5.5, gpt-5.4,
+# gpt-6.2-sol, gpt-6.3-astra) on the same date.
+CODEX_FAST_LIVE_MEASURED: tuple[str, ...] = ("gpt-6.3-astra",)
+
+
 def _contract(*, source_url: str, models: tuple[str, ...]) -> Mapping[str, Any]:
     return MappingProxyType(
         {
@@ -71,7 +80,7 @@ FAST_MODE_CAPABILITY_CATALOG: Mapping[str, Mapping[str, Any]] = MappingProxyType
         ),
         "codex_fast": _contract(
             source_url="https://developers.openai.com/codex/speed",
-            models=("gpt-5.5", "gpt-5.4"),
+            models=("gpt-5.5", "gpt-5.4", *CODEX_FAST_LIVE_MEASURED),
         ),
         # Opus 4.7 is intentionally absent. Anthropic deprecated its Fast
         # contract on 2026-06-25 and will reject speed=fast after 2026-07-24.

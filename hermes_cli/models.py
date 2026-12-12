@@ -1505,7 +1505,9 @@ def resolve_fast_mode_capability(
         return FastModeCapability(
             supported=supported,
             family="codex_fast",
-            request_overrides={"service_tier": "fast"} if supported else {},
+            # The Codex backend's tier id is "priority" (UI name "Fast"); "fast" is a 400
+            # (t_6513f937, 2026-12-12).
+            request_overrides={"service_tier": "priority"} if supported else {},
             reason=None
             if supported
             else (

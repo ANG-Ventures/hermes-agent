@@ -171,7 +171,7 @@ def test_turn_route_fails_closed_for_proxy_gpt_model():
             "openai-codex",
             "codex_responses",
             "gpt-5.5",
-            {"service_tier": "fast"},
+            {"service_tier": "priority"},
         ),
         (
             "anthropic",
@@ -364,7 +364,7 @@ async def test_fast_persistence_failure_is_honestly_process_wide(
     first = runner._resolve_turn_agent_config("s1", "gpt-5.5", runtime)
     second = runner._resolve_turn_agent_config("s2", "gpt-5.5", runtime)
     assert first["request_overrides"] == second["request_overrides"] == {
-        "service_tier": "fast"
+        "service_tier": "priority"
     }
 
 

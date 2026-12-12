@@ -468,7 +468,7 @@ class GatewayTurnMixin:
             return route
         try:
             # Route-gated verdict shared with the /fast command UX: provider + api_mode decide the
-            # family (codex_fast serializes ``service_tier=fast``; unknown providers/proxies fail closed).
+            # family (codex_fast serializes ``service_tier=priority``; unknown providers/proxies fail closed).
             overrides = resolve_fast_mode_capability(
                 model=route["model"], provider=runtime["provider"], api_mode=runtime["api_mode"], tier=tier,
             ).request_overrides
