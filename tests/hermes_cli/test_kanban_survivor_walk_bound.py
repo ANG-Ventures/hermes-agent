@@ -411,3 +411,29 @@ def test_unreadable_directory_is_skipped_not_fatal(tmp_path):
     finally:
         locked.chmod(0o755)
     assert ws.resolve() in found
+
+
+def test_invalid_gitfile_is_not_a_repository(tmp_path):
+    # uv's sdist cache carries an EMPTY .git file (git: "invalid gitfile format", rc 128);
+    # counting it as a repo held every completion of t_887a97b3.
+    ws = tmp_path / "ws"
+    cache = ws / "vh" / "cache" / "uv" / "sdists-v9"
+    cache.mkdir(parents=True)
+    (cache / ".git").write_bytes(b"")
+    (ws / "junk").mkdir()
+    (ws / "junk" / ".git").write_text("not a gitfile\n")
+    found = {p.resolve() for p in survivor._repos(ws)}
+    assert cache.resolve() not in found
+    assert (ws / "junk").resolve() not in found
+
+
+def test_real_gitfile_and_git_dir_still_count(tmp_path):
+    ws = tmp_path / "ws"
+    linked = ws / "wt"
+    linked.mkdir(parents=True)
+    (linked / ".git").write_text("gitdir: /somewhere/.git/worktrees/wt\n")
+    clone = ws / "clone"
+    (clone / ".git").mkdir(parents=True)
+    raw = [p.resolve() for p, is_repo in survivor._walk(ws) if is_repo]
+    assert linked.resolve() in raw
+    assert clone.resolve() in raw
