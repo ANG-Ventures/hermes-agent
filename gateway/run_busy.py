@@ -2238,7 +2238,8 @@ class GatewayBusySessionMixin:
 
     # busy_handler key (hermes_cli/commands.py CommandDef) → mid-run variant ``_busy_<key>_command``.
     _BUSY_SPECIAL_HANDLERS: Dict[str, str] = {
-        k: f"_busy_{k}_command" for k in ("start", "stop", "new", "queue", "steer", "egress", "goal", "loop")
+        k: f"_busy_{k}_command" for k in ("start", "stop", "new", "queue", "steer", "egress", "goal", "loop",
+                                         "boomerang")
     }
 
     def _busy_slash_would_reject(self, cmd_def) -> bool:
@@ -2391,6 +2392,22 @@ class GatewayBusySessionMixin:
         has_media = bool(getattr(event, "media_urls", None))
         if not queued_text and not has_media:
             return t("gateway.queue.usage")
+        return self._busy_enqueue_prompt(event, quick_key, source, queued_text)
+
+    async def _busy_boomerang_command(self, event: MessageEvent, quick_key: str, source):
+        # Mid-turn /boomerang TASK: the text idle /boomerang would run, queued as an ordinary prompt
+        # (no classify: a TASK starting with "list"/"clear" stays a task). Design t_eb473980 r3.
+        from gateway.run_inbound import _boomerang_seed
+        reply, text = _boomerang_seed(event)
+        if reply is not None:
+            return reply
+        return self._busy_enqueue_prompt(event, quick_key, source, text)
+
+    def _busy_enqueue_prompt(self, event: MessageEvent, quick_key: str, source, queued_text: str):
+        """The busy /queue <text> tail: refuse, cap, copy ``event`` with ``queued_text``, enqueue, ack."""
+        from gateway import queue_mgmt
+        adapter = self._delivery_adapter_for(source)
+        has_media = bool(getattr(event, "media_urls", None))
         refused = queue_mgmt.refuse_command_prompt(queued_text) or queue_mgmt.cap_reply(self, quick_key, adapter)
         if refused:
             return refused

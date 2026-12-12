@@ -116,7 +116,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
     # Description stays <= 100 chars (Discord/Telegram menu cap); full flag usage prints on bare /boomerang.
     CommandDef("boomerang", "Run a task in a subagent forked from this session; its result returns here",
                "Session",
-               args_hint="<task>"),
+               args_hint="<task>", busy_policy="dispatch", busy_handler="boomerang"),
     CommandDef("worktree", "Show, list, create, or prune isolated git worktrees", "Session",
                cli_only=True, args_hint="[new [name]|list|prune [--dry-run]]",
                subcommands=("new", "list", "prune")),

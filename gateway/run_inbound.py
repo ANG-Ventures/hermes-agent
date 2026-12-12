@@ -140,6 +140,29 @@ def strip_discord_triggering_note(event: Any, message_text: Any) -> Any:
     return message_text[len(prefix):] if message_text.startswith(prefix) else message_text
 
 
+def _boomerang_seed(event) -> Tuple[Optional[str], Optional[str]]:
+    """``(reply, None)`` for usage, a removed flag or a prepare failure; else ``(None, seed text)``.
+    Shared by idle /boomerang and the mid-turn one (which queues the text); never mutates ``event``."""
+    from hermes_cli.boomerang_command import USAGE, build_boomerang_seed, parse_boomerang_args
+    try:
+        mode, boomerang_task = parse_boomerang_args(event.get_command_args())
+    except ValueError as _boom_arg_exc:
+        return str(_boom_arg_exc), None
+    if not boomerang_task:
+        return USAGE, None
+    try:
+        from agent.skill_commands import build_skill_invocation_message, resolve_skill_command_key
+        cmd_key = resolve_skill_command_key("boomerang")
+        # Skill not installed -> build_boomerang_seed degrades to an inline instruction.
+        return None, build_boomerang_seed(
+            mode, boomerang_task,
+            lambda instr: build_skill_invocation_message(cmd_key, instr) if cmd_key else None,
+        )
+    except Exception as _boom_exc:
+        logger.warning("boomerang command rewrite failed: %s", _boom_exc)
+        return "Failed to prepare the boomerang turn.", None
+
+
 class GatewayInboundMixin:
     """Inbound message pipeline (_handle_message, text/media preparation, durable-turn markers, plugin injection) for GatewayRunner."""
 
@@ -1251,24 +1274,10 @@ class GatewayInboundMixin:
         # normal dispatch so it runs as an agent turn (the /moa event.text-rewrite pattern). The skill
         # tells the agent to delegate_task(inherit_context=true, ...) with the autonomous-execution
         # contract; the child's summary re-enters this session asynchronously when it finishes.
-        from hermes_cli.boomerang_command import USAGE, build_boomerang_seed, parse_boomerang_args
-        try:
-            mode, boomerang_task = parse_boomerang_args(event.get_command_args())
-        except ValueError as _boom_arg_exc:
-            return True, str(_boom_arg_exc)
-        if not boomerang_task:
-            return True, USAGE
-        try:
-            from agent.skill_commands import build_skill_invocation_message, resolve_skill_command_key
-            cmd_key = resolve_skill_command_key("boomerang")
-            # Skill not installed -> build_boomerang_seed degrades to an inline instruction.
-            event.text = build_boomerang_seed(
-                mode, boomerang_task,
-                lambda instr: build_skill_invocation_message(cmd_key, instr) if cmd_key else None,
-            )
-        except Exception as _boom_exc:
-            logger.warning("boomerang command rewrite failed: %s", _boom_exc)
-            return True, "Failed to prepare the boomerang turn."
+        reply, text = _boomerang_seed(event)
+        if reply is not None:
+            return True, reply
+        event.text = text
         return False, None
 
     # Idle-path built-ins with bespoke flow (confirmations, prompt rewrites, one-shot MoA), each
