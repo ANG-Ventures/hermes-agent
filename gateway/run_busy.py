@@ -2082,8 +2082,10 @@ class GatewayBusySessionMixin:
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
-        # handling, without merging their text into an already queued human message.
-        if event.internal and event.allow_gateway_control:
+        # handling, without merging their text into an already queued human message. Trust is not
+        # allow_gateway_control: a wake may not run commands (t_11ed88d7) and is still the gateway's own.
+        # Plugin injections carry untrusted text and keep the auth path below.
+        if event.internal and not (event.metadata or {}).get("hermes_plugin_injection"):
             adapter = self._delivery_adapter_for(event.source)
             if adapter and session_key in getattr(adapter, "_pending_messages", {}):
                 self._queue_or_replace_pending_event(session_key, event)
