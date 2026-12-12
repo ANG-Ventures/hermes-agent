@@ -283,12 +283,17 @@ class _Boot:
             await asyncio.sleep(0.05)
         raise AssertionError("gateway did not settle")
 
-    async def crash(self):
-        """The restart: every in-flight gateway task of this boot is cancelled, then polling stops."""
-        for t in self.inflight():
-            t.cancel()
-        await asyncio.gather(*self.inflight(), return_exceptions=True)
+    async def restart(self):
+        """This boot's half of a gateway restart, in the order ``_bounded_adapter_teardown`` runs it:
+        the runner's restart follow-up sink installed, background tasks cancelled, then disconnect."""
+        self.adapter._shutdown_pending_sink = self.runner._spool_one_adapter_pending
+        await self.adapter.cancel_background_tasks()
         await self.adapter.disconnect()
+
+    async def replay_restart_spool(self):
+        """The next boot's startup restore: spooled follow-ups loaded and handed to the adapter."""
+        await self.runner._load_restart_followups()
+        await self.runner._drain_startup_restore_queue()
 
 
 async def _wait(pred, what: str, timeout: float = 20.0):
@@ -345,6 +350,28 @@ def _transcripts(env) -> List[str]:
 
 # ── tests ────────────────────────────────────────────────────────────────────
 
+_NEEDS_UNANSWERED_FLAG = pytest.mark.xfail(
+    not hasattr(importlib.import_module("gateway.auto_resume"), "UNANSWERED_VOICE_NOTE_KEY"),
+    strict=True,
+    reason="a drain cut mid-STT leaves a note row that counts as answered until the gateway marks it "
+           "unanswered (ANG-Ventures/hermes-agent#965); the Telegram replay is then suppressed",
+)
+
+
+def _spooled(env) -> List[str]:
+    d = env.home / "gateway" / "restart_followups"
+    return sorted(p.name for p in d.glob("*.json")) if d.exists() else []
+
+
+async def _second_boot(env, **extra) -> "_Boot":
+    boot = await _Boot(env, **extra).start()
+    await boot.replay_restart_spool()
+    await asyncio.sleep(0.3)
+    await boot.settle()
+    await _drain_other_tasks()
+    return boot
+
+
 def test_synthetic_ogg_opus_round_trips():
     data = synthetic_ogg_opus(1200)
     assert decode_ogg_opus(data) == {"pages": 4, "audio_packets": 60, "duration_ms": 1200}
@@ -370,6 +397,21 @@ async def test_live_voice_note_reaches_model_once_as_transcript(env):
 
 
 @pytest.mark.asyncio
+async def test_live_audio_file_is_a_file_note_not_stt(env):
+    """Policy: a Telegram audio FILE is handed to the model as a saved file, never transcribed."""
+    boot = await _Boot(env).start()
+    try:
+        env.standin.audio_file(USER, synthetic_ogg_opus(800))
+        await _wait(lambda: env.model_inputs, "model input")
+        await boot.settle()
+        assert env.speech.calls == []
+        assert len(env.model_inputs) == 1 and "audio file attachment" in env.model_inputs[0], env.model_inputs
+    finally:
+        await boot.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@_NEEDS_UNANSWERED_FLAG
 async def test_restart_mid_transcription_recovers_one_transcript(env):
     env.speech.hold()
     first = await _Boot(env).start()
@@ -377,43 +419,190 @@ async def test_restart_mid_transcription_recovers_one_transcript(env):
     assert await asyncio.to_thread(env.speech.entered.wait, 15), "STT never started"
     await _confirmed(env.standin, update)
     assert env.model_inputs == []
-    await first.crash()
+    await first.restart()
     env.speech.release.set()
     await _drain_other_tasks()
+    assert len(_spooled(env)) == 1
 
-    second = await _Boot(env).start()
+    second = await _second_boot(env)
     try:
-        await asyncio.sleep(1.0)
-        await second.settle()
-        await _drain_other_tasks()
         assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, (
             f"model inputs {env.model_inputs}; speech calls {env.speech.calls}")
+        assert "synthetic voice note 1200 ms" in env.model_inputs[0]
+        assert _spooled(env) == []
     finally:
         await second.adapter.disconnect()
 
 
 @pytest.mark.asyncio
-async def test_restart_after_download_before_transcription_recovers_one_transcript(env):
+@_NEEDS_UNANSWERED_FLAG
+async def test_two_successive_restarts_mid_transcription_deliver_once(env):
+    env.speech.hold()
     first = await _Boot(env).start()
-    gate = threading.Event()
     update = env.standin.voice(USER, synthetic_ogg_opus(1000))
-    # Hold the adapter between "file fetched" and the gateway hand-off: block the cache write.
-    path = env.standin.file_path_of(update)
-    env.standin.download_hold[path] = gate
-    await _wait(lambda: path in env.standin.downloads, "download started")
+    assert await asyncio.to_thread(env.speech.entered.wait, 15)
     await _confirmed(env.standin, update)
-    for t in [t for t in asyncio.all_tasks() if "process_update" in repr(t.get_coro())]:
-        t.cancel()
-    gate.set()
-    await first.crash()
+    await first.restart()
+    env.speech.release.set()
     await _drain_other_tasks()
 
+    env.speech.hold()
     second = await _Boot(env).start()
+    replay = asyncio.create_task(second.replay_restart_spool())
+    assert await asyncio.to_thread(env.speech.entered.wait, 15), "the replay never reached STT"
+    await replay
+    assert env.model_inputs == []
+    await second.restart()
+    env.speech.release.set()
+    await _drain_other_tasks()
+
+    third = await _second_boot(env)
     try:
-        await asyncio.sleep(1.0)
-        await second.settle()
-        await _drain_other_tasks()
+        assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, env.model_inputs
+        assert _spooled(env) == []
+    finally:
+        await third.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_restart_after_download_before_transcription_recovers_one_transcript(env, monkeypatch):
+    from gateway.run import GatewayRunner
+
+    gate, parked = asyncio.Event(), asyncio.Event()
+    original = GatewayRunner._await_voice_persist_barrier
+
+    async def _parked(self, session_id):  # the turn's last await before STT starts
+        parked.set()
+        await gate.wait()
+        return await original(self, session_id)
+
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", _parked)
+    first = await _Boot(env).start()
+    update = env.standin.voice(USER, synthetic_ogg_opus(1000))
+    await asyncio.wait_for(parked.wait(), 15)
+    await _confirmed(env.standin, update)
+    assert env.speech.calls == [] and env.model_inputs == []
+    await first.restart()
+    await _drain_other_tasks()
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", original)
+
+    second = await _second_boot(env)
+    try:
         assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, (
             f"model inputs {env.model_inputs}; speech calls {env.speech.calls}")
+        assert all(os.path.isfile(c) for c in env.speech.calls)
     finally:
         await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_restart_before_model_recovers_audio_file_as_file(env, monkeypatch):
+    from gateway.run import GatewayRunner
+
+    gate, parked = asyncio.Event(), asyncio.Event()
+    original = GatewayRunner._await_voice_persist_barrier
+
+    async def _parked(self, session_id):
+        parked.set()
+        await gate.wait()
+
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", _parked)
+    first = await _Boot(env).start()
+    env.standin.audio_file(USER, synthetic_ogg_opus(800))
+    await asyncio.wait_for(parked.wait(), 15)
+    await first.restart()
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", original)
+
+    second = await _second_boot(env)
+    try:
+        assert env.speech.calls == []
+        assert len(env.model_inputs) == 1 and "audio file attachment" in env.model_inputs[0], env.model_inputs
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_explicit_stop_mid_transcription_is_not_replayed_after_restart(env):
+    env.speech.hold()
+    first = await _Boot(env).start()
+    update = env.standin.voice(USER, synthetic_ogg_opus(1200))
+    assert await asyncio.to_thread(env.speech.entered.wait, 15)
+    await _confirmed(env.standin, update)
+    env.standin.dm(USER, "/stop")
+    await _wait(lambda: not first.inflight(), "/stop cancelled the turn")
+    await first.restart()
+    env.speech.release.set()
+    await _drain_other_tasks()
+    assert _spooled(env) == []
+
+    second = await _second_boot(env)
+    try:
+        assert _transcripts(env) == [], env.model_inputs
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_completed_voice_turn_is_not_replayed_after_restart(env):
+    first = await _Boot(env).start()
+    env.standin.voice(USER, synthetic_ogg_opus(600))
+    await _wait(lambda: env.model_inputs, "model input")
+    await first.settle()
+    await first.restart()
+    assert _spooled(env) == []
+    second = await _second_boot(env)
+    try:
+        assert len(env.model_inputs) == 1 and len(env.speech.calls) == 1
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_voice_is_neither_downloaded_nor_spooled(env):
+    env.speech.hold()
+    first = await _Boot(env).start()
+    stranger = env.standin.voice(STRANGER, synthetic_ogg_opus(600))
+    await _confirmed(env.standin, stranger)
+    await first.settle()
+    await first.restart()
+    env.speech.release.set()
+    assert env.standin.downloads == [] and _spooled(env) == []
+    second = await _second_boot(env)
+    try:
+        assert env.model_inputs == [] and env.speech.calls == []
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_transient_download_failure_retries_to_one_transcript(env):
+    boot = await _Boot(env).start()
+    try:
+        data = synthetic_ogg_opus(1000)
+        fid = f"voice-{len(env.standin.files) + 1}"
+        env.standin.download_faults[f"voice/{fid}.oga"] = [502]
+        env.standin.voice(USER, data)
+        await _wait(lambda: env.model_inputs, "model input")
+        await boot.settle()
+        assert env.standin.downloads.count(f"voice/{fid}.oga") == 2, env.standin.downloads
+        assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, env.model_inputs
+    finally:
+        await boot.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_permanent_download_failure_one_visible_error_no_guess(env):
+    boot = await _Boot(env).start()
+    try:
+        fid = f"voice-{len(env.standin.files) + 1}"
+        env.standin.download_faults[f"voice/{fid}.oga"] = [404] * 10
+        env.standin.voice(USER, synthetic_ogg_opus(1000))
+        await _wait(lambda: env.model_inputs, "model input")
+        await boot.settle()
+        assert env.speech.calls == [], "nothing was downloaded, so nothing may be transcribed"
+        assert len(env.model_inputs) == 1 and "could not be downloaded" in env.model_inputs[0], env.model_inputs
+        assert not _transcripts(env)
+        errors = [t for t in env.standin.chat_texts(USER) if "ack" != t.strip()]
+        assert len(errors) == 1, env.standin.chat_texts(USER)
+    finally:
+        await boot.adapter.disconnect()

@@ -686,6 +686,11 @@ class TelegramAdapter(BasePlatformAdapter):
         # redeliver — dropping is permanent loss (see _hold_inbound_event).
         self._held_inbound_events: List[MessageEvent] = []
         self._held_inbound_redispatch_task: Optional[asyncio.Task] = None
+        # Voice/audio already offset-confirmed (Telegram will not redeliver it) and not yet given to
+        # the model: downloads in progress, and gateway turns still before the model call. Shutdown
+        # spools the turns through the restart follow-up spool (see cancel_background_tasks).
+        self._media_intakes: Set[asyncio.Future] = set()
+        self._media_turns: Dict[int, tuple] = {}
         self._polling_error_task: Optional[asyncio.Task] = None
         self._polling_progress_verifier_task: Optional[asyncio.Task] = None
         # Intake sentinel: last update_id observed at the ingest boundary.
@@ -3232,6 +3237,58 @@ class TelegramAdapter(BasePlatformAdapter):
     async def handle_message(self, event: MessageEvent) -> None:
         self._accept_update()
         await super().handle_message(event)
+        self._track_media_turn(event)
+
+    # Bounded: the gateway gives cancel_background_tasks() 5 s in all, and the spool runs inside it.
+    _MEDIA_INTAKE_SHUTDOWN_WAIT_S = 2.0
+
+    def _track_media_turn(self, event: MessageEvent) -> None:
+        """Remember a voice/audio turn this adapter started until its task ends (spooled on shutdown)."""
+        if (getattr(event, "internal", False) or not getattr(event, "_gateway_accepted", False)
+                or event.message_type not in (MessageType.VOICE, MessageType.AUDIO) or not event.media_urls):
+            return
+        task = self._session_tasks.get(self._event_session_key(event))
+        if task is None or not hasattr(task, "add_done_callback") or task.done():
+            return
+        turns = self.__dict__.setdefault("_media_turns", {})
+        turns[id(event)] = (event, self._event_session_key(event), task)
+        task.add_done_callback(lambda _t, k=id(event): turns.pop(k, None))
+
+    async def cancel_background_tasks(self) -> None:
+        """Shutdown: voice/audio Telegram already forgot, whose turn has not reached the model, is
+        spooled with its cached file for the next boot (the runner's restart follow-up sink)."""
+        intakes = [f for f in self.__dict__.get("_media_intakes", ()) if not f.done()]
+        if intakes:
+            await asyncio.wait(intakes, timeout=self._MEDIA_INTAKE_SHUTDOWN_WAIT_S)
+            if any(not f.done() for f in intakes):
+                logger.warning("[%s] %d voice/audio download(s) still running at shutdown; not recoverable",
+                               self.name, sum(not f.done() for f in intakes))
+        turns = [(ev, key) for ev, key, task in self.__dict__.get("_media_turns", {}).values()
+                 if not task.done() and not ev._goal_execution_started]
+        sink = getattr(self, "_shutdown_pending_sink", None)
+        if not turns or sink is None:
+            await super().cancel_background_tasks()
+            return
+
+        async def _sink_media_first(adapter) -> None:
+            # Re-checked after the cancel: a turn that reached the model is the boot resume's, not ours.
+            carried = {key: ev for ev, key in turns if not ev._goal_execution_started}
+            slot, adapter._pending_messages = adapter._pending_messages, carried
+            try:
+                await sink(adapter)
+            finally:
+                adapter._pending_messages = slot
+                for key, ev in carried.items():  # not spooled: the shutdown flush file still gets it
+                    slot.setdefault(key, ev)
+            logger.warning("[%s] Shutdown: %d voice/audio turn(s) before the model call handed to the restart "
+                           "spool", self.name, len(turns))
+            await sink(adapter)
+
+        self._shutdown_pending_sink = _sink_media_first
+        try:
+            await super().cancel_background_tasks()
+        finally:
+            self._shutdown_pending_sink = sink
 
     def _register_handlers(self, app) -> None:
         """Register every PTB handler on ``app`` (initial connect and the transient-init rebuild)."""
@@ -7165,6 +7222,19 @@ class TelegramAdapter(BasePlatformAdapter):
         msg = update.message
         if not msg:
             return
+        if msg.voice or msg.audio:
+            # Shutdown waits (bounded) for this download to reach the gateway: see cancel_background_tasks.
+            intake = asyncio.get_running_loop().create_future()
+            intakes = self.__dict__.setdefault("_media_intakes", set())
+            intakes.add(intake)
+            try:
+                return await self._handle_media_message_now(update, msg)
+            finally:
+                intakes.discard(intake)
+                intake.set_result(None)
+        await self._handle_media_message_now(update, msg)
+
+    async def _handle_media_message_now(self, update: Update, msg: Message) -> None:
         if not self._is_user_authorized_from_message(msg):
             self._log_blocked_user(msg, level=logging.INFO, what="media from unauthorized user")
             return
