@@ -4471,8 +4471,10 @@ class GatewayTurnMixin:
             self._queue_leftover_steer(result["pending_steer"], source, session_key, internal=_steer_internal,
                                        display_metadata=result.get(_LEFTOVER_STEER_META) or {})
 
-        # Safety net: a pending slash command is never passed to the agent as user input.
-        if pending and pending.strip().startswith("/"):
+        # Safety net: a pending slash command is never passed to the agent as user input. A wake
+        # (allow_gateway_control False) is never a command, so its text runs as a prompt (t_11ed88d7).
+        _wake_text = pending_event is not None and not pending_event.allow_gateway_control
+        if pending and not _wake_text and pending.strip().startswith("/"):
             _pending_cmd_word = pending.strip().split(None, 1)[0][1:].lower()
             if _pending_cmd_word:
                 with suppress(Exception):

@@ -5354,9 +5354,9 @@ class BasePlatformAdapter(ABC):
         """Ledger the final response BEFORE the send so a crash before platform ACK redelivers on
         next boot; best-effort, skips slash-command and ephemeral replies. Returns the obligation id
         or None."""
-        if is_ephemeral_response or str(event.text or "").lstrip().startswith(
-            ("/", self.typed_command_prefix or "!")):
-            return None
+        if is_ephemeral_response or (event.allow_gateway_control and str(event.text or "").lstrip().startswith(
+                ("/", self.typed_command_prefix or "!"))):
+            return None  # a wake's slash-led text ran as a turn, so its reply is ledgered (t_11ed88d7)
         try:
             from gateway.delivery_ledger import (
                 compute_obligation_id, ledger_enabled, mark_attempting, record_obligation)

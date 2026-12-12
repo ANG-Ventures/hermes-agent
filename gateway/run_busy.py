@@ -2082,8 +2082,11 @@ class GatewayBusySessionMixin:
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
-        # handling, without merging their text into an already queued human message.
-        if event.internal and event.allow_gateway_control:
+        # handling, without merging their text into an already queued human message. Membership is
+        # main's: internal events that may control the gateway, plus deliver_wake's events, which carry
+        # allow_gateway_control False so their text is never a command (t_11ed88d7) and are marked instead.
+        if event.internal and (event.allow_gateway_control
+                               or (event.metadata or {}).get("hermes_gateway_wake")):
             adapter = self._delivery_adapter_for(event.source)
             if adapter and session_key in getattr(adapter, "_pending_messages", {}):
                 self._queue_or_replace_pending_event(session_key, event)
