@@ -25,6 +25,15 @@ _SILENT_BACKGROUND_HINT = (
     'daemons).'
 )
 
+# display.background_process_agent_notify=empty-success drops a completion that exits 0
+# with empty output. Jobs launched as `( cmd > log 2>&1; echo EXIT=$? >> log )` look exactly
+# like that, so the agent waits for a wake that never comes; say so at launch.
+_EMPTY_SUCCESS_NOTIFY_HINT = (
+    'Completion wake mode is empty-success: this job wakes you only if it exits non-zero or '
+    'prints output. If its output is redirected to a file, end the command with a final echo '
+    'to stdout (for example: ; echo "done rc=$?") or it will finish silently.'
+)
+
 # Homebrewed CI pollers built on `gh pr view --json statusCheckRollup` or
 # `gh pr checks | jq` fail silently in known ways (block-buffered stdout never
 # reaches capture, jq null-key edge cases exit the loop, conclusion-vs-status
@@ -220,6 +229,11 @@ def spawn_background_process(
                 proc_session.completion_output_chars = int(completion_output_chars)
             if proc_session.watcher_platform:
                 _register_completion_watcher(process_registry, proc_session, session_key)
+                from tools.process_registry import resolve_agent_notify_mode
+                if resolve_agent_notify_mode() == "empty-success":
+                    existing = result_data.get("hint", "")
+                    result_data["hint"] = (existing + "\n\n" + _EMPTY_SUCCESS_NOTIFY_HINT if existing
+                                           else _EMPTY_SUCCESS_NOTIFY_HINT)
             if heartbeat_seconds:
                 # Heartbeats ride the same delivery path as the completion notice, so they are
                 # only armed where that notice can actually reach the agent.

@@ -109,3 +109,65 @@ def test_real_background_child_never_arms_parent_delivery(tmp_path, monkeypatch,
         release.touch()
         reg.kill_all(source="test")
         clear_session_vars(tokens)
+
+
+def _launch_with_mode(tmp_path, monkeypatch, mode, *, notify, patterns=None):
+    """Launch a real gateway-routed background process with the agent-notify mode pinned."""
+    import json
+
+    import tools.process_registry as pr
+    from gateway.session_context import set_session_vars, clear_session_vars
+    from tools.terminal_tool_background import spawn_background_process
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    reg = ProcessRegistry()
+    monkeypatch.setattr(pr, "process_registry", reg)
+    monkeypatch.setattr(pr, "resolve_agent_notify_mode", lambda: mode)
+    _install_runner(monkeypatch, SimpleNamespace(arm_process_watcher=lambda w: True))
+    tokens = set_session_vars(platform="telegram", chat_id="123", session_id="parent",
+                              session_key="agent:main:telegram:dm:123")
+    try:
+        return json.loads(spawn_background_process(
+            command="true", env=SimpleNamespace(env={}), env_type="local",
+            effective_task_id="test-hint", task_id="test-hint", session_key="agent:main:telegram:dm:123",
+            workdir=str(tmp_path), cwd=str(tmp_path), effective_pty=False,
+            notify_on_complete=notify, watch_patterns=patterns, approval_note=None,
+            pty_disabled_reason=None))
+    finally:
+        reg.kill_all(source="test")
+        clear_session_vars(tokens)
+
+
+def test_empty_success_notify_launch_says_silent_success_will_not_wake(tmp_path, monkeypatch):
+    """An output-redirected `( cmd > log; echo EXIT=$? >> log )` job exits 0 with empty stdout,
+    which empty-success never delivers; the launch result must say so up front."""
+    result = _launch_with_mode(tmp_path, monkeypatch, "empty-success", notify=True)
+
+    assert result["notify_on_complete"] is True
+    hint = result.get("hint", "")
+    assert "empty-success" in hint and "non-zero" in hint and "echo" in hint
+    from tools.terminal_tool_background import _EMPTY_SUCCESS_NOTIFY_HINT
+    assert hint == _EMPTY_SUCCESS_NOTIFY_HINT
+
+
+@pytest.mark.parametrize("mode", ["on", "off", ""])
+def test_other_modes_add_no_notify_hint(tmp_path, monkeypatch, mode):
+    result = _launch_with_mode(tmp_path, monkeypatch, mode, notify=True)
+
+    assert result["notify_on_complete"] is True
+    assert "hint" not in result
+
+
+def test_notify_false_keeps_the_silent_background_hint_unchanged(tmp_path, monkeypatch):
+    from tools.terminal_tool_background import _SILENT_BACKGROUND_HINT
+
+    result = _launch_with_mode(tmp_path, monkeypatch, "empty-success", notify=False)
+
+    assert result["hint"] == _SILENT_BACKGROUND_HINT
+
+
+def test_pattern_list_notify_gets_no_empty_success_hint(tmp_path, monkeypatch):
+    result = _launch_with_mode(tmp_path, monkeypatch, "empty-success", notify=False, patterns=["READY"])
+
+    assert result["watch_patterns"] == ["READY"]
+    assert "hint" not in result
