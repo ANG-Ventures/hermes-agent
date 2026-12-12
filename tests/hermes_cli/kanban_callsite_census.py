@@ -249,11 +249,14 @@ class Census(ast.NodeVisitor):
         if not isinstance(fn, ast.Attribute):
             return None
         base = fn.value
-        if isinstance(base, ast.Name) and self.scope.resolve(base.id) == STORE_ALIAS:
+        if not ((isinstance(base, ast.Name) and self.scope.resolve(base.id) == STORE_ALIAS)
+                or (isinstance(base, ast.Call) and self._callee(base.func) == STORE_CLASS)):
+            return None
+        if _KB + fn.attr in CALLEE_CLASS:
             return _KB + fn.attr
-        if isinstance(base, ast.Call) and self._callee(base.func) == STORE_CLASS:
-            return _KB + fn.attr
-        return None
+        # a method forwarding to another module's record function (set_asap -> kanban_priority)
+        owners = [k for k, v in CALLEE_CLASS.items() if v == "record" and k.endswith("." + fn.attr)]
+        return owners[0] if len(owners) == 1 else _KB + fn.attr
 
     def _callee(self, fn: ast.expr) -> Optional[str]:
         if isinstance(fn, ast.Name):

@@ -667,8 +667,8 @@ def _record_refused_block(args: argparse.Namespace, refusal: str) -> None:
         try:
             run_id, session_ref = safe_comment_provenance(tid)
             with kbc.connect_closing() as conn:
-                kb.add_comment(conn, tid, _profile_author(), body,
-                               run_id=run_id, session_ref=session_ref)
+                kb.SqliteRecordStore(conn).add_comment(tid, _profile_author(), body,
+                                                       run_id=run_id, session_ref=session_ref)
         except Exception as exc:
             print(f"kanban: could not record the refused block on {tid}: {exc}", file=sys.stderr)
 
@@ -841,7 +841,7 @@ def _cmd_resource(args: argparse.Namespace) -> int:
 
 def _cmd_assignees(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
-        data = kb.known_assignees(conn)
+        data = kb.SqliteRecordStore(conn).known_assignees()
     if _json_out(args, data):
         return 0
     if not data:
@@ -1099,9 +1099,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 _default_priority = live_band_default(conn, _priority_author)
                 if _default_priority is None:
                     _default_priority = create_default_priority(args.created_by)
-            _event_mark = kb.max_event_id(conn)
-            task_id = kb.create_task(
-                conn,
+            _event_mark = kb.SqliteRecordStore(conn).max_event_id()
+            task_id = kb.SqliteRecordStore(conn).create_task(
                 title=args.title,
                 body=args.body,
                 assignee=args.assignee,
@@ -1165,13 +1164,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
                     (task_id, _event_mark)).fetchone():
                 _ksbp.record_override(conn, task_id, args.body, studio_pin_ok, actor=_profile_author())
-            task = kb.get_task(conn, task_id)
+            task = kb.SqliteRecordStore(conn).get_task(task_id)
             # Notice only when THIS call created the card and auto-added the
             # skill: an idempotent hit returns an older card whose created
             # event predates the watermark taken before the call.
             auto_added = bool(kb.created_skills_auto_added(
                 conn, task_id, after_event_id=_event_mark))
-            dup_warning = kb.near_duplicate_warning(conn, task_id)
+            dup_warning = kb.SqliteRecordStore(conn).near_duplicate_warning(task_id)
             auto_subscribed = _maybe_cli_auto_subscribe(
                 conn, task_id, boomerang_wake=bool(boomerang),
                 explicit_home=(task.session_id or "" if getattr(args, "session", None) is not None
@@ -1324,9 +1323,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
         # status mutation, so it lists the board as-is (the dispatcher promotes).
         # Promotion belongs to the dispatcher, not a read verb holding a writer lock.
         if not kb._is_delegated_child() and not kbc._READ_ONLY.get():
-            kb.recompute_ready(conn)
-        tasks = kb.list_tasks(
-            conn,
+            kb.SqliteRecordStore(conn).recompute_ready()
+        tasks = kb.SqliteRecordStore(conn).list_tasks(
             assignee=assignee,
             status=args.status,
             tenant=args.tenant,
@@ -1570,16 +1568,16 @@ def _cmd_show(args: argparse.Namespace) -> int:
     graph = None
     want_json = getattr(args, "json", False)
     with kbc.connect_closing() as conn:
-        task = kb.get_task(conn, args.task_id)
+        task = kb.SqliteRecordStore(conn).get_task(args.task_id)
         if not task:
             return _err(f"no such task: {args.task_id}")
-        comments = kb.list_comments(conn, args.task_id)
-        events = kb.list_events(conn, args.task_id)
-        parent_links = kb.parent_links(conn, args.task_id)
-        child_links = kb.child_links(conn, args.task_id)
+        comments = kb.SqliteRecordStore(conn).list_comments(args.task_id)
+        events = kb.SqliteRecordStore(conn).list_events(args.task_id)
+        parent_links = kb.SqliteRecordStore(conn).parent_links(args.task_id)
+        child_links = kb.SqliteRecordStore(conn).child_links(args.task_id)
         parents = [pid for pid, _kind in parent_links]
         children = [cid for cid, _kind in child_links]
-        runs = kb.list_runs(conn, args.task_id, **rsk)
+        runs = kb.SqliteRecordStore(conn).list_runs(args.task_id, **rsk)
         from hermes_cli.kanban_diagnostics import compute_task_diagnostics
         diagnostics = compute_task_diagnostics(task, events, runs)
         # rows the fleet retention job moved to kanban-archive.db (t_d1b5fc83), labelled archived. Read AFTER the
@@ -1588,13 +1586,13 @@ def _cmd_show(args: argparse.Namespace) -> int:
         archived = kar.archived_rows(conn, args.task_id, **rsk, live_comment_ids=[c.id for c in comments],
                                      live_run_ids=[r.id for r in runs])
         # Workers hand off via task_runs.summary; tasks.result stays NULL unless set.
-        latest_summary = kb.latest_summary(conn, args.task_id)
+        latest_summary = kb.SqliteRecordStore(conn).latest_summary(args.task_id)
         refusal = (
             kb.workspace_refusal_state(conn, [task.id]).get(task.id)
             if task.status in _REFUSAL_VISIBLE_STATUSES else None
         )
         if not want_json:
-            graph = kb.task_graph_context(conn, task.id)
+            graph = kb.SqliteRecordStore(conn).task_graph_context(task.id)
         try:
             from hermes_cli import kanban_placement_view as kpv
             placement = kpv.task_block(conn, task.id)
@@ -1772,7 +1770,7 @@ def _warn_review_assign_parked(task_id: str, profile: Optional[str]) -> None:
     if not kb.is_worker_assignee(profile):
         return
     with kbc.connect_closing() as conn:
-        task = kb.get_task(conn, task_id)
+        task = kb.SqliteRecordStore(conn).get_task(task_id)
     if task is None or task.status != "review":
         return
     print(
@@ -1789,8 +1787,8 @@ def _cmd_assign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
     with kbc.connect_closing() as conn:
         try:
-            ok = kb.assign_task(
-                conn, args.task_id, profile,
+            ok = kb.SqliteRecordStore(conn).assign_task(
+                args.task_id, profile,
                 request_changes_reason=getattr(args, "request_changes", None),
                 operator=_profile_author(),
                 worker_ok=bool(getattr(args, "worker_ok", False)),
@@ -1942,7 +1940,7 @@ def _select_batch_tasks(
     if task_ids:
         tasks = []
         for task_id in task_ids:
-            task = kb.get_task(conn, task_id)
+            task = kb.SqliteRecordStore(conn).get_task(task_id)
             if task is None:
                 return [], f"no such task: {task_id}"
             if task.status not in _ACTIVE_STATUSES:
@@ -1951,7 +1949,7 @@ def _select_batch_tasks(
         return tasks, None
 
     rows = [
-        task for task in kb.list_tasks(conn, limit=100000)
+        task for task in kb.SqliteRecordStore(conn).list_tasks(limit=100000)
         if task.status in _ACTIVE_STATUSES
     ]
     if where:
@@ -2775,7 +2773,7 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
             reason=getattr(args, "reason", None),
             operator=getattr(args, "operator", None),
         )
-        task = kb.get_task(conn, args.task_id) if ok else None
+        task = kb.SqliteRecordStore(conn).get_task(args.task_id) if ok else None
     if not ok:
         print(
             f"cannot reclaim {args.task_id} (not running, unknown id, or "
@@ -2808,8 +2806,8 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     receipt: dict = {}
     with kb.connect_closing() as conn:
         try:
-            ok = kb.reassign_task(
-                conn, args.task_id, profile,
+            ok = kb.SqliteRecordStore(conn).reassign_task(
+                args.task_id, profile,
                 reclaim_first=reclaim_first,
                 reason=getattr(args, "reason", None),
                 receipt=receipt,
@@ -3067,12 +3065,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):
-            task = kb.get_task(conn, args.task)
+            task = kb.SqliteRecordStore(conn).get_task(args.task)
             if task is None:
                 return _err(f"no such task: {args.task}")
             diags_by_task = {args.task: kd.compute_task_diagnostics(
-                task, kb.list_events(conn, args.task), kb.list_runs(conn, args.task),
-                graph=kb.task_graph_context(conn, args.task), config=diag_config)}
+                task, kb.SqliteRecordStore(conn).list_events(args.task), kb.SqliteRecordStore(conn).list_runs(args.task),
+                graph=kb.SqliteRecordStore(conn).task_graph_context(args.task), config=diag_config)}
         else:
             # Fleet mode: pull all non-archived tasks + their events/runs.
             rows = list(conn.execute("SELECT * FROM tasks WHERE status != 'archived'").fetchall())
@@ -3081,7 +3079,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             if ids:
                 ev_by = _rows_by_task(conn, "task_events", ids)
                 run_by = _rows_by_task(conn, "task_runs", ids)
-                graph_by = kb.task_graph_contexts(conn, ids)
+                graph_by = kb.SqliteRecordStore(conn).task_graph_contexts(ids)
                 for r in rows:
                     tid = r["id"]
                     dl = kd.compute_task_diagnostics(r, ev_by.get(tid, []), run_by.get(tid, []),
@@ -3150,8 +3148,8 @@ def _cmd_link(args: argparse.Namespace) -> int:
         _worker_run_id_for(args.child_id)
         if args.child_id == os.environ.get("HERMES_KANBAN_TASK") else None)
     with kbc.connect_closing() as conn:
-        gated = kb.link_tasks(conn, args.parent_id, args.child_id, kind=kind,
-                              expected_child_run_id=expected_child_run_id)
+        gated = kb.SqliteRecordStore(conn).link_tasks(args.parent_id, args.child_id, kind=kind,
+                                                      expected_child_run_id=expected_child_run_id)
     print(f"Linked {args.parent_id} -> {args.child_id} ({kind})")
     from hermes_cli import kanban_after_merge
     print(f"Gate: {kanban_after_merge.describe_gate(args.parent_id, args.child_id, kind)}")
@@ -3168,7 +3166,7 @@ def _cmd_link(args: argparse.Namespace) -> int:
 
 def _cmd_unlink(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
-        ok = kb.unlink_tasks(conn, args.parent_id, args.child_id)
+        ok = kb.SqliteRecordStore(conn).unlink_tasks(args.parent_id, args.child_id)
     return _ok_or_err(ok, f"No such link: {args.parent_id} -> {args.child_id}",
                       f"Unlinked {args.parent_id} -> {args.child_id}")
 
@@ -3211,7 +3209,7 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
         else:
             task = kb.claim_task(conn, args.task_id, ttl_seconds=args.ttl)
         if task is None:
-            existing = kb.get_task(conn, args.task_id)
+            existing = kb.SqliteRecordStore(conn).get_task(args.task_id)
             if existing is None:
                 return _err(f"no such task: {args.task_id}")
             return _err(f"cannot claim {args.task_id}: status={existing.status} "
@@ -3288,8 +3286,8 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             # card attests to that review run (the claim is the provenance).
             run_id = _operator_review_run_id(conn, args.task_id)
         try:
-            kb.add_comment(
-                conn, args.task_id, author, body,
+            kb.SqliteRecordStore(conn).add_comment(
+                args.task_id, author, body,
                 run_id=run_id, session_ref=session_ref, claimed_author=claimed,
                 if_latest_release=getattr(args, "if_latest_release", None),
             )
@@ -3317,8 +3315,8 @@ def _granted_comment(args: argparse.Namespace, body: str, grant_id: str) -> int:
     _run_id, session_ref = safe_comment_provenance(args.task_id)
     with kb.connect_closing() as conn:
         try:
-            kb.add_comment(conn, args.task_id, author, body, session_ref=session_ref, grant_id=grant_id,
-                           if_latest_release=getattr(args, "if_latest_release", None))
+            kb.SqliteRecordStore(conn).add_comment(args.task_id, author, body, session_ref=session_ref, grant_id=grant_id,
+                                                   if_latest_release=getattr(args, "if_latest_release", None))
         except GrantRefused as exc:
             return _err(f"kanban: granted comment refused, nothing posted: {exc}", 3)
         except ReleaseSuperseded as exc:
@@ -3382,8 +3380,8 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     uploaded_by = args.author or _profile_author()
     try:
         with kbc.connect_closing() as conn:
-            att_id = kb.store_attachment_bytes(conn, args.task_id, name, data, content_type=content_type,
-                                               uploaded_by=uploaded_by)
+            att_id = kb.SqliteRecordStore(conn).store_attachment_bytes(args.task_id, name, data, content_type=content_type,
+                                                                       uploaded_by=uploaded_by)
     except kb.AttachmentTooLarge as exc:
         return _err(f"kanban: {exc}")
     print(f"Attached {name} to {args.task_id} (attachment {att_id}, {len(data)} bytes)")
@@ -3392,9 +3390,9 @@ def _cmd_attach(args: argparse.Namespace) -> int:
 
 def _cmd_attachments(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
-        if kb.get_task(conn, args.task_id) is None:
+        if kb.SqliteRecordStore(conn).get_task(args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
-        atts = kb.list_attachments(conn, args.task_id)
+        atts = kb.SqliteRecordStore(conn).list_attachments(args.task_id)
     if _json_out(args, [_obj_dict(a, _ATTACHMENT_FIELDS) for a in atts], ascii=True):
         return 0
     if not atts:
@@ -3410,7 +3408,7 @@ def _cmd_attachments(args: argparse.Namespace) -> int:
 
 def _cmd_attach_rm(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
-        removed = kb.delete_attachment(conn, args.attachment_id)
+        removed = kb.SqliteRecordStore(conn).delete_attachment(args.attachment_id)
     if removed is None:
         return _err(f"no such attachment: {args.attachment_id}")
     print(f"Deleted attachment {args.attachment_id} ({removed.filename}) from {removed.task_id}")
@@ -3546,7 +3544,7 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     None to allow."""
     verdicts: dict = {}
     rejection = _goal_mode_handoff_rejection(
-        kb.get_task(conn, tid), evidence, conn=conn, task_id=tid, verdicts=verdicts,
+        kb.SqliteRecordStore(conn).get_task(tid), evidence, conn=conn, task_id=tid, verdicts=verdicts,
     )
     if rejection is None:
         return None
@@ -3674,8 +3672,8 @@ def _cmd_complete(args: argparse.Namespace) -> int:
 
             last_event = _last_event_id(conn, tid)
             try:
-                done = kb.complete_task(
-                    conn, tid,
+                done = kb.SqliteRecordStore(conn).complete_task(
+                    tid,
                     result=args.result,
                     summary=summary,
                     metadata=metadata,
@@ -3726,7 +3724,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 failed.append(tid)
                 # complete_task returns bare False for a dependency refusal too;
                 # name the open parents instead of claiming the id is unknown.
-                blockers = kb.unsatisfied_parents(conn, tid)
+                blockers = kb.SqliteRecordStore(conn).unsatisfied_parents(tid)
                 if blockers and not outcome:
                     detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
                     print(f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
@@ -3735,11 +3733,11 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     continue
                 print(
                     f"cannot complete {tid}: "
-                    f"{outcome or kb.explain_complete_refusal(conn, tid, expected_run_id=_worker_run_id_for(tid))}",
+                    f"{outcome or kb.SqliteRecordStore(conn).explain_complete_refusal(tid, expected_run_id=_worker_run_id_for(tid))}",
                     file=sys.stderr,
                 )
             else:
-                after = kb.get_task(conn, tid)
+                after = kb.SqliteRecordStore(conn).get_task(tid)
                 from hermes_cli import kanban_handback_new_head as _nh
                 # THIS invocation's outcome (its run's ended row), never the card's current
                 # status: a successor may already hold the card (Prism a0341975cd2e).
@@ -3777,8 +3775,8 @@ def _draft_override_of(conn, tid: str, after_event_id):
 
 
 def _set_priority(conn, task_id: str, priority: int) -> bool:
-    ok, old = kb.set_task_priority(
-        conn, task_id, priority, actor=_profile_author(),
+    ok, old = kb.SqliteRecordStore(conn).set_task_priority(
+        task_id, priority, actor=_profile_author(),
     )
     if not ok:
         print(f"cannot set priority on {task_id} (unknown id)", file=sys.stderr)
@@ -3857,15 +3855,14 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         if studio_pin:
             # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).
-            old = kb.get_task(conn, args.task_id)
+            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
             if old is None or _ksbp.verdict(old.body) is not None:
                 studio_pin = None
             elif not studio_pin_ok:
                 return _err(f"kanban edit: {studio_pin}", 2)
         if asap_arg is not None:
-            from hermes_cli.kanban_priority import set_asap
             try:
-                if not set_asap(conn, args.task_id, asap_arg):
+                if not kb.SqliteRecordStore(conn).set_asap(args.task_id, asap_arg):
                     return _err(f"cannot edit {args.task_id} (unknown id)")
             except PermissionError as exc:
                 return _err(str(exc))
@@ -3931,12 +3928,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             else:
                 print(f"Set model override on {args.task_id}: {new_model}")
                 from hermes_cli.model_registry import slot_store_note
-                _stored = kb.get_task(conn, args.task_id)
+                _stored = kb.SqliteRecordStore(conn).get_task(args.task_id)
                 if (_canon := slot_store_note(new_model, _stored.model_override if _stored else None)):
                     print(f"Model {_canon} (--force-model <reason> keeps the literal id)")
         if do_result or do_fields:
-            ok = kb.edit_task(
-                conn, args.task_id, title=title, body=body,
+            ok = kb.SqliteRecordStore(conn).edit_task(
+                args.task_id, title=title, body=body,
                 result=result, summary=summary, metadata=metadata,
             )
             if not ok:
@@ -3954,7 +3951,7 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
     """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
     def run(tid):
         if reason:
-            kb.add_comment(conn, tid, author, f"{prefix}: {reason}")
+            kb.SqliteRecordStore(conn).add_comment(tid, author, f"{prefix}: {reason}")
         return op(tid)
     return run
 
@@ -3996,8 +3993,7 @@ def _cmd_block(args: argparse.Namespace) -> int:
             # Provenance before the transition: blocking ends the run.
             _run_id, _sess_ref = safe_comment_provenance(tid) if reason else (None, None)
             try:
-                ok = kb.block_task(
-                    conn,
+                ok = kb.SqliteRecordStore(conn).block_task(
                     tid,
                     reason=reason,
                     kind=kind,
@@ -4016,12 +4012,12 @@ def _cmd_block(args: argparse.Namespace) -> int:
                     # Only after the transition landed: a refused or failed
                     # block leaves no "BLOCKED:" comment (C5 #20, FleetReview
                     # e6af55d359f5).
-                    kb.add_comment(
-                        conn, tid, author, f"BLOCKED: {reason}",
+                    kb.SqliteRecordStore(conn).add_comment(
+                        tid, author, f"BLOCKED: {reason}",
                         run_id=_run_id, session_ref=_sess_ref,
                     )
                 # Report where it landed: dependency blocks -> todo, tripped unblock-loop breaker -> triage.
-                landed = kb.get_task(conn, tid)
+                landed = kb.SqliteRecordStore(conn).get_task(tid)
                 where = landed.status if landed else "blocked"
                 if where == "todo":
                     print(f"{tid} → todo (dependency wait){suffix}")
@@ -4072,7 +4068,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             for tid in ids:
                 kb.check_comment_hold(tid, author, f"SCHEDULED: {reason}")
         for tid in ids:
-            current = kb.get_task(conn, tid)
+            current = kb.SqliteRecordStore(conn).get_task(tid)
             # An already-scheduled card only gets its wake time (re)set; the
             # old path refused it outright, leaving no timed exit.
             already = (
@@ -4092,13 +4088,12 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 # leaves no "SCHEDULED:" comment (C5 #20, FleetReview
                 # e6af55d359f5).
                 if reason:
-                    kb.add_comment(
-                        conn, tid, author, f"SCHEDULED: {reason}",
+                    kb.SqliteRecordStore(conn).add_comment(
+                        tid, author, f"SCHEDULED: {reason}",
                         run_id=_run_id, session_ref=_sess_ref,
                     )
 
-            if not already and not kb.schedule_task(
-                conn,
+            if not already and not kb.SqliteRecordStore(conn).schedule_task(
                 tid,
                 reason=reason,
                 expected_run_id=_worker_run_id_for(tid),
@@ -4147,7 +4142,7 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
                 _run_id, _sess_ref = safe_comment_provenance(tid)
                 comment = (author, f"UNBLOCK: {reason}", _run_id, _sess_ref)
             expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment")}
-            if not kb.unblock_task(conn, tid, comment=comment, **expect):
+            if not kb.SqliteRecordStore(conn).unblock_task(tid, comment=comment, **expect):
                 failed.append(tid)
                 why = ("blocking state changed since the caller read it"
                        if any(v is not None for v in expect.values()) else "not blocked/scheduled?")
@@ -4177,7 +4172,7 @@ def _cmd_workspace(args: argparse.Namespace) -> int:
                 print("No stranded scratch workspaces.")
                 return 0
         for task_id in ids:
-            task = kb.get_task(conn, task_id)
+            task = kb.SqliteRecordStore(conn).get_task(task_id)
             previous = task.workspace_path if task else None
             try:
                 ok, err = kb.reset_stranded_workspace(
@@ -4203,7 +4198,7 @@ def _cmd_workspace(args: argparse.Namespace) -> int:
 def _cmd_requeue(args: argparse.Namespace) -> int:
     reason = " ".join(args.reason).strip()
     with kb.connect_closing() as conn:
-        ok, err = kb.requeue_task(conn, args.task_id, actor=_profile_author(), reason=reason,
+        ok, err = kb.SqliteRecordStore(conn).requeue_task(args.task_id, actor=_profile_author(), reason=reason,
                                  drop_origin=bool(getattr(args, 'drop_origin', False)))
     if not ok:
         print(f"cannot requeue {args.task_id}: {err}", file=sys.stderr)
@@ -4220,8 +4215,7 @@ def _cmd_reopen(args: argparse.Namespace) -> int:
     to_status = getattr(args, "to_status", "ready")
 
     with kb.connect_closing() as conn:
-        ok, err = kb.reopen_task(
-            conn,
+        ok, err = kb.SqliteRecordStore(conn).reopen_task(
             args.task_id,
             actor=author,
             reason=reason,
@@ -4279,8 +4273,7 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
         if gate_err:
             return _err(gate_err)
         try:
-            ok, reason = kb.request_review(
-                conn,
+            ok, reason = kb.SqliteRecordStore(conn).request_review(
                 tid,
                 summary=summary,
                 metadata=metadata,
@@ -4303,7 +4296,7 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
             # "Requested review" would be a lie the worker then reasons from.
             print(f"{tid}: {reason}")
             return 0
-        persisted_run = kb.latest_run(conn, tid)
+        persisted_run = kb.SqliteRecordStore(conn).latest_run(tid)
         display_summary = persisted_run.summary if persisted_run else None
         print(f"Requested review for {tid}" + (f": {display_summary}" if display_summary else ""))
     return 0
@@ -4322,7 +4315,7 @@ def _cmd_sendback(args: argparse.Namespace) -> int:
         print(f"cannot send back {tid}: --payload must be a JSON object", file=sys.stderr)
         return 2
     with kbc.connect_closing() as conn:
-        ok, detail = kb.request_sendback(conn, tid, payload=payload)
+        ok, detail = kb.SqliteRecordStore(conn).request_sendback(tid, payload=payload)
     if not ok:
         print(f"cannot send back {tid}: {detail}", file=sys.stderr)
         return 1
@@ -4383,7 +4376,7 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
             # session opens the review run itself and sends back in ONE txn
             # (same audit as ``claim --review`` + request-changes). Only a
             # session that could hold that claim may do this.
-            task = kb.get_task(conn, tid)
+            task = kb.SqliteRecordStore(conn).get_task(tid)
             parked_override = False
             if task is not None and task.status == "review":
                 parked_session = _operator_review_session_ref()
@@ -4410,8 +4403,7 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
-        ok, detail = kb.request_changes(
-            conn,
+        ok, detail = kb.SqliteRecordStore(conn).request_changes(
             tid,
             reason=reason,
             expected_run_id=held_run,
@@ -4439,11 +4431,11 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
             # verdict lands there as the rework comment (the run summary
             # carries it too).
             _unused_run, session_ref = safe_comment_provenance(tid)
-            kb.add_comment(
-                conn, tid, _profile_author(), sendback_body,
+            kb.SqliteRecordStore(conn).add_comment(
+                tid, _profile_author(), sendback_body,
                 run_id=(
                     held_run if held_run is not None
-                    else getattr(kb.latest_run(conn, tid), "id", None)
+                    else getattr(kb.SqliteRecordStore(conn).latest_run(tid), "id", None)
                 ),
                 session_ref=session_ref,
             )
@@ -4511,7 +4503,7 @@ def _cmd_reopen_review(args: argparse.Namespace) -> int:
         return 1
     with kb.connect_closing() as conn:
         for tid in ids:
-            kb.reopen_review_task(conn, tid)
+            kb.SqliteRecordStore(conn).reopen_review_task(tid)
             print(
                 f"cannot reopen {tid}: legacy bypass retired; claim review and use "
                 f"request-changes with full coverage (operator send-back: "
@@ -4531,7 +4523,7 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     results: list[dict[str, object]] = []
     with kbc.connect_closing() as conn:
         for tid in ids:
-            ok, err = kb.promote_task(conn, tid, actor=author, reason=reason, dry_run=dry_run)
+            ok, err = kb.SqliteRecordStore(conn).promote_task(tid, actor=author, reason=reason, dry_run=dry_run)
             results.append({"task_id": tid, "promoted": ok, "dry_run": dry_run,
                             "reason": reason, "error": err})
 
@@ -4560,14 +4552,13 @@ def _cmd_triage_resolve(args: argparse.Namespace) -> int:
     exactly as-is — this verb only supplies the exit it was missing.
     """
     with kb.connect_closing() as conn:
-        ok, err = kb.triage_resolve_task(
-            conn,
+        ok, err = kb.SqliteRecordStore(conn).triage_resolve_task(
             args.task_id,
             to=args.to,
             reason=args.reason,
             actor=_profile_author(),
         )
-        status = kb.get_task(conn, args.task_id).status if ok else None
+        status = kb.SqliteRecordStore(conn).get_task(args.task_id).status if ok else None
     if getattr(args, "json", False):
         print(json.dumps({
             "task_id": args.task_id,
@@ -4598,13 +4589,13 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("at least one task_id is required")
     with kbc.connect_closing() as conn:
         if purge_ids:
-            return _bulk_apply(purge_ids, lambda tid: kb.delete_archived_task(conn, tid), lambda tid: f"Deleted {tid}",
+            return _bulk_apply(purge_ids, lambda tid: kb.SqliteRecordStore(conn).delete_archived_task(tid), lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
 
         failed = False
         for tid in ids:
             try:
-                archived = kb.archive_task(conn, tid)
+                archived = kb.SqliteRecordStore(conn).archive_task(tid)
             except ClosedUnmergedPrError as closed_err:
                 failed = True
                 print(f"cannot archive {tid}: {closed_err}", file=sys.stderr)
@@ -4833,7 +4824,7 @@ def _cmd_home_index(args: argparse.Namespace) -> int:
 
 def _cmd_stats(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
-        stats = kb.board_stats(conn)
+        stats = kb.SqliteRecordStore(conn).board_stats()
         stats["review_awaiting_human"] = kb.review_awaiting_human(conn)
     from hermes_cli import kanban_dispatch_pause as _kdp
     stats["dispatch_pause"] = _kdp.get_state()
@@ -4948,7 +4939,7 @@ def _cmd_rehome(args: argparse.Namespace) -> int:
         )
         return 1
     with kbc.connect_closing() as conn:
-        if kb.get_task(conn, args.task_id) is None:
+        if kb.SqliteRecordStore(conn).get_task(args.task_id) is None:
             print(f"no such task: {args.task_id}", file=sys.stderr)
             return 1
         if not rehome_apply(conn, args.task_id, sid, row, home.target):
@@ -4971,7 +4962,7 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
         if value
     }
     with kbc.connect_closing() as conn:
-        if kb.get_task(conn, args.task_id) is None:
+        if kb.SqliteRecordStore(conn).get_task(args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
         outcome = kbn.add_notify_sub(
             conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
@@ -5436,7 +5427,7 @@ def _cmd_runs(args: argparse.Namespace) -> int:
     if rc:
         return rc
     with kbc.connect_closing() as conn:
-        runs = kb.list_runs(conn, args.task_id, **rsk)
+        runs = kb.SqliteRecordStore(conn).list_runs(args.task_id, **rsk)
     if _json_out(args, [_obj_dict(r, _RUNS_RUN_FIELDS) for r in runs]):
         return 0
     if not runs:
@@ -5459,7 +5450,7 @@ def _cmd_runs(args: argparse.Namespace) -> int:
 
 def _cmd_context(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
-        text = kb.build_worker_context(conn, args.task_id)
+        text = kb.SqliteRecordStore(conn).build_worker_context(args.task_id)
     print(text)
     return 0
 

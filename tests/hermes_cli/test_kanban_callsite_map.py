@@ -52,5 +52,8 @@ def test_kanban_callsite_census_resolves_the_shapes_the_review_named():
     # an in-file helper handed the connection, and the separate operator-gate open
     assert has(cli["_cmd_priority"], kind="handle", callee="hermes_cli.kanban._set_priority")
     assert has(cli["kanban_command"], kind="handle", callee="hermes_cli.kanban_db.enforce_operator_flag_gate")
+    # the CLI's inline adapter calls are store rows; set_asap resolves to kanban_priority, its owner
+    assert has(cli["_cmd_show"], kind="store", callee="hermes_cli.kanban_db.get_task")
+    assert has(cli["_cmd_edit"], kind="store", callee="hermes_cli.kanban_priority.set_asap")
     # lazily imported command handlers are listed, not silently skipped
     assert census.frozen_map()["imported_handlers"]["dispatch"] == "hermes_cli.kanban_ops._cmd_dispatch"
