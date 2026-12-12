@@ -75,8 +75,8 @@ STT_AFTER_STOP_TIMEOUT_S = 120.0
 _STT_RETRY_DELAYS_S: Tuple[float, ...] = (2.0, 5.0)
 _STT_TRANSIENT_RE = re.compile(
     r"connection (?:error|refused|reset|aborted)|request timeout|timed out|\btimeout\b"
-    r"|\bhttp (?:429|5\d\d)\b|error code: (?:429|5\d\d)\b|temporarily unavailable|service unavailable"
-    r"|not ready|overloaded|model failed to load",
+    r"|\bhttp(?: error)?:? (?:429|5\d\d)\b|error code: (?:429|5\d\d)\b|temporarily unavailable"
+    r"|service unavailable|bad gateway|not ready|overloaded|model failed to load|(?:still|is) loading",
     re.IGNORECASE,
 )
 
@@ -2798,22 +2798,33 @@ class GatewayInboundMixin:
             _stt_log_failed("audio was not downloaded (remote reference); STT not called", started)
             return None, _DOWNLOAD_FAILED_NOTE
         attempts = len(_STT_RETRY_DELAYS_S) + 1
-        transient = False
+        transient = missing = raised = False
         for attempt in range(1, attempts + 1):
             try:
-                result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
-                transient = False
-            except (ConnectionError, TimeoutError) as exc:  # interrupted mid-request
+                try:
+                    result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
+                    transient = False
+                except (ConnectionError, TimeoutError) as exc:  # interrupted mid-request
+                    result = {"success": False, "transcript": "", "error": f"{type(exc).__name__}: {exc}"}
+                    transient = True
+                if not result.get("success"):
+                    fallback = await asyncio.to_thread(transcribe_audio_local_fallback, path)
+                    if fallback.get("success"):
+                        logger.info("Configured STT failed; recovered with local STT (chat=%s)", _STT_LOG_CHAT.get())
+                        result = fallback
+            except Exception as exc:
+                # Any other exception ends the clip, but on THIS attempt: the record carries the real count.
+                logger.error("Transcription error: %s", type(exc).__name__)
                 result = {"success": False, "transcript": "", "error": f"{type(exc).__name__}: {exc}"}
-                transient = True
-            if not result.get("success"):
-                fallback = await asyncio.to_thread(transcribe_audio_local_fallback, path)
-                if fallback.get("success"):
-                    logger.info("Configured STT failed; recovered with local STT (chat=%s)", _STT_LOG_CHAT.get())
-                    result = fallback
+                transient, raised = False, True
+                break
             if result.get("success"):
                 break
-            transient = transient or _stt_error_is_transient(result.get("error"))
+            # Missing file first, and match transient wording on the error with the path cut out:
+            # "Audio file not found: .../timeout.ogg" is a missing file, not a timeout.
+            missing = str(result.get("error") or "").startswith("Audio file not found")
+            transient = not missing and (transient or _stt_error_is_transient(
+                str(result.get("error") or "").replace(os.path.abspath(path), "").replace(path, "")))
             if not transient or attempt == attempts:
                 break
             logger.info("stt retry: chat=%s attempt %d/%d after %.1fs: %s", _STT_LOG_CHAT.get(), attempt + 1,
@@ -2821,13 +2832,13 @@ class GatewayInboundMixin:
                         str(result.get("error")).replace(path, "<audio>")[:200])
             await asyncio.sleep(_STT_RETRY_DELAYS_S[attempt - 1])
         error = "" if result.get("success") else str(result.get("error", "unknown error"))
-        missing = error.startswith("Audio file not found")
         if result.get("success"):
             retry_class = "none" if attempt == 1 else "transient_recovered"
             if not (result.get("transcript") or "").strip():
                 retry_class = "empty"
         else:
-            retry_class = "transient_exhausted" if transient else ("missing" if missing else "invalid")
+            retry_class = ("error" if raised else "transient_exhausted" if transient
+                           else "missing" if missing else "invalid")
         clips = _STT_CLIPS.get()
         if clips is not None:
             clips.append({"path": path, "transcript": result.get("transcript") if result.get("success") else None,
