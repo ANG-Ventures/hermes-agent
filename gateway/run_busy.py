@@ -11,6 +11,7 @@ import logging
 from typing import TYPE_CHECKING
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import threading
@@ -2247,6 +2248,29 @@ class GatewayBusySessionMixin:
             return False
         return getattr(cmd_def, "busy_policy", "reject") not in ("dispatch", "interrupt_then_dispatch")
 
+    _DEFERRED_SETTINGS = ("model", "reasoning", "fast")
+
+    def _is_deferred_setting(self, name: Optional[str], event: MessageEvent) -> bool:
+        """/model, /reasoning or /fast with a non-empty argument string, not itself a released entry."""
+        return (name in self._DEFERRED_SETTINGS and bool((event.get_command_args() or "").strip())
+                and not getattr(event, "_deferred_released", False))
+
+    def _defer_setting(self, quick_key: str, name: str, event: MessageEvent) -> str:
+        """Append (typed order, nothing replaced); it runs as the command at the next idle moment."""
+        self._session_state(quick_key).conversation.deferred_settings.append(
+            dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None))
+        return t("gateway.busy.setting_deferred", command=name)
+
+    def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
+        """Pop the FIRST kept setting, marked released (never appended again), or None.
+        Synchronous: the adapter starts it with no await in between."""
+        state = self._peek_session_state(session_key)
+        if state is None or not state.conversation.deferred_settings:
+            return None
+        event = state.conversation.deferred_settings.pop(0)
+        event._deferred_released = True
+        return event
+
     def _busy_turn_is_stopping(self, quick_key: str) -> bool:
         state = self._peek_session_state(quick_key)
         return bool(state is not None and getattr(state.turn, "stopping", False))
@@ -2268,6 +2292,8 @@ class GatewayBusySessionMixin:
         name = cmd_def.name
         policy = getattr(cmd_def, "busy_policy", "reject")
         handler_key = getattr(cmd_def, "busy_handler", None)
+        if self._is_deferred_setting(name, event):   # kept in typed order for the next idle moment
+            return self._defer_setting(quick_key, name, event)
         if handler_key:
             special = self._BUSY_SPECIAL_HANDLERS.get(handler_key)
             if special is not None:
