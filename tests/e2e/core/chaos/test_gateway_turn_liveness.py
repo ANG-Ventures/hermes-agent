@@ -42,6 +42,7 @@ import pytest
 
 from tests.e2e.core.chaos._gateway_harness import SHUTDOWN_DEADLINE_S, Event, GatewayProc
 from tests.e2e.core.chaos._helpers import (
+    HUNG_TOOL_TIMEOUT_S,
     INTERRUPT_DEADLINE_S,
     LONG_TIMEOUT_S,
     MAX_PROVIDER_CALLS_PER_FAILED_TURN,
@@ -137,7 +138,7 @@ FAULTS: dict[str, Callable[[list, str], Any]] = {
     "toolhang": _tools_then_text(
         lambda _n: ToolCall("terminal", {"command": HUNG_COMMAND, "timeout": TOOL_TIMEOUT_S})),
     "toolhang_long": _tools_then_text(
-        lambda _n: ToolCall("terminal", {"command": HUNG_COMMAND, "timeout": LONG_TIMEOUT_S})),
+        lambda _n: ToolCall("terminal", {"command": HUNG_COMMAND, "timeout": HUNG_TOOL_TIMEOUT_S})),
 }
 
 

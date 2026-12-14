@@ -42,6 +42,7 @@ import pytest
 
 from tests.e2e.core.chaos._helpers import (
     API_MAX_RETRIES,
+    HUNG_TOOL_TIMEOUT_S,
     INTERRUPT_DEADLINE_S,
     LONG_TIMEOUT_S,
     MAX_PROVIDER_CALLS_PER_FAILED_TURN,
@@ -199,7 +200,7 @@ SCENARIOS: list[Scenario] = [
     # turn past its deadline (the tool timeout is LONG).
     Scenario("tool_reads_stdin",
              _after_tools(lambda c: ToolCall("terminal", {
-                 "command": f"cat; echo stdin-closed-{c.nonce}", "timeout": LONG_TIMEOUT_S})),
+                 "command": f"cat; echo stdin-closed-{c.nonce}", "timeout": HUNG_TOOL_TIMEOUT_S})),
              expect="answer", answer="tools settled {nonce}", call_bound=4),
     Scenario("tool_background_swarm",
              _after_tools(lambda c: ToolCall("terminal", {
@@ -228,7 +229,7 @@ SCENARIOS: list[Scenario] = [
     # interrupts: every timeout LONG, so only agent.interrupt() can end the turn in time
     Scenario("interrupt_provider_hang", lambda c: Hang(), cfg=LONG, expect="interrupted",
              interrupt_when=lambda run: run.fault_calls() >= 1),
-    Scenario("interrupt_hung_tool", _hung(LONG_TIMEOUT_S), cfg=LONG, expect="interrupted",
+    Scenario("interrupt_hung_tool", _hung(HUNG_TOOL_TIMEOUT_S), cfg=LONG, expect="interrupted",
              interrupt_when=lambda run: run.hung_tool_running()),
     Scenario("interrupt_endless_tool_loop",
              lambda c: ToolCall("terminal", {"command": f"echo loop-{c.n}"}),
