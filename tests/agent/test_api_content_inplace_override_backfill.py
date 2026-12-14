@@ -158,6 +158,38 @@ def test_idle_inplace_compaction_with_persist_override_replays_sent_bytes(tmp_pa
         db.close()
 
 
+IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+
+
+def test_idle_inplace_compaction_multimodal_row_keeps_the_parts_sent(tmp_path):
+    """List-content sibling (outside read F186): an IDLE in-place commit stores the part list;
+    ``_append_multimodal_context`` keyed in-place on the preflight-only flag and overwrote the row
+    with the text projection, while the request carried the parts. Preflight in-place list turn:
+    test_api_content_sidecar.py::...::test_in_place_compaction_multimodal_context_part_survives_reload;
+    no-compaction list turn: ...::test_multimodal_turn_sends_persists_and_replays_context_part."""
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "sess-idle-inplace-mm"
+    db.create_session(sid, source="discord")
+    turn = [{"type": "text", "text": "what is this"}, IMAGE]
+    try:
+        big = "x" * 4000
+        db.append_message(sid, "user", content=big)
+        db.append_message(sid, "assistant", content=big)
+        history = db.get_messages_as_conversation(sid)
+        agent, calls = _idle_in_place_agent(db, sid)
+        with patch("hermes_cli.plugins.invoke_hook", return_value=[{"context": "PLUGIN-CTX"}]):
+            ctx = _build(agent, user_message=list(turn), conversation_history=history,
+                         summarize_user_message_for_log=lambda _m: "[image]")
+        assert calls == ["idle_resume"], calls
+        live = ctx.messages[ctx.current_turn_user_idx]["content"]
+        assert live == [*turn, {"type": "text", "text": "PLUGIN-CTX"}]
+        reloaded = [m for m in db.get_messages_as_conversation(sid) if m.get("role") == "user"][-1]
+        substitute_api_content(reloaded)
+        assert reloaded["content"] == live
+    finally:
+        db.close()
+
+
 def test_no_compaction_turn_start_is_unchanged(tmp_path):
     """Normal-path control through the same turn-start path: no compaction, so the stamp writes no
     row (the turn-start persist inserts clean content + this sidecar), exactly as on main."""
