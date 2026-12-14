@@ -1423,6 +1423,14 @@ def _receipt_exists(conn: Any, task_id: str, delegation_id: str) -> bool:
     return False
 
 
+def _receipt_in(events: Any, delegation_id: str) -> bool:
+    """_receipt_exists over already-read events (kb.list_events); takes values, not the board handle."""
+    receipts = {(RECEIPT_KIND, VIA), *LEGACY_RECEIPTS}
+    return any((e.kind, p.get("via")) in receipts and p.get("operator_kind") == "machine"
+               and p.get("delegation_id") == delegation_id
+               for e in events for p in (e.payload if isinstance(e.payload, dict) else {},))
+
+
 def board_has_receipt(board: Optional[str], task_id: str, delegation_id: str) -> bool:
     from hermes_cli import kanban_db as kb
 
@@ -2099,7 +2107,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             out = {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary}
             # Prism 2dd72dddc381: the action and its receipt may have committed before the closing comment raised.
             # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
-            if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
+            if _receipt_in(kb.list_events(conn, live["task_id"]), live["delegation_id"]):
                 out["committed"] = True
             return out
     finally:
