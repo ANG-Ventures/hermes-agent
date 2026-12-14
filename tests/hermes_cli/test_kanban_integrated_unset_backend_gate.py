@@ -147,6 +147,21 @@ def _run_arms(tmp_path: Path, jobs: dict) -> dict:
         return {name: f.result() for name, f in futures.items()}
 
 
+# POST arm traces (the checkout as is) per scenario. Both tests compare against the same POST arm, so the
+# first test to run builds it inside its own call and the other reuses it: 2 of the file's 13 arm runs.
+_POST_TRACES: dict = {}
+
+
+def _run_arms_with_post(tmp_path: Path, jobs: dict) -> dict:
+    """``_run_arms`` plus a ``post-<scenario>`` trace for every scenario, built once per process."""
+    missing = {f"post-{s}": (p, None) for s, p in SCENARIOS.items() if s not in _POST_TRACES}
+    traces = _run_arms(tmp_path, {**jobs, **missing})
+    for s in SCENARIOS:
+        _POST_TRACES.setdefault(s, traces.get(f"post-{s}"))
+        traces[f"post-{s}"] = _POST_TRACES[s]
+    return traces
+
+
 def _write(root: Path, rel: str, text: str) -> str:
     dst = root / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -214,6 +229,7 @@ def _assert_store_dispatch(after: dict) -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.platforms("linux")
+@pytest.mark.slow_test(240, reason="parallel arm subprocesses, up to ~10 s CPU each; the gate took ~20 s on an idle pool host and 58.8 s on a loaded ci-box, main 48aa5ea4 ran past the 60 s default (run 49306016462); 4x the loaded run (t_202f193d)")
 def test_integrated_unset_backend_gate(tmp_path):
     from tests.tools.kanban_worker_store_parity import unroute
     from tests.hermes_cli.test_kanban_cli_entrypoint_parity import baseline_source
@@ -228,14 +244,13 @@ def test_integrated_unset_backend_gate(tmp_path):
     jobs: dict = {}
     for scen, path in SCENARIOS.items():
         jobs[f"pre-{scen}"] = (path, pre)
-        jobs[f"post-{scen}"] = (path, None)
     for name, rel, old, new, scen, first in MUTANTS:
         assert src[rel].count(old) == 1, f"mutant {name}: text not found exactly once in {rel}: {old!r}"
         override = {MODULE_OF[rel]: _write(tmp_path / "mutants" / name, rel, src[rel].replace(old, new))}
         cut_at = first if first is not None else json.loads(
             SCENARIOS[scen].read_text(encoding="utf-8-sig"))["steps"][0]["id"]
         jobs[f"mutant-{name}"] = (_cut(tmp_path, name, SCENARIOS[scen], cut_at), override)
-    traces = _run_arms(tmp_path, jobs)
+    traces = _run_arms_with_post(tmp_path, jobs)
 
     before = {s: traces[f"pre-{s}"] for s in SCENARIOS}
     after = {s: traces[f"post-{s}"] for s in SCENARIOS}
@@ -354,6 +369,7 @@ def _frozen_overrides(root: Path) -> dict:
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.slow_test(240, reason="parallel arm subprocesses, up to ~10 s CPU each; the gate took ~20 s on an idle pool host and 58.8 s on a loaded ci-box, main 48aa5ea4 ran past the 60 s default (run 49306016462); 4x the loaded run (t_202f193d)")
 def test_frozen_pre_slice_runtime_differential(tmp_path):
     if not _have_commits():
         pytest.skip("slice-1 commits are not in this checkout's history (shallow clone); "
@@ -364,11 +380,8 @@ def test_frozen_pre_slice_runtime_differential(tmp_path):
         assert touched <= SLICE_OWNED_TESTS, f"{c[:12]} edited a pre-existing test: {touched - SLICE_OWNED_TESTS}"
 
     frozen = _frozen_overrides(tmp_path / "frozen")
-    jobs = {}
-    for scen, path in SCENARIOS.items():
-        jobs[f"frozen-{scen}"] = (path, frozen)
-        jobs[f"post-{scen}"] = (path, None)
-    traces = _run_arms(tmp_path, jobs)
+    jobs = {f"frozen-{scen}": (path, frozen) for scen, path in SCENARIOS.items()}
+    traces = _run_arms_with_post(tmp_path, jobs)
     _assert_parity({s: traces[f"frozen-{s}"] for s in SCENARIOS},
                    {s: traces[f"post-{s}"] for s in SCENARIOS}, "frozen", frozen)
     assert set(frozen) == set(MODULE_OF.values()), sorted(frozen)
