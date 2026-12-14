@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import AbstractSet, Any, Callable, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse
 
 import hermes_yaml as yaml
@@ -2138,6 +2138,60 @@ def _codex_variant_base(model: Optional[str]) -> Optional[str]:
     return base if base is not None and is_codex_900k_base(base) else None
 
 
+#: The registry row's Codex lane key (``lane_context.codex-oauth``, hermes-home ``model-registry.py``). It is the
+#: window the Codex backend enforces, so every route that reaches that backend reads it: openai-codex, a
+#: ``codex_subscription_backend`` proxy (cpa) and a custom ``codex_responses`` route.
+CODEX_LANE_CONTEXT_KEY = "codex-oauth"
+
+
+class _RowCodexLane(NamedTuple):
+    advertised: Optional[int]
+    verified: Optional[int]
+
+
+def _row_codex_lane(model: Optional[str]) -> Optional[_RowCodexLane]:
+    """``lane_context.codex-oauth`` of a NON-built-in id's registry row, else None.
+
+    A built-in id never reads a row (:func:`agent.model_identity.model_identity`). The entry is read whole: a
+    value that is not a positive integer (or a non-object entry) makes the row carry no Codex window, so every
+    answer for the id is main's. A slot name resolves first. A ``-900k`` spelling never reads a row: the row
+    gives the canonical id (and its slots) a window, it does not create a ``-900k`` alias.
+    """
+    slug = _bare_codex_slug(model)
+    if not slug or slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX):
+        return None
+    try:
+        from agent.model_identity import model_identity
+
+        row = model_identity(model).row
+        lanes = row.get("lane_context") if row else None
+        entry = lanes.get(CODEX_LANE_CONTEXT_KEY) if isinstance(lanes, Mapping) else None
+        if not isinstance(entry, Mapping) or not entry:
+            return None
+        values = {}
+        for key in ("advertised", "verified"):
+            value = entry.get(key)
+            if value is None and key not in entry:
+                values[key] = None
+            elif isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                values[key] = value
+            else:
+                return None  # malformed: the whole entry is ignored
+        if values["advertised"] is None and values["verified"] is None:
+            return None
+        return _RowCodexLane(**values)
+    except Exception:
+        logger.debug("registry lane_context read failed for %r", model, exc_info=True)
+        return None
+
+
+def _row_codex_large_window(model: Optional[str]) -> Optional[int]:
+    """The row's verified Codex window for a NON-built-in canonical id or slot when it is above the advertised one,
+    else None. Used for the bare id under the ``large`` policy only; it makes no ``-900k`` alias."""
+    lane = _row_codex_lane(model)
+    return lane.verified if lane and lane.verified and lane.verified > (lane.advertised or 0) else None
+
+
 def is_codex_context_variant(model: Optional[str]) -> bool:
     """Suffix AND eligible base — ``gpt-5.5-900k`` is an invalid alias, not a variant."""
     return _codex_variant_base(model) is not None
@@ -2235,7 +2289,7 @@ def codex_uses_large_window(model: Optional[str]) -> bool:
         return True
     return (
         codex_context_policy() == CODEX_CONTEXT_POLICY_LARGE
-        and is_codex_900k_base(model)
+        and (is_codex_900k_base(model) or _row_codex_large_window(model) is not None)
     )
 
 
@@ -2253,6 +2307,8 @@ def _verified_codex_ctx_for_slug(model_bare: str) -> Optional[int]:
         slug = _bare_codex_slug(model_bare)
         if codex_context_policy() == CODEX_CONTEXT_POLICY_LARGE and is_codex_900k_base(slug):
             base = slug
+        elif codex_context_policy() == CODEX_CONTEXT_POLICY_LARGE:
+            return _row_codex_large_window(slug)  # a NON-built-in id's registry row; no -900k alias
         else:
             return None
     exact = _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT.get(base)
@@ -2394,9 +2450,14 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         ``model.codex_context_policy`` (bare + ``-900k`` under ``large``; ``-900k`` only under
         ``advertised``), never above the catalog's own ``max_context_window`` when it publishes one (#105443)."""
         bumped = _verified_codex_ctx_for_slug(model_bare)
-        stale = _CODEX_OAUTH_STALE_ADVERTISED_EXACT.get(lookup_bare.lower(), _CODEX_OAUTH_STALE_ADVERTISED_CTX)
-        if bumped is not None and ctx in (_CODEX_OAUTH_STALE_ADVERTISED_CTX, stale):
+        stale = (_CODEX_OAUTH_STALE_ADVERTISED_CTX,
+                 _CODEX_OAUTH_STALE_ADVERTISED_EXACT.get(lookup_bare.lower(), _CODEX_OAUTH_STALE_ADVERTISED_CTX))
+        if row_lane is not None and row_lane.advertised:
+            stale = (row_lane.advertised,)  # the row's advertised value is the only one it may raise
+        if bumped is not None and ctx in stale:
             bumped = min(bumped, catalog_max) if catalog_max else bumped
+            if row_lane is not None:  # a registry row never lowers the advertised window
+                bumped = max(bumped, ctx)
             logger.debug("Codex OAuth context for %s: advertised %d raised to live-verified %d", model_bare, ctx, bumped)
             return bumped, source
         return ctx, source
@@ -2406,6 +2467,9 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
     # main-agent path normalizes it away before reaching here, but display/auxiliary callers pass it through
     # (#92797 review).
     lookup_bare = _bare_codex_slug(strip_codex_context_variant_suffix(model_bare))
+    # A NON-built-in id's registry row (lane_context.codex-oauth) is its Codex window: the built-in substring
+    # table is not consulted for it. Built-in ids never read a row.
+    row_lane = _row_codex_lane(strip_codex_context_variant_suffix(model_bare))
     if access_token:
         live, fresh_probe = _fetch_codex_oauth_context_lengths_with_source(access_token, base_url=base_url)
         live_max = _codex_oauth_max_context_cache.get(_codex_oauth_token_fingerprint(access_token, base_url), {})
@@ -2413,6 +2477,12 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         slug = lookup_bare if lookup_bare in live else next((s for s in live if s.lower() == lookup_bare.lower()), None)
         if slug is not None:
             return _apply_verified_bump(live[slug], "live" if fresh_probe else "memory", live_max.get(slug))
+    if row_lane is not None:
+        if row_lane.advertised:
+            return _apply_verified_bump(row_lane.advertised, "fallback")
+        verified = _verified_codex_ctx_for_slug(model_bare)  # a row with only `verified`: large policy
+        if verified:
+            return verified, "fallback"
     hit = _longest_key_match(_CODEX_OAUTH_CONTEXT_FALLBACK, lookup_bare.lower())
     return _apply_verified_bump(hit[1], "fallback") if hit else (None, "")
 
