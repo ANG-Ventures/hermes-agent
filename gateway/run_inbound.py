@@ -2062,8 +2062,9 @@ class GatewayInboundMixin:
         if session_id and owner_key:
             # A /new may already have moved the route: the old session's store stays resolvable.
             self.session_store.hint_session_owner(session_id, owner_key)
-        # Only a keyed note can be replayed by redelivery; an unkeyed one stays visible history.
-        if getattr(event, "message_id", None) and not self._voice_cancel_was_invalidation(owner_key):
+        # Only Discord's keyed backfill can fetch this note again. Other notes stay visible in history.
+        if (event.source.platform == Platform.DISCORD and getattr(event, "message_id", None)
+                and not self._voice_cancel_was_invalidation(owner_key)):
             event._gateway_voice_note_unanswered = True
             logger.info("stt after cancel: chat=%s no stop/reset invalidated the turn; note stays recoverable",
                         _STT_LOG_CHAT.get())

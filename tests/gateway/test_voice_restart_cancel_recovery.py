@@ -67,13 +67,14 @@ def _slow_stt(started):
     return stt
 
 
-async def _turn_cancelled_mid_stt(runner, *, invalidation_reason=None, message_id=_MID):
+async def _turn_cancelled_mid_stt(runner, *, invalidation_reason=None, event=None):
     """Start a turn (as run_turn does: claim its generation), cancel it once STT is in flight."""
     runner._begin_turn_run_generation(runner.key)
+    event = event or _voice()
     started = asyncio.Event()
     with patch(_STT, side_effect=_slow_stt(started)):
         task = asyncio.ensure_future(runner._prepare_inbound_message_text(
-            event=_voice(message_id), source=_source(), history=[], session_key=runner.key, session_id=runner.sid,
+            event=event, source=event.source, history=[], session_key=runner.key, session_id=runner.sid,
         ))
         await asyncio.wait_for(started.wait(), 5)
         if invalidation_reason:  # /stop and /new (/reset) invalidate before cancelling
@@ -263,9 +264,11 @@ async def test_unknown_session_state_keeps_the_row_final(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_unkeyed_note_cut_by_a_drain_stays_visible_history(tmp_path):
-    """No platform message id: redelivery could never replay it, so it is not hidden."""
+@pytest.mark.parametrize("platform,message_id", [(Platform.DISCORD, None), (Platform.SLACK, _MID)])
+async def test_note_without_backfill_stays_visible_history(tmp_path, platform, message_id):
     runner = _runner(tmp_path)
-    await _turn_cancelled_mid_stt(runner, message_id=None)
+    event = _voice(message_id)
+    event.source.platform = platform
+    await _turn_cancelled_mid_stt(runner, event=event)
     assert _flags(runner) == [{POST_STOP_VOICE_NOTE_KEY: True}]
     assert _notes_in(_model_view(runner)) == 1
