@@ -327,9 +327,9 @@ def test_timeout_cancel_during_the_attachment_store_is_not_overwritten(env, lint
     assert len(env["adapter"].handled) == 1
 
 
-def test_cancel_wins_and_attachment_store_fails_keeps_the_read_on_disk(env, lint):
-    """Prism ceb1520d3ae8: the attachment store raises and the timeout cancel lands during it. The inline read loses
-    the close to the cancel; it is written beside the state file, the claim stays cancelled and no turn is added."""
+def test_cancel_wins_and_attachment_store_fails_logs_the_loss(env, lint, caplog):
+    """Prism ceb1520d3ae8, by design (operator ruling): the attachment store raises and the timeout cancel lands
+    during it. The read is accepted as lost: one warning, no file, the claim stays cancelled, no turn is added."""
     tid = _card(env)
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
@@ -344,7 +344,8 @@ def test_cancel_wins_and_attachment_store_fails_keeps_the_read_on_disk(env, lint
     state = ah.BoomerangWakeState()
     assert state.get_claim(entry["key"])["state"] == ah.STATE_CANCELLED
     assert env["adapter"].handled == []
-    kept = state.path.parent / f"boomerang-read-{entry['delegation_id']}.md"
-    assert kept.is_file() and "Second read." in kept.read_text(encoding="utf-8")
+    assert not list(state.path.parent.glob("boomerang-read-*"))
+    lost = [r.getMessage() for r in caplog.records if "read lost" in r.getMessage()]
+    assert len(lost) == 1 and tid in lost[0] and entry["delegation_id"] in lost[0]
     asyncio.run(ah._lost(env["runner"], dict(state.get_claim(entry["key"])), "timeout", state))
     assert len(env["adapter"].handled) == 1
