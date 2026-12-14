@@ -577,10 +577,16 @@ def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
     provider_label_str = _m.provider_label(req.provider) or (req.provider or "the active provider")
     endpoint_str = (req.base_url or "").strip() or "the configured endpoint"
     if models is None:
-        if failure in ("timeout", "connection"):
-            # Name every URL tried: the first (``<base>/models``) is often the 404
-            # half; a relay at ``.../anthropic`` serves ``.../anthropic/v1/models``.
-            urls = [u for u in (probe.get("tried_urls") or [probe.get("probed_url")]) if u]
+        # Name every URL tried: the first (``<base>/models``) is often the 404
+        # half; a relay at ``.../anthropic`` serves ``.../anthropic/v1/models``.
+        urls = [u for u in (probe.get("tried_urls") or [probe.get("probed_url")]) if u]
+        if failure == "busy":
+            # Inconclusive, not "has no listing" (Prism 7e1e697c759b): a gateway can 429/503 before routing.
+            reason = (
+                f"The probe of {' and '.join(urls)} got a rate-limit or server error (HTTP 429/5xx, "
+                f"retried once), so the listing could not be read just now; the endpoint may be busy."
+            )
+        elif failure in ("timeout", "connection"):
             reason = (
                 f"The probe of {' and '.join(urls)} failed with a "
                 f"{'timeout' if failure == 'timeout' else 'connection error'} "
