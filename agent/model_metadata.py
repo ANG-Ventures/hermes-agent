@@ -3376,13 +3376,14 @@ def compose_request_breakdown(
     # exceed the whole prompt (defensive against a stale/mismatched stash).
     skills_chars = min(skills_chars, sys_chars)
     # Count the skills listed in the index. Each skill is rendered as a
-    # bullet line "    - {name}[: {desc}]" (4-space indent) by
-    # build_skills_system_prompt; category headers use a 2-space indent, so
-    # the 4-space "    - " prefix uniquely identifies a skill entry.
+    # bullet line "    - {name}[: {desc}]" under its category header, or
+    # "  - {name}[: {desc}]" when the header only repeated the name and was
+    # dropped. Category headers are "  {category}:" with no "- ", so either
+    # bullet prefix identifies a skill entry.
     skills_count = 0
     if skills_prompt:
         for _line in skills_prompt.splitlines():
-            if _line.startswith("    - "):
+            if _line.startswith(("    - ", "  - ")):
                 skills_count += 1
     tool_schema_chars = len(str(tools)) if tools else 0
     history_chars = 0
