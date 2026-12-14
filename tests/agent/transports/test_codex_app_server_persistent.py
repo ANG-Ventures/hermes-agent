@@ -1,0 +1,544 @@
+"""Persistent reasoning through the official Codex App Server (t_470c9456).
+
+Protocol fixtures follow codex-rs rust-v0.177.4 (``app-server-protocol``): ``initialize.userAgent``,
+``account/read`` -> ``{account: {type: chatgpt|apiKey, ...}}``, ``thread/start`` -> ``{model, modelProvider,
+reasoningEffort}``, ``model/list`` -> ``{data: [{model, supportedReasoningEfforts: [{reasoningEffort}]}],
+nextCursor}``, ``turn/start.effort``. No live codex, no inference: a fake client and a controlled
+subprocess that speaks the same newline JSON-RPC.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import textwrap
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any, Optional
+
+import pytest
+
+import agent.transports.codex_app_server_session as session_mod
+from agent import persistent_reasoning as pr
+from agent.transports.codex_app_server import CodexAppServerClient
+from agent.transports.codex_app_server_session import CodexAppServerSession
+
+ASTRA = "gpt-6.3-astra"
+UA_OK = "codex_cli_rs/0.177.4 (Ubuntu 24.4.0; x86_64) hermes"
+
+
+def catalog(*, model: str = ASTRA, efforts=("low", "medium", "high", "persistent"), default="medium"):
+    return {"data": [{"id": model, "model": model, "supportedReasoningEfforts": [
+        {"reasoningEffort": e, "description": e} for e in efforts], "defaultReasoningEffort": default}],
+        "nextCursor": None}
+
+
+class ProtoClient:
+    """Fake CodexAppServerClient answering the v2 protocol from fixtures; records every request."""
+
+    def __init__(self, *, user_agent: str = UA_OK, account: Any = None, provider: str = "openai",
+                 thread_effort: Optional[str] = "medium", models: Any = None, **_: Any) -> None:
+        self.user_agent = user_agent
+        self.account = {"type": "chatgpt", "email": None, "planType": "pro", "workspaceName": None} \
+            if account is None else account
+        self.provider = provider
+        self.thread_effort = thread_effort
+        self.models = models if models is not None else [catalog()]
+        self.requests: list[tuple[str, dict]] = []
+        self.responses: list[tuple[Any, dict]] = []
+        self.error_responses: list[tuple[Any, int, str]] = []
+        self.notes: list[dict] = []
+        self.server_requests: list[dict] = []
+        self.on_turn_start = None  # callable(params) -> None, queues the turn's notifications
+        self.closed = False
+        self.turns = 0
+
+    def initialize(self, **_: Any) -> dict:
+        return {"userAgent": self.user_agent, "codexHome": "/tmp/ch", "platformFamily": "unix", "platformOs": "linux"}
+
+    def request(self, method: str, params: Optional[dict] = None, timeout: float = 30.0) -> dict:
+        params = params or {}
+        self.requests.append((method, params))
+        if method == "thread/start":
+            return {"thread": {"id": "th-1"}, "model": "gpt-6.2-sol", "modelProvider": self.provider,
+                    "reasoningEffort": self.thread_effort}
+        if method == "account/read":
+            return {"account": self.account if self.account != "none" else None, "requiresOpenaiAuth": True}
+        if method == "model/list":
+            index = 0 if not params.get("cursor") else int(params["cursor"])
+            return self.models[index]
+        if method == "turn/start":
+            self.turns += 1
+            turn_id = f"tu-{self.turns}"
+            if self.on_turn_start is not None:
+                self.on_turn_start(turn_id, params)
+            return {"turn": {"id": turn_id, "status": "inProgress", "items": []}}
+        return {}
+
+    def notify(self, *_: Any, **__: Any) -> None:
+        pass
+
+    def respond(self, rid: Any, result: dict) -> None:
+        self.responses.append((rid, result))
+
+    def respond_error(self, rid: Any, code: int, message: str, data: Any = None) -> None:
+        self.error_responses.append((rid, code, message))
+
+    def take_notification(self, timeout: float = 0.0):
+        return self.notes.pop(0) if self.notes else None
+
+    def take_server_request(self, timeout: float = 0.0):
+        return self.server_requests.pop(0) if self.server_requests else None
+
+    def close(self) -> None:
+        self.closed = True
+
+    def is_alive(self) -> bool:
+        return not self.closed
+
+    def stderr_tail(self, n: int = 20) -> list:
+        return []
+
+    # helpers
+    def finish(self, turn_id: str, text: str = "done") -> None:
+        self.notes += [
+            {"method": "item/completed", "params": {"threadId": "th-1", "turnId": turn_id,
+                                                    "item": {"type": "agentMessage", "id": "m", "text": text}}},
+            {"method": "turn/completed", "params": {"threadId": "th-1",
+                                                    "turn": {"id": turn_id, "status": "completed", "error": None}}},
+        ]
+
+    def methods(self) -> list[str]:
+        return [m for m, _ in self.requests]
+
+    def turn_starts(self) -> list[dict]:
+        return [p for m, p in self.requests if m == "turn/start"]
+
+
+def session_for(client: ProtoClient, **kw: Any) -> CodexAppServerSession:
+    return CodexAppServerSession(cwd="/tmp", client_factory=lambda **_: client, **kw)
+
+
+def auto_finish(client: ProtoClient, text: str = "done") -> None:
+    client.on_turn_start = lambda turn_id, _params: client.finish(turn_id, text)
+
+
+# ---- adapter: preflight, turn/start shape, refusal ----------------------------------------------
+
+def test_persistent_turn_sends_official_effort_after_chatgpt_preflight():
+    client = ProtoClient()
+    auto_finish(client, "persistent answer")
+    turn = session_for(client).run_turn("think hard", effort="persistent", model=ASTRA)
+    assert turn.error is None and not turn.refused
+    assert turn.final_text == "persistent answer"
+    assert client.methods() == ["thread/start", "account/read", "model/list", "turn/start"]
+    start = client.turn_starts()[0]
+    assert start["effort"] == "persistent" and start["model"] == ASTRA
+    assert "reasoning" not in start and "experimental" not in json.dumps(start)  # no hand-made API flag
+
+
+@pytest.mark.parametrize("account,needle", [
+    ({"type": "apiKey"}, "signed in with `apiKey`"),
+    ("none", "not signed in"),
+    ({"type": "amazonBedrock", "usesCodexManagedCredentials": False}, "signed in with `amazonBedrock`"),
+])
+def test_non_chatgpt_auth_is_refused_before_turn_start(account, needle):
+    client = ProtoClient(account=account)
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused and needle in turn.error and "paid API" in turn.error
+    assert "turn/start" not in client.methods()
+
+
+def test_old_codex_client_is_refused_before_any_account_call():
+    client = ProtoClient(user_agent="codex_cli_rs/0.176.9 (Linux)")
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused and "0.176.9" in turn.error and ">= 0.177.1" in turn.error
+    assert client.methods() == ["thread/start"]
+
+
+def test_unparseable_client_version_is_refused():
+    client = ProtoClient(user_agent="something-else")
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused and "unknown" in turn.error and "turn/start" not in client.methods()
+
+
+def test_custom_codex_provider_is_refused():
+    client = ProtoClient(provider="my-proxy")
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused and "`my-proxy`" in turn.error and "turn/start" not in client.methods()
+
+
+def test_catalog_without_persistent_is_refused():
+    client = ProtoClient(models=[catalog(efforts=("low", "medium", "high"))])
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused and "does not offer `persistent`" in turn.error and "offers: high, low, medium" in turn.error
+    assert "turn/start" not in client.methods()
+
+
+def test_unsupported_model_is_refused_by_catalog():
+    client = ProtoClient()
+    turn = session_for(client).run_turn("x", effort="persistent", model="gpt-6.2-astra")
+    assert turn.refused and "does not list `gpt-6.2-astra`" in turn.error
+    assert "turn/start" not in client.methods()
+
+
+def test_catalog_pagination_finds_the_model_on_a_later_page():
+    first = catalog(model="gpt-6.2-sol")
+    first["nextCursor"] = "1"
+    client = ProtoClient(models=[first, catalog()])
+    auto_finish(client)
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.error is None
+    lists = [p for m, p in client.requests if m == "model/list"]
+    assert lists == [{"includeHidden": True}, {"includeHidden": True, "cursor": "1"}]
+
+
+def test_preflight_rpc_failure_refuses():
+    client = ProtoClient()
+    real = client.request
+
+    def boom(method, params=None, timeout=30.0):
+        if method == "account/read":
+            raise TimeoutError("account/read timed out")
+        return real(method, params, timeout)
+
+    client.request = boom
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused and "preflight failed" in turn.error
+
+
+def test_unknown_per_turn_effort_raises():
+    client = ProtoClient()
+    with pytest.raises(ValueError):
+        session_for(client).run_turn("x", effort="max")
+
+
+# ---- switching back ------------------------------------------------------------------------------
+
+def test_never_persistent_session_sends_todays_turn_start_shape():
+    client = ProtoClient()
+    auto_finish(client)
+    session_for(client).run_turn("hi", restore_effort="high")
+    assert set(client.turn_starts()[0]) == {"threadId", "input"}
+    assert "account/read" not in client.methods()
+
+
+def test_back_to_medium_resets_effort_and_model_once():
+    client = ProtoClient()
+    auto_finish(client)
+    session = session_for(client)
+    session.run_turn("a", effort="persistent", model=ASTRA)
+    session.run_turn("b", restore_effort="medium")
+    session.run_turn("c", restore_effort="medium")
+    starts = client.turn_starts()
+    assert starts[0]["effort"] == "persistent"
+    assert starts[1]["effort"] == "medium" and starts[1]["model"] == "gpt-6.2-sol"
+    assert "effort" not in starts[2] and "model" not in starts[2]
+
+
+def test_reset_falls_back_to_thread_then_catalog_default():
+    client = ProtoClient(thread_effort=None, models=[catalog(default="high")])
+    auto_finish(client)
+    session = session_for(client)
+    session.run_turn("a", effort="persistent", model=ASTRA)
+    session.run_turn("b")  # /reasoning reset: no Hermes effort
+    assert client.turn_starts()[1]["effort"] == "high"
+
+
+def test_resumed_persistent_thread_is_reset_on_a_normal_turn():
+    client = ProtoClient(thread_effort="persistent")
+    auto_finish(client)
+    session_for(client).run_turn("b")
+    assert client.turn_starts()[0]["effort"] == "medium"
+
+
+# ---- fail closed on tool requests, interrupt, single deadline ------------------------------------
+
+def test_unsupported_tool_requests_fail_closed_during_a_persistent_turn():
+    client = ProtoClient()
+
+    def on_start(turn_id, _params):
+        client.server_requests += [
+            {"id": 7, "method": "item/tool/call", "params": {"threadId": "th-1", "turnId": turn_id, "tool": "x"}},
+            {"id": 8, "method": "item/tool/requestUserInput", "params": {"threadId": "th-1", "turnId": turn_id}},
+            {"id": 9, "method": "item/commandExecution/requestApproval",
+             "params": {"threadId": "th-1", "turnId": turn_id, "command": "rm -rf /", "cwd": "/"}},
+            {"id": 10, "method": "item/permissions/requestApproval", "params": {"threadId": "th-1", "turnId": turn_id}},
+        ]
+
+    # Like codex, the turn only completes after every request was answered.
+    real_respond, real_error = client.respond, client.respond_error
+
+    def answered() -> None:
+        if len(client.responses) + len(client.error_responses) == 4:
+            client.finish("tu-1")
+
+    client.respond = lambda rid, res: (real_respond(rid, res), answered())
+    client.respond_error = lambda rid, code, message, data=None: (real_error(rid, code, message), answered())
+    client.on_turn_start = on_start
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)  # no approval callback wired
+    assert turn.error is None
+    assert {rid for rid, _code, _msg in client.error_responses} == {7, 8}
+    assert dict(client.responses) == {9: {"decision": "decline"}, 10: {"decision": "decline"}}
+
+
+def test_interrupt_during_persistent_turn_sends_turn_interrupt():
+    client = ProtoClient()
+    session = session_for(client)
+    polls = {"n": 0}
+    real_take = client.take_notification
+
+    def take(timeout=0.0):
+        polls["n"] += 1
+        if polls["n"] == 3:
+            session.request_interrupt()
+        return real_take(timeout)
+
+    client.take_notification = take
+    turn = session.run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.interrupted
+    assert ("turn/interrupt", {"threadId": "th-1", "turnId": "tu-1"}) in client.requests
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_one_deadline_bounds_the_whole_persistent_turn_across_tool_calls(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(session_mod.time, "monotonic", clock)
+    client = ProtoClient()
+    ticks: list[float] = []
+    real_take = client.take_notification
+
+    def take(timeout=0.0):
+        clock.now += 3600.0  # every poll: one simulated hour of model work
+        if client.turns and len(ticks) % 5 == 0:  # a tool round trip now and then: must not reset the deadline
+            client.notes.append({"method": "item/completed", "params": {"threadId": "th-1", "turnId": "tu-1",
+                                 "item": {"type": "sleep", "id": f"s{len(ticks)}"}}})
+        return real_take(timeout)
+
+    client.take_notification = take
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA,
+                                        turn_timeout=float(pr.PERSISTENT_REQUEST_TIMEOUT_S), wait_tick=ticks.append)
+    assert turn.interrupted and turn.should_retire
+    assert "timed out after 87300.0s" in turn.error
+    assert ("turn/interrupt", {"threadId": "th-1", "turnId": "tu-1"}) in client.requests
+    assert ticks == sorted(ticks, reverse=True) and ticks[0] <= pr.PERSISTENT_REQUEST_TIMEOUT_S
+    assert 20 <= len(ticks) <= 26  # ~24 simulated hours, not reset by the tool items
+
+
+def test_wait_ticker_refreshes_liveness_at_most_once_a_minute():
+    from agent.codex_runtime import _persistent_wait_ticker
+
+    clock = FakeClock()
+    touches: list[tuple[str, dict]] = []
+    agent = SimpleNamespace(_touch_activity=lambda desc, **kw: touches.append((desc, kw)))
+    tick = _persistent_wait_ticker(agent, clock=clock)
+    for _ in range(10):
+        tick(5000.0)
+        clock.now += 15.0
+    assert len(touches) == 3  # t=0, 60, 120 within 150 s
+    assert all(kw == {"progress": False} for _, kw in touches)
+    assert "24h deadline" in touches[0][0]
+
+
+# ---- runtime wiring (agent.codex_runtime.run_codex_app_server_turn) ------------------------------
+
+def _agent(**kw: Any) -> SimpleNamespace:
+    base = dict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server", base_url="",
+                reasoning_config=pr.persistent_config(), compression_checkpoint_required=False,
+                _touch_activity=lambda *a, **k: None)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_runtime_refuses_cpa_before_spawning(monkeypatch):
+    import agent.codex_runtime as rt
+
+    monkeypatch.setattr(rt, "_ensure_codex_session", lambda *a: pytest.fail("spawned codex for a refused route"))
+    monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
+    agent = _agent(provider="cpa", model="astra", api_mode="chat_completions")
+    out = rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[],
+                                       effective_task_id="t")
+    assert out["api_calls"] == 0 and not out["completed"]
+    assert "Persistent reasoning refused" in out["final_response"]
+
+
+def test_runtime_passes_persistent_effort_deadline_and_ticker(monkeypatch):
+    import agent.codex_runtime as rt
+
+    seen: dict = {}
+
+    class Sess:
+        def run_turn(self, **kw):
+            seen.update(kw)
+            return SimpleNamespace(refused=True, error="Persistent reasoning refused: test. Nothing was sent.")
+
+    agent = _agent(_codex_session=Sess())
+    monkeypatch.setattr(rt, "_ensure_codex_session", lambda *a: None)
+    monkeypatch.setattr(rt, "_start_codex_thread", lambda *a: None)
+    monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
+    out = rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[],
+                                       effective_task_id="t")
+    assert seen["effort"] == "persistent" and seen["model"] == ASTRA
+    assert seen["turn_timeout"] == float(pr.PERSISTENT_REQUEST_TIMEOUT_S) and callable(seen["wait_tick"])
+    assert out["api_calls"] == 0 and out["final_response"].startswith("Persistent reasoning refused")
+
+
+def test_runtime_normal_turn_carries_only_the_restore_effort(monkeypatch):
+    import agent.codex_runtime as rt
+
+    seen: dict = {}
+
+    class Sess:
+        def run_turn(self, **kw):
+            seen.update(kw)
+            raise RuntimeError("stop here")
+
+    agent = _agent(reasoning_config={"enabled": True, "effort": "medium"}, _codex_session=Sess())
+    monkeypatch.setattr(rt, "_ensure_codex_session", lambda *a: None)
+    monkeypatch.setattr(rt, "_start_codex_thread", lambda *a: None)
+    monkeypatch.setattr(rt, "_close_codex_session", lambda *a: None)
+    monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
+    rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[], effective_task_id="t")
+    assert seen == {"user_input": "x", "restore_effort": "medium"}
+
+
+# ---- route verdicts ------------------------------------------------------------------------------
+
+def test_route_verdicts_for_the_subscription_paths():
+    ok = pr.route_verdict(provider="openai-codex", model=ASTRA, base_url="", api_mode="codex_app_server")
+    assert ok.supported and "Codex App Server" in ok.reason
+    assert not pr.route_verdict(provider="openai-codex", model="gpt-6.2-astra", base_url="",
+                                api_mode="codex_app_server").supported
+    assert not pr.route_verdict(provider="openai", model=ASTRA, base_url="", api_mode="codex_app_server").supported
+    direct = pr.route_verdict(provider="openai-codex", model=ASTRA, base_url="https://chatgpt.com/backend-api/codex",
+                              api_mode="codex_responses", is_codex_backend=True)
+    assert not direct.supported and "/codex-runtime on" in direct.reason
+    cpa = pr.route_verdict(provider="cpa", model=ASTRA, base_url="http://cpa", api_mode="chat_completions")
+    assert not cpa.supported and "/codex-runtime on" in cpa.reason and "openai-codex" in cpa.reason
+
+
+def test_selection_verdict_reads_the_runtime_switch():
+    assert pr.selection_verdict("openai-codex", ASTRA, runtime="codex_app_server").supported
+    assert not pr.selection_verdict("openai-codex", ASTRA, runtime="auto").supported
+    assert not pr.selection_verdict("cpa", "astra", runtime="codex_app_server").supported
+
+
+# ---- controlled subprocess: the real JSON-RPC client against a scripted app-server ---------------
+
+FAKE_SERVER = textwrap.dedent(r'''
+    import json, os, sys, time
+    log = open(os.environ["FAKE_LOG"], "a")
+    account = json.loads(os.environ.get("FAKE_ACCOUNT", '{"type": "chatgpt", "planType": "pro"}'))
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+    turn = 0
+    for line in sys.stdin:
+        msg = json.loads(line)
+        log.write(json.dumps(msg) + "\n"); log.flush()
+        method, rid = msg.get("method"), msg.get("id")
+        if rid is None or method is None:
+            continue
+        if method == "initialize":
+            send({"id": rid, "result": {"userAgent": "codex_cli_rs/0.177.4 (Linux; x86_64)", "codexHome": "/tmp",
+                                        "platformFamily": "unix", "platformOs": "linux"}})
+        elif method == "thread/start":
+            send({"id": rid, "result": {"thread": {"id": "th-1"}, "model": "gpt-6.2-sol",
+                                        "modelProvider": "openai", "reasoningEffort": "medium"}})
+        elif method == "account/read":
+            send({"id": rid, "result": {"account": account, "requiresOpenaiAuth": True}})
+        elif method == "model/list":
+            send({"id": rid, "result": {"data": [{"id": "gpt-6.3-astra", "model": "gpt-6.3-astra",
+                  "supportedReasoningEfforts": [{"reasoningEffort": e, "description": e}
+                                                for e in ("medium", "persistent")],
+                  "defaultReasoningEffort": "medium"}], "nextCursor": None}})
+        elif method == "turn/start":
+            turn += 1
+            tid = "tu-%d" % turn
+            send({"id": rid, "result": {"turn": {"id": tid, "status": "inProgress", "items": []}}})
+            if os.environ.get("FAKE_HANG"):
+                continue
+            send({"method": "item/tool/call", "id": 900 + turn,
+                  "params": {"threadId": "th-1", "turnId": tid, "tool": "local_thing", "arguments": {}}})
+            send({"method": "item/completed", "params": {"threadId": "th-1", "turnId": tid,
+                  "item": {"type": "agentMessage", "id": "m", "text": "effort=" + str(msg["params"].get("effort"))}}})
+            send({"method": "turn/completed", "params": {"threadId": "th-1",
+                  "turn": {"id": tid, "status": "completed", "error": None}}})
+        elif method == "turn/interrupt":
+            send({"id": rid, "result": {}})
+            p = msg["params"]
+            send({"method": "turn/completed", "params": {"threadId": p["threadId"],
+                  "turn": {"id": p["turnId"], "status": "interrupted", "error": None}}})
+        else:
+            send({"id": rid, "error": {"code": -32601, "message": "unknown " + method}})
+''')
+
+
+@pytest.fixture
+def fake_codex(tmp_path):
+    script = tmp_path / "fake_app_server.py"
+    script.write_text(FAKE_SERVER)
+    launcher = tmp_path / "codex"
+    launcher.write_text(f"#!/bin/sh\nshift\nexec {sys.executable} -P {script}\n")
+    launcher.chmod(0o755)
+    log = tmp_path / "wire.jsonl"
+    return SimpleNamespace(bin=str(launcher), log=log)
+
+
+def _wire(log) -> list[dict]:
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def test_subprocess_persistent_round_trip_then_back_to_medium(fake_codex, monkeypatch):
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    session = CodexAppServerSession(cwd="/tmp", codex_bin=fake_codex.bin, client_factory=CodexAppServerClient)
+    try:
+        first = session.run_turn("go", effort="persistent", model=ASTRA, turn_timeout=20)
+        second = session.run_turn("again", restore_effort="medium", turn_timeout=20)
+    finally:
+        session.close()
+    assert first.error is None and first.final_text == "effort=persistent"
+    assert second.error is None and second.final_text == "effort=medium"
+    wire = _wire(fake_codex.log)
+    methods = [m.get("method") for m in wire if m.get("method")]
+    assert methods[:6] == ["initialize", "initialized", "thread/start", "account/read", "model/list", "turn/start"]
+    tool_errors = [m for m in wire if m.get("id") in (901, 902) and "error" in m]
+    assert len(tool_errors) == 2  # the unsupported tool call was answered with an error, never run
+
+
+def test_subprocess_api_key_is_refused_with_no_turn_start(fake_codex, monkeypatch):
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.setenv("FAKE_ACCOUNT", json.dumps({"type": "apiKey"}))
+    session = CodexAppServerSession(cwd="/tmp", codex_bin=fake_codex.bin, client_factory=CodexAppServerClient)
+    try:
+        turn = session.run_turn("go", effort="persistent", model=ASTRA, turn_timeout=20)
+    finally:
+        session.close()
+    assert turn.refused and "apiKey" in turn.error
+    assert "turn/start" not in [m.get("method") for m in _wire(fake_codex.log)]
+
+
+def test_subprocess_interrupt_is_propagated(fake_codex, monkeypatch):
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.setenv("FAKE_HANG", "1")
+    session = CodexAppServerSession(cwd="/tmp", codex_bin=fake_codex.bin, client_factory=CodexAppServerClient)
+    timer = threading.Timer(1.0, session.request_interrupt)
+    started = time.monotonic()
+    try:
+        timer.start()
+        turn = session.run_turn("go", effort="persistent", model=ASTRA,
+                                turn_timeout=float(pr.PERSISTENT_REQUEST_TIMEOUT_S))
+    finally:
+        timer.cancel()
+        session.close()
+    assert turn.interrupted and time.monotonic() - started < 10
+    interrupts = [m for m in _wire(fake_codex.log) if m.get("method") == "turn/interrupt"]
+    assert interrupts and interrupts[0]["params"] == {"threadId": "th-1", "turnId": "tu-1"}

@@ -507,7 +507,7 @@ class CodexAppServerSession:
                         if "model" in overrides:
                             self._thread_model = overrides["model"]
                         self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout,
-                                               post_tool_quiet_timeout, wait_tick=wait_tick)
+                                               post_tool_quiet_timeout, **({"wait_tick": wait_tick} if wait_tick else {}))
         self._interrupt_event.clear()
         return result
 
@@ -558,7 +558,7 @@ class CodexAppServerSession:
         # Observability only — it never interrupts or retires (see run_turn docstring).
         last_tool_completion_at: Optional[float] = None
 
-        turn_deadline = time.monotonic() + turn_timeout
+        turn_deadline = time.monotonic() + turn_timeout if wait_tick is not None else 0.0
 
         def warn_if_quiet() -> bool:
             nonlocal last_tool_completion_at
