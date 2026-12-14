@@ -1997,7 +1997,7 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
                        entry.get("task_id"), why, entry.get("delegation_id"))
         text = _comment_text(f"{why}; the verdict's outcome is unknown, the owner reads the card")
         return {"ok": False, "action": "surface", "reason": why, "summary": text, "surface": True,
-                "degraded": why, "detail": text[:600], "evidence": []}
+                "degraded": why, "executor_error": True, "detail": text[:600], "evidence": []}
 
 
 def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[BoomerangWakeState] = None,
@@ -3432,6 +3432,7 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
     key = live["key"]
     refusals = [result["citation_refused"]]
     texts = [str(final or "")]
+    unknown = False
     live = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
                                    citation_retried=True) or live
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
@@ -3454,6 +3455,13 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         if result2.get("citation_refused"):
             refusals.append(result2["citation_refused"])
             outcome = "refused again"
+        elif result2.get("executor_error"):
+            # The executor raised while applying the retry's verdict: it may have written to the board before
+            # it raised, so the outcome is unknown. Keep both reads rather than pass a bare surface through.
+            # (A guarded verb's own degrade to surface, _yes_surface, carries the child's read and passes.)
+            unknown = True
+            refusals.append(f"retry verdict outcome unknown: {result2.get('degraded')}")
+            outcome = f"retry verdict outcome unknown: {_first_line(result2.get('degraded'), 200)}"
         elif (result2.get("ok") or result2.get("stale") or result2.get("noop") or result2.get("surface")):
             return live, final2, result2
         else:
@@ -3465,7 +3473,10 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
     else:
         outcome = f"retry {status}: {_first_line(final2, 200)}"
     body = (f"# boomerang read {live['delegation_id']} on {live['task_id']}\n\n"
-            f"The verdict was not applied: the ruling-citation lint refused its card comment ({outcome}).\n")
+            + ("The retry's verdict outcome is unknown: the executor raised while applying it, possibly after "
+               "a board write; read the card before acting. The first verdict's card comment was refused by the "
+               f"ruling-citation lint ({outcome}).\n" if unknown else
+               f"The verdict was not applied: the ruling-citation lint refused its card comment ({outcome}).\n"))
     for n, text in enumerate(texts, 1):
         why = refusals[n - 1] if n <= len(refusals) else ""
         body += f"\n## Child final message, attempt {n}\n\nrefused: {why}\n\n{text}\n"
@@ -3475,8 +3486,13 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
     except Exception as exc:   # noqa: BLE001 -- the turn then carries the read itself
         logger.warning("kanban boomerang-wake: read attachment on %s not stored: %s", live["task_id"], exc)
         where, inline = f"below (attachment not stored: {type(exc).__name__})", body
-    detail = (f"verdict {result.get('action')} NOT applied: the ruling-citation lint refused its card comment "
-              f"({outcome}; {_first_line(refusals[-1], 300)}). The child's read is {where}; the owner decides.")
+    if unknown:
+        detail = (f"verdict {result.get('action')}: the ruling-citation lint refused its card comment; the retry's "
+                  f"verdict outcome is UNKNOWN (the executor raised applying it, possibly after the board write: "
+                  f"{_first_line(refusals[-1], 300)}). Read the card. The child's read is {where}; the owner decides.")
+    else:
+        detail = (f"verdict {result.get('action')} NOT applied: the ruling-citation lint refused its card comment "
+                  f"({outcome}; {_first_line(refusals[-1], 300)}). The child's read is {where}; the owner decides.")
     head, _, wake = finding_text(live, {"detail": detail}, "child verdict refused by ruling-citation").partition(
         "\n---\n")
     turn = f"{head}\n{inline}\n---\n{wake}" if inline else f"{head}\n---\n{wake}"

@@ -154,6 +154,61 @@ def test_retry_with_a_malformed_verdict_keeps_both_reads(env, lint, bad):
     assert env["adapter"].sent == [] and _warnings(env) == []
 
 
+def test_retry_whose_apply_raises_keeps_both_reads_and_says_outcome_unknown(env, lint):
+    """Operator note (Apollo, round 2): the retry's valid verdict raises while being applied (board locked). The
+    executor's surface carries ``degraded``; it must reach the attachment path, worded as outcome unknown."""
+    import sqlite3
+
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    real_connect, real_exec, calls = kb.connect, ah._execute_verdict, []
+
+    def exec_once_locked(*a, **k):
+        calls.append(1)
+        if len(calls) != 2:
+            return real_exec(*a, **k)
+
+        def locked(*_a, **_k):
+            raise sqlite3.OperationalError("database is locked")
+        env["monkeypatch"].setattr(kb, "connect", locked)
+        try:
+            return real_exec(*a, **k)
+        finally:
+            env["monkeypatch"].setattr(kb, "connect", real_connect)
+
+    env["monkeypatch"].setattr(ah, "_execute_verdict", exec_once_locked)
+    first = "Read: the note is fine.\n" + _verdict(entry, "complete", summary=BAD)
+    second = "Read again: fine.\n" + _verdict(entry, "complete", summary=GOOD)
+    goals = _run_children(env, entry, [first, second])
+    assert len(goals) == 2 and len(calls) == 2
+    with kb.connect_closing() as conn:
+        atts = kb.list_attachments(conn, tid)
+        assert [a.filename for a in atts] == [f"boomerang-read-{entry['delegation_id']}.md"]
+        stored = open(atts[0].stored_path, encoding="utf-8").read()
+    assert "Read: the note is fine." in stored and "Read again: fine." in stored
+    assert "outcome is unknown" in stored and "database is locked" in stored
+    turns = env["adapter"].handled
+    assert len(turns) == 1 and atts[0].filename in turns[0].text
+    assert "UNKNOWN" in turns[0].text and "NOT applied" not in turns[0].text
+    assert env["adapter"].sent == [] and _warnings(env) == []
+
+
+def test_retry_that_chooses_surface_passes_through(env, lint):
+    """A surface the retried child chose itself is its read; it takes the ordinary surface path, no attachment."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    first = _verdict(entry, "complete", summary=BAD)
+    second = _verdict(entry, "surface", summary="The venue decision goes to the owner.")
+    goals = _run_children(env, entry, [first, second])
+    assert len(goals) == 2
+    with kb.connect_closing() as conn:
+        assert kb.list_attachments(conn, tid) == []
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["state"] == ah.STATE_TERMINAL and "ruling-citation" not in str(claim.get("reason") or "")
+
+
 def test_clean_comment_runs_the_child_once(env, lint):
     tid = _card(env)
     _worker_close(tid)
