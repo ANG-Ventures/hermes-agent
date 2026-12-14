@@ -81,7 +81,7 @@ STATE_FILENAME = "kanban_owner_wake.json"
 SCAN_KINDS = (
     "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
-    "mechanical_wake", "scheduled", "schedule_elapsed", "commented",
+    "mechanical_wake", "scheduled", "schedule_elapsed", "commented", "block_loop_detected",
 )
 STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
@@ -89,7 +89,8 @@ STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # (mark_carried), never on the sub's existence: under host load the contention
 # gate sends the sub's wake as a plain notify, and the block then reached no
 # session (t_156cc147: t_e248dbe7's needs_input block, 2026-10-19 08:52, 1h40m).
-SUB_WAKE_KINDS = frozenset({"blocked", "crashed", "gave_up", "timed_out"})
+# t_a80a80d1: the same loss for a repeat block routed to triage (5 of 68 in 14 d, ~20 min each).
+SUB_WAKE_KINDS = frozenset({"blocked", "crashed", "gave_up", "timed_out", "block_loop_detected"})
 # (e) red handback: the notifier's wake carries the red-PR state itself and
 # marks the event (mark_carried); only an uncarried one wakes from here.
 # (d) children-ready rides the notifier's ``completed`` wake the same way.
@@ -114,6 +115,7 @@ TRIGGER_PARKED_HANDBACK = "parked_handback"
 # on the review desk's parked cards sat ~6 h until each card's own timer fired (7 d: 588 such comments on 223 cards,
 # median 70 min to the owner's next event). One wake per card per COMMENT_DEBOUNCE_SECONDS (by comment time).
 TRIGGER_FOREIGN_COMMENT = "foreign_comment"
+TRIGGER_TRIAGE = "block_loop_triage"  # t_a80a80d1: a repeat block the kernel routed to triage
 COMMENT_DEBOUNCE_SECONDS = 600
 COMMENT_TEXT_MAX = 300
 PARKED_STATUSES = frozenset({"blocked", "scheduled"})
@@ -410,6 +412,8 @@ def describe(item: dict) -> str:
         out = "blocked on a precondition"
     elif trig == TRIGGER_STUCK:
         out = f"stuck ({item.get('kind')})"
+    elif trig == TRIGGER_TRIAGE:
+        out = f"blocked again ({item.get('block_kind') or 'untyped'}) and routed to TRIAGE: it waits on your ruling"
     elif trig == TRIGGER_LAST_BLOCKER:
         kids = ", ".join(f"{c['id']} [{c['status']}]" for c in item.get("children") or [])
         out = (f"done, and it was the last blocker of {kids}; those children are now "
@@ -1043,6 +1047,15 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
         if trig is None:
             return None
         item.update(trigger=trig, reason=_clip((payload or {}).get("reason")))
+    elif kind == "block_loop_detected":
+        from types import SimpleNamespace
+
+        from gateway import kanban_wake_defer as _defer
+
+        if _defer.human_owner(SimpleNamespace(assignee=r["assignee"]), ()):
+            return None  # the human-owner deferral owns this wake: at most one turn per event
+        p = payload or {}
+        item.update(trigger=TRIGGER_TRIAGE, block_kind=str(p.get("kind") or ""), reason=_clip(p.get("reason")))
     elif is_stuck(kind, payload):
         err = (payload or {}).get("error") or (payload or {}).get("reason") or ""
         item.update(trigger=TRIGGER_STUCK, reason=_clip(err, 400))
@@ -1410,7 +1423,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         # needs nothing from its owner any more.
         live = []
         for i in card["items"]:
-            if _fresh.is_stale(current.get("status"), str(i.get("kind") or ""), i.get("payload")):
+            stale = _fresh.is_stale_notice if i.get("kind") == "block_loop_detected" else _fresh.is_stale
+            if stale(current.get("status"), str(i.get("kind") or ""), i.get("payload")):
                 _fresh.log_dropped(card["task_id"], str(i.get("kind")), i.get("event_ts"),
                                    "owner-wake", current.get("status"), now)
             else:
