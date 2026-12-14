@@ -2607,15 +2607,11 @@ class CLICommandsMixin:
         if arg == _persistent.PERSISTENT:  # session-only mode, route-gated, never saved (t_470c9456)
             if explicit_global:
                 return _cp(_dim_line("(._.) /reasoning persistent is session only; --global is refused. Unchanged."))
-            _runtime = None
-            try:
-                from hermes_cli.codex_runtime_switch import get_current_runtime
-                from hermes_cli.config import load_config as _load_cfg
-                _runtime = get_current_runtime(_load_cfg())
-            except Exception:  # noqa: BLE001 - unreadable config: no App Server claim, the verdict fails closed
-                pass
-            verdict = _persistent.selection_verdict(*_route, base_url=getattr(self, "base_url", None),
-                                                    api_mode=getattr(self, "api_mode", None), runtime=_runtime)
+            # Resolve the route the next turn takes (a fresh CLI's api_mode is a placeholder until then).
+            if not self._ensure_runtime_credentials():
+                return _cp(_dim_line("(._.) Persistent reasoning refused: this session's route could not be "
+                                     "resolved. Unchanged."))
+            verdict = _persistent.selection_verdict(self.provider, self.model, api_mode=self.api_mode)
             if not verdict.supported:
                 return _cp(_dim_line(f"(._.) Persistent reasoning refused: {verdict.reason}. Unchanged."))
             self.reasoning_config = _persistent.persistent_config()

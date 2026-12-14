@@ -2105,14 +2105,6 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
         elif stale_timeout != float("inf"):
             stall_margin = env_float("HERMES_CODEX_TTFB_BELOW_STALE_MARGIN_SECONDS", 10.0)
             progress_stall_timeout = min(progress_stall_timeout, max(stale_timeout - stall_margin, 5.0))
-    from agent.persistent_reasoning import PERSISTENT_REQUEST_TIMEOUT_S, is_persistent_wire
-
-    if is_persistent_wire(api_kwargs):
-        # A persistent turn may work silently for hours: bound it at the 24h server deadline (+15 min), not
-        # at the minutes-scale stall fuses. TTFB stays armed: response.created still arrives at once.
-        stale_timeout = idle_timeout = float(PERSISTENT_REQUEST_TIMEOUT_S)
-        progress_gated = False
-        progress_stall_timeout = float(PERSISTENT_REQUEST_TIMEOUT_S) if progress_stall_timeout else 0.0
     return _NonStreamWatchdogs(stale_timeout=stale_timeout, codex=codex, est_tokens=est_tokens,
         ttfb_enabled=ttfb_enabled, ttfb_timeout=ttfb_timeout, idle_enabled=codex and idle_timeout > 0,
         idle_timeout=idle_timeout, idle_requires_progress=progress_gated,

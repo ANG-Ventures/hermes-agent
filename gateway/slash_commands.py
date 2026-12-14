@@ -3237,7 +3237,8 @@ class GatewaySlashCommandsMixin(
         # after the applier so a no-op (same label) stays silent.
         async def _apply_and_announce(value: str, *, persist: bool = False) -> str:
             _old_effort = self._resolved_effort_label(source=event.source, session_key=session_key)
-            reply = self._apply_reasoning_selection(session_key, platform_key, value, persist_global=persist)
+            reply = self._apply_reasoning_selection(session_key, platform_key, value, persist_global=persist,
+                                                    source=_reasoning_source)
             _new_effort = self._resolved_effort_label(source=event.source, session_key=session_key)
             await self._announce_switch(event.source, "Reasoning", _old_effort, _new_effort)
             return reply

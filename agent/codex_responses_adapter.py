@@ -108,7 +108,6 @@ _MAX_RESPONSES_ITEM_ID_LENGTH = 64
 _RESPONSES_BUILTIN_TOOL_TYPES = {
     "web_search", "web_search_preview", "file_search", "code_interpreter", "image_generation", "computer_use_preview",
     "local_shell",
-    "clock",  # hosted clock, sent only with persistent reasoning (agent/persistent_reasoning.py)
 }
 
 # Server-side ``*_call`` output items. xAI leaves these ``in_progress`` even when the

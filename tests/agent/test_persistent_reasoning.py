@@ -1,14 +1,11 @@
-"""Persistent reasoning (GPT-6.3 Astra): explicit session-only mode, official wire, explicit refusals (t_470c9456).
+"""Persistent reasoning (GPT-6.3 Astra): explicit session-only mode, App Server only, explicit refusals (t_470c9456).
 
-Contract: https://developers.openai.com/api/docs/guides/persistent-reasoning — ``reasoning.experimental.persistent
-.deadline = "24h"``, hosted ``{"type": "clock"}`` tool, ``reasoning.effort`` unset. Routes that cannot carry it
-(ChatGPT Codex backend, chat/completions relays such as cpa, other models) are refused, never clamped.
+Trial scope (operator ruling 2026-12-13): the native ChatGPT subscription through the official Codex App Server.
+Direct Responses (api.openai.com, the openai-elr credit relay, Hermes's own ChatGPT client) and chat/completions
+routes (cpa) are refused at selection and at execution, never clamped or rerouted.
 """
 from __future__ import annotations
 
-import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -18,6 +15,7 @@ from agent import persistent_reasoning as pr
 _MSGS = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
 _TOOLS = [{"type": "function", "function": {"name": "t1", "description": "d", "parameters": {"type": "object", "properties": {}}}}]
 _API = "https://api.openai.com/v1"
+_CHATGPT = "https://chatgpt.com/backend-api/codex"
 
 
 @pytest.fixture
@@ -30,53 +28,52 @@ def slots(monkeypatch):
 
 # --- route verdict ---------------------------------------------------------------------------------------
 
-def test_official_api_route_is_supported():
-    v = pr.route_verdict(provider="openai", model="gpt-6.3-astra", base_url=_API, api_mode="codex_responses")
+def test_app_server_route_is_supported():
+    v = pr.route_verdict(provider="openai-codex", model="gpt-6.3-astra", api_mode="codex_app_server")
     assert v.supported, v.reason
 
 
 def test_slot_astra_resolves_to_63_and_is_supported(slots):
-    assert pr.route_verdict(provider="openai", model="astra", base_url=_API, api_mode="codex_responses").supported
+    assert pr.route_verdict(provider="openai-codex", model="astra", api_mode="codex_app_server").supported
     slots["astra"] = "gpt-6.2-astra"  # a registry move off 6.3 must stop persistent on the next check
-    v = pr.route_verdict(provider="openai", model="astra", base_url=_API, api_mode="codex_responses")
+    v = pr.route_verdict(provider="openai-codex", model="astra", api_mode="codex_app_server")
     assert not v.supported and "gpt-6.2-astra" in v.reason
 
 
 @pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol", "claude-fable-5-2", ""])
 def test_unsupported_model_is_refused(model):
-    v = pr.route_verdict(provider="openai", model=model, base_url=_API, api_mode="codex_responses")
+    v = pr.route_verdict(provider="openai-codex", model=model, api_mode="codex_app_server")
     assert not v.supported and "6.3 Astra" in v.reason
 
 
-def test_codex_backend_is_refused_with_the_encoding_reason():
-    v = pr.route_verdict(provider="openai-codex", model="gpt-6.3-astra",
-                         base_url="https://chatgpt.com/backend-api/codex", api_mode="codex_responses",
-                         is_codex_backend=True)
-    assert not v.supported and "effort=disabled" in v.reason
+@pytest.mark.parametrize("provider", ["openai", "openai-elr", "openai-codex"])
+def test_direct_responses_is_refused_with_route_guidance(provider):
+    """api.openai.com, the credit relay and Hermes's own ChatGPT client: not part of the trial."""
+    v = pr.route_verdict(provider=provider, model="gpt-6.3-astra", api_mode="codex_responses")
+    assert not v.supported and "not part of this trial" in v.reason
+    assert "--provider openai-codex" in v.reason and "Codex App Server" in v.reason
 
 
-def test_cpa_chat_completions_is_refused():
-    v = pr.route_verdict(provider="cpa", model="cpa/gpt-6.3-astra", base_url="http://127.0.0.1:18812/v1",
-                         api_mode="chat_completions")
-    assert not v.supported and "chat/completions" in v.reason
+def test_cpa_chat_completions_is_refused_with_route_guidance():
+    v = pr.route_verdict(provider="cpa", model="cpa/gpt-6.3-astra", api_mode="chat_completions")
+    assert not v.supported and "chat/completions" in v.reason and "--provider openai-codex" in v.reason
 
 
-def test_relay_needs_a_declared_passthrough(monkeypatch):
-    class _P:
-        persistent_reasoning_passthrough = False
-
-    prof = _P()
-    monkeypatch.setattr(pr, "_profile", lambda provider: prof)
-    kw = dict(provider="openai-elr", model="gpt-6.3-astra", base_url="http://127.0.0.1:18829/v1",
-              api_mode="codex_responses")
-    assert not pr.route_verdict(**kw).supported
-    prof.persistent_reasoning_passthrough = True
-    assert pr.route_verdict(**kw).supported
+def test_session_api_mode_moves_only_a_persistent_openai_codex_session():
+    on = pr.persistent_config()
+    assert pr.session_api_mode("openai-codex", "codex_responses", on) == "codex_app_server"
+    assert pr.session_api_mode("openai-codex", "codex_responses", {"enabled": True, "effort": "medium"}) \
+        == "codex_responses"
+    assert pr.session_api_mode("openai-codex", "codex_responses", None) == "codex_responses"
+    assert pr.session_api_mode("openai", "codex_responses", on) == "codex_responses"  # never the paid API
+    assert pr.session_api_mode("cpa", "chat_completions", on) == "chat_completions"
 
 
-def test_selection_verdict_resolves_native_openai_and_refuses_codex():
-    assert pr.selection_verdict("openai", "gpt-6.3-astra").supported
-    assert not pr.selection_verdict("openai-codex", "gpt-6.3-astra").supported
+def test_selection_verdict_accepts_openai_codex_and_refuses_the_rest():
+    assert pr.selection_verdict("openai-codex", "gpt-6.3-astra", api_mode="codex_responses").supported
+    assert not pr.selection_verdict("openai", "gpt-6.3-astra", api_mode="codex_responses").supported
+    assert not pr.selection_verdict("openai-elr", "gpt-6.3-astra", api_mode="codex_responses").supported
+    assert not pr.selection_verdict("cpa", "astra", api_mode="chat_completions").supported
 
 
 def test_persistent_is_not_an_effort_level_anywhere_config_can_reach():
@@ -86,7 +83,7 @@ def test_persistent_is_not_an_effort_level_anywhere_config_can_reach():
     assert parse_reasoning_effort("persistent") is None  # config/cron/kanban/--reasoning paths cannot set it
 
 
-# --- transport serialization ------------------------------------------------------------------------------
+# --- transport: a direct Responses request never carries the mode ---------------------------------------
 
 def _build(reasoning_config, **extra):
     from agent.transports.codex import ResponsesApiTransport
@@ -96,70 +93,22 @@ def _build(reasoning_config, **extra):
     return ResponsesApiTransport().build_kwargs(model="gpt-6.3-astra", messages=_MSGS, tools=_TOOLS, **params)
 
 
-def test_transport_sends_the_documented_persistent_shape():
-    kw = _build(pr.persistent_config())
-    assert "effort" not in kw["reasoning"]
-    assert kw["reasoning"]["experimental"] == {"persistent": {"deadline": "24h"}}
-    assert [t for t in kw["tools"] if t.get("type") == "clock"] == [{"type": "clock"}]
-    assert any(t.get("name") == "t1" for t in kw["tools"])  # session tools kept
-    assert "truncation" not in kw
-    assert kw["timeout"] == pr.PERSISTENT_REQUEST_TIMEOUT_S
+@pytest.mark.parametrize("route", [
+    dict(),  # api.openai.com
+    dict(provider="openai-elr", base_url="http://127.0.0.1:18829/v1"),  # credit relay
+    dict(provider="openai-codex", base_url=_CHATGPT, is_codex_backend=True),  # Hermes's own ChatGPT client
+])
+def test_transport_refuses_persistent_on_every_direct_responses_route(route):
+    with pytest.raises(pr.PersistentReasoningUnsupported, match="not part of this trial"):
+        _build(pr.persistent_config(), **route)
 
 
-def test_transport_persistent_overrides_cannot_reintroduce_effort_or_dup_clock():
-    kw = _build(pr.persistent_config(), request_overrides={"reasoning": {"effort": "max"}, "truncation": "auto",
-                                                           "tools": [{"type": "clock"}]})
-    assert "effort" not in kw["reasoning"] and "truncation" not in kw
-    assert sum(1 for t in kw["tools"] if t.get("type") == "clock") == 1
-
-
-def test_back_to_medium_drops_every_persistent_field():
+def test_medium_is_untouched_on_the_direct_route():
     kw = _build({"enabled": True, "effort": "medium"})
     assert kw["reasoning"]["effort"] == "medium"
     assert "experimental" not in kw["reasoning"]
     assert not any(t.get("type") == "clock" for t in kw.get("tools", []))
     assert kw["timeout"] == 600
-
-
-def test_transport_refuses_persistent_on_codex_backend():
-    with pytest.raises(pr.PersistentReasoningUnsupported):
-        _build(pr.persistent_config(), base_url="https://chatgpt.com/backend-api/codex", provider="openai-codex",
-               is_codex_backend=True)
-
-
-class _Capture(BaseHTTPRequestHandler):
-    bodies: list = []
-
-    def do_POST(self):  # noqa: N802
-        body = self.rfile.read(int(self.headers.get("content-length") or 0))
-        type(self).bodies.append(json.loads(body))
-        self.send_response(400)
-        self.send_header("content-type", "application/json")
-        self.end_headers()
-        self.wfile.write(b'{"error":{"message":"captured","type":"invalid_request_error"}}')
-
-    def log_message(self, *a):
-        pass
-
-
-def test_openai_sdk_serializes_the_persistent_request_verbatim():
-    """Fake transport capture: the real openai SDK puts our kwargs on the wire unchanged (no live call)."""
-    import openai
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Capture)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        client = openai.OpenAI(api_key="sk-test", base_url=f"http://127.0.0.1:{srv.server_port}/v1", max_retries=0)
-        kw = _build(pr.persistent_config())
-        with pytest.raises(openai.BadRequestError):
-            client.responses.create(**kw)
-    finally:
-        srv.shutdown()
-    body = _Capture.bodies[-1]
-    assert body["model"] == "gpt-6.3-astra"
-    assert body["reasoning"]["experimental"] == {"persistent": {"deadline": "24h"}}
-    assert "effort" not in body["reasoning"]
-    assert {"type": "clock"} in body["tools"]
 
 
 # --- agent choke points: request build, rejected-effort retry, watchdogs, children ------------------------
@@ -178,15 +127,9 @@ def _agent(tmp_path: Path, monkeypatch, *, provider="openai", base_url=_API, mod
     return agent
 
 
-def test_build_api_kwargs_persistent_on_official_route(tmp_path, monkeypatch):
-    from agent.chat_completion_helpers import build_api_kwargs
-
-    kw = build_api_kwargs(_agent(tmp_path, monkeypatch), [{"role": "user", "content": "hi"}])
-    assert kw["reasoning"]["experimental"]["persistent"]["deadline"] == "24h" and "effort" not in kw["reasoning"]
-
-
 @pytest.mark.parametrize("route", [
-    dict(provider="openai-codex", base_url="https://chatgpt.com/backend-api/codex"),
+    dict(),  # api.openai.com: refused at execution, no request built
+    dict(provider="openai-codex", base_url=_CHATGPT),  # a codex_responses openai-codex agent (e.g. a fallback)
     dict(provider="cpa", base_url="http://127.0.0.1:18812/v1", api_mode="chat_completions"),
     dict(model="gpt-6.2-astra"),  # model switched under a persistent session
 ])
@@ -204,19 +147,6 @@ def test_rejected_effort_never_silently_drops_persistent(tmp_path, monkeypatch):
     agent._reasoning_effort_rejected = True
     with pytest.raises(pr.PersistentReasoningUnsupported):
         _reasoning_config_for_wire(agent)
-
-
-def test_watchdogs_bound_at_the_persistent_deadline(tmp_path, monkeypatch):
-    from agent.chat_completion_helpers import _resolve_nonstream_watchdogs
-
-    agent = _agent(tmp_path, monkeypatch)
-    wd = _resolve_nonstream_watchdogs(agent, pr.apply_wire({"model": "gpt-6.3-astra", "input": []}))
-    assert wd.stale_timeout == pr.PERSISTENT_REQUEST_TIMEOUT_S
-    assert wd.idle_timeout == pr.PERSISTENT_REQUEST_TIMEOUT_S
-    assert wd.progress_stall_timeout in (0.0, pr.PERSISTENT_REQUEST_TIMEOUT_S)
-    medium = _resolve_nonstream_watchdogs(agent, {"model": "gpt-6.3-astra", "input": [],
-                                                  "reasoning": {"effort": "medium"}})
-    assert medium.stale_timeout < pr.PERSISTENT_REQUEST_TIMEOUT_S
 
 
 def test_children_never_inherit_persistent():
@@ -249,16 +179,6 @@ def test_fork_and_background_review_drop_persistent():
 def test_unresolvable_route_is_refused_not_guessed():
     v = pr.selection_verdict("no-such-provider", "gpt-6.3-astra")
     assert not v.supported and "could not be resolved" in v.reason
-
-
-def test_request_preflight_keeps_the_hosted_clock_and_experimental_reasoning():
-    """Found by the scratch run: preflight 400'd every persistent turn on ``tools[n].type == 'clock'``."""
-    from agent.codex_responses_adapter import _preflight_codex_api_kwargs
-
-    out = _preflight_codex_api_kwargs(_build(pr.persistent_config()))
-    assert {"type": "clock"} in out["tools"]
-    assert out["reasoning"]["experimental"] == {"persistent": {"deadline": "24h"}}
-    assert out["timeout"] == pr.PERSISTENT_REQUEST_TIMEOUT_S
 
 
 def test_session_model_tool_cannot_set_persistent_even_when_the_user_names_it():

@@ -437,9 +437,13 @@ class GatewayTurnMixin:
 
         return model, runtime_kwargs
 
-    def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict) -> dict:
+    def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict,
+                                   reasoning_config: Optional[dict] = None) -> dict:
         """Effective model/runtime config for one turn. With `/fast` priority on, fast-mode
-        ``request_overrides`` are deep-merged OVER the per-provider ones so both reach the model."""
+        ``request_overrides`` are deep-merged OVER the per-provider ones so both reach the model.
+        ``reasoning_config`` is the session's: a persistent openai-codex session runs this turn on the
+        official Codex App Server (session only, t_470c9456)."""
+        from agent.persistent_reasoning import session_api_mode
         from gateway.run import _deep_merge_request_overrides
         from agent.fast_mode import STATIC_TIERS
         from hermes_cli.models import resolve_fast_mode_capability
@@ -452,6 +456,7 @@ class GatewayTurnMixin:
         }
         runtime["args"] = list(runtime["args"] or [])
         runtime["capabilities"] = dict(runtime["capabilities"] or {})
+        runtime["api_mode"] = session_api_mode(runtime["provider"], runtime["api_mode"], reasoning_config)
         base_request_overrides = dict(runtime_kwargs.get("request_overrides") or {})
         route = {
             "model": model,

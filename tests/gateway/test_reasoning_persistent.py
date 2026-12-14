@@ -1,4 +1,9 @@
-"""Gateway + CLI ``/reasoning persistent``: explicit, session-only, route-gated (t_470c9456)."""
+"""Gateway + CLI ``/reasoning persistent``: explicit, session-only, App Server only (t_470c9456).
+
+The selection checks the route the session's next turn resolves (``_resolve_session_agent_runtime``, the turn
+runner's own call); only ``openai-codex`` (ChatGPT sign-in) is accepted, and its persistent turns run on the
+official Codex App Server for that session alone (``model.openai_runtime`` is never read or written).
+"""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -11,75 +16,134 @@ import gateway.run as gateway_run
 from agent.persistent_reasoning import persistent_config
 from tests.gateway.test_reasoning_command import _make_event, _make_runner
 
+_ROUTES = {
+    "openai-codex": dict(provider="openai-codex", api_mode="codex_responses",
+                         base_url="https://chatgpt.com/backend-api/codex", api_key="stub"),
+    "openai": dict(provider="openai", api_mode="codex_responses", base_url="https://api.openai.com/v1", api_key="stub"),
+    "openai-elr": dict(provider="openai-elr", api_mode="codex_responses", base_url="http://127.0.0.1:18829/v1",
+                       api_key="stub"),
+    "cpa": dict(provider="cpa", api_mode="chat_completions", base_url="http://127.0.0.1:18812/v1", api_key="stub"),
+}
 
-def _runner(tmp_path, monkeypatch, *, provider, model, runtime=None):
+
+def _credential_layer(monkeypatch):
+    """Stand-in for provider credential resolution only; the gateway's own route resolution runs for real."""
+    def default():
+        cfg = gateway_run._load_gateway_config().get("model") or {}
+        return dict(_ROUTES[cfg["provider"]])
+
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", default)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs_for_provider",
+                        lambda provider, target_model=None: dict(_ROUTES[provider]))
+
+
+def _runner(tmp_path, monkeypatch, *, provider, model, base_url=None):
     home = tmp_path / "hermes"
     home.mkdir()
-    runtime_line = f"  openai_runtime: {runtime}\n" if runtime else ""
+    url_line = f"  base_url: {base_url}\n" if base_url else ""
     (home / "config.yaml").write_text(
-        f"model:\n  provider: {provider}\n  default: {model}\n{runtime_line}agent:\n  reasoning_effort: medium\n",
+        f"model:\n  provider: {provider}\n  default: {model}\n{url_line}agent:\n  reasoning_effort: medium\n",
         encoding="utf-8")
     monkeypatch.setattr(gateway_run, "_hermes_home", home)
+    _credential_layer(monkeypatch)
     return _make_runner(), home / "config.yaml"
 
 
 @pytest.mark.asyncio
-async def test_persistent_sets_a_session_override_on_the_official_route(tmp_path, monkeypatch):
-    runner, cfg = _runner(tmp_path, monkeypatch, provider="openai", model="gpt-6.3-astra")
+async def test_persistent_sets_a_session_override_on_openai_codex_without_config(tmp_path, monkeypatch):
+    runner, cfg = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
+    before = cfg.read_bytes()
     event = _make_event("/reasoning persistent")
     key = runner._session_key_for_source(event.source)
     reply = await runner._handle_reasoning_command(event)
     assert runner._session_reasoning_overrides[key] == persistent_config()
-    assert "persistent" in reply and "24h" in reply
-    assert yaml.safe_load(cfg.read_text())["agent"]["reasoning_effort"] == "medium"  # no config write
+    assert "persistent" in reply and "24h" in reply and "Codex App Server" in reply
+    assert cfg.read_bytes() == before  # session only: no config write, no openai_runtime
+    route = runner._resolve_turn_agent_config("hi", "gpt-6.3-astra", dict(_ROUTES["openai-codex"]),
+                                              runner._session_reasoning_overrides[key])
+    assert route["runtime"]["api_mode"] == "codex_app_server"
+    medium = runner._resolve_turn_agent_config("hi", "gpt-6.3-astra", dict(_ROUTES["openai-codex"]),
+                                               {"enabled": True, "effort": "medium"})
+    assert medium["runtime"]["api_mode"] == "codex_responses" and medium["signature"] != route["signature"]
 
 
 @pytest.mark.asyncio
 async def test_persistent_global_is_refused(tmp_path, monkeypatch):
-    runner, cfg = _runner(tmp_path, monkeypatch, provider="openai", model="gpt-6.3-astra")
+    runner, cfg = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
+    before = cfg.read_bytes()
     event = _make_event("/reasoning persistent --global")
     key = runner._session_key_for_source(event.source)
     reply = await runner._handle_reasoning_command(event)
     assert key not in runner._session_reasoning_overrides
     assert "session" in reply.lower() and "--global" in reply
-    assert yaml.safe_load(cfg.read_text())["agent"]["reasoning_effort"] == "medium"
+    assert cfg.read_bytes() == before
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider, model, needle", [
     ("cpa", "astra", "chat/completions"),
-    ("openai-codex", "gpt-6.3-astra", "effort=disabled"),
-    ("openai", "gpt-6.2-astra", "6.3 Astra"),
+    ("openai", "gpt-6.3-astra", "not part of this trial"),  # direct API Responses
+    ("openai-elr", "gpt-6.3-astra", "not part of this trial"),  # credit relay
+    ("openai-codex", "gpt-6.2-astra", "6.3 Astra"),
 ])
 async def test_persistent_refused_on_unsupported_routes(tmp_path, monkeypatch, provider, model, needle):
-    import agent.persistent_reasoning as pr
-
     monkeypatch.setattr("hermes_cli.model_registry.slot_view", lambda: {"astra": "gpt-6.3-astra"})
-    real_profile = pr._profile
-    cpa = SimpleNamespace(api_mode="chat_completions", base_url="http://127.0.0.1:18812/v1")  # the live cpa plugin's shape
-    monkeypatch.setattr(pr, "_profile", lambda p: cpa if p == "cpa" else real_profile(p))
     runner, _ = _runner(tmp_path, monkeypatch, provider=provider, model=model)
     event = _make_event("/reasoning persistent")
     key = runner._session_key_for_source(event.source)
     reply = await runner._handle_reasoning_command(event)
     assert key not in runner._session_reasoning_overrides
     assert needle in reply
+    if provider != "openai-codex":
+        assert "--provider openai-codex" in reply  # actionable route guidance
 
 
 @pytest.mark.asyncio
-async def test_session_model_override_decides_the_route(tmp_path, monkeypatch):
-    """Config default is cpa; the session's explicit /model to openai/gpt-6.3-astra is what is checked."""
-    runner, _ = _runner(tmp_path, monkeypatch, provider="cpa", model="astra")
+async def test_relay_base_url_is_refused_at_selection_not_after(tmp_path, monkeypatch):
+    """Prism 1e1b116f2cbd: the selection checks the resolved route, so a relay endpoint never gets accepted."""
+    runner, _ = _runner(tmp_path, monkeypatch, provider="openai-elr", model="gpt-6.3-astra",
+                        base_url="https://relay.example/v1")
     event = _make_event("/reasoning persistent")
     key = runner._session_key_for_source(event.source)
-    runner._session_model_overrides = {key: {"provider": "openai", "model": "gpt-6.3-astra"}}
+    reply = await runner._handle_reasoning_command(event)
+    assert key not in runner._session_reasoning_overrides and "refused" in reply
+
+
+@pytest.mark.asyncio
+async def test_selection_uses_the_turn_runners_route_resolution(tmp_path, monkeypatch):
+    """Config default is cpa; the session's resolved route (here openai-codex) is what is checked."""
+    runner, _ = _runner(tmp_path, monkeypatch, provider="cpa", model="astra")
+    seen = []
+
+    def resolve(**kw):
+        seen.append(kw)
+        return "gpt-6.3-astra", dict(_ROUTES["openai-codex"])
+
+    runner._resolve_session_agent_runtime = resolve
+    event = _make_event("/reasoning persistent")
+    key = runner._session_key_for_source(event.source)
     await runner._handle_reasoning_command(event)
     assert runner._session_reasoning_overrides[key] == persistent_config()
+    assert seen and seen[0]["session_key"] == key and seen[0]["background"] is True
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_route_is_refused(tmp_path, monkeypatch):
+    runner, _ = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
+
+    def boom(**kw):
+        raise RuntimeError("no credentials")
+
+    runner._resolve_session_agent_runtime = boom
+    event = _make_event("/reasoning persistent")
+    key = runner._session_key_for_source(event.source)
+    reply = await runner._handle_reasoning_command(event)
+    assert key not in runner._session_reasoning_overrides and "could not be resolved" in reply
 
 
 @pytest.mark.asyncio
 async def test_status_shows_persistent_and_back_to_medium(tmp_path, monkeypatch):
-    runner, _ = _runner(tmp_path, monkeypatch, provider="openai", model="gpt-6.3-astra")
+    runner, _ = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
     event = _make_event("/reasoning persistent")
     key = runner._session_key_for_source(event.source)
     await runner._handle_reasoning_command(event)
@@ -87,36 +151,6 @@ async def test_status_shows_persistent_and_back_to_medium(tmp_path, monkeypatch)
     assert "persistent" in status
     await runner._handle_reasoning_command(_make_event("/reasoning medium"))
     assert runner._session_reasoning_overrides[key] == {"enabled": True, "effort": "medium"}
-
-
-@pytest.mark.asyncio
-async def test_persistent_accepted_on_the_codex_app_server_subscription_route(tmp_path, monkeypatch):
-    runner, cfg = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra",
-                          runtime="codex_app_server")
-    before = cfg.read_text()
-    event = _make_event("/reasoning persistent")
-    key = runner._session_key_for_source(event.source)
-    reply = await runner._handle_reasoning_command(event)
-    assert runner._session_reasoning_overrides[key] == persistent_config()
-    assert "Codex App Server" in reply and "ChatGPT" in reply
-    assert cfg.read_text() == before  # session only: no config write
-    await runner._handle_reasoning_command(_make_event("/reasoning medium"))
-    assert runner._session_reasoning_overrides[key] == {"enabled": True, "effort": "medium"}
-
-
-@pytest.mark.asyncio
-async def test_cpa_refusal_names_the_subscription_route(tmp_path, monkeypatch):
-    import agent.persistent_reasoning as pr
-
-    real_profile = pr._profile
-    cpa = SimpleNamespace(api_mode="chat_completions", base_url="http://127.0.0.1:18812/v1")
-    monkeypatch.setattr(pr, "_profile", lambda p: cpa if p == "cpa" else real_profile(p))
-    runner, _ = _runner(tmp_path, monkeypatch, provider="cpa", model="gpt-6.3-astra", runtime="codex_app_server")
-    event = _make_event("/reasoning persistent")
-    key = runner._session_key_for_source(event.source)
-    reply = await runner._handle_reasoning_command(event)
-    assert key not in runner._session_reasoning_overrides
-    assert "/codex-runtime on" in reply and "openai-codex" in reply
 
 
 def test_help_lists_persistent():
@@ -128,30 +162,66 @@ def test_help_lists_persistent():
 
 # --- CLI ---------------------------------------------------------------------------------------------------
 
-def _cli(provider, model, rc=None):
-    return SimpleNamespace(reasoning_config=rc, show_reasoning=False, agent=MagicMock(), provider=provider,
-                           model=model, base_url=None, api_mode=None)
+def _cli(provider, model, rc=None, *, resolved=None, ok=True):
+    """``resolved`` is what ``_ensure_runtime_credentials`` resolves (a fresh CLI starts on a placeholder)."""
+    stub = SimpleNamespace(reasoning_config=rc, show_reasoning=False, agent=MagicMock(), provider=provider,
+                           model=model, base_url=None, api_mode="chat_completions")
+
+    def ensure():
+        if resolved:
+            stub.provider, stub.api_mode = resolved
+        return ok
+
+    stub._ensure_runtime_credentials = ensure
+    return stub
 
 
-def test_cli_persistent_session_only():
+def test_cli_fresh_session_resolves_the_route_before_checking():
+    """Prism 4e5484694c5f: the placeholder ``chat_completions`` of a fresh CLI is not what is checked."""
     from hermes_cli.cli_commands_mixin import CLICommandsMixin
 
-    stub = _cli("openai", "gpt-6.3-astra", {"enabled": True, "effort": "medium"})
+    stub = _cli("openai-codex", "gpt-6.3-astra", {"enabled": True, "effort": "medium"},
+                resolved=("openai-codex", "codex_responses"))
     with patch("cli.save_config_value") as save, patch("cli._cprint"):
         CLICommandsMixin._handle_reasoning_command(stub, "/reasoning persistent")
     save.assert_not_called()
     assert stub.reasoning_config == persistent_config()
-    assert stub.agent is None  # retired so the next turn rebuilds with the mode
+    assert stub.agent is None  # retired so the next turn rebuilds on the App Server
 
 
-@pytest.mark.parametrize("cmd", ["/reasoning persistent --global", "/reasoning persistent"])
-def test_cli_persistent_refusals_leave_the_session_unchanged(cmd):
+@pytest.mark.parametrize("cmd, resolved, ok", [
+    ("/reasoning persistent --global", ("openai-codex", "codex_responses"), True),
+    ("/reasoning persistent", ("openai", "codex_responses"), True),
+    ("/reasoning persistent", ("cpa", "chat_completions"), True),
+    ("/reasoning persistent", None, False),
+])
+def test_cli_persistent_refusals_leave_the_session_unchanged(cmd, resolved, ok):
     from hermes_cli.cli_commands_mixin import CLICommandsMixin
 
-    provider = "openai" if "--global" in cmd else "openai-codex"
-    stub = _cli(provider, "gpt-6.3-astra", {"enabled": True, "effort": "medium"})
+    stub = _cli("openai-codex", "gpt-6.3-astra", {"enabled": True, "effort": "medium"}, resolved=resolved, ok=ok)
     with patch("cli.save_config_value") as save, patch("cli._cprint") as out:
         CLICommandsMixin._handle_reasoning_command(stub, cmd)
     save.assert_not_called()
     assert stub.reasoning_config == {"enabled": True, "effort": "medium"}
     assert "persistent" in " ".join(str(c) for c in out.call_args_list).lower()
+
+
+def test_cli_runtime_resolution_moves_only_a_persistent_session_to_the_app_server(monkeypatch):
+    """``_ensure_runtime_credentials``: persistent -> codex_app_server (agent rebuilt), medium -> back."""
+    import cli as cli_mod
+
+    runtime = dict(_ROUTES["openai-codex"], source="test")
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", lambda **kw: dict(runtime))
+    stub = object.__new__(cli_mod.HermesCLI)
+    stub.__dict__.update(requested_provider="openai-codex", _explicit_api_key=None, _explicit_base_url=None,
+                         model="gpt-6.3-astra", provider="openai-codex", api_mode="codex_responses",
+                         acp_command=None, acp_args=[], api_key="stub", base_url=runtime["base_url"],
+                         agent=None, _explicit_provider=None, _explicit_reasoning_config=None,
+                         reasoning_config=persistent_config())
+    monkeypatch.setattr(stub, "_normalize_model_for_provider", lambda p: False, raising=False)
+    monkeypatch.setattr(stub, "_maybe_print_free_tier_available_notice", lambda: None, raising=False)
+    assert stub._ensure_runtime_credentials()
+    assert stub.api_mode == "codex_app_server"
+    stub.reasoning_config = {"enabled": True, "effort": "medium"}
+    assert stub._ensure_runtime_credentials()
+    assert stub.api_mode == "codex_responses"

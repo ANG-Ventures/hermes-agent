@@ -414,22 +414,20 @@ def test_runtime_normal_turn_carries_only_the_restore_effort(monkeypatch):
 # ---- route verdicts ------------------------------------------------------------------------------
 
 def test_route_verdicts_for_the_subscription_paths():
-    ok = pr.route_verdict(provider="openai-codex", model=ASTRA, base_url="", api_mode="codex_app_server")
+    ok = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server")
     assert ok.supported and "Codex App Server" in ok.reason
-    assert not pr.route_verdict(provider="openai-codex", model="gpt-6.2-astra", base_url="",
-                                api_mode="codex_app_server").supported
-    assert not pr.route_verdict(provider="openai", model=ASTRA, base_url="", api_mode="codex_app_server").supported
-    direct = pr.route_verdict(provider="openai-codex", model=ASTRA, base_url="https://chatgpt.com/backend-api/codex",
-                              api_mode="codex_responses", is_codex_backend=True)
-    assert not direct.supported and "/codex-runtime on" in direct.reason
-    cpa = pr.route_verdict(provider="cpa", model=ASTRA, base_url="http://cpa", api_mode="chat_completions")
-    assert not cpa.supported and "/codex-runtime on" in cpa.reason and "openai-codex" in cpa.reason
+    assert not pr.route_verdict(provider="openai-codex", model="gpt-6.2-astra", api_mode="codex_app_server").supported
+    assert not pr.route_verdict(provider="openai", model=ASTRA, api_mode="codex_app_server").supported
+    direct = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_responses")
+    assert not direct.supported and "--provider openai-codex" in direct.reason
+    cpa = pr.route_verdict(provider="cpa", model=ASTRA, api_mode="chat_completions")
+    assert not cpa.supported and "--provider openai-codex" in cpa.reason and "/codex-runtime" not in cpa.reason
 
 
-def test_selection_verdict_reads_the_runtime_switch():
-    assert pr.selection_verdict("openai-codex", ASTRA, runtime="codex_app_server").supported
-    assert not pr.selection_verdict("openai-codex", ASTRA, runtime="auto").supported
-    assert not pr.selection_verdict("cpa", "astra", runtime="codex_app_server").supported
+def test_selection_needs_no_runtime_config():
+    """Session only: an openai-codex session is accepted without ``model.openai_runtime``."""
+    assert pr.selection_verdict("openai-codex", ASTRA, api_mode="codex_responses").supported
+    assert not pr.selection_verdict("cpa", "astra", api_mode="chat_completions").supported
 
 
 # ---- controlled subprocess: the real JSON-RPC client against a scripted app-server ---------------

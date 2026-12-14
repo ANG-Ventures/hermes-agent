@@ -1174,7 +1174,7 @@ class GatewayModelCommandsMixin:
         self._evict_cached_agent(session_key)
 
     def _apply_reasoning_selection(
-        self, session_key: str, platform_key: str, value: str, persist_global: bool = False,
+        self, session_key: str, platform_key: str, value: str, persist_global: bool = False, source=None,
     ) -> str:
         """Apply a /reasoning argument (typed or picked) and return the reply."""
         from hermes_constants import parse_reasoning_effort
@@ -1195,7 +1195,7 @@ class GatewayModelCommandsMixin:
             return t("gateway.reasoning.reset_done")
 
         if value == "persistent":
-            return self._apply_persistent_selection(session_key, persist_global)
+            return self._apply_persistent_selection(session_key, persist_global, source=source)
         parsed = parse_reasoning_effort(value)
         if parsed is None:
             return t("gateway.reasoning.unknown_arg", arg=value)
@@ -1209,23 +1209,23 @@ class GatewayModelCommandsMixin:
         self._set_reasoning_override(session_key, parsed)
         return t("gateway.reasoning.set_session", effort=value)
 
-    def _apply_persistent_selection(self, session_key: str, persist_global: bool) -> str:
-        """``/reasoning persistent``: a session override on a proven route only (t_470c9456). Refusals leave
-        the session unchanged; ``--global`` is always refused so no config, cron, worker or default carries it."""
+    def _apply_persistent_selection(self, session_key: str, persist_global: bool, source=None) -> str:
+        """``/reasoning persistent``: a session override on a proven route only (t_470c9456). The route checked is
+        the one the session's next turn resolves (``_resolve_session_agent_runtime``, the turn runner's own call),
+        with the mode's session App Server switch applied. Refusals leave the session unchanged; ``--global`` is
+        always refused so no config, cron, worker or default carries it."""
         from agent import persistent_reasoning as pr
 
         if persist_global:
             return ("⚠️ `/reasoning persistent` is session only: `--global` is refused, so no config, cron, "
                     "worker or default can carry it. Session reasoning unchanged.")
-        route = ((getattr(self, "_session_model_overrides", {}) or {}).get(session_key) or {})
-        model_cfg: dict = {}
-        with contextlib.suppress(Exception):
-            from gateway.run import _load_gateway_config
-            model_cfg = _load_gateway_config(config_path=getattr(self, "config_path", None)).get("model", {}) or {}
-        provider = route.get("provider") or model_cfg.get("provider")
-        model = route.get("model") or model_cfg.get("default") or model_cfg.get("model")
-        verdict = pr.selection_verdict(provider, model, base_url=route.get("base_url"), api_mode=route.get("api_mode"),
-                                       runtime=model_cfg.get("openai_runtime"))
+        try:
+            model, runtime = self._resolve_session_agent_runtime(source=source, session_key=session_key,
+                                                                 background=True)
+        except Exception as exc:  # noqa: BLE001 - an unresolvable route is refused, never guessed
+            return f"⚠️ Persistent reasoning refused: this session's route could not be resolved ({exc}). Session reasoning unchanged."
+        provider = runtime.get("provider")
+        verdict = pr.selection_verdict(provider, model, api_mode=runtime.get("api_mode"))
         if not verdict.supported:
             return f"⚠️ Persistent reasoning refused: {verdict.reason}. Session reasoning unchanged."
         self._set_reasoning_override(session_key, pr.persistent_config())
