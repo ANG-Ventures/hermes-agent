@@ -104,6 +104,9 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setenv("HERMES_YOLO_MODE", "1")  # an approval bypass grants nothing in a persistent turn
     monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda c: fake_codex.bin)
+    # Prism 815807135cc9: the executor worker outlives an asyncio timeout, so its turn gets its own short
+    # deadline instead of the production 24 h + 15 min.
+    monkeypatch.setattr(pr, "PERSISTENT_REQUEST_TIMEOUT_S", 60)
 
     runner = _make_runner()
     runner.session_store.get_model_override.return_value = None
@@ -116,10 +119,14 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
     reply = await runner._handle_message(_make_event("/reasoning persistent", src_a))
     assert "persistent" in reply and "Codex App Server" in reply, reply
 
+    contexts: list = []
+
     def start(message: str):
         """As ``_hmwa_prepare_turn`` + ``_run_in_executor_with_context``: bind the session's contextvars on the
-        loop task, then run ``run_sync`` in the pool with that context copied."""
+        loop task, then run ``run_sync`` in the pool with that context copied. The context is tracked as soon as
+        the turn is submitted, so cleanup reaches its agent whatever the test reached."""
         ctx = _ctx(runner, src_a, key_a, message, loop, yaml.safe_load(before))
+        contexts.append(ctx)
         tokens = runner._set_session_vars_for_source(source=src_a, session_key=key_a, session_id=ctx.session_id,
                                                      message_id=None)
         try:
@@ -127,14 +134,12 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
         finally:
             runner._clear_session_env(tokens)
 
-    agents: list = []
     try:
         # 1. persistent turn with a codex exec request: declined with no prompt and no bypass grant.
         adapter.send.reset_mock()
         ctx1, turn1 = start("go")
         sent = lambda: " ".join(str(c) for c in adapter.send.call_args_list)  # noqa: E731
         first = await asyncio.wait_for(turn1, timeout=30)
-        agents.append(ctx1.agent_holder[0])
         assert first["final_response"] == "effort=persistent decision=decline", first
         assert "echo hi" not in sent() and not approval.has_blocking_approval(key_a)
         assert ctx1.agent_holder[0].api_mode == "codex_app_server"
@@ -144,7 +149,6 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
         ctx2, turn2 = start("long one")
         await _until(lambda: getattr(getattr(ctx2.agent_holder[0], "_codex_session", None), "_active_turn_id", None))
         runner._running_agents[key_a] = ctx2.agent_holder[0]
-        agents.append(ctx2.agent_holder[0])
         await runner._handle_message(_make_event("/stop", src_a))
         second = await asyncio.wait_for(turn2, timeout=30)
         runner._running_agents.pop(key_a, None)
@@ -157,7 +161,6 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
         ctx3, turn3 = start("third")
         await _until(lambda: fake_codex.log.read_text().count('"account/read"') > reads_before)
         runner._running_agents[key_a] = ctx3.agent_holder[0]
-        agents.append(ctx3.agent_holder[0])
         await runner._handle_message(_make_event("/stop", src_a))
         await asyncio.wait_for(turn3, timeout=30)
         runner._running_agents.pop(key_a, None)
@@ -175,7 +178,8 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
     finally:
         if approval.has_blocking_approval(key_a):  # never leave a turn thread parked on a failed assertion
             approval.resolve_gateway_approval(key_a, "deny")
-        for agent in agents:
+        for ctx in contexts:
+            agent = (ctx.agent_holder or [None])[0]
             if getattr(agent, "_codex_session", None) is not None:
                 agent._codex_session.close()
 

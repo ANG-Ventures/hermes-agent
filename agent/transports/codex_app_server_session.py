@@ -451,11 +451,12 @@ class CodexAppServerSession:
         return True
 
     def _absorb_notification(
-        self, result: TurnResult, projector: CodexEventProjector, note: dict
+        self, result: TurnResult, projector: CodexEventProjector, note: dict, *, detect_abort: bool = True
     ) -> tuple[ProjectionResult, bool]:
         """Fan one in-scope notification out to display, accounting, file-change tracking and the projector.
 
         Returns (projection, aborted); aborted = agent text carried a terminal ``<turn_aborted>`` marker.
+        ``detect_abort=False`` (persistent turns): text is never a terminal status; only ``turn/completed`` is.
         """
         if self._on_event is not None and self._publish_events:
             try:
@@ -473,7 +474,7 @@ class CodexAppServerSession:
         if projection.final_text is not None:
             # Multiple agentMessage items per turn: the last one is canonical.
             result.final_text = projection.final_text
-            aborted = _has_turn_aborted_marker(projection.final_text)
+            aborted = detect_abort and _has_turn_aborted_marker(projection.final_text)
             if aborted:
                 result.interrupted = True
                 result.error = result.error or "codex reported turn_aborted"
@@ -546,12 +547,17 @@ class CodexAppServerSession:
 
         if effort == pr.PERSISTENT:
             def call(method: str, params: dict) -> dict:
+                if self._interrupt_event.is_set():
+                    raise _PreflightStopped  # /stop between preflight RPCs: send nothing more (Prism 9d275d36c9d3)
                 return self._client.request(method, params, timeout=15)
 
             try:
                 refusal, facts = pr.app_server_preflight(
                     call, init_result=self._init_result, thread_model_provider=self._thread_model_provider,
                     model=model, cwd=self._cwd)
+            except _PreflightStopped:
+                result.interrupted = True
+                return None
             except (CodexAppServerError, TimeoutError) as exc:
                 # Category only: the error text can carry a URL or a credential (Prism 250d5ecfac03).
                 logger.warning("codex app-server persistent preflight failed (%s)", type(exc).__name__)
@@ -621,7 +627,7 @@ class CodexAppServerSession:
 
         def on_note(note: dict, method: str) -> bool:
             nonlocal last_tool_completion_at
-            projection, aborted = self._absorb_notification(result, projector, note)
+            projection, aborted = self._absorb_notification(result, projector, note, detect_abort=not require_terminal)
             if projection.is_tool_iteration:
                 last_tool_completion_at = time.monotonic()
             elif projection.messages or projection.final_text is not None:
@@ -956,6 +962,10 @@ _APPROVAL_CHOICE_TO_DECISION = {"once": "accept", "session": "acceptForSession",
 def _approval_choice_to_codex_decision(choice: str) -> str:
     """Map a Hermes approval choice onto codex's approval decision wire value."""
     return _APPROVAL_CHOICE_TO_DECISION.get(choice, "decline")
+
+
+class _PreflightStopped(Exception):
+    """A stop was requested between persistent preflight RPCs."""
 
 
 def _has_turn_aborted_marker(text: str) -> bool:
