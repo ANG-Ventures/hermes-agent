@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent import empty_response_guard as _empty_guard
+from agent.final_author import mark_model_authored
 from agent.message_metadata import append_message
 from agent.turn_context_compaction import _refund_api_call
 from agent.turn_failure_copy import site_copy
@@ -170,7 +171,7 @@ def recover_empty_response(
             len(_recovered),
         )
         agent._emit_diagnostic_status("↻ Stream interrupted — using delivered content " "as final response")
-        final_response = _recovered
+        final_response = mark_model_authored(agent, _recovered)  # text the model streamed
         # A streamed fragment isn't a confirmed preview: gateway fallback delivery
         # sends the text plus the abnormal-turn explanation.
         agent._response_was_previewed = False
@@ -191,7 +192,8 @@ def recover_empty_response(
         agent._last_content_tools_all_housekeeping = False
         agent._empty_content_retries = 0
         # Do NOT modify the assistant message content (injected text poisoned history).
-        final_response = agent._strip_think_blocks(fallback).strip()
+        # The model's own earlier text this turn (not a tool result).
+        final_response = mark_model_authored(agent, agent._strip_think_blocks(fallback).strip())
         agent._response_was_previewed = True
         return _verdict("break")
 

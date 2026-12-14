@@ -13837,6 +13837,15 @@
         "title": "FileAttachResult",
         "type": "object"
       },
+      "FinalAuthor": {
+        "description": "``prompt_turn._final_author``: who wrote ``message.complete.text`` (``agent/final_author.py``).",
+        "enum": [
+          "model",
+          "runtime"
+        ],
+        "title": "FinalAuthor",
+        "type": "string"
+      },
       "ForeignSessionRow": {
         "additionalProperties": false,
         "description": "``hermes_cli/foreign_sessions_browser.py::list_foreign_sessions`` \u2014 ``id`` is an opaque\nhandle, never a path.",
@@ -18393,6 +18402,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/TurnStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "final_author": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FinalAuthor"
               },
               {
                 "type": "null"

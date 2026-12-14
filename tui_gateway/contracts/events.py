@@ -143,6 +143,13 @@ class TurnStatus(WireEnum):
     interrupted = "interrupted"
 
 
+class FinalAuthor(WireEnum):
+    """``prompt_turn._final_author``: who wrote ``message.complete.text`` (``agent/final_author.py``)."""
+
+    model = "model"
+    runtime = "runtime"
+
+
 class ErrorSurface(Payload):
     """``agent/error_surface.py::_surface`` — advisory {layer, code, retryable} (+ identity, + auth hint,
     + ``resets_at`` epoch seconds when the provider named when its limit lifts)."""
@@ -189,6 +196,7 @@ class MessageCompletePayload(Payload):
     text: str | JsonValue = ""
     usage: Usage | None = None
     status: TurnStatus | None = None
+    final_author: FinalAuthor | None = None
     reasoning: str | None = None
     warning: str | None = None
     response_previewed: bool | None = None
@@ -735,7 +743,7 @@ event("bot_relay.outbox.pending", ChangeSignalPayload, doc="A bot-relay outbox e
 __all__ = [
     "BillingBlock", "BillingStepUpVerificationPayload", "BrowserControllerCancelPayload",
     "BrowserControllerCommandPayload", "BrowserProgressPayload", "ChangeSignalPayload", "ErrorPayload",
-    "ErrorSurface", "GatewayReadyPayload", "LayoutApplyPayload", "MessageCompletePayload",
+    "ErrorSurface", "FinalAuthor", "GatewayReadyPayload", "LayoutApplyPayload", "MessageCompletePayload",
     "MessageInterimPayload", "MessageReaction", "MessageReactionPayload", "MoaAggregatingPayload",
     "MoaPhasePayload", "MoaProgressPayload", "MoaReferencePayload", "NoticePayload",
     "NotificationClearPayload", "NotificationShowPayload", "OpenPayload", "PaneRevealPayload",

@@ -4570,6 +4570,7 @@ export interface MessageCompletePayload {
   text?: string | unknown
   usage?: Usage | null
   status?: TurnStatus | null
+  final_author?: FinalAuthor | null
   reasoning?: string | null
   warning?: string | null
   response_previewed?: boolean | null
@@ -4585,6 +4586,8 @@ export interface MessageCompletePayload {
 }
 /** ``prompt_turn._result_status``. */
 export type TurnStatus = 'complete' | 'error' | 'interrupted'
+/** ``prompt_turn._final_author``: who wrote ``message.complete.text`` (``agent/final_author.py``). */
+export type FinalAuthor = 'model' | 'runtime'
 /** ``agent/billing_links.py::BillingBlock.to_dict`` (+ ``unverified`` from conversation_loop). */
 export interface BillingBlock {
   provider: string

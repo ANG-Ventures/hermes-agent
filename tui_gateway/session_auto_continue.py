@@ -579,6 +579,7 @@ def _emit_terminal_turn_error(
     with contextlib.suppress(Exception):
         rendered = render_message(text, cols)
     payload = {"text": text, "usage": _get_usage(agent) if agent is not None else {}, "status": "error",
+               "final_author": "runtime",
                "error": message, "recoverable": True, **({"error_surface": error_surface} if error_surface else {}),
                **({"partial": True} if partial else {}), **({"rendered": rendered} if rendered else {})}
     if retire_marker:

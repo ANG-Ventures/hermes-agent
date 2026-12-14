@@ -12,6 +12,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from agent.confab_notice import TOOL_CALL_NOTICE_TEXT
+from agent.final_author import mark_model_authored
 from agent.message_metadata import append_message
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
 from agent.turn_failure_copy import stamp_failure
@@ -332,6 +333,9 @@ def finish_text_response(
                 _frag.pop("_length_continuation_nudge", None)
 
     final_response = agent._strip_think_blocks(final_response).strip()
+    if _placeholder_route != "notice":
+        # Model-composed (content or promoted reasoning); the placeholder notice is runtime copy.
+        mark_model_authored(agent, final_response)
 
     # A provider may end a degenerate loop normally with finish_reason="stop" instead of
     # exhausting its output cap (#100716). Check every completed visible text response before
@@ -423,6 +427,8 @@ def finish_text_response(
             agent, final_response, turn_id=getattr(agent, "_current_turn_id", "") or "", logger=logger,
         )
     if _transformed:
+        if _placeholder_route != "notice":
+            mark_model_authored(agent, final_response)  # a plugin rewrite of the model's answer
         if _promoted:
             final_msg["api_content"] = final_response
         else:

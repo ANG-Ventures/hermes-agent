@@ -15,6 +15,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
+from agent.final_author import MODEL, RUNTIME, is_model_authored
 from agent.interrupt_control import interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
@@ -620,6 +621,9 @@ def finalize_turn(
         _pending_verification_response_previewed=_pending_verification_response_previewed,
         logger=logger,
     )
+    # Who wrote the text (agent/final_author.py): decided here from the object a model-selection site
+    # registered, then carried beside ``final_response`` through every rewrite below.
+    _model_authored = is_model_authored(agent, final_response)
 
     # A non-interrupted turn that fell out of the loop after a tool result, with no
     # follow-up assistant text, is the Desktop/TUI "silent stop" (#55316, #54756): the
@@ -702,12 +706,14 @@ def finalize_turn(
     # the fallible tail-shaping / override / micro-compaction / persist calls — so a
     # raise in any of them can't drop text the user already saw (#95514, #8049).
     def _persist_step():
-        nonlocal final_response
+        nonlocal final_response, _model_authored
         with _tail.step("drop_scaffolding"):
             _drop_transcript_scaffolding(agent, messages)
         final_response, _recovered_from_stream = _recover_final_from_stream(
             agent, final_response, interrupted, failed
         )
+        if _recovered_from_stream:
+            _model_authored = True  # the text the model streamed this turn
         # Recovery paths (stream-recovered / prior-turn text) reach here with a response no
         # earlier seam transformed; the normal text turn already did this before its flush and
         # gets the recorded outcome back. Either way the tail close below writes the text the
@@ -737,12 +743,15 @@ def finalize_turn(
     _tail = _tail_timing.start(agent, turn_id)
 
     # Response transforms apply only to real, uninterrupted responses.
+    _before_runtime_copy = final_response
     if final_response and not interrupted:
         final_response = _append_file_mutation_footer(agent, final_response, logger)
     if not interrupted:
         final_response = _explain_abnormal_exit(
             agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger,
         )
+    if final_response is not _before_runtime_copy:
+        _model_authored = False  # the runtime replaced the text or appended its own words
 
     _platform = getattr(agent, "platform", None) or ""
     _response_transformed = False
@@ -781,6 +790,7 @@ def finalize_turn(
 
     result = {
         "final_response": final_response,
+        "final_author": MODEL if (_model_authored and final_response and not interrupted) else RUNTIME,
         "last_reasoning": _last_turn_reasoning(messages),
         "messages": messages,
         "api_calls": api_call_count,

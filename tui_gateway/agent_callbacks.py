@@ -88,7 +88,8 @@ def _mirror_subagent_to_child(event_type: str, payload: dict, profile_home) -> N
             _emit("tool.start", csid, tool)
         else:
             summary = str(payload.get("summary") or payload.get("text") or "")
-            _emit("message.complete", csid, {"text": summary})
+            # A child-watch mirror carries no provenance for the summary: never labelled the model's.
+            _emit("message.complete", csid, {"text": summary, "final_author": "runtime"})
             _child_mirrors.pop(key, None)
 
 

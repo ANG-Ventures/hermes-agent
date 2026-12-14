@@ -4691,7 +4691,8 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
             if text:
                 summary_call_outcome = "success"
                 append_message(messages, {"role": "assistant", "content": text})
-                final_response = text
+                from agent.final_author import mark_model_authored
+                final_response = mark_model_authored(agent, text)  # the model's summary
             break
 
     except InterruptedError:

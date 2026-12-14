@@ -337,6 +337,16 @@ def _turn_outcome(result: Any, error_surface: dict | None = None) -> tuple[Any, 
     return raw, status, last_reasoning
 
 
+def _final_author(result: Any, raw: Any, status: str) -> str:
+    """``message.complete.final_author``: ``"model"`` only for a complete turn whose text is the very
+    ``final_response`` the agent labelled model-composed; every substituted, empty, error or
+    interrupted completion is ``"runtime"`` (no text heuristics, fail-closed)."""
+    if (status == "complete" and isinstance(result, dict) and result.get("final_author") == "model"
+            and isinstance(raw, str) and raw and raw is result.get("final_response")):
+        return "model"
+    return "runtime"
+
+
 def _goal_followup_after_turn(
     sid: str, session: dict, result: Any, status: str, raw: Any) -> str | None:
     """/goal continuation (mirrors gateway/run._post_turn_goal_continuation): the prompt to
@@ -995,7 +1005,8 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     raw, status, last_reasoning = _turn_outcome(result, _error_surface)
     if _is_bot_mode_session(session):
         raw = _bot_mode_delivery_text(raw, successful=status == "complete")
-    payload = {"text": raw, "usage": _get_usage(agent), "status": status}
+    payload = {"text": raw, "usage": _get_usage(agent), "status": status,
+               "final_author": _final_author(result, raw, status)}
     if receipt := _persisted_turn_receipt(st, raw, status):
         payload["persisted_turn"] = receipt
     if last_reasoning:
