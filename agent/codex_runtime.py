@@ -570,6 +570,11 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
             return
         _close_codex_session(agent)
     resume_thread_id = None if getattr(agent, "_codex_session_prompt", None) is not None else _stored_codex_thread_id(agent)
+    from agent.persistent_reasoning import is_persistent_config
+    if is_persistent_config(getattr(agent, "reasoning_config", None)):
+        # Session-only trial (t_470c9456): turns made off the App Server (e.g. in medium) never reached the
+        # stored thread, so a persistent session starts fresh, seeded with the whole transcript.
+        resume_thread_id = None
     from agent.runtime_cwd import resolve_agent_cwd
     from agent.transports.codex_app_server_session import CodexAppServerSession, _ServerRequestRouting
     from hermes_cli.codex_runtime_switch import get_configured_codex_binary

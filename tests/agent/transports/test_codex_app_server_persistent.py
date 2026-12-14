@@ -739,6 +739,33 @@ def test_a_served_non_launch_profile_is_refused(tmp_path):
         reset_hermes_home_override(token)
 
 
+@pytest.mark.parametrize("persistent", [True, False])
+def test_persistent_session_never_resumes_a_stored_thread(monkeypatch, persistent):
+    """Prism 39ef2d5565a5: medium turns between two persistent stretches ran on Responses and never reached the
+    stored codex thread, so a persistent session starts a fresh thread seeded with the whole transcript."""
+    import agent.codex_runtime as rt
+
+    built: dict = {}
+
+    class Rec:
+        def __init__(self, **kw):
+            built.update(kw)
+
+    monkeypatch.setattr(session_mod, "CodexAppServerSession", Rec)
+    monkeypatch.setattr(rt, "_codex_developer_instructions", lambda agent: "PROMPT")
+    monkeypatch.setattr(rt, "_stored_codex_thread_id", lambda agent: "th-old")
+    monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda cfg: "codex")
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {})
+    rc = pr.persistent_config() if persistent else {"enabled": True, "effort": "medium"}
+    agent = _agent(reasoning_config=rc, session_id="s1", session_cwd="/tmp", _codex_session=None)
+    history = [{"role": "user", "content": "the fact is 42"}, {"role": "assistant", "content": "noted"},
+               {"role": "user", "content": "what is the fact?"}]
+    rt._ensure_codex_session(agent, history)
+    assert built["resume_thread_id"] == (None if persistent else "th-old")
+    if persistent:
+        assert "42" in (built["history_seed"] or "")
+
+
 def test_refusal_names_only_a_way_back_the_cli_accepts():
     """Prism 2d37865cc2b7: the CLI has no `/reasoning reset`, so refusals point at `/reasoning medium` only."""
     with pytest.raises(pr.PersistentReasoningUnsupported) as exc:
