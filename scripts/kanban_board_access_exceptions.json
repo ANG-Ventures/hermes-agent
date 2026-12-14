@@ -31,6 +31,10 @@
    "reason": "the SQLite store: capture schema, triggers and reader for an enrolled board (store slice 2, S2-B)",
    "approved": "t_7d5d6547"
   },
+  "hermes_cli/kanban_mirror_sender.py": {
+   "reason": "the mirror sender (store slice 2, S2-D): reads the capture table and card rows of an enrolled board, clears delivered capture rows by compare-and-swap, keeps its own state file",
+   "approved": "t_2ce8a001"
+  },
   "hermes_cli/kanban_db_connect.py": {
    "reason": "the SQLite store: connection, init and migrations",
    "approved": "legacy-baseline"
