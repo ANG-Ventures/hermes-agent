@@ -6,8 +6,9 @@ Per lane: the eligibility verdict, the seat the parent records, and what the for
 - claude-elr: the credit relay names its key ``credit:<persona>``; a fork child is HARD pinned to
   the parent's key by dialling the relay's ``/pin/<persona>/anthropic`` face (orchestrator ruling
   2026-12-09 18:33), and the relay's 503 on that face ends the fork as pin_refused.
-- the bridge lanes (dlr / bpr tui: claude-dtlr, its faces, claude-dtlx-N, claude-btpr) stay
-  refused with their own reason: they wait for per-child bridge fork keys (card t_15ae78a5).
+- the bridge lanes (dlr / bpr tui: claude-dtlr, its faces, claude-dtlx-N, claude-btpr) fork through the
+  bridge's per-child key (t_39f96e9c, claude-bpx#609); bridge_fork_key now means no such key can be formed
+  (tests/tools/test_fork_bridge_lanes.py).
 Regression arm: claude-alr, claude-apr and a pinned claude-alx face keep their verdict, seat and
 headers. URLs are the live PROVIDER_REGISTRY values (as in tests/agent/test_pool_affinity_call_site.py).
 """
@@ -41,8 +42,8 @@ _APR = ("claude-apr", _LIVE_URLS["claude-apr"])
 _ALX = ("claude-alx-0", _LIVE_URLS["claude-alr"])
 _MODEL = "claude-fable-5-2"
 _NOW = 1_000_000.0 + 60
-_BRIDGE_LINE = ("fork refused: forks on this lane wait for per-child bridge fork keys (claude-bpx, card t_15ae78a5): "
-                "the bridge has one fork key per parent, shared with the background review; "
+_BRIDGE_LINE = ("fork refused: no per-child bridge fork key can be formed for this fork (claude-bpx reads "
+                "hermes-sess:<parent>-fork-<child id>, child id [A-Za-z0-9_.]{1,64}, 96 chars in all); "
                 "drop the override to fork, or report this line; a brief-only child only when the person asked for one by name")
 
 
@@ -104,9 +105,10 @@ def test_seat_outside_the_lane_form_is_seat_known(lane, seat):
     ("claude-dtlrf", _LIVE_URLS["claude-dtlrf"]), ("claude-dtlx-3", _LIVE_URLS["claude-dtlr"]),
     ("claude-btpr", _LIVE_URLS["claude-btpr"]),
 ])
-def test_bridge_lane_is_refused_with_its_reason_and_line(provider, url):
+def test_bridge_lane_is_fork_eligible_and_keeps_its_refusal_line(provider, url):
+    """t_39f96e9c: eligible on the lane test; bridge_fork_key is decided once the child (and its key) exists."""
     parent = _agent(provider, url, api_mode="chat_completions", seat="sub-vps-5")
-    assert fork.fork_eligible(parent, _rt(provider, url, "chat_completions"), {}, now=_NOW) == (False, "bridge_fork_key")
+    assert fork.fork_eligible(parent, _rt(provider, url, "chat_completions"), {}, now=_NOW) == (True, "")
     assert fork.refusal_line("bridge_fork_key") == _BRIDGE_LINE
     assert fork.refusal_line("bridge_fork_key", parent) == _BRIDGE_LINE + f" [lane={provider} reason=bridge_fork_key]"
 
@@ -127,6 +129,7 @@ def test_bpr_bridge_pool_keeps_same_lane():
     (_ELR, {"x-pool-served-by": "credit:sub-vps-6"}, "credit:sub-vps-6"),
     (_ALR, {"x-pool-served-by": "sub-vps-16"}, "sub-vps-16"),    # regression arm
     (_ALX, {"x-pool-served-by": "sub-vps-0"}, "sub-vps-0"),
+    (("claude-dtlr", _LIVE_URLS["claude-dtlr"]), {"x-pool-served-by": "sub-vps-5"}, "sub-vps-5"),   # t_39f96e9c
 ])
 def test_main_turn_records_the_lane_seat(lane, headers, seat):
     agent = _agent(*lane, seat=None, last_served_at=None)
@@ -136,7 +139,7 @@ def test_main_turn_records_the_lane_seat(lane, headers, seat):
 
 @pytest.mark.parametrize("lane,headers", [
     (_ELR, {"x-pool-served-by": "sub-vps-6:x"}), (_ELR, {}),
-    (("claude-dtlr", _LIVE_URLS["claude-dtlr"]), {"x-pool-served-by": "sub-vps-5"}),   # unchanged: not recorded
+    (("claude-dtlr", _LIVE_URLS["claude-dtlr"]), {}),   # no served-by: nothing recorded
     (_APX16, None),
 ])
 def test_main_turn_without_a_lane_seat_records_nothing(lane, headers):
