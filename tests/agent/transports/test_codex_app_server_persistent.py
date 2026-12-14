@@ -445,8 +445,9 @@ FAKE_SERVER = textwrap.dedent(r'''
         log.write(json.dumps(msg) + "\n"); log.flush()
         method, rid = msg.get("method"), msg.get("id")
         if method is None and rid in after_reply:
+            decision = str((msg.get("result") or {}).get("decision") or "error")
             for note in after_reply.pop(rid):
-                send(note)
+                send(json.loads(json.dumps(note).replace("{decision}", decision)))
             continue
         if rid is None or method is None:
             continue
@@ -467,15 +468,22 @@ FAKE_SERVER = textwrap.dedent(r'''
             turn += 1
             tid = "tu-%d" % turn
             send({"id": rid, "result": {"turn": {"id": tid, "status": "inProgress", "items": []}}})
-            if os.environ.get("FAKE_HANG"):
+            if os.environ.get("FAKE_HANG") or os.path.exists(os.environ.get("FAKE_HANG_FILE") or "/nonexistent"):
                 continue
+            approval = os.environ.get("FAKE_TOOL") == "approval"
+            text = "effort=" + str(msg["params"].get("effort")) + (" decision={decision}" if approval else "")
             after_reply[900 + turn] = [
                 {"method": "item/completed", "params": {"threadId": "th-1", "turnId": tid,
-                 "item": {"type": "agentMessage", "id": "m", "text": "effort=" + str(msg["params"].get("effort"))}}},
+                 "item": {"type": "agentMessage", "id": "m", "text": text}}},
                 {"method": "turn/completed", "params": {"threadId": "th-1",
                  "turn": {"id": tid, "status": "completed", "error": None}}}]
-            send({"method": "item/tool/call", "id": 900 + turn,
-                  "params": {"threadId": "th-1", "turnId": tid, "tool": "local_thing", "arguments": {}}})
+            if approval:  # a tool round trip through Hermes's approval gate
+                send({"method": "item/commandExecution/requestApproval", "id": 900 + turn,
+                      "params": {"threadId": "th-1", "turnId": tid, "itemId": "c%d" % turn, "command": "echo hi",
+                                 "cwd": "/tmp", "reason": "test"}})
+            else:
+                send({"method": "item/tool/call", "id": 900 + turn,
+                      "params": {"threadId": "th-1", "turnId": tid, "tool": "local_thing", "arguments": {}}})
         elif method == "turn/interrupt":
             send({"id": rid, "result": {}})
             p = msg["params"]
@@ -690,3 +698,96 @@ def test_refusal_names_only_a_way_back_the_cli_accepts():
     with pytest.raises(pr.PersistentReasoningUnsupported) as exc:
         pr.raise_unless(pr.Verdict(False, "x"))
     assert "/reasoning medium" in str(exc.value) and "reset" not in str(exc.value)
+
+
+# ---- gateway end to end: slash parser -> session route -> App Server turn -> /stop -> medium -----------
+
+@pytest.mark.asyncio
+async def test_gateway_slash_selection_drives_a_session_only_app_server_trial(fake_codex, monkeypatch, tmp_path):
+    """The real ``GatewayRunner._handle_message`` dispatch for /reasoning and /stop, the runner's own route
+    resolution, a real AIAgent and CodexAppServerClient against the scripted app-server. Session A: persistent
+    turn with an exec approval round trip, then a persistent turn stopped by /stop, then /reasoning medium.
+    Session B (control) never moves. config.yaml is byte-identical throughout; no openai_runtime anywhere."""
+    import asyncio
+
+    import run_agent
+    import gateway.run as gateway_run
+    from tests.gateway.test_slash_access_dispatch import _make_event, _make_runner, _make_source
+    from tools import terminal_tool
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    cfg = home / "config.yaml"
+    cfg.write_text("model:\n  provider: openai-codex\n  default: gpt-6.3-astra\nagent:\n  reasoning_effort: medium\n",
+                   encoding="utf-8")
+    before = cfg.read_bytes()
+    monkeypatch.setattr(gateway_run, "_hermes_home", home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    codex_route = dict(provider="openai-codex", api_mode="codex_responses",
+                       base_url="https://chatgpt.com/backend-api/codex", api_key="stub")
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: dict(codex_route))  # credentials only
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.setenv("FAKE_TOOL", "approval")
+    hang = tmp_path / "hang-next-turn"
+    monkeypatch.setenv("FAKE_HANG_FILE", str(hang))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda c: fake_codex.bin)
+    approvals: list = []
+    monkeypatch.setattr(terminal_tool, "_get_approval_callback",
+                        lambda: lambda cmd, desc, allow_permanent=False: approvals.append(cmd) or "once")
+
+    runner = _make_runner()
+    runner.session_store.get_model_override.return_value = None  # no persisted /model pin in either session
+    src_a, src_b = _make_source(chat_id="a"), _make_source(chat_id="b", user_id="user2")
+    key_a, key_b = runner._session_key_for_source(src_a), runner._session_key_for_source(src_b)
+
+    def turn_route(src, key):
+        model, rk = runner._resolve_session_agent_runtime(source=src, session_key=key)
+        rc = runner._resolve_session_reasoning_config(source=src, session_key=key, model=model)
+        return runner._resolve_turn_agent_config("go", model, rk, rc), rc
+
+    reply = await runner._handle_message(_make_event("/reasoning persistent", src_a))
+    assert "persistent" in reply and "Codex App Server" in reply, reply
+    route_a, rc_a = turn_route(src_a, key_a)
+    route_b, rc_b = turn_route(src_b, key_b)
+    assert route_a["runtime"]["api_mode"] == "codex_app_server" and rc_a == pr.persistent_config()
+    assert route_b["runtime"]["api_mode"] == "codex_responses" and not pr.is_persistent_config(rc_b)
+
+    agent = run_agent.AIAgent(model=route_a["model"], **route_a["runtime"], quiet_mode=True, skip_context_files=True,
+                              skip_memory=True, reasoning_config=rc_a)
+    agent.session_cwd = str(tmp_path)
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(agent, "_spawn_background_review", lambda **kw: None)
+            first = agent.run_conversation("go")
+            assert first["final_response"] == "effort=persistent decision=accept", first
+            assert approvals == ["echo hi"]  # the exec request went through Hermes's approval gate
+
+            hang.write_text("1")  # the next turn stays silent until /stop
+            runner._running_agents[key_a] = agent
+            task = asyncio.get_running_loop().run_in_executor(None, lambda: agent.run_conversation("long one"))
+            for _ in range(600):
+                if getattr(getattr(agent, "_codex_session", None), "_active_turn_id", None):
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.3)
+            stop_reply = await runner._handle_message(_make_event("/stop", src_a))
+            second = await asyncio.wait_for(task, timeout=30)
+    finally:
+        if getattr(agent, "_codex_session", None) is not None:
+            agent._codex_session.close()
+    print("E2E stop_reply:", stop_reply, "| second:", {k: second.get(k) for k in ("interrupted", "completed", "api_calls")})
+    assert second.get("interrupted") is True and not second.get("completed"), (second, stop_reply)
+    wire = _wire(fake_codex.log)
+    starts = [m["params"] for m in wire if m.get("method") == "turn/start"]
+    assert [s_["effort"] for s_ in starts] == ["persistent", "persistent"]
+    interrupts = [m for m in wire if m.get("method") == "turn/interrupt"]
+    assert interrupts and interrupts[0]["params"]["turnId"] == "tu-2"
+
+    await runner._handle_message(_make_event("/reasoning medium", src_a))
+    back, rc_back = turn_route(src_a, key_a)
+    assert rc_back == {"enabled": True, "effort": "medium"}
+    assert back["runtime"]["api_mode"] == "codex_responses" and back["signature"] != route_a["signature"]
+    assert turn_route(src_b, key_b)[0]["runtime"]["api_mode"] == "codex_responses"
+    assert key_b not in runner._session_reasoning_overrides
+    assert cfg.read_bytes() == before
