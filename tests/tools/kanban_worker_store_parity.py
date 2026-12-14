@@ -230,7 +230,7 @@ PRELOAD = (
 )
 
 
-def _preload() -> None:
+def _preload(modules: tuple = PRELOAD, exclude: str = TOOLS_MODULE) -> None:
     import importlib
     import threading
 
@@ -239,16 +239,16 @@ def _preload() -> None:
     from hermes_cli.version_info import get_version_info
     probe = threading.Thread(target=get_version_info, name="parity-version-probe")
     probe.start()
-    for name in PRELOAD:
+    for name in modules:
         importlib.import_module(name)
     probe.join()
-    if TOOLS_MODULE in sys.modules:
-        raise RuntimeError(f"preload imported {TOOLS_MODULE}; the arms could not load their own copy")
+    if exclude in sys.modules:
+        raise RuntimeError(f"preload imported {exclude}; the arms could not load their own copy")
     if threading.active_count() != 1:
         raise RuntimeError(f"preload started threads, unsafe to fork: {threading.enumerate()}")
 
 
-def _run_forked(job: dict) -> int:
+def _run_forked(job: dict, entry=None) -> int:
     """Child side of ``serve``: become the arm process ``job`` describes, run it, return rc."""
     import random
     import traceback
@@ -262,7 +262,7 @@ def _run_forked(job: dict) -> int:
     random.seed()
     argv = ["--out", job["out"]] + (["--scenario", job["scenario"]] if job.get("scenario") else [])
     try:
-        return main(argv)
+        return (entry or main)(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
     except BaseException:
@@ -273,16 +273,21 @@ def _run_forked(job: dict) -> int:
         sys.stderr.flush()
 
 
-def serve(jobs_path: Path, results_path: Path, max_workers: int) -> int:
+def serve(jobs_path: Path, results_path: Path, max_workers: int, *, entry=None,
+          preload: tuple = PRELOAD, exclude: str = TOOLS_MODULE) -> int:
     """Run every arm in ``jobs_path`` (``[{name, env, out, scenario, log}]``) as a forked child
     of one preloaded interpreter, at most ``max_workers`` at a time; write ``{name: rc}``.
+
+    ``entry(argv)`` is the arm's main (default: this module's ``main``), ``preload`` the modules
+    imported before the fork and ``exclude`` the module the arms override, which ``preload``
+    must not import (the CLI parity test serves its own arms with ``hermes_cli.kanban``).
 
     Each arm is still its own process with its own environment, board home and copy of the
     tools module, running the real entry points; only the interpreter start-up is shared."""
     import gc
 
     jobs = json.loads(jobs_path.read_text(encoding="utf-8"))
-    _preload()
+    _preload(preload, exclude)
     gc.freeze()  # the children's collector leaves the shared preloaded heap alone (fewer COW copies)
     pending, running, rcs = list(jobs), {}, {}
     while pending or running:
@@ -294,7 +299,7 @@ def serve(jobs_path: Path, results_path: Path, max_workers: int) -> int:
             if pid == 0:
                 rc = 70
                 try:
-                    rc = _run_forked(job)
+                    rc = _run_forked(job, entry)
                 finally:
                     os._exit(rc)
             running[pid] = job["name"]

@@ -31,7 +31,6 @@ import json
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -169,7 +168,30 @@ def _arm_main(argv: list[str]) -> int:
         got["opens"], got["store"] = counts["opens"], sorted(set(counts["store"]))
         return got
 
-    oracle.Runner.run, oracle.Runner.run_step = run, run_step
+    parsers = {}
+
+    def cli(self, argv_):
+        # ``oracle.Runner._cli`` with the parser built once per arm instead of once per CLI step
+        # (as the worker twin does, #983); parsing and dispatch are unchanged.
+        import argparse
+        import contextlib
+        import io
+
+        from hermes_cli import kanban as kc
+
+        if "p" not in parsers:
+            wrap = argparse.ArgumentParser(prog="hermes", add_help=False)
+            parsers["p"] = kc.build_parser(wrap.add_subparsers(dest="_top"))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                args = parsers["p"].parse_args(argv_)
+                rc = kc.kanban_command(args)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 2
+        return {"exit": rc, "stdout": out.getvalue(), "stderr": err.getvalue()}
+
+    oracle.Runner.run, oracle.Runner.run_step, oracle.Runner._cli = run, run_step, cli
     return oracle.main(argv)
 
 
@@ -177,28 +199,51 @@ def _arm_main(argv: list[str]) -> int:
 # the test
 # ---------------------------------------------------------------------------
 
-def _arm(tmp_path: Path, name: str, overrides: dict | None = None) -> dict:
-    home = tmp_path / name
-    (home / ".hermes").mkdir(parents=True)
-    out = tmp_path / f"{name}.json"
+def _env(home: Path, overrides: dict | None = None) -> dict:
+    # No PYTHONDONTWRITEBYTECODE (as in the worker twin, #983): bytecode is read from and written
+    # to the checkout's __pycache__, as for the pytest process itself.
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
         "HERMES_HOME": str(home / ".hermes"),
         "PYTHONPATH": str(REPO),
-        "PYTHONDONTWRITEBYTECODE": "1",
     }
     for key in ("TZ", "LANG", "LC_ALL", "SYSTEMROOT", "TMPDIR"):
         if key in os.environ:
             env[key] = os.environ[key]
     if overrides:
         env["KANBAN_ORACLE_MODULE_OVERRIDES"] = json.dumps(overrides)
+    return env
+
+
+def _arms(tmp_path: Path, jobs: dict[str, dict | None]) -> dict[str, dict]:
+    """Run every arm (``name -> overrides``), each in its own process and board home, forked from
+    one zygote that pays the interpreter start-up once (``kanban_worker_store_parity.serve``, the
+    worker twin's helper); each child takes the environment a fresh ``python -m
+    tests.hermes_cli.test_kanban_cli_entrypoint_parity --out F`` of that arm would get."""
+    spec = []
+    for name, overrides in jobs.items():
+        home = tmp_path / name
+        (home / ".hermes").mkdir(parents=True)
+        spec.append({"name": name, "env": _env(home, overrides), "out": str(tmp_path / f"{name}.json"),
+                     "scenario": None, "log": str(tmp_path / f"{name}.log")})
+    zygote_home = tmp_path / "zygote"
+    (zygote_home / ".hermes").mkdir(parents=True)
+    jobs_path, results_path = tmp_path / "jobs.json", tmp_path / "results.json"
+    jobs_path.write_text(json.dumps(spec), encoding="utf-8")
     proc = subprocess.run(
-        [sys.executable, "-m", "tests.hermes_cli.test_kanban_cli_entrypoint_parity", "--out", str(out)],
-        cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8", timeout=900,
-    )
-    assert proc.returncode == 0, f"arm {name} failed rc={proc.returncode}:\n{proc.stderr[-4000:]}"
-    return json.loads(out.read_text(encoding="utf-8-sig"))
+        [sys.executable, "-m", "tests.hermes_cli.test_kanban_cli_entrypoint_parity", "--serve",
+         str(jobs_path), str(results_path), str(len(spec))],
+        cwd=str(REPO), env=_env(zygote_home), capture_output=True, text=True, encoding="utf-8", timeout=900)
+    assert proc.returncode == 0, f"zygote failed rc={proc.returncode}:\n{proc.stderr[-4000:]}"
+    rcs = json.loads(results_path.read_text(encoding="utf-8"))
+    traces = {}
+    for job in spec:
+        rc = rcs.get(job["name"])
+        log = Path(job["log"]).read_text(encoding="utf-8", errors="replace")
+        assert rc == 0, f"arm {job['name']} failed rc={rc}:\n{log[-4000:]}"
+        traces[job["name"]] = json.loads(Path(job["out"]).read_text(encoding="utf-8-sig"))
+    return traces
 
 
 def _first_divergence(oracle, a: dict, b: dict):
@@ -242,9 +287,7 @@ def test_cli_real_entrypoint_parity(tmp_path):
     for name, old, new, _first in CALL_SITE_MUTANTS:
         assert branch_src.count(old) == 1, f"mutant {name}: call site not found exactly once: {old!r}"
         jobs[name] = {"hermes_cli.kanban": str(_write(tmp_path, name, branch_src.replace(old, new)))}
-    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-        futures = {name: pool.submit(_arm, tmp_path, name, ov) for name, ov in jobs.items()}
-        traces = {name: f.result() for name, f in futures.items()}
+    traces = _arms(tmp_path, jobs)
 
     # 1. both arms show every effect the scenario declares (the fixture is valid on each)
     for name in ("baseline", "branch"):
@@ -268,5 +311,24 @@ def test_cli_real_entrypoint_parity(tmp_path):
         assert div[0] == first, f"mutant {name}: first divergence at {div}, expected step {first!r}"
 
 
+# Imported once in the zygote before it forks the arms (the worker twin's list without the
+# override target ``hermes_cli.kanban``, plus the heaviest modules a CLI arm imports anyway; none
+# of them imports ``hermes_cli.kanban``, which ``serve`` checks).
+CLI_PRELOAD = (
+    "httpx", "requests", "tests.hermes_cli.kanban_public_oracle", "hermes_cli.kanban_db",
+    "hermes_cli.kanban_parser", "hermes_cli.kanban_ops", "hermes_cli.gateway", "hermes_cli.config",
+    "hermes_cli.plugins", "hermes_cli.setup", "hermes_cli.auth", "hermes_cli.version_info", "hermes_state",
+    "gateway.status", "gateway.session", "gateway.platforms._shared", "tools.registry", "tools.terminal_tool",
+    "tools.kanban_tools", "tools.async_delegation", "agent.auxiliary_client",
+    "hermes_cli.observability.relay_shared_metrics", "hermes_cli.kanban_headroom", "hermes_cli.kanban_reclaim",
+    "hermes_cli.model_switch", "hermes_cli.kanban_studio_pin",
+)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--serve"]:
+        from tests.tools import kanban_worker_store_parity as parity
+
+        sys.exit(parity.serve(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), entry=_arm_main,
+                              preload=CLI_PRELOAD, exclude="hermes_cli.kanban"))
     sys.exit(_arm_main(sys.argv[1:]))
