@@ -359,19 +359,11 @@ def _in_context(env) -> int:
 # ── tests ────────────────────────────────────────────────────────────────────
 
 _NEEDS_UNANSWERED_FLAG = pytest.mark.xfail(
-    not hasattr(importlib.import_module("gateway.auto_resume"), "UNANSWERED_VOICE_NOTE_KEY"),
     strict=True,
     reason="the replay reaches the model once, but the note row the cancelled turn wrote stays in its "
-           "history (the transcript twice in context) until the gateway flags and retires it "
-           "(ANG-Ventures/hermes-agent#965); drop this marker when that lands",
-)
-
-
-_NEEDS_STT_RETRY = pytest.mark.xfail(
-    not hasattr(importlib.import_module("gateway.run_inbound"), "_STT_RETRY_DELAYS_S"),
-    strict=True,
-    reason="a speech service still starting is not retried until the shared STT retry lands "
-           "(ANG-Ventures/hermes-agent#961); drop this marker when that lands",
+           "history (the transcript twice in context): #965 as merged flags that row unanswered for "
+           "Discord only (gateway/run_inbound.py::_hand_off_voice_after_stop); drop this marker when "
+           "that gate also covers a note the Telegram restart spool replays",
 )
 
 
@@ -686,7 +678,6 @@ async def test_permanent_download_failure_one_visible_error_no_guess(env):
 
 
 @pytest.mark.asyncio
-@_NEEDS_STT_RETRY
 async def test_speech_service_still_starting_after_restart_is_retried_once(env, monkeypatch):
     """Restart before STT; on the next boot the speech service answers 503 once (still loading)."""
     from gateway.run import GatewayRunner
