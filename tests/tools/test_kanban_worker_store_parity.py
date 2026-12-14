@@ -142,6 +142,7 @@ def _write(tmp_path: Path, rel: str, text: str) -> Path:
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.slow_test(180, reason="26 real-entrypoint subprocesses, about 190 CPU-s; 43-48 s alone on a 4-CPU slice; 6 of 16 main push runs ran past 60 s beside 3 xdist workers (t_543a22ca)")
 def test_worker_real_entrypoint_parity(tmp_path):
     changed_src = (REPO / TOOLS_REL).read_text(encoding="utf-8-sig")
     scenario = json.loads(parity.SCENARIO_PATH.read_text(encoding="utf-8-sig"))
