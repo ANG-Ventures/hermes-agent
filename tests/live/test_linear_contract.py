@@ -18,11 +18,11 @@ def _fake(**kw) -> FakeLinear:
     return FakeLinear(team_id=TEAM, client_id="cid", client_secret="csecret", **kw)
 
 
-def _harness(fake: FakeLinear) -> lc.Harness:
+def _harness(fake: FakeLinear, delays=FAST) -> lc.Harness:
     token = lc.mint_token(fake.token_url, "cid", "csecret")
     return lc.Harness(
         lc.LinearClient(fake.api_url, token, TEAM),
-        readback_delays=FAST,
+        readback_delays=delays,
         latency_samples=5,
     )
 
@@ -329,24 +329,24 @@ def test_probe_exception_still_cleans_up_and_reports(monkeypatch):
     # Prism 6c2deacaa554: a quota sample that raises must not skip cleanup or the report.
     with _fake() as fake:
         h = _harness(fake)
-        real = h.c.call
+        sample = lc.synthetic_text(24, 0)
 
-        def call(op, q, variables=None, drop_reply=False):
-            if op == "IssueUpdate" and (variables or {}).get("input", {}).get("title") == lc.synthetic_text(24, 0):
+        def post(url, b, hd, timeout=60.0):
+            if json.loads(b)["variables"].get("input", {}).get("title") == sample:
                 raise TimeoutError("synthetic sample timeout")
-            return real(op, q, variables, drop_reply=drop_reply)
+            return _real_post(url, b, hd)
 
-        monkeypatch.setattr(h.c, "call", call)
+        monkeypatch.setattr(lc, "http_post", post)
         h.check_ordering = lambda: (_ for _ in ()).throw(TimeoutError("probe setup"))
         h.run_all()
         checks = _by_name(h)
-        assert checks["ordering.setup"].status == lc.FAIL
-        assert checks["quotas.latency"].status == lc.FAIL
+        assert checks["ordering.setup"].status == lc.FAIL  # no request involved: a plain failure
+        assert checks["quotas.latency"].status == lc.BLOCK
         assert checks["cleanup.archived"].status == lc.PASS
         assert fake.issues and all(r["archivedAt"] for r in fake.issues.values())
 
 
-def test_cleanup_fails_when_archive_cannot_be_confirmed(monkeypatch):
+def test_cleanup_blocks_when_archive_cannot_be_confirmed(monkeypatch):
     # Prism 0465a3f7ab79
     with _fake() as fake:
         h = _harness(fake)
@@ -356,7 +356,7 @@ def test_cleanup_fails_when_archive_cannot_be_confirmed(monkeypatch):
         monkeypatch.setattr(fake, "_op_Issue", lambda v: ({"issue": None}, RATE_LIMITED[1]))
         h.cleanup()
         chk = _by_name(h)["cleanup.archived"]
-        assert chk.status == lc.FAIL and chk.evidence["not_archived"] == [iid]
+        assert chk.status == lc.BLOCK and chk.evidence["not_archived"] == [iid]
         assert fake.issues[iid]["archivedAt"] is None
 
 
@@ -410,7 +410,7 @@ def test_unsuccessful_updates_are_not_measured_as_applied(monkeypatch):
         h.check_quotas()
         h.check_ordering()
         c = _by_name(h)
-        assert c["idempotent.update"].status == lc.FAIL, c["idempotent.update"]
+        assert c["idempotent.update"].status == lc.BLOCK, c["idempotent.update"]
         assert c["quotas.latency"].status == lc.BLOCK, c["quotas.latency"]
         assert c["ordering.overlapping"].status == lc.BLOCK, c["ordering.overlapping"]
 
@@ -494,7 +494,7 @@ def test_cleanup_archives_a_create_whose_reply_timed_out(monkeypatch):
         assert all(r["archivedAt"] for r in fake.issues.values())
 
 
-def test_cleanup_fails_on_an_unresolved_candidate(monkeypatch):
+def test_cleanup_blocks_and_lists_an_unresolved_candidate(monkeypatch):
     # Prism 6c2deacaa554: lost-reply create, then every read of it is rate-limited.
     with _fake() as fake:
         h = _harness(fake)
@@ -508,7 +508,7 @@ def test_cleanup_fails_on_an_unresolved_candidate(monkeypatch):
         monkeypatch.setattr(fake, "_op_IssuesByToken", lambda v: ({"issues": {"nodes": []}}, None))
         h.cleanup()
         chk = _by_name(h)["cleanup.archived"]
-        assert chk.status == lc.FAIL and sid in chk.evidence["not_archived"], chk
+        assert chk.status == lc.BLOCK and sid in chk.evidence["unresolved"], chk
         assert fake.issues[sid]["archivedAt"] is None
 
 
@@ -537,9 +537,9 @@ def test_a_held_write_fences_newer_writes_until_it_resolves(monkeypatch):
         assert fake.issues[iid]["title"] == "amber four"
 
 
-def test_cleanup_polls_the_marker_of_a_timed_out_create(monkeypatch):
-    # Prism 6c2deacaa554: the committed issue is hidden from the first listing.
-    with _fake(hidden_reads=1) as fake:
+def test_cleanup_rereads_a_timed_out_create_after_the_longest_delay(monkeypatch):
+    # Prism 6c2deacaa554: the committed issue becomes visible only after a delay.
+    with _fake(visibility_lag_s=FAST[-1] / 2) as fake:
         h = _harness(fake)
         assert h.setup()
 
@@ -556,13 +556,13 @@ def test_cleanup_polls_the_marker_of_a_timed_out_create(monkeypatch):
         h.cleanup()
         assert _by_name(h)["cleanup.archived"].status == lc.PASS
         assert all(r["archivedAt"] for r in fake.issues.values())
-        # never visible at all: cleanup must not pass
+        # never visible at all: cleanup cannot resolve it, so it reads BLOCK and lists it
         h2 = _harness(fake)
         h2.states = h.states
         h2.unresolved_tokens.add("[never-1]")
         h2.cleanup()
         chk = _by_name(h2)["cleanup.archived"]
-        assert chk.status == lc.FAIL and "[never-1]" in chk.evidence["not_archived"], chk
+        assert chk.status == lc.BLOCK and "[never-1]" in chk.evidence["unresolved"], chk
 
 
 def test_errored_duplicate_counts_are_not_proof_of_uniqueness(monkeypatch):
@@ -594,18 +594,54 @@ def test_errored_duplicate_counts_are_not_proof_of_uniqueness(monkeypatch):
         assert chk.status == lc.BLOCK, chk
 
 
-def test_overlap_probe_blocks_when_a_worker_raises(monkeypatch):
-    # Prism 7beca5715833: one overlapping update times out before committing.
-    with _fake() as fake:
-        h = _harness(fake)
-        assert h.setup()
+def test_a_timeout_inside_any_check_blocks_that_check_and_no_other(monkeypatch):
+    # The observation rule, once per check: the first request the check makes commits at the
+    # provider and its reply never arrives. That check reads BLOCK; every other check is unchanged.
+    current: list = [None]
+    real_record = lc.Harness.record
 
-        def post(url, b, hd, timeout=60.0):
-            if json.loads(b)["variables"].get("input", {}).get("title", "").endswith(" alpha"):
-                raise TimeoutError("synthetic timeout before commit")
-            return _real_post(url, b, hd)
+    def record(self, name, fn, since=None):
+        def tracked():
+            current[0] = name
+            try:
+                return fn()
+            finally:
+                current[0] = None
 
-        monkeypatch.setattr(lc, "http_post", post)
-        h.check_ordering()
-        chk = _by_name(h)["ordering.overlapping"]
-        assert chk.status == lc.BLOCK, chk
+        return real_record(self, name, tracked, since)
+
+    monkeypatch.setattr(lc.Harness, "record", record)
+    seen: list = []
+    target: list = [None]
+
+    def post(url, b, hd, timeout=60.0):
+        name = current[0]
+        first = name is not None and name not in seen
+        if name is not None:
+            seen.append(name)
+        out = _real_post(url, b, hd)
+        if first and name == target[0]:
+            raise TimeoutError("synthetic: committed, reply never arrived")
+        return out
+
+    monkeypatch.setattr(lc, "http_post", post)
+
+    def run(name):
+        target[0] = name
+        seen.clear()
+        with _fake() as fake:
+            h = _harness(fake, delays=(0.0, 0.01, 0.02))
+            h.run_all()
+            assert all(r["archivedAt"] for r in fake.issues.values()), name  # nothing left behind
+        return {c.name: c for c in h.checks}
+
+    base = run(None)
+    probed = [n for n in dict.fromkeys(seen) if n != "setup.states"]  # no states, no run
+    assert len(probed) >= 17, probed
+    for name in probed:
+        got = run(name)
+        assert got[name].status == lc.BLOCK and got[name].evidence["not_observed"], (name, got[name])
+        # lost_response.<k> needs identity.<k> to PASS before it sends
+        allowed = {name, name.replace("identity.", "lost_response.")}
+        changed = {n for n in base if n not in allowed and got[n].status != base[n].status}
+        assert changed == set(), (name, changed)

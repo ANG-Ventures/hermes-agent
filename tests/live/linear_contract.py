@@ -23,6 +23,14 @@ serialise writes per issue, give each a sequence number, and advance the fence
 only once the write is confirmed (by its reply, or by read-back when the reply
 is lost). A write whose sequence is at or below the fence is stale and is never
 sent, so a delayed old mutation cannot override newer data.
+
+Observation rule: every request goes through ``LinearClient.call``, which counts
+any request that did not end in a seen, successful reply (a transport error or
+timeout, an HTTP error, a GraphQL error, a mutation with ``success: false``).
+The caller names the error that IS the measurement (not found on a read-back, a
+duplicate rejection, a size rejection) with ``expect=``; a reply dropped on
+purpose by the local proxy is not counted. ``Harness.record`` turns any check
+that saw a counted request into BLOCK: it did not observe what it would claim.
 """
 
 from __future__ import annotations
@@ -102,6 +110,9 @@ METER_HEADER = re.compile(r"ratelimit|complexity", re.I)
 # limit, auth or service error (live: "Argument Validation Error", INVALID_INPUT).
 SIZE_REJECTION = re.compile(r"validation|too long|too large|\blength\b", re.I)
 NOT_FOUND = re.compile(r"not found", re.I)
+# live: "conflict on insert of Issue"; the fake: "Entity already exists".
+DUPLICATE = re.compile(r"conflict on insert|already exists", re.I)
+ALREADY_ARCHIVED = re.compile(r"already archived", re.I)
 SECRET_SHAPES = re.compile(
     r"(bearer\s+|access_token\W{1,4}|client_secret\W{1,4})[A-Za-z0-9._~+/=-]+", re.I
 )
@@ -248,6 +259,8 @@ class LinearClient:
         self.candidate_issue_ids: list[str] = []
         self.secrets: list[str] = [token] if token else []
         self.meter: list[Response] = []
+        # One line per request that did not end in a seen, successful reply (the rule).
+        self.unexpected: list[str] = []
 
     def check_team_pin(self, op: str, variables: dict) -> None:
         """Refuse a mutation unless every team is the pinned one and every issue is ours."""
@@ -282,9 +295,11 @@ class LinearClient:
         query: str,
         variables: dict | None = None,
         drop_reply: bool = False,
+        expect: re.Pattern | None = None,
     ) -> Response:
         variables = variables or {}
-        if query.lstrip().startswith("mutation"):
+        mutation = query.lstrip().startswith("mutation")
+        if mutation:
             self.check_team_pin(op, variables)
             supplied = variables["input"].get("id") if op == "IssueCreate" else None
             if supplied and supplied not in self.candidate_issue_ids:
@@ -295,14 +310,18 @@ class LinearClient:
             "operationName": op,
         }).encode()
         t0 = time.monotonic()
-        status, headers, raw = http_post(
-            self.api_url,
-            body,
-            {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._token}",
-            },
-        )
+        try:
+            status, headers, raw = http_post(
+                self.api_url,
+                body,
+                {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self._token}",
+                },
+            )
+        except Exception as exc:
+            self.unexpected.append(f"{op}: no reply ({type(exc).__name__})")
+            raise
         latency = time.monotonic() - t0
         if drop_reply:
             raise LostResponse(op)
@@ -316,6 +335,18 @@ class LinearClient:
         if errors:  # redact before anything truncates or renders the error text
             errors = json.loads(self.scrub(json.dumps(errors)))
         resp = Response(op, status, payload.get("data"), errors, headers, latency)
+        if resp.errors:
+            miss = None if expect and expect.search(resp.error_excerpt()) else resp.error_excerpt()[:160]
+        elif status != 200:
+            miss = f"HTTP {status}"
+        elif mutation and not any(
+            isinstance(v, dict) and v.get("success") for v in (resp.data or {}).values()
+        ):
+            miss = "success=false"
+        else:
+            miss = None
+        if miss:
+            self.unexpected.append(f"{op}: {miss}")
         if op == "IssueCreate" and not resp.errors:
             created = (resp.data or {}).get("issueCreate") or {}
             got = created.get("issue") or {}
@@ -438,11 +469,13 @@ class Harness:
         return None if r.errors or issues is None else issues.get("nodes") or []
 
     def read_issue(self, issue_id: str) -> dict | None:
-        return (self.c.call("Issue", Q_ISSUE, {"id": issue_id}).data or {}).get("issue")
+        return (self.c.call("Issue", Q_ISSUE, {"id": issue_id}, expect=NOT_FOUND).data or {}).get(
+            "issue"
+        )
 
     def classify(self, issue_id: str) -> str:
         """ours | foreign | absent | unresolved. Owns the id only when it reads back as ours."""
-        r = self.c.call("Issue", Q_ISSUE, {"id": issue_id})
+        r = self.c.call("Issue", Q_ISSUE, {"id": issue_id}, expect=NOT_FOUND)
         got = (r.data or {}).get("issue")
         if not got:
             # Only a not-found reply is absence; a rate-limit or service error proves nothing.
@@ -472,7 +505,10 @@ class Harness:
                 return val, waited
         return None, None
 
-    def record(self, name: str, fn: Callable[[], tuple[str, dict]]) -> Check:
+    def record(
+        self, name: str, fn: Callable[[], tuple[str, dict]], since: int | None = None
+    ) -> Check:
+        mark = len(self.c.unexpected) if since is None else since
         try:
             status, ev = fn()
         except Blocked as exc:
@@ -482,6 +518,9 @@ class Harness:
                 FAIL,
                 {"error": self.c.scrub(f"{type(exc).__name__}: {exc}")[:400]},
             )
+        missed = self.c.unexpected[mark:]
+        if missed:  # the rule: a request this check made was not answered, so it concludes nothing
+            status, ev = BLOCK, {**ev, "not_observed": missed[:5], "requests_not_observed": len(missed)}
         chk = Check(name, status, json.loads(self.c.scrub(json.dumps(ev))))
         self.checks.append(chk)
         return chk
@@ -515,6 +554,7 @@ class Harness:
             )
         sid = str(uuid.uuid4())
         ev: dict = {"supplied_id": sid, "reply_dropped": lost}
+        tok = None
         if kind == "issue":
             title, tok = self._title()
             inp = {
@@ -532,8 +572,7 @@ class Harness:
             )
 
             def count():
-                nodes = self._nodes_by_token(tok)
-                return None if nodes is None else len(nodes)
+                return len(self._nodes_by_token(tok) or [])
 
         else:
             parent = self.create_issue()
@@ -544,16 +583,13 @@ class Harness:
 
                 def reader(i):
                     return (
-                        self.c.call("Comment", Q_COMMENT, {"id": i}).data or {}
+                        self.c.call("Comment", Q_COMMENT, {"id": i}, expect=NOT_FOUND).data or {}
                     ).get("comment")
 
-                def count():
+                def count():  # an errored lookup is counted by the client: BLOCK
                     r = self.c.call("IssueComments", Q_ISSUE_COMMENTS, {"id": parent})
-                    got = ((r.data or {}).get("issue") or {}).get("comments")
-                    if r.errors or got is None:
-                        return None  # an errored lookup is missing evidence, not zero
-                    nodes = got.get("nodes") or []
-                    return sum(marker in (n.get("body") or "") for n in nodes)
+                    nodes = (((r.data or {}).get("issue") or {}).get("comments") or {}).get("nodes")
+                    return sum(marker in (n.get("body") or "") for n in nodes or [])
 
             else:
                 other = self.create_issue()
@@ -573,21 +609,19 @@ class Harness:
 
                 def reader(i):
                     return (
-                        self.c.call("Relation", Q_RELATION, {"id": i}).data or {}
+                        self.c.call("Relation", Q_RELATION, {"id": i}, expect=NOT_FOUND).data or {}
                     ).get("issueRelation")
 
                 def count():
                     r = self.c.call("IssueRelations", Q_ISSUE_RELATIONS, {"id": parent})
-                    got = ((r.data or {}).get("issue") or {}).get("relations")
-                    if r.errors or got is None:
-                        return None
-                    nodes = got.get("nodes") or []
-                    return sum(
-                        (n.get("relatedIssue") or {}).get("id") == other for n in nodes
-                    )
+                    nodes = (((r.data or {}).get("issue") or {}).get("relations") or {}).get("nodes")
+                    return sum((n.get("relatedIssue") or {}).get("id") == other for n in nodes or [])
 
+        if tok:
+            self.unresolved_tokens.add(tok)
         try:
             first = self.c.call(op, q, var, drop_reply=lost)
+            self.unresolved_tokens.discard(tok)  # a reply arrived
             if first.errors:
                 raise Blocked(
                     f"{op} with caller id rejected: {first.error_excerpt()}"
@@ -617,9 +651,11 @@ class Harness:
                 }
             raise Blocked(f"{op}: record not readable by the caller id")
         ev["readback_delay_s"] = round(waited, 3)
-        if kind == "issue" and lost and not self.adopt(sid):
-            return FAIL, {**ev, "adopt": "read-back lacks the pinned team or this run's marker"}
-        dup = self.c.call(op, q, var)
+        if kind == "issue" and lost:
+            if not self.adopt(sid):
+                return FAIL, {**ev, "adopt": "read-back lacks the pinned team or this run's marker"}
+            self.unresolved_tokens.discard(tok)
+        dup = self.c.call(op, q, var, expect=DUPLICATE)
         # Inspect any returned id even on an error reply: an error does not prove no side effect.
         dup_node = next(
             (v for v in ((dup.data or {}).get(field_) or {}).values() if isinstance(v, dict)),
@@ -635,13 +671,8 @@ class Harness:
         for d in self.delays:
             self.sleep(d)
             samples.append(count())
-        n = max((x for x in samples if x is not None), default=None)
+        n = max(samples, default=0)
         ev["records_with_marker"], ev["count_samples"] = n, samples
-        if n is not None and n > 1:
-            return FAIL, ev
-        if samples[-1] is None:
-            # A late duplicate could be hiding behind the failed lookups: no uniqueness proof.
-            raise Blocked(f"duplicate count errored at the end of the window: samples={samples}")
         return (PASS if n == 1 else FAIL), ev
 
     # ------------------------------------------------------------ 3 ordering
@@ -650,65 +681,31 @@ class Harness:
 
         def overlapping():
             a, b = f"{VOCAB[10]} alpha", f"{VOCAB[11]} beta"
-            barrier, replies, raised = threading.Barrier(2), {}, {}
+            barrier, stamps = threading.Barrier(2), {}
 
             def send(t):
                 barrier.wait()
                 try:
-                    replies[t] = self.c.call(
-                        "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}}
-                    )
-                except Exception as exc:  # noqa: BLE001 - a lost worker is an unconfirmed write
-                    raised[t[:12]] = f"{type(exc).__name__}: {exc}"[:200]
+                    r = self.c.call("IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}})
+                    stamps[t[:12]] = (((r.data or {}).get("issueUpdate") or {}).get("issue") or {}).get("updatedAt")
+                except Exception:  # noqa: BLE001 - the client counted it; the check reads BLOCK
+                    pass
 
             ts = [threading.Thread(target=send, args=(t,)) for t in (a, b)]
             [t.start() for t in ts]
             [t.join() for t in ts]
             final = self.read_issue(iid)["title"]
-            ev = {
-                "final_title": final,
-                "not_applied": [
-                    r.error_excerpt() or "success=false"
-                    for r in replies.values()
-                    if not succeeded(r, "issueUpdate")
-                ]
-                + [f"raised {e}" for e in raised.values()],
-                "reply_updatedAt": {
-                    t[:12]: (((r.data or {}).get("issueUpdate") or {}).get("issue") or {}).get("updatedAt")
-                    for t, r in replies.items()
-                },
-            }
-            if ev["not_applied"]:
-                raise Blocked(f"an overlapping update was not applied, ordering not measured: {ev['not_applied']}")
+            ev = {"final_title": final, "reply_updatedAt": stamps}
             return (PASS if final in (a, b) else FAIL), ev
 
         def late():
             new, old = f"{VOCAB[12]} newer", f"{VOCAB[13]} older"
-            r1 = self.c.call(
-                "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": new}}
-            )
-            r2 = self.c.call(
-                "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": old}}
-            )
-            def applied(r):
-                return succeeded(r, "issueUpdate")
-
-            if not applied(r1):
-                raise Blocked(f"newer write not applied, nothing to override: {r1.error_excerpt()[:200]}")
-            if not applied(r2):
-                # No precondition was sent, so an error here is not a stale-write rejection.
-                raise Blocked(f"older write errored (inconclusive): {r2.error_excerpt()[:200]}")
+            for t in (new, old):
+                self.c.call("IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}})
             final = self.read_issue(iid)["title"]
             if final not in (new, old):
                 return FAIL, {"final_title": final}
-            winner = (
-                "old (last writer wins)"
-                if final == old
-                else "new"
-                if final == new
-                else final
-            )
-            return PASS, {"winner": winner, "both_applied": True}
+            return PASS, {"winner": "old (last writer wins)" if final == old else "new"}
 
         def stale_rejection():
             shape = self.c.call("UpdateInputShape", Q_UPDATE_INPUT).data or {}
@@ -763,32 +760,28 @@ class Harness:
             iid = self.create_issue()
             t = f"{VOCAB[17]} same twice"
             rs, reads = [], []
-            for _ in (1, 2):  # each update confirmed and read back before the next is sent
+            for _ in (1, 2):  # each update read back before the next is sent
                 rs.append(
                     self.c.call("IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}})
                 )
                 reads.append((self.read_issue(iid) or {}).get("title"))
             ev = {
-                "not_applied": [
-                    r.error_excerpt() or "success=false" for r in rs if not succeeded(r, "issueUpdate")
-                ],
                 "readbacks": reads,
                 "updatedAt": [
                     (((r.data or {}).get("issueUpdate") or {}).get("issue") or {}).get("updatedAt")
                     for r in rs
                 ],
             }
-            return (PASS if not ev["not_applied"] and reads == [t, t] else FAIL), ev
+            return (PASS if reads == [t, t] else FAIL), ev
 
         def archive():
             iid = self.create_issue()
             r1 = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid})
             a1 = (self.read_issue(iid) or {}).get("archivedAt")
-            r2 = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid})
+            r2 = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid}, expect=ALREADY_ARCHIVED)
             a2 = (self.read_issue(iid) or {}).get("archivedAt")
             ev = {
-                "first": r1.error_excerpt() or "ok",
-                "repeat": r2.error_excerpt() or "ok",
+                "repeat": r2.error_excerpt()[:200] or "ok",
                 "archivedAt": [a1, a2],
                 "delete": "not exercised: the mirror archives, never deletes",
             }
@@ -807,11 +800,9 @@ class Harness:
                 text = synthetic_text(n, n)
                 r = send(text)
                 if r.errors:
-                    # A size rejection needs a size diagnostic AND a smaller size accepted in
-                    # this probe; otherwise a generic validation error would read as a limit.
-                    size = bool(SIZE_REJECTION.search(r.error_excerpt())) and any(
-                        row.get("exact") for row in rows
-                    )
+                    # Only a size diagnostic gets here uncounted (expect=SIZE_REJECTION). It is a
+                    # limit only if a smaller size round-tripped in this probe.
+                    size = any(row.get("exact") for row in rows)
                     rows.append({
                         "chars": n,
                         "accepted": False,
@@ -819,7 +810,7 @@ class Harness:
                         "rejection": r.error_excerpt()[:200],
                     })
                     if not size and worst == PASS:
-                        worst = BLOCK  # a rate-limit/auth/service error measured nothing
+                        worst = BLOCK
                     continue
                 back = read(r) or ""
                 exact = back == text
@@ -835,7 +826,10 @@ class Harness:
 
         def upd(fieldname):
             return lambda t: self.c.call(
-                "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {fieldname: t}}
+                "IssueUpdate",
+                M_ISSUE_UPDATE,
+                {"id": iid, "input": {fieldname: t}},
+                expect=SIZE_REJECTION,
             )
 
         def comment(t):
@@ -843,6 +837,7 @@ class Harness:
                 "CommentCreate",
                 M_COMMENT_CREATE,
                 {"input": {"issueId": iid, "body": t}},
+                expect=SIZE_REJECTION,
             )
 
         def read_comment(r):
@@ -852,9 +847,9 @@ class Harness:
             got, _ = self.readback(
                 cid,
                 bool,
-                lambda i: (self.c.call("Comment", Q_COMMENT, {"id": i}).data or {}).get(
-                    "comment"
-                ),
+                lambda i: (
+                    self.c.call("Comment", Q_COMMENT, {"id": i}, expect=NOT_FOUND).data or {}
+                ).get("comment"),
             )
             return (got or {}).get("body")
 
@@ -880,15 +875,13 @@ class Harness:
             iid = self.create_issue()
             seen = {}
             for name in (*REQUIRED_STATES, "Todo"):
-                r = self.c.call(
+                self.c.call(
                     "IssueUpdate",
                     M_ISSUE_UPDATE,
                     {"id": iid, "input": {"stateId": self.states[name]}},
                 )
                 got = (self.read_issue(iid) or {}).get("state", {}).get("name")
-                seen[name if name not in seen else f"{name} (back from Archived)"] = (
-                    got if not r.errors else "error: " + r.error_excerpt()[:120]
-                )
+                seen[name if name not in seen else f"{name} (back from Archived)"] = got
             ok = all(k.split(" ")[0] == v for k, v in seen.items())
             return (PASS if ok else FAIL), {"set_to_readback": seen}
 
@@ -898,17 +891,16 @@ class Harness:
     def check_quotas(self) -> None:
         def latency():
             iid = self.create_issue()
-            lat = []
-            for i in range(self.samples):
-                r = self.c.call(
+            lat = [
+                self.c.call(
                     "IssueUpdate",
                     M_ISSUE_UPDATE,
                     {"id": iid, "input": {"title": synthetic_text(24, i)}},
-                )
-                if succeeded(r, "issueUpdate"):
-                    lat.append(r.latency_s)
+                ).latency_s
+                for i in range(self.samples)
+            ]
             if len(lat) < 2:
-                raise Blocked(f"only {len(lat)} successful mutations")
+                raise Blocked(f"only {len(lat)} mutations")
             q = statistics.quantiles(lat, n=20, method="inclusive")
             return PASS, {
                 "samples": len(lat),
@@ -944,72 +936,62 @@ class Harness:
     # ------------------------------------------------------------- 8 cleanup
     def cleanup(self) -> None:
         def run():
-            rows, bad = [], []
-            # A create whose reply never came back (timeout) has no id: sweep the pinned team
-            # for this run's marker and treat every hit as a candidate.
-            sweep = self.c.call(
-                "IssuesByToken",
-                Q_ISSUES_BY_TOKEN,
-                {"team": self.c.team_id, "tok": f"[{self.run_tag}-"},
-            )
-            hits = ((sweep.data or {}).get("issues") or {}).get("nodes") or []
-            if sweep.errors or len(hits) >= 50:
-                bad.append("marker-sweep")
-                rows.append({"sweep": sweep.error_excerpt()[:160] or f"{len(hits)} hits: may be truncated"})
-            # A timed-out create may surface after the sweep: poll its own marker across the
-            # read-back window; one never seen is unresolved, never a pass.
+            rows, bad, unresolved = [], [], []
+            # A create with no confirmed outcome (reply lost or timed out) may still land:
+            # re-read it after the longest read-back delay, by its proposed id or its marker.
+            open_ids = [i for i in self.c.candidate_issue_ids if i not in self.c.owned_issue_ids]
+            if open_ids or self.unresolved_tokens:
+                self.sleep(max(self.delays))
             for tok in sorted(self.unresolved_tokens):
-                found, _ = self.readback(tok, bool, self._nodes_by_token)
-                if found is None:
-                    bad.append(tok)
-                    rows.append({"token": tok, "note": f"create reply lost; marker not seen in {sum(self.delays)}s"})
-                hits += found or []
-            for n in hits:
-                if n.get("id") and n["id"] not in self.c.candidate_issue_ids:
-                    self.c.candidate_issue_ids.append(n["id"])
-            # A candidate (reply lost or rejected) is touched only if it reads back as ours.
-            for cid in self.c.candidate_issue_ids:
+                nodes = self._nodes_by_token(tok)
+                if not nodes:
+                    unresolved.append(tok)
+                open_ids += [n["id"] for n in nodes or [] if n["id"] not in open_ids]
+            for cid in open_ids:
                 if cid in self.c.owned_issue_ids:
                     continue
-                how = self.classify(cid)
+                how = self.classify(cid)  # owns it only if it reads back as ours
                 if how == "unresolved":
-                    bad.append(cid)  # may exist and be active: never a pass
-                    rows.append({"id": cid, "note": "candidate unresolved: lookup errored; untouched"})
+                    unresolved.append(cid)
                 elif how != "ours":
-                    rows.append({"id": cid, "note": f"candidate {how}; untouched"})
+                    rows.append({"id": cid, "note": f"proposed id {how}; untouched"})
+            def tried(*args, **kw):
+                try:
+                    return self.c.call(*args, **kw)
+                except Exception:  # noqa: BLE001 - counted by the client (BLOCK); keep archiving
+                    return None
+
             for iid in list(self.c.owned_issue_ids):
-                up = self.c.call(
+                tried(
                     "IssueUpdate",
                     M_ISSUE_UPDATE,
                     {"id": iid, "input": {"stateId": self.states["Archived"]}},
                 )
-                ar = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid})
-                rd = self.c.call("Issue", Q_ISSUE, {"id": iid})
-                got = (rd.data or {}).get("issue")
+                tried("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid}, expect=ALREADY_ARCHIVED)
+                rd = tried("Issue", Q_ISSUE, {"id": iid}, expect=NOT_FOUND)
+                got = ((rd.data if rd else None) or {}).get("issue") or {}
                 row = {
                     "id": iid,
-                    "state": ((got or {}).get("state") or {}).get("name"),
-                    "archivedAt": (got or {}).get("archivedAt"),
+                    "state": (got.get("state") or {}).get("name"),
+                    "archivedAt": got.get("archivedAt"),
                 }
-                errs = [r.error_excerpt()[:160] for r in (up, ar, rd) if r.errors]
-                if errs:
-                    row["errors"] = errs
                 rows.append(row)
-                # Owned means its creation was confirmed: unreadable is a failure, never "not created".
                 if not row["archivedAt"] or row["state"] != "Archived":
                     bad.append(iid)
-            return (FAIL if bad else PASS), {"issues": rows, "not_archived": bad}
+            ev = {"issues": rows, "not_archived": bad, "unresolved": unresolved}
+            return (BLOCK if unresolved else FAIL if bad else PASS), ev
 
         self.record("cleanup.archived", run)
 
     # ---------------------------------------------------------------- driver
     def _group(self, name: str, fn: Callable[[], None]) -> None:
         """Probe setup outside record() (a shared issue) fails as one named check."""
+        mark = len(self.c.unexpected)
         try:
             fn()
         except Exception as exc:  # noqa: BLE001 - report it and keep going to cleanup
             msg = self.c.scrub(f"{type(exc).__name__}: {exc}")[:400]  # scrub before truncating
-            self.record(f"{name}.setup", lambda: (FAIL, {"error": msg}))
+            self.record(f"{name}.setup", lambda: (FAIL, {"error": msg}), since=mark)
 
     def run_all(self) -> list[Check]:
         try:
