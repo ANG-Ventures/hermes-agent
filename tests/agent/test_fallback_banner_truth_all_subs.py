@@ -206,3 +206,20 @@ def test_statusless_unknown_text_keeps_floor_and_dead_letter(_home, monkeypatch)
     assert fp.UNCLASSIFIED_CAUSE in row["notice_text"], row["notice_text"]
     dead = _dead(_home)
     assert len(dead) == 1 and fp.FLOOR_CAUSE in dead[0]["floors"], dead
+
+
+def test_statusless_hash_only_timeout_head_and_detail_agree(_home, monkeypatch):
+    # Prism #996 round 2 (6dbcf5534935): a statusless timeout whose text the
+    # ledger cannot class carries only err_hash. The head must read the same
+    # evidence as the detail, so both say "unclassified error" instead of
+    # "(connection dropped)" over "unclassified error".
+    _ledger_failover(monkeypatch, RuntimeError("getaddrinfo failed"), FailoverReason.timeout)
+    row = _rows(_home)[0]
+    assert row["err_hash"] and not row.get("err_head") and row["http_status"] is None
+    assert row["trigger_class"] == "unclassified"
+    text = row["notice_text"]
+    label, detail = _label_detail(text)
+    assert label == fp.UNCLASSIFIED_CAUSE, text
+    assert detail.startswith(fp.UNCLASSIFIED_CAUSE), text
+    a, b = _cls(label, detail)
+    assert a == b, (a, b, text)

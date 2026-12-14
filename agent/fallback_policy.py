@@ -1609,6 +1609,20 @@ def _window_cause(row: Mapping[str, Any], t: str) -> Optional[str]:
     return words
 
 
+def _has_error_evidence(row: Mapping[str, Any]) -> bool:
+    """True when the ledger captured error evidence it could not class: error
+    text (``err_head``/``err_text``, or ``err_hash`` for statusless exception
+    text) or an HTTP status. The runtime's own stale-call give-up text with no
+    status is not evidence: it is the timeout class itself. One predicate for
+    the head label and the detail, so the two cannot disagree (t_11b1ba0e,
+    Prism 6dbcf5534935)."""
+    if row.get("http_status") is not None:
+        return True
+    if row.get("stale_giveup"):
+        return False
+    return bool(row.get("err_head") or row.get("err_text") or row.get("err_hash"))
+
+
 def _reason_only_cause(row: Mapping[str, Any]) -> Optional[str]:
     """The head label's own words for an unclassified row with no error
     evidence (no text, no HTTP status), or whose only text is the runtime's
@@ -1618,9 +1632,7 @@ def _reason_only_cause(row: Mapping[str, Any]) -> Optional[str]:
     dropped): ... — unclassified error"). Any other text (``err_hash`` set by
     the ledger) keeps the floor and its dead-letter evidence. None when the
     reason has no label of its own (the head falls to its generic floor too)."""
-    evidence = (row.get("err_head") or row.get("err_text") or row.get("err_hash")
-                or row.get("http_status") is not None)
-    if evidence and not (row.get("stale_giveup") and row.get("http_status") is None):
+    if _has_error_evidence(row):
         return None
     reason = row.get("display_reason") or row.get("reason")
     if not reason:
@@ -2302,7 +2314,7 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
             return entry.cause
     if (cls in (None, "unclassified") and cause == UNCLASSIFIED_CAUSE
             and row.get("reason") in _STATUS_CAUSE_REASONS
-            and (row.get("err_head") or row.get("http_status") is not None)):
+            and _has_error_evidence(row)):
         # The ledger read the error and could not class it, so a status-derived
         # capacity/connection label ("provider overloaded" for any 503) is a
         # claim nothing backs: label and detail come from the one class
