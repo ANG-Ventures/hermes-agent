@@ -640,6 +640,9 @@ class TelegramAdapter(BasePlatformAdapter):
         self._update_receipts_loaded: set = set()
         self._update_receipts_dirty: set = set()
         self._update_receipt_flush: Optional[asyncio.Task] = None
+        # Last update_id per bot survives restarts; the first update after one is checked for a gap.
+        from plugins.platforms.telegram.restart_gap import RestartGapCheck
+        self._restart_gap = RestartGapCheck(self._update_receipt_dir)
         self._bot: Optional[Bot] = None
         self._webhook_mode: bool = False
         self._mention_patterns = self._compile_mention_patterns()
@@ -1976,6 +1979,12 @@ class TelegramAdapter(BasePlatformAdapter):
         except (TypeError, ValueError):
             return
 
+        restart_gap = getattr(self, "_restart_gap", None)
+        if restart_gap is not None:
+            bot_id = self._intake_bot_id(update)
+            if bot_id is not None:
+                restart_gap.observe(bot_id, update_id)
+
         previous = self._intake_last_update_id
         # Telegram can redeliver an update (retry after a failed confirm) and
         # PTB may dispatch out of order across queue drains; only a forward
@@ -2006,6 +2015,17 @@ class TelegramAdapter(BasePlatformAdapter):
             getattr(user, "id", None),
             _intake_update_kind(update),
         )
+
+    def _intake_bot_id(self, update) -> Optional[int]:
+        """The receiving bot's id, or None before the bot is initialised."""
+        for get in (lambda: self._bot, getattr(update, "get_bot", lambda: None)):
+            try:
+                bot = get()
+                if bot is not None:
+                    return int(bot.id)
+            except Exception:
+                continue
+        return None
 
     async def _skip_stale_backlog_update(self, update) -> bool:
         """True when ``update`` is stale backlog and must not reach any handler group.
