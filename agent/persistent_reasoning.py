@@ -101,6 +101,23 @@ def _profile(provider: Any):
         return None
 
 
+def _serves_routed_profile() -> bool:
+    """True when this task runs for a profile other than the process's own (a HERMES_HOME override or a bound
+    secret scope naming another home). Fails closed: an unreadable answer counts as routed."""
+    try:
+        from agent.secret_scope import _SECRET_SCOPE
+        from hermes_constants import get_routing_process_hermes_home, get_hermes_home_override, hermes_home_key
+
+        own = hermes_home_key(get_routing_process_hermes_home())
+        bound = _SECRET_SCOPE.get()
+        if bound is not None and bound.profile_home and hermes_home_key(bound.profile_home) != own:
+            return True
+        override = get_hermes_home_override()
+        return override is not None and hermes_home_key(override) != own
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def session_api_mode(provider: Any, api_mode: Any, reasoning_config: Any) -> Any:
     """The api_mode a session's turn runs on: a persistent ``openai-codex`` session runs on the official Codex App
     Server; everything else keeps ``api_mode``. Session scoped: no config is read or written."""
@@ -123,6 +140,10 @@ def route_verdict(*, provider: Any, model: Any, api_mode: Any) -> Verdict:
         if name != _CODEX_PROVIDER:
             return Verdict(False, f"the Codex App Server trial is for provider `{_CODEX_PROVIDER}` (ChatGPT sign-in); "
                                   f"this session's provider is `{provider}`; {_APP_SERVER_GUIDANCE}")
+        if _serves_routed_profile():
+            return Verdict(False, "this session runs for a served profile other than the gateway's launch profile, "
+                                  "and the Codex App Server signs in with the launch profile's Codex account "
+                                  "(CODEX_HOME); the trial runs only in the launch profile")
         return Verdict(True, "official Codex App Server, turn/start effort=persistent on the ChatGPT subscription "
                              "(this session only); ChatGPT sign-in and catalog support are checked before every turn")
     if api_mode == "codex_responses":

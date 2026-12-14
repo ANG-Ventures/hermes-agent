@@ -722,6 +722,23 @@ def test_fallback_chain_never_activates_for_a_persistent_session():
     assert agent.provider == "openai-codex" and pr.is_persistent_config(agent.reasoning_config)
 
 
+def test_a_served_non_launch_profile_is_refused(tmp_path):
+    """Prism f176b9ec73e3: the App Server inherits the launch process's CODEX_HOME sign-in, so a routed profile
+    would run on another profile's ChatGPT account; refused at selection and execution."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    assert pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server").supported
+    token = set_hermes_home_override(tmp_path / "other-profile")
+    try:
+        verdict = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server")
+        assert not verdict.supported and "launch profile" in verdict.reason
+        assert not pr.selection_verdict("openai-codex", ASTRA, api_mode="codex_responses").supported
+        with pytest.raises(pr.PersistentReasoningUnsupported):
+            pr.require_supported(_agent())
+    finally:
+        reset_hermes_home_override(token)
+
+
 def test_refusal_names_only_a_way_back_the_cli_accepts():
     """Prism 2d37865cc2b7: the CLI has no `/reasoning reset`, so refusals point at `/reasoning medium` only."""
     with pytest.raises(pr.PersistentReasoningUnsupported) as exc:
