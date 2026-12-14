@@ -14,9 +14,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 _SKILLS_BLOCK_RE = re.compile(r"<available_skills>.*?</available_skills>", re.DOTALL)
 
-# A rendered skill entry is ``    - name: desc`` (or ``    - name``); category headers use two
-# leading spaces, so the four-space + ``- `` prefix isolates skill lines.
-_SKILL_LINE_PREFIX = "    - "
+# A rendered skill entry is ``    - name: desc`` (or ``    - name``) under a category header, or
+# ``  - name: desc`` when its header only repeated the name and was dropped. Category headers are
+# ``  category:`` with no ``- ``, so either bullet prefix isolates skill lines.
+_SKILL_LINE_PREFIXES = ("    - ", "  - ")
 
 # Posture-demoted categories render all visible skill names on one shared line.
 _NAMES_ONLY_LINE_RE = re.compile(r"^  .+ \[names only\]: (?P<names>.+)$")
@@ -120,9 +121,9 @@ def _compute_skills_breakdown(skills_block: str) -> List[Dict[str, Any]]:
                 shared = shared_base + (1 if index < shared_remainder else 0)
                 append_entry(name, index_line_bytes=name_bytes[index] + shared, index_line_total_bytes=line_bytes,
                              index_line_shared_bytes=shared, index_line_skill_count=len(names))
-        elif line.startswith(_SKILL_LINE_PREFIX):
+        elif line.startswith(_SKILL_LINE_PREFIXES):
             # Partition on ``": "`` (not ``:``) so namespaced names like ``codex:rescue`` stay intact.
-            name = line[len(_SKILL_LINE_PREFIX):].partition(": ")[0].strip()
+            name = line.lstrip(" ")[2:].partition(": ")[0].strip()
             if name:
                 append_entry(name, index_line_bytes=line_bytes, index_line_total_bytes=line_bytes,
                              index_line_shared_bytes=0, index_line_skill_count=1)
