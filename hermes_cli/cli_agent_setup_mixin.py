@@ -358,7 +358,8 @@ class CLIAgentSetupMixin:
         # A persistent openai-codex session runs on the official Codex App Server (session only, t_470c9456).
         resolved_routing = (
             resolved_provider,
-            session_api_mode(resolved_provider, runtime.get("api_mode", self.api_mode), self.reasoning_config),
+            session_api_mode(resolved_provider, runtime.get("api_mode", self.api_mode),
+                             getattr(self, "reasoning_config", None)),
             runtime.get("command"), list(runtime.get("args") or []))
         # A callable api_key is a bearer-token provider (Azure Entra ID): the OpenAI SDK
         # invokes it per request, so skip string validation / placeholder substitution.
