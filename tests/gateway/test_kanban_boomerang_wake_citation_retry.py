@@ -9,6 +9,7 @@ write path (kanban_db._validate_comment_args) refuses the comment exactly as on 
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -129,6 +130,28 @@ def test_retry_without_a_verdict_keeps_both_reads(env, lint):
     assert env["adapter"].sent == [] and _warnings(env) == []
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "surfaced"
+
+
+@pytest.mark.parametrize("bad", [{"action": []}, {"action": {}}, {"action": "request_changes", "findings": 5}])
+def test_retry_with_a_malformed_verdict_keeps_both_reads(env, lint, bad):
+    """Prism 5b4459d62a74 (round 2): a valid-nonce block whose action is not a string (or whose findings are not a
+    list) is an unparseable verdict, not an executor error surfaced without either read."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    first = "Read: the note is fine.\n" + _verdict(entry, "complete", summary=BAD)
+    second = (f"Read again: fine.\n<<<BOOMERANG-VERDICT nonce={entry['verdict_nonce']}>>>\n"
+              f"{json.dumps(bad)}\n<<<END-VERDICT>>>")
+    goals = _run_children(env, entry, [first, second])
+    assert len(goals) == 2
+    assert _receipts(tid) == []
+    with kb.connect_closing() as conn:
+        atts = kb.list_attachments(conn, tid)
+        assert [a.filename for a in atts] == [f"boomerang-read-{entry['delegation_id']}.md"]
+        stored = open(atts[0].stored_path, encoding="utf-8").read()
+    assert "Read: the note is fine." in stored and "Read again: fine." in stored and "unparseable verdict" in stored
+    assert len(env["adapter"].handled) == 1
+    assert env["adapter"].sent == [] and _warnings(env) == []
 
 
 def test_clean_comment_runs_the_child_once(env, lint):

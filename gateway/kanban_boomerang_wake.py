@@ -1383,7 +1383,10 @@ def parse_verdict(entry: dict, final_message: Any) -> dict:
         verdict = json.loads(body)
     except ValueError as exc:
         raise VerdictError("unparseable verdict") from exc
-    if not isinstance(verdict, dict) or verdict.get("action") not in ACTIONS:
+    # Prism 5b4459d62a74: a non-string action (unhashable) or non-list findings would raise TypeError below.
+    if (not isinstance(verdict, dict) or not isinstance(verdict.get("action"), str)
+            or verdict["action"] not in ACTIONS
+            or not isinstance(verdict.get("findings") or [], list)):
         raise VerdictError("unparseable verdict")
     if verdict["action"] == "request_changes" and not [
             f for f in verdict.get("findings") or [] if str(f).strip()]:
