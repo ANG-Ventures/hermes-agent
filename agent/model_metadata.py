@@ -2209,6 +2209,16 @@ def _codex_variant_base(model: Optional[str]) -> Optional[str]:
     return base if _row_codex_900k_base(base) and _row_canonical(base) == base else None
 
 
+def row_codex_backend_wire_model(model: str) -> str:
+    """Wire model for a chat_completions ``codex_subscription_backend`` proxy (cpa): a VALID ``-900k`` alias made
+    eligible only by a registry row loses its suffix (the proxy serves only the base id). Built-in spellings go
+    out exactly as on main."""
+    base = _codex_variant_base(model)
+    if base is None or _builtin_codex_900k_base(base):
+        return model
+    return strip_codex_context_variant_suffix(model)
+
+
 def _row_canonical(model: str) -> str:
     try:
         from agent.model_identity import model_identity

@@ -299,7 +299,88 @@ def test_installed_view_codex_windows_unchanged(tmp_path, monkeypatch):
     ids = sorted(set(meta) | set(slots) | set(slots.values()))
     assert not any("lane_context" in r for r in meta.values())
     shutil.copyfile(FIXTURES / "model-slots.json", root / "config" / "model-slots.json")
-    without = {m: (mm._resolve_codex_oauth_context_length_with_source(m), is_codex_900k_base(m)) for m in ids}
+    def answers(m):  # window, eligibility, and the -900k spelling's validity and wire on both Codex lanes
+        v = f"{m}-900k"
+        return (mm._resolve_codex_oauth_context_length_with_source(m), is_codex_900k_base(m), is_codex_context_variant(v),
+                strip_codex_context_variant_suffix(v), mm.row_codex_backend_wire_model(v))
+
+    without = {m: answers(m) for m in ids}
     shutil.copyfile(FIXTURES / "model-meta.json", root / "config" / "model-meta.json")
-    with_view = {m: (mm._resolve_codex_oauth_context_length_with_source(m), is_codex_900k_base(m)) for m in ids}
+    with_view = {m: answers(m) for m in ids}
     assert with_view == without
+
+
+# ── outbound model and /model gate per spelling (operator HOLD on ecd6f015) ──────────────────────
+
+
+def _codex_wire(model):
+    from agent.transports.codex import ResponsesApiTransport
+
+    return ResponsesApiTransport().build_kwargs(model, [{"role": "user", "content": "hi"}],
+                                                provider="openai-codex", base_url=CODEX["base_url"])["model"]
+
+
+def _cpa_wire(model):
+    from agent.transports.chat_completions import ChatCompletionsTransport
+
+    return ChatCompletionsTransport().build_kwargs(model, [], provider_profile=providers.get_provider_profile("cpa"))["model"]
+
+
+@pytest.mark.parametrize("model, codex, cpa", [
+    (f"{NEW}-900k", NEW, NEW),                    # Prism 49347d7728a9: the row id's alias leaves cpa as its base
+    (NEW, NEW, NEW),
+    ("gpt-6.2-sol-900k", "gpt-6.2-sol", "gpt-6.2-sol-900k"),  # built-in: main's wire on both lanes
+    ("gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"),
+    ("astra-900k", "astra-900k", "astra-900k"),   # Prism 304f02989962: never stripped to the slot name
+    ("gpt-5.5-900k", "gpt-5.5-900k", "gpt-5.5-900k"),
+])
+def test_outbound_model_per_spelling(home, model, codex, cpa):
+    _meta(home, {NEW: ROW})
+    assert (_codex_wire(model), _cpa_wire(model)) == (codex, cpa)
+
+
+@pytest.mark.parametrize("model, accepted", [
+    (f"{NEW}-900k", True), ("gpt-6.2-sol-900k", True),
+    ("astra-900k", False), ("sol-900k", False), ("gpt-5.5-900k", False),
+])
+def test_codex_model_gate_before_dispatch(home, monkeypatch, model, accepted):
+    from hermes_cli import models as _m
+    from hermes_cli.models_validate import validate_requested_model
+
+    _meta(home, {NEW: ROW})
+    monkeypatch.setattr(_m, "provider_model_ids", lambda *_a, **_k: [NEW, "gpt-6.2-sol", "gpt-5.5"])
+    assert validate_requested_model(model, "openai-codex")["accepted"] is accepted
+
+
+def _cpa_validate(monkeypatch, model, listing):
+    import hermes_cli.models_validate as mv
+    from hermes_cli import models as _m
+
+    monkeypatch.setattr(mv, "_profile_catalog", lambda *_a, **_k: ([], False))
+    monkeypatch.setattr(_m, "fetch_api_models", lambda *_a, **_k: list(listing))
+    return mv.validate_requested_model(model, "cpa", api_key="k", base_url=CPA["base_url"])
+
+
+def test_cpa_validates_the_row_alias_against_its_base(home, monkeypatch):
+    """Prism 49347d7728a9: the listing has only the base id; the alias is accepted and sent as the base."""
+    _meta(home, {NEW: ROW})
+    got = _cpa_validate(monkeypatch, f"{NEW}-900k", [NEW])
+    assert (got["accepted"], got["message"]) == (True, None)
+    assert (_cpa_wire(f"{NEW}-900k"), _cpa_wire(f"cpa/{NEW}-900k")) == (NEW, f"cpa/{NEW}")
+
+
+def test_cpa_row_alias_needs_the_base_listed(home, monkeypatch):
+    _meta(home, {NEW: ROW})
+    assert _cpa_validate(monkeypatch, f"{NEW}-900k", [NEW]) != _cpa_validate(monkeypatch, f"{NEW}-900k", ["gpt-6.2-sol"])
+
+
+@pytest.mark.parametrize("model, listing", [("gpt-6.2-sol-900k", ["gpt-6.2-sol"]), ("astra-900k", [NEW]),
+                                            ("gpt-5.5-900k", ["gpt-5.5"])])
+def test_cpa_validation_of_other_spellings_is_mains(home, monkeypatch, model, listing):
+    """Built-in, slot and ineligible spellings take main's path: the row never adds a base lookup for them."""
+    import hermes_cli.models_validate as mv
+
+    _meta(home, {NEW: ROW})
+    got = _cpa_validate(monkeypatch, model, listing)
+    monkeypatch.setattr(mv, "_codex_backend_row_variant_base", lambda _req: None)
+    assert got == _cpa_validate(monkeypatch, model, listing)

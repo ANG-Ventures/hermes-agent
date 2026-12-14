@@ -554,6 +554,10 @@ class ChatCompletionsTransport(ProviderTransport):
         """Build API kwargs from a ProviderProfile — every quirk comes from the profile object."""
         sanitized = _swap_developer_role(profile.prepare_messages(sanitized), (model or "").lower())
         api_kwargs = _base_kwargs(model, sanitized, tools, params, profile=profile)
+        if getattr(profile, "codex_subscription_backend", False) and model:
+            from agent.model_metadata import row_codex_backend_wire_model
+
+            api_kwargs["model"] = row_codex_backend_wire_model(model)
 
         reasoning_config = _reasoning_config_for_model(model, params.get("reasoning_config"))
         # Profiles fronting several backends override get_max_tokens() per model.
