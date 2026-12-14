@@ -44,7 +44,7 @@ def _route(tier, model="gpt-6.2-sol"):
     """This turn's gateway route for the PRIMARY seat (what the gateway resolves every turn)."""
     runner = SimpleNamespace(_service_tier=tier)
     runtime = {"provider": "cpa", "base_url": CPA_URL, "api_mode": "chat_completions", "api_key": _KEY}
-    return GatewayTurnMixin._resolve_turn_agent_config(runner, "hi", model, runtime)
+    return GatewayTurnMixin._resolve_turn_agent_config(runner, "hi", model, runtime, service_tier=runner._service_tier)
 
 
 def _agent(rung_tier):

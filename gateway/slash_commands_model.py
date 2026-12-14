@@ -1415,13 +1415,16 @@ class GatewayModelCommandsMixin:
     def _fast_session_cpa_endpoint(self, source, session_key: str, user_config: dict, lookup, model):
         """The base_url this session's next turn sends cpa requests to, from the turn's own route
         resolver (session /model override > channel > config). False when it cannot be proven: the
-        resolve fails, or it lands on another provider or model (a resolution-time fallback)."""
+        resolve fails, it used a fallback (even one whose provider, model and endpoint match the
+        primary), or it lands on another provider or model."""
         try:
-            resolved_model, runtime = self._resolve_session_agent_runtime(
+            resolved_model, runtime, origin = self._resolve_session_agent_runtime(
                 source=source, session_key=session_key, user_config=user_config,
-                persisted_route_lookup=lookup, background=True)
+                persisted_route_lookup=lookup, background=True, with_origin=True)
         except Exception:
             logger.debug("Fast: cpa session route unresolved for %s", session_key, exc_info=True)
+            return False
+        if origin.fallback:
             return False
         same_model = str(resolved_model or "").strip().lower() == str(model or "").strip().lower()
         if str(runtime.get("provider") or "").strip().lower() != "cpa" or not same_model:

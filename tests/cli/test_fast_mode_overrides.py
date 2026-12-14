@@ -126,9 +126,8 @@ def _runtime(provider="openai-codex", api_mode="codex_responses", **extra):
 def test_gateway_turn_route_carries_tier(tier, model, expected):
     import gateway.run as gateway_run
 
-    runner = SimpleNamespace(_service_tier=tier)
     route = gateway_run.GatewayRunner._resolve_turn_agent_config(
-        runner, "hi", model, _runtime()
+        SimpleNamespace(), "hi", model, _runtime(), service_tier=tier
     )
     assert (route["request_overrides"] or {}) == expected
 
@@ -136,13 +135,12 @@ def test_gateway_turn_route_carries_tier(tier, model, expected):
 def test_gateway_turn_route_merges_tier_over_provider_overrides():
     import gateway.run as gateway_run
 
-    runner = SimpleNamespace(_service_tier="ultrafast")
     runtime = _runtime(
         provider="openai-api",
         request_overrides={"extra_body": {"text": {"verbosity": "low"}}},
     )
     route = gateway_run.GatewayRunner._resolve_turn_agent_config(
-        runner, "hi", "gpt-6-astra", runtime
+        SimpleNamespace(), "hi", "gpt-6-astra", runtime, service_tier="ultrafast"
     )
     assert route["request_overrides"] == {
         "extra_body": {"text": {"verbosity": "low"}},

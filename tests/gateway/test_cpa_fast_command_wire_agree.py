@@ -27,6 +27,7 @@ from providers.base import ProviderProfile
 from hermes_cli import model_registry, models
 from tests.gateway.test_fast_command import _make_event, _make_runner
 import gateway.run as gateway_run
+from gateway.run_turn import RouteOrigin
 
 CPA_URL = "http://127.0.0.1:18812/v1"
 FOREIGN_URL = "https://proxy.example.com/v1"
@@ -92,7 +93,7 @@ async def test_gateway(case, monkeypatch, tmp_path):
     runner._resolve_configured_session_route_identity = MagicMock(return_value=(MODEL, "cpa", "chat_completions"))
     # The turn's own route resolver answers with the endpoint the runtime resolved (None = unresolved).
     runner._resolve_session_agent_runtime = MagicMock(return_value=(
-        MODEL, {"provider": "cpa", "api_mode": "chat_completions", "base_url": case.runtime_url}))
+        MODEL, {"provider": "cpa", "api_mode": "chat_completions", "base_url": case.runtime_url}, RouteOrigin()))
     reply = await runner._handle_fast_command(_make_event(f"/fast {TIER}"))
     accepted = reply == "gateway.fast.route_saved"
     if not accepted:
@@ -100,7 +101,7 @@ async def test_gateway(case, monkeypatch, tmp_path):
         assert getattr(runner, "_service_tier", None) is None  # nothing saved
     runner._service_tier = TIER  # the wire must still refuse a tier the command refused
     route = runner._resolve_turn_agent_config(
-        "hi", MODEL, {"provider": "cpa", "api_mode": "chat_completions", "base_url": case.runtime_url})
+        "hi", MODEL, {"provider": "cpa", "api_mode": "chat_completions", "base_url": case.runtime_url}, service_tier=runner._service_tier)
     _agree(case, accepted, _wire_body(route["request_overrides"], case.runtime_url))
 
 

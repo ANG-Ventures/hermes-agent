@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import gateway.run as gateway_run
 from gateway.config import Platform
+from gateway.run_turn import RouteOrigin
 from gateway.session import SessionSource
 
 
@@ -115,9 +116,10 @@ def _runner(session_store):
     runner._resolve_session_agent_runtime = lambda **_kwargs: (
         "gpt-5.4",
         {"provider": "openai-codex", "api_mode": "codex_responses", "base_url": "https://chatgpt.com/backend-api/codex", "api_key": "token"},
+        RouteOrigin(),
     )
     runner._resolve_session_reasoning_config = lambda **_kwargs: None
-    runner._resolve_turn_agent_config = lambda message, model, runtime: {"model": model, "runtime": runtime}
+    runner._resolve_turn_agent_config = lambda message, model, runtime, **_kw: {"model": model, "runtime": runtime}
     runner._load_service_tier = lambda: None
     runner._agent_config_signature = lambda *_args, **_kwargs: ("sig",)
     runner._extract_cache_busting_config = lambda _config: ()

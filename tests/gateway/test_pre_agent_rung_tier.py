@@ -182,14 +182,13 @@ def test_gateway_pre_agent_rung_sends_only_its_own_tier(case):
         agent = wire["agent"]
         assert (agent.provider, agent.model) == ("cpa", "gpt-6.2-sol")
         assert agent.service_tier is None  # no session tier (static or auto/cold) on the rung's agent
-    assert runner._pre_agent_fallback_rung is False  # consumed by the turn
 
 
 def test_gateway_primary_route_still_carries_the_session_tier():
     """Control: no fallback, the session's tier rides the primary's turn as before."""
     runner = _gateway_runner("ultrafast")
     runner._service_tier = "ultrafast"
-    route = runner._resolve_turn_agent_config("hi", "sol", dict(RUNG_RUNTIME))
+    route = runner._resolve_turn_agent_config("hi", "sol", dict(RUNG_RUNTIME), service_tier=runner._service_tier)
     assert route["service_tier"] == "ultrafast" and route["request_overrides"]["service_tier"] == "ultrafast"
 
 

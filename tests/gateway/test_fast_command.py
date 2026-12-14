@@ -14,6 +14,7 @@ import hermes_yaml as yaml
 import gateway.run as gateway_run
 from gateway.config import ChannelOverride, GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
+from gateway.run_turn import RouteOrigin
 from gateway.session import AsyncSessionStore, SessionSource, SessionStore
 
 
@@ -137,7 +138,7 @@ def test_turn_route_injects_priority_processing_without_changing_runtime():
         "credential_pool": None,
     }
 
-    route = gateway_run.GatewayRunner._resolve_turn_agent_config(runner, "hi", "gpt-5.4", runtime_kwargs)
+    route = gateway_run.GatewayRunner._resolve_turn_agent_config(runner, "hi", "gpt-5.4", runtime_kwargs, service_tier=runner._service_tier)
 
     assert route["runtime"]["provider"] == "openai-api"
     assert route["runtime"]["api_mode"] == "codex_responses"
@@ -158,7 +159,7 @@ def test_turn_route_fails_closed_for_proxy_gpt_model():
     }
 
     route = gateway_run.GatewayRunner._resolve_turn_agent_config(
-        runner, "hi", "gpt-5.6-sol", runtime_kwargs
+        runner, "hi", "gpt-5.6-sol", runtime_kwargs, service_tier=runner._service_tier
     )
 
     assert route["request_overrides"] == {}
@@ -197,7 +198,7 @@ def test_turn_route_serializes_provider_specific_fast_override(
     }
 
     route = gateway_run.GatewayRunner._resolve_turn_agent_config(
-        runner, "hi", model, runtime_kwargs
+        runner, "hi", model, runtime_kwargs, service_tier=runner._service_tier
     )
 
     assert route["request_overrides"] == expected
@@ -233,7 +234,7 @@ def test_turn_route_injects_priority_for_native_openai_and_not_for_proxied_route
         "credential_pool": None,
     }
 
-    route = gateway_run.GatewayRunner._resolve_turn_agent_config(runner, "hi", "gpt-5.4", runtime_kwargs)
+    route = gateway_run.GatewayRunner._resolve_turn_agent_config(runner, "hi", "gpt-5.4", runtime_kwargs, service_tier=runner._service_tier)
 
     assert route["runtime"]["provider"] == "openai"
     assert route["runtime"]["api_mode"] == "chat_completions"
@@ -241,7 +242,7 @@ def test_turn_route_injects_priority_for_native_openai_and_not_for_proxied_route
 
     # Proxied routes never receive the param (OpenRouter strips it / others 400).
     runtime_kwargs.update(base_url="https://openrouter.ai/api/v1", provider="openrouter")
-    route = gateway_run.GatewayRunner._resolve_turn_agent_config(runner, "hi", "gpt-5.4", runtime_kwargs)
+    route = gateway_run.GatewayRunner._resolve_turn_agent_config(runner, "hi", "gpt-5.4", runtime_kwargs, service_tier=runner._service_tier)
     assert route["request_overrides"] == {}
 
 
@@ -359,7 +360,7 @@ async def test_fast_on_cpa_slot_seat_is_accepted_and_reaches_the_turn(monkeypatc
     # The turn's route resolver: the session runs cpa on its configured endpoint.
     runner._resolve_session_agent_runtime = MagicMock(side_effect=lambda **_kw: (
         runner._resolve_configured_session_route_identity.return_value[0],
-        {"provider": "cpa", "api_mode": "chat_completions", "base_url": "http://127.0.0.1:18812/v1"}))
+        {"provider": "cpa", "api_mode": "chat_completions", "base_url": "http://127.0.0.1:18812/v1"}, RouteOrigin()))
     assert await runner._handle_fast_command(_make_event("/fast fast")) == "gateway.fast.route_saved"
     assert await runner._handle_fast_command(_make_event("/fast ultrafast")) == "gateway.fast.route_unavailable"
 
@@ -368,13 +369,13 @@ async def test_fast_on_cpa_slot_seat_is_accepted_and_reaches_the_turn(monkeypatc
 
     runtime = {"provider": "cpa", "api_mode": "chat_completions", "base_url": "http://127.0.0.1:18812/v1"}
     runner._service_tier = "ultrafast"
-    route = runner._resolve_turn_agent_config("hi", "sol", dict(runtime))
+    route = runner._resolve_turn_agent_config("hi", "sol", dict(runtime), service_tier=runner._service_tier)
     assert route["request_overrides"]["service_tier"] == "ultrafast"
     runner._service_tier = "priority"
-    route = runner._resolve_turn_agent_config("hi", "astra", dict(runtime))
+    route = runner._resolve_turn_agent_config("hi", "astra", dict(runtime), service_tier=runner._service_tier)
     assert route["request_overrides"]["service_tier"] == "priority"
     runner._service_tier = "priority"
-    route = runner._resolve_turn_agent_config("hi", "kimi-k3.1-pro", dict(runtime))
+    route = runner._resolve_turn_agent_config("hi", "kimi-k3.1-pro", dict(runtime), service_tier=runner._service_tier)
     assert "service_tier" not in route["request_overrides"]
 
 
@@ -405,8 +406,8 @@ async def test_fast_persistence_failure_is_honestly_process_wide(
     }
     # _service_tier belongs to the runner, so two distinct response scopes see
     # the same fallback state until restart.
-    first = runner._resolve_turn_agent_config("s1", "gpt-6.3-astra", runtime)
-    second = runner._resolve_turn_agent_config("s2", "gpt-6.3-astra", runtime)
+    first = runner._resolve_turn_agent_config("s1", "gpt-6.3-astra", runtime, service_tier=runner._service_tier)
+    second = runner._resolve_turn_agent_config("s2", "gpt-6.3-astra", runtime, service_tier=runner._service_tier)
     assert first["request_overrides"] == second["request_overrides"] == {
         "service_tier": "priority"
     }
@@ -1183,6 +1184,6 @@ async def test_fast_on_cpa_with_foreign_model_base_url_is_refused_like_the_turn(
 
     runner._service_tier = "ultrafast"
     route = runner._resolve_turn_agent_config(
-        "hi", "sol", {"provider": "cpa", "api_mode": "chat_completions", "base_url": foreign},
+        "hi", "sol", {"provider": "cpa", "api_mode": "chat_completions", "base_url": foreign}, service_tier=runner._service_tier,
     )
     assert "service_tier" not in route["request_overrides"]

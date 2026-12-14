@@ -46,7 +46,7 @@ def _route(tier):
     """This turn's gateway route for the PRIMARY seat (openai-codex / gpt-6.3-astra)."""
     runner = SimpleNamespace(_service_tier=tier)
     runtime = {"provider": "openai-codex", "base_url": CODEX_URL, "api_mode": "codex_responses", "api_key": _KEY}
-    return GatewayTurnMixin._resolve_turn_agent_config(runner, "hi", "gpt-6.3-astra", runtime)
+    return GatewayTurnMixin._resolve_turn_agent_config(runner, "hi", "gpt-6.3-astra", runtime, service_tier=runner._service_tier)
 
 
 def _agent(rung_tier, mode="auto"):

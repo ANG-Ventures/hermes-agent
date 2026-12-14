@@ -56,7 +56,7 @@ def _turn_wire(runner, event, key, tier) -> dict:
     """The serialized body of this session's next turn with *tier* as the session tier."""
     model, runtime = runner._resolve_session_agent_runtime(source=event.source, session_key=key, user_config=CFG)
     runner._service_tier = tier
-    route = runner._resolve_turn_agent_config("hi", model, runtime)
+    route = runner._resolve_turn_agent_config("hi", model, runtime, service_tier=runner._service_tier)
     overrides = dict(route["request_overrides"] or {})
     seen = {}
 

@@ -245,6 +245,20 @@ class _DeliveryStageClock:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class RouteOrigin:
+    """How ``_resolve_session_agent_runtime`` reached its route, returned beside it (``with_origin``)
+    so each consumer reads its own resolution, never shared runner state (t_73729dda).
+
+    ``fallback``: the resolution left the requested route (a pre-agent fallback rung, or the default
+    route after a session override's provider failed), even when the result matches the primary.
+    ``pre_agent_rung``: the route is still the rung's own; its tier rides its request_overrides and
+    the session's tier never applies."""
+
+    fallback: bool = False
+    pre_agent_rung: bool = False
+
+
 class GatewayTurnMixin:
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
@@ -252,9 +266,10 @@ class GatewayTurnMixin:
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,
         user_config: Optional[dict] = None,
         persisted_route_lookup: Optional["PersistedSessionRouteLookup"] = None,
-        background: bool = False,
-    ) -> tuple[str, dict]:
-        """Resolve model/runtime for a session.
+        background: bool = False, with_origin: bool = False,
+    ) -> tuple:
+        """Resolve model/runtime for a session: ``(model, runtime_kwargs)``, or with ``with_origin``
+        ``(model, runtime_kwargs, RouteOrigin)``.
 
         Priority (highest first): session ``/model`` → ``channel_overrides`` → global config/env
         (``_resolve_gateway_model(user_config)`` and default provider resolution).
@@ -275,7 +290,6 @@ class GatewayTurnMixin:
         # notice must never attach to another session's next turn (#74349).
         if not background:
             self._pre_agent_fallback_notice = None
-            self._pre_agent_fallback_rung = False
 
         persisted_identity = None
         route_lookup = None
@@ -336,6 +350,8 @@ class GatewayTurnMixin:
                     "Session model override (fast): session=%s config_model=%s -> override_model=%s provider=%s",
                     skey or "", model, override_model, override_runtime.get("provider"),
                 )
+                if with_origin:
+                    return override_model, override_runtime, RouteOrigin()
                 return override_model, override_runtime
             # No api_key on the override (credentials failed to re-resolve at rehydrate): resolve them
             # for the override's own provider below, never layer it over the default provider's runtime.
@@ -414,8 +430,6 @@ class GatewayTurnMixin:
             if isinstance(ro, dict):
                 runtime_kwargs["request_overrides"] = {
                     k: v for k, v in ro.items() if k not in _SERVICE_TIER_OVERRIDE_KEYS} or None
-        if not background:
-            self._pre_agent_fallback_rung = pre_agent_rung
 
         # Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
         # provider's first catalog model.
@@ -450,16 +464,23 @@ class GatewayTurnMixin:
                 self._session_state(skey).conversation.last_resolved_model = model
             self._session_state("*").conversation.last_resolved_model = model
 
+        if with_origin:
+            return model, runtime_kwargs, RouteOrigin(
+                fallback=bool(runtime_model or unavailable_override or fallback_notice),
+                pre_agent_rung=pre_agent_rung)
         return model, runtime_kwargs
 
     def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict,
-                                   *, pre_agent_rung: bool = False) -> dict:
+                                   *, service_tier: Optional[str] = None,
+                                   origin: Optional[RouteOrigin] = None) -> dict:
         """Effective model/runtime config for one turn. With `/fast` priority on, fast-mode
         ``request_overrides`` are deep-merged OVER the per-provider ones so both reach the model.
 
+        ``service_tier`` is the session's tier resolved for THIS turn by the caller; shared runner
+        state never decides it, so a concurrent turn of another session cannot change it.
         ``route["service_tier"]`` is the tier the turn's agent carries. On a resolution-time fallback
-        rung (``pre_agent_rung``) it is None: the rung's own tier is already in its request overrides,
-        and the session's static or auto/cold tier belongs to the primary (t_73729dda)."""
+        rung (``origin.pre_agent_rung``) it is None: the rung's own tier is already in its request
+        overrides, and the session's static or auto/cold tier belongs to the primary (t_73729dda)."""
         from gateway.run import _deep_merge_request_overrides
         from agent.fast_mode import STATIC_TIERS
         from hermes_cli.models import fast_gate_base_url, resolve_fast_mode_capability
@@ -481,7 +502,7 @@ class GatewayTurnMixin:
                 runtime["api_mode"], runtime["command"], tuple(runtime["args"]),
             ),
         }
-        tier = None if pre_agent_rung else getattr(self, "_service_tier", None)
+        tier = None if (origin is not None and origin.pre_agent_rung) else service_tier
         route["service_tier"] = tier
         if tier not in STATIC_TIERS:
             # None / auto / cold: the bounded window is applied per request by agent.fast_mode.
@@ -3004,7 +3025,8 @@ class GatewayTurnMixin:
 
         try:
             user_config = _load_gateway_config()
-            model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, user_config=user_config)
+            model, runtime_kwargs, origin = self._resolve_session_agent_runtime(
+                source=source, user_config=user_config, with_origin=True)
             if not runtime_kwargs.get("api_key"):
                 await adapter.send(source.chat_id, t("gateway.background.no_credentials"), metadata=_thread_metadata)
                 return
@@ -3015,10 +3037,10 @@ class GatewayTurnMixin:
             max_iterations = _current_max_iterations()
             reasoning_config = self._resolve_session_reasoning_config(source=source, model=model)
             self._reasoning_config = reasoning_config
-            self._service_tier = self._resolve_session_service_tier(source=source)
+            service_tier = self._resolve_session_service_tier(source=source)
+            self._service_tier = service_tier
             turn_route = self._resolve_turn_agent_config(
-                prompt, model, runtime_kwargs,
-                **({"pre_agent_rung": True} if getattr(self, "_pre_agent_fallback_rung", False) is True else {}))
+                prompt, model, runtime_kwargs, service_tier=service_tier, origin=origin)
 
             # Enrich the prompt with image descriptions (same as the main flow).
             enriched_prompt = prompt

@@ -183,7 +183,7 @@ def test_request_paths_bind_cpa_to_the_live_endpoint():
     def _turn(base_url):
         runtime = {"provider": "cpa", "base_url": base_url, "api_mode": "chat_completions"}
         return GatewayTurnMixin._resolve_turn_agent_config(
-            SimpleNamespace(_service_tier="ultrafast"), "hi", "sol", runtime,
+            SimpleNamespace(), "hi", "sol", runtime, service_tier="ultrafast",
         )["request_overrides"]
 
     assert _turn(CPA_BASE_URL) == {"service_tier": "ultrafast"}

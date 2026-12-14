@@ -36,6 +36,7 @@ import providers
 from agent import fast_mode
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
+from gateway.run_turn import RouteOrigin
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
 from providers.base import ProviderProfile
@@ -80,7 +81,7 @@ def _runner():
     runner._session_model_overrides = {}
     runner.config = SimpleNamespace(streaming=None)
     runner._resolve_configured_session_route_identity = MagicMock(return_value=("sol", "cpa", "chat_completions"))
-    runner._resolve_session_agent_runtime = MagicMock(return_value=("sol", dict(RUNTIME)))  # the turn's route
+    runner._resolve_session_agent_runtime = MagicMock(return_value=("sol", dict(RUNTIME), RouteOrigin()))  # the turn's route
     runner._refresh_fallback_model = lambda: list(RUNGS)
     runner._send_fast_picker = AsyncMock(return_value=False)
     return runner
@@ -120,7 +121,7 @@ def _turn(runner, *, first=False):
     """One gateway turn: session tier -> route -> real agent selection -> wiring -> turn-start restore."""
     session_key = runner._session_key_for_source(_source())
     runner._service_tier = runner._resolve_session_service_tier(source=_source(), session_key=session_key)
-    turn_route = runner._resolve_turn_agent_config("hi", "gpt-6.2-sol", dict(RUNTIME))
+    turn_route = runner._resolve_turn_agent_config("hi", "gpt-6.2-sol", dict(RUNTIME), service_tier=runner._service_tier)
     ctx = SimpleNamespace(session_key=session_key, session_id=None, user_config={}, enabled_toolsets=[],
                           source=_source(), _interrupt_depth=0)
     tr = TurnRunner(runner, ctx)
@@ -230,7 +231,7 @@ def _wired_turn(runner, rungs):
     agent), then the turn-start restore. The session id is real and keys the sticky episode."""
     session_key = runner._session_key_for_source(_source())
     runner._service_tier = runner._resolve_session_service_tier(source=_source(), session_key=session_key)
-    turn_route = runner._resolve_turn_agent_config("hi", "gpt-6.2-sol", dict(RUNTIME))
+    turn_route = runner._resolve_turn_agent_config("hi", "gpt-6.2-sol", dict(RUNTIME), service_tier=runner._service_tier)
 
     def build(**kwargs):
         with (
