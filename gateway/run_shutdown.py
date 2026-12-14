@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import logging
 import os
 import shlex
@@ -1865,6 +1866,34 @@ class GatewayShutdownMixin:
         logger.info("Restart deferred wait complete — active work drained; proceeding to stop()")
         return True
 
+    def _inbound_polling_adapters(self) -> list:
+        """Connected adapters (primary and secondary-profile) that can stop fetching at drain start."""
+        adapters = list(getattr(self, "adapters", {}).values())
+        for amap in list(getattr(self, "_profile_adapters", {}).values()):
+            adapters.extend(amap.values())
+        # Class lookup: a Mock adapter answers every attribute but implements none of this.
+        return [a for a in adapters if inspect.iscoroutinefunction(getattr(type(a), "stop_polling_for_drain", None))]
+
+    async def _stop_inbound_polling_for_drain(self) -> None:
+        """First step of every restart/shutdown drain: stop Telegram getUpdates so whatever is sent from now
+        on stays on Telegram and reaches the next boot instead of this draining process (t_99d63672).
+        Idempotent; each adapter bounds its own updater.stop()."""
+        adapters = self._inbound_polling_adapters()
+        if not adapters:
+            return
+        results = await asyncio.gather(*(a.stop_polling_for_drain() for a in adapters), return_exceptions=True)
+        for adapter, result in zip(adapters, results):
+            if isinstance(result, BaseException):
+                logger.warning("Drain start: stopping inbound polling failed for %s: %r",
+                               getattr(adapter, "name", adapter), result)
+
+    async def _resume_inbound_polling_after_drain(self) -> None:
+        for adapter in self._inbound_polling_adapters():
+            resume = getattr(adapter, "resume_polling_after_drain", None)
+            if callable(resume):
+                with _log_suppressed(logging.WARNING, "Resuming inbound polling after restart rollback failed: %s"):
+                    await resume()
+
     def request_restart(self, *, detached: bool = False, via_service: bool = False) -> bool:
         # Fork: name the caller on the line that starts the restart (2026-09-23 forensics had to
         # eliminate SIGTERM/FGR by absence). getattr-guard: bare shutdown-path doubles.
@@ -1902,6 +1931,8 @@ class GatewayShutdownMixin:
 
         async def _run_restart() -> None:
             nonlocal entered_stop
+            # Before anything else: new Telegram input waits on Telegram for the next boot (t_99d63672).
+            await self._stop_inbound_polling_for_drain()
             await self._await_active_work_before_restart()
             # Detached helper only AFTER the after-turn wait, or its drain_timeout+5 deadline fires mid-turn.
             if detached:
@@ -1954,6 +1985,13 @@ class GatewayShutdownMixin:
             # The after-turn wait persists gateway_state=draining through this writer; put it back.
             if not getattr(self, "_external_drain_active", False):
                 self._scale_to_zero_status(self._serving_state(), "restart rollback: status restore failed")
+            # The drain start stopped Telegram polling; accepting turns again means fetching them again.
+            resume_task = task.get_loop().create_task(
+                self._resume_inbound_polling_after_drain(), name="restart-rollback-resume-polling")
+            tasks = getattr(self, "_background_tasks", None)
+            if tasks is not None:  # strong reference until done
+                tasks.add(resume_task)
+                resume_task.add_done_callback(tasks.discard)
 
         # NOT in _background_tasks: _stop_impl cancels those, which would skip _shutdown_event.set() / exit 75.
         # _run_restart is a short-lived self-terminating task (calls stop() then returns). Don't add it to
@@ -2114,6 +2152,10 @@ class GatewayShutdownMixin:
 
     async def _stop_begin_teardown(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
+        # First step of shutdown: stop Telegram getUpdates so input sent from now on stays on Telegram
+        # for the next boot (t_99d63672). A no-op when a restart drain already stopped it.
+        with _log_suppressed(logging.WARNING, "Drain start: stopping inbound polling failed: %s"):
+            await self._stop_inbound_polling_for_drain()
         # Fork: flush the Telegram boot-redelivery HWM to disk before teardown so the next boot's
         # guard has the freshest dispatched-update_id (scope B / SPEC D-2). Best-effort.
         with suppress(Exception):

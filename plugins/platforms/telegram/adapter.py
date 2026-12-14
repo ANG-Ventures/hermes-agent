@@ -3524,7 +3524,7 @@ class TelegramAdapter(BasePlatformAdapter):
         TELEGRAM_WEBHOOK_URL, TELEGRAM_WEBHOOK_PORT (8443), TELEGRAM_WEBHOOK_HOST,
         TELEGRAM_WEBHOOK_SECRET."""
         # Explicit connect() is the only operation allowed to reopen polling after a completed teardown.
-        self._polling_teardown_started = False
+        self._polling_teardown_started = self._drain_polling_stopped = False
         self._webhook_mode = False  # re-evaluated on every explicit connection
         if not TELEGRAM_AVAILABLE:
             logger.error("[%s] python-telegram-bot not installed. Run: pip install python-telegram-bot", self.name)
@@ -3720,6 +3720,52 @@ class TelegramAdapter(BasePlatformAdapter):
             task.cancel()
             await self._await_disconnect_step(task, _DISCONNECT_STEP_TIMEOUT, label)
         setattr(self, attr, None)
+
+    async def stop_polling_for_drain(self) -> bool:
+        """Restart/shutdown drain start: stop fetching updates (getUpdates or the webhook server).
+
+        Everything sent from now on stays on Telegram (it keeps unconfirmed updates for 24 h) and is
+        fetched by the next boot, which preserves its queue by default (``_cold_boot_drop_pending``).
+        ``updater.stop()`` confirms only what this process already queued; a long poll still in flight
+        is cancelled and its result never confirmed. Updates already fetched keep their normal handling
+        (``Application.stop()`` in ``disconnect`` dispatches them). The teardown fence keeps the heartbeat
+        and polling recovery from reopening polling; ``resume_polling_after_drain`` lifts it.
+        True when this call stopped a running updater."""
+        if self._teardown_started:
+            return False
+        self._polling_teardown_started = True
+        self._polling_progress_accepting = False
+        self._drain_polling_stopped = True
+        current_task = asyncio.current_task()
+        for task in self._collect_live_tasks(
+                [getattr(self, "_polling_error_task", None), getattr(self, "_polling_progress_verifier_task", None)],
+                current_task):
+            task.cancel()
+        updater = getattr(self._app, "updater", None) if self._app else None
+        if updater is None or not updater.running:
+            return False
+        try:
+            await self._await_disconnect_step(updater.stop(), _UPDATER_STOP_TIMEOUT, "drain updater.stop()")
+        except Exception as stop_error:
+            logger.warning("[%s] updater.stop() failed at drain start: %s", self.name, _redact_telegram_error_text(stop_error))
+        logger.info("[%s] Drain started: stopped Telegram polling; updates sent from now on wait on Telegram "
+                    "for the next boot", self.name)
+        return True
+
+    async def resume_polling_after_drain(self) -> bool:
+        """Undo ``stop_polling_for_drain`` when a restart is rolled back before ``stop()``. True if restarted."""
+        if not getattr(self, "_drain_polling_stopped", False) or self._app is None or self.has_fatal_error:
+            return False
+        self._drain_polling_stopped = False
+        self._polling_teardown_started = False
+        logger.info("[%s] Restart rolled back: resuming Telegram polling", self.name)
+        if self._webhook_mode:
+            webhook_url = (_get_scoped_secret("TELEGRAM_WEBHOOK_URL") or "").strip()
+            if webhook_url:
+                await self._start_webhook_mode(webhook_url, is_reconnect=True)
+                return True
+        await self._start_polling_mode(is_reconnect=True)
+        return True
 
     async def disconnect(self) -> None:
         """Stop polling/webhook, cancel pending delayed deliveries, and disconnect."""
