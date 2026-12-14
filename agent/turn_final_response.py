@@ -12,7 +12,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from agent.confab_notice import TOOL_CALL_NOTICE_TEXT
-from agent.final_author import mark_model_authored
+from agent.final_author import RUNTIME, model_author
 from agent.message_metadata import append_message
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
 from agent.turn_failure_copy import stamp_failure
@@ -53,6 +53,9 @@ class FinalResponseVerdict:
     api_call_count: int
     failed: Any = False
     result: Optional[Dict[str, Any]] = None
+    # agent/final_author.py: MODEL only on the break that commits a model-composed answer.
+    final_author: Any = RUNTIME
+    _pending_verification_author: Any = RUNTIME
 
 
 def finish_text_response(
@@ -63,7 +66,7 @@ def finish_text_response(
     truncated_response_parts: Any, length_continue_retries: Any,
     _pending_verification_response: Any, _pending_verification_response_previewed: Any,
     effective_task_id: Any, failed: Any = False, _confab_notice: Any = None,
-    _new_confab_notice: Any = False,
+    _new_confab_notice: Any = False, _pending_verification_author: Any = RUNTIME,
 ) -> FinalResponseVerdict:
     """Finish (or defer) a text-only assistant response in the original guard order. Every
     continuation path sets ``final_response = None`` so an acknowledgment never suppresses
@@ -74,7 +77,11 @@ def finish_text_response(
         _join_truncated_parts
     )
 
-    def _verdict(action: str, result: Optional[Dict[str, Any]] = None) -> FinalResponseVerdict:
+    def _verdict(
+        action: str, result: Optional[Dict[str, Any]] = None, author: str = RUNTIME,
+    ) -> FinalResponseVerdict:
+        # ``author`` is MODEL only where a turn-ending break commits model-composed text; every
+        # continue / return / runtime break leaves the final text labelled RUNTIME.
         return FinalResponseVerdict(
             action=action, active_system_prompt=active_system_prompt, final_response=final_response,
             _turn_exit_reason=_turn_exit_reason,
@@ -87,6 +94,8 @@ def finish_text_response(
             api_call_count=api_call_count,
             failed=failed,
             result=result,
+            final_author=author if action == "break" else RUNTIME,
+            _pending_verification_author=_pending_verification_author,
         )
 
     # Reasoning-only clean stop: some reasoning parsers (vLLM nemotron_v3 past ~500K
@@ -216,7 +225,7 @@ def finish_text_response(
         if _ev.action == "return":
             return _verdict("return", _ev.result)
         if _ev.action == "break":
-            return _verdict("break")
+            return _verdict("break", author=_ev.final_author)
         return _verdict("continue")
 
     agent._empty_content_retries = 0
@@ -333,9 +342,9 @@ def finish_text_response(
                 _frag.pop("_length_continuation_nudge", None)
 
     final_response = agent._strip_think_blocks(final_response).strip()
-    if _placeholder_route != "notice":
-        # Model-composed (content or promoted reasoning); the placeholder notice is runtime copy.
-        mark_model_authored(agent, final_response)
+    # Model-composed (content or promoted reasoning) unless it is the runtime's placeholder notice
+    # or came from an adapter that writes its own text. Committed only at the break below.
+    _author = RUNTIME if _placeholder_route == "notice" else model_author(agent)
 
     # A provider may end a degenerate loop normally with finish_reason="stop" instead of
     # exhausting its output cap (#100716). Check every completed visible text response before
@@ -413,6 +422,8 @@ def finish_text_response(
     _pending_verification_response = _sg.pending_verification_response
     _pending_verification_response_previewed = _sg.pending_verification_response_previewed
     if _sg.continue_turn:
+        # The withheld answer is staged as the budget-exhaustion fallback; its label goes with it.
+        _pending_verification_author = _author
         final_response = None
         return _verdict("continue")
 
@@ -427,8 +438,7 @@ def finish_text_response(
             agent, final_response, turn_id=getattr(agent, "_current_turn_id", "") or "", logger=logger,
         )
     if _transformed:
-        if _placeholder_route != "notice":
-            mark_model_authored(agent, final_response)  # a plugin rewrite of the model's answer
+        _author = RUNTIME  # a plugin hook replaced or wrapped the text: no longer the model's own
         if _promoted:
             final_msg["api_content"] = final_response
         else:
@@ -454,4 +464,4 @@ def finish_text_response(
     _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
     if not agent.quiet_mode:
         agent._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")
-    return _verdict("break")
+    return _verdict("break", author=_author)

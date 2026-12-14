@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.agent.conftest import _fast_retry_backoff, agent  # noqa: F401  (fixtures; the first is autouse)
+from tests.agent.conftest import _fast_retry_backoff, agent, agent_with_memory_tool  # noqa: F401  (fixtures; the first is autouse)
 from tests.run_agent._run_agent_helpers import _mock_response, _mock_tool_call
 from tests.tui_gateway.test_auto_continue import _session, marker_home  # noqa: F401
 from tui_gateway import server
@@ -186,3 +186,132 @@ def test_bot_mode_silence_marker_is_runtime(agent, turn_env, monkeypatch):
     agent.client.chat.completions.create.return_value = _mock_response(content="NO_REPLY")
     p = _only(_complete_frames(agent, monkeypatch, bot_mode=True))
     assert (p["text"], p["final_author"]) == ("", "runtime")
+
+
+# ── Outside read of #990 at f7b07d18: each of these yielded "model" for text the model did not ──
+# ── compose as its answer this turn (read-990.md, blockers 1-3). All must be "runtime" now.    ──
+
+def _rewriting_hook(monkeypatch, text="RUNTIME PREFIX: TOOL_RESULT_SENTINEL"):
+    """A documented ``transform_llm_output`` plugin that replaces the answer with its own words."""
+    from agent import turn_finalizer
+    real = turn_finalizer._invoke_hook_safely
+
+    def _hook(name, *args, **kwargs):
+        return [text] if name == "transform_llm_output" else real(name, *args, **kwargs)
+    monkeypatch.setattr(turn_finalizer, "_invoke_hook_safely", _hook)
+    return text
+
+
+def _housekeeping_then_empty(agent):
+    tc = _mock_tool_call(name="memory", arguments="{}", call_id="c1")
+    agent.client.chat.completions.create.side_effect = [
+        _mock_response(content="Earlier model-composed answer.", finish_reason="tool_calls", tool_calls=[tc]),
+        _mock_response(content="", finish_reason="stop"),
+    ]
+
+
+def test_plugin_rewrite_of_ordinary_answer_is_runtime(agent, turn_env, monkeypatch):
+    _setup(agent)
+    text = _rewriting_hook(monkeypatch)
+    agent.client.chat.completions.create.return_value = _mock_response(content="Original answer.")
+    p = _only(_complete_frames(agent, monkeypatch))
+    assert (p["text"], p["status"], p["final_author"]) == (text, "complete", "runtime")
+
+
+def test_housekeeping_recovery_is_model(agent_with_memory_tool, turn_env, monkeypatch):
+    """Empty reply after a housekeeping-only tool round reuses the model's own earlier text."""
+    agent = agent_with_memory_tool
+    _setup(agent)
+    _housekeeping_then_empty(agent)
+    with patch("model_tools.handle_function_call", return_value="TOOL_RESULT_SENTINEL"):
+        p = _only(_complete_frames(agent, monkeypatch))
+    assert (p["text"], p["status"], p["final_author"]) == ("Earlier model-composed answer.", "complete", "model")
+
+
+def test_plugin_rewrite_of_housekeeping_recovery_is_runtime(agent_with_memory_tool, turn_env, monkeypatch):
+    agent = agent_with_memory_tool
+    _setup(agent)
+    text = _rewriting_hook(monkeypatch)
+    _housekeeping_then_empty(agent)
+    with patch("model_tools.handle_function_call", return_value="TOOL_RESULT_SENTINEL"):
+        p = _only(_complete_frames(agent, monkeypatch))
+    assert (p["text"], p["status"], p["final_author"]) == (text, "complete", "runtime")
+
+
+def test_abandoned_candidate_then_placeholder_notice_is_runtime(agent, turn_env, monkeypatch):
+    """A ``finish_reason=tool_calls`` reply with no calls is abandoned (re-prompt); when the next
+    reply is a placeholder the runtime substitutes its notice. The abandoned candidate is the very
+    notice object (an in-process provider can share the constant): no label may carry over."""
+    from agent.conversation_loop import _TURN_ENDED_WITHOUT_REPLY
+    _setup(agent)
+    agent.client.chat.completions.create.side_effect = [
+        _mock_response(content=_TURN_ENDED_WITHOUT_REPLY, finish_reason="tool_calls"),
+        _mock_response(content="No response requested."),
+    ]
+    p = _only(_complete_frames(agent, monkeypatch))
+    assert (p["text"], p["status"], p["final_author"]) == (_TURN_ENDED_WITHOUT_REPLY, "complete", "runtime")
+
+
+def _acp_completion(stop_reason, text=""):
+    """The real Copilot ACP adapter's normalization of one ``session/prompt`` (request mocked)."""
+    from contextlib import contextmanager
+    from agent.copilot_acp_client import CopilotACPClient
+    client = CopilotACPClient()
+
+    @contextmanager
+    def _session(timeout):
+        def _request(method, params, *, text_parts, reasoning_parts):
+            assert method == "session/prompt"
+            if text:
+                text_parts.append(text)
+            return {"stopReason": stop_reason}
+        yield {"sessionId": "offline"}, _request
+    with patch.object(client, "_session", _session):
+        return client.chat.completions.create(model="copilot-acp")
+
+
+@pytest.mark.parametrize("stop_reason,text", [("refusal", ""), ("cancelled", "Partial ACP reply.")])
+def test_acp_adapter_answer_is_runtime(agent, turn_env, monkeypatch, stop_reason, text):
+    """The ACP adapter prepends its own refusal line and flattens refusal/cancel to ``stop``:
+    every answer from it is labelled runtime."""
+    _setup(agent)
+    agent.provider, agent.base_url = "copilot-acp", "acp://copilot"
+    agent.client.chat.completions.create.return_value = _acp_completion(stop_reason, text)
+    p = _only(_complete_frames(agent, monkeypatch))
+    if stop_reason == "refusal":
+        assert p["text"].startswith("\u26a0\ufe0f [ACP stopReason=refusal]")
+    else:
+        assert p["text"] == text
+    assert (p["status"], p["final_author"]) == ("complete", "runtime")
+
+
+def test_empty_after_substantive_tool_is_runtime(agent, turn_env, monkeypatch):
+    """The incident this field exists for: a web_search result followed by empty replies is never
+    delivered (or labelled) as the model's answer."""
+    import itertools
+    _setup(agent)
+    tc = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
+    agent.client.chat.completions.create.side_effect = itertools.chain(
+        [_mock_response(content="", finish_reason="tool_calls", tool_calls=[tc])],
+        (_mock_response(content="", finish_reason="stop") for _ in itertools.count()),
+    )
+    with patch("model_tools.handle_function_call", return_value="TOOL_RESULT_SENTINEL"):
+        p = _only(_complete_frames(agent, monkeypatch))
+    assert "TOOL_RESULT_SENTINEL" not in p["text"]
+    assert p["final_author"] == "runtime"
+
+
+@pytest.mark.parametrize("final_text,terminal_status,interrupted,error,expected", [
+    ("Done.", "completed", False, None, "model"),
+    ("Done.", None, False, None, "runtime"),          # accepted at the deadline, no turn/completed
+    ("Done.", "interrupted", False, None, "runtime"),  # native interrupted status
+    ("Done.", "failed", False, None, "runtime"),       # failed without an error body
+    ("   ", "completed", False, None, "runtime"),      # whitespace-only agentMessage
+    ("Done.", "completed", True, None, "runtime"),
+    ("Done.", "completed", False, "boom", "runtime"),
+])
+def test_codex_app_server_final_author(final_text, terminal_status, interrupted, error, expected):
+    from agent.codex_runtime import _codex_final_author
+    from agent.transports.codex_app_server_session import TurnResult
+    turn = TurnResult(final_text=final_text, interrupted=interrupted, error=error, terminal_status=terminal_status)
+    assert _codex_final_author(turn) == expected

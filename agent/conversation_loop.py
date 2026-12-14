@@ -1504,6 +1504,10 @@ class _LoopState:
     max_compression_attempts: Any
     api_call_count: int = 0
     final_response: Any = None
+    # Who wrote ``final_response`` (agent/final_author.py). ``_run_phase`` resets it to "runtime"
+    # whenever a phase rebinds ``final_response`` without labelling it; only the break that
+    # commits a model-composed answer sets "model".
+    final_author: str = "runtime"
     interrupted: bool = False
     failed: bool = False
     codex_ack_continuations: int = 0
@@ -1534,6 +1538,7 @@ class _LoopState:
     # is set ONLY if it becomes the final response (#65919).
     _pending_verification_response: Any = None
     _pending_verification_response_previewed: bool = False
+    _pending_verification_author: str = "runtime"  # label staged beside the withheld answer
     # Blackbox: per-turn token/cost/latency accumulator (fork). Each successful provider call
     # appends a dict at the usage-commit site (turn_usage); folded into the on_session_end
     # ``turn_usage`` kwarg by finalize_turn(_turn_calls=...). Same list object is published on
@@ -2238,6 +2243,10 @@ def _run_phase(fn, agent, state: _LoopState, **extra):
         params = _PHASE_PARAMS[fn] = tuple(p for p in inspect.signature(fn).parameters if p != "agent")
     verdict = fn(agent, **{n: extra[n] if n in extra else getattr(state, n) for n in params})
     latched = _LATCHED_VERDICT_FIELDS.get(getattr(fn, "__name__", ""), ())
+    _names = {f.name for f in fields(verdict)}
+    if "final_response" in _names and "final_author" not in _names:
+        # A phase that rebinds the final text without labelling it leaves runtime text.
+        state.final_author = "runtime"
     for f in fields(verdict):
         if f.name in ("action", "result"):
             continue

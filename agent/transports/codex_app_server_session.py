@@ -56,6 +56,9 @@ class TurnResult:
     compacted: bool = False
     # Codex likely wedged (turn timeout, dead subprocess, token refresh failure): caller respawns next turn.
     should_retire: bool = False
+    # ``turn/completed`` status as codex reported it (None: no terminal acknowledgement seen). Read
+    # only for ``final_author`` (agent/codex_runtime.py), which is "model" only for "completed".
+    terminal_status: Optional[str] = None
 
 
 # Some codex versions stream ``<turn_aborted>`` as raw agentMessage text when an
@@ -532,6 +535,7 @@ class CodexAppServerSession:
                 return aborted
             turn_obj = (note.get("params") or {}).get("turn") or {}
             turn_status = turn_obj.get("status")
+            result.terminal_status = str(turn_status or "")
             if turn_status and turn_status not in {"completed", "interrupted"} and turn_obj.get("error"):
                 err_msg = _format_responses_error(turn_obj["error"], str(turn_status))
                 self._set_classified_error(result, f"turn ended status={turn_status}", err_msg, err_msg)

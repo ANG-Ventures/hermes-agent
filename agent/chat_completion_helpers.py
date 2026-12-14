@@ -4669,6 +4669,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
 
     summary_api_request_id = f"iteration-summary:{uuid.uuid4()}"
     summary_call_outcome = "failed"
+    agent._iteration_summary_author = "runtime"  # agent/final_author.py; "model" only on a model summary
 
     # Shared constant so compaction recognizers can identify this runtime nudge by its stable
     # content after SessionDB projection strips metadata flags.
@@ -4691,8 +4692,9 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
             if text:
                 summary_call_outcome = "success"
                 append_message(messages, {"role": "assistant", "content": text})
-                from agent.final_author import mark_model_authored
-                final_response = mark_model_authored(agent, text)  # the model's summary
+                final_response = text
+                from agent.final_author import model_author
+                agent._iteration_summary_author = model_author(agent)  # the model's summary
             break
 
     except InterruptedError:
@@ -4706,6 +4708,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
         logger.warning("Failed to get summary response: %s", e)
         from agent.turn_failure_copy import site_copy
         final_response = site_copy("max_iterations_no_summary", limit=agent.max_iterations)
+        agent._iteration_summary_author = "runtime"
     finally:
         from agent import relay_llm
         relay_llm.complete_logical_call(summary_api_request_id, outcome=summary_call_outcome)

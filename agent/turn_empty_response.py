@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent import empty_response_guard as _empty_guard
-from agent.final_author import mark_model_authored
+from agent.final_author import RUNTIME, model_author
 from agent.message_metadata import append_message
 from agent.turn_context_compaction import _refund_api_call
 from agent.turn_failure_copy import site_copy
@@ -43,6 +43,8 @@ class EmptyResponseVerdict:
     active_system_prompt: Any
     preflight_compression_blocked: bool
     api_call_count: int
+    # agent/final_author.py: MODEL only on a break whose text the model composed this turn.
+    final_author: Any = RUNTIME
 
 
 def _retry_empty(
@@ -152,12 +154,15 @@ def recover_empty_response(
     _turn_exit_reason = turn_exit_reason
     _preflight_compression_blocked = preflight_compression_blocked
 
-    def _verdict(action: str, result: Optional[Dict[str, Any]] = None) -> EmptyResponseVerdict:
+    def _verdict(
+        action: str, result: Optional[Dict[str, Any]] = None, author: str = RUNTIME,
+    ) -> EmptyResponseVerdict:
         return EmptyResponseVerdict(
             action=action, result=result, final_response=final_response,
             turn_exit_reason=_turn_exit_reason, active_system_prompt=active_system_prompt,
             preflight_compression_blocked=_preflight_compression_blocked,
             api_call_count=api_call_count,
+            final_author=author if action == "break" and final_response else RUNTIME,
         )
 
     # Partial stream recovery: content streamed before the connection died becomes the
@@ -171,11 +176,11 @@ def recover_empty_response(
             len(_recovered),
         )
         agent._emit_diagnostic_status("↻ Stream interrupted — using delivered content " "as final response")
-        final_response = mark_model_authored(agent, _recovered)  # text the model streamed
+        final_response = _recovered
         # A streamed fragment isn't a confirmed preview: gateway fallback delivery
         # sends the text plus the abnormal-turn explanation.
         agent._response_was_previewed = False
-        return _verdict("break")
+        return _verdict("break", author=model_author(agent))  # text the model streamed
     # t_855481e7: an empty first reply of a fork child is not served; its retry and fallback keep the pin and guard.
     from agent.fork_ext.relay_headers import rearm_first_request
     rearm_first_request(agent)
@@ -192,10 +197,10 @@ def recover_empty_response(
         agent._last_content_tools_all_housekeeping = False
         agent._empty_content_retries = 0
         # Do NOT modify the assistant message content (injected text poisoned history).
-        # The model's own earlier text this turn (not a tool result).
-        final_response = mark_model_authored(agent, agent._strip_think_blocks(fallback).strip())
+        final_response = agent._strip_think_blocks(fallback).strip()
         agent._response_was_previewed = True
-        return _verdict("break")
+        # The model's own earlier assistant text this turn (not a tool result).
+        return _verdict("break", author=model_author(agent))
 
     # Post-tool-call empty (no prior content, or only mid-task narration): nudge once.
     _prior_was_tool = any(m.get("role") == "tool" for m in messages[-5:])

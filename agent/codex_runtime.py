@@ -736,10 +736,21 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=turn.error,
         # We flushed the projected rows ourselves (agent_persisted); the gateway must skip its own DB write.
         final_response=turn.final_text, agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id,
-        # The app-server's final agentMessage is the model's; a failed or interrupted turn is not.
-        final_author=("model" if turn.final_text and not turn.interrupted and turn.error is None else "runtime"),
+        final_author=_codex_final_author(turn),
         **usage_result,
     )
+
+
+def _codex_final_author(turn: Any) -> str:
+    """The app-server's final agentMessage is the model's only when codex acknowledged the turn
+    with ``turn/completed`` status ``completed`` and nothing failed or interrupted it. A turn accepted
+    at the deadline without that acknowledgement, a native ``interrupted``/``failed`` status, or a
+    blank message is "runtime" (agent/final_author.py: a false "runtime" is acceptable)."""
+    text = turn.final_text if isinstance(turn.final_text, str) else ""
+    if (text.strip() and getattr(turn, "terminal_status", None) == "completed"
+            and not turn.interrupted and turn.error is None):
+        return "model"
+    return "runtime"
 
 
 def _turn_result(interrupt: tuple[bool, Any], messages: List[Dict[str, Any]], *, api_calls: int, completed: bool,

@@ -15,7 +15,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
-from agent.final_author import MODEL, RUNTIME, is_model_authored
+from agent.final_author import MODEL, RUNTIME, model_author
 from agent.interrupt_control import interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
@@ -202,9 +202,11 @@ def _guarded_cleanup(label: str, fn: Callable[[], Any], errors: List[str], logge
 def _resolve_budget_fallback(
     agent, *, final_response, api_call_count, interrupted, failed, messages, _turn_exit_reason,
     _pending_verification_response, _pending_verification_response_previewed, logger,
-) -> Tuple[Any, Any, bool, Any]:
+    final_author=RUNTIME, _pending_verification_author=RUNTIME,
+) -> Tuple[Any, Any, bool, Any, str]:
     """Iteration-budget exhaustion. Returns ``(final_response, _turn_exit_reason,
-    preserved_verification_fallback, interrupted)``."""
+    preserved_verification_fallback, interrupted, final_author)``; the label follows whichever
+    text this step selects (agent/final_author.py)."""
     budget_exhausted = (
         api_call_count >= agent.max_iterations or agent.iteration_budget.remaining <= 0
     )
@@ -220,6 +222,7 @@ def _resolve_budget_fallback(
             # value is the provenance guard; unrelated error exits never enter here.
             # Previewed only if the reused candidate was actually streamed as interim.
             final_response = _pending_verification_response
+            final_author = _pending_verification_author  # staged beside the withheld answer
             if _pending_verification_response_previewed:
                 agent._response_was_previewed = True
             preserved_verification_fallback = True
@@ -235,8 +238,12 @@ def _resolve_budget_fallback(
                     "— requesting summary...", diagnostic=True,
                 )
             _summary_start = time.time()
+            final_author = RUNTIME
+            agent._iteration_summary_author = RUNTIME
             try:
                 final_response = agent._handle_max_iterations(messages, api_call_count)
+                # Set by handle_max_iterations only on the branch that returns the model's summary.
+                final_author = getattr(agent, "_iteration_summary_author", RUNTIME)
             except InterruptedError:
                 # The turn ends interrupted, so the pending interrupt message is returned
                 # for requeue instead of being cleared behind a fallback summary. A redirect
@@ -245,6 +252,7 @@ def _resolve_budget_fallback(
                 interrupted = True
                 _turn_exit_reason = interrupted_during_api_call_reason(agent)
                 final_response = f"{INTERRUPT_WAITING_FOR_MODEL_PREFIX}{time.time() - _summary_start:.1f}s elapsed)."
+                final_author = RUNTIME
 
     # A kanban worker must record a terminal outcome whether or not a fallback path
     # was eligible, so the dispatcher learns the worker could not complete. Only the
@@ -272,7 +280,7 @@ def _resolve_budget_fallback(
     # closed it — the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``) guarantees idempotence.
     if _kanban_task:
         _record_kanban_budget_exhausted(_kanban_task, api_call_count, agent.max_iterations, logger)
-    return final_response, _turn_exit_reason, preserved_verification_fallback, interrupted
+    return final_response, _turn_exit_reason, preserved_verification_fallback, interrupted, final_author
 
 
 def _rollback_interrupted_preflight_display(agent, interrupted) -> None:
@@ -461,9 +469,11 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
         logger.info(_diag_msg + _origin_msg, *_diag_args, *_origin_args)
 
 
-def _append_file_mutation_footer(agent, final_response, logger):
+def _append_file_mutation_footer(agent, final_response, logger) -> Tuple[Any, bool]:
     """Append the verifier advisory when ``write_file`` / ``patch`` calls failed and were
-    never superseded by a successful write to the same path (surfaces over-claiming)."""
+    never superseded by a successful write to the same path (surfaces over-claiming).
+    Returns ``(final_response, appended)``."""
+    appended = False
     try:
         # File-mutation verifier footer. This catches the specific case — reported by Ben Eng
         # (#15524-adjacent) — where a model issues a batch of parallel patches, half of them fail with
@@ -478,18 +488,23 @@ def _append_file_mutation_footer(agent, final_response, logger):
             footer = agent._format_file_mutation_failure_footer(_failed)
             if footer:
                 final_response = final_response.rstrip() + "\n\n" + footer
+                appended = True
     except Exception as _ver_err:
         logger.debug("file-mutation verifier footer failed: %s", _ver_err)
-    return final_response
+    return final_response, appended
 
 
-def _explain_abnormal_exit(agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger):
+def _explain_abnormal_exit(
+    agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger,
+) -> Tuple[Any, bool]:
     """Turn-completion explainer: on abnormal exits, surface one explanation from
     ``_turn_exit_reason``. Only acts when no usable reply exists (empty, "(empty)",
-    or a short unpunctuated fragment); ``text_response(...)`` exits stay silent."""
+    or a short unpunctuated fragment); ``text_response(...)`` exits stay silent.
+    Returns ``(final_response, explained)``."""
+    explained = False
     try:
         if not agent._turn_completion_explainer_enabled():
-            return final_response
+            return final_response, explained
         _stripped = (final_response or "").strip()
         _is_empty_terminal = _stripped in ("", "(empty)")
         # A short fragment not from a text_response exit and lacking sentence-ending
@@ -515,9 +530,10 @@ def _explain_abnormal_exit(agent, final_response, _turn_exit_reason, preserved_v
             if _explanation:
                 # Replace the bare sentinel; keep a partial fragment and append why.
                 final_response = _explanation if _is_empty_terminal else _stripped + "\n\n" + _explanation
+                explained = True
     except Exception as _exp_err:
         logger.debug("turn-completion explainer failed: %s", _exp_err)
-    return final_response
+    return final_response, explained
 
 
 def _last_turn_reasoning(messages) -> Optional[Any]:
@@ -608,22 +624,24 @@ def finalize_turn(
     agent, *, final_response, api_call_count, interrupted, failed, messages, conversation_history,
     effective_task_id, turn_id, user_message, original_user_message, _should_review_memory,
     _turn_exit_reason, _turn_calls=None, _pending_verification_response=None,
-    _pending_verification_response_previewed=False,
+    _pending_verification_response_previewed=False, final_author=RUNTIME,
+    _pending_verification_author=RUNTIME,
 ):
     """Run the post-loop finalization and return the turn ``result`` dict."""
     from agent.conversation_loop import logger
 
-    final_response, _turn_exit_reason, preserved_verification_fallback, interrupted = _resolve_budget_fallback(
+    # ``final_author`` is the label the loop carried beside ``final_response`` (agent/final_author.py);
+    # every runtime assignment or rewrite of the text below resets it to RUNTIME.
+    (final_response, _turn_exit_reason, preserved_verification_fallback, interrupted,
+     final_author) = _resolve_budget_fallback(
         agent, final_response=final_response, api_call_count=api_call_count,
         interrupted=interrupted, failed=failed, messages=messages,
         _turn_exit_reason=_turn_exit_reason,
         _pending_verification_response=_pending_verification_response,
         _pending_verification_response_previewed=_pending_verification_response_previewed,
-        logger=logger,
+        logger=logger, final_author=final_author,
+        _pending_verification_author=_pending_verification_author,
     )
-    # Who wrote the text (agent/final_author.py): decided here from the object a model-selection site
-    # registered, then carried beside ``final_response`` through every rewrite below.
-    _model_authored = is_model_authored(agent, final_response)
 
     # A non-interrupted turn that fell out of the loop after a tool result, with no
     # follow-up assistant text, is the Desktop/TUI "silent stop" (#55316, #54756): the
@@ -645,6 +663,7 @@ def finalize_turn(
         _turn_exit_reason = "pending_tool_result"
         failed = True
         final_response = ""
+        final_author = RUNTIME
         try:
             if agent._turn_completion_explainer_enabled():
                 final_response = (
@@ -706,21 +725,25 @@ def finalize_turn(
     # the fallible tail-shaping / override / micro-compaction / persist calls — so a
     # raise in any of them can't drop text the user already saw (#95514, #8049).
     def _persist_step():
-        nonlocal final_response, _model_authored
+        nonlocal final_response, final_author
         with _tail.step("drop_scaffolding"):
             _drop_transcript_scaffolding(agent, messages)
         final_response, _recovered_from_stream = _recover_final_from_stream(
             agent, final_response, interrupted, failed
         )
         if _recovered_from_stream:
-            _model_authored = True  # the text the model streamed this turn
+            final_author = model_author(agent)  # the text the model streamed this turn
         # Recovery paths (stream-recovered / prior-turn text) reach here with a response no
         # earlier seam transformed; the normal text turn already did this before its flush and
         # gets the recorded outcome back. Either way the tail close below writes the text the
         # user will see, never the raw model text (#44239).
         if final_response and not interrupted:
             with _tail.step("output_transform"):
-                final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
+                final_response, _hook_rewrote, _ = apply_llm_output_transform(
+                    agent, final_response, turn_id=turn_id, logger=logger,
+                )
+            if _hook_rewrote:
+                final_author = RUNTIME  # a plugin hook replaced or wrapped the text this turn
         with _tail.step("close_tail"):
             _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
         if not interrupted and not failed:
@@ -743,15 +766,16 @@ def finalize_turn(
     _tail = _tail_timing.start(agent, turn_id)
 
     # Response transforms apply only to real, uninterrupted responses.
-    _before_runtime_copy = final_response
     if final_response and not interrupted:
-        final_response = _append_file_mutation_footer(agent, final_response, logger)
+        final_response, _footer_added = _append_file_mutation_footer(agent, final_response, logger)
+        if _footer_added:
+            final_author = RUNTIME  # the runtime appended its own words
     if not interrupted:
-        final_response = _explain_abnormal_exit(
+        final_response, _explained = _explain_abnormal_exit(
             agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger,
         )
-    if final_response is not _before_runtime_copy:
-        _model_authored = False  # the runtime replaced the text or appended its own words
+        if _explained:
+            final_author = RUNTIME  # the runtime replaced the text or appended its own words
 
     _platform = getattr(agent, "platform", None) or ""
     _response_transformed = False
@@ -762,6 +786,8 @@ def finalize_turn(
                 agent, final_response, logger, platform=_platform, effective_task_id=effective_task_id,
                 turn_id=turn_id, original_user_message=original_user_message, messages=messages,
             )
+        if _response_transformed:
+            final_author = RUNTIME  # a plugin hook replaced or wrapped the text this turn
 
     # Context engine observation hook: the turn finished with the finalized transcript.
     # Fail-open. ``_last_turn_usage`` is the last response's canonical usage dict, or
@@ -790,7 +816,9 @@ def finalize_turn(
 
     result = {
         "final_response": final_response,
-        "final_author": MODEL if (_model_authored and final_response and not interrupted) else RUNTIME,
+        "final_author": (
+            MODEL if (final_author == MODEL and final_response and not interrupted and not failed) else RUNTIME
+        ),
         "last_reasoning": _last_turn_reasoning(messages),
         "messages": messages,
         "api_calls": api_call_count,

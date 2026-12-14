@@ -338,11 +338,14 @@ def _turn_outcome(result: Any, error_surface: dict | None = None) -> tuple[Any, 
 
 
 def _final_author(result: Any, raw: Any, status: str) -> str:
-    """``message.complete.final_author``: ``"model"`` only for a complete turn whose text is the very
-    ``final_response`` the agent labelled model-composed; every substituted, empty, error or
-    interrupted completion is ``"runtime"`` (no text heuristics, fail-closed)."""
+    """``message.complete.final_author``: ``"model"`` only for a complete, non-failed turn the agent
+    itself labelled ``"model"`` (agent/final_author.py) and whose delivered text is non-empty. On a
+    ``complete`` status ``_turn_outcome`` substitutes nothing; Bot Mode's silence blanks the text.
+    Every error, interrupted, failed, partial, empty or unlabelled completion is ``"runtime"``
+    (read from the result's flags, never from the text)."""
     if (status == "complete" and isinstance(result, dict) and result.get("final_author") == "model"
-            and isinstance(raw, str) and raw and raw is result.get("final_response")):
+            and not result.get("failed") and not result.get("partial") and not result.get("interrupted")
+            and isinstance(raw, str) and raw):
         return "model"
     return "runtime"
 
