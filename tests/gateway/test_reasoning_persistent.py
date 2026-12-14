@@ -227,6 +227,29 @@ def test_cli_runtime_resolution_moves_only_a_persistent_session_to_the_app_serve
     assert stub.api_mode == "codex_responses"
 
 
+def test_cli_credential_failure_never_falls_back_for_a_persistent_session(monkeypatch):
+    """Prism f698d2f5d584: a primary credential failure must not move the trial to a (paid) fallback route."""
+    import cli as cli_mod
+    from hermes_cli.auth import AuthError
+
+    def fail(**kw):
+        raise AuthError("expired")
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", fail)
+    stub = object.__new__(cli_mod.HermesCLI)
+    stub.__dict__.update(requested_provider="openai-codex", _explicit_api_key=None, _explicit_base_url=None,
+                         model="gpt-6.3-astra", provider="openai-codex", api_mode="codex_responses",
+                         acp_command=None, acp_args=[], api_key="stub", base_url="https://chatgpt.com/backend-api/codex",
+                         agent=None, _explicit_provider=None, _explicit_reasoning_config=None,
+                         reasoning_config=persistent_config())
+    tried: list = []
+    monkeypatch.setattr(stub, "_resolve_fallback_runtime", lambda *a, **k: tried.append(a) or None, raising=False)
+    monkeypatch.setattr(stub, "_maybe_print_free_tier_available_notice", lambda: None, raising=False)
+    with patch("cli._cprint"):
+        assert not stub._ensure_runtime_credentials()
+    assert tried == [] and stub.model == "gpt-6.3-astra" and stub.reasoning_config == persistent_config()
+
+
 # --- carry-over: /new and /branch never carry the opt-in (Prism 6dcbdcab818a) ------------------------------
 
 def test_manual_reset_drops_persistent_but_keeps_ordinary_effort(tmp_path, monkeypatch):

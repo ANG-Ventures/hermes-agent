@@ -329,8 +329,14 @@ class CLIAgentSetupMixin:
             if _rate_limited:
                 self._kanban_pin_rate_limited = str(_primary_exc)
 
-        # Primary provider auth failed — try fallback providers before giving up.
-        if runtime is None and _primary_exc is not None and not _pinned:
+        # Primary provider auth failed — try fallback providers before giving up. A persistent session is the
+        # explicit subscription-only trial (t_470c9456): it never moves to another (paid) route.
+        from agent.persistent_reasoning import is_persistent_config
+        _persistent_trial = is_persistent_config(getattr(self, "reasoning_config", None))
+        if runtime is None and _primary_exc is not None and _persistent_trial:
+            _cprint(f"⚠️  Persistent reasoning: {self.provider} unavailable ({_primary_exc}); no fallback for this "
+                    "trial. Switch back with `/reasoning medium`.")
+        if runtime is None and _primary_exc is not None and not _pinned and not _persistent_trial:
             runtime = self._resolve_fallback_runtime(_primary_exc, pin_model=_pin_model)
             if runtime is not None:
                 _primary_exc = None
