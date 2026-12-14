@@ -3317,13 +3317,17 @@ class TelegramAdapter(BasePlatformAdapter):
             # an event leaves the live slot after a write returned True and only if it is still the
             # head (a newer note parked meanwhile is written again; boot replay dedupes).
             parked = {k: e for k, e in slot.items() if getattr(e, "_restart_pending", False) is True}
+            # A follow-up can merge INTO a parked event while its write is in flight (merges mutate
+            # in place); such an event stays in the slot so the base sink writes it again.
+            before = {k: (e.text, tuple(e.media_urls or ())) for k, e in parked.items()}
             view = SimpleNamespace(_pending_messages=dict(parked))
             try:
                 await sink(view)
             except Exception:
                 logger.warning("[%s] voice/audio restart spool failed", self.name, exc_info=True)
             for key, event in parked.items():
-                if key not in view._pending_messages and slot.get(key) is event:
+                if (key not in view._pending_messages and slot.get(key) is event
+                        and (event.text, tuple(event.media_urls or ())) == before[key]):
                     slot.pop(key, None)
             # The base sink writes what is still parked, then the flush file keeps the rest.
             self._shutdown_pending_sink = _sink_then_note

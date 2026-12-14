@@ -437,7 +437,8 @@ def take_followups(
 # the same parked event, and a later event may carry an earlier one merged behind it. The
 # writers do not coordinate; the boot read makes the replay exactly-once and ordered instead:
 #
-#   * Two records of one message (same platform, chat and ``message_id``): the first is kept,
+#   * Two records of one message (same platform, chat and ``message_id``): the LATEST write is
+#     kept (merges only add to a parked event, so the latest write holds every merged follow-up),
 #     the rest are acknowledged.
 #   * A media entry (cached path) already in an earlier kept record of the chat is removed from
 #     the later record; a record left with no text and no media is acknowledged and skipped.
@@ -520,11 +521,23 @@ def _dedupe_and_order(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         by_chat.setdefault(ident[:2], []).append(index)
     if not by_chat:
         return records
+    _by_id = {id(r): r for r in records}
     ordered = list(records)
     for positions in by_chat.values():
         chat_records = sorted((records[i] for i in positions), key=lambda r: sort_keys[id(r)])
         for position, record in zip(positions, chat_records):
             ordered[position] = record
+    def _write_rank(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        event = record.get("event") or {}
+        return (float(record.get("ts", 0.0) or 0.0), len(event.get("media_urls") or ()),
+                len(str(record.get("text") or "")), Path(record["_spool_path"]).name)
+
+    keeper: Dict[Tuple[str, str, str, str], int] = {}
+    for record in ordered:
+        ident = idents.get(id(record))
+        if ident is not None and (ident not in keeper
+                                  or _write_rank(record) > _write_rank(_by_id[keeper[ident]])):
+            keeper[ident] = id(record)
     out: List[Dict[str, Any]] = []
     kept: set = set()
     media_seen: Dict[Tuple[str, str], set] = {}
@@ -534,9 +547,9 @@ def _dedupe_and_order(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             out.append(record)
             continue
         platform, chat_id, message_id, _lane = ident
-        if ident in kept:
+        if ident in kept or keeper.get(ident) != id(record):
             logger.info("PHASE=restart_followup_duplicate platform=%s chat=%s message_id=%s: "
-                        "already replayed by an earlier record; acknowledged", platform, chat_id, message_id)
+                        "a later write of the same message is kept; acknowledged", platform, chat_id, message_id)
             acknowledge_followup(record["_spool_path"])
             continue
         removed = _strip_seen_media(record, media_seen.setdefault((platform, chat_id), set()))

@@ -266,3 +266,22 @@ async def test_non_telegram_and_id_less_records_replay_exactly_as_main(tmp_path,
         ("8", None, "telegram v1 text", []),
     ]
     assert list(rf.spool_dir().glob("*.json")) == []
+
+
+
+@pytest.mark.asyncio
+async def test_same_message_written_twice_keeps_the_later_merged_write(tmp_path, monkeypatch):
+    """A text follow-up merged into a parked note after its first write: the second write of the
+    same message carries the follow-up, and boot replays that one."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "logs").mkdir()
+    t0 = 1_900_000_000.0
+    _spool_event(Platform.TELEGRAM, "7", "20", t0, media=["/c/a.oga"], now=t0 + 10)
+    _spool_event(Platform.TELEGRAM, "7", "20", t0, text="and the follow-up", media=["/c/a.oga"],
+                 now=t0 + 11)
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    accepted = await _replayed(runner)
+    assert [(e.message_id, list(e.media_urls), e.text) for e in accepted] == [
+        ("20", ["/c/a.oga"], "and the follow-up"),
+    ]
+    assert list(rf.spool_dir().glob("*.json")) == []
