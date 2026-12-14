@@ -374,3 +374,139 @@ def test_provider_error_carrying_the_token_is_redacted(monkeypatch, tmp_path):
         with pytest.raises(lc.Blocked) as exc:
             lc.mint_token(fake.token_url, "cid", "wrong-secret")
         assert str(exc.value) == "token mint returned HTTP 401 (body not shown)"
+
+
+UPDATE_NOT_APPLIED = ({"issueUpdate": {"success": False, "issue": None}}, None)
+
+
+def test_unconfirmed_write_keeps_older_writes_fenced():
+    # Prism 14a8cc7d458f: seq 3 applied but never confirmed; delayed seq 2 must not overwrite it.
+    with _fake() as fake:
+        h = _harness(fake)
+        iid = _owned_issue(h)
+        f = lc.CompletionFence(h.c, lambda i, ok: (None, None))  # read-back never sees it
+        assert f.write(iid, 1, "amber one") == "applied-reply"
+        assert f.write(iid, 3, "amber three", drop_reply=True) == "unconfirmed"
+        assert f.write(iid, 2, "amber older") == "refused-stale"
+        assert fake.issues[iid]["title"] == "amber three"
+        assert f.write(iid, 3, "amber three") == "applied-reply"  # a retry of seq 3 resolves it
+        assert f.pending == {} and f.fence[iid] == 3
+
+
+def test_unsuccessful_updates_are_not_measured_as_applied(monkeypatch):
+    # Prism 90389069bcb4 + 0465a3f7ab79 + 7beca5715833: success=false with no errors.
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        real, calls = fake._op_IssueUpdate, []
+
+        def first_fails(v):
+            calls.append(1)
+            return UPDATE_NOT_APPLIED if len(calls) == 1 else real(v)
+
+        monkeypatch.setattr(fake, "_op_IssueUpdate", first_fails)
+        h.check_idempotent()
+        monkeypatch.setattr(fake, "_op_IssueUpdate", lambda v: UPDATE_NOT_APPLIED)
+        h.check_quotas()
+        h.check_ordering()
+        c = _by_name(h)
+        assert c["idempotent.update"].status == lc.FAIL, c["idempotent.update"]
+        assert c["quotas.latency"].status == lc.BLOCK, c["quotas.latency"]
+        assert c["ordering.overlapping"].status == lc.BLOCK, c["ordering.overlapping"]
+
+
+def test_generic_validation_error_is_not_a_size_limit(monkeypatch):
+    # Prism 3e475beb8567
+    bad = [{"message": "Validation failed: unknown argument input", "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"}}]
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        monkeypatch.setattr(fake, "_op_IssueUpdate", lambda v: ({"issueUpdate": None}, bad))
+        h.check_bounds()
+        c = _by_name(h)
+        for name in ("bounds.description", "bounds.title"):
+            assert c[name].status == lc.BLOCK, c[name]
+            assert not any(p["size_rejection"] for p in c[name].evidence["probes"])
+
+
+def test_non_json_error_never_leaks_a_cut_token(monkeypatch):
+    # Prism 82aa0eda629d: the token's last byte sits at offset 200, just past the 200-byte slice.
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        body = ("p" * (201 - len(fake.token)) + fake.token + "tail").encode()
+
+        def post(url, b, hd, timeout=60.0):
+            if json.loads(b).get("operationName") == "IssueUpdate":
+                return 500, {}, body
+            return _real_post(url, b, hd)
+
+        monkeypatch.setattr(lc, "http_post", post)
+        h.check_idempotent()
+        text = lc.render(h.checks, *h.verdict())
+        assert fake.token[:-1] not in text and fake.token[:20] not in text
+
+
+_real_post = lc.http_post
+
+
+def test_errored_replay_that_commits_a_second_record_fails(monkeypatch):
+    # Prism e0a1cb9ff6b2: the replay persists a hidden second issue and replies data=null + error.
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        real, calls = fake._op_IssueCreate, []
+
+        def create(v):
+            calls.append(1)
+            if len(calls) == 2:
+                fake.caller_ids, fake.hidden_reads = False, 1
+                real(v)
+                fake.caller_ids, fake.hidden_reads = True, 0
+                return {"issueCreate": None}, [{"message": "Entity already exists"}]
+            return real(v)
+
+        monkeypatch.setattr(fake, "_op_IssueCreate", create)
+        chk = h.record("identity.issue", lambda: h._identity("issue", lost=False))
+        assert len(fake.issues) == 2
+        assert chk.status == lc.FAIL and chk.evidence["records_with_marker"] == 2, chk
+
+
+def test_cleanup_archives_a_create_whose_reply_timed_out(monkeypatch):
+    # Prism 4d7eb280d9cd: committed create, client timed out before it saw the id.
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+
+        def post(url, b, hd, timeout=60.0):
+            out = _real_post(url, b, hd)  # the provider commits ...
+            if json.loads(b).get("operationName") == "IssueCreate":
+                raise TimeoutError("synthetic read timeout after commit")  # ... the reply never arrives
+            return out
+
+        monkeypatch.setattr(lc, "http_post", post)
+        with pytest.raises(TimeoutError):
+            h.create_issue()
+        monkeypatch.setattr(lc, "http_post", _real_post)
+        assert h.c.owned_issue_ids == [] and len(fake.issues) == 1
+        h.cleanup()
+        assert _by_name(h)["cleanup.archived"].status == lc.PASS
+        assert all(r["archivedAt"] for r in fake.issues.values())
+
+
+def test_cleanup_fails_on_an_unresolved_candidate(monkeypatch):
+    # Prism 6c2deacaa554: lost-reply create, then every read of it is rate-limited.
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        h.record("identity.issue", lambda: (lc.PASS, {}))  # let the lost-response probe send
+        real_issue = fake._op_Issue
+        h.record("lost_response.issue", lambda: h._identity("issue", lost=True))
+        sid = h.checks[-1].evidence["supplied_id"]
+        h.c.owned_issue_ids.remove(sid)  # adopted during the probe; forget it to reach cleanup as a candidate
+        monkeypatch.setattr(fake, "_op_Issue", lambda v: RATE_LIMITED if v["id"] == sid else real_issue(v))
+        monkeypatch.setattr(fake, "_op_IssuesByToken", lambda v: ({"issues": {"nodes": []}}, None))
+        h.cleanup()
+        chk = _by_name(h)["cleanup.archived"]
+        assert chk.status == lc.FAIL and sid in chk.evidence["not_archived"], chk
+        assert fake.issues[sid]["archivedAt"] is None

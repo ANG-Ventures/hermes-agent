@@ -179,6 +179,11 @@ class Response:
         return json.dumps(self.errors)[:300] if self.errors else ""
 
 
+def succeeded(r: Response, field_: str) -> bool:
+    """A mutation counts as applied only on a ``success: true`` reply with no errors."""
+    return not r.errors and bool(((r.data or {}).get(field_) or {}).get("success"))
+
+
 @dataclass
 class Check:
     name: str
@@ -304,13 +309,9 @@ class LinearClient:
         try:
             payload = json.loads(raw)
         except ValueError:
-            payload = {
-                "errors": [
-                    {
-                        "message": f"non-JSON HTTP {status}: {raw[:200].decode(errors='replace')}"
-                    }
-                ]
-            }
+            # Scrub the whole body before slicing: a cut through a secret defeats redaction.
+            text = self.scrub(raw.decode(errors="replace"))
+            payload = {"errors": [{"message": f"non-JSON HTTP {status}: {text[:200]}"}]}
         errors = payload.get("errors")
         if errors:  # redact before anything truncates or renders the error text
             errors = json.loads(self.scrub(json.dumps(errors)))
@@ -336,13 +337,16 @@ class CompletionFence:
         self.client, self.readback = client, readback
         self._locks: dict[str, threading.Lock] = {}
         self.fence: dict[str, int] = {}
+        # Highest seq whose outcome is unknown (reply lost, read-back inconclusive). It may
+        # still land, so any older write stays refused until a seq at or above it is confirmed.
+        self.pending: dict[str, int] = {}
 
     def write(
         self, issue_id: str, seq: int, title: str, drop_reply: bool = False
     ) -> str:
         lock = self._locks.setdefault(issue_id, threading.Lock())
         with lock:
-            if seq <= self.fence.get(issue_id, 0):
+            if seq <= self.fence.get(issue_id, 0) or seq < self.pending.get(issue_id, 0):
                 return "refused-stale"
             try:
                 r = self.client.call(
@@ -351,17 +355,20 @@ class CompletionFence:
                     {"id": issue_id, "input": {"title": title}},
                     drop_reply=drop_reply,
                 )
-                if r.errors or not ((r.data or {}).get("issueUpdate") or {}).get("success"):
+                if not succeeded(r, "issueUpdate"):
                     return "provider-error"  # not confirmed: the fence does not move
                 how = "reply"
-            except LostResponse:
+            except (LostResponse, OSError):  # dropped reply or transport timeout: outcome unknown
                 if (
                     self.readback(issue_id, lambda i: i and i.get("title") == title)[0]
                     is None
                 ):
+                    self.pending[issue_id] = max(self.pending.get(issue_id, 0), seq)
                     return "unconfirmed"
                 how = "read-back"
             self.fence[issue_id] = seq
+            if self.pending.get(issue_id, 0) <= seq:
+                self.pending.pop(issue_id, None)
             return f"applied-{how}"
 
 
@@ -415,15 +422,23 @@ class Harness:
     def read_issue(self, issue_id: str) -> dict | None:
         return (self.c.call("Issue", Q_ISSUE, {"id": issue_id}).data or {}).get("issue")
 
-    def adopt(self, issue_id: str) -> bool:
-        """Own a candidate id only if a read-back shows the pinned team AND this run's marker."""
-        got = self.read_issue(issue_id) or {}
+    def classify(self, issue_id: str) -> str:
+        """ours | foreign | absent | unresolved. Owns the id only when it reads back as ours."""
+        r = self.c.call("Issue", Q_ISSUE, {"id": issue_id})
+        got = (r.data or {}).get("issue")
+        if not got:
+            # Only a not-found reply is absence; a rate-limit or service error proves nothing.
+            return "absent" if not r.errors or NOT_FOUND.search(r.error_excerpt()) else "unresolved"
         ours = (got.get("team") or {}).get("id") == self.c.team_id and (
             f"[{self.run_tag}-" in (got.get("title") or "")
         )
         if ours and issue_id not in self.c.owned_issue_ids:
             self.c.owned_issue_ids.append(issue_id)
-        return ours
+        return "ours" if ours else "foreign"
+
+    def adopt(self, issue_id: str) -> bool:
+        """Own a candidate id only if a read-back shows the pinned team AND this run's marker."""
+        return self.classify(issue_id) == "ours"
 
     def readback(
         self, key: str, ok: Callable, reader: Callable | None = None
@@ -589,22 +604,21 @@ class Harness:
         if kind == "issue" and lost and not self.adopt(sid):
             return FAIL, {**ev, "adopt": "read-back lacks the pinned team or this run's marker"}
         dup = self.c.call(op, q, var)
-        if dup.errors:
-            ev["duplicate"] = "rejected: " + dup.error_excerpt()[:200]
-            n = count()
-        else:
-            dup_node = next(
-                (v for v in ((dup.data or {}).get(field_) or {}).values() if isinstance(v, dict)),
-                {},
-            )
-            if dup_node.get("id") not in (None, sid):
-                return FAIL, {**ev, "duplicate": f"accepted as a NEW record {dup_node['id']}"}
-            ev["duplicate"] = "accepted as no-op"
-            # A second record may surface late: count across the read-back window, keep the max.
-            n = 0
-            for d in self.delays:
-                self.sleep(d)
-                n = max(n, count())
+        # Inspect any returned id even on an error reply: an error does not prove no side effect.
+        dup_node = next(
+            (v for v in ((dup.data or {}).get(field_) or {}).values() if isinstance(v, dict)),
+            {},
+        )
+        if dup_node.get("id") not in (None, sid):
+            return FAIL, {**ev, "duplicate": f"accepted as a NEW record {dup_node['id']}"}
+        ev["duplicate"] = (
+            "rejected: " + dup.error_excerpt()[:200] if dup.errors else "accepted as no-op"
+        )
+        # A second record may surface late, rejected or not: count across the window, keep the max.
+        n = 0
+        for d in self.delays:
+            self.sleep(d)
+            n = max(n, count())
         ev["records_with_marker"] = n
         return (PASS if n == 1 else FAIL), ev
 
@@ -628,16 +642,18 @@ class Harness:
             final = self.read_issue(iid)["title"]
             ev = {
                 "final_title": final,
-                "errors": [r.error_excerpt() for r in replies.values() if r.errors],
+                "not_applied": [
+                    r.error_excerpt() or "success=false"
+                    for r in replies.values()
+                    if not succeeded(r, "issueUpdate")
+                ],
                 "reply_updatedAt": {
-                    t[:12]: ((r.data or {}).get("issueUpdate") or {})
-                    .get("issue", {})
-                    .get("updatedAt")
+                    t[:12]: (((r.data or {}).get("issueUpdate") or {}).get("issue") or {}).get("updatedAt")
                     for t, r in replies.items()
                 },
             }
-            if ev["errors"]:
-                raise Blocked(f"an overlapping update errored, ordering not measured: {ev['errors']}")
+            if ev["not_applied"]:
+                raise Blocked(f"an overlapping update was not applied, ordering not measured: {ev['not_applied']}")
             return (PASS if final in (a, b) else FAIL), ev
 
         def late():
@@ -649,7 +665,7 @@ class Harness:
                 "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": old}}
             )
             def applied(r):
-                return not r.errors and ((r.data or {}).get("issueUpdate") or {}).get("success")
+                return succeeded(r, "issueUpdate")
 
             if not applied(r1):
                 raise Blocked(f"newer write not applied, nothing to override: {r1.error_excerpt()[:200]}")
@@ -720,24 +736,23 @@ class Harness:
         def update():
             iid = self.create_issue()
             t = f"{VOCAB[17]} same twice"
-            rs = [
-                self.c.call(
-                    "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}}
+            rs, reads = [], []
+            for _ in (1, 2):  # each update confirmed and read back before the next is sent
+                rs.append(
+                    self.c.call("IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}})
                 )
-                for _ in (1, 2)
-            ]
-            reads = [self.read_issue(iid)["title"] for _ in (1, 2)]
+                reads.append((self.read_issue(iid) or {}).get("title"))
             ev = {
-                "errors": [r.error_excerpt() for r in rs if r.errors],
+                "not_applied": [
+                    r.error_excerpt() or "success=false" for r in rs if not succeeded(r, "issueUpdate")
+                ],
                 "readbacks": reads,
                 "updatedAt": [
-                    ((r.data or {}).get("issueUpdate") or {})
-                    .get("issue", {})
-                    .get("updatedAt")
+                    (((r.data or {}).get("issueUpdate") or {}).get("issue") or {}).get("updatedAt")
                     for r in rs
                 ],
             }
-            return (PASS if not ev["errors"] and reads == [t, t] else FAIL), ev
+            return (PASS if not ev["not_applied"] and reads == [t, t] else FAIL), ev
 
         def archive():
             iid = self.create_issue()
@@ -766,7 +781,11 @@ class Harness:
                 text = synthetic_text(n, n)
                 r = send(text)
                 if r.errors:
-                    size = bool(SIZE_REJECTION.search(r.error_excerpt()))
+                    # A size rejection needs a size diagnostic AND a smaller size accepted in
+                    # this probe; otherwise a generic validation error would read as a limit.
+                    size = bool(SIZE_REJECTION.search(r.error_excerpt())) and any(
+                        row.get("exact") for row in rows
+                    )
                     rows.append({
                         "chars": n,
                         "accepted": False,
@@ -860,7 +879,7 @@ class Harness:
                     M_ISSUE_UPDATE,
                     {"id": iid, "input": {"title": synthetic_text(24, i)}},
                 )
-                if not r.errors:
+                if succeeded(r, "issueUpdate"):
                     lat.append(r.latency_s)
             if len(lat) < 2:
                 raise Blocked(f"only {len(lat)} successful mutations")
@@ -900,10 +919,30 @@ class Harness:
     def cleanup(self) -> None:
         def run():
             rows, bad = [], []
-            # A candidate (reply lost or rejected) is touched only if adopt() proves it ours.
+            # A create whose reply never came back (timeout) has no id: sweep the pinned team
+            # for this run's marker and treat every hit as a candidate.
+            sweep = self.c.call(
+                "IssuesByToken",
+                Q_ISSUES_BY_TOKEN,
+                {"team": self.c.team_id, "tok": f"[{self.run_tag}-"},
+            )
+            hits = ((sweep.data or {}).get("issues") or {}).get("nodes") or []
+            if sweep.errors or len(hits) >= 50:
+                bad.append("marker-sweep")
+                rows.append({"sweep": sweep.error_excerpt()[:160] or f"{len(hits)} hits: may be truncated"})
+            for n in hits:
+                if n.get("id") and n["id"] not in self.c.candidate_issue_ids:
+                    self.c.candidate_issue_ids.append(n["id"])
+            # A candidate (reply lost or rejected) is touched only if it reads back as ours.
             for cid in self.c.candidate_issue_ids:
-                if cid not in self.c.owned_issue_ids and not self.adopt(cid):
-                    rows.append({"id": cid, "note": "candidate not adopted: not created, or not ours; untouched"})
+                if cid in self.c.owned_issue_ids:
+                    continue
+                how = self.classify(cid)
+                if how == "unresolved":
+                    bad.append(cid)  # may exist and be active: never a pass
+                    rows.append({"id": cid, "note": "candidate unresolved: lookup errored; untouched"})
+                elif how != "ours":
+                    rows.append({"id": cid, "note": f"candidate {how}; untouched"})
             for iid in list(self.c.owned_issue_ids):
                 up = self.c.call(
                     "IssueUpdate",
@@ -935,7 +974,8 @@ class Harness:
         try:
             fn()
         except Exception as exc:  # noqa: BLE001 - report it and keep going to cleanup
-            self.record(f"{name}.setup", lambda: (FAIL, {"error": f"{type(exc).__name__}: {exc}"[:400]}))
+            msg = self.c.scrub(f"{type(exc).__name__}: {exc}")[:400]  # scrub before truncating
+            self.record(f"{name}.setup", lambda: (FAIL, {"error": msg}))
 
     def run_all(self) -> list[Check]:
         try:
