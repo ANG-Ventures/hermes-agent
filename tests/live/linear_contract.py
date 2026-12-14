@@ -50,6 +50,14 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from hermes_cli.linear_client import (  # noqa: F401 - re-exported for the harness tests
+    READBACK_DELAYS,
+    TeamPinViolation,
+    _NoRedirect,
+    check_team_pin,
+    http_post,
+)
+
 LINEAR_API_URL = "https://api.linear.app/graphql"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"
 ENV_CLIENT_ID = "KANBAN_MIRROR_CLIENT_ID"
@@ -68,7 +76,6 @@ REQUIRED_STATES = (
 )
 BODY_PROBES = (10_000, 60_000, 100_000, 250_000)
 TITLE_PROBES = (255, 1_000, 10_000)
-READBACK_DELAYS = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
 VOCAB = (
     "amber",
     "birch",
@@ -169,10 +176,6 @@ class Blocked(Exception):
     """A capability the check needs is absent: the check reads BLOCK."""
 
 
-class TeamPinViolation(Exception):
-    """A mutation would touch a team or issue outside this run's pin."""
-
-
 class LostResponse(Exception):
     """The local drop proxy discarded the reply; the request reached the provider."""
 
@@ -214,32 +217,6 @@ def synthetic_text(n: int, seed: int = 0) -> str:
     return words[:-1] + "x" if words.endswith(" ") else words
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect is returned as its own 3xx reply, never followed: following one would send
-    the bearer token (or the client secret) to whatever host the redirect names."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
-
-
-def http_post(
-    url: str, body: bytes, headers: dict[str, str], timeout: float = 60.0
-) -> tuple[int, dict, bytes]:
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - fixed https endpoint or loopback fake
-            return (
-                resp.status,
-                {k.lower(): v for k, v in resp.headers.items()},
-                resp.read(),
-            )
-    except urllib.error.HTTPError as exc:
-        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
-
-
 def mint_token(token_url: str, client_id: str, client_secret: str) -> str:
     form = urllib.parse.urlencode({
         "grant_type": "client_credentials",
@@ -275,30 +252,7 @@ class LinearClient:
 
     def check_team_pin(self, op: str, variables: dict) -> None:
         """Refuse a mutation unless every team is the pinned one and every issue is ours."""
-        teams, issues = [], []
-
-        def walk(node: Any, key: str = "") -> None:
-            if isinstance(node, dict):
-                for k, v in node.items():
-                    walk(v, k)
-            elif isinstance(node, list):
-                for v in node:
-                    walk(v, key)
-            elif key == "teamId":
-                teams.append(node)
-            elif key in ("issueId", "relatedIssueId"):
-                issues.append(node)
-
-        walk(variables)
-        if op in ISSUE_ID_OPS:
-            issues.append(variables.get("id"))
-        foreign_team = [t for t in teams if t != self.team_id]
-        foreign_issue = [i for i in issues if i not in self.owned_issue_ids]
-        if foreign_team or foreign_issue or not (teams or issues):
-            raise TeamPinViolation(
-                f"{op}: refused (teams off-pin={len(foreign_team)}, issues not created by this run="
-                f"{len(foreign_issue)}, anchored={bool(teams or issues)})"
-            )
+        check_team_pin(op, variables, self.team_id, lambda: self.owned_issue_ids, ISSUE_ID_OPS)
 
     def call(
         self,
