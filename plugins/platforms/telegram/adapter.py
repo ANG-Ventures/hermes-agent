@@ -3296,9 +3296,14 @@ class TelegramAdapter(BasePlatformAdapter):
             # Still in cancellation cleanup (not done) is still before the model.
             if task.done() and not task.cancelled() or event._goal_execution_started:
                 continue
-            if getattr(event, "_restart_spooled", False):  # the runner's drain gate spooled it
-                spooled.add(id(event))
-                continue
+            gate_spool = getattr(event, "_restart_spool", None)  # the runner's drain gate write
+            if gate_spool is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(gate_spool), self._MEDIA_TURN_CANCEL_WAIT_S)
+                if gate_spool.done() and not gate_spool.cancelled() and not gate_spool.exception() \
+                        and gate_spool.result():
+                    spooled.add(id(event))
+                    continue
             # A failed write is retried once, still ahead of the chat's parked follow-ups.
             if await _spool(key, event) or await _spool(key, event):
                 spooled.add(id(event))
@@ -3310,11 +3315,14 @@ class TelegramAdapter(BasePlatformAdapter):
         if unspooled:
             # Not replayable, but kept: the same shutdown flush file the base adapter writes.
             from gateway.shutdown_flush import flush_pending_to_file_async
+            kept: Dict[str, MessageEvent] = {}
             for key, event in unspooled:
                 logger.warning("[%s] voice/audio or follow-up not spooled for restart; kept in the shutdown flush",
                                self.name)
+                kept[key] = event   # one per key: a voice note and its follow-up share the chat key
                 with contextlib.suppress(Exception):
-                    await flush_pending_to_file_async({key: event}, reason="adapter_shutdown", drain=True)
+                    await flush_pending_to_file_async(kept, reason="adapter_shutdown", drain=True)
+                spooled.add(id(event))  # flushed: the base flush must not write it again from the slot
 
         async def _sink_after_media(adapter) -> None:
             # Parked follow-ups next; drop an active event a cancelled turn bounced back into the slot.
