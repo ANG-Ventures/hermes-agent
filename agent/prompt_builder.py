@@ -1546,6 +1546,11 @@ def _render_skills_index(
                     index_lines.append(f"    - {name}: {desc}" if desc else f"    - {name}")
             continue
         cat_desc = category_descriptions.get(category, "")
+        if not cat_desc and {n for n, _ in entries} == {category}:
+            # A header that only repeats its one skill's name carries nothing: print the row at the header's indent.
+            name, desc = min(entries, key=lambda x: x[0])  # same first-entry-wins as the sorted loop below
+            index_lines.append(f"  - {name}: {desc}" if desc else f"  - {name}")
+            continue
         index_lines.append(f"  {category}: {cat_desc}" if cat_desc else f"  {category}:")
         seen = set()
         for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins

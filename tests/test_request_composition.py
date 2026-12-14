@@ -68,6 +68,20 @@ def test_skills_count_matches_index_bullet_lines():
     assert comp["skills_tokens"] > 0
 
 
+def test_skills_count_includes_skill_whose_header_was_dropped():
+    # A category whose only skill repeats its name renders that skill as
+    # "  - name: desc" at the header's indent; it is still one skill.
+    from agent.prompt_builder import _render_skills_index
+
+    index = _render_skills_index(
+        {"solo": [("solo", "Example")], "devops": [("docker", "containers"), ("k8s", "pods")]},
+        {}, None, None,
+    )
+    assert "\n  - solo: Example" in index
+    comp = compose_request_breakdown([], system_prompt=index, skills_prompt=index)
+    assert comp["skills_count"] == 3
+
+
 def test_skills_count_zero_when_no_skills_prompt():
     comp = compose_request_breakdown(
         [{"role": "user", "content": "hi"}], system_prompt="IDENTITY ONLY"

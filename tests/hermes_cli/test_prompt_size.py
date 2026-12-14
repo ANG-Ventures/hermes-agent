@@ -117,5 +117,20 @@ def test_skills_breakdown_attributes_demoted_category_shared_line(isolated_home)
         assert entry["index_line_skill_count"] == 2
 
 
+def test_skills_breakdown_counts_skill_whose_header_was_dropped(isolated_home):
+    """A one-skill category named like its skill renders ``  - name: desc``; it stays in the breakdown."""
+    from agent.prompt_builder import build_skills_system_prompt
 
+    skill_dir = isolated_home / "skills" / "solo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: solo\ndescription: Example\n---\n# solo\n", encoding="utf-8")
+    _seed_skill(isolated_home, "alpha-skill", "alpha description")
+    _seed_skill(isolated_home, "beta-skill", "beta description")
+    skills_block = _SKILLS_BLOCK_RE.search(build_skills_system_prompt()).group(0)
+    lines = skills_block.splitlines()
+    assert "  - solo: Example" in lines
 
+    by_name = {entry["name"]: entry for entry in _compute_skills_breakdown(skills_block)}
+    assert set(by_name) == {"solo", "alpha-skill", "beta-skill"}
+    assert by_name["solo"]["index_line_bytes"] == len("  - solo: Example".encode("utf-8"))
+    assert by_name["solo"]["skill_md_bytes"] == (skill_dir / "SKILL.md").stat().st_size
