@@ -1224,7 +1224,8 @@ class GatewayModelCommandsMixin:
             model_cfg = _load_gateway_config(config_path=getattr(self, "config_path", None)).get("model", {}) or {}
         provider = route.get("provider") or model_cfg.get("provider")
         model = route.get("model") or model_cfg.get("default") or model_cfg.get("model")
-        verdict = pr.selection_verdict(provider, model, base_url=route.get("base_url"), api_mode=route.get("api_mode"))
+        verdict = pr.selection_verdict(provider, model, base_url=route.get("base_url"), api_mode=route.get("api_mode"),
+                                       runtime=model_cfg.get("openai_runtime"))
         if not verdict.supported:
             return f"⚠️ Persistent reasoning refused: {verdict.reason}. Session reasoning unchanged."
         self._set_reasoning_override(session_key, pr.persistent_config())

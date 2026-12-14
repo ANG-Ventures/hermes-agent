@@ -12,11 +12,13 @@ from agent.persistent_reasoning import persistent_config
 from tests.gateway.test_reasoning_command import _make_event, _make_runner
 
 
-def _runner(tmp_path, monkeypatch, *, provider, model):
+def _runner(tmp_path, monkeypatch, *, provider, model, runtime=None):
     home = tmp_path / "hermes"
     home.mkdir()
+    runtime_line = f"  openai_runtime: {runtime}\n" if runtime else ""
     (home / "config.yaml").write_text(
-        f"model:\n  provider: {provider}\n  default: {model}\nagent:\n  reasoning_effort: medium\n", encoding="utf-8")
+        f"model:\n  provider: {provider}\n  default: {model}\n{runtime_line}agent:\n  reasoning_effort: medium\n",
+        encoding="utf-8")
     monkeypatch.setattr(gateway_run, "_hermes_home", home)
     return _make_runner(), home / "config.yaml"
 
@@ -85,6 +87,36 @@ async def test_status_shows_persistent_and_back_to_medium(tmp_path, monkeypatch)
     assert "persistent" in status
     await runner._handle_reasoning_command(_make_event("/reasoning medium"))
     assert runner._session_reasoning_overrides[key] == {"enabled": True, "effort": "medium"}
+
+
+@pytest.mark.asyncio
+async def test_persistent_accepted_on_the_codex_app_server_subscription_route(tmp_path, monkeypatch):
+    runner, cfg = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra",
+                          runtime="codex_app_server")
+    before = cfg.read_text()
+    event = _make_event("/reasoning persistent")
+    key = runner._session_key_for_source(event.source)
+    reply = await runner._handle_reasoning_command(event)
+    assert runner._session_reasoning_overrides[key] == persistent_config()
+    assert "Codex App Server" in reply and "ChatGPT" in reply
+    assert cfg.read_text() == before  # session only: no config write
+    await runner._handle_reasoning_command(_make_event("/reasoning medium"))
+    assert runner._session_reasoning_overrides[key] == {"enabled": True, "effort": "medium"}
+
+
+@pytest.mark.asyncio
+async def test_cpa_refusal_names_the_subscription_route(tmp_path, monkeypatch):
+    import agent.persistent_reasoning as pr
+
+    real_profile = pr._profile
+    cpa = SimpleNamespace(api_mode="chat_completions", base_url="http://127.0.0.1:18812/v1")
+    monkeypatch.setattr(pr, "_profile", lambda p: cpa if p == "cpa" else real_profile(p))
+    runner, _ = _runner(tmp_path, monkeypatch, provider="cpa", model="gpt-6.3-astra", runtime="codex_app_server")
+    event = _make_event("/reasoning persistent")
+    key = runner._session_key_for_source(event.source)
+    reply = await runner._handle_reasoning_command(event)
+    assert key not in runner._session_reasoning_overrides
+    assert "/codex-runtime on" in reply and "openai-codex" in reply
 
 
 def test_help_lists_persistent():
