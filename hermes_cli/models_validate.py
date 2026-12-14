@@ -577,7 +577,13 @@ def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
     provider_label_str = _m.provider_label(req.provider) or (req.provider or "the active provider")
     endpoint_str = (req.base_url or "").strip() or "the configured endpoint"
     if models is None:
-        if failure in ("timeout", "connection"):
+        if failure == "busy":
+            urls = [u for u in (probe.get("tried_urls") or [probe.get("probed_url")]) if u]
+            reason = (
+                f"The probe of {' and '.join(urls)} got a rate-limit or server error (HTTP 429/5xx, "
+                f"retried once): the endpoint serves the listing but was busy just now."
+            )
+        elif failure in ("timeout", "connection"):
             # Name every URL tried: the first (``<base>/models``) is often the 404
             # half; a relay at ``.../anthropic`` serves ``.../anthropic/v1/models``.
             urls = [u for u in (probe.get("tried_urls") or [probe.get("probed_url")]) if u]

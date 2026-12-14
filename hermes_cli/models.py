@@ -3140,14 +3140,20 @@ def _classify_probe_failure(exc: Exception) -> tuple[str, bool]:
     """Classify a /models probe failure as (kind, transient).
 
     kind is one of ``"http"`` (server answered with an error status),
-    ``"timeout"``, ``"connection"``, or ``"other"``.  transient=True means a
-    single immediate retry is worthwhile (the endpoint may exist but was
-    momentarily slow/unreachable); HTTP errors are deterministic and are
-    never retried.
+    ``"busy"`` (it answered 429 or 5xx), ``"timeout"``, ``"connection"``, or
+    ``"other"``.  transient=True means a single immediate retry is worthwhile
+    (the endpoint may exist but was momentarily slow/unreachable/rate-limited);
+    other HTTP errors (404, 401 ...) are deterministic and are never retried.
     """
     import socket
 
     if isinstance(exc, urllib.error.HTTPError):
+        # t_e8a346b6: a pool relay forwards the listing to its seats; in a cap window every seat
+        # answers 429 (measured 2026-12-13 18:45:03 on claude-alr). That endpoint DOES serve the
+        # listing, so a 429/5xx must not be reported as "does not expose GET /v1/models".
+        code = getattr(exc, "code", None) or 0
+        if code == 429 or code >= 500:
+            return "busy", True
         return "http", False
     if isinstance(exc, (socket.timeout, TimeoutError)):
         return "timeout", True
@@ -3277,7 +3283,7 @@ def probe_api_models(
     # on one candidate means the endpoint may exist, which callers should
     # word differently from a clean 404.
     overall_failure = next(
-        (f for f in failures if f in ("timeout", "connection")),
+        (f for f in failures if f in ("timeout", "connection", "busy")),
         failures[-1] if failures else None,
     )
     return _probe_result(
