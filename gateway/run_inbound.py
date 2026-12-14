@@ -1407,8 +1407,8 @@ class GatewayInboundMixin:
                 )
                 return True, None, command
             # Telegram voice/audio: the poller has already confirmed the update, so Telegram will not
-            # redeliver it and a refusal loses it. The adapter parks it in the chat's pending slot; its
-            # shutdown teardown is the one writer that spools it for the next boot.
+            # redeliver it and a refusal loses it. The adapter parks it in the chat's pending slot and
+            # the shutdown writers spool it (at-least-once; boot replay dedupes and orders).
             if (event.source.platform == Platform.TELEGRAM and not getattr(event, "internal", False)
                     and event.message_type in (MessageType.VOICE, MessageType.AUDIO) and event.media_urls):
                 park = getattr(self._adapter_for_source(source), "park_for_restart", None)

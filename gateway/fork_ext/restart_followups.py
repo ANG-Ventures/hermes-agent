@@ -16,6 +16,16 @@ loaded by the next boot and acknowledged only after adapter acceptance, which
 feeds each record into the existing startup-restore inbound queue. A failed
 boot or interrupted replay leaves unaccepted records on disk. Best-effort: a
 spool failure is logged LOUDLY by the caller, never raised into the turn.
+
+Writers are at-least-once; the boot read (``take_followups``) dedupes Telegram
+records by message and media and replays them in message order (see
+``_dedupe_and_order``).
+
+Named limit: if every restart spool write of a parked Telegram voice/audio note
+fails (disk error), the note is kept only in the history-only shutdown flush
+file and is not replayed as a turn; the Telegram adapter logs a WARNING
+(``PHASE=restart_voice_kept_in_flush``) naming the chat and message id. There
+is no retry beyond the shutdown writers that already exist.
 """
 
 from __future__ import annotations
@@ -417,7 +427,132 @@ def take_followups(
             records.append(record)
         except Exception:
             logger.debug("restart follow-up spool read failed for %s", path, exc_info=True)
-    return records, stale
+    return _dedupe_and_order(records), stale
+
+
+# ── boot replay: idempotent and in message order ──────────────────────────────
+#
+# The shutdown writers are AT-LEAST-ONCE: several shutdown paths (the runner's early queue
+# sweep, the Telegram adapter teardown, the base adapter sink, the late sweep) may each write
+# the same parked event, and a later event may carry an earlier one merged behind it. The
+# writers do not coordinate; the boot read makes the replay exactly-once and ordered instead:
+#
+#   * Two records of one message (same platform, chat and ``message_id``): the first is kept,
+#     the rest are acknowledged.
+#   * A media entry (cached path) already in an earlier kept record of the chat is removed from
+#     the later record; a record left with no text and no media is acknowledged and skipped.
+#   * Per chat, records are replayed by the message's own time (Telegram's message date), then
+#     message id (Telegram dates have one-second resolution), then file name.
+#
+# Scope: Telegram records whose event carries a ``message_id``. Every other record (other
+# platforms, internal wakes, version-1 text records, ids absent) keeps its file-order position
+# and is never dropped here, exactly as before. The named limit (every write failed) is in the
+# module docstring.
+
+_DEDUPED_PLATFORMS = ("telegram",)
+
+
+def _replay_identity(record: Dict[str, Any]) -> Optional[Tuple[str, str, str, str]]:
+    """``(platform, chat_id, message_id, lane)`` for a record boot replay may dedupe and reorder,
+    else None (the record keeps main's behaviour). ``lane`` keeps /stop-held items apart."""
+    event = record.get("event")
+    source = record.get("source")
+    if not isinstance(event, dict) or not isinstance(source, dict):
+        return None
+    platform = str(source.get("platform") or "")
+    message_id = event.get("message_id")
+    if platform not in _DEDUPED_PLATFORMS or message_id in (None, "") or not source.get("chat_id"):
+        return None
+    lane = "held" if record.get("reason") == "queue_held" else "turn"
+    return platform, str(source["chat_id"]), str(message_id), lane
+
+
+def _message_time(record: Dict[str, Any]) -> Optional[float]:
+    from datetime import datetime, timezone
+
+    value = (record.get("event") or {}).get("timestamp")
+    try:
+        stamp = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    if stamp is None:
+        return None
+    if stamp.tzinfo is None:   # a naive stamp is this host's local time
+        stamp = stamp.astimezone()
+    return stamp.astimezone(timezone.utc).timestamp()
+
+
+def _id_order(message_id: str) -> Tuple[int, Any]:
+    return (0, int(message_id)) if message_id.isdigit() else (1, message_id)
+
+
+def _strip_seen_media(record: Dict[str, Any], seen: set) -> int:
+    """Remove media entries already replayed by an earlier kept record of the chat; returns how
+    many were removed. Parallel per-media lists are trimmed with ``media_urls``."""
+    event = record["event"]
+    urls = event.get("media_urls")
+    if not isinstance(urls, list) or not urls:
+        return 0
+    keep = [i for i, url in enumerate(urls) if not (isinstance(url, str) and url in seen)]
+    removed = len(urls) - len(keep)
+    if removed:
+        for name in ("media_urls", "media_types", "media_text_inlined"):
+            values = event.get(name)
+            if isinstance(values, list) and len(values) == len(urls):
+                event[name] = [values[i] for i in keep]
+        if not event["media_urls"] and event.get("message_type") in ("voice", "audio"):
+            event["message_type"] = "text"
+    seen.update(u for u in event.get("media_urls") or () if isinstance(u, str))
+    return removed
+
+
+def _dedupe_and_order(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    idents: Dict[int, Tuple[str, str, str, str]] = {}
+    sort_keys: Dict[int, Tuple[Any, ...]] = {}
+    by_chat: Dict[Tuple[str, str], List[int]] = {}
+    for index, record in enumerate(records):
+        ident = _replay_identity(record)
+        when = _message_time(record)
+        if ident is None or when is None:
+            continue
+        idents[id(record)] = ident
+        sort_keys[id(record)] = (when, _id_order(ident[2]), Path(record["_spool_path"]).name)
+        by_chat.setdefault(ident[:2], []).append(index)
+    if not by_chat:
+        return records
+    ordered = list(records)
+    for positions in by_chat.values():
+        chat_records = sorted((records[i] for i in positions), key=lambda r: sort_keys[id(r)])
+        for position, record in zip(positions, chat_records):
+            ordered[position] = record
+    out: List[Dict[str, Any]] = []
+    kept: set = set()
+    media_seen: Dict[Tuple[str, str], set] = {}
+    for record in ordered:
+        ident = idents.get(id(record))
+        if ident is None:
+            out.append(record)
+            continue
+        platform, chat_id, message_id, _lane = ident
+        if ident in kept:
+            logger.info("PHASE=restart_followup_duplicate platform=%s chat=%s message_id=%s: "
+                        "already replayed by an earlier record; acknowledged", platform, chat_id, message_id)
+            acknowledge_followup(record["_spool_path"])
+            continue
+        removed = _strip_seen_media(record, media_seen.setdefault((platform, chat_id), set()))
+        if removed:
+            logger.info("PHASE=restart_followup_media_deduped platform=%s chat=%s message_id=%s removed=%d: "
+                        "media already replayed by an earlier record", platform, chat_id, message_id, removed)
+            event = record["event"]
+            if not str(record.get("text") or "").strip() and not event.get("media_urls"):
+                logger.info("PHASE=restart_followup_duplicate platform=%s chat=%s message_id=%s: "
+                            "nothing left after media dedupe; acknowledged", platform, chat_id, message_id)
+                kept.add(ident)
+                acknowledge_followup(record["_spool_path"])
+                continue
+        kept.add(ident)
+        out.append(record)
+    return out
 
 
 def acknowledge_followup(path: str) -> bool:

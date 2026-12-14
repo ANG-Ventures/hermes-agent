@@ -2165,6 +2165,19 @@ def _note_absorbed_person_input(existing: MessageEvent, event: MessageEvent) -> 
         existing._absorbed_person_input = True
 
 
+def _arrived_before(a: MessageEvent, b: MessageEvent) -> bool:
+    """True when ``a`` is known to be the older message of one chat: numeric platform message ids
+    first (Telegram's are per-chat increasing; its dates have one-second resolution), then the
+    events' own timestamps. Unknown order: False."""
+    ida, idb = str(getattr(a, "message_id", "") or ""), str(getattr(b, "message_id", "") or "")
+    if ida.isdigit() and idb.isdigit() and ida != idb:
+        return int(ida) < int(idb)
+    try:
+        return bool(a.timestamp < b.timestamp)
+    except TypeError:   # one naive, one aware
+        return False
+
+
 def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], session_key: str,
                                 event: MessageEvent, *, merge_text: bool = False) -> None:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
@@ -5030,11 +5043,53 @@ class BasePlatformAdapter(ABC):
         self._discard_text_debounce(session_key)
         return True
 
+    def _held_for_restart(self, event: Optional[MessageEvent]) -> bool:
+        """An event parked for the restart spool (``_restart_pending``, set only by a shutdown path:
+        the runner's drain gate or the adapter's shutdown park) is not a turn to start while the
+        runner drains. With no runner attached the flag alone decides: nothing else sets it."""
+        if getattr(event, "_restart_pending", False) is not True:
+            return False
+        runner = self.gateway_runner
+        return runner is None or getattr(runner, "_draining", False) is True
+
+    def _park_for_restart(self, session_key: str, event: MessageEvent) -> None:
+        """Hold ``event`` in the session's pending slot for the shutdown restart spool. ``event``
+        becomes the slot's head object and an event already parked there is merged into it, so a
+        writer that snapshotted the old head sees the slot change and leaves it for the next write
+        (boot replay dedupes). The merged content keeps arrival order: an older parked event's
+        media and text come first. No await: the slot never lacks either."""
+        setattr(event, "_restart_pending", True)   # not a dataclass field: the spooled copy replays as a normal turn
+        slot = self._pending_messages
+        behind = slot.get(session_key)
+        if behind is event:
+            return
+        slot[session_key] = event
+        if behind is None:
+            return
+        older_behind = _arrived_before(behind, event)
+        lists = ("media_urls", "media_types", "media_text_inlined")
+        head_text = event.text
+        head_lens = {name: len(getattr(event, name, None) or []) for name in lists}
+        head_lens["media_text_inlined"] = head_lens["media_urls"]   # the merge pads it to the media count
+        merge_pending_message_event(slot, session_key, behind)
+        if older_behind and slot.get(session_key) is event:
+            for name in lists:
+                values = list(getattr(event, name, None) or [])
+                cut = head_lens[name]
+                if len(values) > cut:
+                    setattr(event, name, values[cut:] + values[:cut])
+            if behind.text and head_text:
+                event.text = BasePlatformAdapter._merge_caption(behind.text, head_text)
+
     def _start_session_processing(self, event: MessageEvent, session_key: str, *,
                                   interrupt_event: Optional[asyncio.Event] = None) -> bool:
         """Spawn a background processing task under the session guard; True on success. If
         ``create_task`` is stubbed with a non-Task sentinel (tests), the guard is rolled back
-        (False)."""
+        (False). An event held for the restart spool is reparked instead, never started (True:
+        it stays owned by the slot)."""
+        if self._held_for_restart(event):
+            self._park_for_restart(session_key, event)
+            return True
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
         task = asyncio.create_task(self._process_message_background(event, session_key))
@@ -5904,6 +5959,11 @@ class BasePlatformAdapter(ABC):
         the event stays in ``_pending_messages`` and the new owner task pops the slot only after
         sleeping, so a cancel/discard during the back-off needs no put-back and can't drop a
         newer message."""
+        if self._held_for_restart(pending_event):
+            # Parked for the restart spool, not a follow-up to run now: back in the slot, session idle.
+            self._park_for_restart(session_key, pending_event)
+            self._cleanup_finished_session_task(session_key, self._active_sessions.get(session_key))
+            return
         self._clear_session_guard(session_key)
         # Capture the guard this drain owns now: a /stop//new guard swapped in during the
         # back-off must survive the slot-empty exit (#48300).
@@ -5919,6 +5979,10 @@ class BasePlatformAdapter(ABC):
             await self._flush_text_debounce_now(session_key)  # as every other task exit does
             pending_event = self._pending_messages.pop(session_key, None)
             if pending_event is None:  # consumed elsewhere during the back-off
+                self._cleanup_finished_session_task(session_key, guard)
+                return
+            if self._held_for_restart(pending_event):   # parked for the restart spool meanwhile
+                self._park_for_restart(session_key, pending_event)
                 self._cleanup_finished_session_task(session_key, guard)
                 return
         await self._process_message_background(pending_event, session_key)
