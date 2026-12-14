@@ -587,7 +587,6 @@ class CodexAppServerSession:
         any other, missing or unknown status is an error, and assistant text at the deadline is partial, so the
         turn is interrupted and the session retired."""
         projector = CodexEventProjector()
-        client = self._client
         result.turn_id = (ts.get("turn") or {}).get("id")
         with self._active_turn_lock:
             self._active_turn_id = result.turn_id
@@ -615,24 +614,10 @@ class CodexAppServerSession:
 
         def on_server_request(sreq: dict) -> bool:
             nonlocal last_tool_completion_at
-            # Drain pending notifications first (bounded) so _pending_file_changes is
-            # current for the approval decision and display events still reach on_event.
-            turn_complete = False
-            for _ in range(8):
-                pending = client.take_notification(timeout=0)
-                if pending is None:
-                    break
-                if not _notification_belongs_to_turn(pending, thread_id=self._thread_id, turn_id=result.turn_id):
-                    logger.debug("ignoring foreign codex notification while draining server request: method=%s", pending.get("method"))
-                    continue
-                proj, aborted = self._absorb_notification(result, projector, pending)
-                if proj.is_tool_iteration:
-                    last_tool_completion_at = time.monotonic()
-                turn_complete = turn_complete or aborted
             self._handle_server_request(sreq)
             # An approval round-trip is live signal — don't let it trip the quiet warning.
             last_tool_completion_at = None
-            return turn_complete
+            return False
 
         def on_note(note: dict, method: str) -> bool:
             nonlocal last_tool_completion_at
@@ -662,6 +647,7 @@ class CodexAppServerSession:
             result, turn_timeout=turn_timeout, notification_poll_timeout=notification_poll_timeout,
             timeout_label="turn", before_poll=warn_if_quiet, on_server_request=on_server_request,
             on_note=on_note, accept_final_text_at_deadline=not require_terminal,
+            drain_before_requests=True, stop_wins_over_terminal=require_terminal,
         )
         with self._active_turn_lock:
             self._active_turn_id = None
@@ -671,7 +657,8 @@ class CodexAppServerSession:
         timeout_label: str, on_server_request: Callable[[dict], bool],
         on_note: Callable[[dict, str], bool], before_poll: Optional[Callable[[], bool]] = None,
         pre_scope_filter: Optional[Callable[[dict, str], bool]] = None,
-        accept_final_text_at_deadline: bool = False,
+        accept_final_text_at_deadline: bool = False, drain_before_requests: bool = False,
+        stop_wins_over_terminal: bool = False,
     ) -> None:
         """Shared poll loop for run_turn / compact_thread until turn/completed or deadline.
 
@@ -680,10 +667,26 @@ class CodexAppServerSession:
         filtered by ``pre_scope_filter`` then turn scope, handed to ``on_note``. Hooks
         return True to complete the turn. Deadline without completion interrupts and
         retires the session.
+
+        Every notification, the ones drained before a server request (``drain_before_requests``, so
+        file-change state is current for the approval) and the ones from the blocking poll, goes through
+        ONE path: scope filter -> turn identity -> ``on_note``; the first terminal one ends the turn and
+        nothing after it is read. ``stop_wins_over_terminal`` (persistent): a stop requested before this
+        loop returns beats a terminal notification, so the result is interrupted, never success.
         """
         deadline = time.monotonic() + turn_timeout
         turn_complete = False
         client = self._client
+
+        def deliver(note: dict) -> bool:
+            method = note.get("method", "")
+            if pre_scope_filter is not None and not pre_scope_filter(note, method):
+                return False
+            if not _notification_belongs_to_turn(note, thread_id=self._thread_id, turn_id=result.turn_id):
+                logger.debug("ignoring foreign codex notification: method=%s", method)
+                return False
+            return on_note(note, method)
+
         while time.monotonic() < deadline and not turn_complete:
             if self._interrupt_event.is_set():
                 result.interrupt_confirmed = self._issue_interrupt(result.turn_id)
@@ -695,22 +698,29 @@ class CodexAppServerSession:
                 break
             sreq = client.take_server_request(timeout=0)
             if sreq is not None:
+                if drain_before_requests:
+                    for _ in range(8):  # bounded
+                        pending = client.take_notification(timeout=0)
+                        if pending is None:
+                            break
+                        if deliver(pending):
+                            turn_complete = True
+                            break
                 try:
-                    turn_complete = on_server_request(sreq)
+                    turn_complete = on_server_request(sreq) or turn_complete
                 except CodexAppServerTransportError as exc:
                     self._retire(result, self._format_error_with_stderr("codex app-server request response failed", exc))
                     break
                 continue
             note = client.take_notification(timeout=notification_poll_timeout)
-            if note is None:
-                continue
-            method = note.get("method", "")
-            if pre_scope_filter is not None and not pre_scope_filter(note, method):
-                continue
-            if not _notification_belongs_to_turn(note, thread_id=self._thread_id, turn_id=result.turn_id):
-                logger.debug("ignoring foreign codex notification: method=%s", method)
-                continue
-            turn_complete = on_note(note, method)
+            if note is not None:
+                turn_complete = deliver(note)
+
+        if turn_complete and stop_wins_over_terminal and self._interrupt_event.is_set() and not result.interrupted:
+            # /stop landed while the terminal notification was being read: the stop wins. No turn/interrupt is
+            # sent (codex already ended the turn), and the cancellation is not reported as confirmed.
+            result.interrupted = True
+            result.interrupt_confirmed = False
 
         if accept_final_text_at_deadline and not turn_complete and not result.interrupted and result.final_text and result.error is None:
             logger.warning(
@@ -799,7 +809,7 @@ class CodexAppServerSession:
             client.request("turn/interrupt", {"threadId": self._thread_id, "turnId": turn_id}, timeout=5)
         except CodexAppServerError as exc:
             # "no active turn to interrupt" is fine — already done.
-            logger.debug("turn/interrupt non-fatal: %s", exc)
+            logger.debug("turn/interrupt non-fatal: %s", type(exc).__name__)
             return False
         except TimeoutError:
             logger.warning("turn/interrupt timed out")

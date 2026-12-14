@@ -2531,9 +2531,9 @@ class TurnRunner:
                 model, runtime_kwargs.get("provider"), ctx.session_key or "",
             )
         except Exception as exc:
-            # Model/credential resolution failed before the turn began; the raw text (URLs, status
-            # codes) belongs in the log, and the chat gets the commands that fix it.
-            logger.warning("Model resolution failed for session %s: %s", ctx.session_key or "", exc)
+            # Model/credential resolution failed before the turn began. The log gets the exception class
+            # only (its text can carry URLs or credentials, t_470c9456); the chat gets the commands that fix it.
+            logger.warning("Model resolution failed for session %s: %s", ctx.session_key or "", type(exc).__name__)
             from gateway.run import SessionRouteUnavailableError
             from hermes_cli.auth import is_rate_limited_auth_error
             if isinstance(exc, SessionRouteUnavailableError):

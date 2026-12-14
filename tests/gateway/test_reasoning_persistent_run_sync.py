@@ -283,3 +283,62 @@ async def test_run_sync_refuses_a_persistent_turn_whose_primary_falls_back(fake_
     with pytest.raises(_AgentBuilt):
         await asyncio.wait_for(run(src_b, key_b), timeout=30)
     assert len(built) == 1 and built[0]["model"] == "gpt-6.3-astra" and built[0]["api_mode"] == "codex_responses"
+
+
+@pytest.mark.asyncio
+async def test_run_sync_route_resolution_failure_logs_and_replies_only_the_category(fake_codex, monkeypatch, tmp_path,
+                                                                                    caplog):
+    """Operator HOLD 1adca6ff9d: when route resolution raises in ``run_sync``, neither the DEBUG/WARNING log nor
+    the reply carries the exception text (synthetic credential sentinel), and no traceback is logged."""
+    import logging
+
+    import gateway.run as gateway_run
+    from gateway.run_turn_runner import TurnRunner
+    from tests.agent.transports.test_codex_app_server_persistent import SENTINEL_URL, assert_no_sentinel
+    from tests.gateway.test_slash_access_dispatch import _make_event, _make_runner, _make_source
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    cfg = home / "config.yaml"
+    cfg.write_text("model:\n  provider: openai-codex\n  default: gpt-6.3-astra\nagent:\n  reasoning_effort: medium\n",
+                   encoding="utf-8")
+    monkeypatch.setattr(gateway_run, "_hermes_home", home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(gateway_run, "_current_max_iterations", lambda: 30)
+    route = {"fail": False}
+
+    def resolve():
+        if route["fail"]:
+            raise RuntimeError(f"credential refresh failed at {SENTINEL_URL}")
+        return dict(provider="openai-codex", api_mode="codex_responses", base_url=CODEX_URL, api_key="stub")
+
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", resolve)
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda c: fake_codex.bin)
+
+    runner = _make_runner()
+    runner.session_store.get_model_override.return_value = None
+    src = _make_source(chat_id="a")
+    key = runner._session_key_for_source(src)
+    loop = asyncio.get_running_loop()
+    owner = _owner_for(runner)
+    reply = await runner._handle_message(_make_event("/reasoning persistent", src))
+    assert "persistent" in reply, reply
+
+    route["fail"] = True
+    ctx = _ctx(runner, src, key, "go", loop, yaml.safe_load(cfg.read_bytes()))
+    tokens = runner._set_session_vars_for_source(source=src, session_key=key, session_id=ctx.session_id,
+                                                 message_id=None)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            result = await asyncio.wait_for(
+                loop.run_in_executor(None, copy_context().run, TurnRunner(owner, ctx).run_sync), timeout=30)
+    finally:
+        runner._clear_session_env(tokens)
+    assert result["api_calls"] == 0 and result["messages"] == [], result
+    assert_no_sentinel(result["final_response"])
+    assert "credential refresh failed" not in caplog.text and "RuntimeError" in caplog.text
+    assert_no_sentinel(caplog.text)
+    assert all(r.exc_info is None for r in caplog.records)
+    assert not fake_codex.log.exists() or not _wire(fake_codex.log)

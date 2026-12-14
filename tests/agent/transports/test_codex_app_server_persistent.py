@@ -1460,3 +1460,158 @@ def test_launcher_survives_paths_with_spaces(tmp_path, monkeypatch):
     finally:
         session.close()
     assert turn.error is None and turn.final_text == "effort=persistent"
+
+
+# ---- one terminal notification path; stop arbitration (operator HOLD 1adca6ff9d, t_470c9456) ------------------
+
+def _note(method: str, turn_id: str, **params: Any) -> dict:
+    return {"method": method, "params": {"threadId": "th-1", "turnId": turn_id, **params}}
+
+
+def _completed(turn_id: str, status: Optional[str] = "completed") -> dict:
+    return {"method": "turn/completed", "params": {"threadId": "th-1", "turn": {"id": turn_id, "status": status,
+                                                                                "error": None}}}
+
+
+def _approval(turn_id: str, rid: int = 41) -> dict:
+    return {"id": rid, "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "th-1", "turnId": turn_id, "command": "true", "cwd": "/tmp"}}
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_completion_drained_before_a_server_request_ends_the_turn_once(persistent):
+    """The drain before a server request and the blocking poll share one terminal path: a ``turn/completed``
+    taken by the drain, with no later notification, ends the turn at once (no deadline, no turn/interrupt). A
+    foreign turn's completion is ignored, and nothing after the first terminal notification is read."""
+    client = ProtoClient()
+
+    def on_start(turn_id, _params):
+        client.notes += [
+            _completed("tu-other"),  # another turn's terminal event: turn identity says ignore it
+            _note("item/completed", turn_id, item={"type": "agentMessage", "id": "m", "text": "ANSWER"}),
+            _completed(turn_id),
+            _completed(turn_id, "failed"),  # a second terminal event must never be read
+        ]
+        client.server_requests.append(_approval(turn_id))
+
+    client.on_turn_start = on_start
+    started = time.monotonic()
+    kw = {"effort": "persistent", "model": ASTRA} if persistent else {}
+    turn = session_for(client).run_turn("x", turn_timeout=5.0, **kw)
+    assert time.monotonic() - started < 2.0  # ended on the drained completion, not at the 5 s deadline
+    assert turn.error is None and not turn.interrupted and not turn.should_retire
+    assert turn.terminal_status == "completed" and turn.final_text == "ANSWER"
+    assert "turn/interrupt" not in client.methods()
+    assert client.notes == [_completed("tu-1", "failed")]  # exactly once: the duplicate stayed unread
+    assert [rid for rid, _ in client.responses] == [41]  # the server request was still answered
+
+
+def test_stop_during_a_blocking_read_that_returns_completed_is_a_stop_not_success():
+    """``/stop`` lands while the poll is blocked; the read then returns ``turn/completed`` ``completed``. The stop
+    wins: the result is interrupted, never success, and the cancellation is not reported as confirmed."""
+    client = ProtoClient()
+    session = session_for(client)
+    auto_finish(client, "FINAL")
+    real_take = client.take_notification
+
+    def take(timeout=0.0):
+        note = real_take(timeout)
+        if note is not None and note["method"] == "turn/completed":
+            session.request_interrupt()  # the stop arrived during this blocking read
+        return note
+
+    client.take_notification = take
+    turn = session.run_turn("x", effort="persistent", model=ASTRA, turn_timeout=5.0)
+    assert turn.interrupted and turn.interrupt_confirmed is False
+    assert "turn/interrupt" not in client.methods()  # codex already ended the turn
+
+
+def test_stop_during_a_drain_that_returns_completed_is_a_stop_not_success():
+    client = ProtoClient()
+    session = session_for(client)
+    real_take = client.take_notification
+
+    def on_start(turn_id, _params):
+        client.notes += [_note("item/completed", turn_id, item={"type": "agentMessage", "id": "m", "text": "A"}),
+                         _completed(turn_id)]
+        client.server_requests.append(_approval(turn_id))
+
+    def take(timeout=0.0):
+        note = real_take(timeout)
+        if note is not None and note["method"] == "turn/completed":
+            session.request_interrupt()
+        return note
+
+    client.on_turn_start = on_start
+    client.take_notification = take
+    turn = session.run_turn("x", effort="persistent", model=ASTRA, turn_timeout=5.0)
+    assert turn.interrupted and turn.interrupt_confirmed is False and turn.terminal_status == "completed"
+
+
+def test_normal_turn_control_stop_during_completed_read_keeps_todays_success():
+    """Control: on a normal turn the same race keeps main's behaviour (the completed turn is the answer)."""
+    client = ProtoClient()
+    session = session_for(client)
+    auto_finish(client, "FINAL")
+    real_take = client.take_notification
+
+    def take(timeout=0.0):
+        note = real_take(timeout)
+        if note is not None and note["method"] == "turn/completed":
+            session.request_interrupt()
+        return note
+
+    client.take_notification = take
+    turn = session.run_turn("x", turn_timeout=5.0)
+    assert turn.error is None and not turn.interrupted and turn.final_text == "FINAL"
+
+
+def test_runtime_stop_during_completed_read_keeps_no_history_review_or_answer(monkeypatch):
+    """Through the real ``run_codex_app_server_turn``: a stop that beats the terminal read publishes and persists
+    nothing, runs no auxiliary inference, abandons the thread and never says Codex confirmed it."""
+    client = ProtoClient()
+    _scenario(client, "completed")
+    agent, calls = _recording_agent()
+    real_take = client.take_notification
+
+    def take(timeout=0.0):
+        note = real_take(timeout)
+        if note is not None and note["method"] == "turn/completed" and agent._codex_session is not None:
+            agent._codex_session.request_interrupt()
+        return note
+
+    client.take_notification = take
+    out = _run_runtime_turn(monkeypatch, client, agent, timeout_s=5.0)
+    assert not out["completed"] and "FINAL ANSWER" not in str(out["final_response"])
+    assert out["messages"] == [{"role": "user", "content": "go"}]
+    assert "flush" not in calls and "thread_binding" not in calls
+    assert {k: calls.get(k) for k in _DISPLAY + _AUXILIARY} == {k: None for k in _DISPLAY + _AUXILIARY}
+    assert out["_fallback_activated"] is False
+    assert agent._codex_session is None and client.closed
+    assert "did not confirm" in out["final_response"] and "confirmed the" not in out["final_response"]
+
+
+def test_interrupt_failure_logs_only_the_category(caplog):
+    """The turn/interrupt error path logs the exception class, never its text (sentinel absent at DEBUG)."""
+    import logging
+
+    from agent.transports.codex_app_server import CodexAppServerError
+
+    client = ProtoClient()
+    session = session_for(client)
+    real = client.request
+
+    def request(method, params=None, timeout=30.0):
+        if method == "turn/interrupt":
+            client.requests.append((method, params or {}))
+            raise CodexAppServerError(code=-32600, message=f"no active turn at {SENTINEL_URL}")
+        return real(method, params, timeout)
+
+    client.request = request
+    client.on_turn_start = lambda turn_id, _p: session.request_interrupt()
+    with caplog.at_level(logging.DEBUG):
+        turn = session.run_turn("x", effort="persistent", model=ASTRA, turn_timeout=5.0)
+    assert turn.interrupted and turn.interrupt_confirmed is False
+    assert "CodexAppServerError" in caplog.text
+    assert_no_sentinel(caplog.text)
+    assert all(r.exc_info is None for r in caplog.records)
