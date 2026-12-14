@@ -63,9 +63,9 @@ def _ids():
         return [t.id for t in kb.list_tasks(conn)]
 
 
-def _events(tid, kind):
+def _overrides(tid):
     with kbc.connect_closing() as conn:
-        return [e.payload for e in kb.list_events(conn, tid) if e.kind == kind]
+        return [p for c in kb.list_comments(conn, tid) if (p := krr.parse_override_note(c.body)) is not None]
 
 
 def _body(tid):
@@ -116,12 +116,12 @@ def test_cli_create_refuses_and_writes_nothing(board, capsys, body):
     assert _ids() == []
 
 
-def test_cli_override_stores_and_records_event(board):
+def test_cli_override_stores_and_records_comment(board):
     args = _parse("create", "t", "--body", CBD32F4C, "--unhomed", "--assignee", "peer",
                   "--retired-repo-ok", "deliberate upstream-fork card")
     assert kc._cmd_create(args) == 0
     [tid] = _ids()
-    [ev] = _events(tid, krr.OVERRIDE_EVENT)
+    [ev] = _overrides(tid)
     assert ev["repos"] == ["kyzcreig/hermes-agent"] and ev["reason"] == "deliberate upstream-fork card"
 
 
@@ -129,7 +129,7 @@ def test_override_on_an_allowed_body_records_nothing(board):
     args = _parse("create", "t", "--body", LIVE, "--unhomed", "--assignee", "peer", "--retired-repo-ok", "x")
     assert kc._cmd_create(args) == 0
     [tid] = _ids()
-    assert _events(tid, krr.OVERRIDE_EVENT) == []
+    assert _overrides(tid) == []
 
 
 def test_tool_create_refuses(board):
@@ -160,7 +160,7 @@ def test_cli_edit_override_stores_and_records(board):
     tid = _create(LIVE)
     assert kc._cmd_edit(_parse("edit", tid, "--body", CBD32F4C, "--retired-repo-ok", "upstream fork work")) == 0
     assert "Kyzcreig/hermes-agent" in _body(tid)
-    [ev] = _events(tid, krr.OVERRIDE_EVENT)
+    [ev] = _overrides(tid)
     assert ev["reason"] == "upstream fork work"
 
 

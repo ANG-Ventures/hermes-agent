@@ -681,6 +681,11 @@
    "verdict": "kept",
    "why": "GitHub owner/repository names are case-insensitive; operator pin keys share GitHub identity semantics (a pin on Owner/Repo must hold for owner/repo), not task or session identifiers. Lookup matches the key normalized in read_overrides.",
    "where": "hermes_cli/kanban_worktree_port.py:780 mint_rewrite"
+  },
+  "hermes_cli/kanban_retired_repo.py::_all_repo_line_slugs::fold::slug::out.append(slug.lower())": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive: `Repo: kyzcreig/Hermes-Agent` names the same retired repo as the registry's `Kyzcreig/hermes-agent`, so the folded slug IS the lookup key into the lower-cased retired-alias map (t_40cfe0c3).",
+   "where": "hermes_cli/kanban_retired_repo.py:63 _all_repo_line_slugs"
   }
  }
 }

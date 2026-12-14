@@ -1172,10 +1172,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
                     (task_id, _event_mark)).fetchone():
                 _ksbp.record_override(conn, task_id, args.body, studio_pin_ok, actor=_profile_author())
-            if retired and retired_ok and conn.execute(
-                    "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
-                    (task_id, _event_mark)).fetchone():
-                _krr.record_override(conn, task_id, args.body, retired_ok, actor=_profile_author())
+            if retired and retired_ok and any(  # only a card THIS call created (as above), via the store
+                    e.kind == "created" and e.id > _event_mark for e in kb.SqliteRecordStore(conn).list_events(task_id)):
+                if (note := _krr.override_note(args.body, retired_ok, actor=_profile_author())):
+                    kb.SqliteRecordStore(conn).add_comment(task_id, _profile_author(), note)
             task = kb.SqliteRecordStore(conn).get_task(task_id)
             # Notice only when THIS call created the card and auto-added the
             # skill: an idempotent hit returns an older card whose created
@@ -3972,8 +3972,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                      actor=_profile_author())
             if studio_pin and studio_pin_ok:
                 _ksbp.record_override(conn, args.task_id, body, studio_pin_ok, actor=_profile_author())
-            if retired and retired_ok:
-                _krr.record_override(conn, args.task_id, body, retired_ok, actor=_profile_author())
+            if retired and retired_ok and (note := _krr.override_note(body, retired_ok, actor=_profile_author())):
+                kb.SqliteRecordStore(conn).add_comment(args.task_id, _profile_author(), note)
             print(f"Edited {args.task_id}")
     return rc
 

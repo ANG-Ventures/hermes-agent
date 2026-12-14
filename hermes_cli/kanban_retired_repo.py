@@ -7,7 +7,7 @@ list of retired slugs is ``fleet/repo-registry.json`` (hermes-home): a ``retired
 repo nobody may PR or land into. A ``redirect_aliases`` entry is not refused: GitHub forwards it to the live repo.
 
 :func:`refusal` names the live repo. The only way past is the operator CLI flag ``--retired-repo-ok "<reason>"``
-(a deliberate upstream-fork card), recorded as :data:`OVERRIDE_EVENT` on the card. ``kanban edit --body`` runs the
+(a deliberate upstream-fork card), recorded as an :data:`OVERRIDE_EVENT` comment on the card. ``kanban edit --body`` runs the
 same check, but only on an edit that ADDS such a line: a card whose old body already names one keeps editing.
 
 FAIL OPEN: no registry on this host (a pool host without the hermes-home checkout), or an unreadable one, never
@@ -50,7 +50,8 @@ def dead_aliases(path: Optional[Path] = None) -> dict:
 
 
 _REPO_LINE_RE = re.compile(r"^[ \t]*repo:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
-_LINE_SLUG_RE = re.compile(r"(?:github\.com[/:])?\b([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)")
+# The capture stops before a trailing `.git` and trailing dots, so the slug needs no affix strip afterwards.
+_LINE_SLUG_RE = re.compile(r"(?:github\.com[/:])?\b([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.[Gg][Ii][Tt])?\.*(?![A-Za-z0-9._-])")
 
 
 def _all_repo_line_slugs(text: str) -> list:
@@ -58,8 +59,7 @@ def _all_repo_line_slugs(text: str) -> list:
     out = []
     for line in _REPO_LINE_RE.finditer(text):
         for m in _LINE_SLUG_RE.finditer(line.group(1)):
-            slug = m.group(1).rstrip(".")
-            slug = slug[:-4] if slug.lower().endswith(".git") else slug
+            slug = m.group(1)
             out.append(slug.lower())
     return out
 
@@ -90,15 +90,26 @@ def refusal(body: Optional[str]) -> Optional[str]:
             f"card): `hermes kanban create ... {OVERRIDE_FLAG} \"<why this card targets the retired repo>\"`.")
 
 
-def record_override(conn, task_id: str, body: Optional[str], reason: str, *,
-                    actor: Optional[str] = None) -> Optional[dict]:
-    """One :data:`OVERRIDE_EVENT` when the body really would have been refused; else nothing."""
+def override_note(body: Optional[str], reason: str, *, actor: Optional[str] = None) -> Optional[str]:
+    """The card comment recording an override, when the body really would have been refused; else None.
+
+    Written by the caller as a comment on the handle it already holds (``SqliteRecordStore.add_comment``), so this
+    module never takes a board handle. First line: ``OVERRIDE_EVENT: <json payload>``.
+    """
     found = hits(body)
     if not found:
         return None
-    from hermes_cli import kanban_db as kb
     payload = {"repos": [s for s, _ in found], "canonical": sorted({c for _, c in found}),
                "reason": reason.strip(), "by": actor or "operator"}
-    with kb.write_txn(conn):
-        kb._append_event(conn, task_id, OVERRIDE_EVENT, payload)
-    return payload
+    return f"{OVERRIDE_EVENT}: {json.dumps(payload, sort_keys=True)}"
+
+
+def parse_override_note(text: Optional[str]) -> Optional[dict]:
+    """Inverse of :func:`override_note`; None for any other comment."""
+    head = f"{OVERRIDE_EVENT}: "
+    if not text or text[:len(head)] != head:
+        return None
+    try:
+        return json.loads(text[len(head):].splitlines()[0])
+    except ValueError:
+        return None
