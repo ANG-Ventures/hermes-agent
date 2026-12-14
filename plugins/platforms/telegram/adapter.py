@@ -3273,24 +3273,48 @@ class TelegramAdapter(BasePlatformAdapter):
             return
         # Spool before the base adapter's join: a cancelled turn's network cleanup (a reaction clear)
         # can outlast the runner's whole teardown bound, and the sink would then never run.
+        # These chats' parked follow-ups leave the slot first: a cancelled turn's cleanup would
+        # otherwise start them as new turns, which this teardown then cancels.
+        held = [(key, self._pending_messages.pop(key)) for key in dict.fromkeys(k for _t, _e, k in turns)
+                if self._pending_messages.get(key) is not None]
         for task, _ev, _key in turns:
             self._expected_cancelled_tasks.add(task)
             task.cancel()
         await asyncio.wait([t for t, _e, _k in turns], timeout=self._MEDIA_TURN_CANCEL_WAIT_S)
-        spooled: Set[int] = set()
-        for task, event, key in turns:
-            # Still in cancellation cleanup (not done) is still before the model.
-            if task.done() and not task.cancelled() or event._goal_execution_started:
-                continue
+
+        async def _spool(key: str, event: MessageEvent) -> bool:
             carried = {key: event}
             try:
                 await sink(SimpleNamespace(_pending_messages=carried))
             except Exception:
                 logger.warning("[%s] voice/audio restart spool failed", self.name, exc_info=True)
-            if key in carried:
-                self._pending_messages.setdefault(key, event)  # best-effort shutdown flush if the write failed
-            else:
+            return key not in carried
+
+        spooled: Set[int] = set()
+        unspooled: List[tuple[str, MessageEvent]] = []
+        for task, event, key in turns:
+            # Still in cancellation cleanup (not done) is still before the model.
+            if task.done() and not task.cancelled() or event._goal_execution_started:
+                continue
+            if getattr(event, "_restart_spooled", False):  # the runner's drain gate spooled it
                 spooled.add(id(event))
+                continue
+            # A failed write is retried once, still ahead of the chat's parked follow-ups.
+            if await _spool(key, event) or await _spool(key, event):
+                spooled.add(id(event))
+            else:
+                unspooled.append((key, event))
+        for key, event in held:
+            if not await _spool(key, event):
+                unspooled.append((key, event))
+        if unspooled:
+            # Not replayable, but kept: the same shutdown flush file the base adapter writes.
+            from gateway.shutdown_flush import flush_pending_to_file_async
+            for key, event in unspooled:
+                logger.warning("[%s] voice/audio or follow-up not spooled for restart; kept in the shutdown flush",
+                               self.name)
+                with contextlib.suppress(Exception):
+                    await flush_pending_to_file_async({key: event}, reason="adapter_shutdown", drain=True)
 
         async def _sink_after_media(adapter) -> None:
             # Parked follow-ups next; drop an active event a cancelled turn bounced back into the slot.

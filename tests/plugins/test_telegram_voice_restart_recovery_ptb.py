@@ -358,15 +358,6 @@ def _in_context(env) -> int:
 
 # ── tests ────────────────────────────────────────────────────────────────────
 
-_NEEDS_UNANSWERED_FLAG = pytest.mark.xfail(
-    strict=True,
-    reason="the replay reaches the model once, but the note row the cancelled turn wrote stays in its "
-           "history (the transcript twice in context): #965 as merged flags that row unanswered for "
-           "Discord only (gateway/run_inbound.py::_hand_off_voice_after_stop); drop this marker when "
-           "that gate also covers a note the Telegram restart spool replays",
-)
-
-
 def _spooled(env) -> List[str]:
     d = env.home / "gateway" / "restart_followups"
     return sorted(p.name for p in d.glob("*.json")) if d.exists() else []
@@ -419,7 +410,6 @@ async def test_live_audio_file_is_a_file_note_not_stt(env):
 
 
 @pytest.mark.asyncio
-@_NEEDS_UNANSWERED_FLAG
 async def test_restart_mid_transcription_recovers_one_transcript(env):
     env.speech.hold()
     first = await _Boot(env).start()
@@ -444,7 +434,6 @@ async def test_restart_mid_transcription_recovers_one_transcript(env):
 
 
 @pytest.mark.asyncio
-@_NEEDS_UNANSWERED_FLAG
 async def test_two_successive_restarts_mid_transcription_deliver_once(env):
     env.speech.hold()
     first = await _Boot(env).start()
@@ -533,6 +522,114 @@ async def test_download_finishing_during_drain_teardown_is_spooled_not_refused(e
 
 
 @pytest.mark.asyncio
+async def test_voice_finishing_download_while_runner_drains_is_spooled_not_refused(env):
+    """The runner drains on another chat's turn, adapters still up: a voice note whose download
+    finishes in this idle chat must be spooled, not refused (Telegram already forgot it)."""
+    first = await _Boot(env).start()
+    path = f"voice/voice-{len(env.standin.files) + 1}.oga"
+    gate = env.standin.download_hold[path] = threading.Event()
+    update = env.standin.voice(USER, synthetic_ogg_opus(800))
+    await _wait(lambda: path in env.standin.downloads, "download started")
+    await _confirmed(env.standin, update)
+    first.runner._draining = True   # draining, adapter teardown not started
+    gate.set()
+    await first.settle()
+    assert len(_spooled(env)) == 1, (_spooled(env), env.standin.chat_texts(USER))
+    assert env.standin.chat_texts(USER) == [], "no refusal for a note Telegram will not redeliver"
+    assert env.model_inputs == [] and env.speech.calls == []
+    await first.restart()
+    await _drain_other_tasks()
+    assert len(_spooled(env)) == 1, _spooled(env)
+
+    second = await _second_boot(env)
+    try:
+        assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, env.model_inputs
+        assert "synthetic voice note 800 ms" in env.model_inputs[0]
+    finally:
+        await second.adapter.disconnect()
+
+
+async def _voice_then_parked_follow_up(env, monkeypatch, *, fail_voice_spool: int, stall_cleanup: bool):
+    """Voice A parked before the model, text follow-up B parked in the chat's pending slot, then a
+    restart. ``fail_voice_spool`` voice spool writes fail first; ``stall_cleanup`` keeps A's cancelled
+    turn in its cleanup (a hung reaction clear) so B is still in the slot when A is spooled."""
+    from gateway.platforms.base import MessageType
+    from gateway.run import GatewayRunner
+
+    gate, parked = asyncio.Event(), asyncio.Event()
+    original = GatewayRunner._await_voice_persist_barrier
+    real_preserve = GatewayRunner._preserve_followup_across_restart
+    failed: List[Any] = []
+
+    async def _parked(self, session_id):
+        parked.set()
+        await gate.wait()
+
+    async def _fails_first(self, key, ev, pending, *args, **kwargs):
+        if getattr(ev, "message_type", None) == MessageType.VOICE and len(failed) < fail_voice_spool:
+            failed.append(ev)
+            return False
+        return await real_preserve(self, key, ev, pending, *args, **kwargs)
+
+    async def _stalled_clear(self, chat_id, message_id):
+        await asyncio.sleep(6)
+        return False
+
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", _parked)
+    monkeypatch.setattr(GatewayRunner, "_preserve_followup_across_restart", _fails_first)
+    if stall_cleanup:
+        monkeypatch.setattr(TelegramAdapter, "_clear_reactions", _stalled_clear)
+    first = await _Boot(env, reactions=stall_cleanup).start()
+    first.runner._busy_input_mode = "queue"
+    update = env.standin.voice(USER, synthetic_ogg_opus(1100))
+    await asyncio.wait_for(parked.wait(), 15)
+    await _confirmed(env.standin, update)
+    follow = env.standin.dm(USER, "parked follow-up text")
+    await _confirmed(env.standin, follow)
+    await _wait(lambda: first.adapter._pending_messages, "follow-up parked in the pending slot")
+    await first.restart()
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", original)
+    monkeypatch.setattr(GatewayRunner, "_preserve_followup_across_restart", real_preserve)
+    await _drain_other_tasks()
+    return failed
+
+
+@pytest.mark.asyncio
+async def test_failed_voice_spool_write_is_retried_ahead_of_a_parked_follow_up(env, monkeypatch):
+    """A's spool write fails once while B already holds the pending slot: A is retried, not dropped,
+    and both replay on the next boot, A first."""
+    failed = await _voice_then_parked_follow_up(env, monkeypatch, fail_voice_spool=1, stall_cleanup=True)
+    assert len(failed) == 1
+    assert len(_spooled(env)) == 2, _spooled(env)
+
+    second = await _second_boot(env)
+    try:
+        await _wait(lambda: any("parked follow-up text" in (m or "") for m in env.model_inputs), "follow-up")
+        assert len(_transcripts(env)) == 1, env.model_inputs
+        joined = "\n".join(m or "" for m in env.model_inputs)
+        assert joined.index("synthetic voice note 1100 ms") < joined.index("parked follow-up text"), env.model_inputs
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_parked_follow_up_behind_a_cancelled_voice_turn_replays_after_it(env, monkeypatch):
+    """No write fails and the cancelled turn exits at once: B must not be started as a new turn
+    that the teardown then cancels. Both replay, A first."""
+    await _voice_then_parked_follow_up(env, monkeypatch, fail_voice_spool=0, stall_cleanup=False)
+    assert len(_spooled(env)) == 2, _spooled(env)
+
+    second = await _second_boot(env)
+    try:
+        await _wait(lambda: any("parked follow-up text" in (m or "") for m in env.model_inputs), "follow-up")
+        assert len(_transcripts(env)) == 1, env.model_inputs
+        joined = "\n".join(m or "" for m in env.model_inputs)
+        assert joined.index("synthetic voice note 1100 ms") < joined.index("parked follow-up text"), env.model_inputs
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_stalled_reaction_clear_does_not_lose_the_spool(env, monkeypatch):
     """A cancelled turn's reaction clear outlasting the teardown bound must not skip the spool."""
     from gateway.run import GatewayRunner
@@ -579,8 +676,9 @@ async def test_restart_before_model_recovers_audio_file_as_file(env, monkeypatch
 
     monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", _parked)
     first = await _Boot(env).start()
-    env.standin.audio_file(USER, synthetic_ogg_opus(800))
+    update = env.standin.audio_file(USER, synthetic_ogg_opus(800))
     await asyncio.wait_for(parked.wait(), 15)
+    await _confirmed(env.standin, update)
     await first.restart()
     monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", original)
 
@@ -616,8 +714,9 @@ async def test_explicit_stop_mid_transcription_is_not_replayed_after_restart(env
 @pytest.mark.asyncio
 async def test_completed_voice_turn_is_not_replayed_after_restart(env):
     first = await _Boot(env).start()
-    env.standin.voice(USER, synthetic_ogg_opus(600))
+    update = env.standin.voice(USER, synthetic_ogg_opus(600))
     await _wait(lambda: env.model_inputs, "model input")
+    await _confirmed(env.standin, update)
     await first.settle()
     await first.restart()
     assert _spooled(env) == []
@@ -691,8 +790,9 @@ async def test_speech_service_still_starting_after_restart_is_retried_once(env, 
 
     monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", _parked)
     first = await _Boot(env).start()
-    env.standin.voice(USER, synthetic_ogg_opus(1000))
+    update = env.standin.voice(USER, synthetic_ogg_opus(1000))
     await asyncio.wait_for(parked.wait(), 15)
+    await _confirmed(env.standin, update)
     await first.restart()
     monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", original)
     # The first boot's teardown may finish STT on the shielded note (#965); count this boot only.

@@ -1406,6 +1406,16 @@ class GatewayInboundMixin:
                     self._session_key_for_source(source), event, None
                 )
                 return True, None, command
+            # Telegram voice/audio: the poller has already confirmed the update, so Telegram will not
+            # redeliver it and a refusal loses it. Spool it for the next boot instead. The mark (set
+            # before the write, which a teardown cancel does not stop) keeps the adapter's own
+            # shutdown spool from writing it twice; it is not a dataclass field, so it is not carried.
+            if (event.source.platform == Platform.TELEGRAM and not getattr(event, "internal", False)
+                    and event.message_type in (MessageType.VOICE, MessageType.AUDIO) and event.media_urls):
+                event._restart_spooled = True
+                if await self._preserve_followup_across_restart(self._session_key_for_source(source), event, None):
+                    return True, None, command
+                event._restart_spooled = False
             return True, t("gateway.busy.drain_rejected_new_work", action=self._status_action_gerund()), command
 
         # User-defined quick commands (bypass agent loop, no LLM call)
@@ -2130,8 +2140,9 @@ class GatewayInboundMixin:
         if session_id and owner_key:
             # A /new may already have moved the route: the old session's store stays resolvable.
             self.session_store.hint_session_owner(session_id, owner_key)
-        # Only Discord's keyed backfill can fetch this note again. Other notes stay visible in history.
-        if (event.source.platform == Platform.DISCORD and getattr(event, "message_id", None)
+        # Discord's keyed backfill and Telegram's restart spool can bring this note back. Other notes
+        # stay visible in history.
+        if (event.source.platform in (Platform.DISCORD, Platform.TELEGRAM) and getattr(event, "message_id", None)
                 and not self._voice_cancel_was_invalidation(owner_key)):
             event._gateway_voice_note_unanswered = True
             logger.info("stt after cancel: chat=%s no stop/reset invalidated the turn; note stays recoverable",
