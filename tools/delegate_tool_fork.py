@@ -449,7 +449,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     turns = getattr(parent, "_fork_turn_prefix", None)
     child._fork_history = copy.deepcopy(fork_prefix_messages(turns if isinstance(turns, list) else _parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
-    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS, _on_lane_relay
+    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS, _on_lane_relay, fork_seat_lane
     provider = (getattr(parent, "provider", "") or "").strip().lower()
     if provider in OPENAI_SEAT_PROVIDERS and child._fork_parent_session_id:
         # t_99d7ac4a: the parent's session id (cpa account affinity, codex session_id) and cache scope
@@ -458,7 +458,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         from agent.prompt_cache_scope import resolve_prompt_cache_scope_safe
         scope = resolve_prompt_cache_scope_safe(parent) or child._fork_parent_session_id
         child._fork_wire_session_id = (provider, child._fork_parent_session_id, scope)
-    elif _on_lane_relay(parent):   # t_39f96e9c: the bridge seeds the per-child key from the parent's (claude-bpx#609)
+    elif _on_lane_relay(parent) or fork_seat_lane(provider) == "btpx":   # t_39f96e9c, t_5dc686ba: claude-bpx#609 key
         child._bridge_route_suffix = bridge_fork_suffix(parent, child)   # None: refused bridge_fork_key, never cold
         child._fork_wire_session_id = (provider, child._fork_parent_session_id, None) if child._bridge_route_suffix else None
         child._bridge_fork_key_missing = not child._bridge_route_suffix   # cache scope (None) stays the child's

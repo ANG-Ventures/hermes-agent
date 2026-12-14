@@ -26,6 +26,7 @@ from tests.tools.test_delegate_tool_fork_mode import _build as _claude_build, _w
 _LANES = {
     "cpa": ("http://127.0.0.1:18812/v1", "chat_completions"),
     "openai-codex": ("https://chatgpt.com/backend-api/codex", "codex_responses"),
+    "openai-elr": ("http://127.0.0.1:18829/v1", "codex_responses"),   # t_5dc686ba: the credit relay, same rule
 }
 _MODEL = "gpt-6.2-sol"
 _PARENT_SID = "20261209_100000_parent"

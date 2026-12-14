@@ -122,12 +122,19 @@ _CREDIT_LANE = "claude-elr"
 _CREDIT_SEAT_RE = re.compile(r"^credit:(local|sub-vps-[1-9][0-9]*)$")
 _CREDIT_FACE_PATH = "/face/claude-elr/anthropic"
 _CREDIT_PIN_PATH_RE = re.compile(r"^(.*)/pin/(local|sub-vps-[1-9][0-9]*)/anthropic$")
+# t_5dc686ba: claude-btpx-N dials box N's bridge direct (one seat, the box; fork by the per-child key), and
+# claude-alx-N is the apx rule only while it dials claude-apx-N's own origin (today alx-26, a pool-disabled seat).
+_BOX_FACE_RE = re.compile(r"^claude-(btpx|alx)-(0|[1-9][0-9]*)$")
 
 
 def fork_seat_lane(provider) -> str:
-    """``"apx"`` / ``"elr"`` for a lane whose fork reads the parent's cache off the affinity relays, else ``""``."""
+    """``"apx"`` / ``"elr"`` / ``"btpx"`` for a lane whose fork reads the parent's cache off the affinity relays, else ``""``."""
     p = str(provider or "").strip().lower()
-    return "apx" if _APX_LANE_RE.fullmatch(p) else "elr" if p == _CREDIT_LANE else ""
+    m = _BOX_FACE_RE.fullmatch(p)
+    if m and m.group(1) == "alx":
+        own = _relay_origins_of(frozenset({p}))
+        return "apx" if own and own == _relay_origins_of(frozenset({f"claude-apx-{m.group(2)}"})) else ""
+    return "apx" if _APX_LANE_RE.fullmatch(p) else "elr" if p == _CREDIT_LANE else "btpx" if m else ""
 
 
 def fork_lane_seat_ok(provider, seat) -> bool:
@@ -686,7 +693,7 @@ POOL_PIN_SUB_HEADER = "x-hermes-pin-sub"
 # accounts by the session id (X-Session-ID), and the cache bucket is prompt_cache_key; openai-codex is
 # one account. A fork child sends the PARENT's id and cache scope, so it lands on the parent's account
 # and reads its cache (probe t_80b9ebeb). 1h = cliproxyapi routing.session-affinity-ttl.
-OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex"})
+OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex", "openai-elr"})   # elr: credit relay, 1 h binding (t_5dc686ba)
 OPENAI_SEAT_AFFINITY_TTL_S = 3600
 
 
@@ -733,8 +740,8 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
             and not (provider == _provider_of(agent) and (_on_affinity_relay(agent) or _on_lane_relay(agent)))):
         return
     served_by = headers.get(_POOL_SERVED_BY_HEADER)
-    if lane == "apx":   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N)
-        n = _APX_LANE_RE.fullmatch(str(provider).strip().lower()).group(1)
+    if lane in ("apx", "btpx"):   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N)
+        n = str(provider).strip().lower().rsplit("-", 1)[1]
         served_by = "local" if n == "0" else f"sub-vps-{n}"
     if not fork_lane_seat_ok(provider, served_by):
         return
