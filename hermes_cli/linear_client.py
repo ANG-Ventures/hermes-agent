@@ -45,13 +45,12 @@ def http_post(url: str, body: bytes, headers: dict[str, str], timeout: float = 6
         return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
 
 
-def mint_token(token_url: str, client_id: str, client_secret: str, *, timeout: float = 60.0,
-               post: Callable = http_post) -> str:
+def mint_token(token_url: str, client_id: str, client_secret: str) -> str:
     """Client-credentials token. Raises :class:`TokenRefused` naming only the HTTP status: the body
     of an odd reply may carry a secret."""
     form = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": client_id,
                                    "client_secret": client_secret, "scope": "read,write"}).encode()
-    status, _, raw = post(token_url, form, {"Content-Type": "application/x-www-form-urlencoded"}, timeout)
+    status, _, raw = http_post(token_url, form, {"Content-Type": "application/x-www-form-urlencoded"})
     try:
         token = json.loads(raw).get("access_token")
     except (ValueError, AttributeError):
@@ -61,11 +60,10 @@ def mint_token(token_url: str, client_id: str, client_secret: str, *, timeout: f
     return token
 
 
-def check_team_pin(op: str, variables: dict, team_id: str, owned: Callable[[], Container[str]],
-                   issue_id_ops: Container[str] = ("IssueUpdate", "IssueArchive")) -> None:
-    """Refuse a mutation unless every team is ``team_id`` and every issue is in ``owned()``.
+def check_team_pin(op: str, variables: dict, team_id: str, owned: Container[str],
+                   issue_id_ops: Container[str]) -> None:
+    """Refuse a mutation unless every team is ``team_id`` and every issue is in ``owned``.
 
-    ``owned`` is called only when the mutation names an issue, so the caller can read it fresh.
     A mutation that names neither a team nor an issue is refused too (nothing anchors it).
     """
     teams: list = []
@@ -86,9 +84,8 @@ def check_team_pin(op: str, variables: dict, team_id: str, owned: Callable[[], C
     walk(variables)
     if op in issue_id_ops:
         issues.append(variables.get("id"))
-    mine = owned() if issues else ()
     foreign_team = [t for t in teams if t != team_id]
-    foreign_issue = [i for i in issues if i not in mine]
+    foreign_issue = [i for i in issues if i not in owned]
     if foreign_team or foreign_issue or not (teams or issues):
         raise TeamPinViolation(
             f"{op}: refused (teams off-pin={len(foreign_team)}, issues not owned={len(foreign_issue)}, "

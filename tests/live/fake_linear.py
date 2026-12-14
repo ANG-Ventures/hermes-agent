@@ -7,8 +7,10 @@ Behaviour modelled on purpose (each switchable so a test can remove it):
   hidden_reads      an applied create is missing from its first N reads (no clock)
   meter_headers     rate-limit / complexity headers on every response
 The mirror sender's reconcile reads (``MirrorIssues``: every issue carrying a marker in any team,
-paginated; ``MirrorDetail``: comments and relations of a batch of issues) and its repair writes
-(unarchive, comment update/delete, relation delete) are modelled the same way.
+paginated; ``MirrorDetail``: comments and relations of a batch of issues, each child list paged by
+``child_page`` and continued with ``MoreComments`` / ``MoreRelations``; ``Viewer``: the app user, the
+author of every comment created through the API) and its repair writes (unarchive, comment
+update/delete, relation delete) are modelled the same way.
 Writes are last-writer-wins with no stale-write precondition, like the real
 schema; bodies over ``max_body`` and titles over ``max_title`` are rejected.
 """
@@ -83,6 +85,8 @@ class FakeLinear:
         self.issues: dict[str, dict] = {}
         self.comments: dict[str, dict] = {}
         self.relations: dict[str, dict] = {}
+        self.app_user = "app-user"
+        self.child_page = {"comments": 200, "relations": 50}
         self.mutations: list[tuple[str, dict]] = []
         self.remaining = 5000
         self._lock = threading.Lock()
@@ -371,6 +375,7 @@ class FakeLinear:
             "id": cid,
             "issueId": inp["issueId"],
             "body": inp["body"],
+            "userId": self.app_user,
             "_visible_at": time.monotonic() + self.lag,
             "_hide": self.hidden_reads,
         }
@@ -412,23 +417,37 @@ class FakeLinear:
         return {"issues": {"nodes": nodes, "pageInfo": {
             "hasNextPage": more, "endCursor": str(start + len(page)) if more else None}}}, None
 
+    def _children(self, iid, kind, after=None):
+        if kind == "comments":
+            rows = [{"id": c["id"], "body": c["body"], "user": {"id": c.get("userId", self.app_user)}}
+                    for c in self.comments.values() if c["issueId"] == iid and self._visible(c)]
+        else:
+            rows = [{"id": r["id"], "type": r["type"], "relatedIssue": {"id": r["relatedIssueId"]}}
+                    for r in self.relations.values() if r["issueId"] == iid and self._visible(r)]
+        start, n = int(after or 0), self.child_page[kind]
+        more = start + n < len(rows)
+        return {"nodes": rows[start:start + n],
+                "pageInfo": {"hasNextPage": more, "endCursor": str(start + n) if more else None}}
+
     def _op_MirrorDetail(self, v):
         nodes = []
         for iid in v["ids"]:
             rec = self._visible(self.issues.get(iid))
             if not rec:
                 continue
-            nodes.append({
-                "id": iid,
-                "team": {"id": rec["teamId"]},
-                "comments": {"nodes": [
-                    {"id": c["id"], "body": c["body"]} for c in self.comments.values()
-                    if c["issueId"] == iid and self._visible(c)]},
-                "relations": {"nodes": [
-                    {"id": r["id"], "type": r["type"], "relatedIssue": {"id": r["relatedIssueId"]}}
-                    for r in self.relations.values() if r["issueId"] == iid and self._visible(r)]},
-            })
+            nodes.append({"id": iid, "team": {"id": rec["teamId"]},
+                          "comments": self._children(iid, "comments"),
+                          "relations": self._children(iid, "relations")})
         return {"issues": {"nodes": nodes}}, None
+
+    def _op_MoreComments(self, v):
+        return {"issue": {"comments": self._children(v["id"], "comments", v.get("after"))}}, None
+
+    def _op_MoreRelations(self, v):
+        return {"issue": {"relations": self._children(v["id"], "relations", v.get("after"))}}, None
+
+    def _op_Viewer(self, v):
+        return {"viewer": {"id": self.app_user}}, None
 
     # ------------------------------------------------ mirror sender repairs
     def _op_IssueUnarchive(self, v):

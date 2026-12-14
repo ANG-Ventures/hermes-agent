@@ -218,7 +218,7 @@ def synthetic_text(n: int, seed: int = 0) -> str:
 
 def mint_token(token_url: str, client_id: str, client_secret: str) -> str:
     try:
-        return _mint_token(token_url, client_id, client_secret, post=http_post)
+        return _mint_token(token_url, client_id, client_secret)
     except TokenRefused as exc:
         raise Blocked(str(exc)) from None
 
@@ -238,7 +238,7 @@ class LinearClient:
 
     def check_team_pin(self, op: str, variables: dict) -> None:
         """Refuse a mutation unless every team is the pinned one and every issue is ours."""
-        check_team_pin(op, variables, self.team_id, lambda: self.owned_issue_ids, ISSUE_ID_OPS)
+        check_team_pin(op, variables, self.team_id, self.owned_issue_ids, ISSUE_ID_OPS)
 
     def call(
         self,

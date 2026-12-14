@@ -30,8 +30,16 @@ LINEAR_API_URL, LINEAR_TOKEN_URL = "https://api.linear.app/graphql", "https://ap
 ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TEAM_ID = (
     "KANBAN_MIRROR_CLIENT_ID", "KANBAN_MIRROR_CLIENT_SECRET", "KANBAN_MIRROR_TEAM_ID")
 STATE_NAMES = ("Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done", "Archived")
+# The measured contract: quotas, bounds, page sizes. Complexity estimates follow Linear's model (1 per
+# object, 0.1 per field, connections times ``first``); a reply's X-Complexity replaces the estimate.
+POLL_S, BUDGET_SHARE, REQUESTS_PER_HOUR, COMPLEXITY_PER_HOUR = 60.0, 0.5, 5000, 2_000_000
+MAX_TITLE, MAX_DESCRIPTION, MAX_COMMENT = 255, 250_000, 100_000
+PAGE, DETAIL_BATCH, LIST_COST, DETAIL_COST, WRITE_COST = 250, 25, 1000, 400, 10
+FRESH_S = 30.0  # a write to an existing issue needs a read showing it in the team at most this old
 _ID_NS = uuid.UUID("6f1c2b0e-5d3a-5c7e-9a41-2b8d0e7f4c19")
 _ISSUE = "id title description archivedAt team { id } state { id name }"
+_PAGEINFO = "pageInfo { hasNextPage endCursor }"
+_CHILD = {"comments": ("id body user { id }", 200), "relations": ("id type relatedIssue { id }", 50)}
 # mutation name -> (result field, argument declarations, arguments)
 _MUTATIONS = {
     "IssueCreate": ("issueCreate", "$input: IssueCreateInput!", "input: $input"),
@@ -46,13 +54,18 @@ _MUTATIONS = {
 }
 DOCS = {
     "Team": "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }",
+    "Viewer": "query Viewer { viewer { id } }",
     "Issue": f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE} }} }}",
     "MirrorIssues": ("query MirrorIssues($marker: String!, $first: Int!, $after: String) { issues(first: $first,"
                      " after: $after, includeArchived: true, filter: { description: { contains: $marker } })"
-                     f" {{ nodes {{ {_ISSUE} }} pageInfo {{ hasNextPage endCursor }} }} }}"),
+                     f" {{ nodes {{ {_ISSUE} }} {_PAGEINFO} }} }}"),
     "MirrorDetail": ("query MirrorDetail($ids: [ID!]!, $first: Int!) { issues(first: $first, filter: { id: { in:"
-                     " $ids } }) { nodes { id team { id } comments(first: 200) { nodes { id body } }"
-                     " relations(first: 50) { nodes { id type relatedIssue { id } } } } } }"),
+                     " $ids } }) { nodes { id team { id } " + " ".join(
+                         f"{k}(first: {n}) {{ nodes {{ {f} }} {_PAGEINFO} }}" for k, (f, n) in _CHILD.items())
+                     + " } } }"),
+    **{f"More{k.capitalize()}": (f"query More{k.capitalize()}($id: String!, $after: String) {{ issue(id: $id) {{"
+                                 f" {k}(first: {n}, after: $after) {{ nodes {{ {f} }} {_PAGEINFO} }} }} }}")
+       for k, (f, n) in _CHILD.items()},
     **{op: f"mutation {op}({decl}) {{ {res}({args}) {{ success }} }}" for op, (res, decl, args) in _MUTATIONS.items()},
 }
 _ISSUE_ID_OPS = ("IssueUpdate", "IssueArchive", "IssueUnarchive")
@@ -63,27 +76,14 @@ HALTS = {HALT_AUTH, HALT_REDIRECT, HALT_PIN, HALT_STATES, FOREIGN}
 
 @dataclass(frozen=True)
 class Config:
-    """Defaults are the measured contract; every one can be passed in."""
-    poll_s: float = 60.0
     sweep_s: float = 3600.0
-    budget_share: float = 0.5
-    requests_per_hour: int = 5000
-    complexity_per_hour: int = 2_000_000
-    max_title: int = 255
-    max_description: int = 250_000
-    max_comment: int = 100_000
-    page: int = 250
-    detail_batch: int = 25
     timeout_s: float = 30.0
-    # Complexity estimates (Linear's model: 1 per object, 0.1 per field, connections times ``first``);
-    # a reply's X-Complexity header replaces the estimate once seen.
-    list_cost: int = 1000  # one page of 250 issues
-    detail_cost: int = 400  # per issue: 200 comments, 50 relations
-    write_cost: int = 10
 
-    def cost_of(self, op: str, variables: dict) -> int:
-        n = len(variables.get("ids") or ())
-        return {"MirrorIssues": self.list_cost, "MirrorDetail": self.detail_cost * n}.get(op, self.write_cost)
+
+def cost_of(op: str, variables: dict) -> int:
+    n = len(variables.get("ids") or ()) or 1
+    return {"MirrorIssues": LIST_COST, "MirrorDetail": DETAIL_COST * n, "MoreComments": DETAIL_COST,
+            "MoreRelations": DETAIL_COST}.get(op, WRITE_COST)
 
 
 class _Halt(Exception):
@@ -106,7 +106,7 @@ def mirror_boards() -> list[str]:
 
 def read_status(home: Path) -> dict:
     try:
-        return json.loads((home / "status.json").read_text(encoding="utf-8"))
+        return json.loads((home / "status.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
 
@@ -118,7 +118,8 @@ class _Board:
     namespace: str
     fingerprint: str
     marker: str
-    owned: set = field(default_factory=set)
+    owned: set = field(default_factory=set)  # issue ids proven ours (id == uuid5 of the key the marker names)
+    seen: dict = field(default_factory=dict)  # issue id -> when a read last showed it in the team
     raised: set = field(default_factory=set)
     stats: dict = field(default_factory=lambda: dict(requests=0, writes=0, refused=0, failed=0, stale=0))
 
@@ -133,28 +134,49 @@ class Sender:
         self.post, self.only = post, set(boards or ())
         self.home = home or mirror_dir()
         self.alarm = alarm or (lambda line: print(line, file=sys.stderr, flush=True))
-        self.pacer = lc.Pacer(config.requests_per_hour, config.complexity_per_hour, config.budget_share, self.now)
-        self.token, self.states = None, {}
+        self.pacer = lc.Pacer(REQUESTS_PER_HOUR, COMPLEXITY_PER_HOUR, BUDGET_SHARE, self.now)
+        self.token, self.states, self.viewer = None, {}, None
         self.alarmed: set = set()
 
-    # --- one request: pace, gate, pin, send ---------------------------------------------------------
+    # --- one request: pace, gate, team at write time, pin, send ---------------------------------------
     def _gate(self, b: _Board) -> None:
         enr, _ = eg.enrollment_gate(b.slug, designated_destination=self.team_id)
         if ((self.home / "KILL").exists() or enr is None or enr.fingerprint != b.fingerprint
                 or (self.home / "paused" / b.slug).exists()):
             raise _Halt("")
 
+    def _fresh(self, b: _Board, iid: str) -> bool:
+        """Re-read one issue; True when it is in the team now. Linear cannot scope a write to a team,
+        so a move between this read and the write is the remaining window (a provider limit)."""
+        got = self._req(b, "Issue", {"id": iid})
+        issue = (got[0].get("issue") or {}) if got else {}
+        if issue and (issue.get("team") or {}).get("id") == self.team_id:
+            b.seen[iid] = self.now()
+            return True
+        if issue:
+            b.owned.discard(iid)
+            self._raise(b, FOREIGN, f" record={iid}")
+        return False
+
     def _req(self, b: _Board, op: str, variables: dict, anchor: str = "") -> Optional[tuple]:
-        """``(data, error text)``; None when the outcome is unknown (the pass is then unclean)."""
+        """``(data, error text)``; None when the outcome is unknown (the pass is then unclean). A read
+        that answers with an error is unknown too: an incomplete read concludes nothing."""
+        inp = variables.get("input") or {}
+        issues = {i for i in (anchor, variables.get("id") if op in _ISSUE_ID_OPS else "", inp.get("issueId"),
+                              inp.get("relatedIssueId")) if i}
         while True:
-            cost = self.cfg.cost_of(op, variables)
+            cost = cost_of(op, variables)
             while (w := self.pacer.wait(cost)) > 0:
                 self.sleep(w)
             self._gate(b)
-            if op in _MUTATIONS:  # an anchor is the owned issue a comment or relation id belongs to
+            if op in _MUTATIONS:
+                for iid in sorted(issues):
+                    if self.now() - b.seen.get(iid, float("-inf")) >= FRESH_S and not self._fresh(b, iid):
+                        return self._unknown(b)
+                self._gate(b)
                 try:
-                    lc.check_team_pin(op, {**variables, **({"issueId": anchor} if anchor else {})},
-                                      self.team_id, lambda: b.owned, _ISSUE_ID_OPS)
+                    lc.check_team_pin(op, variables if not anchor else {**variables, "issueId": anchor},
+                                      self.team_id, b.owned, _ISSUE_ID_OPS)
                 except lc.TeamPinViolation:
                     raise _Halt(HALT_PIN) from None
             b.stats["requests"] += 1
@@ -180,7 +202,9 @@ class Sender:
                 raise _Halt(HALT_AUTH)
             if r.limited:
                 continue  # pacing: wait, then the same request again
-            return self._unknown(b) if r.data is None else (r.data, r.error)
+            if r.data is None or (op not in _MUTATIONS and r.error):
+                return self._unknown(b)
+            return r.data, r.error
 
     def _unknown(self, b: _Board) -> None:
         b.stats["failed"] += 1
@@ -212,6 +236,14 @@ class Sender:
     # --- desired state ------------------------------------------------------------------------------
     def rid(self, b: _Board, kind: str, key: str) -> str:
         return str(uuid.uuid5(_ID_NS, f"{b.namespace}/{b.fingerprint}/{kind}/{key}"))
+
+    def _ours(self, b: _Board, issue: dict) -> bool:
+        """Ownership by id: the issue id equals the uuid5 of the card its marker names. Text alone
+        (a copied description) proves nothing."""
+        tag = f"{b.marker} card="
+        desc = issue.get("description") or ""
+        key = (desc.rpartition(tag)[2].split() or [""])[0] if tag in desc else ""
+        return bool(key) and issue.get("id") == self.rid(b, "card", key)
 
     @staticmethod
     def _cut(text: str, limit: int, cid: str) -> str:
@@ -268,13 +300,14 @@ class Sender:
         while True:
             t0 = self.now()
             self.run_pass()
-            self.sleep(self.cfg.poll_s - (self.now() - t0))
+            self.sleep(max(0.0, POLL_S - (self.now() - t0)))  # a long pass stretches the interval
 
     def run_pass(self) -> None:
         from hermes_cli import kanban_db as kb
         from hermes_cli import kanban_db_capture as cap
         from hermes_cli import kanban_db_connect as kbc
-        n, summary = max(1, round(self.cfg.sweep_s / self.cfg.poll_s)), read_status(self.home)
+        n, summary = max(1, round(self.cfg.sweep_s / POLL_S)), read_status(self.home)
+        self.viewer = None  # the mirror's own app user, read once per pass
         for slug in mirror_boards():
             enr, _ = eg.enrollment_gate(slug, designated_destination=self.team_id)
             if (self.only and slug not in self.only) or enr is None or not kb.kanban_db_path(slug).exists():
@@ -312,24 +345,33 @@ class Sender:
             if len(self.states) != len(STATE_NAMES):
                 self.states = {}
                 raise _Halt(HALT_STATES)
+        if self.viewer is None:
+            got = self._req(b, "Viewer", {})
+            self.viewer = ((got[0].get("viewer") or {}).get("id") if got else None) or None
+            if self.viewer is None:
+                return False
         desired, local = self._desired(b)
         remote, after = {}, None
         while True:  # every issue with our marker, in any team (a moved record must be seen)
-            got = self._req(b, "MirrorIssues", {"marker": b.marker, "first": self.cfg.page, "after": after})
+            got = self._req(b, "MirrorIssues", {"marker": b.marker, "first": PAGE, "after": after})
             if got is None:
                 return False
-            page = got[0].get("issues") or {}
-            remote.update({i["id"]: i for i in page.get("nodes") or []})
+            page, at = got[0].get("issues") or {}, self.now()
+            for i in page.get("nodes") or []:
+                remote[i["id"]] = i
+                if (i.get("team") or {}).get("id") == self.team_id:
+                    b.seen[i["id"]] = at
             if not (page.get("pageInfo") or {}).get("hasNextPage"):
                 break
             after = page["pageInfo"]["endCursor"]
-        b.owned = {r for r, i in remote.items() if (i.get("team") or {}).get("id") == self.team_id}
+        b.owned = {r for r, i in remote.items() if (i.get("team") or {}).get("id") == self.team_id and self._ours(b, i)}
         compare = []
         for cid, card in desired.items():
             rid, body = self.rid(b, "card", cid), card["body"]
-            want = {"title": self._cut(card["title"], self.cfg.max_title, cid),
-                    "description": self._cut(body, self.cfg.max_description - len(b.marker) - 2, cid)
-                    + ("\n\n" if body else "") + b.marker,
+            tag = f"{b.marker} card={cid}"
+            want = {"title": self._cut(card["title"], MAX_TITLE, cid),
+                    "description": self._cut(body, MAX_DESCRIPTION - len(tag) - 2, cid)
+                    + ("\n\n" if body else "") + tag,
                     "stateId": self.states[card["status"].capitalize()]}
             got = remote.get(rid)
             if got is None:
@@ -337,8 +379,10 @@ class Sender:
                 if res == "exists":  # stale list or a lost marker: read it back by our id
                     one = self._req(b, "Issue", {"id": rid})
                     got = one[0].get("issue") if one else None
+                    b.seen.update({rid: self.now()} if got and (got.get("team") or {}).get("id") == self.team_id else {})
                 elif res == "ok":
                     b.owned.add(rid)
+                    b.seen[rid] = self.now()
                     compare.append(cid)
                 if not got:
                     continue
@@ -357,37 +401,58 @@ class Sender:
             if rid in b.owned and rid not in mine and not issue.get("archivedAt"):
                 self._write(b, "IssueArchive", {"id": rid})
         compare = [c for c in dict.fromkeys(compare) if self.rid(b, "card", c) in b.owned]
-        for i in range(0, len(compare), self.cfg.detail_batch):
-            batch = {self.rid(b, "card", c): c for c in compare[i:i + self.cfg.detail_batch]}
+        for i in range(0, len(compare), DETAIL_BATCH):
+            batch = {self.rid(b, "card", c): c for c in compare[i:i + DETAIL_BATCH]}
             got = self._req(b, "MirrorDetail", {"ids": list(batch), "first": len(batch)})
-            for node in ((got[0].get("issues") or {}).get("nodes") or []) if got else []:
-                if node.get("id") in batch and (node.get("team") or {}).get("id") == self.team_id:
-                    self._children(b, batch[node["id"]], node["id"], node, desired)
+            nodes = {n.get("id"): n for n in ((got[0].get("issues") or {}).get("nodes") or [])} if got else {}
+            for rid, cid in batch.items():
+                node = nodes.get(rid)
+                if node is None or (node.get("team") or {}).get("id") != self.team_id:
+                    b.stats["failed"] += got is not None  # not read (or moved): unknown, next pass again
+                    continue
+                b.seen[rid] = self.now()
+                kids = {k: self._pages(b, rid, k, node.get(k) or {}) for k in _CHILD}
+                if None in kids.values():  # a child list not read to its last page: no conclusion
+                    continue
+                self._children(b, cid, rid, kids, desired)
         return True
 
-    def _children(self, b: _Board, cid: str, rid: str, node: dict, desired: dict) -> None:
-        """Comments: create, update in place, delete what the projection no longer has. Relations
-        (on the parent's issue; ``blocks``, else ``related``): create, delete extras and duplicates."""
+    def _pages(self, b: _Board, rid: str, kind: str, first: dict) -> Optional[list]:
+        nodes, info = list(first.get("nodes") or []), first.get("pageInfo") or {}
+        while info.get("hasNextPage"):
+            got = self._req(b, f"More{kind.capitalize()}", {"id": rid, "after": info.get("endCursor")})
+            conn = ((got[0].get("issue") or {}).get(kind) or {}) if got else {}
+            if not conn:
+                b.stats["failed"] += got is not None
+                return None
+            nodes, info = nodes + list(conn.get("nodes") or []), conn.get("pageInfo") or {}
+        return nodes
+
+    def _children(self, b: _Board, cid: str, rid: str, kids: dict, desired: dict) -> None:
+        """Comments ours only when written by the mirror's app user: create, update in place, delete
+        what the projection no longer has. Relations (on the parent's issue; ``blocks``, else
+        ``related``): create; delete one only when both ends are ours and it is not wanted."""
         from hermes_cli import kanban_db as kb
-        card, have = desired[cid], {c["id"]: c["body"] for c in node["comments"]["nodes"]}
+        card = desired[cid]
+        have = {c["id"]: c["body"] for c in kids["comments"] if (c.get("user") or {}).get("id") == self.viewer}
         local = kb.list_comments(b.conn, cid)
         if [c.body for c in local] == [c["body"] for c in card["comments"]]:  # else changed under us: next pass
-            want = {self.rid(b, "comment", str(c.id)): self._cut(c.body, self.cfg.max_comment, cid) for c in local}
+            want = {self.rid(b, "comment", str(c.id)): self._cut(c.body, MAX_COMMENT, cid) for c in local}
             for crid, body in want.items():
                 if crid not in have:
                     self._write(b, "CommentCreate", {"input": {"id": crid, "issueId": rid, "body": body}})
                 elif have[crid] != body:
                     self._write(b, "CommentUpdate", {"id": crid, "input": {"body": body}}, anchor=rid)
-            for crid in set(have) - set(want) if len(have) < 200 else ():  # never delete from a partial page
+            for crid in set(have) - set(want):
                 self._write(b, "CommentDelete", {"id": crid}, anchor=rid)
         want_rel = {("blocks" if lk["kind"] == "blocks" else "related", self.rid(b, "card", child))
                     for child, c in desired.items() for lk in c["links"] if lk["parent"] == cid}
-        rels, seen = sorted(node["relations"]["nodes"], key=lambda r: r["id"]), set()
-        for rel in rels:
+        seen: set = set()
+        for rel in sorted(kids["relations"], key=lambda r: r["id"]):
             key = (rel["type"], (rel.get("relatedIssue") or {}).get("id"))
             if key in want_rel and key not in seen:
                 seen.add(key)
-            elif len(rels) < 50:
+            elif key[1] in b.owned:  # both ends ours; a relation to anyone else's issue is never touched
                 self._write(b, "RelationDelete", {"id": rel["id"]}, anchor=rid)
         for rtype, child in sorted(want_rel - seen):
             if child in b.owned:  # no caller id: a duplicate from a lost reply is deleted next compare
@@ -401,7 +466,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--board", action="append", default=[])
     ap.add_argument("--resume", action="store_true")
     args, home = ap.parse_args(argv), mirror_dir()
-    boards, flags = args.board or mirror_boards(), home / "paused"
+    enrolled = mirror_boards()
+    bad = [s for s in args.board if s not in enrolled or any(c in s for c in "/\\") or s in (".", "..")]
+    if bad:  # checked before any flag file is touched
+        print(f"refused: not an enrolled board: {', '.join(bad)}")
+        return 2
+    boards, flags = args.board or enrolled, home / "paused"
     if args.command == "pause":
         flags.mkdir(parents=True, exist_ok=True)
         for slug in boards:
