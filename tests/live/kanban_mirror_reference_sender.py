@@ -1,6 +1,6 @@
 """Reference sender for the kanban mirror e2e rig (store slice 2, S2-E): a TEST DOUBLE.
 
-This is not the product sender (that is S2-D). It exists so the rig in ``kanban_mirror_rig.py`` can
+This is not the product sender (that is S2-D, card t_2ce8a001). It exists so the rig in ``kanban_mirror_rig.py`` can
 pass, and its mutants can fail, hermetically today. The rig takes a sender factory argument
 (``Rig(..., sender_factory=...)``); a later card passes the real sender's factory there in code.
 Nothing outside ``tests/live`` imports this module.
