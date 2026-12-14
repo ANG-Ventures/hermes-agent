@@ -1409,11 +1409,20 @@ class CLICommandsMixin:
         if not isinstance(parent_prompt, str) or not parent_prompt:
             with suppress(Exception):
                 parent_prompt = (self._session_db.get_session(parent_session_id) or {}).get("system_prompt")
+        # Persistent reasoning is an explicit per-session opt-in (t_470c9456): the branch starts on the config
+        # effort instead, in its row and in this live CLI.
+        from agent.persistent_reasoning import is_persistent_config
+        branch_reasoning = self.reasoning_config
+        drop_persistent = is_persistent_config(branch_reasoning)
+        if drop_persistent:
+            from cli import CLI_CONFIG
+            from hermes_constants import resolve_reasoning_config
+            branch_reasoning = resolve_reasoning_config(CLI_CONFIG, self.model or "")
         try:
             self._session_db.create_session(
                 session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
                 model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
-                model_config={"max_iterations": self.max_turns, "reasoning_config": self.reasoning_config,
+                model_config={"max_iterations": self.max_turns, "reasoning_config": branch_reasoning,
                               "_branched_from": parent_session_id})
         except Exception as e:
             return _cp(f"  {_gt('branch.create_failed', error=e)}")
@@ -1438,6 +1447,11 @@ class CLICommandsMixin:
         if self.agent:
             self.agent.session_start = now
         _sync_agent_to_session(self, new_session_id, parent_session_id=parent_session_id, reason="branch")
+        if drop_persistent:
+            self.reasoning_config = branch_reasoning
+            _retire_agent(self)  # the next turn rebuilds off the persistent App Server route
+            _cp(_dim_line("  Persistent reasoning stays with the original session; the branch uses the config "
+                          "effort (`/reasoning persistent` to opt in here)."))
         msg_count = len([m for m in self.conversation_history if m.get("role") == "user"])
         _cp("  " + _tn("branch.branched", msg_count, title=branch_title),
             f"  {_t('branch.original_session', session_id=parent_session_id)}",
