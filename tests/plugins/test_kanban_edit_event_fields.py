@@ -92,3 +92,24 @@ def test_dashboard_patch_body_records_fields_and_actor(kanban_home, monkeypatch)
     assert body == "new body"
     assert payload is not None and payload["fields"] == ["body"]
     assert actor == "dash-profile"
+
+
+def test_dashboard_patch_unchanged_body_records_no_edit(kanban_home):
+    # Save without typing: the PATCH resends the stored body; no new body author.
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="t", body="worker text", assignee="alice")
+        assert kb.edit_task(conn, tid, body="worker text v2")
+    finally:
+        conn.close()
+    before = _last_edited(tid)
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    client = naming_board(TestClient(app))
+    r = client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"title": "t", "body": "worker text v2"})
+    assert r.status_code == 200, r.text
+    assert _last_edited(tid) == before
+    r = client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"title": "t", "body": "dash text"})
+    assert r.status_code == 200, r.text
+    payload, _actor, body = _last_edited(tid)
+    assert body == "dash text" and payload["fields"] == ["body"]

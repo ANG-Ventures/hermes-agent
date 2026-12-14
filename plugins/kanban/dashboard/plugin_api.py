@@ -843,19 +843,20 @@ def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
 def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Optional[str]) -> None:
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
     (field names only — values never leave the DB via this payload)."""
+    if payload.title is not None and not payload.title.strip():
+        raise HTTPException(status_code=400, detail="title cannot be empty")
+    wanted = {"title": payload.title.strip() if payload.title is not None else None, "body": payload.body}
     with kanban_db.write_txn(conn):
-        sets, vals = [], []
-        if payload.title is not None:
-            if not payload.title.strip():
-                raise HTTPException(status_code=400, detail="title cannot be empty")
-            sets.append("title = ?")
-            vals.append(payload.title.strip())
-        if payload.body is not None:
-            sets.append("body = ?")
-            vals.append(payload.body)
-        vals.append(task_id)
-        conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
-        fields = [f for f in ("title", "body") if getattr(payload, f) is not None]
+        row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        # Only values that differ from the stored ones: a Save with unchanged text must not
+        # record the dashboard as the body's new author.
+        fields = [f for f in ("title", "body") if wanted[f] is not None and (row is None or wanted[f] != row[f])]
+        if not fields:
+            return
+        conn.execute(
+            f"UPDATE tasks SET {', '.join(f'{f} = ?' for f in fields)} WHERE id = ?",
+            [wanted[f] for f in fields] + [task_id],
+        )
         # A standalone dashboard has no session or profile env pin: stamp the dashboard's
         # own profile so the edit is never anonymous (an already-bound actor still wins).
         with kanban_db.event_actor(_active_profile_name()):
