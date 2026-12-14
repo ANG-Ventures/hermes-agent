@@ -71,14 +71,17 @@ def _board_file(conn: sqlite3.Connection) -> str:
 
 def record_context(conn: sqlite3.Connection, task_id: str, run_id: int,
                    comments: list[Comment], intact_ids: set[int]) -> None:
-    """Remember the first show, stopping before any operator comment it didn't render intact."""
+    """Remember the first show, stopping before any operator comment it didn't render intact.
+    Comments at or below the claim floor were in the run's context already, so an omitted one
+    there does not stop the credit (#967 P2 449846845b0c)."""
     try:
         key = (_board_file(conn), task_id, run_id)
         if key in _CONTEXT:
             return
+        floor = _watermark(conn, task_id, run_id, "claimed", field="context_through_comment_id") or 0
         through = 0
         for comment in sorted(comments, key=lambda c: c.id):
-            if (comment.id not in intact_ids and comment.run_id != run_id
+            if (comment.id > floor and comment.id not in intact_ids and comment.run_id != run_id
                     and _counts(comment.author) and (comment.body or "").strip()):
                 break
             through = comment.id

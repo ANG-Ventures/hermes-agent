@@ -290,6 +290,48 @@ def test_handback_keeps_operator_comment_outside_the_first_context(live_run, sce
     assert not result.get("error"), result
 
 
+@pytest.mark.parametrize("chatter", [31, 0])
+@pytest.mark.parametrize("verb", ["complete", "request_review"])
+def test_clipped_pre_claim_note_does_not_hold_a_rendered_post_claim_ask(monkeypatch, tmp_path, chatter, verb):
+    """#967 P2 449846845b0c: show clips the pre-claim operator note out behind dispatcher chatter;
+    the post-claim ask it renders intact is credited, so the handback proceeds first time."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="clipped history", assignee="test-worker")
+        kb.add_comment(conn, tid, "default", "pre-claim operator note")
+        for i in range(chatter):
+            kb.add_comment(conn, tid, "dispatcher", f"dispatcher note {i}")
+        assert kb.claim_task(conn, tid) is not None
+        run_id = kb._current_run_id(conn, tid)
+    finally:
+        conn.close()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    ask = "post-claim instruction"
+    _comment(tid, "default", ask)
+
+    out = json.loads(kt._handle_show({"task_id": tid}))
+    assert any(c["body"] == ask for c in out["comments"])
+    assert any(c["body"] == "pre-claim operator note" for c in out["comments"]) == (chatter == 0)
+
+    handle = kt._handle_complete if verb == "complete" else kt._handle_request_review
+    result = json.loads(handle({"task_id": tid, "summary": "done", "metadata": _RECEIPT}))
+    assert not result.get("error"), result
+
+
 def test_claim_records_the_context_floor(live_run):
     from hermes_cli import kanban_db_connect as kbc
 
