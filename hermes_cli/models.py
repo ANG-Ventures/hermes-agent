@@ -3152,7 +3152,7 @@ def _classify_probe_failure(exc: Exception) -> tuple[str, bool]:
         # answers 429 (measured 2026-12-13 18:45:03 on claude-alr). That endpoint DOES serve the
         # listing, so a 429/5xx must not be reported as "does not expose GET /v1/models".
         code = getattr(exc, "code", None) or 0
-        if code == 429 or code >= 500:
+        if code == 429 or (code >= 500 and code != 501):   # 501 Not Implemented = no listing
             return "busy", True
         return "http", False
     if isinstance(exc, (socket.timeout, TimeoutError)):
