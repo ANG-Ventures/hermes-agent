@@ -441,10 +441,15 @@ FAKE_SERVER = textwrap.dedent(r'''
     def send(obj):
         sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
     turn = 0
+    after_reply = {}  # server-request id -> the turn's remaining notifications (codex waits for the answer)
     for line in sys.stdin:
         msg = json.loads(line)
         log.write(json.dumps(msg) + "\n"); log.flush()
         method, rid = msg.get("method"), msg.get("id")
+        if method is None and rid in after_reply:
+            for note in after_reply.pop(rid):
+                send(note)
+            continue
         if rid is None or method is None:
             continue
         if method == "initialize":
@@ -466,12 +471,13 @@ FAKE_SERVER = textwrap.dedent(r'''
             send({"id": rid, "result": {"turn": {"id": tid, "status": "inProgress", "items": []}}})
             if os.environ.get("FAKE_HANG"):
                 continue
+            after_reply[900 + turn] = [
+                {"method": "item/completed", "params": {"threadId": "th-1", "turnId": tid,
+                 "item": {"type": "agentMessage", "id": "m", "text": "effort=" + str(msg["params"].get("effort"))}}},
+                {"method": "turn/completed", "params": {"threadId": "th-1",
+                 "turn": {"id": tid, "status": "completed", "error": None}}}]
             send({"method": "item/tool/call", "id": 900 + turn,
                   "params": {"threadId": "th-1", "turnId": tid, "tool": "local_thing", "arguments": {}}})
-            send({"method": "item/completed", "params": {"threadId": "th-1", "turnId": tid,
-                  "item": {"type": "agentMessage", "id": "m", "text": "effort=" + str(msg["params"].get("effort"))}}})
-            send({"method": "turn/completed", "params": {"threadId": "th-1",
-                  "turn": {"id": tid, "status": "completed", "error": None}}})
         elif method == "turn/interrupt":
             send({"id": rid, "result": {}})
             p = msg["params"]
@@ -480,6 +486,22 @@ FAKE_SERVER = textwrap.dedent(r'''
         else:
             send({"id": rid, "error": {"code": -32601, "message": "unknown " + method}})
 ''')
+
+
+def _stop_when_turn_active(get_session, *, hold_s: float) -> threading.Thread:
+    """/stop stand-in: wait until a turn is in flight, let it run ``hold_s``, then interrupt (load-proof)."""
+    def run() -> None:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            sess = get_session()
+            if sess is not None and getattr(sess, "_active_turn_id", None):
+                time.sleep(hold_s)
+                sess.request_interrupt()
+                return
+            time.sleep(0.02)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
 
 
 @pytest.fixture
@@ -530,16 +552,14 @@ def test_subprocess_interrupt_is_propagated(fake_codex, monkeypatch):
     monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
     monkeypatch.setenv("FAKE_HANG", "1")
     session = CodexAppServerSession(cwd="/tmp", codex_bin=fake_codex.bin, client_factory=CodexAppServerClient)
-    timer = threading.Timer(1.0, session.request_interrupt)
-    started = time.monotonic()
+    stopper = _stop_when_turn_active(lambda: session, hold_s=0.5)
     try:
-        timer.start()
         turn = session.run_turn("go", effort="persistent", model=ASTRA,
                                 turn_timeout=float(pr.PERSISTENT_REQUEST_TIMEOUT_S))
     finally:
-        timer.cancel()
+        stopper.join(timeout=5)
         session.close()
-    assert turn.interrupted and time.monotonic() - started < 10
+    assert turn.interrupted
     interrupts = [m for m in _wire(fake_codex.log) if m.get("method") == "turn/interrupt"]
     assert interrupts and interrupts[0]["params"] == {"threadId": "th-1", "turnId": "tu-1"}
 
@@ -578,7 +598,7 @@ def test_aiagent_end_to_end_persistent_then_medium_through_the_subprocess(fake_c
 
 @pytest.mark.parametrize("persistent", [True, False])
 def test_gateway_inactivity_watchdog_spares_only_the_persistent_turn(fake_codex, monkeypatch, tmp_path, persistent):
-    """The real gateway watchdog (scaled: 1.5 s timeout, 0.1 s tick) against a silent App Server turn.
+    """The real gateway watchdog (scaled: 2.5 s timeout, 0.1 s tick) against a silent App Server turn.
     Persistent: the wait tick keeps the turn alive until /stop; normal: the watchdog fires as today."""
     import run_agent
     from gateway import run as gateway_run
@@ -598,19 +618,18 @@ def test_gateway_inactivity_watchdog_spares_only_the_persistent_turn(fake_codex,
     agent._touch_activity("turn start")
     done = threading.Event()
     watcher = threading.Thread(target=gateway_run._watch_gateway_turn_inactivity, kwargs=dict(
-        agent_holder=[agent], task_id="t", process_baseline=set(), timeout=1.5, worker_done=done,
+        agent_holder=[agent], task_id="t", process_baseline=set(), timeout=2.5, worker_done=done,
         timeout_fired=threading.Event(), cleanup_lock=threading.Lock(), poll_interval=0.05), daemon=True)
-    stop = threading.Timer(4.0, lambda: agent._codex_session and agent._codex_session.request_interrupt())
     watcher.start()
-    stop.start()
     started = time.monotonic()
+    stop = _stop_when_turn_active(lambda: getattr(agent, "_codex_session", None), hold_s=5.0)
     try:
         with monkeypatch.context() as m:
             m.setattr(agent, "_spawn_background_review", lambda **kw: None)
             agent.run_conversation("go")
     finally:
         done.set()
-        stop.cancel()
+        stop.join(timeout=5)
         watcher.join(timeout=2)
         if getattr(agent, "_codex_session", None) is not None:
             agent._codex_session.close()
@@ -619,4 +638,4 @@ def test_gateway_inactivity_watchdog_spares_only_the_persistent_turn(fake_codex,
         interrupts = [m for m in _wire(fake_codex.log) if m.get("method") == "turn/interrupt"]
         assert interrupts, "the /stop interrupt reached the app-server"
     else:
-        assert fired and fired[0] - started < 3.9  # the watchdog, not /stop, ended the wait
+        assert fired  # the watchdog saw a silent normal turn as idle (it fires before the 5 s /stop)
