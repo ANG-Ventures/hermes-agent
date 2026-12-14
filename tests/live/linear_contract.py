@@ -214,12 +214,23 @@ def synthetic_text(n: int, seed: int = 0) -> str:
     return words[:-1] + "x" if words.endswith(" ") else words
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is returned as its own 3xx reply, never followed: following one would send
+    the bearer token (or the client secret) to whatever host the redirect names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http_post(
     url: str, body: bytes, headers: dict[str, str], timeout: float = 60.0
 ) -> tuple[int, dict, bytes]:
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https endpoint or loopback fake
+        with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - fixed https endpoint or loopback fake
             return (
                 resp.status,
                 {k.lower(): v for k, v in resp.headers.items()},
@@ -298,7 +309,9 @@ class LinearClient:
         expect: re.Pattern | None = None,
     ) -> Response:
         variables = variables or {}
-        mutation = query.lstrip().startswith("mutation")
+        # Fail closed: anything that is not plainly a query is pinned (a leading comment or
+        # an anonymous operation must not slip a mutation past the team pin).
+        mutation = not query.lstrip().startswith("query")
         if mutation:
             self.check_team_pin(op, variables)
             supplied = variables["input"].get("id") if op == "IssueCreate" else None

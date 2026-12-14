@@ -645,3 +645,42 @@ def test_a_timeout_inside_any_check_blocks_that_check_and_no_other(monkeypatch):
         allowed = {name, name.replace("identity.", "lost_response.")}
         changed = {n for n in base if n not in allowed and got[n].status != base[n].status}
         assert changed == set(), (name, changed)
+
+
+
+def test_a_mutation_behind_a_leading_comment_is_still_pinned():
+    """The pin applies to everything that is not plainly a query: a comment line before the
+    keyword must not let an off-team mutation through."""
+    client = lc.LinearClient("http://127.0.0.1:9/graphql", "tok", "team-pinned")
+    hidden = "# note\n" + lc.M_ISSUE_CREATE
+    with pytest.raises(lc.TeamPinViolation):
+        client.call("IssueCreate", hidden, {"input": {"teamId": "team-other", "title": "x"}})
+
+
+def test_a_redirect_is_not_followed():
+    """http_post returns the 3xx itself; the Authorization header never reaches the new host."""
+    import http.server
+    import threading
+
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            seen.append((self.path, self.headers.get("Authorization")))
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        status, _, _ = lc.http_post(
+            f"http://127.0.0.1:{srv.server_port}/graphql", b"{}", {"Authorization": "Bearer tok"}
+        )
+    finally:
+        srv.shutdown()
+    assert status == 302 and [p for p, _ in seen] == ["/graphql"]
