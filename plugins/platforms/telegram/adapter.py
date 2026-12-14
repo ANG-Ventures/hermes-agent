@@ -173,7 +173,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, classify_send_error, unauthorized_action_notice,
     cache_image_from_bytes_async, cache_audio_from_bytes_async, cache_video_from_bytes_async, resolve_proxy_url, SUPPORTED_VIDEO_TYPES,
     SUPPORTED_DOCUMENT_TYPES, SUPPORTED_IMAGE_DOCUMENT_TYPES, _TEXT_INJECT_EXTENSIONS, utf16_len,
-    call_model_selected, coerce_plaintext_gateway_command,
+    call_model_selected, coerce_plaintext_gateway_command, merge_pending_message_event,
 )
 
 # Telegram truncates ``answerCallbackQuery`` text at 200 chars; ``BotCommand`` descriptions at 256.
@@ -3256,9 +3256,38 @@ class TelegramAdapter(BasePlatformAdapter):
         finally:
             turns.pop(task, None)
 
+    def _park_for_restart(self, session_key: str, event: MessageEvent) -> None:
+        """Hold voice/audio Telegram already forgot in the chat's pending slot for the shutdown spool.
+        It goes AHEAD of a follow-up already parked there (merged behind it, arrival order). No await:
+        the slot never lacks either event."""
+        event._restart_pending = True   # not a dataclass field: the spooled copy replays as a normal turn
+        slot = self._pending_messages
+        behind = slot.get(session_key)
+        if behind is event:
+            return
+        slot[session_key] = event
+        if behind is not None:
+            merge_pending_message_event(slot, session_key, behind)
+
+    def park_for_restart(self, session_key: str, event: MessageEvent) -> bool:
+        """Runner drain gate: keep this voice/audio for the restart spool instead of refusing it."""
+        key = next((k for e, k in self.__dict__.get("_media_turns", {}).values() if e is event), session_key)
+        self._park_for_restart(key, event)
+        return True
+
+    def _spawn_drain_task(self, pending_event: MessageEvent, session_key: str, delay: float = 0.0) -> None:
+        if getattr(pending_event, "_restart_pending", False) is True:
+            # Parked for the shutdown spool, not a follow-up to run now: back in the slot, session idle.
+            self._park_for_restart(session_key, pending_event)
+            self._cleanup_finished_session_task(session_key, self._active_sessions.get(session_key))
+            return
+        super()._spawn_drain_task(pending_event, session_key, delay=delay)
+
     async def cancel_background_tasks(self) -> None:
         """Shutdown: voice/audio Telegram already forgot, whose turn has not reached the model, is
-        spooled with its cached file for the next boot (the runner's restart follow-up sink)."""
+        parked in the pending slot and spooled from there by the runner's restart sink, the only
+        writer. A write that fails or runs out the teardown deadline leaves it in the slot for the
+        shutdown flush file."""
         intakes = [f for f in self.__dict__.get("_media_intakes", ()) if not f.done()]
         if intakes:
             await asyncio.wait(intakes, timeout=self._MEDIA_INTAKE_SHUTDOWN_WAIT_S)
@@ -3267,76 +3296,44 @@ class TelegramAdapter(BasePlatformAdapter):
                                self.name, sum(not f.done() for f in intakes))
         turns = [(task, ev, key) for task, (ev, key) in self.__dict__.get("_media_turns", {}).items()
                  if not task.done() and not task.cancelling() and not ev._goal_execution_started]
-        sink = getattr(self, "_shutdown_pending_sink", None)
-        if not turns or sink is None:
-            await super().cancel_background_tasks()
-            return
-        # Spool before the base adapter's join: a cancelled turn's network cleanup (a reaction clear)
-        # can outlast the runner's whole teardown bound, and the sink would then never run.
-        # These chats' parked follow-ups leave the slot first: a cancelled turn's cleanup would
-        # otherwise start them as new turns, which this teardown then cancels.
-        held = [(key, self._pending_messages.pop(key)) for key in dict.fromkeys(k for _t, _e, k in turns)
-                if self._pending_messages.get(key) is not None]
+        # Park, then cancel, with no await between: the turn cannot reach the model, and its cleanup
+        # finds a parked event in the slot, which it does not start as a new turn.
+        for task, event, key in turns:
+            self._park_for_restart(key, event)
         for task, _ev, _key in turns:
             self._expected_cancelled_tasks.add(task)
             task.cancel()
-        await asyncio.wait([t for t, _e, _k in turns], timeout=self._MEDIA_TURN_CANCEL_WAIT_S)
-
-        async def _spool(key: str, event: MessageEvent) -> bool:
-            carried = {key: event}
+        sink = getattr(self, "_shutdown_pending_sink", None)
+        slot = self._pending_messages
+        if sink is None or not any(getattr(e, "_restart_pending", False) is True for e in slot.values()):
+            await super().cancel_background_tasks()
+            return
+        try:
+            if turns:
+                await asyncio.wait([t for t, _e, _k in turns], timeout=self._MEDIA_TURN_CANCEL_WAIT_S)
+            # Spool the parked media before the base adapter's join: a cancelled turn's network
+            # cleanup (a reaction clear) can outlast the whole teardown bound. Only the parked chats;
+            # an event leaves the live slot only after its own write returned True.
+            parked = {k: e for k, e in slot.items() if getattr(e, "_restart_pending", False) is True}
+            view = SimpleNamespace(_pending_messages=dict(parked))
             try:
-                await sink(SimpleNamespace(_pending_messages=carried))
+                await sink(view)
             except Exception:
                 logger.warning("[%s] voice/audio restart spool failed", self.name, exc_info=True)
-            return key not in carried
-
-        spooled: Set[int] = set()
-        unspooled: List[tuple[str, MessageEvent]] = []
-        for task, event, key in turns:
-            # Still in cancellation cleanup (not done) is still before the model.
-            if task.done() and not task.cancelled() or event._goal_execution_started:
-                continue
-            gate_spool = getattr(event, "_restart_spool", None)  # the runner's drain gate write
-            if gate_spool is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(asyncio.shield(gate_spool), self._MEDIA_TURN_CANCEL_WAIT_S)
-                if gate_spool.done() and not gate_spool.cancelled() and not gate_spool.exception() \
-                        and gate_spool.result():
-                    spooled.add(id(event))
-                    continue
-            # A failed write is retried once, still ahead of the chat's parked follow-ups.
-            if await _spool(key, event) or await _spool(key, event):
-                spooled.add(id(event))
-            else:
-                unspooled.append((key, event))
-        for key, event in held:
-            if not await _spool(key, event):
-                unspooled.append((key, event))
-        if unspooled:
-            # Not replayable, but kept: the same shutdown flush file the base adapter writes.
-            from gateway.shutdown_flush import flush_pending_to_file_async
-            kept: Dict[str, MessageEvent] = {}
-            for key, event in unspooled:
-                logger.warning("[%s] voice/audio or follow-up not spooled for restart; kept in the shutdown flush",
-                               self.name)
-                kept[key] = event   # one per key: a voice note and its follow-up share the chat key
-                with contextlib.suppress(Exception):
-                    await flush_pending_to_file_async(kept, reason="adapter_shutdown", drain=True)
-                spooled.add(id(event))  # flushed: the base flush must not write it again from the slot
-
-        async def _sink_after_media(adapter) -> None:
-            # Parked follow-ups next; drop an active event a cancelled turn bounced back into the slot.
-            slot = adapter._pending_messages
-            for key, event in list(slot.items()):
-                if id(event) in spooled:
+            for key, event in parked.items():
+                if key not in view._pending_messages and slot.get(key) is event:
                     slot.pop(key, None)
-            await sink(adapter)
-
-        self._shutdown_pending_sink = _sink_after_media
-        try:
+            # The base sink retries what is still parked once, then the flush file keeps the rest.
             await super().cancel_background_tasks()
-        finally:
-            self._shutdown_pending_sink = sink
+        except asyncio.CancelledError:
+            # Teardown deadline: what no write took is still in the slot; keep it in the flush file.
+            if any(getattr(e, "_restart_pending", False) is True for e in slot.values()):
+                logger.warning("[%s] voice/audio restart spool cut by the teardown deadline; "
+                               "kept in the shutdown flush", self.name)
+                from gateway.shutdown_flush import flush_pending_to_file_async
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await flush_pending_to_file_async(slot, reason="adapter_shutdown", drain=True)
+            raise
 
     def _register_handlers(self, app) -> None:
         """Register every PTB handler on ``app`` (initial connect and the transient-init rebuild)."""

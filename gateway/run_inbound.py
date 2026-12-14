@@ -1407,17 +1407,12 @@ class GatewayInboundMixin:
                 )
                 return True, None, command
             # Telegram voice/audio: the poller has already confirmed the update, so Telegram will not
-            # redeliver it and a refusal loses it. Spool it for the next boot instead. The write runs
-            # as its own task, shielded from a teardown cancel of this turn, and is left on the event
-            # (not a dataclass field, so not carried): the adapter's shutdown spool awaits it and
-            # writes the event itself only if this write did not land, so it is spooled exactly once.
+            # redeliver it and a refusal loses it. The adapter parks it in the chat's pending slot; its
+            # shutdown teardown is the one writer that spools it for the next boot.
             if (event.source.platform == Platform.TELEGRAM and not getattr(event, "internal", False)
                     and event.message_type in (MessageType.VOICE, MessageType.AUDIO) and event.media_urls):
-                spool = asyncio.ensure_future(
-                    self._preserve_followup_across_restart(self._session_key_for_source(source), event, None)
-                )
-                event._restart_spool = spool
-                if await asyncio.shield(spool):
+                park = getattr(self._adapter_for_source(source), "park_for_restart", None)
+                if park is not None and park(self._session_key_for_source(source), event):
                     return True, None, command
             return True, t("gateway.busy.drain_rejected_new_work", action=self._status_action_gerund()), command
 
