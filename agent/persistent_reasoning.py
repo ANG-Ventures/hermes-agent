@@ -154,7 +154,7 @@ def raise_unless(verdict: Verdict) -> None:
     if not verdict.supported:
         raise PersistentReasoningUnsupported(
             f"Persistent reasoning refused: {verdict.reason}. Nothing was sent. "
-            "Switch back with `/reasoning medium` (or `/reasoning reset`).")
+            "Switch back with `/reasoning medium`.")
 
 
 def require_supported(agent: Any) -> None:

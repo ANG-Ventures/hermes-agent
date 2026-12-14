@@ -637,3 +637,56 @@ def test_gateway_inactivity_watchdog_spares_only_the_persistent_turn(fake_codex,
         assert interrupts, "the /stop interrupt reached the app-server"
     else:
         assert fired  # the watchdog saw a silent normal turn as idle (it fires before the 5 s /stop)
+
+
+# ---- Prism round 2 -------------------------------------------------------------------------------
+
+def test_restore_never_sends_persistent_without_preflight():
+    """Prism 15a5c0c13a90: a config effort of ``persistent`` on a thread left persistent resets, never re-arms."""
+    client = ProtoClient(thread_effort="persistent", account={"type": "apiKey"})
+    auto_finish(client)
+    session = session_for(client)
+    turn = session.run_turn("x", restore_effort="persistent")
+    assert turn.error is None
+    assert client.turn_starts()[-1]["effort"] == "medium"
+    assert "account/read" not in client.methods()
+
+
+def test_runtime_never_passes_a_persistent_config_effort_as_restore(monkeypatch):
+    import agent.codex_runtime as rt
+
+    seen: dict = {}
+
+    class Sess:
+        def run_turn(self, **kw):
+            seen.update(kw)
+            raise RuntimeError("stop here")
+
+    agent = _agent(reasoning_config={"enabled": True, "effort": "persistent"}, _codex_session=Sess())
+    monkeypatch.setattr(rt, "_ensure_codex_session", lambda *a: None)
+    monkeypatch.setattr(rt, "_start_codex_thread", lambda *a: None)
+    monkeypatch.setattr(rt, "_close_codex_session", lambda *a: None)
+    monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
+    rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[], effective_task_id="t")
+    assert seen == {"user_input": "x"}
+
+
+def test_persistent_turn_failure_never_activates_a_fallback():
+    """Prism 6fa643d770d7: a rate-limited subscription turn must not move to metered fallback inference."""
+    from agent.turn_recovery import activate_codex_app_server_fallback
+
+    tried: list = []
+    agent = _agent(_has_pending_fallback=lambda: True, _try_activate_fallback=lambda **kw: tried.append(kw) or True,
+                   _buffer_diagnostic_status=lambda *a: None)
+    assert activate_codex_app_server_fallback(agent, {"error": "rate limit exceeded"}) is False
+    assert tried == []
+    agent.reasoning_config = {"enabled": True, "effort": "medium"}
+    activate_codex_app_server_fallback(agent, {"error": "rate limit exceeded"})
+    assert tried  # an ordinary turn keeps today's fallback
+
+
+def test_refusal_names_only_a_way_back_the_cli_accepts():
+    """Prism 2d37865cc2b7: the CLI has no `/reasoning reset`, so refusals point at `/reasoning medium` only."""
+    with pytest.raises(pr.PersistentReasoningUnsupported) as exc:
+        pr.raise_unless(pr.Verdict(False, "x"))
+    assert "/reasoning medium" in str(exc.value) and "reset" not in str(exc.value)

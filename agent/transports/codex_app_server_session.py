@@ -529,7 +529,7 @@ class CodexAppServerSession:
             if refusal is not None:
                 result.refused = True
                 result.error = (f"Persistent reasoning refused: {refusal}. Nothing was sent. "
-                                "Switch back with `/reasoning medium` (or `/reasoning reset`).")
+                                "Switch back with `/reasoning medium`.")
                 return None
             if self._base_effort in (None, pr.PERSISTENT) and facts.get("default_effort"):
                 self._base_effort = facts["default_effort"] if facts["default_effort"] != pr.PERSISTENT else None
@@ -538,6 +538,8 @@ class CodexAppServerSession:
             raise ValueError(f"unsupported per-turn effort {effort!r}")
         if self._thread_effort != pr.PERSISTENT:
             return {}  # never persistent on this thread: today's request shape, unchanged
+        if restore_effort == pr.PERSISTENT:
+            restore_effort = None  # only the preflighted path above may send persistent
         back = restore_effort or (self._base_effort if self._base_effort != pr.PERSISTENT else None) or "medium"
         overrides: dict = {"effort": back}
         if self._base_model and self._thread_model != self._base_model:

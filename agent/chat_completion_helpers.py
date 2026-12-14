@@ -2194,7 +2194,7 @@ def _reasoning_config_for_wire(agent):
         if is_persistent_config(cfg):  # never drop an explicit persistent session to the route default
             raise PersistentReasoningUnsupported(
                 "Persistent reasoning refused: the route rejected the persistent request. Nothing was sent. "
-                "Switch back with `/reasoning medium` (or `/reasoning reset`).")
+                "Switch back with `/reasoning medium`.")
         # The route rejected the configured reasoning LEVEL itself (#100536: ``reasoning.effort:
         # max`` on an enabled config). Omit the reasoning fields for the rest of the session —
         # the route default — as the auxiliary ladder does; resending would 400 identically.

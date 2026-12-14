@@ -225,3 +225,41 @@ def test_cli_runtime_resolution_moves_only_a_persistent_session_to_the_app_serve
     stub.reasoning_config = {"enabled": True, "effort": "medium"}
     assert stub._ensure_runtime_credentials()
     assert stub.api_mode == "codex_responses"
+
+
+# --- carry-over: /new and /branch never carry the opt-in (Prism 6dcbdcab818a) ------------------------------
+
+def test_manual_reset_drops_persistent_but_keeps_ordinary_effort(tmp_path, monkeypatch):
+    import hermes_state
+    from gateway.config import GatewayConfig, Platform
+    from gateway.session import SessionSource, SessionStore
+
+    monkeypatch.setattr(hermes_state, "SessionDB", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no db")))
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    for rc, expected in ((persistent_config(), None), ({"enabled": True, "effort": "high"},
+                                                       {"enabled": True, "effort": "high"})):
+        src = SessionSource(platform=Platform.TELEGRAM, user_id="u1", chat_id=f"c-{bool(expected)}", chat_type="dm")
+        entry = store.get_or_create_session(src)
+        with store._lock:
+            entry.reasoning_override = dict(rc)
+            store._save()
+        new = store.reset_session(entry.session_key, preserve_route_preferences=True)
+        assert new.reasoning_override == expected
+
+
+@pytest.mark.parametrize("rc, expected", [
+    (persistent_config(), None),
+    ({"enabled": True, "effort": "high"}, {"enabled": True, "effort": "high"}),
+])
+def test_branch_drops_persistent_but_keeps_ordinary_effort(rc, expected):
+    from gateway.slash_commands_session import GatewaySessionCommandsMixin
+
+    states = {"parent": SimpleNamespace(conversation=SimpleNamespace(reasoning_override=dict(rc))),
+              "child": SimpleNamespace(conversation=SimpleNamespace(reasoning_override=None))}
+    child = SimpleNamespace(reasoning_override=None, model_override_identity=None)
+    parent = SimpleNamespace(reasoning_override=dict(rc), model_override_identity=None)
+    runner = SimpleNamespace(session_store=SimpleNamespace(entry_for=lambda key: child),
+                             _session_state=lambda key: states[key])
+    GatewaySessionCommandsMixin._branch_inherit_route_overrides(runner, parent, "parent", "child")
+    assert child.reasoning_override == expected
+    assert states["child"].conversation.reasoning_override == expected

@@ -1165,7 +1165,10 @@ class GatewaySessionCommandsMixin:
         child = store.entry_for(child_key) if store is not None else None
         if parent is None or child is None:
             return inherited
+        from agent.persistent_reasoning import strip_for_child
+
         ro = self._session_state(parent_key).conversation.reasoning_override or parent.reasoning_override
+        ro = strip_for_child(ro)  # persistent is an explicit per-session opt-in (t_470c9456): never branched
         if isinstance(ro, dict) and ro:
             child.reasoning_override = dict(ro)
             self._session_state(child_key).conversation.reasoning_override = dict(ro)
