@@ -1109,6 +1109,50 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source_url="https://models.dev/api.json",
         pricing_version="anthropic-pricing-2026-11",
     ),
+    # ── Anthropic Claude Mythos 5 / 5.1 / 5.2 ────────────────────────────
+    # Limited-access models; each is listed at its Fable sibling's rates on
+    # Anthropic's pricing table ("Additional models", read 2026-12-14):
+    # 5.2 $8/$40, read $0.20, 5m write $10; 5.1 $10/$50, read $0.25, 5m write
+    # $12.50; 5 $10/$50, read $1, 5m write $12.50. Until these rows existed a
+    # Mythos turn had no rate on ANY lane (the sentinel paged for
+    # claude-mythos-5-2 on claude-alx-26, 2026-12-14). Subscription relays
+    # price NOTIONAL as for Fable.
+    (
+        "anthropic",
+        "claude-mythos-5-2",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("8.00"),
+        output_cost_per_million=Decimal("40.00"),
+        cache_read_cost_per_million=Decimal("0.20"),
+        cache_write_cost_per_million=Decimal("10.00"),
+        source="official_docs_snapshot",
+        source_url="https://platform.claude.com/docs/en/about-claude/pricing",
+        pricing_version="anthropic-pricing-2026-12",
+    ),
+    (
+        "anthropic",
+        "claude-mythos-5-1",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("10.00"),
+        output_cost_per_million=Decimal("50.00"),
+        cache_read_cost_per_million=Decimal("0.25"),
+        cache_write_cost_per_million=Decimal("12.50"),
+        source="official_docs_snapshot",
+        source_url="https://platform.claude.com/docs/en/about-claude/pricing",
+        pricing_version="anthropic-pricing-2026-12",
+    ),
+    (
+        "anthropic",
+        "claude-mythos-5",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("10.00"),
+        output_cost_per_million=Decimal("50.00"),
+        cache_read_cost_per_million=Decimal("1.00"),
+        cache_write_cost_per_million=Decimal("12.50"),
+        source="official_docs_snapshot",
+        source_url="https://platform.claude.com/docs/en/about-claude/pricing",
+        pricing_version="anthropic-pricing-2026-12",
+    ),
     # ── Anthropic Claude Sonnet 5 ────────────────────────────────────────
     # Launched 2026-06-30. Introductory pricing ($2/$10 per MTok) runs
     # through 2026-08-31, after which it reverts to $3/$15 (matching
