@@ -3807,6 +3807,10 @@ class TelegramAdapter(BasePlatformAdapter):
         flush = getattr(self, "_update_receipt_flush", None)
         if flush is not None and not flush.done():
             await self._await_disconnect_step(asyncio.shield(flush), _DISCONNECT_STEP_TIMEOUT, "update-receipt flush")
+        restart_gap = getattr(self, "_restart_gap", None)
+        if restart_gap is not None:
+            await self._await_disconnect_step(
+                asyncio.to_thread(restart_gap.flush), _DISCONNECT_STEP_TIMEOUT, "restart-gap flush")
         logger.info("[%s] Disconnected from Telegram", self.name)
 
     def _should_thread_reply(self, reply_to: Optional[str], chunk_index: int) -> bool:

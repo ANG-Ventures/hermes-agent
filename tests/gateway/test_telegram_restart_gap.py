@@ -63,15 +63,14 @@ def _process(home, items):
 async def _feed(adapter, ids):
     for uid in ids:
         await adapter._observe_intake_update(_Update(uid))
-    gap = adapter._restart_gap
-    for task in (gap._flush, gap._inbox_task):
-        if task is not None:
-            await task
+    if adapter._restart_gap._inbox_task is not None:
+        await adapter._restart_gap._inbox_task
 
 
 def _run(home, ids, items):
     adapter = _process(home, items)
     asyncio.run(_feed(adapter, ids))
+    adapter._restart_gap.flush()  # what disconnect does (off-loop) before the next process starts
     return adapter
 
 
@@ -168,3 +167,34 @@ def test_inbox_library_only_from_home_or_profiles_root(tmp_path):
     stray = tmp_path / "elsewhere" / "home"
     stray.mkdir(parents=True)
     assert file_inbox_item("x", stray) is None  # never a library from another ancestor
+
+
+def test_reset_while_running_after_a_week_reseeds_the_baseline(tmp_path, monkeypatch):
+    """A lower id after a week of silence in the SAME process is persisted, so the next restart compares."""
+    import plugins.platforms.telegram.restart_gap as rg
+    clock = [1_000_000.0]
+    monkeypatch.setattr(rg.time, "time", lambda: clock[0])
+    items = []
+    gap = RestartGapCheck(tmp_path, file_item=lambda text: items.append(text) or "i")
+    gap.observe(BOT, 900000000)
+    clock[0] += 8 * 86400
+    gap.observe(BOT, 100000000)
+    gap.observe(BOT, 100000001)
+    gap.observe(BOT, 100000002)
+    gap.flush()
+    assert json.loads(state_path(tmp_path, BOT).read_text())["update_id"] == 100000002
+    nxt = RestartGapCheck(tmp_path, file_item=lambda text: items.append(text) or "i")
+    assert nxt.observe(BOT, 100000006) is True  # 100000003..5 dropped across the restart
+    assert len(items) == 1 and "missed 3 update(s)" in items[0]
+
+
+def test_state_writes_are_throttled(tmp_path):
+    """A burst of updates is one or two file writes, not one per update."""
+    gap = RestartGapCheck(tmp_path, file_item=lambda text: "i")
+    for uid in range(1000, 1200):
+        gap.observe(BOT, uid)
+    writer = gap._writers[str(BOT)]
+    writer.wait_idle(timeout=0.5)  # the leading write; the trailing one waits out the interval
+    assert writer.writes <= 2
+    gap.flush()
+    assert json.loads(state_path(tmp_path, BOT).read_text())["update_id"] == 1199

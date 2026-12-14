@@ -2,7 +2,8 @@
 
 The in-process intake sentinel (``TelegramAdapter._observe_intake_update``) resets on every polling
 session, so it cannot see ids lost across a gateway restart. Here the last update_id observed per bot
-is persisted to ``<hermes home>/telegram_last_update_<bot id>.json`` (atomic write), and the FIRST
+is persisted to ``<hermes home>/telegram_last_update_<bot id>.json`` (atomic write off the event loop, at
+most every few seconds), and the FIRST
 update a process sees for that bot is compared against it. If it is more than last + 1, the gap is
 written as one WARNING line to the agent log and filed as one agent-inbox item. No Discord post, no
 #alerts page. A missing or unreadable state file, or one older than a week (Telegram may restart the id sequence
@@ -23,13 +24,15 @@ import time
 from pathlib import Path
 from typing import Dict, Optional, Set
 
-from utils import atomic_json_write
+from gateway.platforms.helpers import CoalescingJsonWriter
 
 logger = logging.getLogger(__name__)
 
 INBOX_PRODUCER = "gateway-telegram-restart-gap"
 # Bot API getUpdates: with no updates for at least a week, the next update_id is chosen randomly.
 SEQUENCE_RESET_SECONDS = 7 * 24 * 60 * 60
+# The state file is rewritten at most this often; disconnect flushes the rest.
+PERSIST_INTERVAL_S = 5.0
 
 
 def state_path(home: Path, bot_id) -> Path:
@@ -99,8 +102,8 @@ class RestartGapCheck:
         self._file_item = file_item or (lambda text: file_inbox_item(text, self.home))
         self._checked: Set[str] = set()
         self._last: Dict[str, int] = {}
-        self._dirty: Set[str] = set()
-        self._flush: Optional[asyncio.Task] = None
+        self._seen_at: Dict[str, float] = {}
+        self._writers: Dict[str, CoalescingJsonWriter] = {}
         self._inbox_task: Optional[asyncio.Task] = None
         self.records = 0
 
@@ -120,12 +123,15 @@ class RestartGapCheck:
             base = load_baseline(state_path(self.home, bot))
             if base is not None and update_id > base["update_id"] + 1:
                 recorded = self._record(bot, base, update_id)
-        # Seeded by this process's own first id, not the file: after Telegram restarts its id
-        # sequence (a week of silence) the stale high baseline is overwritten, not kept forever.
+        # Seeded by this process's own first id, not the file. A week with no updates may restart
+        # Telegram's id sequence lower, so after that the next id re-seeds even while running.
+        now = time.time()
         last = self._last.get(bot)
-        if last is None or update_id > last:
+        silent = now - self._seen_at.get(bot, now) > SEQUENCE_RESET_SECONDS
+        self._seen_at[bot] = now
+        if last is None or update_id > last or silent:
             self._last[bot] = update_id
-            self._schedule_persist(bot)
+            self._writer(bot).schedule()
         return recorded
 
     def _record(self, bot: str, base: dict, first: int) -> bool:
@@ -154,32 +160,27 @@ class RestartGapCheck:
         except Exception:
             logger.warning("[Telegram] restart gap: agent inbox item not filed", exc_info=True)
 
-    def _schedule_persist(self, bot: str) -> None:
-        self._dirty.add(bot)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._write_dirty()
-            return
-        if self._flush is None or self._flush.done():
-            # One writer coalesces bursts; the fsync stays off the event loop.
-            self._flush = loop.create_task(self._flush_dirty(), name="telegram-last-update")
+    def _writer(self, bot: str) -> CoalescingJsonWriter:
+        writer = self._writers.get(bot)
+        if writer is None:
+            # A daemon thread writes at most once per PERSIST_INTERVAL_S; the fsync never runs on the loop.
+            writer = CoalescingJsonWriter(
+                state_path(self.home, bot),
+                lambda: self._snapshot(bot),
+                min_interval_s=PERSIST_INTERVAL_S, name=f"telegram-last-update-{bot}", indent=None)
+            self._writers[bot] = writer
+        return writer
 
-    async def _flush_dirty(self) -> None:
-        while self._dirty:
-            bot = self._dirty.pop()
-            await asyncio.to_thread(self._write, bot, self._last[bot])
+    def _snapshot(self, bot: str) -> dict:
+        # Runs on the writer thread, right before the atomic write.
+        self.home.mkdir(parents=True, exist_ok=True)
+        return {"update_id": self._last[bot], "at": time.time()}
 
-    def _write_dirty(self) -> None:
-        while self._dirty:
-            bot = self._dirty.pop()
-            self._write(bot, self._last[bot])
-
-    def _write(self, bot: str, update_id: int) -> None:
-        path = state_path(self.home, bot)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_json_write(path, {"update_id": update_id, "at": time.time()}, indent=None)
-        except Exception:
-            logger.warning("[Telegram] restart gap: failed to persist %s", path, exc_info=True)
-
+    def flush(self) -> None:
+        """Write every pending id now. Blocking: coroutines call it through ``asyncio.to_thread``."""
+        for bot, writer in list(self._writers.items()):
+            try:
+                writer.flush()
+            except Exception:
+                logger.warning("[Telegram] restart gap: failed to persist %s",
+                               state_path(self.home, bot), exc_info=True)
