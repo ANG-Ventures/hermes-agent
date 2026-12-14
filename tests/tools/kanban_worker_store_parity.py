@@ -21,7 +21,9 @@ changes nothing a caller can see:
   of tools-module lines those calls came from (coverage of the routed call sites).
 
 Run as ``python -m tests.tools.kanban_worker_store_parity --out F [--scenario S]`` with
-``KANBAN_ORACLE_MODULE_OVERRIDES`` to load a baseline or mutant ``tools.kanban_tools``.
+``KANBAN_ORACLE_MODULE_OVERRIDES`` to load a baseline or mutant ``tools.kanban_tools``, or as
+``python -m tests.tools.kanban_worker_store_parity --serve JOBS RESULTS N`` to fork many such
+arms from one preloaded interpreter (``serve``).
 """
 
 from __future__ import annotations
@@ -149,6 +151,29 @@ def run_arm(home: Path, scenario_path: Path) -> dict:
     log = CallLog()
 
     class _Runner(oracle.Runner):
+        _parser = None
+
+        def _cli(self, argv: list[str]) -> dict:
+            # ``oracle.Runner._cli`` with the parser built once per arm instead of once per CLI
+            # step (building it was ~0.6 CPU-s of an arm); parsing and dispatch are unchanged.
+            import argparse
+            import contextlib
+            import io
+
+            from hermes_cli import kanban as kc
+
+            if self._parser is None:
+                wrap = argparse.ArgumentParser(prog="hermes", add_help=False)
+                self._parser = kc.build_parser(wrap.add_subparsers(dest="_top"))
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    args = self._parser.parse_args(argv)
+                    rc = kc.kanban_command(args)
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 2
+            return {"exit": rc, "stdout": out.getvalue(), "stderr": err.getvalue()}
+
         def run_step(self, step: dict) -> dict:
             log.take()
             if step["surface"] == "session":
@@ -174,6 +199,111 @@ def run_arm(home: Path, scenario_path: Path) -> dict:
     return trace
 
 
+# ---------------------------------------------------------------------------
+# zygote: many arms from one interpreter start-up
+# ---------------------------------------------------------------------------
+
+# Modules every arm imports, loaded once in the zygote before it forks the arms. Start-up
+# (bytecode, imports, the git version probe) was ~90% of an arm's CPU, paid once per arm.
+# Never the override target (``TOOLS_MODULE``): each arm loads its own copy after the fork.
+PRELOAD = (
+    "httpx",
+    "requests",
+    "tests.hermes_cli.kanban_public_oracle",
+    "hermes_cli.kanban",
+    "hermes_cli.kanban_db",
+    "hermes_cli.gateway",
+    "hermes_cli.config",
+    "hermes_cli.plugins",
+    "hermes_cli.version_info",
+    "hermes_state",
+    "gateway.status",
+    "gateway.platforms._shared",
+    "tools.registry",
+    "tools.terminal_tool",
+    "tools.async_delegation",
+    "hermes_cli.observability.relay_shared_metrics",
+    "hermes_cli.kanban_headroom",
+    "hermes_cli.kanban_reclaim",
+    "hermes_cli.model_switch",
+    "hermes_cli.kanban_studio_pin",
+)
+
+
+def _preload() -> None:
+    import importlib
+    import threading
+
+    # the process-wide boot identity every arm resolves the same way (git reads of the checkout),
+    # resolved while the imports run: it waits on git child processes, not on this interpreter
+    from hermes_cli.version_info import get_version_info
+    probe = threading.Thread(target=get_version_info, name="parity-version-probe")
+    probe.start()
+    for name in PRELOAD:
+        importlib.import_module(name)
+    probe.join()
+    if TOOLS_MODULE in sys.modules:
+        raise RuntimeError(f"preload imported {TOOLS_MODULE}; the arms could not load their own copy")
+    if threading.active_count() != 1:
+        raise RuntimeError(f"preload started threads, unsafe to fork: {threading.enumerate()}")
+
+
+def _run_forked(job: dict) -> int:
+    """Child side of ``serve``: become the arm process ``job`` describes, run it, return rc."""
+    import random
+    import traceback
+
+    fd = os.open(job["log"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.close(fd)
+    os.environ.clear()
+    os.environ.update(job["env"])
+    random.seed()
+    argv = ["--out", job["out"]] + (["--scenario", job["scenario"]] if job.get("scenario") else [])
+    try:
+        return main(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    except BaseException:
+        traceback.print_exc()
+        return 1
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+
+def serve(jobs_path: Path, results_path: Path, max_workers: int) -> int:
+    """Run every arm in ``jobs_path`` (``[{name, env, out, scenario, log}]``) as a forked child
+    of one preloaded interpreter, at most ``max_workers`` at a time; write ``{name: rc}``.
+
+    Each arm is still its own process with its own environment, board home and copy of the
+    tools module, running the real entry points; only the interpreter start-up is shared."""
+    import gc
+
+    jobs = json.loads(jobs_path.read_text(encoding="utf-8"))
+    _preload()
+    gc.freeze()  # the children's collector leaves the shared preloaded heap alone (fewer COW copies)
+    pending, running, rcs = list(jobs), {}, {}
+    while pending or running:
+        while pending and len(running) < max_workers:
+            job = pending.pop(0)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            pid = os.fork()
+            if pid == 0:
+                rc = 70
+                try:
+                    rc = _run_forked(job)
+                finally:
+                    os._exit(rc)
+            running[pid] = job["name"]
+        pid, status = os.wait()
+        rcs[running.pop(pid)] = os.waitstatus_to_exitcode(status)
+    results_path.write_text(json.dumps(rcs, sort_keys=True), encoding="utf-8")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--out", required=True)
@@ -194,4 +324,6 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--serve"]:
+        sys.exit(serve(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4])))
     sys.exit(main())
