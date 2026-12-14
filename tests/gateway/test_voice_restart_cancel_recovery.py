@@ -58,14 +58,16 @@ def _voice(message_id=_MID):
 
 
 def _slow_stt(started):
+    loop = asyncio.get_running_loop()
+
     def stt(path, *a, **k):
-        started.set()
+        loop.call_soon_threadsafe(started.set)
         time.sleep(0.3)
         return {"success": True, "transcript": "the words"}
     return stt
 
 
-async def _turn_cancelled_mid_stt(runner, *, person_stop: bool, message_id=_MID):
+async def _turn_cancelled_mid_stt(runner, *, invalidation_reason=None, message_id=_MID):
     """Start a turn (as run_turn does: claim its generation), cancel it once STT is in flight."""
     runner._begin_turn_run_generation(runner.key)
     started = asyncio.Event()
@@ -74,8 +76,8 @@ async def _turn_cancelled_mid_stt(runner, *, person_stop: bool, message_id=_MID)
             event=_voice(message_id), source=_source(), history=[], session_key=runner.key, session_id=runner.sid,
         ))
         await asyncio.wait_for(started.wait(), 5)
-        if person_stop:  # /stop bumps the generation (_interrupt_running_turn) BEFORE it cancels the task
-            runner._invalidate_session_run_generation(runner.key, reason="stop_command")
+        if invalidation_reason:  # /stop and /new (/reset) invalidate before cancelling
+            runner._invalidate_session_run_generation(runner.key, reason=invalidation_reason)
         task.cancel()   # a restart drain (cancel_background_tasks) cancels with no invalidation
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -108,8 +110,6 @@ async def _replay_turn(runner, *, outcome="ok"):
         text = await runner._prepare_inbound_message_text(
             event=event, source=_source(), history=history, session_key=runner.key, session_id=runner.sid,
         )
-    if outcome == "raise":  # the turn dies before anything is persisted
-        return model_history
     if outcome == "failed":  # transient provider failure before the agent's turn-start flush
         result = {"failed": True, "final_response": "provider down", "messages": [], "agent_persisted": False}
     else:
@@ -144,7 +144,7 @@ def _flags(runner):
 @pytest.mark.asyncio
 async def test_restart_cancel_mid_stt_leaves_note_recoverable(tmp_path):
     runner = _runner(tmp_path)
-    await _turn_cancelled_mid_stt(runner, person_stop=False)
+    await _turn_cancelled_mid_stt(runner)
 
     rows = runner.session_store.load_transcript_rows(runner.sid)
     assert len(rows) == 1 and '"the words"' in rows[0]["content"]          # still upgraded in place
@@ -153,9 +153,10 @@ async def test_restart_cancel_mid_stt_leaves_note_recoverable(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_person_stop_mid_stt_is_final_and_never_replayed(tmp_path):
+@pytest.mark.parametrize("reason", ["stop_command", "new_command"])
+async def test_person_invalidation_mid_stt_is_final_and_never_replayed(tmp_path, reason):
     runner = _runner(tmp_path)
-    await _turn_cancelled_mid_stt(runner, person_stop=True)
+    await _turn_cancelled_mid_stt(runner, invalidation_reason=reason)
 
     assert _flags(runner) == [{POST_STOP_VOICE_NOTE_KEY: True}]
     boot = _runner(tmp_path)
@@ -165,7 +166,7 @@ async def test_person_stop_mid_stt_is_final_and_never_replayed(tmp_path):
 
 @pytest.mark.asyncio
 async def test_replay_persists_one_answerable_row_and_the_next_boot_skips(tmp_path):
-    await _turn_cancelled_mid_stt(_runner(tmp_path), person_stop=False)    # boot 1: drain mid-STT
+    await _turn_cancelled_mid_stt(_runner(tmp_path))    # boot 1: drain mid-STT
 
     boot2 = _runner(tmp_path)
     model_history = await _replay_turn(boot2)
@@ -183,11 +184,22 @@ async def test_replay_persists_one_answerable_row_and_the_next_boot_skips(tmp_pa
 
 @pytest.mark.asyncio
 async def test_replay_failing_before_persistence_stays_recoverable(tmp_path):
-    await _turn_cancelled_mid_stt(_runner(tmp_path), person_stop=False)
+    await _turn_cancelled_mid_stt(_runner(tmp_path))
 
-    assert await _replay_turn(_runner(tmp_path), outcome="raise") == []    # boot 2: dies, writes nothing
+    boot2 = _runner(tmp_path)
+    append = boot2.session_store.append_to_transcript
+
+    def fail_user_append(sid, row, **kwargs):
+        if row["role"] == "user":
+            raise OSError("synthetic transcript write failure")
+        return append(sid, row, **kwargs)
+
+    with patch.object(boot2.session_store, "append_to_transcript", side_effect=fail_user_append):
+        with pytest.raises(OSError, match="synthetic transcript write failure"):
+            await _replay_turn(boot2)
     boot3 = _runner(tmp_path)
-    assert _flags(boot3) == [{POST_STOP_VOICE_NOTE_KEY: True, UNANSWERED_VOICE_NOTE_KEY: True}]
+    assert _flags(boot3).count({POST_STOP_VOICE_NOTE_KEY: True, UNANSWERED_VOICE_NOTE_KEY: True}) == 1
+    assert _redelivery_sees(boot3) is False
     assert await _replay_turn(boot3) == []                                  # boot 3 replays it again
     assert await _replay_turn(_runner(tmp_path)) is None                    # boot 4 skips it
     assert _notes_in(_model_view(boot3)) == 1
@@ -196,7 +208,7 @@ async def test_replay_failing_before_persistence_stays_recoverable(tmp_path):
 @pytest.mark.asyncio
 async def test_replay_failed_early_writes_its_own_row_once(tmp_path):
     """The #47237 dedupe guard must not take the unanswered row for this turn's own row."""
-    await _turn_cancelled_mid_stt(_runner(tmp_path), person_stop=False)
+    await _turn_cancelled_mid_stt(_runner(tmp_path))
 
     boot2 = _runner(tmp_path)
     assert await _replay_turn(boot2, outcome="failed") == []
@@ -206,10 +218,10 @@ async def test_replay_failed_early_writes_its_own_row_once(tmp_path):
 
 @pytest.mark.asyncio
 async def test_two_successive_restarts_then_one_delivery(tmp_path):
-    await _turn_cancelled_mid_stt(_runner(tmp_path), person_stop=False)    # restart 1 mid-STT
+    await _turn_cancelled_mid_stt(_runner(tmp_path))    # restart 1 mid-STT
     boot2 = _runner(tmp_path)
     assert _redelivery_sees(boot2) is False
-    await _turn_cancelled_mid_stt(boot2, person_stop=False)                 # restart 2 cuts the replay too
+    await _turn_cancelled_mid_stt(boot2)                 # restart 2 cuts the replay too
 
     boot3 = _runner(tmp_path)
     assert await _replay_turn(boot3) == []                                  # boot 3 delivers it
@@ -222,7 +234,7 @@ async def test_intervening_turn_and_boot_resume_do_not_consume_the_note(tmp_path
     """Before the replay runs, another turn's history and the boot-resume tail leave the row out:
     only the replay's own row carries it, so it is answered once."""
     runner = _runner(tmp_path)
-    await _turn_cancelled_mid_stt(runner, person_stop=False)
+    await _turn_cancelled_mid_stt(runner)
     assert _notes_in(_model_view(runner)) == 0
     rows = runner.session_store.load_transcript_rows(runner.sid)
     done = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello", "finish_reason": "stop"}]
@@ -254,6 +266,6 @@ async def test_unknown_session_state_keeps_the_row_final(tmp_path):
 async def test_unkeyed_note_cut_by_a_drain_stays_visible_history(tmp_path):
     """No platform message id: redelivery could never replay it, so it is not hidden."""
     runner = _runner(tmp_path)
-    await _turn_cancelled_mid_stt(runner, person_stop=False, message_id=None)
+    await _turn_cancelled_mid_stt(runner, message_id=None)
     assert _flags(runner) == [{POST_STOP_VOICE_NOTE_KEY: True}]
     assert _notes_in(_model_view(runner)) == 1
