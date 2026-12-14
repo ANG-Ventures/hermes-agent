@@ -384,3 +384,22 @@ def test_cpa_validation_of_other_spellings_is_mains(home, monkeypatch, model, li
     got = _cpa_validate(monkeypatch, model, listing)
     monkeypatch.setattr(mv, "_codex_backend_row_variant_base", lambda _req: None)
     assert got == _cpa_validate(monkeypatch, model, listing)
+
+
+def test_cpa_row_alias_is_rejected_when_only_the_alias_is_listed(home, monkeypatch):
+    """Prism e45eba0f19f1: dispatch sends the base id, so a listing of only the suffixed id must not pass."""
+    _meta(home, {NEW: ROW})
+    assert _cpa_validate(monkeypatch, f"{NEW}-900k", [f"{NEW}-900k"])["accepted"] is False
+
+
+@pytest.mark.parametrize("provider, model, wire", [
+    ("cpa", f"{NEW}-900k", NEW),                      # Prism 292f2b6c5ad3: auxiliary (compression) payload
+    ("cpa", "gpt-6.2-sol-900k", "gpt-6.2-sol-900k"),  # built-in: main's payload
+    ("cpa", "astra-900k", "astra-900k"),
+    ("openrouter", f"{NEW}-900k", f"{NEW}-900k"),     # not a Codex-subscription proxy
+])
+def test_auxiliary_chat_payload_model(home, provider, model, wire):
+    from agent.auxiliary_client import _build_call_kwargs
+
+    _meta(home, {NEW: ROW})
+    assert _build_call_kwargs(provider, model, [{"role": "user", "content": "x"}])["model"] == wire

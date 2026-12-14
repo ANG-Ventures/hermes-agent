@@ -700,8 +700,9 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
     catalog, authoritative = _profile_catalog(req.normalized, req.base_url)
     row_base = _codex_backend_row_variant_base(req)
     if catalog:
-        match = _match_in_catalog(req.lookup, catalog, suggest_query=req.requested)
-        if match.exact or (row_base and _match_in_catalog(row_base, catalog).exact):
+        # A registry-row alias is sent as its base id, so only the base may satisfy the catalog.
+        match = _match_in_catalog(row_base or req.lookup, catalog, suggest_query=req.requested)
+        if match.exact:
             return _accept()
         if authoritative:
             # The catalog endpoint the profile declares decides: a miss there is a reject, never
@@ -716,8 +717,8 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
         # Gemini's OpenAI-compat listing prefixes ids with "models/"; curated list and user input
         # use the bare id, so strip before comparing.
         api_models = [m[len("models/"):] if isinstance(m, str) and m.startswith("models/") else m for m in api_models]
-    match = _match_in_catalog(req.lookup, api_models)
-    if match.exact or (row_base and _match_in_catalog(row_base, api_models).exact):
+    match = _match_in_catalog(row_base or req.lookup, api_models)
+    if match.exact:
         return _accept()
     # OpenRouter routing variants (":nitro", ":floor", ...) are request-time modifiers, not
     # catalog entries — validate the BASE but keep the suffixed id.
@@ -737,7 +738,7 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
 
         listing_authoritative = is_official_openai_host(req.base_url)
     if not listing_authoritative and _m._model_in_provider_catalog(
-        (variant_base or req.lookup).lower(), _m._provider_keys(req.normalized)
+        (variant_base or row_base or req.lookup).lower(), _m._provider_keys(req.normalized)
     ):
         return _accept_with_note(f"Note: `{req.requested}` was not found in the live /v1/models listing "
                                  "but exists in the curated catalog — accepted.")

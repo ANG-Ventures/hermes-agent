@@ -7487,6 +7487,21 @@ def _merge_aux_extra_body(
     return merged_extra
 
 
+def _codex_backend_chat_wire_model(provider: str, model: str) -> str:
+    """The cpa chat wire model (``row_codex_backend_wire_model``): a registry-row ``-900k`` alias goes out as its
+    base id, the same as the main turn's chat_completions transport. Other providers and spellings unchanged."""
+    try:
+        from providers import get_provider_profile
+
+        if not model or not getattr(get_provider_profile(provider), "codex_subscription_backend", False):
+            return model
+        from agent.model_metadata import row_codex_backend_wire_model
+
+        return row_codex_backend_wire_model(model)
+    except Exception:
+        return model
+
+
 def _build_call_kwargs(
     provider: str, model: str, messages: list, temperature: Optional[float] = None,
     max_tokens: Optional[int] = None, tools: Optional[list] = None, timeout: float = 30.0,
@@ -7498,7 +7513,8 @@ def _build_call_kwargs(
     ``no_progress_timeout`` is a Codex-Responses-only extra (consumed by
     ``_CodexCompletionsAdapter.create``'s ``**kwargs`` catch-all); callers must only pass it
     when the resolved client is a ``CodexAuxiliaryClient`` — real SDK clients don't accept it."""
-    kwargs: Dict[str, Any] = {"model": model, "messages": messages, "timeout": timeout}
+    kwargs: Dict[str, Any] = {"model": _codex_backend_chat_wire_model(provider, model), "messages": messages,
+                              "timeout": timeout}
     if no_progress_timeout is not None:
         kwargs["no_progress_timeout"] = no_progress_timeout
     effective_base = base_url or (_current_custom_base_url() if provider == "custom" else "")
