@@ -2208,7 +2208,8 @@ def _build_child_agent(
         _fork.apply_fork_overlay(child, parent_agent)
         _parent_fp = _fork.request_fingerprint(parent_agent)
         _diff = [k for k, v in _fork.request_fingerprint(child).items() if v != _parent_fp[k]]
-        if _diff:
+        _no_key = _fork.bridge_fork_key_missing(child, parent_agent)   # t_39f96e9c
+        if _diff or _no_key:
             with _quiet("fork refused: child close failed", exc_info=True):
                 _teardown(child, "fork refused before first run")
             if child_session_db is not None and not getattr(child, "_owns_session_db", False):
@@ -2216,7 +2217,8 @@ def _build_child_agent(
                     from hermes_state_registry import release_or_close
                     release_or_close(child_session_db)
             # A changed effort is the caller's override; anything else moved the request (t_cbd87e59 r3).
-            _fork.refuse_fork("explicit_child_route" if reasoning_override is not None and "reasoning_config" in _diff
+            _fork.refuse_fork("bridge_fork_key" if _no_key and not _diff else "explicit_child_route"
+                              if reasoning_override is not None and "reasoning_config" in _diff
                               else "same_request_params:" + ",".join(_diff), parent_agent,
                               delegation_id=delegation_id, task_index=task_index)
         _arm_first_request_pin(child, parent_agent, "fork")

@@ -17,6 +17,7 @@ import contextvars
 import copy
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -54,8 +55,8 @@ _REPLACEMENT = ("drop the override to fork, or report this line; "
 REFUSAL_REASONS = {
     "fork_depth": "a fork cannot fork again",
     "same_lane": "forks are not available on this lane yet",
-    "bridge_fork_key": ("forks on this lane wait for per-child bridge fork keys (claude-bpx, card t_15ae78a5): "
-                        "the bridge has one fork key per parent, shared with the background review"),
+    "bridge_fork_key": ("no per-child bridge fork key can be formed for this fork (claude-bpx reads "
+                        "hermes-sess:<parent>-fork-<child id>, child id [A-Za-z0-9_.]{1,64}, 96 chars in all)"),
     "same_model": "a fork cannot change model",
     "cut_route_unservable": ("the parent's last finished turn was cached on another model or lane than the one "
                              "it runs on now (a fallback in the turn), so the fork cannot read that cache"),
@@ -119,9 +120,9 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
     if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_pin_armed", False)
             or not getattr(agent, "_fork_pin_sent", False)):   # sent = this attempt carried the first-call pin
         return
-    from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS, fork_seat_lane
+    from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS, _POOL_LANE_PROVIDERS, fork_seat_lane
     elr = fork_seat_lane(getattr(agent, "provider", None)) == "elr"
-    if (getattr(agent, "provider", None) not in _POOL_AFFINITY_PROVIDERS and not elr) \
+    if (getattr(agent, "provider", None) not in _POOL_AFFINITY_PROVIDERS | _POOL_LANE_PROVIDERS and not elr) \
             or getattr(error, "status_code", None) != 503:
         return
     from agent.error_classifier import pin_refusal_reason
@@ -255,9 +256,9 @@ def fork_eligible(
     # (apply_fork_overlay), not by a relay seat pin: same provider + same origin is the whole lane test.
     openai_seat = provider in OPENAI_SEAT_PROVIDERS
     # t_ffb9bf3e: claude-apx-N and claude-elr fork by their lane's own seat rule (fork_seat_lane).
-    if not (openai_seat or fork_seat_lane(provider) or (_on_affinity_relay(parent) and _on_affinity_relay(rt_view))):
-        if _on_lane_relay(parent):   # dlr / bpr tui bridge: a per-child fork key needs claude-bpx (t_ffb9bf3e)
-            return False, "bridge_fork_key"
+    # t_39f96e9c: the dlr relay and the bpr tui face fork through the bridge's per-child key (claude-bpx#609).
+    if not (openai_seat or fork_seat_lane(provider) or (_on_affinity_relay(parent) and _on_affinity_relay(rt_view))
+            or (_on_lane_relay(parent) and _on_lane_relay(rt_view))):
         return False, "same_lane"
     # An assertion, not a choice: build_fork_runtime forced the parent's model.
     if rt.get("model") != getattr(parent, "model", None):
@@ -400,6 +401,27 @@ def fork_constructor_overrides(parent: Any) -> Dict[str, Any]:
     }
 
 
+_BRIDGE_CHILD_ID_RE = re.compile(r"[A-Za-z0-9_.]{1,64}")
+_BRIDGE_KEY_BUDGET = 96 - len("hermes-sess:")   # the bridge plugins' `user` cap; past it the sid is hashed (no parent)
+
+
+def bridge_fork_suffix(parent: Any, child: Any) -> Optional[str]:
+    """``fork-<child sid>`` when the bridge can read ``hermes-sess:<parent sid>-fork-<child sid>`` as a child of
+    the parent's key (claude-bpx forkKey.js, OpenAI ``user`` only), else None: ``bridge_fork_key``."""
+    psid, csid = getattr(parent, "session_id", None), getattr(child, "session_id", None)
+    if (not isinstance(psid, str) or not psid or psid != psid.strip() or not isinstance(csid, str)
+            or not _BRIDGE_CHILD_ID_RE.fullmatch(csid) or getattr(child, "api_mode", None) != "chat_completions"):
+        return None
+    return f"fork-{csid}" if len(psid) + len("-fork-") + len(csid) <= _BRIDGE_KEY_BUDGET else None
+
+
+def bridge_fork_key_missing(child: Any, parent: Any) -> bool:
+    """A lane-relay fork child with no per-child bridge key: refused (``bridge_fork_key``), never sent cold."""
+    from agent.fork_ext.relay_headers import _on_lane_relay
+
+    return _on_lane_relay(parent) and not getattr(child, "_bridge_route_suffix", None)
+
+
 def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     """Make the built child's prefix the parent's: exact system prompt bytes, tools[],
     cache ttl, transcript. Returns the undo snapshot for ``revert_fork_overlay``.
@@ -413,6 +435,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         "_tool_snapshot_generation": getattr(child, "_tool_snapshot_generation", 0),
         "_cache_ttl": getattr(child, "_cache_ttl", None),
         "_fork_wire_session_id": getattr(child, "_fork_wire_session_id", None),
+        "_bridge_route_suffix": getattr(child, "_bridge_route_suffix", None),
     }
     child._cached_system_prompt = parent._cached_system_prompt
     child._cached_system_prompt_static = getattr(parent, "_cached_system_prompt_static", None)
@@ -432,7 +455,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     turns = getattr(parent, "_fork_turn_prefix", None)
     child._fork_history = copy.deepcopy(fork_prefix_messages(turns if isinstance(turns, list) else _parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
-    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS
+    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS, _on_lane_relay
     provider = (getattr(parent, "provider", "") or "").strip().lower()
     if provider in OPENAI_SEAT_PROVIDERS and child._fork_parent_session_id:
         # t_99d7ac4a: the parent's session id (cpa account affinity, codex session_id) and cache scope
@@ -441,6 +464,11 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         from agent.prompt_cache_scope import resolve_prompt_cache_scope_safe
         scope = resolve_prompt_cache_scope_safe(parent) or child._fork_parent_session_id
         child._fork_wire_session_id = (provider, child._fork_parent_session_id, scope)
+    elif _on_lane_relay(parent) and (suffix := bridge_fork_suffix(parent, child)):
+        # t_39f96e9c: the bridge key hermes-sess:<parent sid>-fork-<child sid> (claude-bpx#609); the
+        # bridge seeds the child's own session from the parent's. Cache scope stays the child's (None).
+        child._bridge_route_suffix = suffix
+        child._fork_wire_session_id = (provider, child._fork_parent_session_id, None)
     child._fork_turn_in_flight = isinstance(turns, list) or getattr(parent, "_fork_turn_in_flight", False) is True
     # blackbox turns.fork_parent_json (t_81c46ea5): the parent call the prefix was cut at. Cut = a busy
     # parent's frozen view, or any fork that is not a wake's: the parent's own delegate_task tool call is
