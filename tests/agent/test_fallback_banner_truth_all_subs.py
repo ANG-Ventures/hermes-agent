@@ -27,6 +27,7 @@ from agent import fallback_events as fbe
 from agent import fallback_policy as fp
 from agent.chat_completion_helpers import _emit_fallback_announce
 from agent.error_classifier import FailoverReason
+from tests.agent.test_fallback_events_ledger import _home, _rows  # noqa: F401
 from tests.agent.test_fallback_label_detail_one_class import _cls, _label_detail
 
 
@@ -146,3 +147,62 @@ def test_gemini_resource_exhausted_label_and_detail_agree():
     assert label == "rate limit", text
     assert detail.startswith("rate limit; gemini-bridge 429 said"), text
     _audit_clean(text)
+
+
+# Prism #996 6dbcf5534935: the rows are built through the ledger (build_row), so a
+# statusless exception with text carries err_hash, as the live row 88216 did.
+
+def _ledger_failover(monkeypatch, err, reason):
+    from agent.chat_completion_helpers import try_activate_fallback
+    from tests.agent.test_fallback_events_ledger import _agent, _patch_resolver
+
+    _patch_resolver(monkeypatch)
+    a = _agent()
+    fbe.stash_api_error(a, err, None, {"message": str(err)}, elapsed_s=2175.09)
+    assert try_activate_fallback(a, reason=reason) is True
+
+
+def _stale_giveup_error():
+    from agent.chat_completion_helpers import _check_stale_giveup
+
+    try:
+        _check_stale_giveup(types.SimpleNamespace(_consecutive_stale_streams=6))
+    except RuntimeError as e:
+        return e
+    raise AssertionError("stale give-up did not raise")
+
+
+def test_stale_giveup_text_reads_the_runtime_class(_home, monkeypatch):
+    from agent.error_classifier import classify_api_error
+    from tests.agent.test_fallback_unclassified_dead_letter import _dead
+
+    err = _stale_giveup_error()
+    # The runtime classifier and the ledger agree it is the stall give-up, not unknown.
+    assert classify_api_error(err).reason is FailoverReason.timeout
+    _ledger_failover(monkeypatch, err, FailoverReason.timeout)
+    row = _rows(_home)[0]
+    assert row["err_hash"] and row["trigger_class"] == "unclassified" and row["http_status"] is None
+    text = row["notice_text"]
+    label, detail = _label_detail(text)
+    assert label == "connection dropped", text
+    assert detail.startswith("connection dropped"), text
+    assert "unclassified" not in text, text
+    a, b = _cls(label, detail)
+    assert a == b, (a, b, text)
+    # No cause floor: the text is known. (The missing-header floor still files, as before.)
+    assert all(fp.FLOOR_CAUSE not in d["floors"] for d in _dead(_home)), _dead(_home)
+
+
+def test_statusless_unknown_text_keeps_floor_and_dead_letter(_home, monkeypatch):
+    import httpx
+
+    from tests.agent.test_decode_error_classification import LIVE_DECODE_MSG
+    from tests.agent.test_fallback_unclassified_dead_letter import _dead
+
+    _ledger_failover(monkeypatch, httpx.DecodingError(LIVE_DECODE_MSG),
+                     FailoverReason.decode_error)
+    row = _rows(_home)[0]
+    assert row["err_hash"] and row["trigger_class"] == "unclassified" and row["http_status"] is None
+    assert fp.UNCLASSIFIED_CAUSE in row["notice_text"], row["notice_text"]
+    dead = _dead(_home)
+    assert len(dead) == 1 and fp.FLOOR_CAUSE in dead[0]["floors"], dead

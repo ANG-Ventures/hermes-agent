@@ -1611,12 +1611,16 @@ def _window_cause(row: Mapping[str, Any], t: str) -> Optional[str]:
 
 def _reason_only_cause(row: Mapping[str, Any]) -> Optional[str]:
     """The head label's own words for an unclassified row with no error
-    evidence (no text, no HTTP status): the runtime reason is then the only
-    classification there is, and the head already renders it, so the detail
-    reads the same class instead of ``unclassified error`` (t_11b1ba0e:
-    "(connection dropped): ... — unclassified error"). None when the reason
-    has no label of its own (the head falls to its generic floor too)."""
-    if row.get("err_head") or row.get("err_text") or row.get("http_status") is not None:
+    evidence (no text, no HTTP status), or whose only text is the runtime's
+    own stale-call give-up: the runtime reason is then the only classification
+    there is, and the head already renders it, so the detail reads the same
+    class instead of ``unclassified error`` (t_11b1ba0e: "(connection
+    dropped): ... — unclassified error"). Any other text (``err_hash`` set by
+    the ledger) keeps the floor and its dead-letter evidence. None when the
+    reason has no label of its own (the head falls to its generic floor too)."""
+    evidence = (row.get("err_head") or row.get("err_text") or row.get("err_hash")
+                or row.get("http_status") is not None)
+    if evidence and not (row.get("stale_giveup") and row.get("http_status") is None):
         return None
     reason = row.get("display_reason") or row.get("reason")
     if not reason:
