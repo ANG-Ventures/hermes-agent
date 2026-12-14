@@ -10229,9 +10229,17 @@ def _claim_and_open_run(
     conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (run_id, task_id))
     _append_event(
         conn, task_id, "claimed",
-        {"lock": lock, "expires": expires, "run_id": run_id, **(event_extra or {})}, run_id=run_id,
+        {"lock": lock, "expires": expires, "run_id": run_id, **_claim_context(conn, task_id),
+         **(event_extra or {})}, run_id=run_id,
     )
     return run_id
+
+
+def _claim_context(conn: sqlite3.Connection, task_id: str) -> dict:
+    """The newest comment id when the run starts: the durable floor of its context boundary for the
+    live-comment handback check (hermes_cli.kanban_live_comments, t_5c9cda6b)."""
+    row = conn.execute("SELECT MAX(id) FROM task_comments WHERE task_id = ?", (task_id,)).fetchone()
+    return {"context_through_comment_id": int(row[0] or 0)}
 
 
 def _prior_worker_still_alive(
@@ -10888,7 +10896,7 @@ def _open_review_run(
     )
     _append_event(
         conn, task_id, "claimed",
-        {"lock": lock, "expires": expires, "run_id": run_id,
+        {"lock": lock, "expires": expires, "run_id": run_id, **_claim_context(conn, task_id),
          "source_status": "review",
          **({"session_ref": session_ref} if session_ref else {}),
          **({"operator_claim": True} if operator_claim else {})},

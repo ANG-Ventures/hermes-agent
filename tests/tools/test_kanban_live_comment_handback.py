@@ -173,6 +173,137 @@ def test_same_second_bot_comment_after_the_snapshot_does_not_hold(live_run):
     assert not out.get("error"), out
 
 
+def _writes(fn):
+    """Run ``fn`` and return the SQL statements it committed to the board (t_5c9cda6b)."""
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        before = [conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                  for t in ("task_events", "task_comments", "task_runs")]
+    finally:
+        conn.close()
+    fn()
+    conn = kbc.connect()
+    try:
+        after = [conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                 for t in ("task_events", "task_comments", "task_runs")]
+    finally:
+        conn.close()
+    return [a - b for a, b in zip(after, before)]
+
+
+def test_show_writes_nothing_own_repeated_or_foreign(live_run):
+    """kanban_show is read-only: own card, a second show, a foreign card, a refused read (t_5c9cda6b)."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid, _ = live_run
+    conn = kbc.connect()
+    try:
+        other = kb.create_task(conn, title="someone else's", assignee="other-worker")
+    finally:
+        conn.close()
+    assert _writes(lambda: kt._handle_show({"task_id": tid})) == [0, 0, 0]
+    assert _writes(lambda: kt._handle_show({"task_id": tid})) == [0, 0, 0]
+    assert _writes(lambda: kt._handle_show({"task_id": other})) == [0, 0, 0]
+    assert _writes(lambda: kt._handle_show({"task_id": "t_doesnotexist"})) == [0, 0, 0]
+
+
+def test_foreign_show_does_not_set_this_runs_boundary(live_run):
+    """Reading another card records nothing for this run: its comment ids are not this run's context."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid, _ = live_run
+    conn = kbc.connect()
+    try:
+        other = kb.create_task(conn, title="someone else's", assignee="other-worker")
+    finally:
+        conn.close()
+    _comment(tid, "default", "unseen ask on my card")
+    _comment(other, "default", "note on the other card")
+    json.loads(kt._handle_show({"task_id": other}))
+    err = json.loads(kt._handle_complete({"task_id": tid, "summary": "x"}))["error"]
+    assert "unseen ask on my card" in err
+
+
+@pytest.mark.parametrize("verb", ["complete", "request_review"])
+def test_handback_from_a_process_that_never_showed_uses_the_claim_boundary(same_second_run, verb):
+    """Show in one process, handback in another: the claim's comment id is the floor, so the same-second
+    comment is still delivered (never skipped); the pre-claim note is not (t_5c9cda6b)."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_live_comments as klc
+
+    tid, _ = same_second_run
+    klc._CONTEXT.clear()   # the showing process is gone
+    handle = kt._handle_complete if verb == "complete" else kt._handle_request_review
+    args = {"task_id": tid, "summary": "done", "metadata": _RECEIPT}
+    err = json.loads(handle(args)).get("error") or ""
+    assert "posted after the snapshot" in err
+    assert "context note posted before the run" not in err
+    assert _status(tid) == "running"
+    out = json.loads(handle(args))
+    assert not out.get("error"), out
+
+
+@pytest.mark.parametrize("scenario", ["new-buried", "legacy-buried", "legacy-visible"])
+@pytest.mark.parametrize("verb", ["complete", "request_review"])
+def test_handback_keeps_operator_comment_outside_the_first_context(live_run, scenario, verb):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_live_comments import CONTEXT_EVENT
+    from tools import kanban_tools as kt
+
+    tid, run_id = live_run
+    if scenario.startswith("legacy"):
+        # A first show from the old implementation, before this process started.
+        conn = kbc.connect()
+        try:
+            with kb.write_txn(conn):
+                through = kb.list_comments(conn, tid)[-1].id
+                kb._append_event(conn, tid, CONTEXT_EVENT, {"through_comment_id": through},
+                                 run_id=run_id)
+        finally:
+            conn.close()
+
+    ask = "operator instruction newer than the first context"
+    _comment(tid, "default", ask)
+    buried = scenario.endswith("buried")
+    if buried:
+        for i in range(31):
+            _comment(tid, "dispatcher", f"bot chatter {i}")
+
+    out = json.loads(kt._handle_show({"task_id": tid}))
+    assert not out.get("error"), out
+    assert (ask in out["worker_context"]) == (not buried)
+    assert any(ask in comment["body"] for comment in out["comments"]) == (not buried)
+
+    handle = kt._handle_complete if verb == "complete" else kt._handle_request_review
+    args = {"task_id": tid, "summary": "done", "metadata": _RECEIPT}
+    err = json.loads(handle(args)).get("error") or ""
+    assert ask in err
+    assert "bot chatter" not in err and "context note posted before the run" not in err
+    assert _status(tid) == "running"
+    result = json.loads(handle(args))
+    assert not result.get("error"), result
+
+
+def test_claim_records_the_context_floor(live_run):
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid, run_id = live_run
+    conn = kbc.connect()
+    try:
+        newest = conn.execute("SELECT MAX(id) FROM task_comments WHERE task_id = ?", (tid,)).fetchone()[0]
+        payload = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
+                               "AND kind = 'claimed'", (tid, run_id)).fetchone()[0]
+    finally:
+        conn.close()
+    assert json.loads(payload)["context_through_comment_id"] == newest
+
+
 def test_poster_receipt_names_the_live_run(live_run):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc

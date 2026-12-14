@@ -953,10 +953,19 @@ def _handle_show(args: dict, **kw) -> str:
                                           "error": _cap_text(r_last["error"], _SHOW_FIELD_CHARS)},
                 "note": "moved to %s; full text: hermes kanban show %s" % (kar.ARCHIVE_NAME, tid),
                 **({"error": arch["error"]} if arch.get("error") else {})}
-        # This run's context boundary for the live-comment handback check (t_b79643c0).
-        from hermes_cli.kanban_live_comments import record_context
-        record_context(conn, tid, _worker_run_id(tid), max((c.id for c in comments), default=0))
-        return json.dumps(_bounded_show(out, spans), ensure_ascii=False, default=str)
+        _bounded_show(out, spans)
+        result = json.dumps(out, ensure_ascii=False, default=str)
+        run_id = _worker_run_id(tid)
+        if run_id is not None:
+            from hermes_cli.kanban_live_comments import record_context
+
+            # The structured comment list is a suffix after both caps. Only credit
+            # intact bodies there; the separately rendered context can be clipped.
+            visible = out["comments"]
+            intact_ids = {c.id for c, rendered in zip(comments[len(comments) - len(visible):], visible)
+                          if c.body == rendered["body"]}
+            record_context(conn, tid, run_id, comments, intact_ids)
+        return result
 
 
 def _worker_context_or_error(kb, conn, tid: str, spans: Optional[dict] = None) -> str:

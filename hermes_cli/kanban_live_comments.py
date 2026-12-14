@@ -7,17 +7,24 @@ comment can still miss the run. This module is the guarantee: the worker's ``kan
 the refusal carries their text. The refusal records a ``live_comments_delivered`` event for the run;
 the next handback attempt proceeds.
 
-"Newer than its context": past the comment id the run's first own-card ``kanban_show`` saw (event
-``live_comments_context``, t_b79643c0) and past the run's newest ``live_comments_delivered`` watermark.
-A run with no recorded snapshot falls back to ``created_at > started_at``: whole seconds, so a comment
-in ``started_at``'s second is not counted there. Only operator/human authors count
-(:func:`hermes_cli.kanban_identity.is_operator_label`); bot, notifier and ``unverified:`` authors do not.
+"Newer than its context": past the run's first own-card ``kanban_show`` boundary and past the newest
+``live_comments_delivered`` watermark. The read-only show only credits a prefix of fully rendered
+operator comments, and caches that boundary by board file, card and run. An earlier legacy
+``live_comments_context`` event still counts. Without a show snapshot, use the durable claim
+boundary (``claimed.context_through_comment_id``, the newest comment id when the run started).
+Clipping or a process change can cause already visible comments to be delivered again.
+A run with neither falls back to ``created_at > started_at`` (whole seconds). Only operator/human
+authors count (:func:`hermes_cli.kanban_identity.is_operator_label`); bot, notifier and
+``unverified:`` authors do not.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from hermes_cli.kanban_db import Comment
 
 DELIVERED_EVENT = "live_comments_delivered"
 CONTEXT_EVENT = "live_comments_context"
@@ -40,31 +47,59 @@ def live_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return int(row[0]) if row else None
 
 
-def _watermark(conn: sqlite3.Connection, task_id: str, run_id: int, kind: str = DELIVERED_EVENT) -> Optional[int]:
+def _watermark(conn: sqlite3.Connection, task_id: str, run_id: int, kind: str = DELIVERED_EVENT,
+               field: str = "through_comment_id") -> Optional[int]:
+    """Max integer ``payload.<field>`` over the run's ``kind`` events, or None."""
     row = conn.execute(
-        "SELECT MAX(CAST(json_extract(payload, '$.through_comment_id') AS INTEGER)) "
+        "SELECT MAX(CAST(json_extract(payload, ?) AS INTEGER)) "
         "FROM task_events WHERE task_id = ? AND run_id = ? AND kind = ? AND json_valid(payload)",
-        (task_id, run_id, kind),
+        ("$." + field, task_id, run_id, kind),
     ).fetchone()
     return None if row[0] is None else int(row[0])
 
 
-def record_context(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], through_comment_id: int) -> None:
-    """Record the newest comment id run ``run_id``'s context holds; the first snapshot of a run wins.
-    Never raises: a failed write leaves the ``started_at`` fallback."""
-    if run_id is None:
-        return
-    try:
-        if _watermark(conn, task_id, run_id, CONTEXT_EVENT) is not None:
-            return
-        from hermes_cli.kanban_db import _append_event
-        from hermes_cli.kanban_db_connect import write_txn
+# This process's first-show boundary per run: {(board file, task id, run id): through_comment_id}.
+_CONTEXT: dict[tuple[str, str, int], int] = {}
 
-        with write_txn(conn, allow_nested=True):
-            _append_event(conn, task_id, CONTEXT_EVENT,
-                          {"through_comment_id": int(through_comment_id)}, run_id=run_id)
+
+def _board_file(conn: sqlite3.Connection) -> str:
+    for _seq, name, path in conn.execute("PRAGMA database_list").fetchall():
+        if name == "main":
+            return str(path or "")
+    return ""
+
+
+def record_context(conn: sqlite3.Connection, task_id: str, run_id: int,
+                   comments: list[Comment], intact_ids: set[int]) -> None:
+    """Remember the first show, stopping before any operator comment it didn't render intact."""
+    try:
+        key = (_board_file(conn), task_id, run_id)
+        if key in _CONTEXT:
+            return
+        through = 0
+        for comment in sorted(comments, key=lambda c: c.id):
+            if (comment.id not in intact_ids and comment.run_id != run_id
+                    and _counts(comment.author) and (comment.body or "").strip()):
+                break
+            through = comment.id
+        _CONTEXT.setdefault(key, through)
     except Exception:  # noqa: BLE001 -- a card read must never fail on this
         return
+
+
+def _context_boundary(conn: sqlite3.Connection, task_id: str, run_id: int) -> Optional[int]:
+    """Use the claim floor, without letting a new process supersede a legacy first show."""
+    try:
+        seen = _CONTEXT.get((_board_file(conn), task_id, run_id))
+    except Exception:  # noqa: BLE001
+        seen = None
+    claimed = _watermark(conn, task_id, run_id, "claimed", field="context_through_comment_id")
+    legacy = _watermark(conn, task_id, run_id, CONTEXT_EVENT)
+    if seen is None:
+        return legacy if legacy is not None else claimed
+    if claimed is not None:
+        seen = max(seen, claimed)
+    return min(seen, legacy) if legacy is not None else seen
 
 
 def unread(conn: sqlite3.Connection, task_id: str, run_id: int) -> list[sqlite3.Row]:
@@ -75,9 +110,9 @@ def unread(conn: sqlite3.Connection, task_id: str, run_id: int) -> list[sqlite3.
     ).fetchone()
     if started is None or started[0] is None:
         return []
-    snapshot = _watermark(conn, task_id, run_id, CONTEXT_EVENT)
+    snapshot = _context_boundary(conn, task_id, run_id)
     after_id = max(snapshot or 0, _watermark(conn, task_id, run_id) or 0)
-    # With a snapshot the id boundary alone decides; created_at is whole seconds (t_b79643c0).
+    # With a boundary the comment id alone decides; created_at is whole seconds (t_b79643c0).
     after_ts = -1 if snapshot is not None else int(started[0])
     prev = conn.row_factory
     conn.row_factory = sqlite3.Row
