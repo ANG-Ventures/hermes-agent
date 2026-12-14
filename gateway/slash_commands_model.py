@@ -1219,6 +1219,11 @@ class GatewayModelCommandsMixin:
         if persist_global:
             return ("⚠️ `/reasoning persistent` is session only: `--global` is refused, so no config, cron, "
                     "worker or default can carry it. Session reasoning unchanged.")
+        # The mode runs turns on the native Codex App Server: it needs the same right as `/codex-runtime`.
+        if source is None or self._check_slash_access(source, "codex-runtime") is not None:
+            return ("⚠️ Persistent reasoning refused: it runs this session on the Codex App Server, which needs "
+                    "permission for `/codex-runtime` (type `/reasoning persistent` as a user allowed it). "
+                    "Session reasoning unchanged.")
         try:
             model, runtime = self._resolve_session_agent_runtime(source=source, session_key=session_key,
                                                                  background=True)

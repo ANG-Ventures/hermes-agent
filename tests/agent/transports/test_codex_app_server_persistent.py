@@ -805,9 +805,9 @@ async def test_gateway_slash_selection_drives_a_session_only_app_server_trial(fa
     monkeypatch.setenv("FAKE_HANG_FILE", str(hang))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda c: fake_codex.bin)
-    approvals: list = []
-    monkeypatch.setattr(terminal_tool, "_get_approval_callback",
-                        lambda: lambda cmd, desc, allow_permanent=False: approvals.append(cmd) or "once")
+    # Production gateway: no CLI approval callback is installed (Prism d9b312b0511c), so codex exec requests
+    # fail closed (declined) and are never executed; nothing is injected here.
+    monkeypatch.setattr(terminal_tool, "_get_approval_callback", lambda: None)
 
     runner = _make_runner()
     runner.session_store.get_model_override.return_value = None  # no persisted /model pin in either session
@@ -833,8 +833,7 @@ async def test_gateway_slash_selection_drives_a_session_only_app_server_trial(fa
         with monkeypatch.context() as m:
             m.setattr(agent, "_spawn_background_review", lambda **kw: None)
             first = agent.run_conversation("go")
-            assert first["final_response"] == "effort=persistent decision=accept", first
-            assert approvals == ["echo hi"]  # the exec request went through Hermes's approval gate
+            assert first["final_response"] == "effort=persistent decision=decline", first  # fail closed, answered
 
             hang.write_text("1")  # the next turn stays silent until /stop
             runner._running_agents[key_a] = agent

@@ -68,6 +68,18 @@ async def test_persistent_sets_a_session_override_on_openai_codex_without_config
 
 
 @pytest.mark.asyncio
+async def test_persistent_needs_the_codex_runtime_permission(tmp_path, monkeypatch):
+    """Prism 6dcbdcab818a: a user allowed `/reasoning` but not `/codex-runtime` cannot reach the native runtime."""
+    runner, cfg = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
+    event = _make_event("/reasoning persistent")
+    key = runner._session_key_for_source(event.source)
+    runner._check_slash_access = lambda source, cmd: "denied" if cmd == "codex-runtime" else None
+    reply = await runner._handle_reasoning_command(event)
+    assert "refused" in reply and "/codex-runtime" in reply
+    assert key not in runner._session_reasoning_overrides
+
+
+@pytest.mark.asyncio
 async def test_persistent_global_is_refused(tmp_path, monkeypatch):
     runner, cfg = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
     before = cfg.read_bytes()
