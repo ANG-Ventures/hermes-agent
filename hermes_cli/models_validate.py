@@ -675,22 +675,6 @@ def _profile_catalog(normalized: str, base_url: Optional[str] = None) -> tuple[l
     return catalog, own_endpoint and bool(catalog)
 
 
-def _codex_backend_row_variant_base(req: _Request) -> Optional[str]:
-    """A registry-row ``-900k`` alias on a chat_completions Codex-subscription proxy (cpa) is sent as its base id
-    (``row_codex_backend_wire_model``), so the listing is checked for that base. Built-in spellings: None."""
-    try:
-        from providers import get_provider_profile
-
-        if not getattr(get_provider_profile(req.normalized), "codex_subscription_backend", False):
-            return None
-        from agent.model_metadata import row_codex_backend_wire_model
-
-        wire = row_codex_backend_wire_model(req.lookup)
-        return wire if wire != req.lookup else None
-    except Exception:
-        return None
-
-
 def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
     """Generic live /v1/models probe. Returns None when the API was unreachable (the caller then
     tries Bedrock discovery / the curated catalog). A profile that owns its catalog is validated
@@ -698,10 +682,8 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
     from hermes_cli import models as _m
 
     catalog, authoritative = _profile_catalog(req.normalized, req.base_url)
-    row_base = _codex_backend_row_variant_base(req)
     if catalog:
-        # A registry-row alias is sent as its base id, so only the base may satisfy the catalog.
-        match = _match_in_catalog(row_base or req.lookup, catalog, suggest_query=req.requested)
+        match = _match_in_catalog(req.lookup, catalog, suggest_query=req.requested)
         if match.exact:
             return _accept()
         if authoritative:
@@ -717,7 +699,7 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
         # Gemini's OpenAI-compat listing prefixes ids with "models/"; curated list and user input
         # use the bare id, so strip before comparing.
         api_models = [m[len("models/"):] if isinstance(m, str) and m.startswith("models/") else m for m in api_models]
-    match = _match_in_catalog(row_base or req.lookup, api_models)
+    match = _match_in_catalog(req.lookup, api_models)
     if match.exact:
         return _accept()
     # OpenRouter routing variants (":nitro", ":floor", ...) are request-time modifiers, not
@@ -738,7 +720,7 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
 
         listing_authoritative = is_official_openai_host(req.base_url)
     if not listing_authoritative and _m._model_in_provider_catalog(
-        (variant_base or row_base or req.lookup).lower(), _m._provider_keys(req.normalized)
+        (variant_base or req.lookup).lower(), _m._provider_keys(req.normalized)
     ):
         return _accept_with_note(f"Note: `{req.requested}` was not found in the live /v1/models listing "
                                  "but exists in the curated catalog — accepted.")

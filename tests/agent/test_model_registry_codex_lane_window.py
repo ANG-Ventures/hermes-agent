@@ -1,9 +1,16 @@
 """One-row rollout step 3 (t_39e4ca2e, design t_c8bc2df3 PR3): a registry row's ``lane_context.codex-oauth``
-gives a NEW id its Codex window and ``-900k`` eligibility. Built-in ids never read it.
+gives a NEW id (its canonical spelling and its existing slots) its Codex window. Built-in ids never read it.
 
 On main a registry-only id on a Codex lane (openai-codex, cpa, codex_responses) resolved to its API row
-window (1,050,000, past the backend's ~922K ceiling), its ``-900k`` alias to the 256K unknown-model fallback,
-and the alias went to the wire unstripped.
+window (1,050,000, past the backend's ~922K ceiling).
+
+The row makes NO ``-900k`` alias (operator cut on 9a1aa1d4): ``gpt-9.1-astra-900k`` stays a literal, ineligible id,
+so every validation and wire path (custom Responses, direct openai-codex, cpa chat, request overrides, auxiliary)
+answers exactly as with no row. The routes themselves are main's code; the differential tests below pin that.
+
+Inherited limitation (main, unchanged here): a custom ``codex_responses`` entry on a RECOGNISED host
+(chatgpt.com, api.openai.com) is resolved by the public reader through the provider-aware path, so it reads
+the row's API window (1,050,000), not the Codex lane window. Only a generic proxy URL takes the Codex lane.
 """
 import collections
 import json
@@ -86,7 +93,7 @@ def _windows(model):
 # ── the forward proof: slot, exact and cpa agree on 900K; the API keeps 1.05M ───────────────────
 
 
-@pytest.mark.parametrize("model", [NEW, "astra", f"{NEW}-900k", f"openai-codex/{NEW}", f"cpa/{NEW}", "cpa/astra"])
+@pytest.mark.parametrize("model", [NEW, "astra", f"openai-codex/{NEW}", f"cpa/{NEW}", "cpa/astra"])
 @pytest.mark.parametrize("lane", [CODEX, CPA], ids=["openai-codex", "cpa"])
 def test_row_gives_codex_lanes_the_verified_window(home, model, lane):
     _meta(home, {NEW: ROW})
@@ -105,12 +112,26 @@ def test_custom_codex_responses_route_reads_the_row(home):
     assert mm._resolve_custom_codex_route_context_length(NEW, "http://proxy.invalid/v1", "k", "custom") == 900_000
 
 
-def test_row_makes_the_900k_alias_eligible_and_strips_it_on_the_wire(home):
-    assert _windows(NEW)["wire"] == f"{NEW}-900k"  # no row: an invalid alias, sent as typed
+def test_row_makes_no_900k_alias(home):
+    """The row gives the bare id and its slot the large window; the ``-900k`` spelling answers as with no row."""
+    before = _windows(NEW)
+    assert (before["eligible"], before["large"], before["variant"], before["wire"]) == (False, False, False, f"{NEW}-900k")
     _meta(home, {NEW: ROW})
     got = _windows(NEW)
-    assert (got["eligible"], got["large"], got["variant"], got["wire"]) == (True, True, True, NEW)
-    assert is_codex_900k_base("astra") and codex_uses_large_window("astra")
+    assert (got["eligible"], got["large"], got["variant"], got["wire"]) == (False, True, False, f"{NEW}-900k")
+    assert (got["codex-900k"], got["cpa-900k"]) == (before["codex-900k"], before["cpa-900k"])
+    assert codex_uses_large_window("astra") and not is_codex_900k_base("astra")
+    assert not codex_uses_large_window(f"{NEW}-900k")
+
+
+@pytest.mark.parametrize("lane", [CODEX, CPA], ids=["openai-codex", "cpa"])
+def test_explicit_override_beats_the_row(home, lane):
+    _meta(home, {NEW: ROW})
+    assert get_model_context_length(NEW, config_context_length=123_456, **lane) == 123_456
+    cps = [{"name": "p", "base_url": "http://proxy.invalid/v1", "api_mode": "codex_responses",
+            "models": {NEW: {"context_length": 654_321}}}]
+    assert get_model_context_length(NEW, base_url="http://proxy.invalid/v1", api_key="k", provider="custom",
+                                    custom_providers=cps) == 654_321
 
 
 def test_advertised_policy_keeps_bare_id_on_the_row_advertised_window(home, monkeypatch):
@@ -118,8 +139,7 @@ def test_advertised_policy_keeps_bare_id_on_the_row_advertised_window(home, monk
     monkeypatch.setattr(mm, "codex_context_policy", lambda: "advertised")
     assert get_model_context_length(NEW, **CODEX) == 272_000
     assert get_model_context_length(NEW, **CPA) == 272_000
-    assert get_model_context_length(f"{NEW}-900k", **CODEX) == 900_000
-    assert not codex_uses_large_window(NEW) and codex_uses_large_window(f"{NEW}-900k")
+    assert not codex_uses_large_window(NEW) and not codex_uses_large_window(f"{NEW}-900k")
 
 
 def test_verified_only_row(home, monkeypatch):
@@ -127,7 +147,6 @@ def test_verified_only_row(home, monkeypatch):
     assert get_model_context_length(NEW, **CODEX) == 900_000
     monkeypatch.setattr(mm, "codex_context_policy", lambda: "advertised")
     assert mm._resolve_codex_oauth_context_length_with_source(NEW) == (None, "")  # main's answer: no table hit
-    assert get_model_context_length(f"{NEW}-900k", **CODEX) == 900_000
 
 
 def test_verified_not_above_advertised_is_no_large_window(home):
@@ -169,14 +188,14 @@ def test_row_advertised_replaces_the_legacy_stale_constant(home, monkeypatch):
     assert _live(monkeypatch, NEW, mm._CODEX_OAUTH_STALE_ADVERTISED_CTX) == 900_000
 
 
-def test_slot_900k_spelling_is_not_a_variant(home):
-    """Prism 304f02989962: ``astra-900k`` would reach the wire as ``astra``; like built-in ``sol-900k`` it is
-    not a variant and goes out unchanged. The slot's base window is untouched."""
+def test_900k_spellings_of_a_row_id_are_not_variants(home):
+    """Slot and canonical ``-900k`` spellings of a row-only id go out unchanged; built-in ``gpt-6.2-sol-900k`` is
+    still main's variant. The slot's base window is the row's."""
     _meta(home, {NEW: ROW})
-    for slot in ("astra", "sol"):
-        assert not is_codex_context_variant(f"{slot}-900k")
-        assert strip_codex_context_variant_suffix(f"{slot}-900k") == f"{slot}-900k"
-    assert is_codex_context_variant(f"{NEW}-900k") and is_codex_context_variant(f"cpa/{NEW}-900k")
+    for v in ("astra-900k", "sol-900k", f"{NEW}-900k", f"cpa/{NEW}-900k", f"openai-codex/{NEW}-900k"):
+        assert not is_codex_context_variant(v)
+        assert strip_codex_context_variant_suffix(v) == v
+    assert is_codex_context_variant("gpt-6.2-sol-900k") and strip_codex_context_variant_suffix("gpt-6.2-sol-900k") == "gpt-6.2-sol"
     assert get_model_context_length("astra", **CODEX) == 900_000
 
 
@@ -254,7 +273,7 @@ def test_classification_error_falls_back_together(home, monkeypatch):
 
     monkeypatch.setattr(reg, "model_meta_view", boom)
     assert model_identity(NEW).row is None
-    assert not is_codex_900k_base(NEW)
+    assert not codex_uses_large_window(NEW)
 
 
 # ── conflicting models.dev: the row decides, independent of provider order ──────────────────────
@@ -302,7 +321,7 @@ def test_installed_view_codex_windows_unchanged(tmp_path, monkeypatch):
     def answers(m):  # window, eligibility, and the -900k spelling's validity and wire on both Codex lanes
         v = f"{m}-900k"
         return (mm._resolve_codex_oauth_context_length_with_source(m), is_codex_900k_base(m), is_codex_context_variant(v),
-                strip_codex_context_variant_suffix(v), mm.row_codex_backend_wire_model(v))
+                strip_codex_context_variant_suffix(v), codex_uses_large_window(m))
 
     without = {m: answers(m) for m in ids}
     shutil.copyfile(FIXTURES / "model-meta.json", root / "config" / "model-meta.json")
@@ -310,96 +329,111 @@ def test_installed_view_codex_windows_unchanged(tmp_path, monkeypatch):
     assert with_view == without
 
 
-# ── outbound model and /model gate per spelling (operator HOLD on ecd6f015) ──────────────────────
+# ── no new alias rewrite: validation and the final payload are main's on every path ──────────────
+#
+# Each path is driven through its real entry point twice, with no row and with the row, in the same scratch
+# home; the answers must be identical (the route code is main's, so "no row" is main's answer), and the
+# ``-900k`` spelling of the row id is pinned to go out literally.
+
+SPELLINGS = [NEW, f"{NEW}-900k", f"cpa/{NEW}-900k", "astra", "astra-900k", "gpt-6.2-sol", "gpt-6.2-sol-900k",
+             "sol-900k", "gpt-5.5-900k"]
+MSG = [{"role": "user", "content": "hi"}]
+PROXY = "http://proxy.invalid/v1"
 
 
-def _codex_wire(model):
+def _responses_wire(model, provider, base_url, overrides=None):
     from agent.transports.codex import ResponsesApiTransport
 
-    return ResponsesApiTransport().build_kwargs(model, [{"role": "user", "content": "hi"}],
-                                                provider="openai-codex", base_url=CODEX["base_url"])["model"]
+    return ResponsesApiTransport().build_kwargs(model, MSG, provider=provider, base_url=base_url,
+                                                request_overrides=overrides or {})["model"]
 
 
-def _cpa_wire(model):
+def _chat_wire(model, overrides=None):
     from agent.transports.chat_completions import ChatCompletionsTransport
 
-    return ChatCompletionsTransport().build_kwargs(model, [], provider_profile=providers.get_provider_profile("cpa"))["model"]
+    return ChatCompletionsTransport().build_kwargs(model, list(MSG), provider_profile=providers.get_provider_profile("cpa"),
+                                                   request_overrides=overrides or {})["model"]
 
 
-@pytest.mark.parametrize("model, codex, cpa", [
-    (f"{NEW}-900k", NEW, NEW),                    # Prism 49347d7728a9: the row id's alias leaves cpa as its base
-    (NEW, NEW, NEW),
-    ("gpt-6.2-sol-900k", "gpt-6.2-sol", "gpt-6.2-sol-900k"),  # built-in: main's wire on both lanes
-    ("gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"),
-    ("astra-900k", "astra-900k", "astra-900k"),   # Prism 304f02989962: never stripped to the slot name
-    ("gpt-5.5-900k", "gpt-5.5-900k", "gpt-5.5-900k"),
-])
-def test_outbound_model_per_spelling(home, model, codex, cpa):
+def _aux_wire(provider, model):
+    from agent.auxiliary_client import _build_call_kwargs
+
+    return _build_call_kwargs(provider, model, list(MSG))["model"]
+
+
+def _paths(model):
+    return {
+        "direct-codex": _responses_wire(model, "openai-codex", CODEX["base_url"]),
+        "custom-responses": _responses_wire(model, "custom", PROXY),
+        "cpa-chat": _chat_wire(model),
+        "codex-override": _responses_wire("gpt-6.2-sol", "openai-codex", CODEX["base_url"], {"model": model}),
+        "cpa-override": _chat_wire("gpt-6.2-sol", {"model": model}),
+        "aux-cpa": _aux_wire("cpa", model),
+        "aux-custom": _aux_wire("custom", model),
+    }
+
+
+def test_final_payload_model_is_mains_on_every_path(home):
+    without = {m: _paths(m) for m in SPELLINGS}
     _meta(home, {NEW: ROW})
-    assert (_codex_wire(model), _cpa_wire(model)) == (codex, cpa)
+    with_row = {m: _paths(m) for m in SPELLINGS}
+    assert with_row == without
+    assert set(with_row[f"{NEW}-900k"].values()) == {f"{NEW}-900k"}  # the row id's -900k is never stripped
+    assert set(with_row["astra-900k"].values()) == {"astra-900k"}
+    assert with_row["gpt-6.2-sol-900k"]["direct-codex"] == "gpt-6.2-sol"  # built-in variant: main's strip
 
 
-@pytest.mark.parametrize("model, accepted", [
-    (f"{NEW}-900k", True), ("gpt-6.2-sol-900k", True),
-    ("astra-900k", False), ("sol-900k", False), ("gpt-5.5-900k", False),
-])
-def test_codex_model_gate_before_dispatch(home, monkeypatch, model, accepted):
-    from hermes_cli import models as _m
-    from hermes_cli.models_validate import validate_requested_model
-
-    _meta(home, {NEW: ROW})
-    monkeypatch.setattr(_m, "provider_model_ids", lambda *_a, **_k: [NEW, "gpt-6.2-sol", "gpt-5.5"])
-    assert validate_requested_model(model, "openai-codex")["accepted"] is accepted
-
-
-def _cpa_validate(monkeypatch, model, listing):
+def _validate(monkeypatch, model, provider, listing, **kw):
     import hermes_cli.models_validate as mv
     from hermes_cli import models as _m
 
     monkeypatch.setattr(mv, "_profile_catalog", lambda *_a, **_k: ([], False))
     monkeypatch.setattr(_m, "fetch_api_models", lambda *_a, **_k: list(listing))
-    return mv.validate_requested_model(model, "cpa", api_key="k", base_url=CPA["base_url"])
+    monkeypatch.setattr(_m, "provider_model_ids", lambda *_a, **_k: list(listing))
+    monkeypatch.setattr(_m, "probe_api_models", lambda *_a, **_k: {"models": list(listing), "probed_url": PROXY})
+    got = mv.validate_requested_model(model, provider, **kw)
+    return got["accepted"], got.get("persist"), got.get("message")
 
 
-def test_cpa_validates_the_row_alias_against_its_base(home, monkeypatch):
-    """Prism 49347d7728a9: the listing has only the base id; the alias is accepted and sent as the base."""
+LISTINGS = [[NEW], [f"{NEW}-900k"], ["gpt-6.2-sol"], ["gpt-6.2-sol-900k"], [NEW, "gpt-6.2-sol", "gpt-5.5"]]
+ROUTES = {
+    "direct-codex": dict(provider="openai-codex"),
+    "cpa": dict(provider="cpa", api_key="k", base_url=CPA["base_url"]),
+    "custom-responses": dict(provider="custom", api_key="k", base_url=PROXY, api_mode="codex_responses"),
+}
+
+
+@pytest.mark.parametrize("route", sorted(ROUTES))
+def test_model_validation_is_mains(home, monkeypatch, route):
+    def table():
+        return {(m, i): _validate(monkeypatch, m, listing=l, **ROUTES[route]) for m in SPELLINGS for i, l in enumerate(LISTINGS)}
+
+    without = table()
     _meta(home, {NEW: ROW})
-    got = _cpa_validate(monkeypatch, f"{NEW}-900k", [NEW])
-    assert (got["accepted"], got["message"]) == (True, None)
-    assert (_cpa_wire(f"{NEW}-900k"), _cpa_wire(f"cpa/{NEW}-900k")) == (NEW, f"cpa/{NEW}")
+    assert table() == without
 
 
-def test_cpa_row_alias_needs_the_base_listed(home, monkeypatch):
+def test_custom_responses_suffixed_listing_is_consistent(home, monkeypatch):
+    """Operator evidence on 9a1aa1d4: a custom Responses listing with only ``gpt-9.1-astra-900k`` validated and was
+    then sent as the absent base. Now validation and the wire agree on the literal id."""
     _meta(home, {NEW: ROW})
-    assert _cpa_validate(monkeypatch, f"{NEW}-900k", [NEW]) != _cpa_validate(monkeypatch, f"{NEW}-900k", ["gpt-6.2-sol"])
+    accepted, _persist, _msg = _validate(monkeypatch, f"{NEW}-900k", listing=[f"{NEW}-900k"], **ROUTES["custom-responses"])
+    assert accepted is True
+    assert _responses_wire(f"{NEW}-900k", "custom", PROXY) == f"{NEW}-900k"
 
 
-@pytest.mark.parametrize("model, listing", [("gpt-6.2-sol-900k", ["gpt-6.2-sol"]), ("astra-900k", [NEW]),
-                                            ("gpt-5.5-900k", ["gpt-5.5"])])
-def test_cpa_validation_of_other_spellings_is_mains(home, monkeypatch, model, listing):
-    """Built-in, slot and ineligible spellings take main's path: the row never adds a base lookup for them."""
-    import hermes_cli.models_validate as mv
-
-    _meta(home, {NEW: ROW})
-    got = _cpa_validate(monkeypatch, model, listing)
-    monkeypatch.setattr(mv, "_codex_backend_row_variant_base", lambda _req: None)
-    assert got == _cpa_validate(monkeypatch, model, listing)
+# ── public reader control: a custom codex_responses entry on a recognised host ───────────────────
 
 
-def test_cpa_row_alias_is_rejected_when_only_the_alias_is_listed(home, monkeypatch):
-    """Prism e45eba0f19f1: dispatch sends the base id, so a listing of only the suffixed id must not pass."""
-    _meta(home, {NEW: ROW})
-    assert _cpa_validate(monkeypatch, f"{NEW}-900k", [f"{NEW}-900k"])["accepted"] is False
-
-
-@pytest.mark.parametrize("provider, model, wire", [
-    ("cpa", f"{NEW}-900k", NEW),                      # Prism 292f2b6c5ad3: auxiliary (compression) payload
-    ("cpa", "gpt-6.2-sol-900k", "gpt-6.2-sol-900k"),  # built-in: main's payload
-    ("cpa", "astra-900k", "astra-900k"),
-    ("openrouter", f"{NEW}-900k", f"{NEW}-900k"),     # not a Codex-subscription proxy
+@pytest.mark.parametrize("host, want", [
+    ("https://chatgpt.com/backend-api/codex", 1_050_000),  # inherited: recognised host reads the API window
+    ("https://api.openai.com/v1", 1_050_000),
+    (PROXY, 900_000),                                       # generic proxy: the Codex lane window
 ])
-def test_auxiliary_chat_payload_model(home, provider, model, wire):
-    from agent.auxiliary_client import _build_call_kwargs
-
+def test_custom_codex_responses_public_reader(home, host, want):
     _meta(home, {NEW: ROW})
-    assert _build_call_kwargs(provider, model, [{"role": "user", "content": "x"}])["model"] == wire
+    cps = [{"name": "c", "base_url": host, "api_mode": "codex_responses", "model": NEW}]
+    for model in (NEW, "astra"):
+        assert get_model_context_length(model, base_url=host, api_key="k", provider="custom", custom_providers=cps) == want
+    no_row = get_model_context_length(f"{NEW}-900k", base_url=host, api_key="k", provider="custom", custom_providers=cps)
+    assert no_row == mm.DEFAULT_FALLBACK_CONTEXT  # the -900k spelling has no row and no table entry

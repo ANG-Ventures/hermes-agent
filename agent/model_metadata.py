@@ -2120,14 +2120,22 @@ def _bare_codex_slug(model: Optional[str]) -> str:
     return (model or "").strip().lower().rsplit("/", 1)[-1]
 
 
-def _builtin_codex_900k_base(slug: str) -> bool:
-    """``-900k`` eligibility from the built-in tables only (``slug`` already bare and lower-cased)."""
+def is_codex_900k_base(model: Optional[str]) -> bool:
+    """Single source of truth for ``-900k`` eligibility (picker, resolution, /model validation, wire stripping)."""
+    slug = _bare_codex_slug(model)
     if not slug or slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX):
         return False
     # Dated snapshots of the routable tier bases (gpt-5.6-sol-2026-07-09, gpt-6-sol-2026-09-22) also qualify.
     return slug in _CODEX_900K_ELIGIBLE_BASES or any(
         slug.startswith(base + "-") and _CODEX_900K_SNAPSHOT_RE.match(slug[len(base) + 1:]) for base in _CODEX_900K_SNAPSHOT_BASES
     )
+
+
+def _codex_variant_base(model: Optional[str]) -> Optional[str]:
+    """Lowercased eligible base of a VALID ``-900k`` variant, else None (``gpt-5.5-900k`` is an invalid alias)."""
+    slug = _bare_codex_slug(model)
+    base = slug[: -len(CODEX_CONTEXT_VARIANT_SUFFIX)] if slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX) else None
+    return base if base is not None and is_codex_900k_base(base) else None
 
 
 #: The registry row's Codex lane key (``lane_context.codex-oauth``, hermes-home ``model-registry.py``). It is the
@@ -2146,8 +2154,8 @@ def _row_codex_lane(model: Optional[str]) -> Optional[_RowCodexLane]:
 
     A built-in id never reads a row (:func:`agent.model_identity.model_identity`). The entry is read whole: a
     value that is not a positive integer (or a non-object entry) makes the row carry no Codex window, so every
-    answer for the id is main's. A slot name resolves first; a ``-900k`` spelling never has its own row here
-    (the caller passes the base id).
+    answer for the id is main's. A slot name resolves first. A ``-900k`` spelling never reads a row: the row
+    gives the canonical id (and its slots) a window, it does not create a ``-900k`` alias.
     """
     slug = _bare_codex_slug(model)
     if not slug or slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX):
@@ -2177,55 +2185,11 @@ def _row_codex_lane(model: Optional[str]) -> Optional[_RowCodexLane]:
         return None
 
 
-def _row_codex_900k_base(model: Optional[str]) -> bool:
-    """A registry row makes a non-built-in id ``-900k``-eligible with a verified window above the advertised one."""
+def _row_codex_large_window(model: Optional[str]) -> Optional[int]:
+    """The row's verified Codex window for a NON-built-in canonical id or slot when it is above the advertised one,
+    else None. Used for the bare id under the ``large`` policy only; it makes no ``-900k`` alias."""
     lane = _row_codex_lane(model)
-    return bool(lane and lane.verified and lane.verified > (lane.advertised or 0))
-
-
-def is_codex_900k_base(model: Optional[str]) -> bool:
-    """Single source of truth for ``-900k`` eligibility (picker, resolution, /model validation, wire stripping)."""
-    slug = _bare_codex_slug(model)
-    return _builtin_codex_900k_base(slug) or _row_codex_900k_base(model)
-
-
-def _builtin_codex_variant_base(model: Optional[str]) -> Optional[str]:
-    """:func:`_codex_variant_base` from the built-in tables only (model_identity's spelling alias; reads no row)."""
-    slug = _bare_codex_slug(model)
-    base = slug[: -len(CODEX_CONTEXT_VARIANT_SUFFIX)] if slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX) else None
-    return base if base is not None and _builtin_codex_900k_base(base) else None
-
-
-def _codex_variant_base(model: Optional[str]) -> Optional[str]:
-    """Lowercased eligible base of a VALID ``-900k`` variant, else None (``gpt-5.5-900k`` is an invalid alias)."""
-    slug = _bare_codex_slug(model)
-    base = slug[: -len(CODEX_CONTEXT_VARIANT_SUFFIX)] if slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX) else None
-    if base is None:
-        return None
-    if _builtin_codex_900k_base(base):
-        return base
-    # A row-eligible base must be the id itself, not a slot name: ``astra-900k`` would strip to ``astra`` on
-    # the wire (built-in ``sol-900k`` is not a variant either).
-    return base if _row_codex_900k_base(base) and _row_canonical(base) == base else None
-
-
-def row_codex_backend_wire_model(model: str) -> str:
-    """Wire model for a chat_completions ``codex_subscription_backend`` proxy (cpa): a VALID ``-900k`` alias made
-    eligible only by a registry row loses its suffix (the proxy serves only the base id). Built-in spellings go
-    out exactly as on main."""
-    base = _codex_variant_base(model)
-    if base is None or _builtin_codex_900k_base(base):
-        return model
-    return strip_codex_context_variant_suffix(model)
-
-
-def _row_canonical(model: str) -> str:
-    try:
-        from agent.model_identity import model_identity
-
-        return model_identity(model).canonical
-    except Exception:
-        return ""
+    return lane.verified if lane and lane.verified and lane.verified > (lane.advertised or 0) else None
 
 
 def is_codex_context_variant(model: Optional[str]) -> bool:
@@ -2325,7 +2289,7 @@ def codex_uses_large_window(model: Optional[str]) -> bool:
         return True
     return (
         codex_context_policy() == CODEX_CONTEXT_POLICY_LARGE
-        and is_codex_900k_base(model)
+        and (is_codex_900k_base(model) or _row_codex_large_window(model) is not None)
     )
 
 
@@ -2343,14 +2307,13 @@ def _verified_codex_ctx_for_slug(model_bare: str) -> Optional[int]:
         slug = _bare_codex_slug(model_bare)
         if codex_context_policy() == CODEX_CONTEXT_POLICY_LARGE and is_codex_900k_base(slug):
             base = slug
+        elif codex_context_policy() == CODEX_CONTEXT_POLICY_LARGE:
+            return _row_codex_large_window(slug)  # a NON-built-in id's registry row; no -900k alias
         else:
             return None
     exact = _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT.get(base)
     if exact is not None:
         return exact
-    if not _builtin_codex_900k_base(base):  # eligible only through its registry row
-        lane = _row_codex_lane(base)
-        return lane.verified if lane else None
     return next((ctx for key, ctx in _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_PREFIXES.items() if base == key or base.startswith((key + "-", key + "."))), None)
 
 
@@ -2517,7 +2480,7 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
     if row_lane is not None:
         if row_lane.advertised:
             return _apply_verified_bump(row_lane.advertised, "fallback")
-        verified = _verified_codex_ctx_for_slug(model_bare)  # a row with only `verified`: large policy or -900k
+        verified = _verified_codex_ctx_for_slug(model_bare)  # a row with only `verified`: large policy
         if verified:
             return verified, "fallback"
     hit = _longest_key_match(_CODEX_OAUTH_CONTEXT_FALLBACK, lookup_bare.lower())

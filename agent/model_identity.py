@@ -111,9 +111,9 @@ def _spellings(bare: str) -> list[str]:
         dated = _ANTHROPIC_RELEASE_DATE_RE.match(hyphen)  # claude-haiku-4-5-20251001 -> claude-haiku-4-5
         if dated:
             out.append(dated.group(1))
-    from agent.model_metadata import _CODEX_900K_SNAPSHOT_BASES, _CODEX_900K_SNAPSHOT_RE, _builtin_codex_variant_base
+    from agent.model_metadata import _CODEX_900K_SNAPSHOT_BASES, _CODEX_900K_SNAPSHOT_RE, _codex_variant_base
 
-    base = _builtin_codex_variant_base(bare)  # a VALID built-in -900k picker alias -> its base (reads no row)
+    base = _codex_variant_base(bare)  # a VALID -900k picker alias -> its base
     if base:
         out.append(base)
     for slug in (bare, base or ""):
