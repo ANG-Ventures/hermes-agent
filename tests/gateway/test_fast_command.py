@@ -170,7 +170,7 @@ def test_turn_route_fails_closed_for_proxy_gpt_model():
         (
             "openai-codex",
             "codex_responses",
-            "gpt-5.5",
+            "gpt-6.3-astra",
             {"service_tier": "priority"},
         ),
         (
@@ -298,7 +298,7 @@ async def test_fast_status_and_toggle_replies_use_i18n(monkeypatch, tmp_path):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
     runner._resolve_configured_session_route_identity = MagicMock(
-        return_value=("gpt-5.5", "openai-codex", "codex_responses")
+        return_value=("gpt-6.3-astra", "openai-codex", "codex_responses")
     )
 
     assert await runner._handle_fast_command(
@@ -325,13 +325,45 @@ async def test_fast_status_and_toggle_replies_use_i18n(monkeypatch, tmp_path):
 
     monkeypatch.setattr("gateway.slash_commands.atomic_config_write", _fail_write)
     runner._resolve_configured_session_route_identity.return_value = (
-        "gpt-5.5",
+        "gpt-6.3-astra",
         "openai-codex",
         "codex_responses",
     )
     assert await runner._handle_fast_command(
         _make_event("/fast normal")
     ) == "gateway.fast.route_session_only"
+
+
+@pytest.mark.asyncio
+async def test_fast_on_cpa_slot_seat_is_accepted_and_reaches_the_turn(monkeypatch, tmp_path):
+    """`/m astra` + `/fast`, `/m sol` + `/fast ultrafast` on the cpa route (t_73729dda)."""
+    from hermes_cli import model_registry
+
+    monkeypatch.setattr(model_registry, "slot_view", lambda: {"astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol"})
+    runner = _make_runner()
+    translator = MagicMock(side_effect=lambda key, **_kwargs: key)
+    monkeypatch.setattr("gateway.slash_commands_model.t", translator)
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    runner._resolve_configured_session_route_identity = MagicMock(
+        return_value=("astra", "cpa", "chat_completions")
+    )
+    assert await runner._handle_fast_command(_make_event("/fast fast")) == "gateway.fast.route_saved"
+    assert await runner._handle_fast_command(_make_event("/fast ultrafast")) == "gateway.fast.route_unavailable"
+
+    runner._resolve_configured_session_route_identity.return_value = ("sol", "cpa", "chat_completions")
+    assert await runner._handle_fast_command(_make_event("/fast ultrafast")) == "gateway.fast.route_saved"
+
+    runtime = {"provider": "cpa", "api_mode": "chat_completions", "base_url": "http://127.0.0.1:18812/v1"}
+    runner._service_tier = "ultrafast"
+    route = runner._resolve_turn_agent_config("hi", "sol", dict(runtime))
+    assert route["request_overrides"]["service_tier"] == "ultrafast"
+    runner._service_tier = "priority"
+    route = runner._resolve_turn_agent_config("hi", "astra", dict(runtime))
+    assert route["request_overrides"]["service_tier"] == "priority"
+    runner._service_tier = "priority"
+    route = runner._resolve_turn_agent_config("hi", "kimi-k3.1-pro", dict(runtime))
+    assert "service_tier" not in route["request_overrides"]
 
 
 @pytest.mark.asyncio
@@ -342,7 +374,7 @@ async def test_fast_persistence_failure_is_honestly_process_wide(
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
     runner._resolve_configured_session_route_identity = MagicMock(
-        return_value=("gpt-5.5", "openai-codex", "codex_responses")
+        return_value=("gpt-6.3-astra", "openai-codex", "codex_responses")
     )
     monkeypatch.setattr(
         "gateway.slash_commands.atomic_config_write",
@@ -361,8 +393,8 @@ async def test_fast_persistence_failure_is_honestly_process_wide(
     }
     # _service_tier belongs to the runner, so two distinct response scopes see
     # the same fallback state until restart.
-    first = runner._resolve_turn_agent_config("s1", "gpt-5.5", runtime)
-    second = runner._resolve_turn_agent_config("s2", "gpt-5.5", runtime)
+    first = runner._resolve_turn_agent_config("s1", "gpt-6.3-astra", runtime)
+    second = runner._resolve_turn_agent_config("s2", "gpt-6.3-astra", runtime)
     assert first["request_overrides"] == second["request_overrides"] == {
         "service_tier": "priority"
     }
@@ -418,7 +450,7 @@ async def test_fast_status_uses_persisted_session_route_without_credentials(
 
     assert "openai-codex/gpt-5.6-sol" in response
     assert "Codex Fast" in response
-    assert "GPT-5.5" in response
+    assert "GPT-6.3-ASTRA" in response
     assert "claude" not in response.lower()
 
 
@@ -801,7 +833,7 @@ def test_model_switch_note_derives_api_mode_when_result_omits_it():
     runner = _make_runner()
     runner._service_tier = "priority"
     result = SimpleNamespace(
-        new_model="gpt-5.5",
+        new_model="gpt-6.3-astra",
         target_provider="openai-codex",
     )
 
@@ -1067,7 +1099,7 @@ async def test_gateway_runner_accepts_bounded_fast_modes(monkeypatch, tmp_path, 
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
     runner._resolve_configured_session_route_identity = MagicMock(
-        return_value=("gpt-5.5", "openai-codex", "codex_responses")
+        return_value=("gpt-6.3-astra", "openai-codex", "codex_responses")
     )
     event = _make_event(f"/fast {mode}")
     session_key = runner._session_key_for_source(event.source)
@@ -1087,7 +1119,7 @@ async def test_session_fast_tier_survives_gateway_restart(monkeypatch, tmp_path)
     --global write clears it so the global default wins after the next restart too."""
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
-    route = MagicMock(return_value=("gpt-5.5", "openai-codex", "codex_responses"))
+    route = MagicMock(return_value=("gpt-6.3-astra", "openai-codex", "codex_responses"))
     event = _make_event("/fast cold")
 
     first = _make_runner()
@@ -1099,11 +1131,11 @@ async def test_session_fast_tier_survives_gateway_restart(monkeypatch, tmp_path)
     assert restarted._resolve_session_service_tier(session_key=session_key) == "cold"
     assert restarted._resolve_session_service_tier(session_key="other-session") is None
 
-    monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda config=None: "gpt-5.5")
+    monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda config=None: "gpt-6.3-astra")
     restarted._resolve_configured_session_route_identity = route
     monkeypatch.setattr(
         gateway_run.GatewayRunner, "_configured_route_identity",
-        staticmethod(lambda _cfg: ("gpt-5.5", "openai-codex", "codex_responses")),
+        staticmethod(lambda _cfg: ("gpt-6.3-astra", "openai-codex", "codex_responses")),
     )
     assert "saved" in await restarted._handle_fast_command(_make_event("/fast normal --global"))
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {"agent": {"service_tier": "fast"}})

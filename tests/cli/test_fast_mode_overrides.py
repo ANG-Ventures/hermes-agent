@@ -28,7 +28,7 @@ sys.modules.setdefault("fal_client", types.SimpleNamespace())
 CAPABILITY_MATRIX = [
     # (model, provider, api_mode, tier, expected overrides)
     ("gpt-5.5", "openai-api", "codex_responses", "priority", {"service_tier": "priority"}),
-    ("gpt-5.5", "openai-codex", "codex_responses", "priority", {"service_tier": "priority"}),
+    ("gpt-6.3-astra", "openai-codex", "codex_responses", "priority", {"service_tier": "priority"}),
     ("gpt-6-astra", "openai-api", "codex_responses", "ultrafast", {"service_tier": "ultrafast"}),
     ("openai/gpt-6-astra", "openai", "codex_responses", "ultrafast", {"service_tier": "ultrafast"}),
     ("gpt-6-astra", "openai-codex", "codex_responses", "ultrafast", {"service_tier": "ultrafast"}),
@@ -67,10 +67,10 @@ def test_default_tier_argument_keeps_priority_contract():
     """Omitting ``tier`` is the pre-ultrafast behavior, byte for byte."""
     from hermes_cli.models import resolve_fast_mode_capability
 
-    for provider, expected in (("openai-api", "priority"), ("openai-codex", "priority")):
+    for provider, model in (("openai-api", "gpt-5.5"), ("openai-codex", "gpt-6.3-astra")):
         assert resolve_fast_mode_capability(
-            model="gpt-5.5", provider=provider, api_mode="codex_responses"
-        ).request_overrides == {"service_tier": expected}
+            model=model, provider=provider, api_mode="codex_responses"
+        ).request_overrides == {"service_tier": "priority"}
 
 
 def test_model_only_overrides_accept_tier():
@@ -118,8 +118,8 @@ def _runtime(provider="openai-codex", api_mode="codex_responses", **extra):
     "tier, model, expected",
     [
         ("ultrafast", "gpt-6-astra", {"service_tier": "ultrafast"}),
-        ("priority", "gpt-5.5", {"service_tier": "priority"}),
-        ("ultrafast", "gpt-5.5", {}),
+        ("priority", "gpt-6.3-astra", {"service_tier": "priority"}),
+        ("ultrafast", "gpt-6.3-astra", {}),
         (None, "gpt-6-astra", {}),
     ],
 )
@@ -154,8 +154,8 @@ def test_gateway_turn_route_merges_tier_over_provider_overrides():
     "tier, model, expected",
     [
         ("ultrafast", "gpt-6-astra", {"service_tier": "ultrafast"}),
-        ("priority", "gpt-5.5", {"service_tier": "priority"}),
-        ("ultrafast", "gpt-5.5", {}),
+        ("priority", "gpt-6.3-astra", {"service_tier": "priority"}),
+        ("ultrafast", "gpt-6.3-astra", {}),
     ],
 )
 def test_cli_turn_route_carries_tier(tier, model, expected):
@@ -393,7 +393,8 @@ def test_served_tier_is_per_call_not_sticky():
     assert agent._served_service_tier is None
 
 
-def test_cli_fast_fast_refused_on_ultrafast_only_route():
+def test_cli_fast_ultrafast_refused_on_priority_only_route():
+    """The Codex catalog lists only ``priority`` for gpt-6.3-astra (t_73729dda)."""
     import cli
 
     stub = SimpleNamespace(
@@ -401,18 +402,17 @@ def test_cli_fast_fast_refused_on_ultrafast_only_route():
         provider="openai-codex",
         requested_provider="openai-codex",
         api_mode="codex_responses",
-        model="gpt-6-astra",
+        model="gpt-6.3-astra",
         agent=None,
     )
     stub._fast_command_available = lambda: cli.HermesCLI._fast_command_available(stub)
-    with patch.object(cli, "_cprint") as cprint:
-        cli.HermesCLI._handle_fast_command(stub, "/fast fast")
-    assert stub.service_tier is None
-    assert any("ultrafast" in str(c) for c in cprint.call_args_list)
-
     with patch.object(cli, "_cprint"), patch.object(cli, "save_config_value"):
         cli.HermesCLI._handle_fast_command(stub, "/fast ultrafast")
-    assert stub.service_tier == "ultrafast"
+    assert stub.service_tier is None
+
+    with patch.object(cli, "_cprint"), patch.object(cli, "save_config_value"):
+        cli.HermesCLI._handle_fast_command(stub, "/fast fast")
+    assert stub.service_tier == "priority"
 
 
 def test_slash_mirror_routes_tier_into_request_overrides():

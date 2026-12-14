@@ -1,0 +1,108 @@
+{
+  "_header": [
+    "Copied from the Mac Studio's ~/.codex/models_cache.json (the official Codex client's model catalog).",
+    "Only slug, visibility and service_tiers[].id are kept. Pinned by tests/cli/test_codex_service_tier_table.py",
+    "against hermes_cli.fast_mode_contracts.CODEX_SERVICE_TIERS (every visibility=list row).",
+    "Refresh: ssh studio 'cat ~/.codex/models_cache.json' | python3 -c \"import json,sys; d=json.load(sys.stdin); print(json.dumps({'_header': <keep>, 'client_version': d['client_version'], 'fetched_at': d['fetched_at'], 'models': [{'slug': m['slug'], 'visibility': m.get('visibility'), 'service_tiers': [t['id'] for t in m.get('service_tiers') or []]} for m in d['models']]}, indent=2))\"",
+    "then add or edit the one CODEX_SERVICE_TIERS row the test names."
+  ],
+  "client_version": "0.177.1",
+  "fetched_at": "2026-12-14T04:57:04.062463Z",
+  "models": [
+    {
+      "slug": "gpt-6.3-astra",
+      "visibility": "list",
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "gpt-6.2-sol",
+      "visibility": "list",
+      "service_tiers": [
+        "priority",
+        "ultrafast"
+      ]
+    },
+    {
+      "slug": "gpt-6.2-astra",
+      "visibility": "list",
+      "service_tiers": [
+        "priority",
+        "ultrafast"
+      ]
+    },
+    {
+      "slug": "gpt-reserve",
+      "visibility": "hide",
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "gpt-6.1-terra",
+      "visibility": "list",
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "gpt-6.1-sol",
+      "visibility": "list",
+      "service_tiers": [
+        "priority",
+        "ultrafast"
+      ]
+    },
+    {
+      "slug": "gpt-6-astra",
+      "visibility": "list",
+      "service_tiers": [
+        "priority",
+        "ultrafast"
+      ]
+    },
+    {
+      "slug": "gpt-6-sol",
+      "visibility": "list",
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "gpt-6-luna",
+      "visibility": "list",
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "gpt-5.6-sol",
+      "visibility": "hide",
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "gpt-5.6-terra",
+      "visibility": "hide",
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "gpt-5.6-luna",
+      "visibility": "list",
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "codex-auto-review",
+      "visibility": "hide",
+      "service_tiers": [
+        "priority"
+      ]
+    }
+  ]
+}

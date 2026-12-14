@@ -42,13 +42,48 @@ OPENAI_PRIORITY_SOURCE_MODELS: tuple[str, ...] = (
 )
 
 
-# Codex Fast models admitted from the live Codex backend, not the docs page above.
-# gpt-6.3-astra (t_6513f937, 2026-12-12, ACE-AI, clanker codex seat): /codex/models lists
-# service_tiers [{"id": "priority", "name": "Fast"}] for it, and service_tier="priority"
-# answers 200 on /codex/responses. The wire value is "priority": the backend answers
-# 400 "Unsupported service_tier: fast" to "fast" for every model (gpt-5.5, gpt-5.4,
-# gpt-6.2-sol, gpt-6.3-astra) on the same date.
-CODEX_FAST_LIVE_MEASURED: tuple[str, ...] = ("gpt-6.3-astra",)
+# THE Codex service-tier table: model id -> the tier ids the official Codex catalog lists for it
+# (``~/.codex/models_cache.json`` ``service_tiers``, client 0.177.1, fetched 2026-12-14, every
+# ``visibility: list`` row). Fast is offered where it lists ``priority``, Ultrafast where it lists
+# ``ultrafast``. The wire value for Fast is ``priority``: the backend answers 400 "Unsupported
+# service_tier: fast" to ``fast`` (t_6513f937). Pinned to a copy of the catalog by
+# tests/cli/test_codex_service_tier_table.py; a catalog change is a fixture refresh plus one row.
+# Ultrafast through the same ids was measured ~10x on gpt-6.2-sol (native and cpa, t_73729dda).
+CODEX_SERVICE_TIERS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "gpt-6-astra": frozenset({"priority", "ultrafast"}),
+        "gpt-6.1-sol": frozenset({"priority", "ultrafast"}),
+        "gpt-6.2-sol": frozenset({"priority", "ultrafast"}),
+        "gpt-6.2-astra": frozenset({"priority", "ultrafast"}),
+        "gpt-6.3-astra": frozenset({"priority"}),
+        "gpt-6.1-terra": frozenset({"priority"}),
+        "gpt-6-sol": frozenset({"priority"}),
+        "gpt-6-luna": frozenset({"priority"}),
+        "gpt-5.6-luna": frozenset({"priority"}),
+    }
+)
+
+
+def _codex_ids_with(tier: str) -> tuple[str, ...]:
+    return tuple(model for model, tiers in CODEX_SERVICE_TIERS.items() if tier in tiers)
+
+
+def codex_table_id(model_id: Optional[str]) -> str:
+    """The CODEX_SERVICE_TIERS key for *model_id*: a slot name (``astra``, ``cpa/sol``) resolves to
+    its current id first (``agent.model_identity``), lane/vendor prefixes drop. ``""`` when absent."""
+    try:
+        from agent.model_identity import model_identity
+
+        canonical = model_identity(model_id).canonical
+    except Exception:
+        canonical = str(model_id or "").strip().lower()
+    canonical = canonical.rsplit("/", 1)[-1]
+    return canonical if canonical in CODEX_SERVICE_TIERS else ""
+
+
+def codex_service_tiers(model_id: Optional[str]) -> frozenset[str]:
+    """Tier ids the Codex catalog lists for *model_id* (slot names resolved); empty when unlisted."""
+    return CODEX_SERVICE_TIERS.get(codex_table_id(model_id), frozenset())
 
 
 def _contract(*, source_url: str, models: tuple[str, ...]) -> Mapping[str, Any]:
@@ -80,7 +115,7 @@ FAST_MODE_CAPABILITY_CATALOG: Mapping[str, Mapping[str, Any]] = MappingProxyType
         ),
         "codex_fast": _contract(
             source_url="https://developers.openai.com/codex/speed",
-            models=("gpt-5.5", "gpt-5.4", *CODEX_FAST_LIVE_MEASURED),
+            models=_codex_ids_with("priority"),
         ),
         # Opus 4.7 is intentionally absent. Anthropic deprecated its Fast
         # contract on 2026-06-25 and will reject speed=fast after 2026-07-24.
@@ -107,13 +142,12 @@ FAST_MODE_CAPABILITY_CATALOG: Mapping[str, Mapping[str, Any]] = MappingProxyType
 # gpt-6.2-astra, gpt-6.2-sol, gpt-6-astra, or gpt-6.1-sol"; Ultrafast for both
 # 6.2 models is US data residency only. The Codex backend answered 200 to
 # service_tier=ultrafast for both on 2026-11-19 (t_1b32cc25).
-# Kept separate from FAST_MODE_CAPABILITY_CATALOG so the Priority/Fast contracts
-# (and their dated snapshot tests) stay untouched.
+# The model list is the ``ultrafast`` rows of CODEX_SERVICE_TIERS (same four ids).
 ULTRAFAST_CAPABILITY_CONTRACT: Mapping[str, Any] = MappingProxyType(
     {
         "source_url": "https://developers.openai.com/api/docs/guides/ultrafast-mode",
         "checked_date": "2026-11-19",
-        "models": ("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"),
+        "models": _codex_ids_with("ultrafast"),
     }
 )
 
@@ -183,7 +217,9 @@ _SERVED_TIER_FOR_REQUEST: Mapping[str, str] = MappingProxyType(
 # reasoning low: response.completed reports ``default`` for ultrafast, priority
 # and no-tier requests alike, while ultrafast ran ~3x faster (4.7 s vs 13.8 s).
 # The value is still recorded; it just cannot prove a downgrade there.
-SERVED_TIER_ECHO_UNRELIABLE_PROVIDERS = frozenset({"openai-codex"})
+# cpa (the local proxy in front of the same backend) passes the tier through and reads ``default``
+# on every request too, including 10x Ultrafast ones (t_73729dda, 2026-12-13).
+SERVED_TIER_ECHO_UNRELIABLE_PROVIDERS = frozenset({"openai-codex", "cpa"})
 
 
 def service_tier_downgraded(requested: Any, served: Any) -> bool:

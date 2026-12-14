@@ -44,7 +44,6 @@ from hermes_cli.models_catalog_static import (
     _LIVE_FIRST_PICKER_PROVIDERS,
     _MODELS_DEV_PREFERRED,
     _OPENAI_FAST_MODE_PREFIXES,
-    _OPENAI_ULTRAFAST_MODELS,
     _PROVIDER_ALIASES,
     _PROVIDER_LABELS,
     _PROVIDER_MODELS,
@@ -85,6 +84,7 @@ from hermes_cli.models_catalog_static import ProviderEntry
 from hermes_cli.fast_mode_contracts import (
     FAST_MODE_CAPABILITY_CATALOG,
     ULTRAFAST_CAPABILITY_CONTRACT,
+    codex_service_tiers,
     normalize_fast_model_id,
 )
 from hermes_cli import provider_seam
@@ -1398,7 +1398,7 @@ def _resolve_ultrafast_capability(
     """
     native = (
         provider in {"openai", "openai-api"} and api_mode == "codex_responses"
-    ) or (provider == "openai-codex" and api_mode == "codex_responses")
+    ) or (provider == "openai-codex" and api_mode == "codex_responses") or _is_cpa_route(provider, api_mode)
     supported = native and model_supports_ultrafast(model)
     if supported:
         reason = None
@@ -1450,7 +1450,22 @@ def resolve_fast_mode_capability(
     base = _fast_model_base(model)
     route = f"{normalized_provider}/{base or '<unset>'}"
 
-    if base_url and not _fast_mode_route_supported(model, provider, base_url):
+    if normalized_provider == "openai-elr":
+        # Owner decision pending (t_73729dda): not built here.
+        return FastModeCapability(
+            supported=False,
+            family="unsupported",
+            request_overrides={},
+            reason=(
+                f"`{route}` is the API-credit relay; Priority/Ultrafast there is billed at a "
+                "higher API rate, so no fast tier is sent on it."
+            ),
+        )
+
+    # cpa is the local proxy in front of the Codex backend: its base_url is the proxy by design,
+    # so a Codex-table id on it skips the first-party-host gate (any other id keeps it).
+    cpa_codex = _is_cpa_route(normalized_provider, normalized_mode) and bool(codex_service_tiers(model))
+    if base_url and not cpa_codex and not _fast_mode_route_supported(model, provider, base_url):
         return FastModeCapability(
             supported=False,
             family="unsupported",
@@ -1499,9 +1514,9 @@ def resolve_fast_mode_capability(
     if (
         normalized_provider == "openai-codex"
         and normalized_mode == "codex_responses"
-    ):
+    ) or cpa_codex:
         models = codex_contract["models"]
-        supported = base in models
+        supported = "priority" in codex_service_tiers(model)
         return FastModeCapability(
             supported=supported,
             family="codex_fast",
@@ -1704,11 +1719,24 @@ def _fast_mode_route_supported(
 
 
 def model_supports_ultrafast(model_id: Optional[str]) -> bool:
-    """OpenAI Ultrafast (``service_tier: "ultrafast"``) is published per model, not per family."""
+    """OpenAI Ultrafast (``service_tier: "ultrafast"``) is published per model, not per family.
+    Read from the one Codex tier table; a slot name resolves to its id first."""
     from agent.model_metadata import strip_codex_context_variant_suffix
 
-    base = _strip_vendor_prefix(strip_codex_context_variant_suffix(str(model_id or ""))).split(":")[0]
-    return base in _OPENAI_ULTRAFAST_MODELS
+    base = strip_codex_context_variant_suffix(str(model_id or "")).split(":")[0]
+    return "ultrafast" in codex_service_tiers(base)
+
+
+#: The cpa proxy's transports that carry a top-level ``service_tier`` (it serves /v1/chat/completions).
+_CPA_FAST_API_MODES = frozenset({"", "chat_completions", "codex_responses"})
+
+
+def _is_cpa_route(provider: Optional[str], api_mode: Optional[str]) -> bool:
+    """The cpa lane (local proxy to the Codex backend; passes ``service_tier`` through, t_73729dda)."""
+    return (
+        str(provider or "").strip().lower() == "cpa"
+        and str(api_mode or "").strip().lower() in _CPA_FAST_API_MODES
+    )
 
 
 def resolve_fast_mode_overrides(
