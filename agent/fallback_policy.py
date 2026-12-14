@@ -1609,6 +1609,44 @@ def _window_cause(row: Mapping[str, Any], t: str) -> Optional[str]:
     return words
 
 
+def _has_error_evidence(row: Mapping[str, Any]) -> bool:
+    """True when the ledger captured error evidence it could not class: error
+    text (``err_head``/``err_text``, or ``err_hash`` for statusless exception
+    text) or an HTTP status. The runtime's own stale-call give-up text with no
+    status is not evidence: it is the timeout class itself. One predicate for
+    the head label and the detail, so the two cannot disagree (t_11b1ba0e,
+    Prism 6dbcf5534935)."""
+    if row.get("http_status") is not None:
+        return True
+    if row.get("stale_giveup"):
+        return False
+    return bool(row.get("err_head") or row.get("err_text") or row.get("err_hash"))
+
+
+def _reason_only_cause(row: Mapping[str, Any]) -> Optional[str]:
+    """The head label's own words for an unclassified row with no error
+    evidence (no text, no HTTP status), or whose only text is the runtime's
+    own stale-call give-up: the runtime reason is then the only classification
+    there is, and the head already renders it, so the detail reads the same
+    class instead of ``unclassified error`` (t_11b1ba0e: "(connection
+    dropped): ... — unclassified error"). Any other text (``err_hash`` set by
+    the ledger) keeps the floor and its dead-letter evidence. None when the
+    reason has no label of its own (the head falls to its generic floor too)."""
+    if _has_error_evidence(row):
+        return None
+    reason = row.get("display_reason") or row.get("reason")
+    if not reason:
+        return None
+    from agent.chat_completion_helpers import (
+        _fallback_reason_label,
+        _fallback_reason_label_is_floor,
+    )
+
+    if _fallback_reason_label_is_floor(reason):
+        return None
+    return _fallback_reason_label(reason)
+
+
 def _cause_phrase(row: Mapping[str, Any]) -> str:
     cls = row.get("trigger_class") or "unclassified"
     if cls == "unclassified" and row.get("display_reason") == "content_policy_blocked":
@@ -1616,6 +1654,10 @@ def _cause_phrase(row: Mapping[str, Any]) -> str:
         # ``display_reason``) names what the ledger could not: rider and label
         # agree; routing still uses trigger_class (t_b163e2e6).
         cls = "refusal"
+    if cls == "unclassified":
+        by_reason = _reason_only_cause(row)
+        if by_reason:
+            return by_reason
     if cls == INVALID_RESPONSE_CLASS:
         return invalid_response_cause(row)
     if cls == LANE_INCAPABLE_CLASS and not _bridge_code(row):
@@ -1782,7 +1824,14 @@ def _hop_segment(hop: Optional[str], seat: str, status: Any) -> str:
         "client→cli": f"to {seat} CLI (direct)",
         "cli→anthropic": f"(Anthropic {st}) via {seat} CLI",
         "bridge→dpx": f"at the DPX alias layer (ours, not Anthropic) on {seat}",
-    }.get(hop or "", f"on {seat} ({HOP_UNKNOWN})")
+    }.get(hop or "", _unknown_hop_on(seat))
+
+
+def _unknown_hop_on(seat: str) -> str:
+    """``on <seat> (hop unknown)``; an all-subs claim spans every seat, so it
+    has no single hop to be unknown (t_11b1ba0e: "model quota exhausted on all
+    subs (hop unknown)" while the relay logged each seat it tried)."""
+    return "on all subs" if seat == "all subs" else f"on {seat} ({HOP_UNKNOWN})"
 
 
 def _hms(ts: float, tz: Optional[_dt.tzinfo]) -> _dt.datetime:
@@ -1898,11 +1947,15 @@ def _seat_absent_words(row: Mapping[str, Any], body: str) -> str:
     (``relay sent no seat`` / ``relay sent no headers``, set by the ledger from
     the attempt block's relay headers), never a bare ``sub unknown``. A row
     without that evidence (hand-built, recovery) keeps the old wording."""
+    from agent.fallback_events import SEAT_ABSENT_NO_HEADERS
+
     absent = row.get("seat_absent")
     if not absent or row.get("seat"):
         return body
-    return body.replace(f"({SUB_UNKNOWN})", f"({absent})").replace(
-        _HOP_SUB_UNKNOWN_SEG, f"({HOP_UNKNOWN}, {absent})")
+    # No headers at all means no hop header either: "relay sent no headers"
+    # already says why, so it does not also claim "hop unknown" (t_11b1ba0e).
+    both = f"({absent})" if absent == SEAT_ABSENT_NO_HEADERS else f"({HOP_UNKNOWN}, {absent})"
+    return body.replace(f"({SUB_UNKNOWN})", f"({absent})").replace(_HOP_SUB_UNKNOWN_SEG, both)
 
 
 def cause_rider_with_floors(row: Mapping[str, Any], *, seat_names: bool = True,
@@ -2217,9 +2270,11 @@ FABLE_CAP_HEAD = "Fable weekly cap"
 
 
 # FailoverReasons whose head label is read off the HTTP status / exception alone
-# ("provider overloaded" for any 503): a cause claim only the ledger class can back.
+# ("provider overloaded" for any 503, "rate limit" for any 429): a cause claim
+# only the ledger class can back (Prism #996 98bf8fcdc839 for rate_limit).
 _STATUS_CAUSE_REASONS = frozenset({"overloaded", "server_error", "pool_stalled",
-                                   "session_busy", "pool_pressure", "timeout"})
+                                   "session_busy", "pool_pressure", "timeout",
+                                   "rate_limit"})
 
 
 def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
@@ -2261,7 +2316,7 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
             return entry.cause
     if (cls in (None, "unclassified") and cause == UNCLASSIFIED_CAUSE
             and row.get("reason") in _STATUS_CAUSE_REASONS
-            and (row.get("err_head") or row.get("http_status") is not None)):
+            and _has_error_evidence(row)):
         # The ledger read the error and could not class it, so a status-derived
         # capacity/connection label ("provider overloaded" for any 503) is a
         # claim nothing backs: label and detail come from the one class

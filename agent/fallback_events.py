@@ -1739,6 +1739,8 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
             r_hop = normalize_hop(RELAY_SYNTHETIC_HOP[synthetic])
         if synthetic and not row.get("relay_error"):
             row["relay_error"] = synthetic
+        if trigger_class == "unclassified" and is_stale_giveup(text):
+            row["stale_giveup"] = 1   # notice only, not a ledger column (t_11b1ba0e)
         if r_hop and not row.get("hop"):
             row["hop"] = r_hop
         # t_ee435256: the lane door (hop ``front``) refused with its own stated cause. Not in the
@@ -1898,6 +1900,18 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
             "floor": dict(pending.get("floor") or {}) if pending else {},
         }
     return row
+
+
+# The runtime's own stale-call give-up text (chat_completion_helpers raises it as a
+# RuntimeError; error_classifier classes it ``timeout`` by these same two phrases). It is
+# a known message, not an unknown error: the banner reads the runtime reason for it
+# instead of flooring to ``unclassified error`` (t_11b1ba0e).
+_STALE_GIVEUP_NEEDLES = ("consecutive stale attempts", "aborting this call")
+
+
+def is_stale_giveup(text: Optional[str]) -> bool:
+    t = str(text or "").lower()
+    return bool(t) and all(n in t for n in _STALE_GIVEUP_NEEDLES)
 
 
 SEAT_ABSENT_NO_SEAT = "relay sent no seat"
