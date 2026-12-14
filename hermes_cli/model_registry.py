@@ -563,14 +563,16 @@ _pricing_logged: set[tuple[str, str]] = set()
 
 def _rates(block: Any) -> Optional[dict[str, str]]:
     """The PRICING_KEYS of ``block`` as decimal strings, or None when ``input`` or ``output`` is missing or any
-    rate is not a non-negative finite number."""
+    rate present is not a non-negative finite number. An omitted optional rate is fine; an explicit null is not."""
     if not isinstance(block, dict):
         return None
     out: dict[str, str] = {}
     for key in PRICING_KEYS:
-        value = block.get(key)
-        if value is None:
+        if key not in block:
             continue
+        value = block[key]
+        if value is None:
+            return None
         if isinstance(value, bool) or not isinstance(value, (int, float, str)):
             return None
         # Decimal, not float: a huge JSON integer must not raise OverflowError, and a
@@ -599,18 +601,19 @@ def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
     rate is not a non-negative number).
 
     A valid ``pricing.tiers`` of one tier adds ``tier_threshold_tokens`` and ``<rate>_above`` keys. An invalid
-    price (base or tier) is ignored whole with one log line: never base rates without the tier the row names.
+    price (base or tier, including an explicit null ``pricing``, ``tiers`` or rate) is ignored whole with one log
+    line: never base rates without the tier the row names. Omitted optional rates and ``tiers: []`` are valid.
     """
     row = _meta_row(model)
-    pricing = row.get("pricing") if row else None
-    if pricing is None:
+    if not row or "pricing" not in row:
         return None
+    pricing = row["pricing"]
     out = _rates(pricing)
     if out is None:
-        return _ignore_pricing(model, "no valid input and output rates")
-    tiers = pricing.get(PRICING_TIERS_KEY)
-    if tiers is None or tiers == []:
+        return _ignore_pricing(model, "no valid input and output rates (an explicit null rate is invalid)")
+    if PRICING_TIERS_KEY not in pricing or pricing[PRICING_TIERS_KEY] == []:
         return out
+    tiers = pricing[PRICING_TIERS_KEY]
     if not isinstance(tiers, list) or len(tiers) != 1:
         return _ignore_pricing(model, "pricing.tiers must be a list of at most one tier")
     tier = tiers[0]
