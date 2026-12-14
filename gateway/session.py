@@ -18,6 +18,7 @@ from typing import Callable, Dict, List, Optional, Any, Literal, NamedTuple
 from .config import Platform, GatewayConfig, HomeChannel, session_isolation_flags
 from .whatsapp_identity import canonical_whatsapp_identifier
 from utils import atomic_replace
+from agent.persistent_reasoning import is_persistent_config
 from hermes_state import RewindWouldOrphanError
 from gateway.session_identity import transport_profile_of
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
@@ -1633,6 +1634,8 @@ class SessionStore(
                     dict(old_entry.reasoning_override)
                     if preserve_route_preferences
                     and isinstance(old_entry.reasoning_override, dict)
+                    # persistent is an explicit per-session opt-in (t_470c9456): never carried into /new
+                    and not is_persistent_config(old_entry.reasoning_override)
                     else None
                 ),
             )

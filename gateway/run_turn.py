@@ -266,10 +266,11 @@ class GatewayTurnMixin:
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,
         user_config: Optional[dict] = None,
         persisted_route_lookup: Optional["PersistedSessionRouteLookup"] = None,
-        background: bool = False, with_origin: bool = False,
+        background: bool = False, with_origin: bool = False, refuse_fallback: bool = False,
     ) -> tuple:
         """Resolve model/runtime for a session: ``(model, runtime_kwargs)``, or with ``with_origin``
-        ``(model, runtime_kwargs, RouteOrigin)``.
+        ``(model, runtime_kwargs, RouteOrigin)``. ``refuse_fallback`` raises
+        ``SessionRouteUnavailableError`` instead of returning any route with ``RouteOrigin.fallback``.
 
         Priority (highest first): session ``/model`` → ``channel_overrides`` → global config/env
         (``_resolve_gateway_model(user_config)`` and default provider resolution).
@@ -387,6 +388,10 @@ class GatewayTurnMixin:
         # runner surfaces it through the agent's one-shot fallback notice (#74349).
         fallback_notice = runtime_kwargs.pop("_fallback_notice", None)
         runtime_model = runtime_kwargs.pop("model", None)
+        if refuse_fallback and (runtime_model or unavailable_override or fallback_notice):
+            # `/reasoning persistent` runs on the intended primary only (t_470c9456, Prism 286411fd2279): the
+            # same predicate as ``RouteOrigin.fallback``, raised before any notice or last-model write.
+            raise SessionRouteUnavailableError("the primary route is unavailable (a fallback would be used)")
         # Only a resolution-time fallback rung supplies a model here; its own tier is already in its
         # request_overrides and the session's /fast tier must not ride it (t_73729dda).
         pre_agent_rung = bool(runtime_model)
@@ -472,7 +477,8 @@ class GatewayTurnMixin:
 
     def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict,
                                    *, service_tier: Optional[str] = None,
-                                   origin: Optional[RouteOrigin] = None) -> dict:
+                                   origin: Optional[RouteOrigin] = None,
+                                   reasoning_config: Optional[dict] = None) -> dict:
         """Effective model/runtime config for one turn. With `/fast` priority on, fast-mode
         ``request_overrides`` are deep-merged OVER the per-provider ones so both reach the model.
 
@@ -480,7 +486,10 @@ class GatewayTurnMixin:
         state never decides it, so a concurrent turn of another session cannot change it.
         ``route["service_tier"]`` is the tier the turn's agent carries. On a resolution-time fallback
         rung (``origin.pre_agent_rung``) it is None: the rung's own tier is already in its request
-        overrides, and the session's static or auto/cold tier belongs to the primary (t_73729dda)."""
+        overrides, and the session's static or auto/cold tier belongs to the primary (t_73729dda).
+        ``reasoning_config`` is the session's: a persistent openai-codex session runs this turn on the
+        official Codex App Server (session only, t_470c9456)."""
+        from agent.persistent_reasoning import session_api_mode
         from gateway.run import _deep_merge_request_overrides
         from agent.fast_mode import STATIC_TIERS
         from hermes_cli.models import fast_gate_base_url, resolve_fast_mode_capability
@@ -493,6 +502,8 @@ class GatewayTurnMixin:
         }
         runtime["args"] = list(runtime["args"] or [])
         runtime["capabilities"] = dict(runtime["capabilities"] or {})
+        runtime["api_mode"] = session_api_mode(runtime["provider"], runtime["api_mode"], reasoning_config,
+                                              runtime["base_url"])
         base_request_overrides = dict(runtime_kwargs.get("request_overrides") or {})
         route = {
             "model": model,

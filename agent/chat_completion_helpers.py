@@ -2189,6 +2189,12 @@ def _reasoning_config_for_wire(agent):
     cfg = agent.reasoning_config
     ephemeral_off = _consume_ephemeral_reasoning_off(agent)
     if getattr(agent, "_reasoning_effort_rejected", False):
+        from agent.persistent_reasoning import PersistentReasoningUnsupported, is_persistent_config
+
+        if is_persistent_config(cfg):  # never drop an explicit persistent session to the route default
+            raise PersistentReasoningUnsupported(
+                "Persistent reasoning refused: the route rejected the persistent request. Nothing was sent. "
+                "Switch back with `/reasoning medium`.")
         # The route rejected the configured reasoning LEVEL itself (#100536: ``reasoning.effort:
         # max`` on an enabled config). Omit the reasoning fields for the rest of the session —
         # the route default — as the auxiliary ladder does; resending would 400 identically.
@@ -2495,6 +2501,10 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     # One-shot continuation override — consumed exactly once, on the FIRST
     # request this call builds (only one api_mode branch runs per invocation).
     reasoning_config = _reasoning_config_for_wire(agent)
+    from agent.persistent_reasoning import is_persistent_config, require_supported
+
+    if is_persistent_config(reasoning_config):
+        require_supported(agent)  # every route, fallbacks included: refuse, never clamp (t_470c9456)
     if tools_for_api is None:
         tools_for_api = agent.tools
     # The one place request_overrides are consumed: static /fast values are already pinned
@@ -3907,6 +3917,10 @@ def try_activate_fallback(
     # Phase 2 policy (fallback spec §4.1-4.3): the §4.2 construction-time
     # resume re-enters here with the chain index preset and must touch no
     # reason / cooldown / quota-gate / announce state.
+    from agent.persistent_reasoning import is_persistent_config
+
+    if is_persistent_config(getattr(agent, "reasoning_config", None)):
+        return False  # an explicit persistent session never fails over to another route (t_470c9456)
     from agent import fallback_wiring as _fw
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _provider_reset_delay, switch_deferred_by_reset,

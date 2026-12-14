@@ -269,3 +269,19 @@ class TestBranchPreservesReasoningFields:
         assert assistant["reasoning_details"] == REASONING_DETAILS
         assert assistant["codex_reasoning_items"] == CODEX_REASONING_ITEMS
         assert assistant["codex_message_items"] == CODEX_MESSAGE_ITEMS
+
+
+def test_branch_never_carries_the_persistent_opt_in(cli_instance, session_db, monkeypatch):
+    """Prism abd2c3423df1: the branch row and the live CLI both drop persistent (an explicit per-session opt-in)."""
+    import json
+
+    import cli as cli_mod
+    from agent.persistent_reasoning import persistent_config
+
+    monkeypatch.setattr(cli_mod, "CLI_CONFIG", {"agent": {"reasoning_effort": "high"}}, raising=False)
+    cli_instance.reasoning_config = persistent_config()
+    cli_mod.HermesCLI._handle_branch_command(cli_instance, "/branch trial-copy")
+    stored = session_db.get_session(cli_instance.session_id)["model_config"]
+    stored = json.loads(stored) if isinstance(stored, str) else stored
+    assert stored["reasoning_config"] == {"enabled": True, "effort": "high"}
+    assert cli_instance.reasoning_config == {"enabled": True, "effort": "high"}

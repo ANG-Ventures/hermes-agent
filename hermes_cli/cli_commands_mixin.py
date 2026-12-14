@@ -1409,11 +1409,20 @@ class CLICommandsMixin:
         if not isinstance(parent_prompt, str) or not parent_prompt:
             with suppress(Exception):
                 parent_prompt = (self._session_db.get_session(parent_session_id) or {}).get("system_prompt")
+        # Persistent reasoning is an explicit per-session opt-in (t_470c9456): the branch starts on the config
+        # effort instead, in its row and in this live CLI.
+        from agent.persistent_reasoning import is_persistent_config
+        branch_reasoning = self.reasoning_config
+        drop_persistent = is_persistent_config(branch_reasoning)
+        if drop_persistent:
+            from cli import CLI_CONFIG
+            from hermes_constants import resolve_reasoning_config
+            branch_reasoning = resolve_reasoning_config(CLI_CONFIG, self.model or "")
         try:
             self._session_db.create_session(
                 session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
                 model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
-                model_config={"max_iterations": self.max_turns, "reasoning_config": self.reasoning_config,
+                model_config={"max_iterations": self.max_turns, "reasoning_config": branch_reasoning,
                               "_branched_from": parent_session_id})
         except Exception as e:
             return _cp(f"  {_gt('branch.create_failed', error=e)}")
@@ -1438,6 +1447,11 @@ class CLICommandsMixin:
         if self.agent:
             self.agent.session_start = now
         _sync_agent_to_session(self, new_session_id, parent_session_id=parent_session_id, reason="branch")
+        if drop_persistent:
+            self.reasoning_config = branch_reasoning
+            _retire_agent(self)  # the next turn rebuilds off the persistent App Server route
+            _cp(_dim_line("  Persistent reasoning stays with the original session; the branch uses the config "
+                          "effort (`/reasoning persistent` to opt in here)."))
         msg_count = len([m for m in self.conversation_history if m.get("role") == "user"])
         _cp("  " + _tn("branch.branched", msg_count, title=branch_title),
             f"  {_t('branch.original_session', session_id=parent_session_id)}",
@@ -2578,10 +2592,12 @@ class CLICommandsMixin:
         from agent.reasoning_effort import effort_display_label
         raw = _command_arg(cmd)
         _route = (getattr(self, "provider", None), getattr(self, "model", None))
+        from agent import persistent_reasoning as _persistent
         if not raw:  # show current state
             rc = self.reasoning_config
             level = (_gt("reasoning.level_default") if rc is None else _gt("reasoning.level_disabled")
-                     if rc.get("enabled") is False else effort_display_label(rc.get("effort", "medium"), *_route))
+                     if rc.get("enabled") is False else _persistent.display_label()
+                     if _persistent.is_persistent_config(rc) else effort_display_label(rc.get("effort", "medium"), *_route))
             display_state = _t("reasoning.display_on") if self.show_reasoning else _t("reasoning.display_off")
             full_state = (_t("reasoning.full_state_full") if getattr(self, "reasoning_full", False)
                           else _t("reasoning.full_state_clamped"))
@@ -2602,6 +2618,24 @@ class CLICommandsMixin:
             if attr == "reasoning_full" and value and not self.show_reasoning:
                 _cp(_dim_line(f"  {_t('reasoning.display_off_note')}"))
             return
+        if arg == _persistent.PERSISTENT:  # session-only mode, route-gated, never saved (t_470c9456)
+            if explicit_global:
+                return _cp(_dim_line("(._.) /reasoning persistent is session only; --global is refused. Unchanged."))
+            # Validate the intended primary route only: no credential fallback and no change to this CLI's
+            # route (Prism 286411fd2279). The next turn resolves it again, with fallback refused while persistent.
+            primary = self._resolve_primary_runtime_readonly()
+            if primary is None:
+                return _cp(_dim_line("(._.) Persistent reasoning refused: this session's primary route could not "
+                                     "be resolved without a fallback. Unchanged."))
+            verdict = _persistent.selection_verdict(
+                primary.get("provider"), self.model, api_mode=primary.get("api_mode") or self.api_mode,
+                base_url=primary.get("base_url"))
+            if not verdict.supported:
+                return _cp(_dim_line(f"(._.) Persistent reasoning refused: {verdict.reason}. Unchanged."))
+            self.reasoning_config = _persistent.persistent_config()
+            _retire_agent(self)
+            return _cp(_accent_line(f"Reasoning: {_persistent.display_label()} ({verdict.reason}); "
+                                    "/reasoning medium turns it off"))
         # Effort level change
         parsed = _parse_reasoning_config(arg)
         if parsed is None:

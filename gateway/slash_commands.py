@@ -3237,7 +3237,11 @@ class GatewaySlashCommandsMixin(
         # after the applier so a no-op (same label) stays silent.
         async def _apply_and_announce(value: str, *, persist: bool = False) -> str:
             _old_effort = self._resolved_effort_label(source=event.source, session_key=session_key)
-            reply = self._apply_reasoning_selection(session_key, platform_key, value, persist_global=persist)
+            route = None
+            if (value or "").strip().lower() == "persistent" and not persist:
+                route = await self._resolve_persistent_route(_reasoning_source, session_key)  # off the loop
+            reply = self._apply_reasoning_selection(session_key, platform_key, value, persist_global=persist,
+                                                    source=_reasoning_source, route=route)
             _new_effort = self._resolved_effort_label(source=event.source, session_key=session_key)
             await self._announce_switch(event.source, "Reasoning", _old_effort, _new_effort)
             return reply
@@ -3261,6 +3265,9 @@ class GatewaySlashCommandsMixin(
             level, current_effort = t("gateway.reasoning.level_default"), "medium"
         elif rc.get("enabled") is False:
             level, current_effort = t("gateway.reasoning.level_disabled"), "none"
+        elif rc.get("persistent") is True:
+            from agent.persistent_reasoning import PERSISTENT, display_label
+            level, current_effort = display_label(), PERSISTENT
         else:
             current_effort = rc.get("effort", "medium")
             level = effort_display_label(current_effort, *_route)

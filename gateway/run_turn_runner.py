@@ -2431,6 +2431,18 @@ class TurnRunner:
         offset = 0 if (session_was_split or compacted_in_place) else len(agent_history)
         return compacted_in_place, agent_session_id, offset
 
+    def _session_is_persistent(self) -> bool:
+        """Has this session opted in to persistent reasoning? The mode exists only as a session reasoning
+        override (config cannot set it), so the session state is the whole answer (t_470c9456)."""
+        from agent.persistent_reasoning import is_persistent_config
+        runner = self._runner
+        peek = getattr(runner, "_peek_session_state", None)
+        if peek is None:  # bare stand-in runners in tests; GatewayRunner always defines it
+            return False
+        key = runner._resolve_session_key_or_none(self._ctx.source, self._ctx.session_key)
+        state = peek(key) if key else None
+        return is_persistent_config(getattr(getattr(state, "conversation", None), "reasoning_override", None))
+
     def _combined_ephemeral_prompt(self) -> str:
         """Platform context + YAML channel_prompts hint + channel_overrides system_prompt (or global
         ephemeral) + the gateway ephemeral prompt."""
@@ -2502,10 +2514,13 @@ class TurnRunner:
         max_iterations = _current_max_iterations()
         try:
             # ``origin`` is this resolution's own (t_73729dda): a concurrent turn of another session
-            # on the same runner cannot hand this turn its fallback state.
+            # on the same runner cannot hand this turn its fallback state. A persistent session runs on its
+            # intended primary only, every turn (t_470c9456): any route with ``origin.fallback`` refuses
+            # inside the resolver, before any agent, title call, notice or route change.
+            _route_kw = {"refuse_fallback": True} if self._session_is_persistent() else {}
             model, runtime_kwargs, origin = runner._resolve_session_agent_runtime(
                 source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config,
-                with_origin=True,
+                with_origin=True, **_route_kw,
             )
             # Stashed by _resolve_session_agent_runtime when the primary's credentials failed and a
             # fallback was resolved before any agent exists (#74349); one-shot per turn.
@@ -2516,9 +2531,9 @@ class TurnRunner:
                 model, runtime_kwargs.get("provider"), ctx.session_key or "",
             )
         except Exception as exc:
-            # Model/credential resolution failed before the turn began; the raw text (URLs, status
-            # codes) belongs in the log, and the chat gets the commands that fix it.
-            logger.warning("Model resolution failed for session %s: %s", ctx.session_key or "", exc)
+            # Model/credential resolution failed before the turn began. The log gets the exception class
+            # only (its text can carry URLs or credentials, t_470c9456); the chat gets the commands that fix it.
+            logger.warning("Model resolution failed for session %s: %s", ctx.session_key or "", type(exc).__name__)
             from gateway.run import SessionRouteUnavailableError
             from hermes_cli.auth import is_rate_limited_auth_error
             if isinstance(exc, SessionRouteUnavailableError):
@@ -2548,7 +2563,8 @@ class TurnRunner:
         runner._service_tier = service_tier
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
         turn_route = runner._resolve_turn_agent_config(
-            ctx.message, model, runtime_kwargs, service_tier=service_tier, origin=origin)
+            ctx.message, model, runtime_kwargs, service_tier=service_tier, origin=origin,
+            reasoning_config=reasoning_config)
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )

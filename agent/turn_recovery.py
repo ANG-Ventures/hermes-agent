@@ -1901,6 +1901,9 @@ def activate_codex_app_server_fallback(agent: Any, result: Dict[str, Any]) -> bo
     error = result.get("error")
     if not error or result.get("interrupted") or not agent._has_pending_fallback():
         return False
+    from agent.persistent_reasoning import is_persistent_config
+    if is_persistent_config(getattr(agent, "reasoning_config", None)):
+        return False  # a persistent subscription turn never falls back to other (paid) inference (t_470c9456)
     classified = classify_api_error(
         RuntimeError(str(error)), provider=getattr(agent, "provider", "") or "", model=getattr(agent, "model", "") or "",
     )

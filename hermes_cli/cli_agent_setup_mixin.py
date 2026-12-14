@@ -272,6 +272,18 @@ def _carry_route_known(cli, new_session_id) -> None:
 class CLIAgentSetupMixin:
     """Agent construction + session-resume display methods for ``HermesCLI``."""
 
+    def _resolve_primary_runtime_readonly(self):
+        """The runtime of this CLI's intended primary route, or None when it does not resolve. No fallback
+        chain and no change to the CLI's provider, model, key or route: ``/reasoning persistent`` validates
+        the route it would run on, nothing else (t_470c9456, Prism 286411fd2279)."""
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        try:
+            return resolve_runtime_provider(
+                requested=self.requested_provider, explicit_api_key=self._explicit_api_key,
+                explicit_base_url=self._explicit_base_url, target_model=self.model or None)
+        except Exception:  # noqa: BLE001 - an unresolvable primary is refused, never replaced
+            return None
+
     def _ensure_runtime_credentials(self) -> bool:
         """Re-resolve provider credentials before agent use so key rotation / token
         refresh are picked up without restarting the CLI. False on auth failure."""
@@ -329,8 +341,15 @@ class CLIAgentSetupMixin:
             if _rate_limited:
                 self._kanban_pin_rate_limited = str(_primary_exc)
 
-        # Primary provider auth failed — try fallback providers before giving up.
-        if runtime is None and _primary_exc is not None and not _pinned:
+        # Primary provider auth failed — try fallback providers before giving up. A persistent session is the
+        # explicit subscription-only trial (t_470c9456): it never moves to another (paid) route.
+        from agent.persistent_reasoning import is_persistent_config
+        _persistent_trial = is_persistent_config(getattr(self, "reasoning_config", None))
+        if runtime is None and _primary_exc is not None and _persistent_trial:
+            # stderr: stdout is machine-readable in -q / JSON output modes (Prism 529579de59d4).
+            print(f"⚠️  Persistent reasoning: {self.provider} unavailable; no fallback for this "
+                  "trial. Switch back with `/reasoning medium`.", file=sys.stderr)
+        if runtime is None and _primary_exc is not None and not _pinned and not _persistent_trial:
             runtime = self._resolve_fallback_runtime(_primary_exc, pin_model=_pin_model)
             if runtime is not None:
                 _primary_exc = None
@@ -341,6 +360,8 @@ class CLIAgentSetupMixin:
             # resolver/network failures must not acquire the sticky Kanban block.
             self._credentials_terminal = isinstance(_primary_exc, AuthError) and _primary_exc.relogin_required
             message = format_runtime_provider_error(_primary_exc) if _primary_exc else t("cli.startup.provider_resolution_failed")
+            if _persistent_trial:  # fixed text: the provider error can carry a URL or token (Prism 756ffe23241e)
+                message = t("cli.startup.provider_resolution_failed")
             if getattr(self, "tool_progress_mode", "full") == "off":
                 print(message, file=sys.stderr)  # quiet/stream-json: stdout is machine-readable
             else:
@@ -354,9 +375,13 @@ class CLIAgentSetupMixin:
             # created by the boot bootstrap before this point, never here; this prints the one-time
             # "free tier is here" notice the first time an identity is seen beside an own key.
             self._maybe_print_free_tier_available_notice()
+        from agent.persistent_reasoning import session_api_mode
+        # A persistent openai-codex session runs on the official Codex App Server (session only, t_470c9456).
         resolved_routing = (
-            resolved_provider, runtime.get("api_mode", self.api_mode), runtime.get("command"),
-            list(runtime.get("args") or []))
+            resolved_provider,
+            session_api_mode(resolved_provider, runtime.get("api_mode", self.api_mode),
+                             getattr(self, "reasoning_config", None), base_url),
+            runtime.get("command"), list(runtime.get("args") or []))
         # A callable api_key is a bearer-token provider (Azure Entra ID): the OpenAI SDK
         # invokes it per request, so skip string validation / placeholder substitution.
         if not callable(api_key) and not (isinstance(api_key, str) and api_key):

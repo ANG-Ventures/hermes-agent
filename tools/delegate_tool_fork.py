@@ -326,7 +326,9 @@ def build_fork_runtime(rt: Dict[str, Any], parent: Any) -> Dict[str, Any]:
         # Read any pin the runtime already carries back as the face first: the child dials the PARENT's key.
         face = credit_face_url(forced.get("base_url"))
         forced["base_url"] = credit_pin_url(face, getattr(parent, "last_served_by", None)) or face
-    forced["reasoning_config"] = copy.deepcopy(getattr(parent, "reasoning_config", None))
+    from agent.persistent_reasoning import strip_for_child
+
+    forced["reasoning_config"] = copy.deepcopy(strip_for_child(getattr(parent, "reasoning_config", None)))
     if isinstance(getattr(parent, "max_tokens", None), int):
         forced["max_tokens"] = parent.max_tokens
     return forced

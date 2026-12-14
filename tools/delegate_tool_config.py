@@ -647,7 +647,9 @@ def _resolve_child_runtime(
 
     # Reasoning: delegation.reasoning_effort > parent. Keep the raw value — a
     # YAML ``false`` must disable thinking, not coerce to "" and inherit.
-    child_reasoning = getattr(parent_agent, "reasoning_config", None)
+    from agent.persistent_reasoning import strip_for_child
+
+    child_reasoning = strip_for_child(getattr(parent_agent, "reasoning_config", None))  # persistent is session-only
     try:
         delegation_effort = delegation_cfg.get("reasoning_effort")
         if delegation_effort or delegation_effort is False:

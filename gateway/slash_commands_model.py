@@ -1174,7 +1174,8 @@ class GatewayModelCommandsMixin:
         self._evict_cached_agent(session_key)
 
     def _apply_reasoning_selection(
-        self, session_key: str, platform_key: str, value: str, persist_global: bool = False,
+        self, session_key: str, platform_key: str, value: str, persist_global: bool = False, source=None,
+        route=None,
     ) -> str:
         """Apply a /reasoning argument (typed or picked) and return the reply."""
         from hermes_constants import parse_reasoning_effort
@@ -1194,6 +1195,8 @@ class GatewayModelCommandsMixin:
             self._evict_cached_agent(session_key)
             return t("gateway.reasoning.reset_done")
 
+        if value == "persistent":
+            return self._apply_persistent_selection(session_key, persist_global, source=source, route=route)
         parsed = parse_reasoning_effort(value)
         if parsed is None:
             return t("gateway.reasoning.unknown_arg", arg=value)
@@ -1206,6 +1209,45 @@ class GatewayModelCommandsMixin:
             return t("gateway.reasoning.set_global_save_failed", effort=value)
         self._set_reasoning_override(session_key, parsed)
         return t("gateway.reasoning.set_session", effort=value)
+
+    async def _resolve_persistent_route(self, source, session_key: str):
+        """``(model, runtime)`` the session's next turn resolves (``_resolve_session_agent_runtime``, the turn
+        runner's own call), or the exception it raised. Off the event loop: resolution can refresh credentials
+        over the network."""
+        try:
+            return await asyncio.to_thread(self._resolve_session_agent_runtime, source=source,
+                                           session_key=session_key, background=True, refuse_fallback=True)
+        except Exception as exc:  # noqa: BLE001 - an unresolvable route is refused, never guessed
+            logger.info("persistent reasoning: route resolution refused for %s: %s", session_key, type(exc).__name__)
+            return exc
+
+    def _apply_persistent_selection(self, session_key: str, persist_global: bool, source=None, route=None) -> str:
+        """``/reasoning persistent``: a session override on a proven route only (t_470c9456). ``route`` is what
+        :meth:`_resolve_persistent_route` resolved for the session's next turn; it is checked with the mode's
+        session App Server switch applied. Refusals leave the session unchanged; ``--global`` is always refused
+        so no config, cron, worker or default carries it."""
+        from agent import persistent_reasoning as pr
+
+        if persist_global:
+            return ("⚠️ `/reasoning persistent` is session only: `--global` is refused, so no config, cron, "
+                    "worker or default can carry it. Session reasoning unchanged.")
+        # The mode runs turns on the native Codex App Server: it needs the same right as `/codex-runtime`.
+        if source is None or self._check_slash_access(source, "codex-runtime") is not None:
+            return ("⚠️ Persistent reasoning refused: it runs this session on the Codex App Server, which needs "
+                    "permission for `/codex-runtime` (type `/reasoning persistent` as a user allowed it). "
+                    "Session reasoning unchanged.")
+        if not isinstance(route, tuple):
+            # Fixed text: the resolver's exception can carry a URL or credential detail (Prism 7c887bfdc925).
+            return ("⚠️ Persistent reasoning refused: this session's primary route could not be resolved without a "
+                    "fallback. Session reasoning unchanged.")
+        model, runtime = route
+        provider = runtime.get("provider")
+        verdict = pr.selection_verdict(provider, model, api_mode=runtime.get("api_mode"), base_url=runtime.get("base_url"))
+        if not verdict.supported:
+            return f"⚠️ Persistent reasoning refused: {verdict.reason}. Session reasoning unchanged."
+        self._set_reasoning_override(session_key, pr.persistent_config())
+        return (f"🧠 ✓ Reasoning set to `{pr.display_label()}` on `{provider}/{model}` ({verdict.reason}).\n"
+                "_(takes effect on next message; `/reasoning medium` turns it off)_")
 
     async def _try_send_choice_picker(
         self, event: MessageEvent, session_key: str, title: str, choices: list, on_choice_selected,
