@@ -6139,8 +6139,25 @@ def _factory_first_cfg() -> tuple[bool, set[str]]:
     return True, {str(r).strip().lower() for r in repos or [] if str(r).strip()}
 
 
+FACTORY_INTAKE_VALUES = ("paused", "open")
+
+
+def factory_intake() -> str:
+    """``kanban.factory_intake`` (t_a6deca17, spec "Kanban verbs over a switchable store" section 7): the one switch for
+    the Linear factory intake. ``open`` runs the ``kanban.factory_first`` check; anything else, a missing key and an
+    unreadable config are ``paused`` (every card is admitted: kanban is the safe home). Read per call, no restart."""
+    try:
+        value, _source = _kanban_review_setting("factory_intake", "paused")
+    except Exception:
+        return "paused"
+    return "open" if isinstance(value, str) and value.strip().lower() == "open" else "paused"
+
+
 def check_factory_first(title: Optional[str], body: Optional[str], creator_task_id: Optional[str] = None) -> None:
-    """Raise :class:`FactoryFirstError` when the card's only repos are factory repos and no fallback is stated."""
+    """Raise :class:`FactoryFirstError` when the card's only repos are factory repos and no fallback is stated.
+    Never while ``kanban.factory_intake`` is not ``open`` (:func:`factory_intake`)."""
+    if factory_intake() != "open":
+        return
     if creator_task_id:
         return
     if (title or "").strip().lower().startswith(FACTORY_EXEMPT_TITLE_PREFIXES):

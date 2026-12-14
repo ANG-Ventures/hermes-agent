@@ -18,13 +18,21 @@ FOS = "Repo: ANG-Ventures/fleet-ops-scripts\n\nAsk: fix the flaky relay gate tes
 
 
 @pytest.fixture
-def kanban_home(tmp_path, monkeypatch):
+def intake_home(tmp_path, monkeypatch):
+    """A disposable board home whose ``kanban.factory_intake`` is read for real (t_a6deca17)."""
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb.init_db()
     return home
+
+
+@pytest.fixture
+def kanban_home(intake_home, monkeypatch):
+    """The factory-first rules below run with the intake open (kanban.factory_intake defaults to paused)."""
+    monkeypatch.setattr(kb, "factory_intake", lambda: "open")
+    return intake_home
 
 
 def _count(conn):
@@ -333,6 +341,7 @@ def cli_board(tmp_path, monkeypatch):
                  kb.CRON_JOB_ID_ENV, "HERMES_CRON_SCRIPT", kb.OPERATOR_TOKEN_ENV):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(kb, "factory_intake", lambda: "open")   # t_a6deca17: the check runs only while open
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     return home
@@ -435,3 +444,52 @@ def test_why_skips_factory_check_on_signature_replay(cli_board, capsys):
         assert conn.execute("SELECT count(*) FROM task_events WHERE kind='signature_remint'").fetchone()[0] == before
     assert _why(FOS, *flags, "--no-signature-reuse") == 0
     assert "factory first" in capsys.readouterr().out
+
+
+# kanban.factory_intake (t_a6deca17): the one intake switch. Only ``open`` runs the factory-first check; a missing key,
+# any other value and an unreadable config admit (kanban is the safe home) and write no refusal ledger row.
+@pytest.mark.parametrize("cfg", [
+    None,                                                     # no config.yaml: the key is missing
+    "kanban:\n  factory_intake: paused\n",
+    "kanban:\n  factory_intake: 'off'\n",                     # not a value: paused
+    "kanban:\n  factory_intake: false\n",                     # a YAML bool is not "open"
+    "kanban:\n  factory_intake: paused\n  factory_first:\n    enabled: true\n",
+    "kanban: [unclosed\n",                                    # unreadable: paused, never a refusal
+])
+def test_intake_paused_admits_factory_card_without_ledger_row(intake_home, cfg):
+    if cfg is not None:
+        (intake_home / "config.yaml").write_text(cfg)
+    assert kb.factory_intake() == "paused"
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="relay gate flake", body=FOS, created_by="apollo")
+        assert _count(conn) == 1
+        assert [r["outcome"] for r in _rows(conn) if r["outcome"] == "factory_first_refused"] == []
+    assert kb.factory_first_refusal("relay gate flake", FOS) is None
+
+
+@pytest.mark.parametrize("cfg", ["kanban:\n  factory_intake: open\n", "kanban:\n  factory_intake: ' Open '\n"])
+def test_intake_open_runs_factory_first(intake_home, cfg):
+    (intake_home / "config.yaml").write_text(cfg)
+    assert kb.factory_intake() == "open"
+    with kb.connect() as conn:
+        with pytest.raises(kb.FactoryFirstError):
+            kb.create_task(conn, title="relay gate flake", body=FOS, created_by="apollo")
+        assert _count(conn) == 0
+        assert [r["outcome"] for r in _rows(conn)] == ["factory_first_refused"]
+
+
+def test_intake_open_keeps_factory_first_switch(intake_home):
+    (intake_home / "config.yaml").write_text(
+        "kanban:\n  factory_intake: open\n  factory_first:\n    enabled: false\n")
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="relay gate flake", body=FOS, created_by="apollo")
+
+
+def test_intake_flip_is_read_per_call(intake_home):
+    cfg = intake_home / "config.yaml"
+    cfg.write_text("kanban:\n  factory_intake: open\n")
+    assert kb.factory_first_refusal("x", FOS)
+    cfg.write_text("kanban:\n  factory_intake: paused\n")
+    assert kb.factory_first_refusal("x", FOS) is None
+    cfg.unlink()                                              # deleting the line resolves to paused, not open
+    assert kb.factory_first_refusal("x", FOS) is None

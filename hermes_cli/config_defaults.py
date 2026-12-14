@@ -2643,6 +2643,11 @@ DEFAULT_CONFIG = {
         # operator`` body line, or a Review/Read/Measure/Outside read title.
         # enabled: false (or repos: []) turns it off.
         "factory_first": {"enabled": True, "repos": ["ANG-Ventures/fleet-ops-scripts"]},
+        # The one switch for the Linear factory intake (t_a6deca17): "open"
+        # runs factory_first above; "paused" (and anything else) admits every
+        # card. hermes-home publishes it to the factory poller, which starts
+        # no new run while paused.
+        "factory_intake": "paused",
         # Scoped board-signing grants for same-model delegate children
         # (hermes_cli/kanban_sign_grants.py): "on" lets an operator session
         # pass delegate_task(sign_grant=...) and the child sign comments under
