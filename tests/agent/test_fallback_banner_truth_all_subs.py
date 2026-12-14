@@ -193,7 +193,10 @@ def test_stale_giveup_text_reads_the_runtime_class(_home, monkeypatch):
     assert all(fp.FLOOR_CAUSE not in d["floors"] for d in _dead(_home)), _dead(_home)
 
 
-def test_statusless_unknown_text_keeps_floor_and_dead_letter(_home, monkeypatch):
+def test_statusless_decode_error_detail_carries_confirmed_class(_home, monkeypatch):
+    # t_ee4cff33: the exception type confirms a decode error, so the detail
+    # says "corrupt response" like the label, not the unclassified floor; a
+    # classified row writes no unclassified_cause dead letter.
     import httpx
 
     from tests.agent.test_decode_error_classification import LIVE_DECODE_MSG
@@ -203,9 +206,10 @@ def test_statusless_unknown_text_keeps_floor_and_dead_letter(_home, monkeypatch)
                      FailoverReason.decode_error)
     row = _rows(_home)[0]
     assert row["err_hash"] and row["trigger_class"] == "unclassified" and row["http_status"] is None
-    assert fp.UNCLASSIFIED_CAUSE in row["notice_text"], row["notice_text"]
-    dead = _dead(_home)
-    assert len(dead) == 1 and fp.FLOOR_CAUSE in dead[0]["floors"], dead
+    label, detail = _label_detail(row["notice_text"])
+    assert label == "corrupt response" and detail.startswith("corrupt response"), row["notice_text"]
+    assert fp.UNCLASSIFIED_CAUSE not in row["notice_text"], row["notice_text"]
+    assert all(fp.FLOOR_CAUSE not in d["floors"] for d in _dead(_home)), _dead(_home)
 
 
 def test_statusless_hash_only_timeout_head_and_detail_agree(_home, monkeypatch):

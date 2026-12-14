@@ -80,7 +80,8 @@ def test_real_fallback_notification_names_safety_without_new_cooldown(status):
 
 @pytest.mark.parametrize("message, label, primary_attempts", [
     (LIVE_MESSAGE, "safety refusal", 3),
-    ("unrecognized error", "connection issue", 3),
+    # Detail falls to "unclassified error": the label follows it (t_ee4cff33).
+    ("unrecognized error", "unclassified error", 3),
     # Existing transport policy tries fallback after the second failure.
     ("connection reset by peer", "connection dropped", 2),
 ])
