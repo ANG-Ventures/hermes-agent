@@ -8,7 +8,7 @@ four transport faults, the measured peak hour inside a rate budget, the committe
 and a mirror-off control run). Hermetic: no network beyond 127.0.0.1, no credential.
 
 ``test_e2e_rig_rejects_representative_fault_mutants`` runs the unmodified rig (it must pass every
-check) and five mutants, each a one-site change to a real module file loaded in place of the
+check) and six mutants, each a small change to a real module file loaded in place of the
 checkout's. Each mutant must fail at its named check -- a reported assertion of the rig, not a setup
 or driving error and not a skip.
 """
@@ -64,12 +64,16 @@ MUTANTS = {
     )], "rate.budget"),
     # the capture is acknowledged when the request is built, before the destination acknowledged it
     "quiescence_acknowledged_early": (*_SENDER, [(
-        "            report.requests += 1\n"
         "            outcome = eg.deliver(request, sink, designated_destination=self.destination)\n",
-        "            report.requests += 1\n"
-        "            report.acked += self._ack([t for t, card in owner.items() if card in set(ids)], \"early\")\n"
+        "            self._ack([(t, [card]) for t, card in owner.items() if card in set(ids)], \"early\")\n"
         "            outcome = eg.deliver(request, sink, designated_destination=self.destination)\n",
     )], "quiescence.only_after_forwarded_ack"),
+    # a gone comment no card can be named for is acknowledged on the tombstone request, which does
+    # not carry its deletion (no card is re-sent, no card id names it)
+    "comment_deletion_acked_unsent": (*_SENDER, [
+        ("                    resync.append(t)\n", "                    tomb[t] = None\n"),
+        ('"ids": sorted(set(tomb.values()))}', '"ids": sorted({c for c in tomb.values() if c})}'),
+    ], "ledger.ack_carried"),
 }
 
 
@@ -96,12 +100,14 @@ def _run(tmp_path: Path, name: str, overrides: dict | None = None) -> dict:
         env["KANBAN_ORACLE_MODULE_OVERRIDES"] = json.dumps(overrides)
     proc = subprocess.run([sys.executable, "-m", "tests.live.kanban_mirror_rig", "--out", str(out)],
                           cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8", timeout=1500)
-    assert proc.returncode == 0 and out.exists(), f"rig {name} rc={proc.returncode}:\n{proc.stderr[-4000:]}"
-    return json.loads(out.read_text(encoding="utf-8"))
+    assert out.exists(), f"rig {name} rc={proc.returncode}, no report:\n{proc.stderr[-4000:]}"
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert proc.returncode == (0 if report["ok"] else 1), f"rig {name} rc={proc.returncode} ok={report['ok']}"
+    return report
 
 
 @pytest.mark.slow_test(420, reason="end-to-end rig: real dispatcher + worker, 48 h virtual outage, peak-hour "
-                                   "replay, two oracle control arms; baseline and five mutants run in parallel "
+                                   "replay, two oracle control arms; baseline and six mutants run in parallel "
                                    "(81-96 s wall on a 256-CPU runner)")
 def test_e2e_rig_rejects_representative_fault_mutants(tmp_path):
     runs = {"baseline": None}
@@ -119,7 +125,8 @@ def test_e2e_rig_rejects_representative_fault_mutants(tmp_path):
              "quiescence.only_after_forwarded_ack", "fault.rate_limited.retry_after_honoured",
              "fault.duplicate.idempotent", "fault.killed.no_ack_without_response", "fault.killed.redelivered",
              "stop.no_ack_without_response", "outage.backoff_bounded", "restart.capture_survives", "rate.budget",
-             "ledger.forwarded_covers_committed", "control.mirror_off_unchanged"}
+             "ledger.forwarded_covers_committed", "ledger.ack_carried", "ledger.committed_accounted",
+             "control.mirror_off_unchanged"}
     assert every <= set(base["passed"]), sorted(every - set(base["passed"]))
     peak = base["notes"]["peak_hour"]
     assert (peak["comments"], peak["status_changes"], peak["creates"]) == (1246, 438, 40), peak

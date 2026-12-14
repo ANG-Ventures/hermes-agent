@@ -7,9 +7,9 @@ machine; nothing needs a credential.
 The rig drives one disposable board through the public entry points -- the ``hermes kanban``
 argparse/handler path, the registered ``kanban_*`` tools, the real dispatcher spawning the real
 no-LLM native worker (``hermes_cli.kanban_native_worker``) -- and raw SQL from a second connection
-(direct writers, eventless edits, deletes). Changes reach the destination through a sender: by
-default ``kanban_mirror_reference_sender.ReferenceSender``; ``KANBAN_MIRROR_RIG_SENDER=module:factory``
-swaps in another one with the same interface (S2-D's sender), without changing the rig.
+(direct writers, eventless edits, deletes). Changes reach the destination through a sender made by
+the ``sender_factory`` argument of :class:`Rig`: by default the test double
+``kanban_mirror_reference_sender.ReferenceSender``; a later card passes S2-D's sender factory there.
 
 Every check has an id (``RigCheckFailed.check``). A run stops at the first failing check and writes
 a report naming it, so a mutant can be shown to fail at its expected assertion, not at setup and not
@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import http.client
-import importlib
 import io
 import json
 import os
@@ -46,8 +45,6 @@ DESTINATION = "rig-sink"
 SESSION = "rig-s1"
 WORKER = "rig-worker"
 REPO = Path(__file__).resolve().parents[2]
-SENDER_ENV = "KANBAN_MIRROR_RIG_SENDER"
-DEFAULT_SENDER = "tests.live.kanban_mirror_reference_sender:make_sender"
 
 # measured peak hour of the live board (comments, status changes, creates per hour)
 PEAK_HOUR = {"comments": 1246, "status_changes": 438, "creates": 40}
@@ -384,15 +381,25 @@ print(json.dumps({"handback": {"tool": "kanban_request_review", "args": {"summar
 """
 
 
-def load_sender_factory() -> Callable[..., Any]:
-    spec = os.environ.get(SENDER_ENV) or DEFAULT_SENDER
-    module, _, attr = spec.partition(":")
+def _factory_ref(factory: Callable[..., Any]) -> str:
+    return f"{factory.__module__}:{factory.__qualname__}"
+
+
+def _load_factory(ref: str) -> Callable[..., Any]:
+    """The drain child rebuilds the rig's factory from its importable name."""
+    import importlib
+
+    module, _, attr = ref.partition(":")
     return getattr(importlib.import_module(module), attr)
 
 
 class Rig:
     def __init__(self, home: Path, *, budget_per_hour: int = DEFAULT_BUDGET_PER_HOUR,
-                 peak_scale: float = 1.0) -> None:
+                 peak_scale: float = 1.0, sender_factory: Optional[Callable[..., Any]] = None) -> None:
+        if sender_factory is None:
+            from tests.live.kanban_mirror_reference_sender import ReferenceSender as sender_factory
+        self.factory = sender_factory
+        self.ledgers: list = []  # every in-process sender's ledger, retired ones included
         self.home = home
         self.root = Path(os.environ["HERMES_HOME"])
         self.budget = budget_per_hour
@@ -448,15 +455,16 @@ class Rig:
         }), encoding="utf-8")
         self.provider = FakeProvider(self.clock)
         self.proxy = FaultProxy(self.provider, self.clock)
-        self.factory = load_sender_factory()
         self.sender = self.new_sender()
         self.rev_mark = self.capture_state()[0]
 
     def new_sender(self) -> Any:
         self.instance += 1
-        return self.factory(board=BOARD, namespace=NAMESPACE, enrollment_id=self.enrollment.enrollment_id,
-                            destination=DESTINATION, endpoint=self.proxy.url, clock=self.clock,
-                            budget_per_hour=self.budget, instance=self.instance)
+        sender = self.factory(board=BOARD, namespace=NAMESPACE, enrollment_id=self.enrollment.enrollment_id,
+                              destination=DESTINATION, endpoint=self.proxy.url, clock=self.clock,
+                              budget_per_hour=self.budget, instance=self.instance)
+        self.ledgers.append(sender.ledger)
+        return sender
 
     def raw(self) -> sqlite3.Connection:
         return sqlite3.connect(str(self.db), isolation_level=None, timeout=30)
@@ -650,6 +658,11 @@ class Rig:
         self.settle("direct_comment_update")
         self.write("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (p, c))
         self.settle("direct_link_delete")
+        # a lone comment deletion: the row is re-pointed at a card that does not exist, so the card
+        # the destination holds it under is still live and never re-marked
+        self.write("UPDATE task_comments SET task_id = 't_00000000' WHERE task_id = ?", (c,))
+        self.settle("direct_comment_detach")
+        check(self.provider.snapshot()[c]["comments"] == [], "parity", "detached comment still mirrored")
         cli("--board", BOARD, "comment", p, "alpha three")
         self.write("DELETE FROM tasks WHERE id = ?", (p,))  # raw hard delete: orphans its comment
         self.settle("direct_card_delete")
@@ -824,7 +837,7 @@ class Rig:
         child = subprocess.Popen(
             [sys.executable, "-m", "tests.live.kanban_mirror_rig", "--drain-child", json.dumps({
                 "endpoint": self.proxy.url, "enrollment_id": self.enrollment.enrollment_id,
-                "budget": self.budget})],
+                "budget": self.budget, "factory": _factory_ref(self.factory)})],
             cwd=str(REPO), env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             if not self.proxy.forwarded.wait(120):
@@ -975,23 +988,54 @@ class Rig:
         self.notes["peak_hour"] = {"ops": len(ops), **n, "requests": len(sends),
                                    "worst_hour_requests": worst, "budget": self.budget}
 
+    def ledger_check(self, scenario: str) -> None:
+        """Committed against forwarded, at the end of every scenario, over every in-process sender:
+        each key a sender cleared was carried by the request it names (that request's cards hold
+        every carrier), each cleared generation was cleared exactly once, and every generation a
+        sender read is cleared, superseded by a newer one, or quarantined at that generation."""
+        carried = {r["rid"]: set(r["cards"]) for r in self.provider.requests}
+        cleared: dict[tuple, int] = {}
+        for led in self.ledgers:
+            for rid, entries in led.forwarded:
+                for triple, carriers in entries:
+                    cleared[triple] = cleared.get(triple, 0) + 1
+                    if rid in carried:  # an ACK with no destination request is the final ledger check's
+                        check(carriers and set(carriers) <= carried[rid], "ledger.ack_carried",
+                              f"{scenario}: {triple} cleared by {rid}, carriers {carriers} not all in "
+                              f"{sorted(carried[rid])}")
+        twice = sorted(t for t, n in cleared.items() if n > 1)
+        check(not twice, "ledger.committed_accounted", f"{scenario}: cleared more than once {twice[:5]}")
+        _rev, dirty = self.capture_state()
+        quarantined = getattr(self.sender, "quarantine", {})
+        unaccounted = []
+        for led in self.ledgers:
+            for (kind, key), gens in led.committed.items():
+                newest = max(g for other in self.ledgers for g in other.committed.get((kind, key), ()))
+                for gen in gens:
+                    if (kind, key, gen) in cleared or gen < newest or quarantined.get((kind, key)) == gen:
+                        continue
+                    unaccounted.append((kind, key, gen, "dirty" if (kind, key) in dirty else "lost"))
+        check(not unaccounted, "ledger.committed_accounted", f"{scenario}: {unaccounted[:5]}")
+        self.passed_check("ledger.ack_carried")
+        self.passed_check("ledger.committed_accounted")
+
     def ledger(self) -> None:
-        """Committed against forwarded: every capture ACK the sender made is backed by a 2xx
-        destination acknowledgement of a request carrying that key, and nothing is left owed."""
-        led = getattr(self.sender, "ledger", None)
+        """Committed against forwarded: every capture ACK the senders made is backed by a 2xx
+        destination acknowledgement of the request it names, and nothing is left owed."""
         rev, dirty = self.capture_state()
         quarantined = getattr(self.sender, "quarantine", {})
         owed = [k for k, g in dirty.items() if quarantined.get(k) != g]
         check(not owed, "ledger.forwarded_covers_committed", f"{len(owed)} committed keys never forwarded: {owed[:5]}")
         applied = {r["rid"] for r in self.provider.requests}
-        if led is not None:
-            unbacked = [rid for rid, _t in led.forwarded if rid not in applied]
-            check(not unbacked, "ledger.forwarded_covers_committed", f"acks without a destination ACK: {unbacked[:5]}")
+        unbacked = [rid for led in self.ledgers for rid, _e in led.forwarded if rid not in applied]
+        check(not unbacked, "ledger.forwarded_covers_committed", f"acks without a destination ACK: {unbacked[:5]}")
         self.passed_check("ledger.forwarded_covers_committed")
         self.notes["ledger"] = {
             "board_revision": rev, "requests_through_restarted_proxy": len(self.proxy.log),
             "destination_requests": len(self.provider.requests), "destination_duplicates": self.provider.duplicates,
-            "capture_keys_acked_by_current_sender": getattr(led, "acked", None), "quarantined_keys": len(quarantined),
+            "generations_read": sum(len(g) for led in self.ledgers for g in led.committed.values()),
+            "generations_cleared": sum(len(e) for led in self.ledgers for _rid, e in led.forwarded),
+            "senders": len(self.ledgers), "quarantined_keys": len(quarantined),
             "destination_cards": len(self.provider.snapshot()),
         }
 
@@ -1046,6 +1090,8 @@ class Rig:
                     continue
                 report["scenario"] = name
                 getattr(self, name)()
+                if name != "control":
+                    self.ledger_check(name)
             report["ok"] = True
             report["scenario"] = None
         except RigCheckFailed as exc:
@@ -1063,7 +1109,7 @@ class Rig:
                         closer()
                     except Exception:
                         pass
-        report.update(passed=self.passed, notes=self.notes, sender=os.environ.get(SENDER_ENV) or DEFAULT_SENDER)
+        report.update(passed=self.passed, notes=self.notes, sender=_factory_ref(self.factory))
         return report
 
 
@@ -1142,7 +1188,7 @@ def _control_arm(name: str, out: Path) -> int:
 def _drain_child(spec: dict) -> int:
     from hermes_cli import kanban_db_connect as kbc  # noqa: F401  (import before the factory)
 
-    sender = load_sender_factory()(board=BOARD, namespace=NAMESPACE, enrollment_id=spec["enrollment_id"],
+    sender = _load_factory(spec["factory"])(board=BOARD, namespace=NAMESPACE, enrollment_id=spec["enrollment_id"],
                                    destination=DESTINATION, endpoint=spec["endpoint"], clock=time.time,
                                    budget_per_hour=spec["budget"], instance=999)
     report = sender.drain_once()
@@ -1177,7 +1223,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _control_arm(a.control_arm, Path(a.out))
     report = Rig(home.parent, budget_per_hour=a.budget, peak_scale=a.peak_scale).run(a.only)
     Path(a.out).write_text(json.dumps(report, sort_keys=True, default=str, indent=1), encoding="utf-8")
-    return 0
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
