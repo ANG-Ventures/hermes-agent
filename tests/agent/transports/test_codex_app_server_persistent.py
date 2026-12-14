@@ -549,6 +549,7 @@ def test_aiagent_end_to_end_persistent_then_medium_through_the_subprocess(fake_c
     import run_agent
 
     monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda cfg: fake_codex.bin)
     agent = run_agent.AIAgent(api_key="stub", base_url="https://chatgpt.com/backend-api/codex", provider="openai-codex",
                               model=ASTRA, api_mode="codex_app_server", quiet_mode=True, skip_context_files=True,
@@ -573,3 +574,49 @@ def test_aiagent_end_to_end_persistent_then_medium_through_the_subprocess(fake_c
     starts = [m["params"] for m in _wire(fake_codex.log) if m.get("method") == "turn/start"]
     assert starts[0]["effort"] == "persistent" and starts[0]["model"] == ASTRA
     assert starts[1]["effort"] == "medium" and starts[1]["model"] == "gpt-6.2-sol"
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_gateway_inactivity_watchdog_spares_only_the_persistent_turn(fake_codex, monkeypatch, tmp_path, persistent):
+    """The real gateway watchdog (scaled: 1.5 s timeout, 0.1 s tick) against a silent App Server turn.
+    Persistent: the wait tick keeps the turn alive until /stop; normal: the watchdog fires as today."""
+    import run_agent
+    from gateway import run as gateway_run
+
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.setenv("FAKE_HANG", "1")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)  # no board heartbeat bridge from a test
+    monkeypatch.setattr(pr, "PERSISTENT_WAIT_TICK_S", 0.1)
+    monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda cfg: fake_codex.bin)
+    fired: list[float] = []
+    monkeypatch.setattr(gateway_run, "_abandon_timed_out_gateway_turn", lambda **kw: fired.append(time.monotonic()))
+    rc = pr.persistent_config() if persistent else {"enabled": True, "effort": "medium"}
+    agent = run_agent.AIAgent(api_key="stub", base_url="https://chatgpt.com/backend-api/codex", provider="openai-codex",
+                              model=ASTRA, api_mode="codex_app_server", quiet_mode=True, skip_context_files=True,
+                              skip_memory=True, reasoning_config=rc)
+    agent.session_cwd = str(tmp_path)
+    agent._touch_activity("turn start")
+    done = threading.Event()
+    watcher = threading.Thread(target=gateway_run._watch_gateway_turn_inactivity, kwargs=dict(
+        agent_holder=[agent], task_id="t", process_baseline=set(), timeout=1.5, worker_done=done,
+        timeout_fired=threading.Event(), cleanup_lock=threading.Lock(), poll_interval=0.05), daemon=True)
+    stop = threading.Timer(4.0, lambda: agent._codex_session and agent._codex_session.request_interrupt())
+    watcher.start()
+    stop.start()
+    started = time.monotonic()
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(agent, "_spawn_background_review", lambda **kw: None)
+            agent.run_conversation("go")
+    finally:
+        done.set()
+        stop.cancel()
+        watcher.join(timeout=2)
+        if getattr(agent, "_codex_session", None) is not None:
+            agent._codex_session.close()
+    if persistent:
+        assert fired == []
+        interrupts = [m for m in _wire(fake_codex.log) if m.get("method") == "turn/interrupt"]
+        assert interrupts, "the /stop interrupt reached the app-server"
+    else:
+        assert fired and fired[0] - started < 3.9  # the watchdog, not /stop, ended the wait
