@@ -2269,14 +2269,6 @@ def _fable_cap_busy(row: Mapping[str, Any]) -> Optional[dict]:
 FABLE_CAP_HEAD = "Fable weekly cap"
 
 
-# FailoverReasons whose head label is read off the HTTP status / exception alone
-# ("provider overloaded" for any 503, "rate limit" for any 429): a cause claim
-# only the ledger class can back (Prism #996 98bf8fcdc839 for rate_limit).
-_STATUS_CAUSE_REASONS = frozenset({"overloaded", "server_error", "pool_stalled",
-                                   "session_busy", "pool_pressure", "timeout",
-                                   "rate_limit"})
-
-
 def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     """The one head-label byte change (§4.8): relay-sourced conn/pool_pressure
     name the real cause instead of the status-derived ``rate limit``. When
@@ -2314,14 +2306,16 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
         # t_94a2b0e4).
         if entry.cause:
             return entry.cause
-    if (cls in (None, "unclassified") and cause == UNCLASSIFIED_CAUSE
-            and row.get("reason") in _STATUS_CAUSE_REASONS
-            and _has_error_evidence(row)):
-        # The ledger read the error and could not class it, so a status-derived
-        # capacity/connection label ("provider overloaded" for any 503) is a
-        # claim nothing backs: label and detail come from the one class
-        # (t_b163e2e6). With no error evidence at all the reason is the only
-        # classification there is, and it keeps its label.
+    if (cause == UNCLASSIFIED_CAUSE and (row.get("reason") or row.get("display_reason"))
+            and FLOOR_CAUSE in cause_rider_with_floors(row)[1]):
+        # One rule (t_ee4cff33): when the detail line falls to the unclassified
+        # floor, the label says so too, whatever the runtime reason. A label
+        # read off the status or exception alone ("provider overloaded" for any
+        # 503, "corrupt response", "connection issue") is a claim the detail
+        # does not back (t_b163e2e6). A row whose reason is its only class (no
+        # error evidence) gets that class in the detail as well
+        # (_reason_only_cause), so it never reaches this floor. No reason at
+        # all: the label stays bare (no claim), as before.
         return UNCLASSIFIED_CAUSE
     windowed = (_window_cause(row, str(row.get("err_head") or "").lower())
                 if cls in ("quota_model", "quota_seat", "rate_upstream") else None)

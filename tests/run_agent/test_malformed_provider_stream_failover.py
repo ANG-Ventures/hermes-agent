@@ -139,7 +139,9 @@ def test_http_200_malformed_stream_retries_then_fails_over_with_reason(monkeypat
     assert activate.call_args.kwargs["reason"] is FailoverReason.stream_parse
 
     announcement = " || ".join(message for _kind, message in statuses)
-    assert "🔄 Model fallback (malformed stream):" in announcement
+    # The stream text is error evidence the ledger cannot class, so the detail
+    # reads "unclassified error" and the label follows it (t_ee4cff33).
+    assert "🔄 Model fallback (unclassified error):" in announcement
     assert "expected value at line 2 column 1" not in announcement
 
 

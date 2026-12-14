@@ -228,9 +228,10 @@ class TestOverloadedFailoverAnnouncesReasonE2E:
 
     def test_unmapped_classified_reason_renders_connection_issue_floor(self):
         # A CLASSIFIED-but-unmapped reason (e.g. FailoverReason.unknown) must
-        # render the honest '(connection issue)' floor — never a bare line.
-        # (This is the floor's real domain: a classified fault we can't name
-        # precisely, NOT a genuine no-op call.)
+        # render a floor label — never a bare line. (This is the floor's real
+        # domain: a classified fault we can't name precisely, NOT a genuine
+        # no-op call.) The detail reads "unclassified error", so the label
+        # says the same (t_ee4cff33), not "connection issue".
         from unittest.mock import patch
         from agent.error_classifier import FailoverReason
 
@@ -249,8 +250,8 @@ class TestOverloadedFailoverAnnouncesReasonE2E:
             agent._try_activate_fallback(reason=FailoverReason.unknown)
 
         announce = " || ".join(m for _, m in captured)
-        assert "connection issue" in announce, (
-            f"a classified-but-unmapped reason must render the '(connection issue)' "
+        assert "Model fallback (unclassified error):" in announce, (
+            f"a classified-but-unmapped reason must render the '(unclassified error)' "
             f"floor, never a bare line; captured: {captured!r}"
         )
 
