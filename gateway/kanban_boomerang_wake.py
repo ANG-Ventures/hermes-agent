@@ -2096,7 +2096,12 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             state.update_claim(key, state=STATE_RUNNING)
             if action == "approve":   # t_671c1ea1 (send-back P5): a failed yes path is a surface, never the attempt
                 return _yes_surface(live, action, f"write failed: {type(exc).__name__}: {exc}", summary, finding)
-            return {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary}
+            out = {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary}
+            # Prism 2dd72dddc381: the action and its receipt may have committed before the closing comment raised.
+            # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
+            if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
+                out["committed"] = True
+            return out
     finally:
         conn.close()
     # t_aad55db4: a complete verdict on a live chat home also owes that session one turn, so the
@@ -3432,7 +3437,7 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
     key = live["key"]
     refusals = [result["citation_refused"]]
     texts = [str(final or "")]
-    unknown = False
+    unknown = applied = False
     live = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
                                    citation_retried=True) or live
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
@@ -3462,6 +3467,11 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
             unknown = True
             refusals.append(f"retry verdict outcome unknown: {result2.get('degraded')}")
             outcome = f"retry verdict outcome unknown: {_first_line(result2.get('degraded'), 200)}"
+        elif result2.get("committed"):
+            # Prism 2dd72dddc381: the retry's action and receipt are on the board; only its card comment failed.
+            applied = True
+            refusals.append(f"retry verdict applied, its card comment failed: {result2.get('reason')}")
+            outcome = f"retry verdict applied, its card comment failed: {_first_line(result2.get('reason'), 200)}"
         elif (result2.get("ok") or result2.get("stale") or result2.get("noop") or result2.get("surface")):
             return live, final2, result2
         else:
@@ -3476,6 +3486,8 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
             + ("The retry's verdict outcome is unknown: the executor raised while applying it, possibly after "
                "a board write; read the card before acting. The first verdict's card comment was refused by the "
                f"ruling-citation lint ({outcome}).\n" if unknown else
+               "The retry's verdict was applied (its receipt is on the board), but its card comment failed; the "
+               f"first verdict's card comment was refused by the ruling-citation lint ({outcome}).\n" if applied else
                f"The verdict was not applied: the ruling-citation lint refused its card comment ({outcome}).\n"))
     for n, text in enumerate(texts, 1):
         why = refusals[n - 1] if n <= len(refusals) else ""
@@ -3490,6 +3502,10 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         detail = (f"verdict {result.get('action')}: the ruling-citation lint refused its card comment; the retry's "
                   f"verdict outcome is UNKNOWN (the executor raised applying it, possibly after the board write: "
                   f"{_first_line(refusals[-1], 300)}). Read the card. The child's read is {where}; the owner decides.")
+    elif applied:
+        detail = (f"verdict {result.get('action')}: the ruling-citation lint refused its card comment; the retry's "
+                  f"verdict was APPLIED (receipt on the board) but its card comment failed "
+                  f"({_first_line(refusals[-1], 300)}). The child's read is {where}.")
     else:
         detail = (f"verdict {result.get('action')} NOT applied: the ruling-citation lint refused its card comment "
                   f"({outcome}; {_first_line(refusals[-1], 300)}). The child's read is {where}; the owner decides.")

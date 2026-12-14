@@ -194,6 +194,39 @@ def test_retry_whose_apply_raises_keeps_both_reads_and_says_outcome_unknown(env,
     assert env["adapter"].sent == [] and _warnings(env) == []
 
 
+def test_retry_whose_action_commits_but_comment_fails_says_applied(env, lint):
+    """Prism 2dd72dddc381: the retry's action and receipt commit, then its card comment raises (board locked).
+    The attachment and the home turn say the verdict WAS applied and only the comment failed, never NOT applied."""
+    import sqlite3
+
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    real_add = kb.add_comment
+
+    def add_comment(conn, task_id, author, body, *a, **k):
+        if str(body).startswith(f"{ah.MARKER} complete:"):
+            raise sqlite3.OperationalError("database is locked")
+        return real_add(conn, task_id, author, body, *a, **k)
+
+    env["monkeypatch"].setattr(kb, "add_comment", add_comment)
+    first = "Read: the note is fine.\n" + _verdict(entry, "complete", summary=BAD)
+    second = "Read again: fine.\n" + _verdict(entry, "complete", summary=GOOD)
+    goals = _run_children(env, entry, [first, second])
+    assert len(goals) == 2
+    assert len(_receipts(tid)) == 1                              # the action committed
+    with kb.connect_closing() as conn:
+        atts = kb.list_attachments(conn, tid)
+        assert [a.filename for a in atts] == [f"boomerang-read-{entry['delegation_id']}.md"]
+        stored = open(atts[0].stored_path, encoding="utf-8").read()
+    assert "Read: the note is fine." in stored and "Read again: fine." in stored
+    assert "was applied" in stored and "database is locked" in stored and "not applied" not in stored
+    turns = env["adapter"].handled
+    assert len(turns) == 1 and atts[0].filename in turns[0].text
+    assert "APPLIED" in turns[0].text and "NOT applied" not in turns[0].text
+    assert env["adapter"].sent == [] and _warnings(env) == []
+
+
 def test_retry_that_chooses_surface_passes_through(env, lint):
     """A surface the retried child chose itself is its read; it takes the ordinary surface path, no attachment."""
     tid = _card(env)
