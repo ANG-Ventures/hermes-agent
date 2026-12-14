@@ -2822,9 +2822,15 @@ class GatewayInboundMixin:
                 break
             # Missing file first, and match transient wording on the error with the path cut out:
             # "Audio file not found: .../timeout.ogg" is a missing file, not a timeout.
-            missing = str(result.get("error") or "").startswith("Audio file not found")
-            transient = not missing and (transient or _stt_error_is_transient(
-                str(result.get("error") or "").replace(os.path.abspath(path), "").replace(path, "")))
+            error = str(result.get("error") or "")
+            missing = error.startswith("Audio file not found")
+            # A typed provider classification takes precedence over legacy wording.
+            flag = result.get("transient")
+            if not transient:
+                transient = flag if isinstance(flag, bool) else (
+                    not missing and _stt_error_is_transient(error.replace(os.path.abspath(path), "").replace(path, ""))
+                )
+            transient = transient and not missing
             if not transient or attempt == attempts:
                 break
             logger.info("stt retry: chat=%s attempt %d/%d after %.1fs: %s", _STT_LOG_CHAT.get(), attempt + 1,

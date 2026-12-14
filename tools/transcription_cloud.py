@@ -78,14 +78,14 @@ def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, l
         return _error_result(f"Transcription failed: {exc}")
 
 
-def _cloud_failure(exc: BaseException, file_path: str, label: str, detail: Optional[str] = None) -> Dict[str, Any]:
+def _cloud_failure(exc: BaseException, file_path: str, label: str) -> Dict[str, Any]:
     """Map a REST/SDK provider exception to the shared envelope (``label`` e.g. ``"xAI STT transcription"``)."""
     if isinstance(exc, PermissionError):
         return _error_result(f"Permission denied: {file_path}")
     if isinstance(exc, STTResponseError):
         return _error_result(str(exc))
     logger.error("%s failed: %s", label, exc, exc_info=True)
-    return _error_result(f"{label} failed: {exc if detail is None else detail}")
+    return _error_result(f"{label} failed: {exc}")
 
 
 def _sdk_prompt_kwargs(language: Optional[str], prompt: Optional[str]) -> Dict[str, Any]:
@@ -210,8 +210,27 @@ def _transcribe_mistral(
         logger.info("Transcribed %s via Mistral API (%s, %d chars)",
                     Path(file_path).name, model_name, len(transcript_text))
         return _ok_result(transcript_text, "mistral")
-    except Exception as e:
-        return _cloud_failure(e, file_path, "Mistral transcription", type(e).__name__)
+    except FileNotFoundError:
+        return _error_result(f"Audio file not found: {file_path}", transient=False)
+    except PermissionError:
+        return _error_result(f"Permission denied: {file_path}", transient=False)
+    except STTResponseError as exc:
+        return _error_result(str(exc), transient=False)
+    except Exception as exc:
+        import httpx
+
+        # The SDK's HTTP errors carry a status code; transport errors don't.
+        # Never stringify the exception: it can contain the response body or URL.
+        status = getattr(exc, "status_code", None)
+        detail = type(exc).__name__
+        if isinstance(status, int) and not isinstance(status, bool):
+            transient = status in (408, 425, 429) or 500 <= status <= 599
+            detail += f" (HTTP {status})"
+        else:
+            transient = isinstance(exc, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))
+        message = f"Mistral transcription failed: {detail}"
+        logger.error("%s", message)
+        return _error_result(message, transient=transient)
 
 
 # ---- REST multipart backends (xAI, ElevenLabs) ----------------------------
