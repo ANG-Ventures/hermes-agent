@@ -5,7 +5,8 @@ session, so it cannot see ids lost across a gateway restart. Here the last updat
 is persisted to ``<hermes home>/telegram_last_update_<bot id>.json`` (atomic write), and the FIRST
 update a process sees for that bot is compared against it. If it is more than last + 1, the gap is
 written as one WARNING line to the agent log and filed as one agent-inbox item. No Discord post, no
-#alerts page. A missing or unreadable state file is no baseline: nothing is recorded.
+#alerts page. A missing or unreadable state file, or one older than a week (Telegram may restart the id sequence
+then), is no baseline: nothing is recorded.
 
 Measured before this (t_b413fe97): every gap in 79 days spanned a cold boot that dropped pending
 updates (``drop_pending_on_cold_boot``, off since hermes-agent#962). If this ever records a real gap,
@@ -17,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Dict, Optional, Set
@@ -26,6 +28,8 @@ from utils import atomic_json_write
 logger = logging.getLogger(__name__)
 
 INBOX_PRODUCER = "gateway-telegram-restart-gap"
+# Bot API getUpdates: with no updates for at least a week, the next update_id is chosen randomly.
+SEQUENCE_RESET_SECONDS = 7 * 24 * 60 * 60
 
 
 def state_path(home: Path, bot_id) -> Path:
@@ -46,7 +50,15 @@ def load_baseline(path: Path) -> Optional[dict]:
         logger.warning("[Telegram] restart gap check: malformed state %s, no baseline", path)
         return None
     at = payload.get("at")
-    return {"update_id": uid, "at": at if isinstance(at, (int, float)) else None}
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
+        logger.warning("[Telegram] restart gap check: state %s has no valid time, no baseline", path)
+        return None
+    if time.time() - at > SEQUENCE_RESET_SECONDS:
+        # After a week with no updates Telegram may pick the next id at random, up or down:
+        # ids on either side of that are not comparable.
+        logger.info("[Telegram] restart gap check: state %s is older than a week, no baseline", path)
+        return None
+    return {"update_id": uid, "at": float(at)}
 
 
 def _iso(ts: Optional[float]) -> str:
@@ -65,9 +77,11 @@ def gap_text(bot_id, missing: int, last: int, first: int, last_at: Optional[floa
 
 def file_inbox_item(text: str, home: Path) -> Optional[str]:
     """One agent-inbox item (the dead_home_wake pattern). None when no inbox library is reachable."""
-    from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
+    from cron.fork_ext.alerts_audience_gate import _load_lib
+    from gateway.delivery_ledger import _inbox_root
 
-    root = _fleet_root(Path(home))
+    # The home itself or the root above profiles/<name>, never another ancestor.
+    root = _inbox_root(Path(home))
     lib = _load_lib(root) if root is not None else None
     if lib is None:
         logger.warning("[Telegram] restart gap: no agent inbox library; item not filed")

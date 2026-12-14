@@ -107,7 +107,9 @@ def test_contiguous_ids_across_restart_record_nothing(tmp_path, caplog):
     assert _gap_lines(caplog) == [] and items == [] and adapter._restart_gap.records == 0
 
 
-@pytest.mark.parametrize("content", [None, "", "{not json", "[1, 2]", '{"update_id": "x"}', '{"other": 5}'])
+@pytest.mark.parametrize("content", [None, "", "{not json", "[1, 2]", '{"update_id": "x"}', '{"other": 5}',
+                                     '{"update_id": 400}', '{"update_id": 400, "at": "x"}',
+                                     '{"update_id": 400, "at": true}', '{"update_id": 400, "at": NaN}'])
 def test_missing_or_corrupt_state_is_no_baseline(tmp_path, caplog, content):
     if content is not None:
         state_path(tmp_path, BOT).write_text(content)
@@ -127,3 +129,42 @@ def test_id_sequence_reset_reseeds_the_baseline(tmp_path):
     assert json.loads(state_path(tmp_path, BOT).read_text())["update_id"] == 11
     _run(tmp_path, [12], items)
     assert items == []
+
+
+def test_baseline_older_than_a_week_is_no_baseline(tmp_path, caplog):
+    """An upward id jump across a week of silence is a Telegram sequence reset, not loss."""
+    import time
+    state_path(tmp_path, BOT).write_text(json.dumps({"update_id": 100, "at": time.time() - 8 * 86400}))
+    items = []
+    with caplog.at_level(logging.WARNING):
+        _run(tmp_path, [200, 201], items)
+    assert _gap_lines(caplog) == [] and items == []
+    assert json.loads(state_path(tmp_path, BOT).read_text())["update_id"] == 201
+    # a baseline inside the week is still compared
+    state_path(tmp_path, BOT).write_text(json.dumps({"update_id": 100, "at": time.time() - 6 * 86400}))
+    _run(tmp_path, [200], items)
+    assert len(items) == 1 and "missed 99 update(s)" in items[0]
+
+
+def _fake_inbox_lib(root):
+    lib = root / "scripts" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "agent_inbox.py").write_text(
+        "from pathlib import Path\n"
+        "def inbox_dir(root):\n    return Path(root) / 'inbox'\n"
+        "class Inbox:\n"
+        "    def __init__(self, d):\n        self.d = Path(d)\n"
+        "    def record(self, producer, level, text):\n"
+        "        self.d.mkdir(parents=True, exist_ok=True)\n"
+        "        (self.d / 'item').write_text(producer)\n"
+        "        return {'id': 'i1'}\n")
+
+
+def test_inbox_library_only_from_home_or_profiles_root(tmp_path):
+    from plugins.platforms.telegram.restart_gap import file_inbox_item
+    _fake_inbox_lib(tmp_path)
+    assert file_inbox_item("x", tmp_path) == "i1"  # the home itself
+    assert file_inbox_item("x", tmp_path / "profiles" / "aegis") == "i1"  # root above profiles/<name>
+    stray = tmp_path / "elsewhere" / "home"
+    stray.mkdir(parents=True)
+    assert file_inbox_item("x", stray) is None  # never a library from another ancestor
