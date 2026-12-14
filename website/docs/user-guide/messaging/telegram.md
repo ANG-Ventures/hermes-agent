@@ -94,8 +94,8 @@ Commands in the backlog are not run. A `/restart` or `/stop` typed while the
 gateway was down is skipped on the next boot (the log line says why).
 Telegram dates messages to the whole second, so a command dated in the same
 second the new polling session started cannot be told apart from a live one.
-It is also skipped, and an allowlisted sender gets a reply asking them to send
-it again.
+It is treated as backlog too (skipped, with no reply). Ordinary text and voice
+from that second are delivered.
 
 To drop the queue on a cold boot instead (the old default):
 
@@ -116,10 +116,14 @@ Settings under `platforms.telegram.extra`:
 
 Notes:
 
-- "Command" means what the gateway routes as one: a leading `/name`. Text
-  such as `/ is the root directory` is an ordinary message.
+- "Command" means what the gateway routes as one: a leading `/name`, or a DM
+  the gateway rewrites to one (`restart gateway`). Text such as
+  `/ is the root directory` is an ordinary message.
+- The check runs before every handler, including native plugin handlers.
 - Watcher reconnects (brief network outages with the process still alive)
-  always preserve the queue regardless of this setting.
+  always preserve the queue regardless of this setting. If the cold boot's
+  first poll fails and the watcher reconnects, the backlog from before that
+  cold boot is still treated as backlog.
 - Conflict recovery (a 409 from a competing `getUpdates` session) also
   preserves the queue and retries at most 5 times. Updates already received
   before the conflict are handled as live traffic.

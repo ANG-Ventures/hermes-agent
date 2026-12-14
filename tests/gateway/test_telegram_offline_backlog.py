@@ -61,109 +61,87 @@ def test_backlog_command_detection_matches_the_gateway(text, stale):
     assert (adapter._stale_backlog_reason(update) is not None) is stale
 
 
-class _Stop(Exception):
-    pass
-
-
-def _dated(uid, sent, text, user_id=7):
+def _dated(uid, sent, text, user_id=7, chat_type="private"):
     from datetime import datetime, timezone
 
     msg = SimpleNamespace(date=datetime.fromtimestamp(sent, tz=timezone.utc), edit_date=None,
-                          text=text, caption=None, message_id=uid * 10)
+                          text=text, caption=None, message_id=uid * 10, chat=SimpleNamespace(id=123, type=chat_type))
     return SimpleNamespace(update_id=uid, effective_message=msg, message=msg,
-                           effective_chat=SimpleNamespace(id=123), effective_user=SimpleNamespace(id=user_id))
+                           effective_chat=msg.chat, effective_user=SimpleNamespace(id=user_id))
 
 
-@pytest.mark.parametrize("sent,text,expect", [
-    (1_000_000_100, "/stop", "ambiguous"),   # same second as the cutoff (100.7): skipped, never replayed
-    (1_000_000_099, "/stop", "stale"),       # earlier second: plain backlog command
-    (1_000_000_101, "/stop", "live"),        # later second: live
-    (1_000_000_100, "hello", "live"),        # same-second ordinary text is kept
+@pytest.mark.parametrize("text,chat_type,stale", [
+    ("restart gateway", "private", True),                  # the gateway rewrites this DM text to /restart
+    ("Please restart the hermes gateway.", "private", True),
+    ("restart hermes", "private", True),
+    ("restart gateway", "supergroup", False),              # the rewrite is DM-only: plain text in a group
+    ("restart gateway when you can", "private", False),    # not an exact match: plain text
 ])
-def test_cutoff_second_boundary_with_frozen_clock(monkeypatch, sent, text, expect):
-    import plugins.platforms.telegram.adapter as mod
-
+def test_natural_language_restart_alias_is_a_backlog_command(text, chat_type, stale):
     adapter = _adapter()
-    monkeypatch.setattr(mod.time, "time", lambda: 1_000_000_100.7)
-    adapter._mark_backlog_cutoff()
-    reason = adapter._stale_backlog_reason(_dated(5, sent, text))
-    if expect == "live":
-        assert reason is None
-    else:
-        assert reason is not None
-        assert reason.startswith(mod._AMBIGUOUS_BACKLOG_COMMAND) is (expect == "ambiguous")
+    adapter._backlog_cutoff = time.time() - 10
+    assert (adapter._stale_backlog_reason(_dated(1, time.time() - 60, text, chat_type=chat_type)) is not None) is stale
 
 
-def _notice_run(monkeypatch, adapter, update):
-    import asyncio
+@pytest.mark.parametrize("text,chat_type,stale", [
+    ("@MyBot /status", "private", True),        # the dispatch path strips our own handle: a command
+    ("@mybot restart gateway", "private", True),
+    ("@mybot /stop", "supergroup", True),
+    ("@mybot hello there", "supergroup", False),
+    ("@otherbot /stop", "supergroup", False),   # someone else's handle is not stripped: plain text
+])
+def test_own_mention_is_stripped_before_command_classification(text, chat_type, stale):
+    adapter = _adapter()
+    adapter._bot_username_observed = "mybot"
+    adapter._backlog_cutoff = time.time() - 10
+    upd = _dated(1, time.time() - 60, text, chat_type=chat_type)
+    upd.effective_message.entities = []
+    assert (adapter._stale_backlog_reason(upd) is not None) is stale
+
+
+def test_command_routing_parity_with_the_gateway():
+    """The adapter's command decision is the gateway's own: coerce_plaintext_gateway_command, then
+    MessageEvent.get_command, over the same texts."""
+    from gateway.platforms.base import coerce_plaintext_gateway_command
+    from gateway.platforms.event import MessageEvent
+    from plugins.platforms.telegram.adapter import _gateway_routes_as_command
+
+    texts = ["/stop", "  /stop", "/stop@bot now", "/ is the root", "/usr/bin x", "restart gateway",
+             "Restart the gateway!", "restart hermes", "please restart gateway", "hello", "", "restart gateway now"]
+    for text in texts:
+        for tg_type, src_type in (("private", "dm"), ("supergroup", "group")):
+            ev = MessageEvent(text=text, source=SimpleNamespace(chat_type=src_type))
+            coerce_plaintext_gateway_command(ev)
+            assert _gateway_routes_as_command(text, tg_type) is bool(ev.get_command()), (text, tg_type)
+
+
+@pytest.mark.parametrize("sent,text,extra,now,stale", [
+    (1_000_000_100, "/stop", {}, 100.9, True),          # same second as the cutoff, default age 0: skipped
+    (1_000_000_099, "/stop", {}, 100.9, True),          # earlier second: backlog command
+    (1_000_000_101, "/stop", {}, 101.2, False),         # later second: live
+    (1_000_000_100, "hello", {}, 100.9, False),         # same-second ordinary text stays live
+    (1_000_000_100, "restart gateway", {}, 100.9, True),
+    # Positive command age also applies in the cutoff second (Prism c709c7d0b4f8 repro).
+    (1_000_000_100, "/stop", {"pending_command_max_age_seconds": 1}, 102.0, True),
+    (1_000_000_100, "/stop", {"pending_command_max_age_seconds": 1}, 100.9, False),
+    (1_000_000_099, "/stop", {"pending_command_max_age_seconds": 5}, 102.0, False),
+])
+def test_cutoff_second_boundary_with_frozen_clock(monkeypatch, sent, text, extra, now, stale):
     import plugins.platforms.telegram.adapter as mod
 
-    sent = []
-
-    async def fake_send(chat_id, content, reply_to=None, metadata=None):
-        sent.append((chat_id, content, reply_to))
-
-    monkeypatch.setattr(adapter, "send", fake_send)
-    monkeypatch.setattr(mod.time, "time", lambda: 1_000_000_100.7)
-    monkeypatch.setattr(mod, "ApplicationHandlerStop", _Stop)  # conftest may mock telegram.ext
-    adapter._mark_backlog_cutoff()
-    with pytest.raises(_Stop):
-        asyncio.run(adapter._observe_intake_update(update))
-    return sent
-
-
-def _chat_update(uid, sent, text, *, user_id=7, chat_id=123, chat_type="private"):
-    upd = _dated(uid, sent, text, user_id=user_id)
-    chat = SimpleNamespace(id=chat_id, type=chat_type, is_forum=False)
-    upd.effective_message.chat = chat
-    upd.effective_message.from_user = SimpleNamespace(id=user_id, is_bot=False, username="u", full_name="U")
-    upd.effective_message.sender_chat = None
-    upd.effective_message.message_thread_id = None
-    upd.effective_message.is_topic_message = False
-    upd.effective_chat = chat
-    return upd
-
-
-@pytest.mark.parametrize("extra,sends", [
-    ({"allow_from": ["7"]}, 1),          # allowlisted DM sender
-    ({"allow_from": ["8"]}, 0),          # not on the allowlist
-    ({}, 0),                             # no allowlist: the strict decision fails closed (pairing DMs get nothing)
-])
-def test_ambiguous_command_retry_notice_goes_to_authorized_senders_only(monkeypatch, extra, sends):
     adapter = _adapter(**extra)
-    monkeypatch.setattr(adapter, "_should_process_message", lambda m, is_command=False: True)
-    sent = _notice_run(monkeypatch, adapter, _chat_update(5, 1_000_000_100, "/stop"))
-    assert len(sent) == sends
-    if sends:
-        assert sent[0][0] == "123" and sent[0][2] == "50" and "send it again" in sent[0][1]
+    monkeypatch.setattr(mod.time, "time", lambda: 1_000_000_100.7)
+    adapter._mark_backlog_cutoff()
+    monkeypatch.setattr(mod.time, "time", lambda: 1_000_000_000 + now)
+    assert (adapter._stale_backlog_reason(_dated(5, sent, text)) is not None) is stale
 
 
-def test_retry_notice_ignores_the_pairing_prefilter(monkeypatch):
-    """The intake prefilter passes an unknown DM through for pairing; the notice must not."""
-    adapter = _adapter()
-    monkeypatch.setattr(adapter, "_should_process_message", lambda m, is_command=False: True)
-    monkeypatch.setattr(adapter, "_is_user_authorized_from_message", lambda m: True)
-    monkeypatch.setattr(adapter, "_is_callback_user_authorized", lambda *a, **k: False)
-    assert _notice_run(monkeypatch, adapter, _chat_update(5, 1_000_000_100, "/stop")) == []
-
-
-def test_retry_notice_respects_allowed_chats(monkeypatch):
-    """An authorized sender in a group outside allowed_chats gets no notice there."""
-    adapter = _adapter(group_allow_from=["7"], allowed_chats=["-100111"], guest_mode=False)
-    upd = _chat_update(5, 1_000_000_100, "/status", chat_id=-100222, chat_type="supergroup")
-    assert _notice_run(monkeypatch, adapter, upd) == []
-    # Same sender in the allowed group does get it.
-    upd = _chat_update(6, 1_000_000_100, "/status", chat_id=-100111, chat_type="supergroup")
-    monkeypatch.setattr(adapter, "_telegram_require_mention", lambda: False)
-    assert len(_notice_run(monkeypatch, adapter, upd)) == 1
-
-
-def test_plain_stale_command_sends_no_notice(monkeypatch):
+def test_skipped_backlog_command_sends_nothing(monkeypatch):
+    """No retry notice: a skipped backlog command (same-second or older) is logged and dropped, never answered."""
     import asyncio
     import plugins.platforms.telegram.adapter as mod
 
     adapter = _adapter(allow_from=["7"])
-    monkeypatch.setattr(adapter, "_is_user_authorized_from_message", lambda m: True)
     sent = []
 
     async def fake_send(*a, **k):
@@ -171,11 +149,13 @@ def test_plain_stale_command_sends_no_notice(monkeypatch):
 
     monkeypatch.setattr(adapter, "send", fake_send)
     monkeypatch.setattr(mod.time, "time", lambda: 1_000_000_100.7)
-    monkeypatch.setattr(mod, "ApplicationHandlerStop", _Stop)  # conftest may mock telegram.ext
     adapter._mark_backlog_cutoff()
-    with pytest.raises(_Stop):
-        asyncio.run(adapter._observe_intake_update(_dated(5, 1_000_000_050, "/restart")))
+    for uid, at in ((5, 1_000_000_100), (6, 1_000_000_050)):
+        assert asyncio.run(adapter._skip_stale_backlog_update(_dated(uid, at, "/restart"))) is True
+    assert asyncio.run(adapter._skip_stale_backlog_update(_dated(7, 1_000_000_050, "offline text"))) is False
     assert sent == []
+    assert adapter._intake_last_update_id == 6     # skipped updates still feed intake gap tracking
+    assert not hasattr(adapter, "_notify_ambiguous_backlog_command")
 
 
 def test_conflict_retry_keeps_the_cutoff_of_updates_already_fetched(monkeypatch):
@@ -223,6 +203,82 @@ def test_reset_update_ids_after_a_retry_use_the_cutoff_they_were_fetched_under(m
     assert adapter._stale_backlog_reason(SimpleNamespace(update_id=100, effective_message=msg, message=msg)) is not None
     # Unrecorded (e.g. webhook) low id after the reset: the current cutoff, not a range guess.
     assert adapter._stale_backlog_reason(SimpleNamespace(update_id=99, effective_message=msg, message=msg)) is not None
+
+
+def test_fetch_cutoffs_survive_a_queue_beyond_4096_until_consumed(monkeypatch):
+    """Prism dbbedc8b96f8: 5000 live updates fetched under the old cutoff, then a 409 retry moves the
+    cutoff. Every one of them keeps its fetch-time cutoff when it is finally dispatched."""
+    from datetime import datetime, timezone
+    import plugins.platforms.telegram.adapter as mod
+
+    clock = {"t": 100.5}
+    monkeypatch.setattr(mod.time, "time", lambda: clock["t"])
+    adapter = _adapter(pending_message_max_age_seconds=5)
+    adapter._mark_backlog_cutoff()
+    clock["t"] = 101.0
+    n = 5000
+    adapter._record_updates_received([{"update_id": i} for i in range(1, n + 1)])
+    clock["t"] = 110.5
+    adapter._mark_backlog_cutoff()                       # 409 retry while all 5000 are still queued
+    clock["t"] = 111.0
+    msg = SimpleNamespace(date=datetime.fromtimestamp(101, tz=timezone.utc), edit_date=None,
+                          text="live text", caption=None, chat=SimpleNamespace(type="private"))
+    cmd = SimpleNamespace(date=datetime.fromtimestamp(101, tz=timezone.utc), edit_date=None,
+                          text="/status", caption=None, chat=SimpleNamespace(type="private"))
+    for i in range(1, n + 1):
+        m = cmd if i % 2 else msg
+        assert adapter._stale_backlog_reason(SimpleNamespace(update_id=i, effective_message=m, message=m)) is None, i
+    assert adapter._fetch_cutoffs == {}                  # consumed, nothing left behind
+
+
+def test_redelivered_update_keeps_its_first_fetch_cutoff(monkeypatch):
+    from datetime import datetime, timezone
+    import plugins.platforms.telegram.adapter as mod
+
+    clock = {"t": 100.5}
+    monkeypatch.setattr(mod.time, "time", lambda: clock["t"])
+    adapter = _adapter()
+    adapter._mark_backlog_cutoff()
+    adapter._record_updates_received([{"update_id": 7}])     # live /status fetched at 105
+    clock["t"] = 110.5
+    adapter._mark_backlog_cutoff()                            # 409 retry; Telegram serves 7 again
+    adapter._record_updates_received([{"update_id": 7}])
+    msg = SimpleNamespace(date=datetime.fromtimestamp(105, tz=timezone.utc), edit_date=None,
+                          text="/status", caption=None, chat=SimpleNamespace(type="private"))
+    assert adapter._stale_backlog_reason(SimpleNamespace(update_id=7, effective_message=msg, message=msg)) is None
+    # A later repeat is recorded afresh and consumed by its own dispatch (the stale check runs first).
+    adapter._record_updates_received([{"update_id": 7}])
+    adapter._stale_backlog_reason(SimpleNamespace(update_id=7, effective_message=msg, message=msg))
+    assert adapter._fetch_cutoffs == {}
+
+
+def test_watcher_adapter_after_a_failed_cold_boot_inherits_the_cutoff(monkeypatch):
+    """Startup 409: the cold-boot adapter never polls, and the reconnect watcher builds a fresh adapter with
+    is_reconnect=True. It must still treat the offline backlog as backlog, keyed per bot token."""
+    from datetime import datetime, timezone
+    import plugins.platforms.telegram.adapter as mod
+
+    monkeypatch.setattr(mod, "_PROCESS_COLD_BOOT_CUTOFFS", {}, raising=False)
+    clock = {"t": 1000.5}
+    monkeypatch.setattr(mod.time, "time", lambda: clock["t"])
+    cold = TelegramAdapter(PlatformConfig(enabled=True, token="tok-a", extra={}))
+    assert cold._cold_boot_drop_pending(is_reconnect=False) is False
+    clock["t"] = 1100.0
+    fresh = TelegramAdapter(PlatformConfig(enabled=True, token="tok-a", extra={}))
+    assert fresh._cold_boot_drop_pending(is_reconnect=True) is False
+    other = TelegramAdapter(PlatformConfig(enabled=True, token="tok-b", extra={}))
+    other._cold_boot_drop_pending(is_reconnect=True)
+
+    def upd(sent, text):
+        m = SimpleNamespace(date=datetime.fromtimestamp(sent, tz=timezone.utc), edit_date=None,
+                            text=text, caption=None, chat=SimpleNamespace(type="private"))
+        return SimpleNamespace(update_id=None, effective_message=m, message=m)
+
+    assert fresh._stale_backlog_reason(upd(990, "/restart")) is not None     # offline: not executed
+    assert fresh._stale_backlog_reason(upd(990, "offline text")) is None     # offline text still delivered
+    assert fresh._stale_backlog_reason(upd(1050, "/status")) is None         # after the cold boot: live
+    assert other._stale_backlog_reason(upd(990, "/restart")) is None         # another bot: no inherited cutoff
+    assert "tok-a" not in repr(mod._PROCESS_COLD_BOOT_CUTOFFS)
 
 
 def test_same_second_live_text_is_not_expired_by_a_short_message_age(monkeypatch):

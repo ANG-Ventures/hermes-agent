@@ -229,6 +229,12 @@ class TelegramApplication(Application):
         _load_receipts(self.adapter, bot_id)
         # Dispatch happened even when preparation fails before the group-99 observer.
         self.adapter._updates_dispatched_total += 1
+        # Offline backlog policy, before PTB dispatches to ANY handler group (core, plugin, native). It also
+        # consumes the update's fetch-time cutoff, repeats included. Kept ahead of the lookup below so
+        # the lookup and the claim stay free of any await.
+        skip_stale = getattr(self.adapter, "_skip_stale_backlog_update", None)
+        if skip_stale is not None and await skip_stale(update):
+            return
         seen = self.adapter._seen_update_ids
         pending = self.adapter._inflight_update_ids
         if key in seen or key in pending:

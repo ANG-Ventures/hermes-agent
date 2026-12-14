@@ -94,6 +94,18 @@ class _QueueStandin(TelegramStandin):
         with self._lock:
             return len(self._updates)
 
+    conflicts = 0  # getUpdates calls left to answer with 409 (another poller holds the session)
+
+    async def _api(self, request):
+        from aiohttp import web
+
+        if request.match_info.get("method") == "getUpdates" and self.conflicts > 0:
+            self.conflicts -= 1
+            self.record("getUpdates", {}, None, faulted=True)
+            return web.json_response({"ok": False, "error_code": 409, "description":
+                                      "Conflict: terminated by other getUpdates request"}, status=409)
+        return await super()._api(request)
+
 
 @pytest.fixture
 def standin():
@@ -113,7 +125,14 @@ async def _wait(pred, what: str, timeout: float = 20.0):
         await asyncio.sleep(0.05)
 
 
-async def _connect(standin: _QueueStandin, monkeypatch, **extra: Any):
+@pytest.fixture(autouse=True)
+def _fresh_process_cutoffs(monkeypatch):
+    import plugins.platforms.telegram.adapter as mod
+
+    monkeypatch.setattr(mod, "_PROCESS_COLD_BOOT_CUTOFFS", {}, raising=False)
+
+
+def _adapter_for(standin: _QueueStandin, monkeypatch, **extra: Any):
     monkeypatch.setenv("HERMES_TELEGRAM_DISABLE_FALLBACK_IPS", "1")
     monkeypatch.setenv("HERMES_TELEGRAM_TEXT_BATCH_DELAY_SECONDS", "0")
     monkeypatch.setenv("HERMES_TELEGRAM_TEXT_BATCH_SPLIT_DELAY_SECONDS", "0")
@@ -127,12 +146,24 @@ async def _connect(standin: _QueueStandin, monkeypatch, **extra: Any):
         events.append(event)
 
     adapter.handle_message = _accept
-    assert await adapter.connect() is True
+    return adapter, events
+
+
+async def _connect(standin: _QueueStandin, monkeypatch, *, is_reconnect: bool = False, **extra: Any):
+    adapter, events = _adapter_for(standin, monkeypatch, **extra)
+    assert await adapter.connect(is_reconnect=is_reconnect) is True
     return adapter, events
 
 
 def _texts(events) -> List[str]:
     return [e.text or "" for e in events]
+
+
+async def _past_cutoff_second(adapter) -> None:
+    """Telegram dates are whole seconds: a command dated in the cutoff's own second is treated as backlog.
+    Live-phase commands are sent from the next second on."""
+    start = adapter._backlog_cutoff or time.time()
+    await _wait(lambda: time.time() >= int(start) + 1, "cutoff second passed")
 
 
 async def _drained(standin: _QueueStandin, n_updates: int) -> None:
@@ -154,6 +185,7 @@ async def test_cold_boot_delivers_offline_text_and_voice_and_skips_stale(standin
     try:
         await _wait(lambda: len(events) >= 2, "offline text + voice delivered")
         await _drained(standin, 2)
+        await _past_cutoff_second(adapter)
         standin.dm_at(USER, 0, "/status")  # live command after boot: runs normally
         await _wait(lambda: any(t.startswith("/status") for t in _texts(events)), "live command")
         await asyncio.sleep(0.3)
@@ -234,3 +266,100 @@ async def test_conflict_retry_preserves_queue_without_duplicates_or_stale_comman
                        for c in standin.calls_of("deleteWebhook"))
     finally:
         await adapter.disconnect()
+
+
+def _ids(updates) -> set:
+    return {u["update_id"] for u in updates}
+
+
+@pytest.mark.asyncio
+async def test_native_plugin_handlers_and_strangers_see_only_live_commands(standin, monkeypatch):
+    """Real PTB dispatch, fresh and old on both sides: a plugin's native handlers (group -1, hoisted ahead
+    of core, and group 5) never run an offline command, including the DM ``restart gateway`` alias;
+    strangers get nothing either way; authorized offline text and voice are delivered."""
+    from types import SimpleNamespace
+
+    from telegram.ext import CommandHandler, MessageHandler, filters
+
+    native: List[int] = []
+
+    async def _native(update, context):
+        native.append(update.update_id)
+
+    def factory(app, owner):
+        app.add_handler(CommandHandler("ping", _native), group=-1)
+        app.add_handler(MessageHandler(filters.Regex(r"^restart gateway$"), _native), group=5)
+
+    manager = SimpleNamespace(get_platform_handler_factories=lambda platform: [(factory, "native-test")])
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: manager)
+
+    old = [standin.dm_at(USER, 100, "/ping"), standin.dm_at(USER, 90, "restart gateway"),
+           standin.dm_at(STRANGER, 80, "/ping"), standin.dm_at(STRANGER, 70, "restart gateway")]
+    standin.dm_at(STRANGER, 60, "stranger offline text")
+    standin.dm_at(USER, 50, "offline text")
+    standin.voice_at(USER, 40)
+
+    adapter, events = await _connect(standin, monkeypatch)
+    try:
+        await _wait(lambda: len(events) >= 2, "offline text + voice")
+        assert type(adapter._app.handlers[-1][0]).__name__ == "CommandHandler"  # hoisted ahead of the core observer
+        await _drained(standin, 1)
+        await _past_cutoff_second(adapter)
+        fresh = [standin.dm_at(USER, 0, "/ping"), standin.dm_at(USER, 0, "restart gateway"),
+                 standin.dm_at(STRANGER, 0, "/ping"), standin.dm_at(STRANGER, 0, "restart gateway")]
+        standin.dm_at(STRANGER, 0, "stranger live text")
+        await _wait(lambda: set(native) >= _ids(fresh), "live native dispatch")
+        await _wait(lambda: "restart gateway" in _texts(events), "live alias delivered")
+        await asyncio.sleep(0.3)
+
+        assert not set(native) & _ids(old), native            # no offline command reached a native handler
+        assert set(native) == _ids(fresh), native            # native handlers own their own authorization
+        texts = _texts(events)
+        assert "offline text" in texts and [e.message_type for e in events].count(MessageType.VOICE) == 1
+        assert texts.count("restart gateway") == 1, texts        # the live one only
+        assert not any("stranger" in t for t in texts), texts    # unauthorized: neither old nor fresh
+        assert not adapter._fetch_cutoffs                         # every fetch record consumed
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_startup_conflict_then_fresh_watcher_adapter_keeps_offline_policy(standin, monkeypatch):
+    """A 409 on the cold boot's first polls: the reconnect watcher's fresh adapter (is_reconnect=True)
+    delivers offline text and voice but never runs the offline commands that cold boot left queued."""
+    real_sleep = asyncio.sleep
+
+    async def _short_sleep(delay, *a, **kw):
+        return await real_sleep(0 if delay >= 10 else delay, *a, **kw)
+
+    standin.dm_at(USER, 120, "/restart")
+    standin.dm_at(USER, 110, "restart gateway")
+    standin.dm_at(USER, 100, "offline text")
+    standin.voice_at(USER, 90)
+    standin.conflicts = 1000
+
+    cold, cold_events = _adapter_for(standin, monkeypatch)
+    monkeypatch.setattr(asyncio, "sleep", _short_sleep)
+    try:
+        await cold.connect()
+        await _wait(lambda: len(standin.calls_of("getUpdates")) >= 2, "cold boot polled into the conflict")
+    finally:
+        await cold.disconnect()
+        monkeypatch.setattr(asyncio, "sleep", real_sleep)
+    assert cold_events == [] and standin.pending() == 4
+
+    standin.conflicts = 0
+    fresh, events = await _connect(standin, monkeypatch, is_reconnect=True)
+    try:
+        await _wait(lambda: len(events) >= 2, "offline text + voice on the watcher adapter")
+        await _drained(standin, 1)
+        await _past_cutoff_second(fresh)
+        standin.dm_at(USER, 0, "/status")
+        await _wait(lambda: "/status" in _texts(events), "live command")
+        await asyncio.sleep(0.3)
+        texts = _texts(events)
+        assert "offline text" in texts and [e.message_type for e in events].count(MessageType.VOICE) == 1
+        assert not any(t.startswith("/restart") or t == "restart gateway" for t in texts), texts
+        assert len(events) == 3, texts
+    finally:
+        await fresh.disconnect()
