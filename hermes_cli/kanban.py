@@ -1029,6 +1029,14 @@ def _cmd_create(args: argparse.Namespace) -> int:
     studio_pin = _ksbp.refusal(args.body)
     if studio_pin and not studio_pin_ok:
         return _err(f"kanban create: {studio_pin}", 2)
+    from hermes_cli import kanban_retired_repo as _krr
+    retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
+    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()
+                        or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag; not gateway/web chat
+        return _err("kanban create: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
+    retired = _krr.refusal(args.body)
+    if retired and not retired_ok:
+        return _err(f"kanban create: {retired}", 2)
     from hermes_cli import kanban_operator_read as _kor
     if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
         return _err(f"kanban create: {operator_read}", 2)
@@ -1164,6 +1172,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
                     (task_id, _event_mark)).fetchone():
                 _ksbp.record_override(conn, task_id, args.body, studio_pin_ok, actor=_profile_author())
+            if retired and retired_ok and any(  # only a card THIS call created (as above), via the store
+                    e.kind == "created" and e.id > _event_mark for e in kb.SqliteRecordStore(conn).list_events(task_id)):
+                if (note := _krr.override_note(args.body, retired_ok, actor=_profile_author())):
+                    kb.SqliteRecordStore(conn).add_comment(task_id, _profile_author(), note)
             task = kb.SqliteRecordStore(conn).get_task(task_id)
             # Notice only when THIS call created the card and auto-added the
             # skill: an idempotent hit returns an older card whose created
@@ -3853,6 +3865,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     if studio_pin_ok and kb._process_is_gateway():  # operator flag, as on create
         return _err("kanban edit: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
     studio_pin = _ksbp.refusal(body) if body is not None else None
+    from hermes_cli import kanban_retired_repo as _krr
+    retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
+    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()
+                        or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag, as on create
+        return _err("kanban edit: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
+    retired = _krr.refusal(body) if body is not None else None
 
     rc = 0
     with kbc.connect_closing() as conn:
@@ -3863,6 +3881,14 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 studio_pin = None
             elif not studio_pin_ok:
                 return _err(f"kanban edit: {studio_pin}", 2)
+        if retired:
+            # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
+            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
+            old_slugs = {s for s, _ in _krr.hits(old.body)} if old is not None else set()
+            if old is None or all(s in old_slugs for s, _ in _krr.hits(body)):
+                retired = None
+            elif not retired_ok:
+                return _err(f"kanban edit: {retired}", 2)
         if asap_arg is not None:
             try:
                 if not kb.SqliteRecordStore(conn).set_asap(args.task_id, asap_arg):
@@ -3946,6 +3972,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                      actor=_profile_author())
             if studio_pin and studio_pin_ok:
                 _ksbp.record_override(conn, args.task_id, body, studio_pin_ok, actor=_profile_author())
+            if retired and retired_ok and (note := _krr.override_note(body, retired_ok, actor=_profile_author())):
+                kb.SqliteRecordStore(conn).add_comment(args.task_id, _profile_author(), note)
             print(f"Edited {args.task_id}")
     return rc
 

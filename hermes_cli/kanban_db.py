@@ -6813,6 +6813,13 @@ def create_task(
         _scratch = mint_scratch_rewrite(workspace_kind, workspace_path, branch_name, body, project_id=project_id,
                                         workspace_of=workspace_of, continues=continues, board=board)
         if _scratch is not None:
+            # The rewrite may ADD a `Repo:` line from the checkout's push remote: refuse a retired alias here,
+            # since the callers checked the body before this line existed (t_40cfe0c3, Prism aa03bd7bacac).
+            from hermes_cli import kanban_retired_repo as _krr
+            _had = {s for s, _ in _krr.hits(body)}
+            if any(s not in _had for s, _ in _krr.hits(_scratch[0])):
+                raise ValueError(f"kanban create: worktree:{workspace_path} pushes to a retired repo; "
+                                 f"{_krr.refusal(_scratch[0])}")
             body, _notice = _scratch
             workspace_kind, workspace_path, branch_name = "scratch", None, None
             print(_notice, file=sys.stderr)
