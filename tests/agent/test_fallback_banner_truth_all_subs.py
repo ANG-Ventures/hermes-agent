@@ -223,3 +223,21 @@ def test_statusless_hash_only_timeout_head_and_detail_agree(_home, monkeypatch):
     assert detail.startswith(fp.UNCLASSIFIED_CAUSE), text
     a, b = _cls(label, detail)
     assert a == b, (a, b, text)
+
+
+# Prism #996 98bf8fcdc839: a 429 whose body names no cause stays unclassified in the
+# ledger; the runtime's status-derived "rate limit" label must not sit over it.
+
+def test_opaque_429_head_and_detail_agree():
+    row = {"ts": 1796995587.29, "from_provider": "gemini-bridge", "from_model": "gemini-4-neon-high",
+           "to_provider": "claude-dtlr", "to_model": "claude-fable-5-2", "kind": "failover",
+           "reason": "rate_limit", "trigger_class": "unclassified", "class_source": "text",
+           "http_status": 429, "err_head": "Opaque failure", "attempts": 1,
+           "first_err_ts": 1796995587.29}
+    text = _announce(row, FailoverReason.rate_limit, ("gemini-bridge", "gemini-4-neon-high"),
+                     ("claude-dtlr", "claude-fable-5-2"))
+    label, detail = _label_detail(text)
+    assert label == "unclassified error", text
+    assert detail.startswith("unclassified error"), text
+    a, b = _cls(label, detail)
+    assert a is None or b is None or a == b, (a, b, text)

@@ -2270,9 +2270,11 @@ FABLE_CAP_HEAD = "Fable weekly cap"
 
 
 # FailoverReasons whose head label is read off the HTTP status / exception alone
-# ("provider overloaded" for any 503): a cause claim only the ledger class can back.
+# ("provider overloaded" for any 503, "rate limit" for any 429): a cause claim
+# only the ledger class can back (Prism #996 98bf8fcdc839 for rate_limit).
 _STATUS_CAUSE_REASONS = frozenset({"overloaded", "server_error", "pool_stalled",
-                                   "session_busy", "pool_pressure", "timeout"})
+                                   "session_busy", "pool_pressure", "timeout",
+                                   "rate_limit"})
 
 
 def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
