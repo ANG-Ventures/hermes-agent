@@ -43,6 +43,18 @@ def is_cyber_route(provider: Any, base_url: Any = "") -> bool:
     return bool(host) and (host in CYBER_ENDPOINTS or host_port in CYBER_ENDPOINTS)
 
 
-def is_cyber_entry(entry: Any) -> bool:
-    """A fallback / chain entry (mapping with ``provider`` and optional ``base_url``) that routes to one."""
-    return isinstance(entry, dict) and is_cyber_route(entry.get("provider"), entry.get("base_url"))
+def is_cyber_provider(provider: Any, base_url: Any = "", config: dict | None = None) -> bool:
+    """:func:`is_cyber_route`, plus the EFFECTIVE route of a named custom provider: a ``custom:<alias>``
+    (display-name alias, legacy ``custom_providers`` entry) is resolved through the same lookup startup
+    uses, and its config key and base_url are checked. ``config`` defaults to this process's config."""
+    if is_cyber_route(provider, base_url):
+        return True
+    name = str(provider or "").strip()
+    if not name:
+        return False
+    try:
+        from hermes_cli.runtime_provider import _get_named_custom_provider  # the name the resolvers use
+        entry = _get_named_custom_provider(name, config)
+    except Exception:
+        return False
+    return bool(entry) and is_cyber_route(entry.get("provider_key") or "", entry.get("base_url"))

@@ -4780,6 +4780,9 @@ def _try_payment_fallback(
             tried.append(f"{label} (unhealthy)")
             continue
         client, model = try_fn()
+        if client is not None and _skip_cyber(label, str(getattr(client, "base_url", "") or ""), "retry discovery"):
+            tried.append(f"{label} (cyber)")
+            continue
         if client is not None:
             logger.info("Auxiliary %s: %s on %s — falling back to %s (%s)",
                         task or "call", reason, failed_provider, label, model or "default")
@@ -5064,6 +5067,8 @@ def resolve_auto_chain_entry(
         return entry if isinstance(entry, dict) else None
     runtime = _normalize_main_runtime(main_runtime)
     provider = str(runtime.get("provider") or "").strip().lower()
+    if provider != "moa" and _requested_is_cyber(runtime, "fallback_chain auto rung"):
+        return None
     model = str(runtime.get("model") or "").strip()
     base_url = str(runtime.get("base_url") or "")
     api_key = runtime.get("api_key") or ""
@@ -5332,15 +5337,22 @@ def _main_route_target(runtime: Dict[str, Any], task: Optional[str]) -> Tuple[st
 def _skip_cyber(provider: Any, base_url: Any = "", where: str = "") -> bool:
     """True (logged) when an AUTOMATIC route would reach a cyber provider (hermes_cli.cyber_providers): those
     are opt-in by /model only, so no auto/fallback candidate may send a session's context there (t_2ca37bad).
-    Checks the id, the given base_url, and a named custom provider's configured base_url."""
-    from hermes_cli.cyber_providers import is_cyber_route
-    hit = is_cyber_route(provider, base_url)
+    Checks the id, the given base_url, and a named custom provider's (incl. display-name alias) configured
+    key and base_url."""
+    from hermes_cli.cyber_providers import is_cyber_provider, is_cyber_route
+    hit = is_cyber_provider(provider, base_url)
     if not hit and provider:
         with contextlib.suppress(Exception):
             hit = is_cyber_route("", _custom_health_base_url(str(provider), str(base_url or "") or None))
     if hit:
         logger.info("Auxiliary auto: skipping %s %s (cyber provider, opt-in by /model only)", where or "route", provider)
     return hit
+
+
+def _requested_is_cyber(runtime: Dict[str, Any], where: str) -> bool:
+    """A named custom main route runs as ``provider="custom"`` with its name only in ``requested_provider``
+    (runtime_provider.resolve_runtime_provider): judge that identity too, the transport stays as is."""
+    return _skip_cyber(runtime.get("requested_provider"), "", where)
 
 
 def _try_main_provider_route(
@@ -5425,7 +5437,9 @@ def _resolve_auto_route(
     runtime = _normalize_main_runtime(main_runtime)
     _warn_stale_openai_base_url(runtime.get("provider", ""))
     main_provider, main_model, base_url, api_key, api_mode = _main_route_target(runtime, task)
-    routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode)
+    routed = None if main_provider != "moa" and str(runtime.get("provider") or "") == main_provider and \
+        _requested_is_cyber(runtime, "main provider") else \
+        _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode)
     if routed is not None:
         return routed
     if task:
@@ -6470,7 +6484,8 @@ def _vision_auto_route(
     from hermes_cli.model_registry import slot_resolve
     main_model = slot_resolve(main_model)[0]
     if main_provider and main_provider not in {"auto", "", "moa"} and not _skip_cyber(
-            main_provider, runtime.get("base_url"), "vision main provider"):
+            main_provider, runtime.get("base_url"), "vision main provider") and not (
+            main_provider == str(runtime.get("provider") or "") and _requested_is_cyber(runtime, "vision main provider")):
         client, default_model = _vision_main_provider_client(main_provider, main_model, runtime, resolved_model, resolved_api_mode)
         if client is not None:
             return _finalize_vision_client(main_provider, client, default_model, resolved_model, async_mode)

@@ -57,7 +57,7 @@ def router():
         c.base_url = base
         return c, model
 
-    def named(provider):
+    def named(provider, *_config):
         return PROVIDERS.get(str(provider).removeprefix("custom:"))
 
     aux._aux_unhealthy_until.clear()
@@ -107,6 +107,52 @@ def test_vision_auto_skips_a_cyber_main_provider(router):
 def test_main_agent_fallback_chain_never_carries_a_cyber_provider():
     chain = get_fallback_chain(CONFIG)
     assert [e["provider"] for e in chain] == ["safe"]
+
+
+# The real resolver's shape for a named custom main route: provider=custom, the name only in requested_provider
+# (tests/agent/test_call_id_header.py::test_glm_lane_from_the_real_resolver_sends_both_headers), at a URL the
+# endpoint table does not know.
+NAMED_RUNTIME = {"provider": "custom", "requested_provider": "custom:spark-glm53", "model": "glm-5.3-nvfp4",
+                 "base_url": "http://10.0.0.47:8443/v1", "api_key": "test-key"}
+
+
+@pytest.mark.parametrize("task", ["compression", "title_generation"])
+def test_auto_route_judges_the_runtime_requested_identity(router, task):
+    client, model, provider = aux._resolve_auto_route(main_runtime=NAMED_RUNTIME, task=task)
+    assert model == "safe-task-fb", (model, provider, router)
+    assert [b for b in router if "10.0.0.47" in b[1] or is_cyber_route(*b)] == [], router
+    chain = aux.resolve_task_fallback_chain(task, main_runtime=NAMED_RUNTIME)
+    assert [e["provider"] for _, e in chain] == ["safe"]
+    router.clear()
+    provider, client, _model = aux.resolve_vision_provider_client(main_runtime=NAMED_RUNTIME)
+    assert client is None and [b for b in router if "10.0.0.47" in b[1]] == [], router
+
+
+def test_main_failover_drops_a_display_name_alias_of_a_cyber_provider():
+    """``custom:phala-tee`` is the display-name alias of ``providers.redpill``: resolved with the real lookup."""
+    config = {
+        "providers": {"redpill": {"name": "Phala TEE", "base_url": "https://tee.redpill.ai/v1"},
+                      "safe": {"base_url": "http://safe.example/v1"}},
+        "fallback_providers": [{"provider": "custom:phala-tee", "model": "phala/glm-5.3-uncensored"},
+                               {"provider": "custom:safe", "model": "safe-main-fb"}],
+    }
+    assert [e["provider"] for e in get_fallback_chain(config)] == ["custom:safe"]
+
+
+def test_retry_time_discovery_skips_a_cyber_endpoint():
+    """``_try_payment_fallback`` walks discovery again after a 402: a client built for a cyber endpoint
+    (CUSTOM_BASE_URL at RedPill) is skipped, the next usable one wins."""
+    def client_at(base):
+        c = MagicMock(name=f"client@{base}")
+        c.base_url = base
+        return c
+    chain = [("local/custom", lambda: (client_at("https://tee.redpill.ai/v1"), "phala/glm-5.3-uncensored")),
+             ("api-key", lambda: (client_at("http://safe.example/v1"), "safe-model"))]
+    aux._aux_unhealthy_until.clear()
+    with patch.object(aux, "_get_provider_chain", return_value=chain):
+        client, model, label = aux._try_payment_fallback(
+            "openrouter", task="title_generation", main_runtime={"provider": "auto"})
+    assert (model, label) == ("safe-model", "api-key")
 
 
 @pytest.mark.parametrize("provider,base,want", [

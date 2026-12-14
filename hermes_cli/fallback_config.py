@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-from hermes_cli.cyber_providers import is_cyber_entry
+from hermes_cli.cyber_providers import is_cyber_provider
 
 logger = logging.getLogger(__name__)
 
@@ -217,7 +217,8 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     _LAST_EXPANSION.clear()
 
     def _append(entry: dict[str, Any]) -> None:
-        if is_cyber_entry(entry):  # opt-in by /model only: a fallback never sends context there (t_2ca37bad)
+        # opt-in by /model only: a fallback never sends context there, also not via a named alias (t_2ca37bad)
+        if is_cyber_provider(entry.get("provider"), entry.get("base_url"), config or None):
             return
         identity = _entry_identity(entry)
         if identity in seen:
