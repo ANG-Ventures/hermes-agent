@@ -2208,7 +2208,7 @@ def _build_child_agent(
         _fork.apply_fork_overlay(child, parent_agent)
         _parent_fp = _fork.request_fingerprint(parent_agent)
         _diff = [k for k, v in _fork.request_fingerprint(child).items() if v != _parent_fp[k]]
-        _no_key = _fork.bridge_fork_key_missing(child, parent_agent)   # t_39f96e9c
+        _no_key = getattr(child, "_bridge_fork_key_missing", False) is True   # t_39f96e9c
         if _diff or _no_key:
             with _quiet("fork refused: child close failed", exc_info=True):
                 _teardown(child, "fork refused before first run")
