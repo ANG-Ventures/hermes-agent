@@ -9,8 +9,11 @@ per sweep. The gate (kill switch, enrollment fingerprint, pause) is checked befo
 A write goes only to an issue this pass's own listing showed in the destination team whose id is the
 uuid5 of its card (a pass that created issues lists again before their comments and relations).
 Linear has no team-scoped token or mutation, so a record moved to another team after this pass
-listed it can receive one write in that pass; the next pass lists it outside the team, writes
-nothing to it and raises one alarm line.
+listed it can receive every write the pass still owes it, until a detail read shows it outside the
+team (its id leaves the owned set at once) or the pass ends. No request is sent later than
+``max_pass_s`` (default 300 s) after the reply to the pass's first listing page: the pass ends
+there, unclean, and the next one starts at once with a fresh listing. The next listing shows the
+record outside the team: nothing more is written to it and one alarm line is raised.
 Relations are created, never deleted: a link removed locally is counted ``held`` in the status.
 The board is opened read-only; ``<kanban home>/kanban-mirror/`` holds ``paused/<board>``,
 ``status.json`` (last pass per board) and ``KILL``. Usage: ``python -m hermes_cli.kanban_mirror_sender
@@ -82,6 +85,7 @@ HALTS = {HALT_AUTH, HALT_REDIRECT, HALT_PIN, HALT_STATES, FOREIGN}
 class Config:
     sweep_s: float = 3600.0
     timeout_s: float = 30.0
+    max_pass_s: float = 300.0  # no request later than this after the first listing reply
 
 
 def cost_of(op: str, variables: dict) -> int:
@@ -128,8 +132,10 @@ class _Board:
     fingerprint: str
     marker: str
     owned: set = field(default_factory=set)  # listed in the team this pass, id == uuid5 of its card
+    listed_at: Optional[float] = None  # reply time of this pass's first listing page
     raised: set = field(default_factory=set)
-    stats: dict = field(default_factory=lambda: dict(requests=0, writes=0, refused=0, failed=0, pending=0, held=0))
+    stats: dict = field(default_factory=lambda: dict(requests=0, writes=0, refused=0, failed=0, pending=0, held=0,
+                                                             expired=0))
 
 
 class Sender:
@@ -160,6 +166,9 @@ class Sender:
             cost = cost_of(op, variables)
             while (w := self.pacer.wait(cost)) > 0:
                 self.sleep(w)
+            if b.listed_at is not None and self.now() - b.listed_at > self.cfg.max_pass_s:
+                b.stats["expired"] += 1  # pacing and Retry-After included: start over, fresh listing
+                raise _Halt("")
             self._gate(b)
             if op in _MUTATIONS:
                 try:
@@ -347,6 +356,7 @@ class Sender:
                 if got is None:
                     return False
                 page = got[0].get("issues") or {}
+                b.listed_at = self.now() if b.listed_at is None else b.listed_at
                 remote.update({i["id"]: i for i in page.get("nodes") or []})
                 if not (page.get("pageInfo") or {}).get("hasNextPage"):
                     break
@@ -391,9 +401,13 @@ class Sender:
             batch = {self.rid(b, "card", c): c for c in compare[i:i + DETAIL_BATCH]}
             got = self._req(b, "MirrorDetail", {"ids": list(batch), "first": len(batch)})
             nodes = {n.get("id"): n for n in ((got[0].get("issues") or {}).get("nodes") or [])} if got else {}
+            for rid, cid in batch.items():  # shown outside the team: out of the owned set before any write
+                if rid in nodes and (nodes[rid].get("team") or {}).get("id") != self.team_id:
+                    b.owned.discard(rid)
+                    self._raise(b, FOREIGN, f" card={cid}")
             for rid, cid in batch.items():
                 node = nodes.get(rid)
-                if node is None or (node.get("team") or {}).get("id") != self.team_id:
+                if node is None or rid not in b.owned:
                     b.stats["failed"] += got is not None  # not read (or moved): unknown, next pass again
                     continue
                 comments = self._pages(b, rid, node.get("comments") or {})

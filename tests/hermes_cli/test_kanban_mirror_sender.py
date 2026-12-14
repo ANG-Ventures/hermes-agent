@@ -817,7 +817,8 @@ def test_b_every_child_page_is_read_before_a_conclusion(ctx):
 
 def test_record_moved_after_the_listing_gets_at_most_one_write_then_none(ctx):
     """The named provider limit: a record moved to another team after this pass listed it can get
-    one write in that pass; the next pass lists it outside the team, writes nothing, alarms once."""
+    the writes that pass still owes it (here one); the next pass lists it outside the team, writes
+    nothing, alarms once."""
     from hermes_cli import kanban_mirror_sender as ms
     from hermes_cli.kanban_mirror_egress import synthetic_text as T
 
@@ -895,3 +896,60 @@ def test_d_board_arguments_must_be_enrolled_slugs(ctx, capsys):
     assert (ctx.home / "KILL").exists() and list((ctx.home / "paused").iterdir()) == []
     assert "refused: not an enrolled board" in capsys.readouterr().out
     assert ms.main(["pause", "--board", BOARD]) == 0 and (ctx.home / "paused" / BOARD).exists()
+
+
+# --- operator rulings at the Prism round cap ----------------------------------------------------
+
+def test_a_child_shown_foreign_by_the_detail_read_gets_no_request_after_it(tmp_path, monkeypatch, request):
+    """A detail read that shows one of our ids in another team removes it from the owned set before
+    any write of the batch: no comment, no relation endpoint, nothing, for the rest of the pass."""
+    from hermes_cli import kanban_mirror_sender as ms
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    ctx = _ctx(tmp_path, monkeypatch, request, sweep_s=60)  # every card compared every pass
+    a, _ = _mirrored(ctx)
+    c = ctx.card(20)
+    ctx.converge()
+    _, _, _, rid = ctx.expected()
+    ctx.kb.link_tasks(ctx.conn, a, c, kind="derived-from")  # a relation a -> c is now wanted
+    ctx.kb.add_comment(ctx.conn, c, "fixture", T(50, 5))
+    ctx.kb.add_comment(ctx.conn, a, "fixture", T(51, 5))  # a write the pass still sends, after the read
+
+    def move_then_read(*args):
+        from hermes_cli import linear_client as lc
+
+        ctx.fake.issues[rid("card", c)]["teamId"] = OTHER_TEAM
+        return lc.http_post(*args)
+    ctx.wire.fault("MirrorDetail", move_then_read)
+    start = len(ctx.wire.log)
+    ctx.passes()
+    detail = next(i for i, (_, op, _, _) in enumerate(ctx.wire.log) if i >= start and op == "MirrorDetail")
+    after = [(op, body) for _, op, _, body in ctx.wire.log[detail + 1:]]
+    assert after and not [op for op, body in after if rid("card", c).encode() in body], after
+    assert not ctx.fake.comments or all(x["issueId"] != rid("card", c) for x in ctx.fake.comments.values())
+    assert not [r for r in ctx.fake.relations.values() if r["relatedIssueId"] == rid("card", c)
+                and r["type"] == "related"]
+    assert len(ctx.alarms) == 1 and "foreign_record" in ctx.alarms[0] and f"card={c}" in ctx.alarms[0]
+    assert "RelationCreate" not in [op for op, _ in after] and ms.FOREIGN in ctx.alarms[0]
+
+
+def test_a_pass_older_than_max_pass_s_ends_and_the_next_starts_with_a_fresh_listing(ctx):
+    """The bound on the provider limit: no request leaves later than max_pass_s after the first
+    listing reply, Retry-After included. The pass ends unclean; the next pass lists afresh first."""
+    from hermes_cli import kanban_mirror_sender as ms
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, b = _mirrored(ctx)
+    for cid, seed in ((a, 60), (b, 61)):
+        ctx.sql("UPDATE tasks SET title = ? WHERE id = ?", T(seed, 3), cid)
+    ctx.wire.fault("IssueUpdate", Wire.limited(int(ms.Config().max_pass_s) + 100))
+    start = len(ctx.wire.log)
+    ctx.sender.run_pass()
+    first = ctx.wire.ops(start)
+    assert first[-1] == "IssueUpdate" and first.count("IssueUpdate") == 1, first  # nothing after the wait
+    status = json.loads((ctx.home / "status.json").read_text(encoding="utf-8-sig"))[BOARD]
+    assert status["expired"] == 1 and status["clean"] is False and ctx.diffs()
+    start = len(ctx.wire.log)
+    ctx.sender.run_pass()
+    ops = ctx.wire.ops(start)
+    assert ops.index("MirrorIssues") < ops.index("IssueUpdate") and not ctx.diffs(), ops
