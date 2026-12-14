@@ -248,6 +248,48 @@ def test_handback_from_a_process_that_never_showed_uses_the_claim_boundary(same_
     assert not out.get("error"), out
 
 
+@pytest.mark.parametrize("scenario", ["new-buried", "legacy-buried", "legacy-visible"])
+@pytest.mark.parametrize("verb", ["complete", "request_review"])
+def test_handback_keeps_operator_comment_outside_the_first_context(live_run, scenario, verb):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_live_comments import CONTEXT_EVENT
+    from tools import kanban_tools as kt
+
+    tid, run_id = live_run
+    if scenario.startswith("legacy"):
+        # A first show from the old implementation, before this process started.
+        conn = kbc.connect()
+        try:
+            with kb.write_txn(conn):
+                through = kb.list_comments(conn, tid)[-1].id
+                kb._append_event(conn, tid, CONTEXT_EVENT, {"through_comment_id": through},
+                                 run_id=run_id)
+        finally:
+            conn.close()
+
+    ask = "operator instruction newer than the first context"
+    _comment(tid, "default", ask)
+    buried = scenario.endswith("buried")
+    if buried:
+        for i in range(31):
+            _comment(tid, "dispatcher", f"bot chatter {i}")
+
+    out = json.loads(kt._handle_show({"task_id": tid}))
+    assert not out.get("error"), out
+    assert (ask in out["worker_context"]) == (not buried)
+    assert any(ask in comment["body"] for comment in out["comments"]) == (not buried)
+
+    handle = kt._handle_complete if verb == "complete" else kt._handle_request_review
+    args = {"task_id": tid, "summary": "done", "metadata": _RECEIPT}
+    err = json.loads(handle(args)).get("error") or ""
+    assert ask in err
+    assert "bot chatter" not in err and "context note posted before the run" not in err
+    assert _status(tid) == "running"
+    result = json.loads(handle(args))
+    assert not result.get("error"), result
+
+
 def test_claim_records_the_context_floor(live_run):
     from hermes_cli import kanban_db_connect as kbc
 

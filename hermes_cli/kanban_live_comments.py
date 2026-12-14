@@ -7,13 +7,12 @@ comment can still miss the run. This module is the guarantee: the worker's ``kan
 the refusal carries their text. The refusal records a ``live_comments_delivered`` event for the run;
 the next handback attempt proceeds.
 
-"Newer than its context": past the comment id the run's first own-card ``kanban_show`` saw and past the
-run's newest ``live_comments_delivered`` watermark. ``kanban_show`` stays read-only (t_5c9cda6b): that
-first-show boundary is kept in this process, keyed by board file, card and run. A handback from a
-process that never showed the card falls back to the durable boundary the claim wrote
-(``claimed.context_through_comment_id``, the newest comment id when the run started): comment ids
-only, so a comment posted after the claim is never skipped, at the cost of re-showing one the run
-already read. Rows of the old show-written ``live_comments_context`` event (t_b79643c0) still count.
+"Newer than its context": past the run's first own-card ``kanban_show`` boundary and past the newest
+``live_comments_delivered`` watermark. The read-only show only credits a prefix of fully rendered
+operator comments, and caches that boundary by board file, card and run. An earlier legacy
+``live_comments_context`` event still counts. Without a show snapshot, use the durable claim
+boundary (``claimed.context_through_comment_id``, the newest comment id when the run started).
+Clipping or a process change can cause already visible comments to be delivered again.
 A run with neither falls back to ``created_at > started_at`` (whole seconds). Only operator/human
 authors count (:func:`hermes_cli.kanban_identity.is_operator_label`); bot, notifier and
 ``unverified:`` authors do not.
@@ -22,7 +21,10 @@ authors count (:func:`hermes_cli.kanban_identity.is_operator_label`); bot, notif
 from __future__ import annotations
 
 import sqlite3
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from hermes_cli.kanban_db import Comment
 
 DELIVERED_EVENT = "live_comments_delivered"
 CONTEXT_EVENT = "live_comments_context"
@@ -65,34 +67,42 @@ def _board_file(conn: sqlite3.Connection) -> str:
     return ""
 
 
-def record_context(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], through_comment_id: int) -> None:
-    """Remember the newest comment id run ``run_id``'s context holds; the first snapshot of a run wins.
-    In-process only: a card read writes nothing (t_5c9cda6b). Never raises."""
-    if run_id is None:
-        return
+def record_context(conn: sqlite3.Connection, task_id: str, run_id: int,
+                   comments: list[Comment], intact_ids: set[int]) -> None:
+    """Remember the first show, stopping before any operator comment it didn't render intact."""
     try:
-        _CONTEXT.setdefault((_board_file(conn), task_id, int(run_id)), int(through_comment_id))
+        key = (_board_file(conn), task_id, run_id)
+        if key in _CONTEXT:
+            return
+        through = 0
+        for comment in sorted(comments, key=lambda c: c.id):
+            if (comment.id not in intact_ids and comment.run_id != run_id
+                    and _counts(comment.author) and (comment.body or "").strip()):
+                break
+            through = comment.id
+        _CONTEXT.setdefault(key, through)
     except Exception:  # noqa: BLE001 -- a card read must never fail on this
         return
 
 
 def _context_boundary(conn: sqlite3.Connection, task_id: str, run_id: int) -> Optional[int]:
-    """The run's context boundary: this process's first show, else a legacy show event, else the claim's."""
+    """Use the claim floor, without letting a new process supersede a legacy first show."""
     try:
-        seen = _CONTEXT.get((_board_file(conn), task_id, int(run_id)))
+        seen = _CONTEXT.get((_board_file(conn), task_id, run_id))
     except Exception:  # noqa: BLE001
         seen = None
-    if seen is not None:
-        return seen
-    legacy = _watermark(conn, task_id, run_id, CONTEXT_EVENT)
-    if legacy is not None:
-        return legacy
     row = conn.execute(
         "SELECT MAX(CAST(json_extract(payload, '$.context_through_comment_id') AS INTEGER)) "
         "FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'claimed' AND json_valid(payload)",
         (task_id, run_id),
     ).fetchone()
-    return None if row[0] is None else int(row[0])
+    claimed = row[0]
+    legacy = _watermark(conn, task_id, run_id, CONTEXT_EVENT)
+    if seen is None:
+        return legacy if legacy is not None else claimed
+    if claimed is not None:
+        seen = max(seen, claimed)
+    return min(seen, legacy) if legacy is not None else seen
 
 
 def unread(conn: sqlite3.Connection, task_id: str, run_id: int) -> list[sqlite3.Row]:
