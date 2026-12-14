@@ -6,6 +6,9 @@ Behaviour modelled on purpose (each switchable so a test can remove it):
   visibility_lag_s  an applied create becomes readable only after this delay
   hidden_reads      an applied create is missing from its first N reads (no clock)
   meter_headers     rate-limit / complexity headers on every response
+The mirror sender's reconcile reads (``MirrorIssues``: every issue carrying a marker in any team,
+paginated; ``MirrorDetail``: comments and relations of a batch of issues) and its repair writes
+(unarchive, comment update/delete, relation delete) are modelled the same way.
 Writes are last-writer-wins with no stale-write precondition, like the real
 schema; bodies over ``max_body`` and titles over ``max_title`` are rejected.
 """
@@ -38,6 +41,10 @@ COST = {
     "IssueArchive": 5,
     "CommentCreate": 10,
     "RelationCreate": 10,
+    "IssueUnarchive": 5,
+    "CommentUpdate": 10,
+    "CommentDelete": 5,
+    "RelationDelete": 5,
 }
 
 
@@ -390,3 +397,62 @@ class FakeLinear:
         return {
             "issueRelationCreate": {"success": True, "issueRelation": {"id": rid}}
         }, None
+
+    # ------------------------------------------------- mirror sender reads
+    def _op_MirrorIssues(self, v):
+        rows = sorted(
+            (r for r in self.issues.values()
+             if self._visible(r) and v["marker"] in (r["description"] or "")),
+            key=lambda r: r["id"],
+        )
+        start = int(v.get("after") or 0)
+        page = rows[start:start + int(v["first"])]
+        nodes = [self._issue_view(r) for r in page]
+        more = start + len(page) < len(rows)
+        return {"issues": {"nodes": nodes, "pageInfo": {
+            "hasNextPage": more, "endCursor": str(start + len(page)) if more else None}}}, None
+
+    def _op_MirrorDetail(self, v):
+        nodes = []
+        for iid in v["ids"]:
+            rec = self._visible(self.issues.get(iid))
+            if not rec:
+                continue
+            nodes.append({
+                "id": iid,
+                "team": {"id": rec["teamId"]},
+                "comments": {"nodes": [
+                    {"id": c["id"], "body": c["body"]} for c in self.comments.values()
+                    if c["issueId"] == iid and self._visible(c)]},
+                "relations": {"nodes": [
+                    {"id": r["id"], "type": r["type"], "relatedIssue": {"id": r["relatedIssueId"]}}
+                    for r in self.relations.values() if r["issueId"] == iid and self._visible(r)]},
+            })
+        return {"issues": {"nodes": nodes}}, None
+
+    # ------------------------------------------------ mirror sender repairs
+    def _op_IssueUnarchive(self, v):
+        rec = self.issues.get(v["id"])
+        if not rec:
+            return {"issueUnarchive": None}, _err("Entity not found")
+        rec["archivedAt"] = None
+        return {"issueUnarchive": {"success": True}}, None
+
+    def _op_CommentUpdate(self, v):
+        c = self.comments.get(v["id"])
+        if not c:
+            return {"commentUpdate": None}, _err("Entity not found")
+        if err := self._bounds(v["input"]):
+            return {"commentUpdate": None}, err
+        c["body"] = v["input"]["body"]
+        return {"commentUpdate": {"success": True}}, None
+
+    def _op_CommentDelete(self, v):
+        if self.comments.pop(v["id"], None) is None:
+            return {"commentDelete": None}, _err("Entity not found")
+        return {"commentDelete": {"success": True}}, None
+
+    def _op_RelationDelete(self, v):
+        if self.relations.pop(v["id"], None) is None:
+            return {"issueRelationDelete": None}, _err("Entity not found")
+        return {"issueRelationDelete": {"success": True}}, None

@@ -310,6 +310,8 @@
   "hermes_cli/kanban_live_comments.py::live_run": {"approved": "hermes-agent#944 (t_b2884e4e) merged while #921 was in flight; apollo/operator 2026-12-12", "findings": {"read:task_runs": 1, "read:tasks": 1}},
   "hermes_cli/kanban_live_comments.py::unread": {"approved": "hermes-agent#944 (t_b2884e4e) merged while #921 was in flight; apollo/operator 2026-12-12", "findings": {"read:task_comments": 1, "read:task_runs": 1}},
   "hermes_cli/kanban_mint_lint.py::find_open_duplicates": {"approved": "legacy-baseline", "findings": {"read:tasks": 1}},
+  "hermes_cli/kanban_mirror_sender.py::Sender._dirty": {"approved": "t_42a84f31", "findings": {"read:task_comments": 1}},
+  "hermes_cli/kanban_mirror_sender.py::Sender.run_pass": {"approved": "t_42a84f31", "findings": {"connect:connect": 1, "escape:_Board": 1}},
   "hermes_cli/kanban_native_worker.py::run": {"approved": "legacy-baseline", "findings": {"connect:connect": 1}},
   "hermes_cli/kanban_no_worker.py::record_stranded": {"approved": "legacy-baseline", "findings": {"read:task_events": 1, "read:task_status_audit": 1, "read:tasks": 1}},
   "hermes_cli/kanban_open_pr.py::find_done_with_open_pr": {"approved": "legacy-baseline", "findings": {"read:task_runs": 1, "read:tasks": 1}},

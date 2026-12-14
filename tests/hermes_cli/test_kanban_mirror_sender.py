@@ -1,0 +1,706 @@
+"""Reconcile mirror sender (kanban store slice 2, second design) against the loopback Linear fake.
+
+``test_reconcile_sender_converges_under_faults`` is the card's proving test: a scripted lifecycle
+(create, comment, every status, edit, link add and remove, archive) runs while the provider hangs,
+drops replies after applying, answers 5xx and 429, reorders, applies an OLD update after a newer
+one and serves stale reads; the sender is killed mid-pass and restarted; the board is paused,
+resumed, un-enrolled and re-enrolled mid-pass. Once the faults stop, within two passes the
+destination equals the projection exactly, with no duplicate record and none outside the team.
+
+Each consequence of "remember nothing" has its own named case, written to fail when the code that
+gives it is removed: lost reply / timeout / 5xx (the unclean pass re-reads the dirty hint), 429
+(pacing continues the pass), late old write (issue fields compared every pass), stale read (a
+duplicate-id answer is read back by id), kill (deterministic ids), pause (the gate reads the flag).
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import socket
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tests.live.fake_linear import FakeLinear
+
+BOARD = "mirror-board"
+NAMESPACE = "sandbox-mirror-e2e"
+TEAM, OTHER_TEAM = "fixture-team", "other-team"
+STATUSES = ("triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived")
+
+
+class Killed(BaseException):
+    """Stands in for SIGKILL: nothing in the sender catches it."""
+
+
+class FaultyLinear(FakeLinear):
+    """The fake plus two provider faults: stale reads (served from an older snapshot) and a hung
+    request (applied only after the client gave up waiting)."""
+
+    def __init__(self) -> None:
+        super().__init__(team_id=TEAM, client_id="cid", client_secret="csec")
+        import threading
+
+        self._lock = threading.RLock()
+        self.snap = None
+        self.stale = 0
+        self.hang_s = 0.0
+
+    def snapshot(self) -> None:
+        with self._lock:
+            self.snap = copy.deepcopy((self.issues, self.comments, self.relations))
+
+    def _handle(self, path, headers, raw):
+        if path == "/oauth/token":
+            return super()._handle(path, headers, raw)
+        mutation = json.loads(raw)["query"].lstrip().startswith("mutation")
+        if mutation and self.hang_s:
+            hang, self.hang_s = self.hang_s, 0.0
+            time.sleep(hang)  # the client times out first; the write still lands, late
+        with self._lock:
+            if mutation or not self.stale or self.snap is None:
+                return super()._handle(path, headers, raw)
+            self.stale -= 1
+            live = (self.issues, self.comments, self.relations)
+            self.issues, self.comments, self.relations = copy.deepcopy(self.snap)
+            try:
+                return super()._handle(path, headers, raw)
+            finally:
+                self.issues, self.comments, self.relations = live
+
+
+class VClock:
+    def __init__(self) -> None:
+        self.t = 1_900_000_000.0
+
+    def now(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += max(0.0, s)
+
+
+class Wire:
+    """The sender's ``post``: logs every request (virtual time, op, variables, bytes), runs the
+    ``on_send`` hook, then applies the first matching scripted fault or forwards to the fake."""
+
+    def __init__(self, clock: VClock, fake: FaultyLinear) -> None:
+        self.clock, self.fake = clock, fake
+        self.log: list = []
+        self.faults: list = []
+        self.held: list = []
+        self.on_send = None
+
+    def __call__(self, url, body, headers, timeout):
+        from hermes_cli import linear_client as lc
+
+        req = json.loads(body)
+        self.log.append((self.clock.now(), req["operationName"], req["variables"], body))
+        if self.on_send:
+            self.on_send(req["operationName"], req["variables"])
+        for i, (pred, action) in enumerate(self.faults):
+            if pred(req["operationName"], req["variables"]):
+                del self.faults[i]
+                return action(url, body, headers, timeout)
+        return lc.http_post(url, body, headers, timeout)
+
+    def fault(self, op, action, when=lambda v: True):
+        self.faults.append((lambda o, v: o == op and when(v), action))
+
+    def ops(self, since=0):
+        return [op for _, op, _, _ in self.log[since:]]
+
+    # actions
+    def drop(self, *a):
+        from hermes_cli import linear_client as lc
+
+        lc.http_post(*a)
+        raise TimeoutError("reply lost after the provider applied it")
+
+    def lost(self, *a):
+        raise TimeoutError("request lost before the provider saw it")
+
+    def hold(self, *a):
+        self.held.append(a)
+        raise TimeoutError("reply lost; the request is still in flight")
+
+    def release(self):
+        from hermes_cli import linear_client as lc
+
+        for a in self.held:
+            lc.http_post(*a)
+        self.held.clear()
+
+    def hang(self, *a):
+        from hermes_cli import linear_client as lc
+
+        self.fake.hang_s = 0.8
+        return lc.http_post(*a)
+
+    @staticmethod
+    def err5xx(*a):
+        return 503, {}, b"upstream unavailable"
+
+    @staticmethod
+    def limited(retry_after: int):
+        return lambda *a: (429, {"retry-after": str(retry_after)},
+                           b'{"errors":[{"message":"rate limited","extensions":{"code":"RATELIMITED"}}]}')
+
+    @staticmethod
+    def kill(*a):
+        raise Killed()
+
+
+class Ctx:
+    def __init__(self, tmp_path: Path, monkeypatch, **config) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_capture as cap
+        from hermes_cli import kanban_db_connect as kbc
+
+        self.root = tmp_path / ".hermes"
+        profile = self.root / "profiles" / "worker"
+        profile.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(profile))
+        for var in ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+            monkeypatch.delenv(var, raising=False)
+        assert kb.kanban_home().resolve() == self.root.resolve()
+        self.kb, self.cap = kb, cap
+        self.conn = kbc.connect(board=BOARD)
+        cap.enroll(self.conn, NAMESPACE)
+        self._mtime = 1_700_000_000_000_000_000
+        self.enroll()
+        self.fake = FaultyLinear().__enter__()
+        self.clock = VClock()
+        self.wire = Wire(self.clock, self.fake)
+        self.alarms: list[str] = []
+        self.home = self.root / "kanban-mirror"
+        self.config = dict(timeout_s=0.3, **config)
+        self.sender = self.new_sender()
+        self.cards: list[str] = []
+        self.deleted: list[str] = []
+
+    def close(self) -> None:
+        self.fake.__exit__(None, None, None)
+
+    def new_sender(self):
+        from hermes_cli import kanban_mirror_sender as ms
+        from hermes_cli import linear_client as lc
+
+        return ms.Sender(TEAM, lambda: lc.mint_token(self.fake.token_url, "cid", "csec"),
+                         api_url=self.fake.api_url, config=ms.Config(**self.config), clock=self.clock,
+                         post=self.wire, home=self.home, alarm=self.alarms.append)
+
+    def enroll(self, on: bool = True, namespace: str = NAMESPACE) -> None:
+        path = self.root / "config.yaml"
+        section = {"backend": {"boards": {BOARD: "linear-mirror"}},
+                   "mirror": {"boards": {BOARD: {"namespace": namespace, "destination": TEAM}}}}
+        path.write_text(yaml.safe_dump({"kanban": section if on else {}}), encoding="utf-8")
+        self._mtime += 1_000_000_000
+        os.utime(path, ns=(self._mtime, self._mtime))  # the loader memoizes on the file signature
+
+    def passes(self, n: int = 1) -> None:
+        for _ in range(n):
+            self.sender.run_pass()
+            self.clock.sleep(60)
+
+    def card(self, seed: int, words: int = 4) -> str:
+        from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+        cid = self.kb.create_task(self.conn, title=T(seed, words), body=T(seed + 1, 3 * words))
+        self.cards.append(cid)
+        return cid
+
+    def status(self, cid: str, status: str) -> None:
+        self.sql("UPDATE tasks SET status = ?, next_eligible_at = COALESCE(next_eligible_at, ?) WHERE id = ?",
+                 status, 4_000_000_000, cid)
+
+    def sql(self, statement: str, *args) -> None:
+        with self.conn:
+            self.conn.execute(statement, args)
+
+    # --- the destination the projection asks for, built from SQLite through the verbs -----------
+    def expected(self):
+        from hermes_cli import kanban_mirror_egress as eg
+        from hermes_cli import kanban_mirror_sender as ms
+
+        fp = eg.enrollment_gate(BOARD, designated_destination=TEAM)[0].fingerprint
+        rid = lambda kind, key: str(uuid.uuid5(ms._ID_NS, f"{NAMESPACE}/{fp}/{kind}/{key}"))  # noqa: E731
+        marker = f"kanban-mirror:{fp[:32]}"
+        issues, comments, relations = {}, {}, []
+        for t in self.kb.list_tasks(self.conn, include_archived=True):
+            body = eg.strip_origin_stamp(t.body) or ""
+            if not eg.is_synthetic_text(t.title, max_len=200):
+                continue
+            issues[rid("card", t.id)] = (t.title, body + ("\n\n" if body else "") + marker, t.status.capitalize())
+            for c in self.kb.list_comments(self.conn, t.id):
+                comments[rid("comment", str(c.id))] = (rid("card", t.id), c.body)
+            for p, k in self.kb.parent_links(self.conn, t.id):
+                relations.append((rid("card", p), "blocks" if k == "blocks" else "related", rid("card", t.id)))
+        return issues, comments, sorted(relations), rid
+
+    def diffs(self) -> list[str]:
+        """Every difference between the fake and the projection (empty = converged exactly)."""
+        issues, comments, relations, rid = self.expected()
+        f, diffs = self.fake, []
+        states = {v: k for k, v in f.states.items()}
+        live = {i: r for i, r in f.issues.items() if r["archivedAt"] is None}
+        got = {i: (r["title"], r["description"], states[r["stateId"]]) for i, r in live.items()}
+        if got != issues:
+            diffs.append(f"issues: {len(set(got.items()) ^ set(issues.items()))} differ")
+        gone = {i for i, r in f.issues.items() if r["archivedAt"]}
+        if gone != {rid("card", c) for c in self.deleted}:
+            diffs.append(f"archived: {sorted(gone)} != deleted {self.deleted}")
+        if any(r["teamId"] != TEAM for r in f.issues.values()):
+            diffs.append("a record outside the team")
+        if len(f.issues) != len(issues) + len(self.deleted):
+            diffs.append(f"duplicate issues: {len(f.issues)} records")
+        got_c = {c["id"]: (c["issueId"], c["body"]) for c in f.comments.values() if c["issueId"] in live}
+        if got_c != comments:
+            diffs.append(f"comments: {len(set(got_c.items()) ^ set(comments.items()))} differ")
+        got_r = sorted((r["issueId"], r["type"], r["relatedIssueId"]) for r in f.relations.values()
+                       if r["issueId"] in live)
+        if got_r != relations:
+            diffs.append(f"relations: {got_r} != {relations}")
+        return diffs
+
+    def converge(self, within: int = 2) -> int:
+        for n in range(1, within + 1):
+            self.passes()
+            if not self.diffs():
+                return n
+        raise AssertionError(f"not converged after {within} passes: {self.diffs()}")
+
+
+@pytest.fixture
+def ctx(tmp_path, monkeypatch):
+    c = Ctx(tmp_path, monkeypatch)
+    yield c
+    c.close()
+
+
+def _ctx(tmp_path, monkeypatch, request, **config) -> Ctx:
+    c = Ctx(tmp_path, monkeypatch, **config)
+    request.addfinalizer(c.close)
+    return c
+
+
+def lifecycle(ctx: Ctx):
+    """Create, comment, every status, edit, link add and remove, archive. Yields after each step."""
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, b, c = ctx.card(1), ctx.card(10), ctx.card(20)
+    ctx.kb.link_tasks(ctx.conn, a, b)
+    ctx.kb.link_tasks(ctx.conn, a, c, kind="derived-from")
+    yield "create"
+    ctx.kb.add_comment(ctx.conn, b, "fixture", T(30, 6))
+    ctx.kb.add_comment(ctx.conn, a, "fixture", T(31, 4))
+    yield "comment"
+    for status in STATUSES:
+        ctx.status(b, status)
+        yield f"status {status}"
+    ctx.sql("UPDATE tasks SET title = ?, body = ? WHERE id = ?", T(40, 5), T(41, 9), c)
+    ctx.sql("UPDATE task_comments SET body = ? WHERE task_id = ?", T(42, 7), b)
+    yield "edit"
+    ctx.kb.link_tasks(ctx.conn, c, b, kind="derived-from")
+    yield "link add"
+    ctx.kb.unlink_tasks(ctx.conn, a, c)
+    yield "link remove"
+    ctx.status(c, "archived")
+    ctx.kb.delete_task(ctx.conn, a, force=True)
+    ctx.deleted.append(a)
+    yield "archive"
+
+
+def test_lifecycle_converges_after_each_step(ctx):
+    for step in lifecycle(ctx):
+        n = ctx.converge()
+        assert n == 1, (step, n)
+        before = len(ctx.wire.log)
+        ctx.passes()
+        assert not [op for op in ctx.wire.ops(before) if op not in ("MirrorIssues", "MirrorDetail", "Team")], step
+    ops = set(ctx.wire.ops())
+    # item 8: a comment edit is an update in place, a link removal deletes the relation
+    assert {"CommentUpdate", "RelationDelete", "IssueArchive", "RelationCreate", "CommentCreate"} <= ops
+    assert not ctx.alarms
+
+
+def test_reconcile_sender_converges_under_faults(ctx):
+    w, f = ctx.wire, ctx.fake
+    f.snapshot()  # the stale reads below are served from before anything existed
+    sent_while_stopped: list = []
+
+    def stop_at(n, action, undo):
+        """Run ``action`` once the n-th request of the pass is on the wire; nothing may follow it."""
+        state = {"n": 0}
+
+        def hook(op, v):
+            state["n"] += 1
+            if state["n"] == n:
+                action()
+            elif state["n"] > n:
+                sent_while_stopped.append(op)
+        w.on_send = hook
+        ctx.passes()
+        w.on_send = None
+        undo()
+
+    for step in lifecycle(ctx):
+        if step == "create":
+            w.fault("IssueCreate", w.drop)
+            w.fault("RelationCreate", w.err5xx)
+            ctx.passes()
+        elif step == "comment":
+            w.fault("CommentCreate", Wire.limited(30))
+            w.fault("CommentCreate", w.drop)
+            ctx.passes()
+        elif step == "status todo":
+            w.fault("IssueUpdate", w.hang)
+            ctx.passes()
+            time.sleep(1.0)  # the hung write lands now, after the client gave up on it
+        elif step == "status scheduled":
+            w.fault("IssueUpdate", w.hold)  # the OLD update: lands after the newer one below
+            ctx.passes()
+        elif step == "status ready":
+            ctx.passes()
+            w.release()
+            assert ctx.diffs(), "the late old write did not land"
+        elif step == "edit":
+            f.stale = 1
+            ctx.passes()
+        elif step == "link add":
+            w.fault("MirrorDetail", Wire.kill)
+            with pytest.raises(Killed):
+                ctx.passes()
+            ctx.sender = ctx.new_sender()  # restart: nothing carried over
+            w.fault("RelationCreate", w.lost)
+            ctx.passes()
+        elif step == "link remove":
+            stop_at(2, lambda: (ctx.home / "paused").mkdir(parents=True, exist_ok=True) or (ctx.home / "paused" / BOARD).touch(),
+                    lambda: (ctx.home / "paused" / BOARD).unlink())
+            stop_at(2, lambda: ctx.enroll(False), ctx.enroll)
+        elif step == "archive":
+            w.fault("IssueArchive", w.err5xx)
+            w.fault("IssueUpdate", Wire.limited(5))
+            ctx.passes()
+        else:
+            w.fault("IssueUpdate", w.drop)
+            ctx.passes()
+    assert sent_while_stopped == [], sent_while_stopped
+    assert w.faults == [] and f.stale == 0  # every scripted fault fired
+    w.release()
+    f.stale = 0
+    n = ctx.converge(within=2)
+    assert not ctx.diffs() and n <= 2
+    assert {op for op in ctx.wire.ops()} >= {"IssueCreate", "IssueUpdate", "IssueArchive", "CommentCreate",
+                                              "CommentUpdate", "RelationCreate"}
+    assert not ctx.alarms
+
+
+# --- item 4: each consequence of remembering nothing ----------------------------------------------
+
+def _mirrored(ctx: Ctx) -> tuple[str, str]:
+    a, b = ctx.card(1), ctx.card(10)
+    ctx.kb.link_tasks(ctx.conn, a, b)
+    ctx.converge()
+    return a, b
+
+
+@pytest.mark.parametrize("fault", ["lost", "err5xx", "hang"])
+def test_lost_reply_timeout_or_5xx_needs_no_state(tmp_path, monkeypatch, request, fault):
+    """The write that may not have landed is compared again next pass: the unclean pass does not
+    advance the dirty-hint baseline. The sweep is set so long it cannot be what repairs it."""
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    ctx = _ctx(tmp_path, monkeypatch, request, sweep_s=60 * 1_000_000)
+    a, _ = _mirrored(ctx)
+    ctx.kb.add_comment(ctx.conn, a, "fixture", T(50, 5))
+    ctx.wire.fault("CommentCreate", getattr(ctx.wire, fault))
+    ctx.passes()
+    time.sleep(1.0)  # let a hung write land
+    if fault != "hang":
+        assert ctx.diffs(), "the fault did not lose the comment"
+    ctx.passes()
+    assert not ctx.diffs()
+    status = json.loads((ctx.home / "status.json").read_text())[BOARD]
+    assert status["clean"] is True
+
+
+def test_429_is_pacing_and_the_pass_continues(ctx):
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, b = _mirrored(ctx)
+    ctx.kb.add_comment(ctx.conn, a, "fixture", T(50, 5))
+    ctx.kb.add_comment(ctx.conn, b, "fixture", T(51, 5))
+    ctx.wire.fault("CommentCreate", Wire.limited(120))
+    t0, before = ctx.clock.now(), len(ctx.wire.log)
+    ctx.sender.run_pass()
+    assert ctx.clock.now() - t0 >= 120
+    assert not ctx.diffs()  # the same pass finished the work after waiting
+    assert ctx.wire.ops(before).count("CommentCreate") == 3 and not ctx.alarms
+
+
+def test_late_old_write_is_repaired_by_the_next_pass(ctx):
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, _ = _mirrored(ctx)
+    ctx.sql("UPDATE tasks SET title = ? WHERE id = ?", T(60, 3), a)
+    ctx.wire.fault("IssueUpdate", ctx.wire.hold)
+    ctx.passes()
+    ctx.sql("UPDATE tasks SET title = ? WHERE id = ?", T(61, 3), a)
+    ctx.passes()
+    assert not ctx.diffs()
+    ctx.wire.release()  # the old update lands after the newer one: last writer wins
+    assert ctx.diffs()
+    ctx.passes()
+    assert not ctx.diffs()
+
+
+def test_stale_read_costs_at_most_one_redundant_write(ctx):
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    ctx.fake.snapshot()  # before any issue exists
+    a, b = _mirrored(ctx)
+    ctx.sql("UPDATE tasks SET title = ? WHERE id = ?", T(70, 3), a)
+    ctx.fake.stale = 1  # the list misses every issue
+    before = len(ctx.wire.log)
+    ctx.passes()
+    writes = [(op, v.get("id") or v["input"].get("id")) for _, op, v, _ in ctx.wire.log[before:]
+              if op.startswith("Issue") and op != "Issue"]
+    assert sorted(op for op, _ in writes) == ["IssueCreate", "IssueCreate", "IssueUpdate"], writes
+    assert not ctx.diffs()  # the duplicate-id answer was read back by id and repaired at once
+    before = len(ctx.wire.log)
+    ctx.passes()
+    assert not [op for op in ctx.wire.ops(before) if op not in ("MirrorIssues", "MirrorDetail")]
+
+
+@pytest.mark.parametrize("at", range(1, 9))  # every request of the first pass
+def test_kill_mid_pass_loses_nothing_and_duplicates_nothing(tmp_path, monkeypatch, request, at):
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    ctx = _ctx(tmp_path, monkeypatch, request)
+    a, b, c = ctx.card(1), ctx.card(10), ctx.card(20)
+    ctx.kb.link_tasks(ctx.conn, a, b)
+    ctx.kb.add_comment(ctx.conn, b, "fixture", T(30, 6))
+    count = {"n": 0}
+
+    def hook(op, v):
+        count["n"] += 1
+        if count["n"] == at:
+            raise Killed()
+    ctx.wire.on_send = hook
+    with pytest.raises(Killed):
+        ctx.passes()
+    ctx.wire.on_send = None
+    ctx.sender = ctx.new_sender()
+    ctx.converge()
+    assert len(ctx.fake.issues) == 3 and len(ctx.fake.comments) == 1 and len(ctx.fake.relations) == 1
+
+
+def test_pause_is_quiescent_once_the_request_in_flight_returned(ctx, capsys):
+    from hermes_cli import kanban_mirror_sender as ms
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    for n in range(4):
+        ctx.card(n * 10)
+    seen = []
+
+    def hook(op, v):
+        seen.append(op)
+        if len(seen) == 3:
+            assert ms.main(["pause"]) == 0  # the operator's verb, mid-pass
+    ctx.wire.on_send = hook
+    ctx.passes()
+    assert len(seen) == 3, seen  # the in-flight request returned; nothing followed it
+    ctx.wire.on_send = None
+    ctx.kb.add_comment(ctx.conn, ctx.cards[0], "fixture", T(5, 4))
+    before = len(ctx.wire.log)
+    ctx.passes(3)
+    assert len(ctx.wire.log) == before
+    assert "paused: " + BOARD in capsys.readouterr().out
+    assert ms.main(["pause", "--resume"]) == 0
+    ctx.converge()
+
+
+@pytest.mark.parametrize("trip", ["kill_switch", "unenrolled", "approval_changed", "paused"])
+def test_gate_is_checked_before_every_request(ctx, trip):
+    for n in range(4):
+        ctx.card(n * 10)
+    after: list = []
+
+    def flip():
+        if trip == "kill_switch":
+            ctx.home.mkdir(exist_ok=True)
+            (ctx.home / "KILL").touch()
+        elif trip == "unenrolled":
+            ctx.enroll(False)
+        elif trip == "approval_changed":
+            ctx.enroll(namespace="sandbox-other")
+        else:
+            (ctx.home / "paused").mkdir(parents=True, exist_ok=True)
+            (ctx.home / "paused" / BOARD).touch()
+
+    for at in (1, 2, 4):  # a read, the first write, a later write
+        seen = []
+
+        def hook(op, v):
+            seen.append(op)
+            if len(seen) == at:
+                flip()
+        ctx.wire.on_send = hook
+        ctx.passes()
+        assert len(seen) == at, (trip, at, seen)
+        (ctx.home / "KILL").unlink(missing_ok=True)
+        (ctx.home / "paused" / BOARD).unlink(missing_ok=True)
+        ctx.enroll()
+    ctx.wire.on_send = None
+    ctx.converge()
+
+
+def test_planted_non_synthetic_card_never_appears_in_any_request(ctx):
+    canaries = ["nas-07.internal", "gh" + "p_" + "Q7x" * 12, "4" + "1" * 17 + "9"]
+    planted = ctx.kb.create_task(ctx.conn, title="alpha " + canaries[0], body=" ".join(canaries))
+    child = ctx.card(5)
+    ctx.kb.add_comment(ctx.conn, child, "fixture", "alpha " + canaries[1])
+    ctx.kb.add_comment(ctx.conn, ctx.card(9), "fixture", "alpha bravo")
+    ctx.passes(3)
+    blob = b"".join(body for *_, body in ctx.wire.log)
+    assert not [c for c in canaries if c.encode() in blob]
+    assert planted not in blob.decode() and child not in blob.decode()
+    status = json.loads((ctx.home / "status.json").read_text())[BOARD]
+    assert status["refused"] >= 2  # the planted card and the card whose comment is not synthetic
+    assert len(ctx.fake.issues) == 1  # only the clean card left
+
+
+@pytest.mark.parametrize("condition", ["auth", "redirect"])
+def test_halt_prints_one_alarm_line_until_it_clears(ctx, condition):
+    _mirrored(ctx)
+    reply = (401, {}, b'{"errors":[{"message":"auth"}]}') if condition == "auth" else (302, {"location": "x"}, b"")
+    for _ in range(3):
+        ctx.wire.fault("MirrorIssues", lambda *a: reply)
+    ctx.passes(3)
+    assert len(ctx.alarms) == 1 and ("auth_failed" if condition == "auth" else "redirect") in ctx.alarms[0]
+    ctx.passes()  # clears
+    ctx.wire.fault("MirrorIssues", lambda *a: reply)
+    ctx.passes()
+    assert len(ctx.alarms) == 2
+
+
+def test_record_moved_out_of_the_team_stops_that_card_only(ctx):
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, b = _mirrored(ctx)
+    _, _, _, rid = ctx.expected()
+    ctx.fake.issues[rid("card", a)]["teamId"] = OTHER_TEAM
+    start = len(ctx.wire.log)
+    for seed in (80, 81, 82):
+        ctx.sql("UPDATE tasks SET title = ? WHERE id IN (?, ?)", T(seed, 3), a, b)
+        ctx.passes()
+    touched = [v for _, op, v, _ in ctx.wire.log[start:] if op in ("IssueUpdate", "IssueArchive", "IssueCreate")
+               and (v.get("id") or v["input"].get("id")) == rid("card", a)]
+    assert touched == [] and len(ctx.alarms) == 1 and "foreign_record" in ctx.alarms[0]
+    assert ctx.fake.issues[rid("card", b)]["title"] == T(82, 3)
+
+
+def test_rate_budget_holds_over_a_replay_of_the_peak_hour(tmp_path, monkeypatch, request):
+    """1,246 comments, 438 status changes and 40 creates in one hour on a 100-card board."""
+    from hermes_cli import kanban_mirror_sender as ms
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    ctx = _ctx(tmp_path, monkeypatch, request)
+    ctx.fake.meter_headers = False  # the budget is held on the sender's own estimates
+    for n in range(100):
+        ctx.card(n * 3, 3)
+    ctx.converge()
+    events = [("create", i) for i in range(40)] + [("status", i) for i in range(438)] + \
+             [("comment", i) for i in range(1246)]
+    events.sort(key=lambda e: (e[1] * 7919 + len(e[0])) % 1724)
+    start, cfg = len(ctx.wire.log), ms.Config()
+    for minute in range(60):
+        for kind, i in events[minute * len(events) // 60:(minute + 1) * len(events) // 60]:
+            if kind == "create":
+                ctx.card(1000 + i, 3)
+            elif kind == "status":
+                ctx.status(ctx.cards[i % 100], STATUSES[i % 8])
+            else:
+                ctx.kb.add_comment(ctx.conn, ctx.cards[(i * 13) % len(ctx.cards)], "fixture", T(i, 4))
+        t0 = ctx.clock.now()
+        ctx.sender.run_pass()
+        ctx.clock.sleep(60 - (ctx.clock.now() - t0))
+    ctx.converge()
+    log = ctx.wire.log[start:]
+    costs, worst_req, worst_cx, j, cx = [cfg.cost_of(op, v) for _, op, v, _ in log], 0, 0, 0, 0
+    for i in range(len(log)):  # every one-hour window starting at a request
+        while j < len(log) and log[j][0] < log[i][0] + 3600:
+            cx, j = cx + costs[j], j + 1
+        worst_req, worst_cx, cx = max(worst_req, j - i), max(worst_cx, cx), cx - costs[i]
+    assert worst_req <= cfg.requests_per_hour * cfg.budget_share, worst_req
+    assert worst_cx <= cfg.complexity_per_hour * cfg.budget_share, worst_cx
+    print(f"peak hour: {len(log)} requests, worst hour {worst_req} requests, {worst_cx} complexity")
+
+
+def test_cut_with_a_pointer_to_the_card(tmp_path, monkeypatch, request):
+    ctx = _ctx(tmp_path, monkeypatch, request, max_title=40)
+    cid = ctx.card(1, 20)
+    ctx.passes()
+    (issue,) = ctx.fake.issues.values()
+    assert len(issue["title"]) == 40 and issue["title"].endswith(f"(cut, full text on {cid})")
+
+
+def test_sender_opens_the_board_read_only_and_never_clears_capture(ctx, monkeypatch):
+    from hermes_cli import kanban_db_connect as kbc
+
+    opened = []
+    real = kbc.connect
+    monkeypatch.setattr(kbc, "connect", lambda *a, **k: opened.append(k) or real(*a, **k))
+    _mirrored(ctx)
+    rows = lambda: ctx.conn.execute("SELECT kind, key, generation FROM kanban_capture_dirty").fetchall()  # noqa: E731
+    before = rows()
+    ctx.passes(2)
+    assert opened and all(k.get("readonly") for k in opened)
+    assert rows() == before and before
+
+
+def test_cli_start_refuses_without_environment_or_with_a_second_sender(ctx, monkeypatch, capsys):
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_mirror_sender as ms
+
+    for var in (ms.ENV_CLIENT_ID, ms.ENV_CLIENT_SECRET, ms.ENV_TEAM_ID):
+        monkeypatch.delenv(var, raising=False)
+    assert ms.main(["start"]) == 2 and "missing environment" in capsys.readouterr().out
+    for var in (ms.ENV_CLIENT_ID, ms.ENV_CLIENT_SECRET, ms.ENV_TEAM_ID):
+        monkeypatch.setenv(var, "set")
+    ctx.home.mkdir(parents=True, exist_ok=True)
+    with open(ctx.home / "sender.lock", "a+", encoding="utf-8") as held:
+        assert kbc._try_lock_nb(held)
+        assert ms.main(["start"]) == 1 and "another sender" in capsys.readouterr().out
+    _mirrored(ctx)
+    assert ms.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert f"board {BOARD}: paused=False" in out and '"clean": true' in out and "set" not in out
+
+
+def test_sweep_compares_every_card_once_per_sweep_period(tmp_path, monkeypatch, request):
+    """Remote drift and a retention move mark nothing dirty: the sweep (3 passes here) repairs both.
+    A retained comment is not in the projection, so its mirror copy is deleted (item 8)."""
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    ctx = _ctx(tmp_path, monkeypatch, request, sweep_s=180)
+    for n in range(6):
+        ctx.kb.add_comment(ctx.conn, ctx.card(n * 10), "fixture", T(n, 4))
+    ctx.converge()
+    ctx.converge()  # the dirty baseline is past the creates: from here only the sweep compares
+    for c in ctx.fake.comments.values():
+        c["body"] = "drifted"
+    retained = ctx.kb.list_comments(ctx.conn, ctx.cards[0])[0].id
+    ctx.sql("DELETE FROM task_comments WHERE id = ?", retained)
+    compared = []
+    for _ in range(3):
+        before = len(ctx.wire.log)
+        ctx.passes()
+        compared += [i for _, op, v, _ in ctx.wire.log[before:] if op == "MirrorDetail" for i in v["ids"]]
+    assert not ctx.diffs() and sorted(compared) == sorted(set(compared)) and len(compared) == 6
+    assert "CommentDelete" in ctx.wire.ops() and "CommentUpdate" in ctx.wire.ops()
