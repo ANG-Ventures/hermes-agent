@@ -1710,13 +1710,26 @@ class TurnRunner:
     def _merge_turn_request_overrides(agent, turn_route) -> None:
         """Merge, never overwrite: init-time request overrides (e.g. a custom provider's extra_body)
         must survive every reused-agent turn. Drop only the PREVIOUS turn's routing overrides before
-        layering this turn's, so stale per-turn values never linger."""
-        overrides = dict(getattr(agent, "request_overrides", {}) or {})
+        layering this turn's, so stale per-turn values never linger.
+
+        On an active fallback the tier keys belong to the rung (re-gated at activation), not to this
+        turn's route, which is resolved for the primary: they pass through both steps untouched, even
+        when the values coincide. Primary restore puts the primary's own overrides back (t_73729dda)."""
+        from agent.agent_init import _SERVICE_TIER_OVERRIDE_KEYS
+
+        current = dict(getattr(agent, "request_overrides", {}) or {})
+        overrides = dict(current)
         for key, value in (getattr(agent, "_gateway_turn_request_overrides", {}) or {}).items():
             if overrides.get(key) == value:
                 overrides.pop(key, None)
         turn_overrides = dict(turn_route.get("request_overrides") or {})
         overrides.update(turn_overrides)
+        if getattr(agent, "_fallback_activated", False) is True:
+            for key in _SERVICE_TIER_OVERRIDE_KEYS:
+                if key in current:
+                    overrides[key] = current[key]
+                else:
+                    overrides.pop(key, None)
         agent.request_overrides = overrides
         agent._gateway_turn_request_overrides = turn_overrides
 

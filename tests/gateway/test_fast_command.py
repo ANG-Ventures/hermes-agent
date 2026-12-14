@@ -339,7 +339,15 @@ async def test_fast_on_cpa_slot_seat_is_accepted_and_reaches_the_turn(monkeypatc
     """`/m astra` + `/fast`, `/m sol` + `/fast ultrafast` on the cpa route (t_73729dda)."""
     from hermes_cli import model_registry
 
+    import providers
+    from providers.base import ProviderProfile
+
     monkeypatch.setattr(model_registry, "slot_view", lambda: {"astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol"})
+    cpa = ProviderProfile(
+        name="cpa", base_url="http://127.0.0.1:18812/v1", api_mode="chat_completions", codex_subscription_backend=True,
+    )
+    real = providers.get_provider_profile
+    monkeypatch.setattr(providers, "get_provider_profile", lambda n: cpa if n == "cpa" else real(n))
     runner = _make_runner()
     translator = MagicMock(side_effect=lambda key, **_kwargs: key)
     monkeypatch.setattr("gateway.slash_commands_model.t", translator)

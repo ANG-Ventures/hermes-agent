@@ -442,7 +442,7 @@ class GatewayTurnMixin:
         ``request_overrides`` are deep-merged OVER the per-provider ones so both reach the model."""
         from gateway.run import _deep_merge_request_overrides
         from agent.fast_mode import STATIC_TIERS
-        from hermes_cli.models import resolve_fast_mode_capability
+        from hermes_cli.models import fast_gate_base_url, resolve_fast_mode_capability
         # Tests bind this method onto bare namespaces, so no class-level tables here.
         runtime = {
             k: runtime_kwargs.get(k) for k in (
@@ -471,6 +471,7 @@ class GatewayTurnMixin:
             # family (codex_fast serializes ``service_tier=priority``; unknown providers/proxies fail closed).
             overrides = resolve_fast_mode_capability(
                 model=route["model"], provider=runtime["provider"], api_mode=runtime["api_mode"], tier=tier,
+                base_url=fast_gate_base_url(runtime["provider"], runtime["base_url"]),
             ).request_overrides
         except Exception:
             overrides = None

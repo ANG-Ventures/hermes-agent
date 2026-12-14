@@ -1389,7 +1389,7 @@ def _fast_model_base(model_id: Optional[str]) -> str:
 
 
 def _resolve_ultrafast_capability(
-    *, provider: str, api_mode: str, model: Optional[str], route: str
+    *, provider: str, api_mode: str, model: Optional[str], route: str, cpa_codex: bool = False
 ) -> FastModeCapability:
     """Ultrafast is a Responses-API tier on native OpenAI / Codex routes only.
 
@@ -1398,7 +1398,7 @@ def _resolve_ultrafast_capability(
     """
     native = (
         provider in {"openai", "openai-api"} and api_mode == "codex_responses"
-    ) or (provider == "openai-codex" and api_mode == "codex_responses") or _is_cpa_route(provider, api_mode)
+    ) or (provider == "openai-codex" and api_mode == "codex_responses") or cpa_codex
     supported = native and model_supports_ultrafast(model)
     if supported:
         reason = None
@@ -1463,8 +1463,11 @@ def resolve_fast_mode_capability(
         )
 
     # cpa is the local proxy in front of the Codex backend: its base_url is the proxy by design,
-    # so a Codex-table id on it skips the first-party-host gate (any other id keeps it).
-    cpa_codex = _is_cpa_route(normalized_provider, normalized_mode) and bool(codex_service_tiers(model))
+    # so a Codex-table id on the CONFIGURED cpa endpoint skips the first-party-host gate (any other
+    # id, endpoint or transport keeps it).
+    cpa_codex = _is_trusted_cpa_route(normalized_provider, normalized_mode, base_url) and bool(
+        codex_service_tiers(model)
+    )
     if base_url and not cpa_codex and not _fast_mode_route_supported(model, provider, base_url):
         return FastModeCapability(
             supported=False,
@@ -1483,6 +1486,7 @@ def resolve_fast_mode_capability(
             api_mode=normalized_mode,
             model=model,
             route=route,
+            cpa_codex=cpa_codex,
         )
     if normalized_tier not in {"", "priority", "fast"}:
         # Never substitute a paid Priority tier for some other requested
@@ -1605,6 +1609,7 @@ def service_tier_request_overrides(
     provider: Optional[str],
     api_mode: Optional[str],
     tier: Optional[str],
+    base_url: Optional[str] = None,
 ) -> dict[str, Any]:
     """Route-gated request_overrides for a static ``agent.service_tier``.
 
@@ -1618,7 +1623,7 @@ def service_tier_request_overrides(
         return {}
     try:
         capability = resolve_fast_mode_capability(
-            model=model, provider=provider, api_mode=api_mode, tier=tier
+            model=model, provider=provider, api_mode=api_mode, tier=tier, base_url=base_url
         )
     except Exception:
         logger.warning(
@@ -1727,16 +1732,46 @@ def model_supports_ultrafast(model_id: Optional[str]) -> bool:
     return "ultrafast" in codex_service_tiers(base)
 
 
-#: The cpa proxy's transports that carry a top-level ``service_tier`` (it serves /v1/chat/completions).
-_CPA_FAST_API_MODES = frozenset({"", "chat_completions", "codex_responses"})
+def _same_endpoint(a: str, b: str) -> bool:
+    """Same scheme, host, port and path (trailing ``/`` and host case ignored)."""
+    from urllib.parse import urlparse
+
+    def key(url: str):
+        u = urlparse(str(url).strip())
+        scheme = (u.scheme or "").lower()
+        try:
+            port = u.port or {"http": 80, "https": 443}.get(scheme)
+        except ValueError:
+            return None
+        return scheme, (u.hostname or "").lower(), port, u.path.rstrip("/")
+
+    ka = key(a)
+    return ka is not None and ka == key(b)
 
 
-def _is_cpa_route(provider: Optional[str], api_mode: Optional[str]) -> bool:
-    """The cpa lane (local proxy to the Codex backend; passes ``service_tier`` through, t_73729dda)."""
-    return (
-        str(provider or "").strip().lower() == "cpa"
-        and str(api_mode or "").strip().lower() in _CPA_FAST_API_MODES
-    )
+def _is_trusted_cpa_route(provider: Optional[str], api_mode: Optional[str], base_url: Optional[str] = None) -> bool:
+    """The configured cpa lane: the registered cpa provider profile that declares the Codex
+    subscription backend (local proxy, passes ``service_tier`` through, t_73729dda), on its
+    chat_completions transport and, when the live endpoint is known, on the profile's own base_url.
+    A ``cpa`` name pointed anywhere else is not this route."""
+    if str(provider or "").strip().lower() != "cpa" or str(api_mode or "").strip().lower() != "chat_completions":
+        return False
+    try:
+        from providers import get_provider_profile
+
+        profile = get_provider_profile("cpa")
+    except Exception:
+        return False
+    configured = str(getattr(profile, "base_url", "") or "")
+    if profile is None or getattr(profile, "codex_subscription_backend", False) is not True or not configured:
+        return False
+    return not base_url or _same_endpoint(base_url, configured)
+
+
+def fast_gate_base_url(provider: Optional[str], base_url: Optional[str]) -> Optional[str]:
+    """The live endpoint a request-path Fast gate passes: cpa's verdict is bound to its configured
+    endpoint, so cpa passes it; every other provider keeps its existing endpoint-free verdict."""
+    return base_url if str(provider or "").strip().lower() == "cpa" else None
 
 
 def resolve_fast_mode_overrides(

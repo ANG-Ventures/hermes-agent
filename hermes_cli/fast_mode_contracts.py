@@ -68,9 +68,18 @@ def _codex_ids_with(tier: str) -> tuple[str, ...]:
     return tuple(model for model, tiers in CODEX_SERVICE_TIERS.items() if tier in tiers)
 
 
+#: Namespaces a Codex-table id may carry (``openai/gpt-6.2-sol``, ``cpa/sol``); any other vendor
+#: prefix (``x-ai/...``, ``moonshotai/...``) is not a Codex id, whatever follows it.
+_CODEX_ID_NAMESPACES = frozenset({"openai", "openai-api", "openai-codex", "cpa"})
+
+
 def codex_table_id(model_id: Optional[str]) -> str:
     """The CODEX_SERVICE_TIERS key for *model_id*: a slot name (``astra``, ``cpa/sol``) resolves to
-    its current id first (``agent.model_identity``), lane/vendor prefixes drop. ``""`` when absent."""
+    its current id first (``agent.model_identity``), lane/vendor prefixes drop. ``""`` when absent
+    or under a namespace outside ``_CODEX_ID_NAMESPACES``."""
+    raw = str(model_id or "").strip().lower()
+    if "/" in raw and raw.split("/", 1)[0] not in _CODEX_ID_NAMESPACES:
+        return ""
     try:
         from agent.model_identity import model_identity
 

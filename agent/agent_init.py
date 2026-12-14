@@ -369,10 +369,12 @@ def _regate_service_tier_overrides(agent, entry_tier: Any = None) -> None:
         overrides.pop(key, None)
     if tier_raw:
         from hermes_cli.fast_mode_contracts import parse_service_tier
-        from hermes_cli.models import service_tier_request_overrides
+        from hermes_cli.models import fast_gate_base_url, service_tier_request_overrides
+        provider = getattr(agent, "provider", None)
         overrides.update(service_tier_request_overrides(
-            model=getattr(agent, "model", None), provider=getattr(agent, "provider", None),
+            model=getattr(agent, "model", None), provider=provider,
             api_mode=getattr(agent, "api_mode", None), tier=parse_service_tier(tier_raw),
+            base_url=fast_gate_base_url(provider, getattr(agent, "base_url", None)),
         ))
     agent.request_overrides = overrides
 

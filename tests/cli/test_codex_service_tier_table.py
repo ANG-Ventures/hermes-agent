@@ -35,6 +35,20 @@ def _slots(monkeypatch):
     monkeypatch.setattr(model_registry, "slot_view", lambda: dict(SLOTS))
 
 
+@pytest.fixture(autouse=True)
+def _cpa_profile(monkeypatch):
+    """The cpa provider plugin as the Studio registers it (~/.hermes/plugins/model-providers/cpa)."""
+    import providers
+    from providers.base import ProviderProfile
+
+    profile = ProviderProfile(
+        name="cpa", base_url=CPA_BASE_URL, api_mode="chat_completions", codex_subscription_backend=True,
+    )
+    real = providers.get_provider_profile
+    monkeypatch.setattr(providers, "get_provider_profile", lambda n: profile if n == "cpa" else real(n))
+    return profile
+
+
 def _cap(model, provider, tier=None, api_mode=None, base_url=None):
     if api_mode is None:
         api_mode = "codex_responses" if provider == "openai-codex" else "chat_completions"
@@ -117,6 +131,74 @@ def test_cpa_refuses_ids_outside_the_table_with_the_generic_message(model, tier)
         assert "does not declare a supported Fast contract" in cap.reason
     with_url = _cap(model, "cpa", tier=tier, base_url=CPA_BASE_URL)
     assert not with_url.supported and with_url.request_overrides == {}
+
+
+@pytest.mark.parametrize("base_url", [
+    "https://proxy.example.com/v1", "http://127.0.0.1:9999/v1", "http://evil.example:18812/v1",
+    "http://127.0.0.1:18812/other",
+])
+def test_cpa_on_an_arbitrary_endpoint_is_refused(base_url):
+    for model, tier in (("sol", "ultrafast"), ("astra", None), ("gpt-6.2-sol", None)):
+        cap = _cap(model, "cpa", tier=tier, base_url=base_url)
+        assert not cap.supported and cap.request_overrides == {}, (model, tier, base_url)
+    # the configured endpoint, spelled with a trailing slash or upper-case host, is the same route
+    assert _cap("sol", "cpa", tier="ultrafast", base_url="HTTP://127.0.0.1:18812/v1/").supported
+
+
+def test_cpa_without_the_registered_codex_backend_profile_is_refused(monkeypatch, _cpa_profile):
+    import providers
+
+    real = providers.get_provider_profile
+    monkeypatch.setattr(providers, "get_provider_profile", lambda n: None if n == "cpa" else real(n))
+    assert not _cap("sol", "cpa", tier="ultrafast").supported
+    _cpa_profile.codex_subscription_backend = False
+    monkeypatch.setattr(providers, "get_provider_profile", lambda n: _cpa_profile if n == "cpa" else real(n))
+    assert not _cap("sol", "cpa", tier="ultrafast").supported
+
+
+@pytest.mark.parametrize("model", ["x-ai/gpt-6.2-sol", "evil/sol", "moonshotai/gpt-6.3-astra", "anthropic/astra"])
+def test_cpa_refuses_an_unknown_model_namespace(model):
+    for tier in (None, "ultrafast"):
+        cap = _cap(model, "cpa", tier=tier, base_url=CPA_BASE_URL)
+        assert not cap.supported and cap.request_overrides == {}, (model, tier)
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-6.2-sol", "cpa/sol", "cpa/gpt-6.2-sol"])
+def test_cpa_accepts_its_own_and_the_openai_namespace(model):
+    assert _cap(model, "cpa", tier="ultrafast", base_url=CPA_BASE_URL).supported
+
+
+def test_cpa_api_mode_is_chat_completions_only():
+    assert not _cap("sol", "cpa", tier="ultrafast", api_mode="codex_responses").supported
+    assert not _cap("sol", "cpa", tier="ultrafast", api_mode="anthropic_messages").supported
+
+
+def test_request_paths_bind_cpa_to_the_live_endpoint():
+    """The gateway turn route and the route-change re-gate both pass the live endpoint for cpa."""
+    from types import SimpleNamespace
+
+    from agent.agent_init import _regate_service_tier_overrides
+    from gateway.run_turn import GatewayTurnMixin
+
+    def _turn(base_url):
+        runtime = {"provider": "cpa", "base_url": base_url, "api_mode": "chat_completions"}
+        return GatewayTurnMixin._resolve_turn_agent_config(
+            SimpleNamespace(_service_tier="ultrafast"), "hi", "sol", runtime,
+        )["request_overrides"]
+
+    assert _turn(CPA_BASE_URL) == {"service_tier": "ultrafast"}
+    assert _turn("https://proxy.example.com/v1") == {}
+
+    def _regate(base_url):
+        agent = SimpleNamespace(
+            model="sol", provider="cpa", api_mode="chat_completions", base_url=base_url,
+            service_tier="ultrafast", request_overrides={},
+        )
+        _regate_service_tier_overrides(agent)
+        return agent.request_overrides
+
+    assert _regate(CPA_BASE_URL) == {"service_tier": "ultrafast"}
+    assert _regate("https://proxy.example.com/v1") == {}
 
 
 def test_cpa_served_tier_echo_is_not_trusted():
