@@ -2311,3 +2311,27 @@ def test_billing_provider_accepts_model_setup_spelling():
     assert b("custom", "custom:other") == "custom"
     assert b("custom", "custom") == "custom"
     assert b("openrouter", "custom:gemini-bridge") == "openrouter"
+
+
+@pytest.mark.parametrize(
+    "model,inp,out,read,write",
+    [
+        ("claude-mythos-5-2", "8.00", "40.00", "0.20", "10.00"),
+        ("claude-mythos-5-1", "10.00", "50.00", "0.25", "12.50"),
+        ("claude-mythos-5", "10.00", "50.00", "1.00", "12.50"),
+    ],
+)
+def test_mythos_models_have_a_rate_on_every_claude_lane(model, inp, out, read, write):
+    """Mythos had no rate at all: the unpriced-model sentinel paged for it on a pinned seat lane."""
+    from decimal import Decimal
+
+    from agent.usage_pricing import get_pricing_entry, is_known_model
+
+    for provider in ("anthropic", "claude-alr", "claude-apx-26", "claude-alx-26", "claude-alx-0", "claude-btpx-26"):
+        assert is_known_model(model, provider, None), provider
+    entry = get_pricing_entry(model, provider="anthropic")
+    assert entry is not None
+    assert entry.input_cost_per_million == Decimal(inp)
+    assert entry.output_cost_per_million == Decimal(out)
+    assert entry.cache_read_cost_per_million == Decimal(read)
+    assert entry.cache_write_cost_per_million == Decimal(write)
