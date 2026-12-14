@@ -2418,6 +2418,18 @@ class TurnRunner:
         offset = 0 if (session_was_split or compacted_in_place) else len(agent_history)
         return compacted_in_place, agent_session_id, offset
 
+    def _session_is_persistent(self) -> bool:
+        """Has this session opted in to persistent reasoning? The mode exists only as a session reasoning
+        override (config cannot set it), so the session state is the whole answer (t_470c9456)."""
+        from agent.persistent_reasoning import is_persistent_config
+        runner = self._runner
+        peek = getattr(runner, "_peek_session_state", None)
+        if peek is None:  # bare stand-in runners in tests; GatewayRunner always defines it
+            return False
+        key = runner._resolve_session_key_or_none(self._ctx.source, self._ctx.session_key)
+        state = peek(key) if key else None
+        return is_persistent_config(getattr(getattr(state, "conversation", None), "reasoning_override", None))
+
     def _combined_ephemeral_prompt(self) -> str:
         """Platform context + YAML channel_prompts hint + channel_overrides system_prompt (or global
         ephemeral) + the gateway ephemeral prompt."""
@@ -2488,8 +2500,11 @@ class TurnRunner:
         combined_ephemeral = self._combined_ephemeral_prompt()
         max_iterations = _current_max_iterations()
         try:
+            # A persistent session runs on its intended primary only, every turn (t_470c9456): a fallback or
+            # an unavailable /model override refuses here, before any agent, title call or route change.
+            _route_kw = {"refuse_fallback": True} if self._session_is_persistent() else {}
             model, runtime_kwargs = runner._resolve_session_agent_runtime(
-                source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config,
+                source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config, **_route_kw,
             )
             # Stashed by _resolve_session_agent_runtime when the primary's credentials failed and a
             # fallback was resolved before any agent exists (#74349); one-shot per turn.

@@ -32,7 +32,7 @@ CODEX_URL = "https://chatgpt.com/backend-api/codex"
 CLEAN_CONFIG = {"config": {"chatgpt_base_url": "https://chatgpt.com/backend-api/", "model_providers": {}}, "origins": {}}
 #: Synthetic credential sentinels: a refusal must never carry any of these substrings (Prism 756ffe23241e /
 #: 7c887bfdc925).
-SENTINEL_SECRET = "SENTINELpw7f3a"
+SENTINEL_SECRET = "SENTINELSENTINEL"
 SENTINEL_URL = f"https://sentinel-user:{SENTINEL_SECRET}@relay.example/v1?token={SENTINEL_SECRET}"
 
 

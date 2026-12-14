@@ -153,7 +153,7 @@ async def test_unresolvable_route_is_refused(tmp_path, monkeypatch):
     assert key not in runner._session_reasoning_overrides and "could not be resolved" in reply
 
 
-SENTINEL_SECRET = "SENTINELpw7f3a"
+SENTINEL_SECRET = "SENTINELSENTINEL"
 
 
 @pytest.mark.asyncio

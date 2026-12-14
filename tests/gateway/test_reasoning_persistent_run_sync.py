@@ -50,6 +50,8 @@ def _owner_for(runner):
     owner._resolve_session_agent_runtime = runner._resolve_session_agent_runtime
     owner._resolve_session_reasoning_config = runner._resolve_session_reasoning_config
     owner._resolve_turn_agent_config = runner._resolve_turn_agent_config
+    owner._resolve_session_key_or_none = runner._resolve_session_key_or_none
+    owner._peek_session_state = runner._peek_session_state
     return owner
 
 
@@ -196,3 +198,88 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
     assert route_b["runtime"]["api_mode"] == "codex_responses" and not pr.is_persistent_config(rc_b)
     assert key_b not in runner._session_reasoning_overrides
     assert cfg.read_bytes() == before
+
+
+class _AgentBuilt(Exception):
+    """Raised by the recording AIAgent stand-in: the turn got past route resolution."""
+
+
+@pytest.mark.asyncio
+async def test_run_sync_refuses_a_persistent_turn_whose_primary_falls_back(fake_codex, monkeypatch, tmp_path):
+    """Review of ee2a68e1: primary-only routing holds on every persistent turn, not only at selection. The session
+    opts in on a healthy openai-codex primary; the primary then fails and the chain resolves an ELIGIBLE fallback
+    (openai-codex / gpt-6.3-astra, the ``_fallback_notice`` route ``_resolve_runtime_agent_kwargs`` hands back).
+    ``run_sync`` refuses before submission: no agent, no app-server, no title call, no fallback notice, and neither
+    the session's reasoning nor its route moves. Control: a non-persistent session still takes the fallback."""
+    import gateway.run as gateway_run
+    from agent import title_generator as tg
+    from gateway.run_turn_runner import TurnRunner
+    from tests.gateway.test_slash_access_dispatch import _make_event, _make_runner, _make_source
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    cfg = home / "config.yaml"
+    cfg.write_text("model:\n  provider: openai-codex\n  default: gpt-6.3-astra\nagent:\n  reasoning_effort: medium\n",
+                   encoding="utf-8")
+    before = cfg.read_bytes()
+    monkeypatch.setattr(gateway_run, "_hermes_home", home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(gateway_run, "_current_max_iterations", lambda: 30)
+    codex_route = dict(provider="openai-codex", api_mode="codex_responses", base_url=CODEX_URL, api_key="stub")
+    route = {"kwargs": dict(codex_route)}
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: dict(route["kwargs"]))
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda c: fake_codex.bin)
+    titles: list = []
+    monkeypatch.setattr(tg, "auto_title_session", lambda *a, **k: titles.append(a))
+    monkeypatch.setattr(tg, "call_llm", lambda *a, **k: titles.append(a), raising=False)
+
+    runner = _make_runner()
+    runner.session_store.get_model_override.return_value = None
+    src_a, src_b = _make_source(chat_id="a"), _make_source(chat_id="b", user_id="user2")
+    key_a, key_b = runner._session_key_for_source(src_a), runner._session_key_for_source(src_b)
+    loop = asyncio.get_running_loop()
+    owner = _owner_for(runner)
+
+    reply = await runner._handle_message(_make_event("/reasoning persistent", src_a))
+    assert "persistent" in reply and "Codex App Server" in reply, reply  # opt-in on the healthy primary
+
+    # The primary now fails; the configured chain hands back an eligible openai-codex/gpt-6.3-astra fallback.
+    route["kwargs"] = dict(codex_route, model="gpt-6.3-astra", _fallback_notice="primary down; using fallback")
+    built: list = []
+
+    def recording_agent(*a, **kw):
+        built.append(kw)
+        raise _AgentBuilt(kw.get("model"))
+
+    def run(src, key):
+        ctx = _ctx(runner, src, key, "go", loop, yaml.safe_load(before))
+        ctx.AIAgent = recording_agent
+        tokens = runner._set_session_vars_for_source(source=src, session_key=key, session_id=ctx.session_id,
+                                                     message_id=None)
+        try:
+            return loop.run_in_executor(None, copy_context().run, TurnRunner(owner, ctx).run_sync)
+        finally:
+            runner._clear_session_env(tokens)
+
+    state_a = runner._peek_session_state(key_a)
+    last_model_before = state_a.conversation.last_resolved_model if state_a else None
+    result = await asyncio.wait_for(run(src_a, key_a), timeout=30)
+
+    assert result["api_calls"] == 0 and result["messages"] == [], result
+    assert "primary route is unavailable" in result["final_response"], result
+    assert built == []  # no AIAgent: nothing was submitted on any route
+    assert not fake_codex.log.exists() or not _wire(fake_codex.log)  # no app-server was started
+    assert titles == []
+    assert runner._pre_agent_fallback_notice is None and owner._pre_agent_fallback_notice is None
+    assert runner._session_reasoning_overrides[key_a] == pr.persistent_config()  # opt-in kept, not degraded
+    assert key_a not in runner._session_model_overrides
+    state_a = runner._peek_session_state(key_a)
+    assert (state_a.conversation.last_resolved_model if state_a else None) == last_model_before
+    assert cfg.read_bytes() == before
+
+    # Control: an ordinary session on the same failing primary still runs on the fallback, with its notice.
+    with pytest.raises(_AgentBuilt):
+        await asyncio.wait_for(run(src_b, key_b), timeout=30)
+    assert len(built) == 1 and built[0]["model"] == "gpt-6.3-astra" and built[0]["api_mode"] == "codex_responses"

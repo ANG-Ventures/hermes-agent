@@ -213,7 +213,7 @@ def _title_harness(monkeypatch, reasoning_config):
     monkeypatch.setattr(tg, "apply_instant_title", lambda db, sid, msg, cb, **kw: instant.append(msg))
     agent = SimpleNamespace(_session_db=MagicMock(), session_id="sid-1", platform="telegram", _session_db_created=True,
                             model="gpt-6.3-astra", provider="openai-codex", base_url=_CHATGPT,
-                            api_key="SENTINELpw7f3a", api_mode="codex_app_server", reasoning_config=reasoning_config)
+                            api_key="SENTINELSENTINEL", api_mode="codex_app_server", reasoning_config=reasoning_config)
     opener = "Plan the migration of the billing service to the new region"
     _maybe_title_session_at_turn_start(agent, [{"role": "user", "content": opener}])
     return sends, instant
