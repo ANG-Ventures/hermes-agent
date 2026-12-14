@@ -2200,7 +2200,22 @@ def _codex_variant_base(model: Optional[str]) -> Optional[str]:
     """Lowercased eligible base of a VALID ``-900k`` variant, else None (``gpt-5.5-900k`` is an invalid alias)."""
     slug = _bare_codex_slug(model)
     base = slug[: -len(CODEX_CONTEXT_VARIANT_SUFFIX)] if slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX) else None
-    return base if base is not None and is_codex_900k_base(base) else None
+    if base is None:
+        return None
+    if _builtin_codex_900k_base(base):
+        return base
+    # A row-eligible base must be the id itself, not a slot name: ``astra-900k`` would strip to ``astra`` on
+    # the wire (built-in ``sol-900k`` is not a variant either).
+    return base if _row_codex_900k_base(base) and _row_canonical(base) == base else None
+
+
+def _row_canonical(model: str) -> str:
+    try:
+        from agent.model_identity import model_identity
+
+        return model_identity(model).canonical
+    except Exception:
+        return ""
 
 
 def is_codex_context_variant(model: Optional[str]) -> bool:
@@ -2462,10 +2477,11 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         ``model.codex_context_policy`` (bare + ``-900k`` under ``large``; ``-900k`` only under
         ``advertised``), never above the catalog's own ``max_context_window`` when it publishes one (#105443)."""
         bumped = _verified_codex_ctx_for_slug(model_bare)
-        stale = _CODEX_OAUTH_STALE_ADVERTISED_EXACT.get(lookup_bare.lower(), _CODEX_OAUTH_STALE_ADVERTISED_CTX)
+        stale = (_CODEX_OAUTH_STALE_ADVERTISED_CTX,
+                 _CODEX_OAUTH_STALE_ADVERTISED_EXACT.get(lookup_bare.lower(), _CODEX_OAUTH_STALE_ADVERTISED_CTX))
         if row_lane is not None and row_lane.advertised:
-            stale = row_lane.advertised
-        if bumped is not None and ctx in (_CODEX_OAUTH_STALE_ADVERTISED_CTX, stale):
+            stale = (row_lane.advertised,)  # the row's advertised value is the only one it may raise
+        if bumped is not None and ctx in stale:
             bumped = min(bumped, catalog_max) if catalog_max else bumped
             if row_lane is not None:  # a registry row never lowers the advertised window
                 bumped = max(bumped, ctx)

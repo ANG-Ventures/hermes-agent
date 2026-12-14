@@ -160,6 +160,26 @@ def test_live_floor_and_max(home, monkeypatch, live, live_max, lane, want):
     assert _live(monkeypatch, NEW, live, live_max) == want
 
 
+def test_row_advertised_replaces_the_legacy_stale_constant(home, monkeypatch):
+    """Prism 97b359669e2d: with a row advertising 500K, a live 272K is a real live value, not the stale one."""
+    _meta(home, {NEW: {"lane_context": {"codex-oauth": {"advertised": 500_000, "verified": 900_000}}}})
+    assert _live(monkeypatch, NEW, mm._CODEX_OAUTH_STALE_ADVERTISED_CTX) == mm._CODEX_OAUTH_STALE_ADVERTISED_CTX
+    assert _live(monkeypatch, NEW, 500_000) == 900_000
+    _meta(home, {NEW: {"lane_context": {"codex-oauth": {"verified": 900_000}}}})  # no advertised: legacy match
+    assert _live(monkeypatch, NEW, mm._CODEX_OAUTH_STALE_ADVERTISED_CTX) == 900_000
+
+
+def test_slot_900k_spelling_is_not_a_variant(home):
+    """Prism 304f02989962: ``astra-900k`` would reach the wire as ``astra``; like built-in ``sol-900k`` it is
+    not a variant and goes out unchanged. The slot's base window is untouched."""
+    _meta(home, {NEW: ROW})
+    for slot in ("astra", "sol"):
+        assert not is_codex_context_variant(f"{slot}-900k")
+        assert strip_codex_context_variant_suffix(f"{slot}-900k") == f"{slot}-900k"
+    assert is_codex_context_variant(f"{NEW}-900k") and is_codex_context_variant(f"cpa/{NEW}-900k")
+    assert get_model_context_length("astra", **CODEX) == 900_000
+
+
 # ── built-in ids never read the row ─────────────────────────────────────────────────────────────
 
 
