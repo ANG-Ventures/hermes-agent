@@ -51,6 +51,9 @@ _NON_MIRROR_DIRS = {
     #   beside tests/hermes_state (also declared above) by fork convention.
     "blackbox", "cli", "context_engine", "discord", "fork_canaries", "golden",
     "kanban", "run_agent", "state",
+    # "live": operator-run provider-contract harnesses (tests/live/linear_contract.py)
+    #   with their loopback fakes; they probe an external API, not a source package.
+    "live",
 }
 
 # Root-level modules whose tests sit directly in tests/ (no package to mirror).

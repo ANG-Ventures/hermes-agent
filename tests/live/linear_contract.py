@@ -98,12 +98,19 @@ STALE_HINT = re.compile(
     r"version|updatedat|precondition|ifunmodified|ifmatch|expected|etag|revision", re.I
 )
 METER_HEADER = re.compile(r"ratelimit|complexity", re.I)
+# A provider error that is about the size of the input, as opposed to a rate
+# limit, auth or service error (live: "Argument Validation Error", INVALID_INPUT).
+SIZE_REJECTION = re.compile(r"validation|too long|too large|\blength\b", re.I)
+NOT_FOUND = re.compile(r"not found", re.I)
+SECRET_SHAPES = re.compile(
+    r"(bearer\s+|access_token\W{1,4}|client_secret\W{1,4})[A-Za-z0-9._~+/=-]+", re.I
+)
 
 # Operation names are part of the contract with tests/live/fake_linear.py.
 Q_TEAM = "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }"
 Q_ISSUE = (
     "query Issue($id: String!) { issue(id: $id) { id title description updatedAt archivedAt"
-    " state { id name } } }"
+    " team { id } state { id name } } }"
 )
 Q_ISSUES_BY_TOKEN = (
     "query IssuesByToken($team: ID!, $tok: String!) { issues(first: 50, includeArchived: true,"
@@ -206,16 +213,14 @@ def http_post(
         return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
 
 
-def mint_token(
-    token_url: str, client_id: str, client_secret: str, post: Callable = http_post
-) -> str:
+def mint_token(token_url: str, client_id: str, client_secret: str) -> str:
     form = urllib.parse.urlencode({
         "grant_type": "client_credentials",
         "client_id": client_id,
         "client_secret": client_secret,
         "scope": "read,write",
     }).encode()
-    status, _, raw = post(
+    status, _, raw = http_post(
         token_url, form, {"Content-Type": "application/x-www-form-urlencoded"}
     )
     try:
@@ -223,23 +228,20 @@ def mint_token(
     except ValueError:
         token = None
     if status != 200 or not token:
-        raise Blocked(
-            f"token mint returned HTTP {status}: {raw[:200].decode(errors='replace')}"
-        )
+        # Status only: the body of an odd reply may carry a token.
+        raise Blocked(f"token mint returned HTTP {status} (body not shown)")
     return token
 
 
 class LinearClient:
-    def __init__(
-        self, api_url: str, token: str, team_id: str, post: Callable = http_post
-    ):
-        self.api_url, self._token, self.team_id, self._post = (
-            api_url,
-            token,
-            team_id,
-            post,
-        )
+    def __init__(self, api_url: str, token: str, team_id: str):
+        self.api_url, self._token, self.team_id = api_url, token, team_id
+        # An issue id is owned only once a create is CONFIRMED (a success reply,
+        # or a read-back by Harness.adopt showing the pinned team and this run's
+        # marker). A supplied id whose reply was lost or rejected is a candidate.
         self.owned_issue_ids: list[str] = []
+        self.candidate_issue_ids: list[str] = []
+        self.secrets: list[str] = [token] if token else []
         self.meter: list[Response] = []
 
     def check_team_pin(self, op: str, variables: dict) -> None:
@@ -280,15 +282,15 @@ class LinearClient:
         if query.lstrip().startswith("mutation"):
             self.check_team_pin(op, variables)
             supplied = variables["input"].get("id") if op == "IssueCreate" else None
-            if supplied and supplied not in self.owned_issue_ids:
-                self.owned_issue_ids.append(variables["input"]["id"])
+            if supplied and supplied not in self.candidate_issue_ids:
+                self.candidate_issue_ids.append(supplied)
         body = json.dumps({
             "query": query,
             "variables": variables,
             "operationName": op,
         }).encode()
         t0 = time.monotonic()
-        status, headers, raw = self._post(
+        status, headers, raw = http_post(
             self.api_url,
             body,
             {
@@ -309,18 +311,22 @@ class LinearClient:
                     }
                 ]
             }
-        resp = Response(
-            op, status, payload.get("data"), payload.get("errors"), headers, latency
-        )
-        if op == "IssueCreate":
-            got = ((resp.data or {}).get("issueCreate") or {}).get("issue") or {}
-            if got.get("id") and got["id"] not in self.owned_issue_ids:
+        errors = payload.get("errors")
+        if errors:  # redact before anything truncates or renders the error text
+            errors = json.loads(self.scrub(json.dumps(errors)))
+        resp = Response(op, status, payload.get("data"), errors, headers, latency)
+        if op == "IssueCreate" and not resp.errors:
+            created = (resp.data or {}).get("issueCreate") or {}
+            got = created.get("issue") or {}
+            if created.get("success") and got.get("id") and got["id"] not in self.owned_issue_ids:
                 self.owned_issue_ids.append(got["id"])
         self.meter.append(resp)
         return resp
 
     def scrub(self, text: str) -> str:
-        return text.replace(self._token, "<token>") if self._token else text
+        for secret in self.secrets:
+            text = text.replace(secret, "<redacted>")
+        return SECRET_SHAPES.sub(lambda m: m.group(1) + "<redacted>", text)
 
 
 class CompletionFence:
@@ -345,8 +351,8 @@ class CompletionFence:
                     {"id": issue_id, "input": {"title": title}},
                     drop_reply=drop_reply,
                 )
-                if r.errors:
-                    return "provider-error"
+                if r.errors or not ((r.data or {}).get("issueUpdate") or {}).get("success"):
+                    return "provider-error"  # not confirmed: the fence does not move
                 how = "reply"
             except LostResponse:
                 if (
@@ -388,9 +394,7 @@ class Harness:
             tok,
         )
 
-    def create_issue(
-        self, issue_id: str | None = None, drop_reply: bool = False
-    ) -> tuple[str, str, Response]:
+    def create_issue(self) -> str:
         title, tok = self._title()
         inp = {
             "teamId": self.c.team_id,
@@ -398,22 +402,28 @@ class Harness:
             "stateId": self.states["Todo"],
             "description": synthetic_text(80, self._n),
         }
-        if issue_id:
-            inp["id"] = issue_id
-        r = self.c.call(
-            "IssueCreate", M_ISSUE_CREATE, {"input": inp}, drop_reply=drop_reply
-        )
+        r = self.c.call("IssueCreate", M_ISSUE_CREATE, {"input": inp})
         if r.errors or not (r.data or {}).get("issueCreate", {}).get("success"):
-            raise RuntimeError(f"issueCreate failed: {self.c.scrub(r.error_excerpt())}")
+            raise RuntimeError(f"issueCreate failed: {r.error_excerpt()}")
         iid = r.data["issueCreate"]["issue"]["id"]
         if (
             self.readback(iid, bool)[0] is None
         ):  # later checks read it back; wait out any visibility lag
             raise RuntimeError(f"created issue {iid} never became readable")
-        return iid, tok, r
+        return iid
 
     def read_issue(self, issue_id: str) -> dict | None:
         return (self.c.call("Issue", Q_ISSUE, {"id": issue_id}).data or {}).get("issue")
+
+    def adopt(self, issue_id: str) -> bool:
+        """Own a candidate id only if a read-back shows the pinned team AND this run's marker."""
+        got = self.read_issue(issue_id) or {}
+        ours = (got.get("team") or {}).get("id") == self.c.team_id and (
+            f"[{self.run_tag}-" in (got.get("title") or "")
+        )
+        if ours and issue_id not in self.c.owned_issue_ids:
+            self.c.owned_issue_ids.append(issue_id)
+        return ours
 
     def readback(
         self, key: str, ok: Callable, reader: Callable | None = None
@@ -439,7 +449,7 @@ class Harness:
                 FAIL,
                 {"error": self.c.scrub(f"{type(exc).__name__}: {exc}")[:400]},
             )
-        chk = Check(name, status, ev)
+        chk = Check(name, status, json.loads(self.c.scrub(json.dumps(ev))))
         self.checks.append(chk)
         return chk
 
@@ -497,7 +507,7 @@ class Harness:
                 return len(((r.data or {}).get("issues") or {}).get("nodes") or [])
 
         else:
-            parent, _, _ = self.create_issue()
+            parent = self.create_issue()
             if kind == "comment":
                 marker = f"{VOCAB[3]} {self.run_tag} {sid[:8]}"
                 var = {"input": {"id": sid, "issueId": parent, "body": marker}}
@@ -516,7 +526,7 @@ class Harness:
                     return sum(marker in (n.get("body") or "") for n in nodes)
 
             else:
-                other, _, _ = self.create_issue()
+                other = self.create_issue()
                 var = {
                     "input": {
                         "id": sid,
@@ -549,7 +559,7 @@ class Harness:
             first = self.c.call(op, q, var, drop_reply=lost)
             if first.errors:
                 raise Blocked(
-                    f"{op} with caller id rejected: {self.c.scrub(first.error_excerpt())}"
+                    f"{op} with caller id rejected: {first.error_excerpt()}"
                 )
             node = next(
                 (
@@ -576,19 +586,31 @@ class Harness:
                 }
             raise Blocked(f"{op}: record not readable by the caller id")
         ev["readback_delay_s"] = round(waited, 3)
+        if kind == "issue" and lost and not self.adopt(sid):
+            return FAIL, {**ev, "adopt": "read-back lacks the pinned team or this run's marker"}
         dup = self.c.call(op, q, var)
-        ev["duplicate"] = (
-            ("rejected: " + self.c.scrub(dup.error_excerpt())[:200])
-            if dup.errors
-            else "accepted as no-op"
-        )
-        n = count()
+        if dup.errors:
+            ev["duplicate"] = "rejected: " + dup.error_excerpt()[:200]
+            n = count()
+        else:
+            dup_node = next(
+                (v for v in ((dup.data or {}).get(field_) or {}).values() if isinstance(v, dict)),
+                {},
+            )
+            if dup_node.get("id") not in (None, sid):
+                return FAIL, {**ev, "duplicate": f"accepted as a NEW record {dup_node['id']}"}
+            ev["duplicate"] = "accepted as no-op"
+            # A second record may surface late: count across the read-back window, keep the max.
+            n = 0
+            for d in self.delays:
+                self.sleep(d)
+                n = max(n, count())
         ev["records_with_marker"] = n
         return (PASS if n == 1 else FAIL), ev
 
     # ------------------------------------------------------------ 3 ordering
     def check_ordering(self) -> None:
-        iid, _, _ = self.create_issue()
+        iid = self.create_issue()
 
         def overlapping():
             a, b = f"{VOCAB[10]} alpha", f"{VOCAB[11]} beta"
@@ -614,6 +636,8 @@ class Harness:
                     for t, r in replies.items()
                 },
             }
+            if ev["errors"]:
+                raise Blocked(f"an overlapping update errored, ordering not measured: {ev['errors']}")
             return (PASS if final in (a, b) else FAIL), ev
 
         def late():
@@ -624,7 +648,17 @@ class Harness:
             r2 = self.c.call(
                 "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": old}}
             )
+            def applied(r):
+                return not r.errors and ((r.data or {}).get("issueUpdate") or {}).get("success")
+
+            if not applied(r1):
+                raise Blocked(f"newer write not applied, nothing to override: {r1.error_excerpt()[:200]}")
+            if not applied(r2):
+                # No precondition was sent, so an error here is not a stale-write rejection.
+                raise Blocked(f"older write errored (inconclusive): {r2.error_excerpt()[:200]}")
             final = self.read_issue(iid)["title"]
+            if final not in (new, old):
+                return FAIL, {"final_title": final}
             winner = (
                 "old (last writer wins)"
                 if final == old
@@ -632,11 +666,7 @@ class Harness:
                 if final == new
                 else final
             )
-            return PASS, {
-                "winner": winner,
-                "old_write_rejected": bool(r2.errors),
-                "new_ok": not r1.errors,
-            }
+            return PASS, {"winner": winner, "both_applied": True}
 
         def stale_rejection():
             shape = self.c.call("UpdateInputShape", Q_UPDATE_INPUT).data or {}
@@ -688,7 +718,7 @@ class Harness:
     # -------------------------------------------------------- 4 idempotency
     def check_idempotent(self) -> None:
         def update():
-            iid, _, _ = self.create_issue()
+            iid = self.create_issue()
             t = f"{VOCAB[17]} same twice"
             rs = [
                 self.c.call(
@@ -710,14 +740,14 @@ class Harness:
             return (PASS if not ev["errors"] and reads == [t, t] else FAIL), ev
 
         def archive():
-            iid, _, _ = self.create_issue()
+            iid = self.create_issue()
             r1 = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid})
             a1 = (self.read_issue(iid) or {}).get("archivedAt")
             r2 = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid})
             a2 = (self.read_issue(iid) or {}).get("archivedAt")
             ev = {
                 "first": r1.error_excerpt() or "ok",
-                "repeat": self.c.scrub(r2.error_excerpt()) or "ok",
+                "repeat": r2.error_excerpt() or "ok",
                 "archivedAt": [a1, a2],
                 "delete": "not exercised: the mirror archives, never deletes",
             }
@@ -728,7 +758,7 @@ class Harness:
 
     # -------------------------------------------------------------- 5 bounds
     def check_bounds(self) -> None:
-        iid, _, _ = self.create_issue()
+        iid = self.create_issue()
 
         def probe(sizes, send, read):
             rows, worst = [], PASS
@@ -736,11 +766,15 @@ class Harness:
                 text = synthetic_text(n, n)
                 r = send(text)
                 if r.errors:
+                    size = bool(SIZE_REJECTION.search(r.error_excerpt()))
                     rows.append({
                         "chars": n,
                         "accepted": False,
-                        "rejection": self.c.scrub(r.error_excerpt())[:200],
+                        "size_rejection": size,
+                        "rejection": r.error_excerpt()[:200],
                     })
+                    if not size and worst == PASS:
+                        worst = BLOCK  # a rate-limit/auth/service error measured nothing
                     continue
                 back = read(r) or ""
                 exact = back == text
@@ -798,7 +832,7 @@ class Harness:
     # -------------------------------------------------------------- 6 states
     def check_states(self) -> None:
         def run():
-            iid, _, _ = self.create_issue()
+            iid = self.create_issue()
             seen = {}
             for name in (*REQUIRED_STATES, "Todo"):
                 r = self.c.call(
@@ -817,16 +851,25 @@ class Harness:
 
     # -------------------------------------------------------------- 7 quotas
     def check_quotas(self) -> None:
-        iid, _, _ = self.create_issue()
-        lat = []
-        for i in range(self.samples):
-            r = self.c.call(
-                "IssueUpdate",
-                M_ISSUE_UPDATE,
-                {"id": iid, "input": {"title": synthetic_text(24, i)}},
-            )
-            if not r.errors:
-                lat.append(r.latency_s)
+        def latency():
+            iid = self.create_issue()
+            lat = []
+            for i in range(self.samples):
+                r = self.c.call(
+                    "IssueUpdate",
+                    M_ISSUE_UPDATE,
+                    {"id": iid, "input": {"title": synthetic_text(24, i)}},
+                )
+                if not r.errors:
+                    lat.append(r.latency_s)
+            if len(lat) < 2:
+                raise Blocked(f"only {len(lat)} successful mutations")
+            q = statistics.quantiles(lat, n=20, method="inclusive")
+            return PASS, {
+                "samples": len(lat),
+                "p50_ms": round(statistics.median(lat) * 1000, 1),
+                "p95_ms": round(q[18] * 1000, 1),
+            }
 
         def headers():
             seen = {}
@@ -849,69 +892,68 @@ class Harness:
                 )
             return PASS, {op: sorted(set(v)) for op, v in per_op.items()}
 
-        def latency():
-            if len(lat) < 2:
-                raise Blocked(f"only {len(lat)} successful mutations")
-            q = statistics.quantiles(lat, n=20, method="inclusive")
-            return PASS, {
-                "samples": len(lat),
-                "p50_ms": round(statistics.median(lat) * 1000, 1),
-                "p95_ms": round(q[18] * 1000, 1),
-            }
-
+        self.record("quotas.latency", latency)
         self.record("quotas.headers", headers)
         self.record("quotas.cost", cost)
-        self.record("quotas.latency", latency)
 
     # ------------------------------------------------------------- 8 cleanup
     def cleanup(self) -> None:
         def run():
             rows, bad = [], []
+            # A candidate (reply lost or rejected) is touched only if adopt() proves it ours.
+            for cid in self.c.candidate_issue_ids:
+                if cid not in self.c.owned_issue_ids and not self.adopt(cid):
+                    rows.append({"id": cid, "note": "candidate not adopted: not created, or not ours; untouched"})
             for iid in list(self.c.owned_issue_ids):
-                if self.states:
-                    self.c.call(
-                        "IssueUpdate",
-                        M_ISSUE_UPDATE,
-                        {"id": iid, "input": {"stateId": self.states["Archived"]}},
-                    )
-                self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid})
-                got = self.read_issue(iid)
-                if got is None:
-                    rows.append({
-                        "id": iid,
-                        "note": "never created (caller id unreadable)",
-                    })
-                    continue
+                up = self.c.call(
+                    "IssueUpdate",
+                    M_ISSUE_UPDATE,
+                    {"id": iid, "input": {"stateId": self.states["Archived"]}},
+                )
+                ar = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid})
+                rd = self.c.call("Issue", Q_ISSUE, {"id": iid})
+                got = (rd.data or {}).get("issue")
                 row = {
                     "id": iid,
-                    "state": (got.get("state") or {}).get("name"),
-                    "archivedAt": got.get("archivedAt"),
+                    "state": ((got or {}).get("state") or {}).get("name"),
+                    "archivedAt": (got or {}).get("archivedAt"),
                 }
+                errs = [r.error_excerpt()[:160] for r in (up, ar, rd) if r.errors]
+                if errs:
+                    row["errors"] = errs
                 rows.append(row)
-                if not row["archivedAt"] or (
-                    self.states and row["state"] != "Archived"
-                ):
+                # Owned means its creation was confirmed: unreadable is a failure, never "not created".
+                if not row["archivedAt"] or row["state"] != "Archived":
                     bad.append(iid)
             return (FAIL if bad else PASS), {"issues": rows, "not_archived": bad}
 
         self.record("cleanup.archived", run)
 
     # ---------------------------------------------------------------- driver
+    def _group(self, name: str, fn: Callable[[], None]) -> None:
+        """Probe setup outside record() (a shared issue) fails as one named check."""
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - report it and keep going to cleanup
+            self.record(f"{name}.setup", lambda: (FAIL, {"error": f"{type(exc).__name__}: {exc}"[:400]}))
+
     def run_all(self) -> list[Check]:
-        if self.setup():
-            for kind in ("issue", "comment", "relation"):
-                self.record(
-                    f"identity.{kind}", lambda k=kind: self._identity(k, lost=False)
-                )
-                self.record(
-                    f"lost_response.{kind}", lambda k=kind: self._identity(k, lost=True)
-                )
-            self.check_ordering()
-            self.check_idempotent()
-            self.check_bounds()
-            self.check_states()
-            self.check_quotas()
-        self.cleanup()
+        try:
+            if self.setup():
+                for kind in ("issue", "comment", "relation"):
+                    self.record(
+                        f"identity.{kind}", lambda k=kind: self._identity(k, lost=False)
+                    )
+                    self.record(
+                        f"lost_response.{kind}", lambda k=kind: self._identity(k, lost=True)
+                    )
+                self._group("ordering", self.check_ordering)
+                self._group("idempotent", self.check_idempotent)
+                self._group("bounds", self.check_bounds)
+                self._group("status", self.check_states)
+                self._group("quotas", self.check_quotas)
+        finally:
+            self.cleanup()
         return self.checks
 
     def verdict(self) -> tuple[str, list[str]]:
@@ -997,8 +1039,10 @@ def main(
         print(f"CHECK credentials BLOCK {json.dumps({'reason': str(exc)})}", file=out)
         print("VERDICT: ORDERED WRITES SAFE BY NOT PROVEN", file=out)
         return 2
+    client = LinearClient(api_url, token, env[ENV_TEAM_ID])
+    client.secrets.append(env[ENV_CLIENT_SECRET])
     h = Harness(
-        LinearClient(api_url, token, env[ENV_TEAM_ID]),
+        client,
         readback_delays=readback_delays,
         latency_samples=args.latency_samples,
     )

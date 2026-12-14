@@ -32,8 +32,8 @@ def _by_name(h: lc.Harness) -> dict[str, lc.Check]:
 
 
 def test_live_provider_identity_and_order_contract():
-    # Applied creates stay invisible for 0.15 s, so a read right after a lost reply finds nothing.
-    with _fake(visibility_lag_s=0.15) as fake:
+    # Every applied create is missing from its first read, so a read right after a lost reply finds nothing.
+    with _fake(hidden_reads=1) as fake:
         h = _harness(fake)
         assert h.setup()
         for kind in ("issue", "comment", "relation"):
@@ -232,3 +232,145 @@ def test_help_names_the_operator_run(capsys):
         "python -m tests.live.linear_contract",
     ):
         assert needle in text
+
+
+RATE_LIMITED = ({"issueUpdate": None}, [{"message": "Rate limit exceeded", "extensions": {"code": "RATELIMITED"}}])
+
+
+def _owned_issue(h: lc.Harness) -> str:
+    assert h.setup()
+    return h.create_issue()
+
+
+def test_rejected_create_with_a_foreign_id_never_becomes_owned():
+    # Prism 6c18bd4a7dbd: a rejected caller-id create must not authorise cleanup on an existing issue.
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        foreign = "existing-off-team-issue"
+        fake.issues[foreign] = {
+            "id": foreign, "teamId": OTHER_TEAM, "title": "amber birch", "description": "",
+            "stateId": fake.states["Todo"], "updatedAt": "t0", "archivedAt": None, "_visible_at": 0.0,
+        }
+        inp = {"id": foreign, "teamId": TEAM, "title": "amber", "stateId": h.states["Todo"]}
+        r = h.c.call("IssueCreate", lc.M_ISSUE_CREATE, {"input": inp})
+        assert r.errors  # duplicate id rejected
+        assert foreign not in h.c.owned_issue_ids
+        assert not h.adopt(foreign)  # off-team and no run marker
+        h.cleanup()
+        assert [op for op, v in fake.mutations if v.get("id") == foreign] == []
+        assert fake.issues[foreign]["archivedAt"] is None
+        assert fake.issues[foreign]["stateId"] == fake.states["Todo"]
+        assert _by_name(h)["cleanup.archived"].status == lc.PASS
+        # same team but no marker from this run: still not adopted
+        fake.issues[foreign]["teamId"] = TEAM
+        assert not h.adopt(foreign)
+
+
+def test_fence_does_not_advance_on_an_unsuccessful_reply(monkeypatch):
+    # Prism 14a8cc7d458f
+    with _fake() as fake:
+        h = _harness(fake)
+        iid = _owned_issue(h)
+        monkeypatch.setattr(fake, "_op_IssueUpdate", lambda v: ({"issueUpdate": {"success": False, "issue": None}}, None))
+        f = lc.CompletionFence(h.c, lambda i, ok: h.readback(i, ok))
+        assert f.write(iid, 2, "amber two") == "provider-error"
+        assert iid not in f.fence
+        assert f.write(iid, 1, "amber one") != "refused-stale"
+
+
+def test_ordering_and_bounds_read_block_when_provider_errors_are_unrelated(monkeypatch):
+    # Prism 7beca5715833 + 90389069bcb4
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        monkeypatch.setattr(fake, "_op_IssueUpdate", lambda v: RATE_LIMITED)
+        monkeypatch.setattr(fake, "_op_CommentCreate", lambda v: ({"commentCreate": None}, RATE_LIMITED[1]))
+        h.check_ordering()
+        h.check_bounds()
+        c = _by_name(h)
+        assert c["ordering.late_old_write"].status == lc.BLOCK, c["ordering.late_old_write"]
+        assert c["ordering.overlapping"].status == lc.BLOCK
+        for name in ("bounds.description", "bounds.comment", "bounds.title"):
+            assert c[name].status == lc.BLOCK, c[name]
+            assert not any(p["size_rejection"] for p in c[name].evidence["probes"])
+
+
+def test_bounds_size_rejection_is_still_a_measurement():
+    with _fake(max_body=50_000) as fake:
+        h = _harness(fake)
+        assert h.setup()
+        h.check_bounds()
+        c = _by_name(h)["bounds.description"]
+        assert c.status == lc.PASS and c.evidence["max_exact_roundtrip"] == 10_000
+        assert all(p["size_rejection"] for p in c.evidence["probes"] if not p["accepted"])
+
+
+def test_duplicate_that_creates_a_second_record_fails(monkeypatch):
+    # Prism 00cef0ab8165: the replay returns a different id (and that record is hidden from the first count).
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        real, calls = fake._op_IssueCreate, []
+
+        def create(v):
+            calls.append(1)
+            if len(calls) == 2:
+                fake.caller_ids, fake.hidden_reads = False, 1
+            return real(v)
+
+        monkeypatch.setattr(fake, "_op_IssueCreate", create)
+        chk = h.record("identity.issue", lambda: h._identity("issue", lost=False))
+        assert chk.status == lc.FAIL, chk
+        assert "NEW record" in chk.evidence["duplicate"]
+
+
+def test_probe_exception_still_cleans_up_and_reports(monkeypatch):
+    # Prism 6c2deacaa554: a quota sample that raises must not skip cleanup or the report.
+    with _fake() as fake:
+        h = _harness(fake)
+        real = h.c.call
+
+        def call(op, q, variables=None, drop_reply=False):
+            if op == "IssueUpdate" and (variables or {}).get("input", {}).get("title") == lc.synthetic_text(24, 0):
+                raise TimeoutError("synthetic sample timeout")
+            return real(op, q, variables, drop_reply=drop_reply)
+
+        monkeypatch.setattr(h.c, "call", call)
+        h.check_ordering = lambda: (_ for _ in ()).throw(TimeoutError("probe setup"))
+        h.run_all()
+        checks = _by_name(h)
+        assert checks["ordering.setup"].status == lc.FAIL
+        assert checks["quotas.latency"].status == lc.FAIL
+        assert checks["cleanup.archived"].status == lc.PASS
+        assert fake.issues and all(r["archivedAt"] for r in fake.issues.values())
+
+
+def test_cleanup_fails_when_archive_cannot_be_confirmed(monkeypatch):
+    # Prism 0465a3f7ab79
+    with _fake() as fake:
+        h = _harness(fake)
+        iid = _owned_issue(h)
+        monkeypatch.setattr(fake, "_op_IssueUpdate", lambda v: RATE_LIMITED)
+        monkeypatch.setattr(fake, "_op_IssueArchive", lambda v: ({"issueArchive": None}, RATE_LIMITED[1]))
+        monkeypatch.setattr(fake, "_op_Issue", lambda v: ({"issue": None}, RATE_LIMITED[1]))
+        h.cleanup()
+        chk = _by_name(h)["cleanup.archived"]
+        assert chk.status == lc.FAIL and chk.evidence["not_archived"] == [iid]
+        assert fake.issues[iid]["archivedAt"] is None
+
+
+def test_provider_error_carrying_the_token_is_redacted(monkeypatch, tmp_path):
+    # Prism 1cce746a7c26 + fb0570a92f0b
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        leak = [{"message": f"bad Bearer {fake.token} access_token={fake.token}"}]
+        monkeypatch.setattr(fake, "_op_IssueUpdate", lambda v: ({"issueUpdate": None}, leak))
+        h.check_idempotent()
+        text = lc.render(h.checks, *h.verdict())
+        assert fake.token not in text and fake.token[:20] not in text
+        assert "<redacted>" in text
+        with pytest.raises(lc.Blocked) as exc:
+            lc.mint_token(fake.token_url, "cid", "wrong-secret")
+        assert str(exc.value) == "token mint returned HTTP 401 (body not shown)"

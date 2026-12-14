@@ -4,6 +4,7 @@ Dispatches on the harness's GraphQL operation names, not a GraphQL parser.
 Behaviour modelled on purpose (each switchable so a test can remove it):
   caller_ids        honour a caller-supplied id on create; duplicate id -> error
   visibility_lag_s  an applied create becomes readable only after this delay
+  hidden_reads      an applied create is missing from its first N reads (no clock)
   meter_headers     rate-limit / complexity headers on every response
 Writes are last-writer-wins with no stale-write precondition, like the real
 schema; bodies over ``max_body`` and titles over ``max_title`` are rejected.
@@ -12,7 +13,6 @@ schema; bodies over ``max_body`` and titles over ``max_title`` are rejected.
 from __future__ import annotations
 
 import json
-import re
 import threading
 import time
 import urllib.parse
@@ -54,6 +54,7 @@ class FakeLinear:
         client_secret: str,
         caller_ids: bool = True,
         visibility_lag_s: float = 0.0,
+        hidden_reads: int = 0,
         meter_headers: bool = True,
         max_body: int = 200_000,
         max_title: int = 255,
@@ -69,6 +70,7 @@ class FakeLinear:
             meter_headers,
         )
         self.max_body, self.max_title = max_body, max_title
+        self.hidden_reads = hidden_reads
         self.token = "fake-" + uuid.uuid4().hex
         self.states = {name: f"state-{name.lower()}" for name in STATES}
         self.issues: dict[str, dict] = {}
@@ -141,9 +143,7 @@ class FakeLinear:
         if headers.get("Authorization") != f"Bearer {self.token}":
             return 401, {"errors": _err("authentication required")}, {}
         req = json.loads(raw)
-        op = req.get("operationName") or re.match(
-            r"\s*\w+\s+(\w+)", req["query"]
-        ).group(1)
+        op = req["operationName"]
         with self._lock:
             if req["query"].lstrip().startswith("mutation"):
                 self.mutations.append((op, req.get("variables") or {}))
@@ -165,6 +165,9 @@ class FakeLinear:
 
     # -------------------------------------------------------------- helpers
     def _visible(self, rec):
+        if rec and rec.get("_hide", 0) > 0:
+            rec["_hide"] -= 1
+            return None
         return rec if rec and rec["_visible_at"] <= time.monotonic() else None
 
     def _new_id(self, store, supplied):
@@ -188,6 +191,7 @@ class FakeLinear:
             "description": rec["description"],
             "updatedAt": rec["updatedAt"],
             "archivedAt": rec["archivedAt"],
+            "team": {"id": rec["teamId"]},
             "state": {"id": rec["stateId"], "name": state},
         }
 
@@ -304,6 +308,7 @@ class FakeLinear:
             "updatedAt": self._stamp(),
             "archivedAt": None,
             "_visible_at": time.monotonic() + self.lag,
+            "_hide": self.hidden_reads,
         }
         self.issues[iid] = rec
         return {
@@ -360,6 +365,7 @@ class FakeLinear:
             "issueId": inp["issueId"],
             "body": inp["body"],
             "_visible_at": time.monotonic() + self.lag,
+            "_hide": self.hidden_reads,
         }
         return {"commentCreate": {"success": True, "comment": {"id": cid}}}, None
 
@@ -379,6 +385,7 @@ class FakeLinear:
             "relatedIssueId": inp["relatedIssueId"],
             "type": inp["type"],
             "_visible_at": time.monotonic() + self.lag,
+            "_hide": self.hidden_reads,
         }
         return {
             "issueRelationCreate": {"success": True, "issueRelation": {"id": rid}}
