@@ -690,7 +690,7 @@ class TelegramAdapter(BasePlatformAdapter):
         # the model: downloads in progress, and gateway turns still before the model call. Shutdown
         # spools the turns through the restart follow-up spool (see cancel_background_tasks).
         self._media_intakes: Set[asyncio.Future] = set()
-        self._media_turns: Dict[int, tuple] = {}
+        self._media_turns: Dict[asyncio.Task, tuple[MessageEvent, str]] = {}
         self._polling_error_task: Optional[asyncio.Task] = None
         self._polling_progress_verifier_task: Optional[asyncio.Task] = None
         # Intake sentinel: last update_id observed at the ingest boundary.
@@ -3237,22 +3237,23 @@ class TelegramAdapter(BasePlatformAdapter):
     async def handle_message(self, event: MessageEvent) -> None:
         self._accept_update()
         await super().handle_message(event)
-        self._track_media_turn(event)
 
-    # Bounded: the gateway gives cancel_background_tasks() 5 s in all, and the spool runs inside it.
+    # Leave time for cancellation and the restart spool inside the adapter teardown budget.
     _MEDIA_INTAKE_SHUTDOWN_WAIT_S = 2.0
 
-    def _track_media_turn(self, event: MessageEvent) -> None:
-        """Remember a voice/audio turn this adapter started until its task ends (spooled on shutdown)."""
-        if (getattr(event, "internal", False) or not getattr(event, "_gateway_accepted", False)
-                or event.message_type not in (MessageType.VOICE, MessageType.AUDIO) or not event.media_urls):
+    async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
+        # The processing seam also sees events taken from the busy queue. Admission alone
+        # can mean "queued", not that this event owns the session's current task.
+        if event.internal or event.message_type not in (MessageType.VOICE, MessageType.AUDIO) or not event.media_urls:
+            await super()._process_message_background(event, session_key)
             return
-        task = self._session_tasks.get(self._event_session_key(event))
-        if task is None or not hasattr(task, "add_done_callback") or task.done():
-            return
+        task = asyncio.current_task()
         turns = self.__dict__.setdefault("_media_turns", {})
-        turns[id(event)] = (event, self._event_session_key(event), task)
-        task.add_done_callback(lambda _t, k=id(event): turns.pop(k, None))
+        turns[task] = (event, session_key)
+        try:
+            await super()._process_message_background(event, session_key)
+        finally:
+            turns.pop(task, None)
 
     async def cancel_background_tasks(self) -> None:
         """Shutdown: voice/audio Telegram already forgot, whose turn has not reached the model, is
@@ -3263,25 +3264,27 @@ class TelegramAdapter(BasePlatformAdapter):
             if any(not f.done() for f in intakes):
                 logger.warning("[%s] %d voice/audio download(s) still running at shutdown; not recoverable",
                                self.name, sum(not f.done() for f in intakes))
-        turns = [(ev, key) for ev, key, task in self.__dict__.get("_media_turns", {}).values()
-                 if not task.done() and not ev._goal_execution_started]
+        turns = [(task, ev, key) for task, (ev, key) in self.__dict__.get("_media_turns", {}).items()
+                 if not task.done() and not task.cancelling() and not ev._goal_execution_started]
         sink = getattr(self, "_shutdown_pending_sink", None)
         if not turns or sink is None:
             await super().cancel_background_tasks()
             return
 
         async def _sink_media_first(adapter) -> None:
-            # Re-checked after the cancel: a turn that reached the model is the boot resume's, not ours.
-            carried = {key: ev for ev, key in turns if not ev._goal_execution_started}
-            slot, adapter._pending_messages = adapter._pending_messages, carried
-            try:
-                await sink(adapter)
-            finally:
-                adapter._pending_messages = slot
-                for key, ev in carried.items():  # not spooled: the shutdown flush file still gets it
-                    slot.setdefault(key, ev)
-            logger.warning("[%s] Shutdown: %d voice/audio turn(s) before the model call handed to the restart "
-                           "spool", self.name, len(turns))
+            # Keep the live slot visible while the sink awaits disk. The active turn goes before
+            # parked follow-ups, deduplicating an active event already bounced into the slot.
+            slot = adapter._pending_messages
+            for task, event, key in turns:
+                if not task.cancelled() or event._goal_execution_started:
+                    continue
+                carried = {key: event}
+                await sink(SimpleNamespace(_pending_messages=carried))
+                if key not in carried:
+                    if slot.get(key) is event:
+                        slot.pop(key)
+                else:
+                    slot.setdefault(key, event)  # best-effort shutdown flush if spool write failed
             await sink(adapter)
 
         self._shutdown_pending_sink = _sink_media_first

@@ -288,9 +288,7 @@ class _Boot:
     async def restart(self):
         """This boot's half of a gateway restart, in the order ``_bounded_adapter_teardown`` runs it:
         the runner's restart follow-up sink installed, background tasks cancelled, then disconnect."""
-        self.adapter._shutdown_pending_sink = self.runner._spool_one_adapter_pending
-        await self.adapter.cancel_background_tasks()
-        await self.adapter.disconnect()
+        await self.runner._bounded_adapter_teardown(self.adapter, Platform.TELEGRAM)
 
     async def replay_restart_spool(self):
         """The next boot's startup restore: spooled follow-ups loaded and handed to the adapter."""
@@ -329,6 +327,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", str(USER))
     monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", str(USER))  # no first-contact "set a home channel" notice
+    monkeypatch.setenv("HERMES_TELEGRAM_NOTIFICATIONS", "all")
     monkeypatch.setenv("HERMES_TELEGRAM_DISABLE_FALLBACK_IPS", "1")
     monkeypatch.setenv("HERMES_TELEGRAM_TEXT_BATCH_DELAY_SECONDS", "0")
     monkeypatch.setenv("HERMES_TELEGRAM_TEXT_BATCH_SPLIT_DELAY_SECONDS", "0")
