@@ -2625,7 +2625,8 @@ class CLICommandsMixin:
             if not self._ensure_runtime_credentials():
                 return _cp(_dim_line("(._.) Persistent reasoning refused: this session's route could not be "
                                      "resolved. Unchanged."))
-            verdict = _persistent.selection_verdict(self.provider, self.model, api_mode=self.api_mode)
+            verdict = _persistent.selection_verdict(self.provider, self.model, api_mode=self.api_mode,
+                                                    base_url=getattr(self, "base_url", None))
             if not verdict.supported:
                 return _cp(_dim_line(f"(._.) Persistent reasoning refused: {verdict.reason}. Unchanged."))
             self.reasoning_config = _persistent.persistent_config()

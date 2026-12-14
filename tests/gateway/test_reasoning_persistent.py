@@ -174,14 +174,16 @@ def test_help_lists_persistent():
 
 # --- CLI ---------------------------------------------------------------------------------------------------
 
-def _cli(provider, model, rc=None, *, resolved=None, ok=True):
-    """``resolved`` is what ``_ensure_runtime_credentials`` resolves (a fresh CLI starts on a placeholder)."""
+def _cli(provider, model, rc=None, *, resolved=None, ok=True, base_url="https://chatgpt.com/backend-api/codex"):
+    """``resolved`` is what ``_ensure_runtime_credentials`` resolves (a fresh CLI starts on a placeholder);
+    ``base_url`` is the endpoint it resolves with it."""
     stub = SimpleNamespace(reasoning_config=rc, show_reasoning=False, agent=MagicMock(), provider=provider,
                            model=model, base_url=None, api_mode="chat_completions")
 
     def ensure():
         if resolved:
             stub.provider, stub.api_mode = resolved
+            stub.base_url = base_url
         return ok
 
     stub._ensure_runtime_credentials = ensure
@@ -199,6 +201,22 @@ def test_cli_fresh_session_resolves_the_route_before_checking():
     save.assert_not_called()
     assert stub.reasoning_config == persistent_config()
     assert stub.agent is None  # retired so the next turn rebuilds on the App Server
+
+
+def test_cli_relay_labelled_openai_codex_is_refused_at_selection():
+    """Prism 711cc882fbf5: `--provider openai-codex --base-url https://relay.example/v1` keeps provider
+    openai-codex and codex_responses; the endpoint is checked, so the relay is refused, never sent to ChatGPT."""
+    from hermes_cli.cli_commands_mixin import CLICommandsMixin
+
+    medium = {"enabled": True, "effort": "medium"}
+    stub = _cli("openai-codex", "gpt-6.3-astra", dict(medium), resolved=("openai-codex", "codex_responses"),
+                base_url="https://relay.example/v1")
+    with patch("cli.save_config_value") as save, patch("cli._cprint") as out:
+        CLICommandsMixin._handle_reasoning_command(stub, "/reasoning persistent")
+    save.assert_not_called()
+    assert stub.reasoning_config == medium
+    printed = " ".join(str(c) for c in out.call_args_list)
+    assert "relay.example" in printed and "refused" in printed
 
 
 @pytest.mark.parametrize("cmd, resolved, ok", [

@@ -584,6 +584,9 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
     with suppress(Exception):
         from tools.terminal_tool import _get_approval_callback
         approval_callback = _get_approval_callback()
+    if approval_callback is None:
+        # Gateway turns: the gateway's own /approve-/deny prompt (Prism d9b312b0511c); elsewhere still declined.
+        approval_callback = _gateway_codex_approval
     # Gateway/cron have no UI for codex approval requests, so exec/apply_patch fail closed by default. Only an
     # explicit approval bypass (approvals.mode: off, /yolo, --yolo, HERMES_YOLO_MODE) hands policy to codex's sandbox.
     auto_approve_requests = False
@@ -702,6 +705,31 @@ def _finish_codex_turn(agent, turn, messages: List[Dict[str, Any]], *, original_
     return usage_result
 
 
+def _gateway_codex_approval(command: str, description: str, allow_permanent: bool = False) -> str:
+    """Approval callback for codex exec/file requests when no CLI prompt is installed.
+
+    Inside a gateway turn (``TurnRunner`` registered the session's approval notifier) the request goes through
+    the same human gate as a flagged tool call: the chat gets an approval prompt and the codex request waits for
+    /approve or /deny (silence = deny). Anywhere else (cron, ``-q``, no notifier) it is ``deny``: fail closed,
+    as before. Resolved per call on the agent thread, so it always reads the current turn's session."""
+    import hashlib
+
+    from tools import approval as _approval
+    from tools.approval_context import _is_gateway_approval_context, get_current_session_key
+
+    session_key = get_current_session_key()
+    if not _is_gateway_approval_context() or _approval._gateway_notify_cb(session_key) is None:
+        return "deny"
+    digest = hashlib.sha256(f"{command}\n{description}".encode("utf-8")).hexdigest()[:12]
+    subject = f"Codex App Server request ({description})"
+    result = _approval._run_approval_gate(
+        pattern_key=f"codex_app_server:{digest}", description=description, display_target=command or "(codex request)",
+        subject=subject, noun="Codex requests", advice="Codex will be told the request was declined.",
+        autoapprove_log_prefix="codex app-server request", fail_closed_when_no_human=True,
+        no_human_block_message=f"BLOCKED: {subject}: no user can approve it.")
+    return "once" if result.get("approved") else "deny"
+
+
 def _persistent_wait_ticker(agent, *, interval: Optional[float] = None, clock=time.monotonic):
     """``wait_tick`` for a persistent App Server turn: refresh agent liveness at most every ``interval`` s,
     so the gateway inactivity watchdog (agent.gateway_timeout) does not end a turn that is still inside
@@ -777,10 +805,15 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
     usage_result = _finish_codex_turn(
         agent, turn, messages, original_user_message=original_user_message, should_review_memory=should_review_memory,
     )
+    final_response = turn.final_text
+    if turn_kwargs.get("effort") == _persistent.PERSISTENT and turn.error is not None:
+        # A persistent turn that never reached turn/completed (deadline, dead client) is not an answer, even
+        # if some assistant text streamed first: report the failure, not the partial text (t_470c9456).
+        final_response = f"Persistent turn did not complete: {turn.error}"
     return _turn_result(
         interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=turn.error,
         # We flushed the projected rows ourselves (agent_persisted); the gateway must skip its own DB write.
-        final_response=turn.final_text, agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id,
+        final_response=final_response, agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id,
         **usage_result,
     )
 

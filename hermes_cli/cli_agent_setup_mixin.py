@@ -365,7 +365,7 @@ class CLIAgentSetupMixin:
         resolved_routing = (
             resolved_provider,
             session_api_mode(resolved_provider, runtime.get("api_mode", self.api_mode),
-                             getattr(self, "reasoning_config", None)),
+                             getattr(self, "reasoning_config", None), base_url),
             runtime.get("command"), list(runtime.get("args") or []))
         # A callable api_key is a bearer-token provider (Azure Entra ID): the OpenAI SDK
         # invokes it per request, so skip string validation / placeholder substitution.

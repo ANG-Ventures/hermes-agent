@@ -8,7 +8,8 @@ Codex App Server ONLY. Every other route is refused at selection and at executio
   keep their route. The official contract is ``turn/start.effort = "persistent"`` (codex-rs rust-v0.177.4
   ``app-server-protocol/src/protocol/v2/turn.rs``; the client maps it to the wire and adds the catalog's
   ``persistent_turn_budget``). Before any ``turn/start`` the session proves, on the live client: codex >= 0.177.1
-  (``initialize.userAgent``), ``account/read`` reports a ChatGPT sign-in (an API key would bill the paid API,
+  (``initialize.userAgent``), ``config/read`` shows codex's built-in ``openai`` provider on its default ChatGPT
+  endpoints (no ``openai_base_url`` / ``chatgpt_base_url`` / provider override in any layer), ``account/read`` reports a ChatGPT sign-in (an API key would bill the paid API,
   refused), the thread's provider is codex's built-in ``openai`` (ChatGPT auth routes it to
   chatgpt.com/backend-api/codex), and ``model/list`` offers ``persistent`` for the model. Any miss refuses before
   ``turn/start``; nothing falls back. One deadline (``PERSISTENT_REQUEST_TIMEOUT_S``) bounds the whole turn,
@@ -118,17 +119,30 @@ def _serves_routed_profile() -> bool:
         return True
 
 
-def session_api_mode(provider: Any, api_mode: Any, reasoning_config: Any) -> Any:
-    """The api_mode a session's turn runs on: a persistent ``openai-codex`` session runs on the official Codex App
-    Server; everything else keeps ``api_mode``. Session scoped: no config is read or written."""
+def is_official_endpoint(base_url: Any) -> bool:
+    """True only for the official ChatGPT Codex endpoint (https://chatgpt.com/backend-api/codex). A relay or proxy
+    labelled ``openai-codex`` is not: the App Server would ignore it and send the prompt to ChatGPT instead."""
+    try:
+        from agent.codex_headers import is_official_codex_base_url
+
+        return bool(base_url) and is_official_codex_base_url(str(base_url).strip())
+    except Exception:  # noqa: BLE001 - unreadable = unverified = refused
+        return False
+
+
+def session_api_mode(provider: Any, api_mode: Any, reasoning_config: Any, base_url: Any = None) -> Any:
+    """The api_mode a session's turn runs on: a persistent ``openai-codex`` session on the official ChatGPT Codex
+    endpoint runs on the official Codex App Server; everything else keeps ``api_mode`` (and is refused by
+    :func:`route_verdict`). Session scoped: no config is read or written."""
     if is_persistent_config(reasoning_config) and str(provider or "").strip().lower() == _CODEX_PROVIDER \
-            and api_mode == "codex_responses":
+            and api_mode == "codex_responses" and is_official_endpoint(base_url):
         return "codex_app_server"
     return api_mode
 
 
-def route_verdict(*, provider: Any, model: Any, api_mode: Any) -> Verdict:
-    """Can this exact route carry persistent reasoning? Only the official Codex App Server on openai-codex."""
+def route_verdict(*, provider: Any, model: Any, api_mode: Any, base_url: Any = None) -> Verdict:
+    """Can this exact route carry persistent reasoning? Only the official Codex App Server on openai-codex, with
+    the session's resolved endpoint the official ChatGPT Codex one (an unknown endpoint is refused)."""
     wire = _wire_model(model)
     if wire not in PERSISTENT_MODELS:
         return Verdict(False, f"persistent reasoning is GPT-6.3 Astra only; this session's model is "
@@ -140,6 +154,10 @@ def route_verdict(*, provider: Any, model: Any, api_mode: Any) -> Verdict:
         if name != _CODEX_PROVIDER:
             return Verdict(False, f"the Codex App Server trial is for provider `{_CODEX_PROVIDER}` (ChatGPT sign-in); "
                                   f"this session's provider is `{provider}`; {_APP_SERVER_GUIDANCE}")
+        if not is_official_endpoint(base_url):
+            return Verdict(False, f"this session's endpoint `{base_url or 'unknown'}` is not the official ChatGPT "
+                                  f"Codex endpoint (https://chatgpt.com/backend-api/codex); a relay or proxy labelled "
+                                  f"`{_CODEX_PROVIDER}` is refused, never rerouted to ChatGPT")
         if _serves_routed_profile():
             return Verdict(False, "this session runs for a served profile other than the gateway's launch profile, "
                                   "and the Codex App Server signs in with the launch profile's Codex account "
@@ -147,27 +165,32 @@ def route_verdict(*, provider: Any, model: Any, api_mode: Any) -> Verdict:
         return Verdict(True, "official Codex App Server, turn/start effort=persistent on the ChatGPT subscription "
                              "(this session only); ChatGPT sign-in and catalog support are checked before every turn")
     if api_mode == "codex_responses":
+        if name == _CODEX_PROVIDER and not is_official_endpoint(base_url):
+            return Verdict(False, f"this session's endpoint `{base_url or 'unknown'}` is not the official ChatGPT "
+                                  f"Codex endpoint (https://chatgpt.com/backend-api/codex); a relay or proxy "
+                                  f"labelled `{_CODEX_PROVIDER}` is refused; {_APP_SERVER_GUIDANCE}")
         return Verdict(False, f"provider `{provider}` sends the Responses API directly (API key, credit relay or "
                               f"Hermes's own ChatGPT client), which is not part of this trial; {_APP_SERVER_GUIDANCE}")
     return Verdict(False, f"provider `{provider}` sends {api_mode}, not the Responses API: chat/completions has "
                           f"no reasoning field for it (cpa copies reasoning_effort verbatim); {_APP_SERVER_GUIDANCE}")
 
 
-def selection_verdict(provider: Any, model: Any, *, api_mode: Any = None) -> Verdict:
+def selection_verdict(provider: Any, model: Any, *, api_mode: Any = None, base_url: Any = None) -> Verdict:
     """``route_verdict`` for ``/reasoning persistent``: the route the session's NEXT turn would take with the mode
-    on (``session_api_mode``). ``api_mode`` is the resolved route's; unknown comes from the provider profile."""
+    on (``session_api_mode``). ``api_mode`` and ``base_url`` are the resolved route's; an unknown api_mode comes
+    from the provider profile, an unknown base_url is refused."""
     name = str(provider or "").strip().lower()
     if api_mode is None:
         profile = _profile(name)
         api_mode = getattr(profile, "api_mode", None) if profile is not None else None
-    return route_verdict(provider=name, model=model,
-                         api_mode=session_api_mode(name, api_mode, persistent_config()))
+    return route_verdict(provider=name, model=model, base_url=base_url,
+                         api_mode=session_api_mode(name, api_mode, persistent_config(), base_url))
 
 
 def agent_verdict(agent: Any) -> Verdict:
     """``route_verdict`` for the live agent's current route (primary or an activated fallback)."""
     return route_verdict(provider=getattr(agent, "provider", None), model=getattr(agent, "model", None),
-                         api_mode=getattr(agent, "api_mode", None))
+                         api_mode=getattr(agent, "api_mode", None), base_url=getattr(agent, "base_url", None))
 
 
 def raise_unless(verdict: Verdict) -> None:
@@ -191,8 +214,41 @@ def _codex_version(user_agent: Any) -> Optional[tuple[int, int, int]]:
     return tuple(int(g) for g in match.groups()) if match else None  # type: ignore[return-value]
 
 
+#: The ChatGPT base URL codex reports when nothing overrides it (codex 0.177.1 ``config/read``, t_470c9456).
+_CODEX_DEFAULT_CHATGPT_BASE_URLS = frozenset({"https://chatgpt.com/backend-api", "https://chatgpt.com/backend-api/"})
+
+
+def _codex_endpoint_refusal(config_result: Any) -> Optional[str]:
+    """Refusal unless codex's EFFECTIVE config (``config/read``: every layer, ``-c`` session flags included)
+    keeps the built-in ``openai`` provider on its default ChatGPT endpoints. codex-rs rust-v0.177.4 takes the
+    built-in provider's inference URL only from ``openai_base_url`` (``core/src/config/mod.rs``; no environment
+    variable feeds it) and the ChatGPT backend from ``chatgpt_base_url``. Unknown = refused."""
+    config = config_result.get("config") if isinstance(config_result, dict) else None
+    if not isinstance(config, dict):
+        return "the Codex App Server did not report its effective config (config/read), so its endpoint is unverified"
+    origins = config_result.get("origins") if isinstance(config_result.get("origins"), dict) else {}
+
+    def where(key: str) -> str:
+        name = (origins.get(key) or {}).get("name") if isinstance(origins.get(key), dict) else None
+        return f" (set by {name.get('file') or name.get('type')})" if isinstance(name, dict) else ""
+
+    openai_base_url = config.get("openai_base_url")
+    if openai_base_url:
+        return f"codex config sets `openai_base_url = {openai_base_url}`{where('openai_base_url')}, not ChatGPT"
+    chatgpt_base_url = config.get("chatgpt_base_url")
+    if chatgpt_base_url is not None and str(chatgpt_base_url).strip() not in _CODEX_DEFAULT_CHATGPT_BASE_URLS:
+        return f"codex config sets `chatgpt_base_url = {chatgpt_base_url}`{where('chatgpt_base_url')}"
+    provider = config.get("model_provider")
+    if provider not in (None, CODEX_CHATGPT_PROVIDER_ID):
+        return f"codex config selects `model_provider = {provider}`{where('model_provider')}"
+    providers = config.get("model_providers")
+    if isinstance(providers, dict) and providers.get(CODEX_CHATGPT_PROVIDER_ID):
+        return f"codex config overrides `[model_providers.{CODEX_CHATGPT_PROVIDER_ID}]`"
+    return None
+
+
 def app_server_preflight(request: Any, *, init_result: Any, thread_model_provider: Any, model: Any,
-                         max_pages: int = 10) -> tuple[Optional[str], dict]:
+                         max_pages: int = 10, cwd: Any = None) -> tuple[Optional[str], dict]:
     """Prove a Codex App Server can run a persistent turn on the ChatGPT subscription, BEFORE ``turn/start``.
 
     ``request(method, params)`` is the live JSON-RPC client. Returns ``(refusal, facts)``: ``refusal`` is a
@@ -204,6 +260,10 @@ def app_server_preflight(request: Any, *, init_result: Any, thread_model_provide
         have = ".".join(map(str, version)) if version else "unknown"
         need = ".".join(map(str, MIN_CODEX_PERSISTENT_VERSION))
         return f"the Codex App Server is {have}; persistent needs codex >= {need} (update the codex CLI)", facts
+    endpoint = _codex_endpoint_refusal(request("config/read", {"includeLayers": False,
+                                                               **({"cwd": str(cwd)} if cwd else {})}))
+    if endpoint is not None:
+        return f"{endpoint}; the trial runs only on the official ChatGPT endpoint", facts
     account_result = request("account/read", {})
     account = account_result.get("account") if isinstance(account_result, dict) else None
     kind = account.get("type") if isinstance(account, dict) else None
@@ -251,5 +311,5 @@ __all__ = [
     "PersistentReasoningUnsupported", "Verdict", "persistent_config", "is_persistent_config", "strip_for_child",
     "session_api_mode", "route_verdict", "selection_verdict", "agent_verdict", "raise_unless", "require_supported",
     "display_label", "parse_selection", "MIN_CODEX_PERSISTENT_VERSION", "CODEX_CHATGPT_PROVIDER_ID",
-    "PERSISTENT_WAIT_TICK_S", "app_server_preflight",
+    "PERSISTENT_WAIT_TICK_S", "app_server_preflight", "is_official_endpoint",
 ]

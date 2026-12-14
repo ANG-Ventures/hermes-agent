@@ -456,7 +456,8 @@ class GatewayTurnMixin:
         }
         runtime["args"] = list(runtime["args"] or [])
         runtime["capabilities"] = dict(runtime["capabilities"] or {})
-        runtime["api_mode"] = session_api_mode(runtime["provider"], runtime["api_mode"], reasoning_config)
+        runtime["api_mode"] = session_api_mode(runtime["provider"], runtime["api_mode"], reasoning_config,
+                                              runtime["base_url"])
         base_request_overrides = dict(runtime_kwargs.get("request_overrides") or {})
         route = {
             "model": model,

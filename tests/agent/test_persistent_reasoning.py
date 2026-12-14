@@ -29,27 +29,27 @@ def slots(monkeypatch):
 # --- route verdict ---------------------------------------------------------------------------------------
 
 def test_app_server_route_is_supported():
-    v = pr.route_verdict(provider="openai-codex", model="gpt-6.3-astra", api_mode="codex_app_server")
+    v = pr.route_verdict(provider="openai-codex", model="gpt-6.3-astra", api_mode="codex_app_server", base_url=_CHATGPT)
     assert v.supported, v.reason
 
 
 def test_slot_astra_resolves_to_63_and_is_supported(slots):
-    assert pr.route_verdict(provider="openai-codex", model="astra", api_mode="codex_app_server").supported
+    assert pr.route_verdict(provider="openai-codex", model="astra", api_mode="codex_app_server", base_url=_CHATGPT).supported
     slots["astra"] = "gpt-6.2-astra"  # a registry move off 6.3 must stop persistent on the next check
-    v = pr.route_verdict(provider="openai-codex", model="astra", api_mode="codex_app_server")
+    v = pr.route_verdict(provider="openai-codex", model="astra", api_mode="codex_app_server", base_url=_CHATGPT)
     assert not v.supported and "gpt-6.2-astra" in v.reason
 
 
 @pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol", "claude-fable-5-2", ""])
 def test_unsupported_model_is_refused(model):
-    v = pr.route_verdict(provider="openai-codex", model=model, api_mode="codex_app_server")
+    v = pr.route_verdict(provider="openai-codex", model=model, api_mode="codex_app_server", base_url=_CHATGPT)
     assert not v.supported and "6.3 Astra" in v.reason
 
 
 @pytest.mark.parametrize("provider", ["openai", "openai-elr", "openai-codex"])
 def test_direct_responses_is_refused_with_route_guidance(provider):
     """api.openai.com, the credit relay and Hermes's own ChatGPT client: not part of the trial."""
-    v = pr.route_verdict(provider=provider, model="gpt-6.3-astra", api_mode="codex_responses")
+    v = pr.route_verdict(provider=provider, model="gpt-6.3-astra", api_mode="codex_responses", base_url=_CHATGPT)
     assert not v.supported and "not part of this trial" in v.reason
     assert "--provider openai-codex" in v.reason and "Codex App Server" in v.reason
 
@@ -61,7 +61,7 @@ def test_cpa_chat_completions_is_refused_with_route_guidance():
 
 def test_session_api_mode_moves_only_a_persistent_openai_codex_session():
     on = pr.persistent_config()
-    assert pr.session_api_mode("openai-codex", "codex_responses", on) == "codex_app_server"
+    assert pr.session_api_mode("openai-codex", "codex_responses", on, _CHATGPT) == "codex_app_server"
     assert pr.session_api_mode("openai-codex", "codex_responses", {"enabled": True, "effort": "medium"}) \
         == "codex_responses"
     assert pr.session_api_mode("openai-codex", "codex_responses", None) == "codex_responses"
@@ -70,7 +70,7 @@ def test_session_api_mode_moves_only_a_persistent_openai_codex_session():
 
 
 def test_selection_verdict_accepts_openai_codex_and_refuses_the_rest():
-    assert pr.selection_verdict("openai-codex", "gpt-6.3-astra", api_mode="codex_responses").supported
+    assert pr.selection_verdict("openai-codex", "gpt-6.3-astra", api_mode="codex_responses", base_url=_CHATGPT).supported
     assert not pr.selection_verdict("openai", "gpt-6.3-astra", api_mode="codex_responses").supported
     assert not pr.selection_verdict("openai-elr", "gpt-6.3-astra", api_mode="codex_responses").supported
     assert not pr.selection_verdict("cpa", "astra", api_mode="chat_completions").supported

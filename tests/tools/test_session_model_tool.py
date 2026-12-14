@@ -288,7 +288,7 @@ async def test_boundary_runs_the_real_reasoning_handler(tmp_path, monkeypatch):
     runner._announce_switch = AsyncMock()
     applied = []
     runner._apply_reasoning_selection = (
-        lambda session_key, platform_key, value, persist_global=False:
+        lambda session_key, platform_key, value, persist_global=False, **_k:
         applied.append((session_key, value, persist_global)) or f"set {value}")
     runner._load_show_reasoning = lambda: False
     runner._resolve_session_reasoning_config = lambda **_k: None

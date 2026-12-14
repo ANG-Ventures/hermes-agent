@@ -844,7 +844,8 @@ class ResponsesApiTransport(ProviderTransport):
 
         if _persistent.is_persistent_config(params.get("reasoning_config")):
             _persistent.raise_unless(_persistent.route_verdict(
-                provider=params.get("provider"), model=wire_model, api_mode=self.api_mode))
+                provider=params.get("provider"), model=wire_model, api_mode=self.api_mode,
+                base_url=params.get("base_url")))
 
         if is_codex_backend:
             # SDK kwarg -> HTTP headers. ``session_id`` = raw physical id (transcript

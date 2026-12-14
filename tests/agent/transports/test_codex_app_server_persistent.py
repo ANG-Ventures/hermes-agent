@@ -27,6 +27,9 @@ from agent.transports.codex_app_server_session import CodexAppServerSession
 
 ASTRA = "gpt-6.3-astra"
 UA_OK = "codex_cli_rs/0.177.4 (Ubuntu 24.4.0; x86_64) hermes"
+CODEX_URL = "https://chatgpt.com/backend-api/codex"
+#: ``config/read`` of a codex with no endpoint override (real codex 0.177.1 capture, t_470c9456 cfgread_probe).
+CLEAN_CONFIG = {"config": {"chatgpt_base_url": "https://chatgpt.com/backend-api/", "model_providers": {}}, "origins": {}}
 
 
 def catalog(*, model: str = ASTRA, efforts=("low", "medium", "high", "persistent"), default="medium"):
@@ -39,7 +42,8 @@ class ProtoClient:
     """Fake CodexAppServerClient answering the v2 protocol from fixtures; records every request."""
 
     def __init__(self, *, user_agent: str = UA_OK, account: Any = None, provider: str = "openai",
-                 thread_effort: Optional[str] = "medium", models: Any = None, **_: Any) -> None:
+                 thread_effort: Optional[str] = "medium", models: Any = None, config: Any = None, **_: Any) -> None:
+        self.config = CLEAN_CONFIG if config is None else config
         self.user_agent = user_agent
         self.account = {"type": "chatgpt", "email": None, "planType": "pro", "workspaceName": None} \
             if account is None else account
@@ -64,6 +68,8 @@ class ProtoClient:
         if method == "thread/start":
             return {"thread": {"id": "th-1"}, "model": "gpt-6.2-sol", "modelProvider": self.provider,
                     "reasoningEffort": self.thread_effort}
+        if method == "config/read":
+            return self.config
         if method == "account/read":
             return {"account": self.account if self.account != "none" else None, "requiresOpenaiAuth": True}
         if method == "model/list":
@@ -133,7 +139,7 @@ def test_persistent_turn_sends_official_effort_after_chatgpt_preflight():
     turn = session_for(client).run_turn("think hard", effort="persistent", model=ASTRA)
     assert turn.error is None and not turn.refused
     assert turn.final_text == "persistent answer"
-    assert client.methods() == ["thread/start", "account/read", "model/list", "turn/start"]
+    assert client.methods() == ["thread/start", "config/read", "account/read", "model/list", "turn/start"]
     start = client.turn_starts()[0]
     assert start["effort"] == "persistent" and start["model"] == ASTRA
     assert "reasoning" not in start and "experimental" not in json.dumps(start)  # no hand-made API flag
@@ -372,7 +378,7 @@ def test_wait_ticker_refreshes_liveness_at_most_once_a_minute():
 # ---- runtime wiring (agent.codex_runtime.run_codex_app_server_turn) ------------------------------
 
 def _agent(**kw: Any) -> SimpleNamespace:
-    base = dict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server", base_url="",
+    base = dict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server", base_url=CODEX_URL,
                 reasoning_config=pr.persistent_config(), compression_checkpoint_required=False,
                 _touch_activity=lambda *a, **k: None)
     base.update(kw)
@@ -434,11 +440,11 @@ def test_runtime_normal_turn_carries_only_the_restore_effort(monkeypatch):
 # ---- route verdicts ------------------------------------------------------------------------------
 
 def test_route_verdicts_for_the_subscription_paths():
-    ok = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server")
+    ok = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server", base_url=CODEX_URL)
     assert ok.supported and "Codex App Server" in ok.reason
-    assert not pr.route_verdict(provider="openai-codex", model="gpt-6.2-astra", api_mode="codex_app_server").supported
-    assert not pr.route_verdict(provider="openai", model=ASTRA, api_mode="codex_app_server").supported
-    direct = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_responses")
+    assert not pr.route_verdict(provider="openai-codex", model="gpt-6.2-astra", api_mode="codex_app_server", base_url=CODEX_URL).supported
+    assert not pr.route_verdict(provider="openai", model=ASTRA, api_mode="codex_app_server", base_url=CODEX_URL).supported
+    direct = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_responses", base_url=CODEX_URL)
     assert not direct.supported and "--provider openai-codex" in direct.reason
     cpa = pr.route_verdict(provider="cpa", model=ASTRA, api_mode="chat_completions")
     assert not cpa.supported and "--provider openai-codex" in cpa.reason and "/codex-runtime" not in cpa.reason
@@ -446,7 +452,7 @@ def test_route_verdicts_for_the_subscription_paths():
 
 def test_selection_needs_no_runtime_config():
     """Session only: an openai-codex session is accepted without ``model.openai_runtime``."""
-    assert pr.selection_verdict("openai-codex", ASTRA, api_mode="codex_responses").supported
+    assert pr.selection_verdict("openai-codex", ASTRA, api_mode="codex_responses", base_url=CODEX_URL).supported
     assert not pr.selection_verdict("cpa", "astra", api_mode="chat_completions").supported
 
 
@@ -477,7 +483,14 @@ FAKE_SERVER = textwrap.dedent(r'''
         elif method == "thread/start":
             send({"id": rid, "result": {"thread": {"id": "th-1"}, "model": "gpt-6.2-sol",
                                         "modelProvider": "openai", "reasoningEffort": "medium"}})
+        elif method == "config/read":
+            send({"id": rid, "result": json.loads(os.environ.get("FAKE_CONFIG") or json.dumps(
+                {"config": {"chatgpt_base_url": "https://chatgpt.com/backend-api/", "model_providers": {}}, "origins": {}}))})
         elif method == "account/read":
+            if os.environ.get("FAKE_PREFLIGHT_SLEEP"):
+                time.sleep(float(os.environ["FAKE_PREFLIGHT_SLEEP"]))
+            elif os.path.exists(os.environ.get("FAKE_PREFLIGHT_SLEEP_FILE") or "/nonexistent"):
+                time.sleep(1.5)
             send({"id": rid, "result": {"account": account, "requiresOpenaiAuth": True}})
         elif method == "model/list":
             send({"id": rid, "result": {"data": [{"id": "gpt-6.3-astra", "model": "gpt-6.3-astra",
@@ -557,7 +570,8 @@ def test_subprocess_persistent_round_trip_then_back_to_medium(fake_codex, monkey
     assert second.error is None and second.final_text == "effort=medium"
     wire = _wire(fake_codex.log)
     methods = [m.get("method") for m in wire if m.get("method")]
-    assert methods[:6] == ["initialize", "initialized", "thread/start", "account/read", "model/list", "turn/start"]
+    assert methods[:7] == ["initialize", "initialized", "thread/start", "config/read", "account/read", "model/list",
+                           "turn/start"]
     tool_errors = [m for m in wire if m.get("id") in (901, 902) and "error" in m]
     assert len(tool_errors) == 2  # the unsupported tool call was answered with an error, never run
 
@@ -727,12 +741,12 @@ def test_a_served_non_launch_profile_is_refused(tmp_path):
     would run on another profile's ChatGPT account; refused at selection and execution."""
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-    assert pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server").supported
+    assert pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server", base_url=CODEX_URL).supported
     token = set_hermes_home_override(tmp_path / "other-profile")
     try:
-        verdict = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server")
+        verdict = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server", base_url=CODEX_URL)
         assert not verdict.supported and "launch profile" in verdict.reason
-        assert not pr.selection_verdict("openai-codex", ASTRA, api_mode="codex_responses").supported
+        assert not pr.selection_verdict("openai-codex", ASTRA, api_mode="codex_responses", base_url=CODEX_URL).supported
         with pytest.raises(pr.PersistentReasoningUnsupported):
             pr.require_supported(_agent())
     finally:
@@ -863,3 +877,189 @@ async def test_gateway_slash_selection_drives_a_session_only_app_server_trial(fa
     assert turn_route(src_b, key_b)[0]["runtime"]["api_mode"] == "codex_responses"
     assert key_b not in runner._session_reasoning_overrides
     assert cfg.read_bytes() == before
+
+
+# ---- operator send-back 531b4163: endpoints, preflight /stop, terminal completion, gateway approvals ----------
+
+#: Real ``config/read`` answers of codex-cli 0.177.1 (``cfgread_probe.py`` on ci-box, t_470c9456): a user
+#: config.toml relay, and a ``-c`` session flag.
+RELAY_CONFIG = {"config": {"chatgpt_base_url": "https://relay.example/backend-api/", "model_providers": {},
+                           "openai_base_url": "https://relay.example/v1"},
+                "origins": {"openai_base_url": {"name": {"file": "/h/config.toml", "profile": None, "type": "user"},
+                                                "version": "sha256:f3cb"}}}
+FLAG_CONFIG = {"config": {"chatgpt_base_url": "https://chatgpt.com/backend-api/", "model_providers": {},
+                          "openai_base_url": "https://cli.example/v1"},
+               "origins": {"openai_base_url": {"name": {"type": "sessionFlags"}, "version": "sha256:8144"}}}
+
+
+@pytest.mark.parametrize("config, needle", [
+    (RELAY_CONFIG, "openai_base_url = https://relay.example/v1"),
+    (FLAG_CONFIG, "sessionFlags"),
+    ({"config": {"chatgpt_base_url": "https://relay.example/backend-api/"}, "origins": {}}, "chatgpt_base_url"),
+    ({"config": {"model_provider": "my-relay"}, "origins": {}}, "model_provider = my-relay"),
+    ({"config": {"model_providers": {"openai": {"model_catalog_url": "https://chatgpt.com/x"}}}, "origins": {}},
+     "model_providers.openai"),
+    ({}, "did not report its effective config"),
+])
+def test_codex_endpoint_override_is_refused_before_any_account_call(config, needle):
+    """Codex's own effective config (every layer, env-free in codex 0.177) must keep ChatGPT endpoints."""
+    client = ProtoClient(config=config)
+    auto_finish(client)
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused and needle in turn.error, turn.error
+    assert "turn/start" not in client.methods() and "account/read" not in client.methods()
+    assert ("config/read", {"includeLayers": False, "cwd": "/tmp"}) in client.requests
+
+
+def test_subprocess_codex_relay_config_is_refused_with_no_turn_start(fake_codex, monkeypatch):
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.setenv("FAKE_CONFIG", json.dumps(RELAY_CONFIG))
+    session = CodexAppServerSession(cwd="/tmp", codex_bin=fake_codex.bin, client_factory=CodexAppServerClient)
+    try:
+        turn = session.run_turn("go", effort="persistent", model=ASTRA, turn_timeout=20)
+    finally:
+        session.close()
+    assert turn.refused and "relay.example" in turn.error
+    assert "turn/start" not in [m.get("method") for m in _wire(fake_codex.log)]
+
+
+@pytest.mark.parametrize("base_url", ["https://relay.example/v1", "http://127.0.0.1:18829/v1", "", None,
+                                      "https://chatgpt.com.evil.example/backend-api/codex"])
+def test_hermes_relay_endpoint_labelled_openai_codex_is_refused(base_url):
+    """Prism 711cc882fbf5: selection, session routing and execution all check the resolved endpoint."""
+    on = pr.persistent_config()
+    assert pr.session_api_mode("openai-codex", "codex_responses", on, base_url) == "codex_responses"
+    sel = pr.selection_verdict("openai-codex", ASTRA, api_mode="codex_responses", base_url=base_url)
+    assert not sel.supported and "official ChatGPT Codex endpoint" in sel.reason
+    with pytest.raises(pr.PersistentReasoningUnsupported, match="official ChatGPT Codex endpoint"):
+        pr.require_supported(_agent(base_url=base_url))
+    assert pr.session_api_mode("openai-codex", "codex_responses", on, CODEX_URL) == "codex_app_server"
+
+
+def test_runtime_refuses_a_relay_endpoint_before_spawning(monkeypatch):
+    import agent.codex_runtime as rt
+
+    spawned: list = []
+    monkeypatch.setattr(rt, "_ensure_codex_session", lambda *a: spawned.append(a))
+    monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
+    agent = _agent(base_url="https://relay.example/v1")
+    out = rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[],
+                                       effective_task_id="t")
+    assert spawned == [] and not out["completed"] and "relay.example" in out["final_response"]
+
+
+def test_stop_during_preflight_sends_no_turn_start():
+    """/stop lands while account/read blocks: the recheck right before turn/start sends nothing."""
+    client = ProtoClient()
+    auto_finish(client)
+    session = session_for(client)
+    real = client.request
+
+    def slow(method, params=None, timeout=30.0):
+        out = real(method, params, timeout)
+        if method == "account/read":
+            session.request_interrupt()  # the /stop arrives mid-preflight
+        return out
+
+    client.request = slow
+    turn = session.run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.interrupted and not turn.refused
+    assert "turn/start" not in client.methods() and "model/list" in client.methods()
+
+
+def test_subprocess_stop_during_preflight_sends_no_turn_start(fake_codex, monkeypatch):
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.setenv("FAKE_PREFLIGHT_SLEEP", "1.5")
+    session = CodexAppServerSession(cwd="/tmp", codex_bin=fake_codex.bin, client_factory=CodexAppServerClient)
+
+    def stop_in_preflight() -> None:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if fake_codex.log.exists() and '"account/read"' in fake_codex.log.read_text():
+                session.request_interrupt()
+                return
+            time.sleep(0.02)
+
+    stopper = threading.Thread(target=stop_in_preflight, daemon=True)
+    stopper.start()
+    try:
+        turn = session.run_turn("go", effort="persistent", model=ASTRA, turn_timeout=20)
+    finally:
+        stopper.join(timeout=5)
+        session.close()
+    assert turn.interrupted
+    assert "turn/start" not in [m.get("method") for m in _wire(fake_codex.log)]
+
+
+def _partial_then_silence(client: ProtoClient) -> None:
+    """An assistant message item completes, then no turn/completed ever arrives."""
+    client.on_turn_start = lambda turn_id, _p: client.notes.append(
+        {"method": "item/completed", "params": {"threadId": "th-1", "turnId": turn_id,
+                                                "item": {"type": "agentMessage", "id": "m", "text": "half an answer"}}})
+
+
+def test_persistent_partial_text_at_deadline_is_interrupted_and_retired():
+    client = ProtoClient()
+    _partial_then_silence(client)
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA, turn_timeout=0.5,
+                                        notification_poll_timeout=0.01, wait_tick=lambda _r: None)
+    assert turn.interrupted and turn.should_retire and "timed out" in (turn.error or "")
+    assert "turn/interrupt" in client.methods()
+
+
+def test_normal_turn_keeps_todays_final_text_at_deadline():
+    """Control: the existing non-persistent behaviour (accept a completed assistant message) is unchanged."""
+    client = ProtoClient()
+    _partial_then_silence(client)
+    turn = session_for(client).run_turn("x", turn_timeout=0.5, notification_poll_timeout=0.01)
+    assert turn.error is None and turn.final_text == "half an answer" and not turn.should_retire
+
+
+def test_runtime_reports_an_incomplete_persistent_turn_as_a_failure(monkeypatch):
+    import agent.codex_runtime as rt
+    from agent.transports.codex_app_server_session import TurnResult
+
+    class Sess:
+        def run_turn(self, **kw):
+            return TurnResult(final_text="half an answer", interrupted=True, should_retire=True,
+                              error="turn timed out after 87300.0s", thread_id="th-1", turn_id="tu-1")
+
+    agent = _agent(_codex_session=Sess())
+    for name in ("_ensure_codex_session", "_start_codex_thread", "_close_codex_session"):
+        monkeypatch.setattr(rt, name, lambda *a: None)
+    monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
+    monkeypatch.setattr(rt, "_persist_projected_messages", lambda *a: False)
+    monkeypatch.setattr(rt, "_finish_codex_turn", lambda *a, **k: {})
+    out = rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[],
+                                       effective_task_id="t")
+    assert not out["completed"] and out["partial"]
+    assert out["final_response"].startswith("Persistent turn did not complete") and "half an answer" not in out["final_response"]
+
+
+def test_gateway_codex_approval_uses_the_gateway_prompt_and_fails_closed_elsewhere(monkeypatch):
+    """Prism d9b312b0511c: with the session's gateway notifier registered (what TurnRunner does), a codex
+    request waits for the user's answer; without one it is declined, as before."""
+    import agent.codex_runtime as rt
+    from tools import approval
+    from tools.approval_context import reset_current_session_key, set_current_session_key
+
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")  # a gateway session (TurnRunner binds the platform)
+    monkeypatch.setattr(approval, "is_approval_bypass_active", lambda: False)
+    assert rt._gateway_codex_approval("echo hi", "Codex requests exec in /tmp") == "deny"  # no notifier
+    seen: list[dict] = []
+    answers = ["once", "deny"]
+
+    def notify(data: dict) -> None:  # the user answers in chat a moment later
+        seen.append(data)
+        answer = answers.pop(0)
+        threading.Timer(0.2, lambda: approval.resolve_gateway_approval("sk-approve", answer)).start()
+
+    token = set_current_session_key("sk-approve")
+    approval.register_gateway_notify("sk-approve", notify)
+    try:
+        assert rt._gateway_codex_approval("echo hi", "Codex requests exec in /tmp") == "once"
+        assert rt._gateway_codex_approval("rm -r x", "Codex requests exec in /tmp") == "deny"
+    finally:
+        approval.unregister_gateway_notify("sk-approve")
+        reset_current_session_key(token)
+    assert [d["command"] for d in seen] == ["echo hi", "rm -r x"]

@@ -490,7 +490,8 @@ class CodexAppServerSession:
         effort, else the catalog default, else ``medium``) and the original model (``restore_model`` when the
         thread was resumed already persistent). ``wait_tick(remaining_s)``
         is called on every poll of the turn loop; ``turn_timeout`` is ONE deadline for the whole turn,
-        tool calls included.
+        tool calls included, and only ``turn/completed`` ends a persistent turn (text at the deadline is
+        partial: interrupted and retired). An interrupt that lands during the preflight sends no ``turn/start``.
         """
         result = TurnResult()
         if self._start_for(result):
@@ -500,7 +501,10 @@ class CodexAppServerSession:
                 result.interrupted = True
             else:
                 overrides = self._turn_overrides(result, effort, model, restore_effort, restore_model)
-                if overrides is not None:
+                if overrides is not None and self._interrupt_event.is_set():
+                    # /stop landed during the (blocking) preflight RPCs: no turn/start at all.
+                    result.interrupted = True
+                elif overrides is not None:
                     input_items, result.submitted_user_text = _build_turn_input(user_input)
                     ts = self._request_for(
                         result, "turn/start",
@@ -513,7 +517,8 @@ class CodexAppServerSession:
                         if "model" in overrides:
                             self._thread_model = overrides["model"]
                         self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout,
-                                               post_tool_quiet_timeout, **({"wait_tick": wait_tick} if wait_tick else {}))
+                                               post_tool_quiet_timeout, **({"wait_tick": wait_tick} if wait_tick else {}),
+                                               **({"require_terminal": True} if effort == "persistent" else {}))
         self._interrupt_event.clear()
         return result
 
@@ -529,7 +534,7 @@ class CodexAppServerSession:
             try:
                 refusal, facts = pr.app_server_preflight(
                     call, init_result=self._init_result, thread_model_provider=self._thread_model_provider,
-                    model=model)
+                    model=model, cwd=self._cwd)
             except (CodexAppServerError, TimeoutError) as exc:
                 refusal, facts = f"the Codex App Server preflight failed ({exc})", {}
             if refusal is not None:
@@ -556,8 +561,11 @@ class CodexAppServerSession:
     def _run_started_turn(
         self, result: TurnResult, ts: dict, turn_timeout: float, notification_poll_timeout: float,
         post_tool_quiet_timeout: float, wait_tick: Optional[Callable[[float], None]] = None,
+        require_terminal: bool = False,
     ) -> None:
-        """Drive an accepted ``turn/start`` to completion: quiet warning, approvals, projection."""
+        """Drive an accepted ``turn/start`` to completion: quiet warning, approvals, projection.
+        ``require_terminal`` (persistent turns): only ``turn/completed`` ends the turn; assistant text at the
+        deadline is partial, so the turn is interrupted and the session retired."""
         projector = CodexEventProjector()
         client = self._client
         result.turn_id = (ts.get("turn") or {}).get("id")
@@ -625,7 +633,7 @@ class CodexAppServerSession:
         self._drive_turn(
             result, turn_timeout=turn_timeout, notification_poll_timeout=notification_poll_timeout,
             timeout_label="turn", before_poll=warn_if_quiet, on_server_request=on_server_request,
-            on_note=on_note, accept_final_text_at_deadline=True,
+            on_note=on_note, accept_final_text_at_deadline=not require_terminal,
         )
         with self._active_turn_lock:
             self._active_turn_id = None
