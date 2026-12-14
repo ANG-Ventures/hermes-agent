@@ -505,6 +505,12 @@ class Harness:
                 return val, waited
         return None, None
 
+    def read_when(self, issue_id: str, ok: Callable) -> dict:
+        """The issue once ``ok`` holds, else its last read. Live: a read straight after a
+        confirmed write can still return the row from before it, so one read proves nothing."""
+        got, _ = self.readback(issue_id, lambda g: bool(g) and ok(g))
+        return got or self.read_issue(issue_id) or {}
+
     def record(
         self, name: str, fn: Callable[[], tuple[str, dict]], since: int | None = None
     ) -> Check:
@@ -694,7 +700,7 @@ class Harness:
             ts = [threading.Thread(target=send, args=(t,)) for t in (a, b)]
             [t.start() for t in ts]
             [t.join() for t in ts]
-            final = self.read_issue(iid)["title"]
+            final = self.read_when(iid, lambda g: g.get("title") in (a, b)).get("title")
             ev = {"final_title": final, "reply_updatedAt": stamps}
             return (PASS if final in (a, b) else FAIL), ev
 
@@ -702,7 +708,9 @@ class Harness:
             new, old = f"{VOCAB[12]} newer", f"{VOCAB[13]} older"
             for t in (new, old):
                 self.c.call("IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}})
-            final = self.read_issue(iid)["title"]
+            self.read_when(iid, lambda g: g.get("title") in (new, old))
+            self.sleep(max(self.delays[:4]))  # let a lagging read catch up before naming the winner
+            final = (self.read_issue(iid) or {}).get("title")
             if final not in (new, old):
                 return FAIL, {"final_title": final}
             return PASS, {"winner": "old (last writer wins)" if final == old else "new"}
@@ -734,7 +742,7 @@ class Harness:
             newer = f.write(iid, 2, f"{VOCAB[14]} fenced two")
             stale = f.write(iid, 1, f"{VOCAB[15]} fenced one")
             lost = f.write(iid, 3, f"{VOCAB[16]} fenced three", drop_reply=True)
-            final = self.read_issue(iid)["title"]
+            final = self.read_when(iid, lambda g: g.get("title") == f"{VOCAB[16]} fenced three").get("title")
             ev = {
                 "seq2": newer,
                 "delayed_seq1": stale,
@@ -764,7 +772,7 @@ class Harness:
                 rs.append(
                     self.c.call("IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}})
                 )
-                reads.append((self.read_issue(iid) or {}).get("title"))
+                reads.append(self.read_when(iid, lambda g: g.get("title") == t).get("title"))
             ev = {
                 "readbacks": reads,
                 "updatedAt": [
@@ -777,9 +785,9 @@ class Harness:
         def archive():
             iid = self.create_issue()
             r1 = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid})
-            a1 = (self.read_issue(iid) or {}).get("archivedAt")
+            a1 = self.read_when(iid, lambda g: g.get("archivedAt")).get("archivedAt")
             r2 = self.c.call("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid}, expect=ALREADY_ARCHIVED)
-            a2 = (self.read_issue(iid) or {}).get("archivedAt")
+            a2 = self.read_when(iid, lambda g: g.get("archivedAt")).get("archivedAt")
             ev = {
                 "repeat": r2.error_excerpt()[:200] or "ok",
                 "archivedAt": [a1, a2],
@@ -880,7 +888,7 @@ class Harness:
                     M_ISSUE_UPDATE,
                     {"id": iid, "input": {"stateId": self.states[name]}},
                 )
-                got = (self.read_issue(iid) or {}).get("state", {}).get("name")
+                got = (self.read_when(iid, lambda g: (g.get("state") or {}).get("name") == name).get("state") or {}).get("name")
                 seen[name if name not in seen else f"{name} (back from Archived)"] = got
             ok = all(k.split(" ")[0] == v for k, v in seen.items())
             return (PASS if ok else FAIL), {"set_to_readback": seen}
@@ -968,12 +976,21 @@ class Harness:
                     {"id": iid, "input": {"stateId": self.states["Archived"]}},
                 )
                 tried("IssueArchive", M_ISSUE_ARCHIVE, {"id": iid}, expect=ALREADY_ARCHIVED)
-                rd = tried("Issue", Q_ISSUE, {"id": iid}, expect=NOT_FOUND)
-                got = ((rd.data if rd else None) or {}).get("issue") or {}
+
+                def settled(i):  # live: a read right after the archive can still show the old row
+                    rd = tried("Issue", Q_ISSUE, {"id": i}, expect=NOT_FOUND)
+                    return ((rd.data if rd else None) or {}).get("issue") or {}
+
+                def is_archived(g):
+                    return bool(g.get("archivedAt")) and (g.get("state") or {}).get("name") == "Archived"
+
+                got, waited = self.readback(iid, is_archived, settled)
+                got = got or settled(iid)
                 row = {
                     "id": iid,
                     "state": (got.get("state") or {}).get("name"),
                     "archivedAt": got.get("archivedAt"),
+                    "visible_after_s": waited,
                 }
                 rows.append(row)
                 if not row["archivedAt"] or row["state"] != "Archived":
