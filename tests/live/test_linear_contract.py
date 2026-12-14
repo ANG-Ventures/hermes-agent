@@ -510,3 +510,102 @@ def test_cleanup_fails_on_an_unresolved_candidate(monkeypatch):
         chk = _by_name(h)["cleanup.archived"]
         assert chk.status == lc.FAIL and sid in chk.evidence["not_archived"], chk
         assert fake.issues[sid]["archivedAt"] is None
+
+
+def test_a_held_write_fences_newer_writes_until_it_resolves(monkeypatch):
+    # Prism 14a8cc7d458f: seq 3 is held at the provider past the client timeout, then commits.
+    with _fake() as fake:
+        h = _harness(fake)
+        iid = _owned_issue(h)
+        held = []
+
+        def post(url, b, hd, timeout=60.0):
+            if json.loads(b)["variables"].get("input", {}).get("title") == "amber three" and not held:
+                held.append((url, b, hd))
+                raise TimeoutError("synthetic client timeout; provider still holds the write")
+            return _real_post(url, b, hd)
+
+        monkeypatch.setattr(lc, "http_post", post)
+        f = lc.CompletionFence(h.c, lambda i, ok: h.readback(i, ok))
+        assert f.write(iid, 1, "amber one") == "applied-reply"
+        assert f.write(iid, 3, "amber three") == "unconfirmed"
+        assert f.write(iid, 4, "amber four") == "refused-pending"
+        assert fake.issues[iid]["title"] == "amber one"
+        _real_post(*held[0])  # the held seq 3 commits late
+        assert f.write(iid, 4, "amber four") == "applied-reply"
+        assert f.fence[iid] == 4 and f.pending == {}
+        assert fake.issues[iid]["title"] == "amber four"
+
+
+def test_cleanup_polls_the_marker_of_a_timed_out_create(monkeypatch):
+    # Prism 6c2deacaa554: the committed issue is hidden from the first listing.
+    with _fake(hidden_reads=1) as fake:
+        h = _harness(fake)
+        assert h.setup()
+
+        def post(url, b, hd, timeout=60.0):
+            out = _real_post(url, b, hd)
+            if json.loads(b).get("operationName") == "IssueCreate":
+                raise TimeoutError("synthetic read timeout after commit")
+            return out
+
+        monkeypatch.setattr(lc, "http_post", post)
+        with pytest.raises(TimeoutError):
+            h.create_issue()
+        monkeypatch.setattr(lc, "http_post", _real_post)
+        h.cleanup()
+        assert _by_name(h)["cleanup.archived"].status == lc.PASS
+        assert all(r["archivedAt"] for r in fake.issues.values())
+        # never visible at all: cleanup must not pass
+        h2 = _harness(fake)
+        h2.states = h.states
+        h2.unresolved_tokens.add("[never-1]")
+        h2.cleanup()
+        chk = _by_name(h2)["cleanup.archived"]
+        assert chk.status == lc.FAIL and "[never-1]" in chk.evidence["not_archived"], chk
+
+
+def test_errored_duplicate_counts_are_not_proof_of_uniqueness(monkeypatch):
+    # Prism c4ea0c2e9a8f: replay commits a hidden second issue; later counts are rate-limited.
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        real, calls, counts = fake._op_IssueCreate, [], []
+
+        def create(v):
+            calls.append(1)
+            if len(calls) == 2:
+                fake.caller_ids, fake.hidden_reads = False, 1
+                real(v)
+                fake.caller_ids, fake.hidden_reads = True, 0
+                return {"issueCreate": None}, [{"message": "Entity already exists"}]
+            return real(v)
+
+        real_count = fake._op_IssuesByToken
+
+        def count(v):
+            counts.append(1)
+            return real_count(v) if len(counts) == 1 else ({"issues": None}, RATE_LIMITED[1])
+
+        monkeypatch.setattr(fake, "_op_IssueCreate", create)
+        monkeypatch.setattr(fake, "_op_IssuesByToken", count)
+        chk = h.record("identity.issue", lambda: h._identity("issue", lost=False))
+        assert len(fake.issues) == 2
+        assert chk.status == lc.BLOCK, chk
+
+
+def test_overlap_probe_blocks_when_a_worker_raises(monkeypatch):
+    # Prism 7beca5715833: one overlapping update times out before committing.
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+
+        def post(url, b, hd, timeout=60.0):
+            if json.loads(b)["variables"].get("input", {}).get("title", "").endswith(" alpha"):
+                raise TimeoutError("synthetic timeout before commit")
+            return _real_post(url, b, hd)
+
+        monkeypatch.setattr(lc, "http_post", post)
+        h.check_ordering()
+        chk = _by_name(h)["ordering.overlapping"]
+        assert chk.status == lc.BLOCK, chk

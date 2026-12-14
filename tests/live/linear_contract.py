@@ -337,17 +337,26 @@ class CompletionFence:
         self.client, self.readback = client, readback
         self._locks: dict[str, threading.Lock] = {}
         self.fence: dict[str, int] = {}
-        # Highest seq whose outcome is unknown (reply lost, read-back inconclusive). It may
-        # still land, so any older write stays refused until a seq at or above it is confirmed.
-        self.pending: dict[str, int] = {}
+        # The write whose outcome is unknown (reply lost, read-back inconclusive): (seq, title).
+        # It may still land at any time, so the issue takes no other write until a read-back
+        # shows it applied; only a retry of that same write may be sent meanwhile.
+        self.pending: dict[str, tuple[int, str]] = {}
 
     def write(
         self, issue_id: str, seq: int, title: str, drop_reply: bool = False
     ) -> str:
         lock = self._locks.setdefault(issue_id, threading.Lock())
         with lock:
-            if seq <= self.fence.get(issue_id, 0) or seq < self.pending.get(issue_id, 0):
+            if seq <= self.fence.get(issue_id, 0):
                 return "refused-stale"
+            held = self.pending.get(issue_id)
+            if held and (seq, title) != held:
+                if seq < held[0]:
+                    return "refused-stale"
+                if self.readback(issue_id, lambda i: i and i.get("title") == held[1])[0] is None:
+                    return "refused-pending"  # the uncertain write could still overwrite this one
+                self.fence[issue_id] = held[0]
+                self.pending.pop(issue_id)
             try:
                 r = self.client.call(
                     "IssueUpdate",
@@ -363,12 +372,11 @@ class CompletionFence:
                     self.readback(issue_id, lambda i: i and i.get("title") == title)[0]
                     is None
                 ):
-                    self.pending[issue_id] = max(self.pending.get(issue_id, 0), seq)
+                    self.pending[issue_id] = (seq, title)
                     return "unconfirmed"
                 how = "read-back"
             self.fence[issue_id] = seq
-            if self.pending.get(issue_id, 0) <= seq:
-                self.pending.pop(issue_id, None)
+            self.pending.pop(issue_id, None)
             return f"applied-{how}"
 
 
@@ -391,6 +399,8 @@ class Harness:
         self.checks: list[Check] = []
         self.states: dict[str, str] = {}
         self._n = 0
+        # Markers of creates sent with no reply (timeout): the issue may exist with no known id.
+        self.unresolved_tokens: set[str] = set()
 
     # ---------------------------------------------------------------- helpers
     def _title(self) -> tuple[str, str]:
@@ -409,7 +419,9 @@ class Harness:
             "stateId": self.states["Todo"],
             "description": synthetic_text(80, self._n),
         }
+        self.unresolved_tokens.add(tok)
         r = self.c.call("IssueCreate", M_ISSUE_CREATE, {"input": inp})
+        self.unresolved_tokens.discard(tok)  # a reply arrived: a confirmed id or a rejection
         if r.errors or not (r.data or {}).get("issueCreate", {}).get("success"):
             raise RuntimeError(f"issueCreate failed: {r.error_excerpt()}")
         iid = r.data["issueCreate"]["issue"]["id"]
@@ -418,6 +430,12 @@ class Harness:
         ):  # later checks read it back; wait out any visibility lag
             raise RuntimeError(f"created issue {iid} never became readable")
         return iid
+
+    def _nodes_by_token(self, tok: str) -> list | None:
+        """Issues in the pinned team whose title holds ``tok``; None when the lookup errored."""
+        r = self.c.call("IssuesByToken", Q_ISSUES_BY_TOKEN, {"team": self.c.team_id, "tok": tok})
+        issues = (r.data or {}).get("issues")
+        return None if r.errors or issues is None else issues.get("nodes") or []
 
     def read_issue(self, issue_id: str) -> dict | None:
         return (self.c.call("Issue", Q_ISSUE, {"id": issue_id}).data or {}).get("issue")
@@ -514,12 +532,8 @@ class Harness:
             )
 
             def count():
-                r = self.c.call(
-                    "IssuesByToken",
-                    Q_ISSUES_BY_TOKEN,
-                    {"team": self.c.team_id, "tok": tok},
-                )
-                return len(((r.data or {}).get("issues") or {}).get("nodes") or [])
+                nodes = self._nodes_by_token(tok)
+                return None if nodes is None else len(nodes)
 
         else:
             parent = self.create_issue()
@@ -535,9 +549,10 @@ class Harness:
 
                 def count():
                     r = self.c.call("IssueComments", Q_ISSUE_COMMENTS, {"id": parent})
-                    nodes = (
-                        ((r.data or {}).get("issue") or {}).get("comments") or {}
-                    ).get("nodes") or []
+                    got = ((r.data or {}).get("issue") or {}).get("comments")
+                    if r.errors or got is None:
+                        return None  # an errored lookup is missing evidence, not zero
+                    nodes = got.get("nodes") or []
                     return sum(marker in (n.get("body") or "") for n in nodes)
 
             else:
@@ -563,9 +578,10 @@ class Harness:
 
                 def count():
                     r = self.c.call("IssueRelations", Q_ISSUE_RELATIONS, {"id": parent})
-                    nodes = (
-                        ((r.data or {}).get("issue") or {}).get("relations") or {}
-                    ).get("nodes") or []
+                    got = ((r.data or {}).get("issue") or {}).get("relations")
+                    if r.errors or got is None:
+                        return None
+                    nodes = got.get("nodes") or []
                     return sum(
                         (n.get("relatedIssue") or {}).get("id") == other for n in nodes
                     )
@@ -615,11 +631,17 @@ class Harness:
             "rejected: " + dup.error_excerpt()[:200] if dup.errors else "accepted as no-op"
         )
         # A second record may surface late, rejected or not: count across the window, keep the max.
-        n = 0
+        samples = []
         for d in self.delays:
             self.sleep(d)
-            n = max(n, count())
-        ev["records_with_marker"] = n
+            samples.append(count())
+        n = max((x for x in samples if x is not None), default=None)
+        ev["records_with_marker"], ev["count_samples"] = n, samples
+        if n is not None and n > 1:
+            return FAIL, ev
+        if samples[-1] is None:
+            # A late duplicate could be hiding behind the failed lookups: no uniqueness proof.
+            raise Blocked(f"duplicate count errored at the end of the window: samples={samples}")
         return (PASS if n == 1 else FAIL), ev
 
     # ------------------------------------------------------------ 3 ordering
@@ -628,13 +650,16 @@ class Harness:
 
         def overlapping():
             a, b = f"{VOCAB[10]} alpha", f"{VOCAB[11]} beta"
-            barrier, replies = threading.Barrier(2), {}
+            barrier, replies, raised = threading.Barrier(2), {}, {}
 
             def send(t):
                 barrier.wait()
-                replies[t] = self.c.call(
-                    "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}}
-                )
+                try:
+                    replies[t] = self.c.call(
+                        "IssueUpdate", M_ISSUE_UPDATE, {"id": iid, "input": {"title": t}}
+                    )
+                except Exception as exc:  # noqa: BLE001 - a lost worker is an unconfirmed write
+                    raised[t[:12]] = f"{type(exc).__name__}: {exc}"[:200]
 
             ts = [threading.Thread(target=send, args=(t,)) for t in (a, b)]
             [t.start() for t in ts]
@@ -646,7 +671,8 @@ class Harness:
                     r.error_excerpt() or "success=false"
                     for r in replies.values()
                     if not succeeded(r, "issueUpdate")
-                ],
+                ]
+                + [f"raised {e}" for e in raised.values()],
                 "reply_updatedAt": {
                     t[:12]: (((r.data or {}).get("issueUpdate") or {}).get("issue") or {}).get("updatedAt")
                     for t, r in replies.items()
@@ -930,6 +956,14 @@ class Harness:
             if sweep.errors or len(hits) >= 50:
                 bad.append("marker-sweep")
                 rows.append({"sweep": sweep.error_excerpt()[:160] or f"{len(hits)} hits: may be truncated"})
+            # A timed-out create may surface after the sweep: poll its own marker across the
+            # read-back window; one never seen is unresolved, never a pass.
+            for tok in sorted(self.unresolved_tokens):
+                found, _ = self.readback(tok, bool, self._nodes_by_token)
+                if found is None:
+                    bad.append(tok)
+                    rows.append({"token": tok, "note": f"create reply lost; marker not seen in {sum(self.delays)}s"})
+                hits += found or []
             for n in hits:
                 if n.get("id") and n["id"] not in self.c.candidate_issue_ids:
                     self.c.candidate_issue_ids.append(n["id"])
