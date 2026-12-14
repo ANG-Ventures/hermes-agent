@@ -47,6 +47,11 @@ INTERRUPT_DEADLINE_S = 15.0
 # Interrupt scenarios run with deadlines far beyond INTERRUPT_DEADLINE_S so only a
 # working interrupt can end the turn in time.
 LONG_TIMEOUT_S = 600
+# The terminal timeout of a tool that only an interrupt/stop/SIGTERM may end. Far beyond every
+# deadline above, but under the terminal foreground cap (the sequential executor deadline,
+# 420 s, minus 5 s since #940): a longer request is promoted to a background process (CLI) or
+# refused (messaging gateway), and the scenario no longer runs a foreground tool at all.
+HUNG_TOOL_TIMEOUT_S = 300
 PROCESS_REAP_S = 15.0
 
 PLAIN_MODEL = "fake-model"
