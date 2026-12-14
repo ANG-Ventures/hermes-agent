@@ -633,6 +633,7 @@ def test_aiagent_end_to_end_persistent_then_medium_through_the_subprocess(fake_c
 
     monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setattr(pr, "PERSISTENT_REQUEST_TIMEOUT_S", 60)  # a lost completion fails in a minute, not 24 h
     monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda cfg: fake_codex.bin)
     agent = run_agent.AIAgent(api_key="stub", base_url="https://chatgpt.com/backend-api/codex", provider="openai-codex",
                               model=ASTRA, api_mode="codex_app_server", quiet_mode=True, skip_context_files=True,
@@ -670,6 +671,7 @@ def test_gateway_inactivity_watchdog_spares_only_the_persistent_turn(fake_codex,
     monkeypatch.setenv("FAKE_HANG", "1")
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)  # no board heartbeat bridge from a test
     monkeypatch.setattr(pr, "PERSISTENT_WAIT_TICK_S", 0.1)
+    monkeypatch.setattr(pr, "PERSISTENT_REQUEST_TIMEOUT_S", 60)  # a lost /stop fails in a minute, not 24 h
     monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda cfg: fake_codex.bin)
     fired: list[float] = []
     monkeypatch.setattr(gateway_run, "_abandon_timed_out_gateway_turn", lambda **kw: fired.append(time.monotonic()))
@@ -678,13 +680,24 @@ def test_gateway_inactivity_watchdog_spares_only_the_persistent_turn(fake_codex,
                               model=ASTRA, api_mode="codex_app_server", quiet_mode=True, skip_context_files=True,
                               skip_memory=True, reasoning_config=rc)
     agent.session_cwd = str(tmp_path)
-    agent._touch_activity("turn start")
     done = threading.Event()
     watcher = threading.Thread(target=gateway_run._watch_gateway_turn_inactivity, kwargs=dict(
         agent_holder=[agent], task_id="t", process_baseline=set(), timeout=2.5, worker_done=done,
         timeout_fired=threading.Event(), cleanup_lock=threading.Lock(), poll_interval=0.05), daemon=True)
-    watcher.start()
-    started = time.monotonic()
+
+    def arm_when_accepted() -> None:
+        """Prism 0be1cc74dc21: the 2.5 s watchdog measures the silent ACTIVE turn, not subprocess startup and
+        preflight. It is armed, with a fresh inactivity baseline, once the fake server has accepted the turn."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not done.is_set():
+            if getattr(getattr(agent, "_codex_session", None), "_active_turn_id", None):
+                agent._touch_activity("turn accepted")
+                watcher.start()
+                return
+            time.sleep(0.02)
+
+    arm = threading.Thread(target=arm_when_accepted, daemon=True)
+    arm.start()
     stop = _stop_when_turn_active(lambda: getattr(agent, "_codex_session", None), hold_s=5.0)
     try:
         with monkeypatch.context() as m:
@@ -692,10 +705,13 @@ def test_gateway_inactivity_watchdog_spares_only_the_persistent_turn(fake_codex,
             agent.run_conversation("go")
     finally:
         done.set()
+        arm.join(timeout=5)
         stop.join(timeout=5)
-        watcher.join(timeout=2)
+        if watcher.is_alive():
+            watcher.join(timeout=2)
         if getattr(agent, "_codex_session", None) is not None:
             agent._codex_session.close()
+    assert watcher.ident is not None, "the watchdog was armed on the accepted turn"
     if persistent:
         assert fired == []
         interrupts = [m for m in _wire(fake_codex.log) if m.get("method") == "turn/interrupt"]
@@ -841,6 +857,9 @@ async def test_gateway_slash_selection_drives_a_session_only_app_server_trial(fa
     hang = tmp_path / "hang-next-turn"
     monkeypatch.setenv("FAKE_HANG_FILE", str(hang))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    # Prism da4a4f8435dd: the first turn blocks this test thread until the approval reply reaches the fake
+    # server; a lost reply fails in a minute instead of the production 24 h + 15 min deadline.
+    monkeypatch.setattr(pr, "PERSISTENT_REQUEST_TIMEOUT_S", 60)
     monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda c: fake_codex.bin)
     # Production gateway: no CLI approval callback is installed (Prism d9b312b0511c), so codex exec requests
     # fail closed (declined) and are never executed; nothing is injected here.
@@ -1038,7 +1057,9 @@ def test_stop_during_preflight_sends_no_turn_start():
     client.request = slow
     turn = session.run_turn("x", effort="persistent", model=ASTRA)
     assert turn.interrupted and not turn.refused
-    assert "turn/start" not in client.methods() and "model/list" in client.methods()
+    # Prism 9d275d36c9d3: the stop is honoured between preflight RPCs, so nothing follows the call in flight.
+    assert client.methods()[-1] == "account/read", client.methods()
+    assert "turn/start" not in client.methods() and "model/list" not in client.methods()
 
 
 def test_subprocess_stop_during_preflight_sends_no_turn_start(fake_codex, monkeypatch):
@@ -1615,3 +1636,22 @@ def test_interrupt_failure_logs_only_the_category(caplog):
     assert "CodexAppServerError" in caplog.text
     assert_no_sentinel(caplog.text)
     assert all(r.exc_info is None for r in caplog.records)
+
+
+# ---- follow-up t_6dada5f0: terminal marker, preflight stop ---------------------------------------------------
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_turn_aborted_marker_text_ends_only_a_normal_turn(persistent):
+    """Prism b1554f57a22e: a ``<turn_aborted>`` marker in assistant text is not a terminal status. A persistent
+    turn waits for ``turn/completed`` and keeps the completed answer; a normal turn keeps today's shortcut."""
+    client = ProtoClient()
+    text = "the marker looks like <turn_aborted> in raw output"
+    auto_finish(client, text)
+    kw = {"effort": "persistent", "model": ASTRA} if persistent else {}
+    turn = session_for(client).run_turn("x", turn_timeout=5, notification_poll_timeout=0.01, **kw)
+    if persistent:
+        assert turn.error is None and not turn.interrupted, (turn.error, turn.interrupted)
+        assert turn.final_text == text and turn.terminal_status == "completed"
+    else:
+        assert turn.interrupted and turn.error == "codex reported turn_aborted"
+        assert turn.terminal_status is None  # it stopped on the marker, before turn/completed
