@@ -1153,7 +1153,7 @@ def _memory_prefetch(agent: Any, _query: str, turn_handles: Optional[Dict[Any, A
 
 def _stamp_api_content_sidecar(
     agent: Any, messages: List[Any], current_turn_user_idx: int, ext_prefetch_cache: str,
-    plugin_user_context: str, *, preflight_compressed: bool,
+    plugin_user_context: str,
 ) -> None:
     """api_content sidecar — persist what you send: injected context lives only in the
     API copy, so stamp the exact sent bytes on the live dict for replay."""
@@ -1183,7 +1183,10 @@ def _stamp_api_content_sidecar(
     # persisted with ``api_content = NULL``, leaving no writer to correct the row.
     with _persist_lock(agent):
         _row_id = _turn_user_msg.get("_row_id")
-        _in_place_compacted = preflight_compressed and bool(getattr(agent, "_last_compaction_in_place", False))
+        # The flag is cleared at turn start and set only when a pass commits in place, so it names
+        # the pass that wrote this row whether it was idle or preflight (t_1bd794a7: keyed on the
+        # preflight-only ``compressed`` flag, an idle in-place commit matched 0 rows).
+        _in_place_compacted = bool(getattr(agent, "_last_compaction_in_place", False))
         _db = getattr(agent, "_session_db", None)
         if _db is None or not (isinstance(_row_id, int) or _in_place_compacted):
             return
@@ -1501,8 +1504,7 @@ def build_turn_context(
             )
         elif not moa_active and getattr(agent, "api_mode", None) != "codex_app_server":
             _stamp_api_content_sidecar(
-                agent, messages, current_turn_user_idx, ext_prefetch_cache,
-                plugin_user_context, preflight_compressed=compaction.compressed,
+                agent, messages, current_turn_user_idx, ext_prefetch_cache, plugin_user_context,
             )
 
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)

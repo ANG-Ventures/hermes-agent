@@ -109,6 +109,83 @@ def test_inplace_preflight_positional_branch_replays_sent_bytes(tmp_path):
         db.close()
 
 
+def _idle_in_place_agent(db, sid):
+    """Idle compaction fires and commits in place; preflight never runs (``compressed`` stays False)."""
+    import time
+
+    agent = _in_place_preflight_agent(db, sid)
+    agent.context_compressor.should_compress = lambda _tokens=None: False
+    agent.context_compressor.summary_target_ratio = 0.2
+    agent.context_compressor.awaiting_real_usage_after_compression = False
+    agent.context_compressor.last_compression_rough_tokens = 0
+    agent.compression_idle_compact_after_seconds = 60
+    agent._idle_gap_anchor_ts = time.time() - 3600
+    calls = []
+    _compress = agent._compress_context
+
+    def _spy(*args, **kwargs):
+        calls.append(kwargs.get("trigger_reason"))
+        return _compress(*args, **kwargs)
+
+    agent._compress_context = _spy
+    return agent, calls
+
+
+def test_idle_inplace_compaction_with_persist_override_replays_sent_bytes(tmp_path):
+    """Live shape of the 22/22 post-#900 warnings (row 6367794): an IDLE in-place commit wrote the
+    prefixed row, the stamp keyed on the preflight-only ``compressed`` flag, guarded on the clean
+    override and matched 0 rows. Through the real turn-start path, then a reload."""
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "sess-idle-inplace"
+    db.create_session(sid, source="discord")
+    try:
+        big = "x" * 4000
+        db.append_message(sid, "user", content=big)
+        db.append_message(sid, "assistant", content=big)
+        history = db.get_messages_as_conversation(sid)
+        agent, calls = _idle_in_place_agent(db, sid)
+        with patch("hermes_cli.plugins.invoke_hook", return_value=[{"context": "PLUGIN-CTX"}]):
+            ctx = _build(agent, user_message=SENT, persist_user_message=CLEAN,
+                         conversation_history=history)
+        assert calls == ["idle_resume"], calls
+        sent = ctx.messages[ctx.current_turn_user_idx]
+        assert sent["api_content"] == SENT + "\n\nPLUGIN-CTX"
+
+        reloaded = [m for m in db.get_messages_as_conversation(sid) if m.get("role") == "user"][-1]
+        substitute_api_content(reloaded)
+        assert reloaded["content"] == sent["api_content"]
+    finally:
+        db.close()
+
+
+def test_no_compaction_turn_start_is_unchanged(tmp_path):
+    """Normal-path control through the same turn-start path: no compaction, so the stamp writes no
+    row (the turn-start persist inserts clean content + this sidecar), exactly as on main."""
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "sess-no-compaction-path"
+    db.create_session(sid, source="discord")
+    try:
+        db.append_message(sid, "user", content="earlier")
+        db.append_message(sid, "assistant", content="reply")
+        history = db.get_messages_as_conversation(sid)
+        before = db.get_messages(sid)
+        agent = _FakeAgent()
+        agent.session_id = sid
+        agent._session_db = db
+        with patch("hermes_cli.plugins.invoke_hook", return_value=[{"context": "PLUGIN-CTX"}]), \
+                patch.object(db, "set_latest_user_api_content", wraps=db.set_latest_user_api_content) as spy:
+            ctx = _build(agent, user_message=SENT, persist_user_message=CLEAN,
+                         conversation_history=history)
+        sent = ctx.messages[ctx.current_turn_user_idx]
+        assert sent["content"] == SENT
+        assert sent["api_content"] == SENT + "\n\nPLUGIN-CTX"
+        assert agent.api_content_at_persist == sent["api_content"]
+        assert spy.call_count == 0
+        assert db.get_messages(sid) == before
+    finally:
+        db.close()
+
+
 def _stamp_agent(db, sid, *, in_place):
     return types.SimpleNamespace(
         session_id=sid, _session_db=db, _persist_user_message_override=CLEAN,
@@ -126,8 +203,7 @@ def test_no_inplace_compaction_stamps_the_clean_flushed_row(tmp_path):
     try:
         row_id = db.append_message(sid, "user", content=CLEAN)
         msg = {"role": "user", "content": SENT, "_row_id": row_id}
-        _stamp_api_content_sidecar(_stamp_agent(db, sid, in_place=False), [msg], 0, "", "PLUGIN-CTX",
-                                   preflight_compressed=False)
+        _stamp_api_content_sidecar(_stamp_agent(db, sid, in_place=False), [msg], 0, "", "PLUGIN-CTX")
         reloaded = db.get_messages_as_conversation(sid)[-1]
         assert reloaded["content"] == CLEAN
         assert reloaded["api_content"] == SENT + "\n\nPLUGIN-CTX"
@@ -151,7 +227,7 @@ def test_zero_row_sidecar_update_logs_one_warning(tmp_path, caplog):
             caplog.clear()
             with caplog.at_level(logging.WARNING, logger="agent.turn_context"):
                 _stamp_api_content_sidecar(_stamp_agent(db, sid, in_place=in_place), [msg], 0, "",
-                                           "PLUGIN-CTX", preflight_compressed=in_place)
+                                           "PLUGIN-CTX")
             hits = [r for r in caplog.records if "matched 0 rows" in r.getMessage()]
             assert len(hits) == 1, [r.getMessage() for r in caplog.records]
             assert sid in hits[0].getMessage()
