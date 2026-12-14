@@ -14,7 +14,11 @@ Contract (operator ruling on #989):
 * Once no turn is running (the restart's after-turn wait drained, ``stop()`` began idle, or ``stop()``'s
   drain ended), the process fetches nothing more: a voice note or text sent then is still queued on
   Telegram when the process exits, and the next boot delivers it exactly once.
-* A restart that is rolled back before ``stop()`` resumes polling.
+* A restart that is rolled back before ``stop()`` resumes polling, but never once a newer shutdown has
+  stopped polling (primary or secondary-profile adapter).
+* A drain that raises still stops polling (primary and secondary) before adapter teardown.
+* An idle ``stop()`` closes turn admission before stopping polling: an update fetched before the stop
+  but dispatched during it starts no turn and is kept for the next boot exactly once.
 * Normal polling with no drain is unchanged.
 """
 
@@ -315,3 +319,161 @@ async def test_normal_polling_without_a_drain_is_unchanged(standin, monkeypatch)
         assert adapter._app.updater.running and not adapter._teardown_started
     finally:
         await adapter.disconnect()
+
+
+class _SecondaryPoller:
+    """A secondary-profile inbound adapter with the drain stop/resume contract of the Telegram adapter:
+    resume reopens only what a drain stop closed, after an await (its network bootstrap)."""
+
+    name = "secondary-telegram"
+
+    def __init__(self) -> None:
+        self.running = True
+        self.drain_stopped = False
+
+    async def stop_polling_for_drain(self) -> bool:
+        was, self.running, self.drain_stopped = self.running, False, True
+        return was
+
+    async def resume_polling_after_drain(self) -> bool:
+        if not self.drain_stopped:
+            return False
+        self.drain_stopped = False
+        await asyncio.sleep(0.05)
+        self.running = True
+        return True
+
+
+@pytest.mark.asyncio
+async def test_drain_that_raises_still_stops_polling_before_teardown(standin, monkeypatch):
+    """stop() with a turn running: the drain wait raises. Polling (primary and secondary) is still
+    stopped before adapter teardown, so a voice note sent then reaches the next boot."""
+    import gateway.run_shutdown as rs
+
+    adapter, events, runner, turn = await _old_process(standin, monkeypatch)
+    _bare_stop_phases(runner)
+    secondary = _SecondaryPoller()
+    runner._profile_adapters = {"second": {"telegram": secondary}}
+    monkeypatch.setattr(rs, "effective_stop_drain_timeout", lambda r: r._restart_drain_timeout)
+
+    async def _drain_raises(self, timeout, ctx):
+        raise RuntimeError("drain wait blew up")
+
+    monkeypatch.setattr(GatewayRunner, "_stop_drain_active_work", _drain_raises)
+    try:
+        with pytest.raises(RuntimeError, match="drain wait blew up"):
+            await GatewayRunner._stop_impl(runner)
+        assert runner._shutdown_event.is_set()
+        # The process tail runs now (cron/MCP cleanup); adapters are not torn down yet.
+        assert not adapter._app.updater.running, "a drain that raised left Telegram polling on"
+        assert not secondary.running, "a drain that raised left the secondary profile polling"
+        standin.voice_at(USER, 0)
+        await asyncio.sleep(_LIVE_FETCH_WINDOW_S)
+        assert _voices(events) == [], "the exiting process fetched a voice note after the drain raised"
+    finally:
+        turn.finish()
+        await adapter.disconnect()
+    assert standin.pending() == 1
+
+    nxt = await _next_boot_delivers_once(standin, monkeypatch, lambda ev: _voices(ev), "voice on the next boot")
+    assert len(_voices(nxt)) == 1, _texts(nxt)
+
+
+@pytest.mark.asyncio
+async def test_stale_rollback_resume_reopens_no_poller_after_newer_shutdown(standin, monkeypatch):
+    """Restart A drains (polling stopped) and is cancelled before stop(); its rollback resume is
+    scheduled. Shutdown B begins before that resume runs. After B's polling stop no poller runs."""
+    adapter, events, runner, turn = await _old_process(standin, monkeypatch)
+    turn.finish()
+    _bare_stop_phases(runner)
+    secondary = _SecondaryPoller()
+    runner._profile_adapters = {"second": {"telegram": secondary}}
+
+    async def _cancelled_launch():
+        raise asyncio.CancelledError
+
+    runner._launch_detached_restart_command = _cancelled_launch
+    ctx = GatewayRunner._StopContext(deferred_count=lambda: 0)
+    try:
+        assert runner.request_restart(detached=True, via_service=False) is True
+        with pytest.raises(asyncio.CancelledError):
+            await runner._restart_task
+        assert not adapter._app.updater.running and not secondary.running
+        await asyncio.sleep(0)  # A's rollback ran: the resume task is scheduled, not yet started
+        assert runner._draining is False
+        resumes = [t for t in runner._background_tasks if t.get_name() == "restart-rollback-resume-polling"]
+        assert resumes and not any(t.done() for t in resumes)
+        await GatewayRunner._stop_begin_teardown(runner, ctx)  # shutdown B (idle)
+        await asyncio.gather(*resumes, return_exceptions=True)
+        await asyncio.sleep(0.3)
+        assert not adapter._app.updater.running, "A's stale rollback reopened the primary poller after B"
+        assert not secondary.running, "A's stale rollback reopened the secondary poller after B"
+        standin.dm_at(USER, 0, "after shutdown B began")
+        await asyncio.sleep(_LIVE_FETCH_WINDOW_S)
+        assert "after shutdown B began" not in _texts(events)
+    finally:
+        await adapter.disconnect()
+    assert standin.pending() == 1
+
+
+@pytest.mark.asyncio
+async def test_update_dispatched_during_idle_stop_starts_no_turn_and_is_kept_once(standin, monkeypatch):
+    """Idle stop(): an update PTB fetched before polling stopped is dispatched while the stop is in
+    flight. Admission is already closed, so it starts no turn; it is kept for the next boot (spooled
+    once) and Telegram does not redeliver it: exactly once, never lost, never twice."""
+    from agent.i18n import t
+
+    adapter, events, runner, turn = await _old_process(standin, monkeypatch)
+    turn.finish()
+    _bare_stop_phases(runner)
+    spooled: list = []
+
+    async def _spool(session_key, event, pending, *a, **k):
+        spooled.append((session_key, event.text))
+        return True
+
+    runner._preserve_followup_across_restart = _spool
+    stop_in_flight = asyncio.Event()
+    outcomes: list = []
+
+    async def _dispatch(event):  # the real drain gate, reached once the polling stop is in flight
+        adapter._accept_update()
+        events.append(event)
+        await stop_in_flight.wait()
+        try:
+            outcomes.append(await GatewayRunner._hm_dispatch_quick_and_plugin_commands(
+                runner, event, event.source, event.get_command()))
+        except Exception as exc:  # pragma: no cover - reported by the assertion below
+            outcomes.append(exc)
+
+    adapter.handle_message = _dispatch
+    real_stop = adapter.stop_polling_for_drain
+
+    async def _stop_with_dispatch_in_between():
+        stop_in_flight.set()
+        await asyncio.sleep(0.1)  # the dispatch reaches the gate while polling is stopping
+        return await real_stop()
+
+    adapter.stop_polling_for_drain = _stop_with_dispatch_in_between
+    standin.dm_at(USER, 0, "fetched just before the stop")
+    await _wait(lambda: "fetched just before the stop" in _texts(events), "the update fetched before the stop")
+    ctx = GatewayRunner._StopContext(deferred_count=lambda: 0)
+    try:
+        await GatewayRunner._stop_begin_teardown(runner, ctx)
+        await _wait(lambda: outcomes, "the gate outcome")
+        assert outcomes == [(True, t("gateway.busy.drain_queued", action=runner._status_action_gerund()), None)], (
+            f"the gate admitted a new turn while polling stopped: {outcomes!r}")
+        assert spooled == [(_SESSION, "fetched just before the stop")], spooled
+        assert not runner._running_agents
+    finally:
+        await adapter.disconnect()
+    assert standin.pending() == 0  # Telegram counts it delivered: only the spool carries it
+
+    _new_process(monkeypatch)
+    nxt_adapter, nxt = await _connect(standin, monkeypatch)
+    try:
+        standin.dm_at(USER, 0, "next boot live")
+        await _wait(lambda: "next boot live" in _texts(nxt), "next boot polling")
+        assert "fetched just before the stop" not in _texts(nxt), "redelivered on top of the spool: twice"
+    finally:
+        await nxt_adapter.disconnect()

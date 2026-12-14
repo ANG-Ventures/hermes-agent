@@ -1406,6 +1406,16 @@ class GatewayInboundMixin:
                     self._session_key_for_source(source), event, None
                 )
                 return True, None, command
+            # Fetched before this process stopped Telegram polling for the drain, dispatched after: Telegram
+            # already counts it delivered, so refusing it loses it. Keep it for the next boot (t_99d63672).
+            if (
+                not getattr(event, "internal", False)
+                and self._source_polling_fenced_for_drain(source)
+                and await self._preserve_followup_across_restart(
+                    self._session_key_for_source(source), event, None
+                )
+            ):
+                return True, t("gateway.busy.drain_queued", action=self._status_action_gerund()), command
             return True, t("gateway.busy.drain_rejected_new_work", action=self._status_action_gerund()), command
 
         # User-defined quick commands (bypass agent loop, no LLM call)
