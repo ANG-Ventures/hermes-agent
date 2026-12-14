@@ -3448,11 +3448,17 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
     if status == "completed":
         result2 = await asyncio.to_thread(execute_verdict, live, final2, state=state, handback=True,
                                           wake_home=await _complete_wakes_home(runner, live))
-        if not result2.get("citation_refused"):
+        if result2.get("citation_refused"):
+            refusals.append(result2["citation_refused"])
+            outcome = "refused again"
+        elif (result2.get("ok") or result2.get("stale") or result2.get("noop") or result2.get("surface")):
             return live, final2, result2
-        refusals.append(result2["citation_refused"])
+        else:
+            # Prism 5b4459d62a74: a retry whose verdict is not applied (unparseable, not allowed, state moved,
+            # write refused) would reach _fail's owner-chat line and drop both reads. Keep them instead.
+            refusals.append(f"retry verdict not applied: {result2.get('reason')}")
+            outcome = f"retry verdict not applied: {_first_line(result2.get('reason'), 200)}"
         texts.append(str(final2 or ""))
-        outcome = "refused again"
     else:
         outcome = f"retry {status}: {_first_line(final2, 200)}"
     body = (f"# boomerang read {live['delegation_id']} on {live['task_id']}\n\n"

@@ -109,6 +109,28 @@ def test_refused_twice_stores_the_read_as_an_attachment_and_wakes_the_home(env, 
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "surfaced"
 
 
+def test_retry_without_a_verdict_keeps_both_reads(env, lint):
+    """Prism 5b4459d62a74: a completed retry with no verdict block goes to the attachment, not _fail."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    first = "Read: the note is fine.\n" + _verdict(entry, "complete", summary=BAD)
+    second = "Read: the note is fine, but the venue still needs a decision."
+    goals = _run_children(env, entry, [first, second])
+    assert len(goals) == 2
+    assert _receipts(tid) == []
+    with kb.connect_closing() as conn:
+        atts = kb.list_attachments(conn, tid)
+        assert [a.filename for a in atts] == [f"boomerang-read-{entry['delegation_id']}.md"]
+        stored = open(atts[0].stored_path, encoding="utf-8").read()
+    assert "Read: the note is fine." in stored and second in stored and "unparseable verdict" in stored
+    turns = env["adapter"].handled
+    assert len(turns) == 1 and atts[0].filename in turns[0].text
+    assert env["adapter"].sent == [] and _warnings(env) == []
+    claim = ah.BoomerangWakeState().get_claim(entry["key"])
+    assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "surfaced"
+
+
 def test_clean_comment_runs_the_child_once(env, lint):
     tid = _card(env)
     _worker_close(tid)
