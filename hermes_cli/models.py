@@ -1765,7 +1765,32 @@ def _is_trusted_cpa_route(provider: Optional[str], api_mode: Optional[str], base
     configured = str(getattr(profile, "base_url", "") or "")
     if profile is None or getattr(profile, "codex_subscription_backend", False) is not True or not configured:
         return False
-    return not base_url or _same_endpoint(base_url, configured)
+    # No URL from the caller is never "trusted": the endpoint a request would use is resolved
+    # the way the runtime ladder resolves it, so a preview and the wire get one verdict.
+    endpoint = base_url or _cpa_effective_base_url(configured)
+    return bool(endpoint) and _same_endpoint(endpoint, configured)
+
+
+def _cpa_effective_base_url(profile_base_url: str) -> str:
+    """The endpoint a cpa request goes to when the caller names none, in the runtime ladder's order
+    (hermes_cli.runtime_provider ``_api_key_provider_runtime``): ``model.base_url`` when
+    ``model.provider`` is cpa, else the provider's base-URL env var, else the profile's own."""
+    try:
+        from hermes_cli.runtime_provider import _config_base_url_for_provider
+
+        configured = _config_base_url_for_provider(_get_model_config_dict(), "cpa")
+    except Exception:
+        return ""
+    if configured:
+        return configured
+    try:
+        from hermes_cli.auth import _provider_env_base_url, _registry_lookup
+
+        pconfig = _registry_lookup("cpa")
+        env_url = _provider_env_base_url(pconfig).rstrip("/") if pconfig else ""
+    except Exception:
+        return ""
+    return env_url or profile_base_url
 
 
 def fast_gate_base_url(provider: Optional[str], base_url: Optional[str]) -> Optional[str]:

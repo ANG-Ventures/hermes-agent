@@ -1148,3 +1148,37 @@ async def test_session_fast_tier_survives_gateway_restart(monkeypatch, tmp_path)
     assert "saved" in await restarted._handle_fast_command(_make_event("/fast normal --global"))
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {"agent": {"service_tier": "fast"}})
     assert _make_runner()._resolve_session_service_tier(session_key=session_key) == "priority"
+
+
+@pytest.mark.asyncio
+async def test_fast_on_cpa_with_foreign_model_base_url_is_refused_like_the_turn(monkeypatch, tmp_path):
+    """Prism 035b133ba9a6: `model.base_url` elsewhere on cpa. /fast must not save a tier the turn
+    builder then strips: both read the same endpoint."""
+    from hermes_cli import model_registry, models
+
+    import providers
+    from providers.base import ProviderProfile
+
+    monkeypatch.setattr(model_registry, "slot_view", lambda: {"sol": "gpt-6.2-sol"})
+    cpa = ProviderProfile(
+        name="cpa", base_url="http://127.0.0.1:18812/v1", api_mode="chat_completions", codex_subscription_backend=True,
+    )
+    real = providers.get_provider_profile
+    monkeypatch.setattr(providers, "get_provider_profile", lambda n: cpa if n == "cpa" else real(n))
+    foreign = "https://proxy.example.com/v1"
+    monkeypatch.setattr(
+        models, "_get_model_config_dict",
+        lambda: {"provider": "cpa", "default": "gpt-6.2-sol", "base_url": foreign},
+    )
+    runner = _make_runner()
+    monkeypatch.setattr("gateway.slash_commands_model.t", MagicMock(side_effect=lambda key, **_kwargs: key))
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    runner._resolve_configured_session_route_identity = MagicMock(return_value=("sol", "cpa", "chat_completions"))
+    assert await runner._handle_fast_command(_make_event("/fast ultrafast")) == "gateway.fast.route_unavailable"
+
+    runner._service_tier = "ultrafast"
+    route = runner._resolve_turn_agent_config(
+        "hi", "sol", {"provider": "cpa", "api_mode": "chat_completions", "base_url": foreign},
+    )
+    assert "service_tier" not in route["request_overrides"]

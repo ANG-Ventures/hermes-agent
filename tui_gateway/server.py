@@ -4150,13 +4150,15 @@ def _desktop_auto_resume_now() -> float:
 
 def _service_tier_request_overrides(model, runtime: dict, tier) -> dict:
     """Route-gated request_overrides for a static ``agent.service_tier``."""
-    from hermes_cli.models import service_tier_request_overrides
+    from hermes_cli.models import fast_gate_base_url, service_tier_request_overrides
 
+    provider = (runtime or {}).get("provider")
     return service_tier_request_overrides(
         model=model,
-        provider=(runtime or {}).get("provider"),
+        provider=provider,
         api_mode=(runtime or {}).get("api_mode"),
         tier=tier,
+        base_url=fast_gate_base_url(provider, (runtime or {}).get("base_url")),
     )
 
 
@@ -5339,7 +5341,8 @@ def _fleet_mirror_fast(sid, session, agent, arg) -> None:
         tier = parse_service_tier(mode)
         overrides = _service_tier_request_overrides(
             getattr(agent, "model", None),
-            {"provider": getattr(agent, "provider", None), "api_mode": getattr(agent, "api_mode", None)},
+            {"provider": getattr(agent, "provider", None), "api_mode": getattr(agent, "api_mode", None),
+             "base_url": getattr(agent, "base_url", None)},
             tier,
         )
         if tier is None or overrides:

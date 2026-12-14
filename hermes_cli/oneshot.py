@@ -590,13 +590,14 @@ def _run_agent(
         # passes it; the tier overrides layer on top of it.
         _request_overrides = dict(runtime.get("request_overrides") or {})
         if _service_tier:
-            from hermes_cli.models import service_tier_request_overrides
+            from hermes_cli.models import fast_gate_base_url, service_tier_request_overrides
 
             _request_overrides.update(service_tier_request_overrides(
                 model=choice.model,
                 provider=runtime.get("provider"),
                 api_mode=runtime.get("api_mode"),
                 tier=_service_tier,
+                base_url=fast_gate_base_url(runtime.get("provider"), runtime.get("base_url")),
             ))
 
         agent = AIAgent(

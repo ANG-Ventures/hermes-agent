@@ -276,3 +276,50 @@ def test_fallback_rung_slot_service_tier_through_config_loader(tmp_path):
         assert agent._try_activate_fallback() is True
     assert agent.model == "gpt-6.3-astra"
     assert agent.request_overrides.get("service_tier") == "priority"
+
+
+# ── a URL-free verdict on cpa reads the endpoint the request would use (Prism 035b133ba9a6) ──
+FOREIGN_URL = "https://proxy.example.com/v1"
+
+
+def _model_cfg(monkeypatch, cfg):
+    from hermes_cli import models
+
+    monkeypatch.setattr(models, "_get_model_config_dict", lambda: dict(cfg))
+
+
+def test_cpa_url_free_verdict_follows_model_base_url(monkeypatch):
+    """`model.provider: cpa` + `model.base_url` elsewhere: the runtime sends to that URL, so a
+    URL-free preview (gateway /fast, CLI, TUI, one-shot) must refuse, not authorize."""
+    _model_cfg(monkeypatch, {"provider": "cpa", "default": "gpt-6.2-sol", "base_url": FOREIGN_URL})
+    assert not _cap("gpt-6.2-sol", "cpa", tier="ultrafast").supported
+    assert not _cap("astra", "cpa").supported
+    assert service_tier_request_overrides(
+        model="gpt-6.2-sol", provider="cpa", api_mode="chat_completions", tier="ultrafast",
+    ) == {}
+
+    _model_cfg(monkeypatch, {"provider": "cpa", "default": "gpt-6.2-sol", "base_url": CPA_BASE_URL + "/"})
+    assert _cap("gpt-6.2-sol", "cpa", tier="ultrafast").supported
+    # A stale model.base_url under another provider is not cpa's endpoint.
+    _model_cfg(monkeypatch, {"provider": "openrouter", "base_url": FOREIGN_URL})
+    assert _cap("gpt-6.2-sol", "cpa", tier="ultrafast").supported
+
+
+@pytest.mark.parametrize("builder", ["tui", "oneshot_api"])
+def test_cpa_request_builders_pass_the_live_endpoint(monkeypatch, builder):
+    """A builder holding the runtime's base_url gates on it: foreign -> no tier, cpa's own -> tier."""
+    if builder == "tui":
+        from tui_gateway.server import _service_tier_request_overrides as build
+
+        def run(url):
+            return build("sol", {"provider": "cpa", "api_mode": "chat_completions", "base_url": url}, "ultrafast")
+    else:
+        from hermes_cli.models import fast_gate_base_url
+
+        def run(url):
+            return service_tier_request_overrides(
+                model="sol", provider="cpa", api_mode="chat_completions", tier="ultrafast",
+                base_url=fast_gate_base_url("cpa", url),
+            )
+    assert run(FOREIGN_URL) == {}
+    assert run(CPA_BASE_URL) == {"service_tier": "ultrafast"}
