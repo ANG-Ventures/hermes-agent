@@ -177,17 +177,31 @@ def _sources():
         yield from sorted((REPO / root).glob("**/*.py"))
 
 
-def _calls(name):
-    import warnings
+def _naming(name):
+    """``(rel, text)`` of each source whose text spells ``name``. Only those are parsed: a call,
+    an import or a ``getattr`` literal of ``name`` spells it out (a string assembled from pieces
+    does not, and neither scan was written to chase one). Parsing all ~2,300 sources, twice per
+    case, ran each case past the 60 s wall under CI load (t_14e8da2e; 40 CPU-s a pass on ci-box)."""
     for path in _sources():
         rel = path.relative_to(REPO).as_posix()
         if "/node_modules/" in rel:
             continue
         try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        if name in text:
+            yield rel, text
+
+
+def _calls(name):
+    import warnings
+    for rel, text in _naming(name):
+        try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (SyntaxError, UnicodeDecodeError):
+                tree = ast.parse(text)
+        except SyntaxError:
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
@@ -199,15 +213,12 @@ def _calls(name):
 
 def _imports_and_getattrs(name):
     import warnings
-    for path in _sources():
-        rel = path.relative_to(REPO).as_posix()
-        if "/node_modules/" in rel:
-            continue
+    for rel, text in _naming(name):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (SyntaxError, UnicodeDecodeError, ValueError):
+                tree = ast.parse(text)
+        except (SyntaxError, ValueError):
             continue
         for node in ast.walk(tree):
             if isinstance(node, (ast.ImportFrom, ast.Import)) and any(
