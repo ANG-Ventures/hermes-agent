@@ -17,6 +17,7 @@ verdict says so, and the dispatcher re-checks on every tick.
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -25,6 +26,8 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Optional
+
+logger = logging.getLogger(__name__)
 
 #: In-process memo of a lane's catalog; the disk cache under it has the same TTL.
 CATALOG_TTL_SECONDS = 600
@@ -548,21 +551,28 @@ def registry_context_length(model: Optional[str]) -> Optional[int]:
 
 #: registry pricing keys (USD per million tokens); ``input`` and ``output`` are required.
 PRICING_KEYS = ("input", "output", "cache_read", "cache_write")
+#: ``pricing.tiers``: ``[{above_input_tokens, input, output[, cache_read, cache_write]}]`` (hermes-home
+#: ``model-registry.py``). The runtime prices one tier: above the threshold its rates replace the base rates for
+#: the whole request, as a built-in tiered entry does (``agent.usage_pricing.estimate_usage_cost``).
+PRICING_TIERS_KEY = "tiers"
+TIER_THRESHOLD_KEY = "above_input_tokens"
+
+#: (model, reason) pairs already logged, so an invalid row price logs one line per process, not one per turn.
+_pricing_logged: set[tuple[str, str]] = set()
 
 
-def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
-    """``{input, output[, cache_read, cache_write]}`` USD per million tokens as decimal strings,
-    from the registry view, else None (also None when ``input`` or ``output`` is missing or any
-    rate is not a non-negative number)."""
-    row = _meta_row(model)
-    pricing = row.get("pricing") if row else None
-    if not isinstance(pricing, dict):
+def _rates(block: Any) -> Optional[dict[str, str]]:
+    """The PRICING_KEYS of ``block`` as decimal strings, or None when ``input`` or ``output`` is missing or any
+    rate present is not a non-negative finite number. An omitted optional rate is fine; an explicit null is not."""
+    if not isinstance(block, dict):
         return None
     out: dict[str, str] = {}
     for key in PRICING_KEYS:
-        value = pricing.get(key)
-        if value is None:
+        if key not in block:
             continue
+        value = block[key]
+        if value is None:
+            return None
         if isinstance(value, bool) or not isinstance(value, (int, float, str)):
             return None
         # Decimal, not float: a huge JSON integer must not raise OverflowError, and a
@@ -575,6 +585,45 @@ def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
             return None
         out[key] = str(value)
     return out if "input" in out and "output" in out else None
+
+
+def _ignore_pricing(model: Optional[str], reason: str) -> None:
+    key = (str(model), reason)
+    if key not in _pricing_logged:
+        _pricing_logged.add(key)
+        logger.warning("model registry: ignoring the pricing row of %s: %s", model, reason)
+    return None
+
+
+def registry_pricing(model: Optional[str]) -> Optional[dict[str, str]]:
+    """``{input, output[, cache_read, cache_write]}`` USD per million tokens as decimal strings,
+    from the registry view, else None (also None when ``input`` or ``output`` is missing or any
+    rate is not a non-negative number).
+
+    A valid ``pricing.tiers`` of one tier adds ``tier_threshold_tokens`` and ``<rate>_above`` keys. An invalid
+    price (base or tier, including an explicit null ``pricing``, ``tiers`` or rate) is ignored whole with one log
+    line: never base rates without the tier the row names. Omitted optional rates and ``tiers: []`` are valid.
+    """
+    row = _meta_row(model)
+    if not row or "pricing" not in row:
+        return None
+    pricing = row["pricing"]
+    out = _rates(pricing)
+    if out is None:
+        return _ignore_pricing(model, "no valid input and output rates (an explicit null rate is invalid)")
+    if PRICING_TIERS_KEY not in pricing or pricing[PRICING_TIERS_KEY] == []:
+        return out
+    tiers = pricing[PRICING_TIERS_KEY]
+    if not isinstance(tiers, list) or len(tiers) != 1:
+        return _ignore_pricing(model, "pricing.tiers must be a list of at most one tier")
+    tier = tiers[0]
+    above = _rates(tier)
+    threshold = tier.get(TIER_THRESHOLD_KEY) if isinstance(tier, dict) else None
+    if above is None or isinstance(threshold, bool) or not isinstance(threshold, int) or threshold <= 0:
+        return _ignore_pricing(model, "pricing.tiers[0] needs a positive above_input_tokens and valid rates")
+    out["tier_threshold_tokens"] = str(threshold)
+    out.update({f"{k}_above": v for k, v in above.items()})
+    return out
 
 
 #: Hermes-side picker alias of a Codex id; for ``family`` it reads its base id's row.

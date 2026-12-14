@@ -749,7 +749,10 @@ def is_reasoning_field_rejection(error_msg: str) -> bool:
     if token is None:
         return False
     near = msg[max(0, token.start() - 32):token.end() + 32]
-    return "unsupported" in near or any(m in msg for m in UNSUPPORTED_PARAM_MARKERS)
+    # "This model does not offer reasoning effort xhigh. Use low, high, or max." (Refuseless
+    # Kimi K3.1, t_58a4be06): a closed level set refusing the level; retry at the route default.
+    return ("unsupported" in near or "does not offer" in near
+            or any(m in msg for m in UNSUPPORTED_PARAM_MARKERS))
 
 
 def _billing_hints(error_msg: str) -> Verdict:

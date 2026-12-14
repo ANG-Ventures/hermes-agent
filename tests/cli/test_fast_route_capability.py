@@ -44,10 +44,10 @@ def test_provider_only_api_mode_inference_contract(provider, expected):
         (
             "openai-codex",
             "codex_responses",
-            "gpt-5.5",
-            True,
+            "gpt-5.5",  # not in the Codex catalog (t_73729dda)
+            False,
             "codex_fast",
-            {"service_tier": "priority"},
+            {},
         ),
         (
             "openai-codex",
@@ -132,7 +132,7 @@ def test_opus_48_proxy_route_stays_unsupported_but_keeps_separate_model_guidance
 
 
 def test_fast_capability_catalog_entries_exist_in_provider_catalogs():
-    from hermes_cli.fast_mode_contracts import CODEX_FAST_LIVE_MEASURED, OPENAI_PRIORITY_SOURCE_MODELS
+    from hermes_cli.fast_mode_contracts import OPENAI_PRIORITY_SOURCE_MODELS
     from hermes_cli.models import FAST_MODE_CAPABILITY_CATALOG, provider_model_ids
 
     catalog_provider = {
@@ -144,9 +144,12 @@ def test_fast_capability_catalog_entries_exist_in_provider_catalogs():
         assert contract["source_url"].startswith("https://")
         assert contract["checked_date"] == "2026-07-12"
         assert "providers" not in contract
+        if family == "codex_fast":
+            # Pinned to the official Codex catalog instead (tests/cli/test_codex_service_tier_table.py);
+            # its ids may postdate the static picker catalog (gpt-6.3-astra).
+            continue
         catalog = set(provider_model_ids(catalog_provider[family]))
-        # Live-measured Codex Fast ids may postdate the static catalog (gpt-6.3-astra).
-        assert set(contract["models"]) - set(CODEX_FAST_LIVE_MEASURED) <= catalog
+        assert set(contract["models"]) <= catalog
 
     # This is source-contract coverage, not merely agreement between two
     # Hermes-owned catalogs. Keep the official snapshot explicit and assert
@@ -177,7 +180,7 @@ def test_codex_fast_contract_retains_documented_request_field():
     contract = FAST_MODE_CAPABILITY_CATALOG["codex_fast"]
     assert contract["source_url"] == "https://developers.openai.com/codex/speed"
     assert resolve_fast_mode_capability(
-        model="gpt-5.5",
+        model="gpt-6.3-astra",
         provider="openai-codex",
         api_mode="codex_responses",
     ).request_overrides == {"service_tier": "priority"}

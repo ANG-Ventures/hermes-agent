@@ -729,8 +729,8 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
     if not isinstance(headers, dict):
         return
     lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
-    if (not lane and provider not in _POOL_AFFINITY_PROVIDERS
-            and not (provider == _provider_of(agent) and _on_affinity_relay(agent))):
+    if (not lane and provider not in _POOL_AFFINITY_PROVIDERS   # t_39f96e9c: lane relays (dlr, bpr tui) too
+            and not (provider == _provider_of(agent) and (_on_affinity_relay(agent) or _on_lane_relay(agent)))):
         return
     served_by = headers.get(_POOL_SERVED_BY_HEADER)
     if lane == "apx":   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N)
@@ -808,7 +808,8 @@ def consume_first_request_headers(agent) -> dict:
         return {}
     # Pooled names only, never the relay-origin rule (t_f2d7a918): a pinned relay face
     # carries its own standing x-hermes-pin-sub, which a fork's one-shot pin must not override.
-    if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS:
+    # t_39f96e9c: the pooled dlr / bpr tui names too (claude-dtlx-N keeps its standing pin).
+    if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS | _POOL_LANE_PROVIDERS:
         agent._first_request_extra_headers = None
         return {}
     agent._fork_pin_sent = bool(pending.get(POOL_PIN_SUB_HEADER))

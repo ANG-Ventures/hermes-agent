@@ -25,6 +25,17 @@ _SILENT_BACKGROUND_HINT = (
     'daemons).'
 )
 
+# display.background_process_agent_notify=empty-success drops a completion that exits 0
+# with empty output. Jobs launched as `( cmd > log 2>&1; echo EXIT=$? >> log )` look exactly
+# like that, so the agent waits for a wake that never comes; say so at launch. The suggested
+# ending re-exits with the saved status: a bare trailing `echo` would make every job exit 0.
+_EMPTY_SUCCESS_NOTIFY_HINT = (
+    'Completion wake mode is empty-success: this job wakes you only if it exits non-zero or '
+    'prints output. If its output is redirected to a file, end the command with a final echo '
+    'to stdout that keeps the exit status (for example: `; rc=$?; echo "done rc=$rc"; exit $rc`) '
+    'or it will finish silently.'
+)
+
 # Homebrewed CI pollers built on `gh pr view --json statusCheckRollup` or
 # `gh pr checks | jq` fail silently in known ways (block-buffered stdout never
 # reaches capture, jq null-key edge cases exit the loop, conclusion-vs-status
@@ -143,6 +154,35 @@ def _register_completion_watcher(process_registry, proc_session, session_key) ->
     process_registry.pending_watchers.append(watcher)
 
 
+def _delivery_agent_notify_mode(proc_session) -> str:
+    """The agent-notify mode completion delivery will apply to *proc_session*, for the launch hint.
+
+    Mirrors the exit branch of the process watcher in ``gateway/run_notifications.py``
+    (``watcher.get("agent_notify_mode") or getattr(session, "agent_notify_mode", "")
+    or self._load_background_agent_notify_mode()``). The watcher descriptor built by
+    ``_register_completion_watcher`` carries no mode, so the order is: the process session's own
+    ``agent_notify_mode``, then the serving runner's ``GatewayRunner._load_background_agent_notify_mode``
+    (the EFFECTIVE config: ``${VAR}`` expansion and the managed overlay). Only with no gateway
+    runner does ``resolve_agent_notify_mode()`` (the raw file) decide. ``""`` when the gateway
+    loader fails, so no hint is promised that delivery may not honour.
+    """
+    own = getattr(proc_session, "agent_notify_mode", "")
+    if own:
+        return own
+    runner_ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
+    runner = runner_ref() if callable(runner_ref) else None
+    loader = getattr(runner, "_load_background_agent_notify_mode", None) if runner is not None else None
+    if callable(loader):
+        try:
+            return str(loader() or "")
+        except Exception:
+            logger.debug("background proc %s: gateway agent-notify mode unreadable",
+                         getattr(proc_session, "id", "?"), exc_info=True)
+            return ""
+    from tools.process_registry import resolve_agent_notify_mode
+    return resolve_agent_notify_mode()
+
+
 def spawn_background_process(
     *, command: str, env: Any, env_type: str, effective_task_id: str, task_id: Optional[str],
     session_key: str, workdir: Optional[str], cwd: str, effective_pty: bool,
@@ -220,6 +260,10 @@ def spawn_background_process(
                 proc_session.completion_output_chars = int(completion_output_chars)
             if proc_session.watcher_platform:
                 _register_completion_watcher(process_registry, proc_session, session_key)
+                if _delivery_agent_notify_mode(proc_session) == "empty-success":
+                    existing = result_data.get("hint", "")
+                    result_data["hint"] = (existing + "\n\n" + _EMPTY_SUCCESS_NOTIFY_HINT if existing
+                                           else _EMPTY_SUCCESS_NOTIFY_HINT)
             if heartbeat_seconds:
                 # Heartbeats ride the same delivery path as the completion notice, so they are
                 # only armed where that notice can actually reach the agent.

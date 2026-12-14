@@ -27,7 +27,6 @@ import json
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -92,29 +91,58 @@ ROUTE_MUTANTS = (
 STEP_COMPONENTS = (*oracle.COMPONENTS, "calls")
 
 
-def _arm(tmp_path: Path, name: str, overrides: dict | None = None, scenario: Path | None = None) -> dict:
-    home = tmp_path / name
-    (home / ".hermes").mkdir(parents=True)
-    out = tmp_path / f"{name}.json"
+def _env(home: Path, overrides: dict | None = None) -> dict:
+    # No PYTHONDONTWRITEBYTECODE: bytecode is read from and written to the checkout's
+    # __pycache__, as for the pytest process itself. With it set, a checkout without bytecode
+    # was recompiled by every arm (~1/3 of an arm's CPU).
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
         "HERMES_HOME": str(home / ".hermes"),
         "PYTHONPATH": str(REPO),
-        "PYTHONDONTWRITEBYTECODE": "1",
     }
     for key in ("TZ", "LANG", "LC_ALL", "SYSTEMROOT", "TMPDIR"):
         if key in os.environ:
             env[key] = os.environ[key]
     if overrides:
         env["KANBAN_ORACLE_MODULE_OVERRIDES"] = json.dumps(overrides)
-    argv = [sys.executable, "-m", "tests.tools.kanban_worker_store_parity", "--out", str(out)]
-    if scenario is not None:
-        argv += ["--scenario", str(scenario)]
-    proc = subprocess.run(argv, cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8",
-                          timeout=900)
-    assert proc.returncode == 0, f"arm {name} failed rc={proc.returncode}:\n{proc.stderr[-4000:]}"
-    return json.loads(out.read_text(encoding="utf-8-sig"))
+    return env
+
+
+def _arms(tmp_path: Path, jobs: dict[str, tuple]) -> dict[str, dict]:
+    """Run every arm (``name -> (overrides, scenario)``), each in its own process and board home.
+
+    The arms are forked from one zygote that pays the interpreter start-up once
+    (``parity.serve``); each child takes the environment a fresh ``python -m
+    tests.tools.kanban_worker_store_parity`` of that arm would get."""
+    spec = []
+    for name, (overrides, scenario) in jobs.items():
+        home = tmp_path / name
+        (home / ".hermes").mkdir(parents=True)
+        spec.append({"name": name, "env": _env(home, overrides), "out": str(tmp_path / f"{name}.json"),
+                     "scenario": str(scenario) if scenario is not None else None,
+                     "log": str(tmp_path / f"{name}.log")})
+    zygote_home = tmp_path / "zygote"
+    (zygote_home / ".hermes").mkdir(parents=True)
+    # longest arm first, so the last ones to start are short and the slots drain together
+    spec.sort(key=lambda j: -len(json.loads(Path(j["scenario"] or parity.SCENARIO_PATH).read_text(
+        encoding="utf-8-sig"))["steps"]))
+    jobs_path, results_path = tmp_path / "jobs.json", tmp_path / "results.json"
+    jobs_path.write_text(json.dumps(spec), encoding="utf-8")
+    workers = min(len(spec), max(2, os.cpu_count() or 2), 12)
+    proc = subprocess.run(
+        [sys.executable, "-m", "tests.tools.kanban_worker_store_parity", "--serve",
+         str(jobs_path), str(results_path), str(workers)],
+        cwd=str(REPO), env=_env(zygote_home), capture_output=True, text=True, encoding="utf-8", timeout=900)
+    assert proc.returncode == 0, f"zygote failed rc={proc.returncode}:\n{proc.stderr[-4000:]}"
+    rcs = json.loads(results_path.read_text(encoding="utf-8"))
+    traces = {}
+    for job in spec:
+        rc = rcs.get(job["name"])
+        log = Path(job["log"]).read_text(encoding="utf-8", errors="replace")
+        assert rc == 0, f"arm {job['name']} failed rc={rc}:\n{log[-4000:]}"
+        traces[job["name"]] = json.loads(Path(job["out"]).read_text(encoding="utf-8-sig"))
+    return traces
 
 
 def _strip_route(step: dict) -> dict:
@@ -142,6 +170,7 @@ def _write(tmp_path: Path, rel: str, text: str) -> Path:
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.slow_test(180, reason="26 real-entrypoint subprocesses, about 190 CPU-s; 43-48 s alone on a 4-CPU slice; 6 of 16 main push runs ran past 60 s beside 3 xdist workers (t_543a22ca)")
 def test_worker_real_entrypoint_parity(tmp_path):
     changed_src = (REPO / TOOLS_REL).read_text(encoding="utf-8-sig")
     scenario = json.loads(parity.SCENARIO_PATH.read_text(encoding="utf-8-sig"))
@@ -169,9 +198,7 @@ def test_worker_real_entrypoint_parity(tmp_path):
         cut = {**scenario, "steps": scenario["steps"][:step_ids.index(first) + 1]}
         cut_path = _write(tmp_path / f"mutant_{i}", "scenario.json", json.dumps(cut))
         jobs[f"mutant_{i}"] = ({parity.TOOLS_MODULE: str(mutant)}, cut_path)
-    with ThreadPoolExecutor(max_workers=min(len(jobs), max(2, os.cpu_count() or 2), 12)) as pool:
-        futures = {name: pool.submit(_arm, tmp_path, name, ov, sc) for name, (ov, sc) in jobs.items()}
-        traces = {name: f.result() for name, f in futures.items()}
+    traces = _arms(tmp_path, jobs)
     changed, baseline = traces["changed"], traces["baseline"]
 
     # 1. fixture validity: every declared effect is present on both arms

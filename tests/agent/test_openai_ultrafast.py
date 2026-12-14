@@ -64,7 +64,7 @@ def test_cli_and_gateway_turn_routes_send_the_static_tier(provider):
     runner._service_tier = "ultrafast"
     rk = {"api_key": "k", "base_url": "https://api.openai.com/v1", "provider": provider, "api_mode": "codex_responses",
           "command": None, "args": [], "credential_pool": None, "max_tokens": None}
-    assert runner._resolve_turn_agent_config("hi", "gpt-6-astra", rk)["request_overrides"] == {"service_tier": "ultrafast"}
+    assert runner._resolve_turn_agent_config("hi", "gpt-6-astra", rk, service_tier=runner._service_tier)["request_overrides"] == {"service_tier": "ultrafast"}
 
 
 def test_cli_refuses_ultrafast_on_a_model_without_it(monkeypatch):

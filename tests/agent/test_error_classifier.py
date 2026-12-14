@@ -1177,6 +1177,9 @@ class TestClassifyApiError:
             "Error code: 400 - {'error': {'message': 'Invalid option: expected one of "
             "\"low\"|\"medium\"|\"high\"|\"xhigh\"|\"max\"', 'type': 'invalid_request_error', "
             "'param': 'reasoning_effort'}}",
+            # Refuseless Kimi K3.1 (t_58a4be06): was format_error -> provider fallback to Claude.
+            "Error code: 400 - {'error': {'message': 'This model does not offer reasoning effort xhigh. "
+            "Use low, high, or max.', 'type': 'invalid_request_error'}}",
         ):
             result = classify_api_error(MockAPIError(msg, status_code=400), provider="custom", model="m")
             assert result.reason == FailoverReason.reasoning_mandatory, msg

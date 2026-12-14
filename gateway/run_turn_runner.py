@@ -1571,7 +1571,7 @@ class TurnRunner:
             enabled_toolsets=ctx.enabled_toolsets, disabled_toolsets=ctx.disabled_toolsets,
             ephemeral_system_prompt=combined_ephemeral or None,
             prefill_messages=runner._prefill_messages or None,
-            reasoning_config=reasoning_config, service_tier=runner._service_tier,
+            reasoning_config=reasoning_config, service_tier=turn_route.get("service_tier"),
             request_overrides=turn_route.get("request_overrides"),
             **provider_routing_agent_kwargs(pr),
             session_id=ctx.session_id, platform=platform_key,
@@ -1710,13 +1710,26 @@ class TurnRunner:
     def _merge_turn_request_overrides(agent, turn_route) -> None:
         """Merge, never overwrite: init-time request overrides (e.g. a custom provider's extra_body)
         must survive every reused-agent turn. Drop only the PREVIOUS turn's routing overrides before
-        layering this turn's, so stale per-turn values never linger."""
-        overrides = dict(getattr(agent, "request_overrides", {}) or {})
+        layering this turn's, so stale per-turn values never linger.
+
+        On an active fallback the tier keys belong to the rung (re-gated at activation), not to this
+        turn's route, which is resolved for the primary: they pass through both steps untouched, even
+        when the values coincide. Primary restore puts the primary's own overrides back (t_73729dda)."""
+        from agent.agent_init import _SERVICE_TIER_OVERRIDE_KEYS
+
+        current = dict(getattr(agent, "request_overrides", {}) or {})
+        overrides = dict(current)
         for key, value in (getattr(agent, "_gateway_turn_request_overrides", {}) or {}).items():
             if overrides.get(key) == value:
                 overrides.pop(key, None)
         turn_overrides = dict(turn_route.get("request_overrides") or {})
         overrides.update(turn_overrides)
+        if getattr(agent, "_fallback_activated", False) is True:
+            for key in _SERVICE_TIER_OVERRIDE_KEYS:
+                if key in current:
+                    overrides[key] = current[key]
+                else:
+                    overrides.pop(key, None)
         agent.request_overrides = overrides
         agent._gateway_turn_request_overrides = turn_overrides
 
@@ -1790,7 +1803,7 @@ class TurnRunner:
                 applied_provider=getattr(agent, "provider", None), applied_model=getattr(agent, "model", None),
             )
             _fw.flush_unconsumed_recovery_row(agent)
-        agent.service_tier = runner._service_tier
+        agent.service_tier = turn_route.get("service_tier")
         self._merge_turn_request_overrides(agent, turn_route)
         runner._bind_route_known(agent, ctx.session_key)
         # Must-deliver notes for THIS turn ride the current user message (api_content sidecar), never
@@ -2500,11 +2513,14 @@ class TurnRunner:
         combined_ephemeral = self._combined_ephemeral_prompt()
         max_iterations = _current_max_iterations()
         try:
-            # A persistent session runs on its intended primary only, every turn (t_470c9456): a fallback or
-            # an unavailable /model override refuses here, before any agent, title call or route change.
+            # ``origin`` is this resolution's own (t_73729dda): a concurrent turn of another session
+            # on the same runner cannot hand this turn its fallback state. A persistent session runs on its
+            # intended primary only, every turn (t_470c9456): any route with ``origin.fallback`` refuses
+            # inside the resolver, before any agent, title call, notice or route change.
             _route_kw = {"refuse_fallback": True} if self._session_is_persistent() else {}
-            model, runtime_kwargs = runner._resolve_session_agent_runtime(
-                source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config, **_route_kw,
+            model, runtime_kwargs, origin = runner._resolve_session_agent_runtime(
+                source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config,
+                with_origin=True, **_route_kw,
             )
             # Stashed by _resolve_session_agent_runtime when the primary's credentials failed and a
             # fallback was resolved before any agent exists (#74349); one-shot per turn.
@@ -2541,9 +2557,14 @@ class TurnRunner:
         pr = runner._provider_routing
         reasoning_config = runner._resolve_session_reasoning_config(source=ctx.source, session_key=ctx.session_key, model=model)
         runner._reasoning_config = reasoning_config
-        runner._service_tier = runner._resolve_session_service_tier(source=ctx.source, session_key=ctx.session_key)
+        # Turn-local: the request's tier is this value, never the shared ``runner._service_tier``
+        # (kept only as the last-resolved display value), which another session's turn may rewrite.
+        service_tier = runner._resolve_session_service_tier(source=ctx.source, session_key=ctx.session_key)
+        runner._service_tier = service_tier
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
-        turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, reasoning_config)
+        turn_route = runner._resolve_turn_agent_config(
+            ctx.message, model, runtime_kwargs, service_tier=service_tier, origin=origin,
+            reasoning_config=reasoning_config)
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )

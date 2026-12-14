@@ -3243,13 +3243,24 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     rates = registry_pricing(route.model)
     if rates is None:
         return None
+
+    def rate(key: str) -> Optional[Decimal]:
+        return Decimal(rates[key]) if key in rates else None
+
+    threshold = rates.get("tier_threshold_tokens")
     return PricingEntry(
         input_cost_per_million=Decimal(rates["input"]),
         output_cost_per_million=Decimal(rates["output"]),
-        cache_read_cost_per_million=Decimal(rates["cache_read"]) if "cache_read" in rates else None,
-        cache_write_cost_per_million=Decimal(rates["cache_write"]) if "cache_write" in rates else None,
+        cache_read_cost_per_million=rate("cache_read"),
+        cache_write_cost_per_million=rate("cache_write"),
         source="official_docs_snapshot",
         pricing_version="model-registry",
+        # pricing.tiers (one-row rollout PR2, t_7864c5a1): the same whole-request tier as a built-in entry.
+        tier_threshold_tokens=int(threshold) if threshold is not None else None,
+        input_cost_per_million_above=rate("input_above"),
+        output_cost_per_million_above=rate("output_above"),
+        cache_read_cost_per_million_above=rate("cache_read_above"),
+        cache_write_cost_per_million_above=rate("cache_write_above"),
     )
 
 
@@ -3651,20 +3662,23 @@ def _multi_request_tier_parts(
         cache_write_tokens=last_usage.cache_write_tokens,
     )
     # The relay reports output only as a sum, so its per-request tier is unknown: price it at the
-    # higher of the two tiers (an upper bound, never an under-bill) and say so.
+    # greater of the two tiers' output rates (an upper bound, never an under-bill; the above-tier
+    # rate is not always the greater one) and say so.
     output_only = CanonicalUsage(output_tokens=usage.output_tokens)
     notes.append(
         "context tier mixed across 2 requests; prompts priced per request, output priced at the "
-        "higher tier (per-request output split unavailable)"
+        "greater of the two tiers' output rates, an upper bound (per-request output split unavailable)"
     )
     priced = [
         _price_buckets(entry, rest, earlier_above, notes),
         _price_buckets(entry, last, last_above, notes),
+        _price_buckets(entry, output_only, False, notes),
         _price_buckets(entry, output_only, True, notes),
     ]
     for part in priced:
         if isinstance(part, CostResult):
             return part
+    priced[2:] = [max(priced[2:], key=lambda part: part[1])]
     return [sum(column, _ZERO) for column in zip(*priced)]
 
 

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from gateway.run_goals import GatewayGoalsMixin
+from gateway.run_turn import RouteOrigin
 from hermes_cli import goals
 
 
@@ -261,11 +262,11 @@ def _run_sync_result(monkeypatch, raw):
 
     monkeypatch.setattr(gateway_run, "_current_max_iterations", lambda: 1)
     runner = SimpleNamespace(
-        _resolve_session_agent_runtime=lambda **_k: ("m", {"provider": "p"}),
+        _resolve_session_agent_runtime=lambda **_k: ("m", {"provider": "p"}, RouteOrigin()),
         _pre_agent_fallback_notice=None, _provider_routing=None,
         _resolve_session_reasoning_config=lambda **_k: None,
         _resolve_session_service_tier=lambda **_k: None,
-        _resolve_turn_agent_config=lambda *a: {},
+        _resolve_turn_agent_config=lambda *a, **_k: {},
         _announce_and_persist_served_route=lambda **_k: None,
         _get_system_prompt_for_channel=lambda *a, **k: "", _ephemeral_system_prompt="")
     ctx = TurnContext(source=SessionSource(platform=Platform.SLACK, chat_id="C1", chat_type="dm"),

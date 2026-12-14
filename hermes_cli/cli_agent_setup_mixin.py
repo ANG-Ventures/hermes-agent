@@ -676,12 +676,13 @@ class CLIAgentSetupMixin:
         overrides = None
         if tier in STATIC_TIERS:
             try:
-                from hermes_cli.models import resolve_fast_mode_capability
+                from hermes_cli.models import fast_gate_base_url, resolve_fast_mode_capability
                 capability = resolve_fast_mode_capability(
                     model=route["model"],
                     provider=runtime["provider"],
                     api_mode=runtime["api_mode"],
                     tier=tier,
+                    base_url=fast_gate_base_url(runtime["provider"], runtime.get("base_url")),
                 )
                 overrides = capability.request_overrides
             except Exception:

@@ -2501,7 +2501,12 @@ def _resolve_runtime_agent_kwargs() -> dict:
         # The entry's model is the one this agent must send (#112600). Carry the fallback notice so the
         # gateway can surface a user-visible provider switch (#74349); the caller must pop
         # ``_fallback_notice`` before forwarding kwargs to AIAgent.
+        # The rung's own tier (``service_tier: priority`` on the entry) rides construction, gated for
+        # the rung's route; normal or omitted sends none. The session's tier is the primary's and
+        # never applies here (t_73729dda): the turn path drops it for a pre-agent rung.
+        from hermes_cli.models import pre_agent_rung_request_overrides
         return {**_runtime_agent_kwargs(runtime), "model": fallback_entry["model"],
+                "request_overrides": pre_agent_rung_request_overrides(runtime, fallback_entry),
                 "_fallback_notice": pre_agent_fallback_notice(
                     _primary_provider, _primary_model,
                     runtime.get("provider") or fallback_entry.get("provider") or "unknown",

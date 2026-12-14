@@ -69,6 +69,67 @@ _STT_CLIPS: "ContextVar[Optional[List[Dict[str, Any]]]]" = ContextVar("_STT_CLIP
 # to a /stop 2 s into STT; Parakeet needs seconds for it).
 STT_AFTER_STOP_TIMEOUT_S = 120.0
 
+# Backoff before each re-attempt of a clip whose STT failed TRANSIENTLY (service not up yet after a
+# gateway restart, connection refused/reset, timeout, HTTP 429/5xx, model still loading): attempts =
+# len + 1. Invalid data, a missing file, an empty transcript and a disabled STT are never retried.
+_STT_RETRY_DELAYS_S: Tuple[float, ...] = (2.0, 5.0)
+_STT_TRANSIENT_RE = re.compile(
+    r"connection (?:error|refused|reset|aborted)|request timeout|timed out|\btimeout\b"
+    r"|\bhttp(?: error)?:? (?:429|5\d\d)\b|error code: (?:429|5\d\d)\b|temporarily unavailable"
+    r"|service unavailable|bad gateway|not ready|overloaded|model failed to load|(?:still|is) loading",
+    re.IGNORECASE,
+)
+
+
+def _stt_error_is_transient(error: Any) -> bool:
+    return bool(_STT_TRANSIENT_RE.search(str(error or "")))
+
+
+# An adapter whose attachment download failed may leave the platform's remote URL in ``media_urls``.
+# That is a download failure, not a speech-service failure: never hand it to STT, never describe it as
+# a local file the agent can open.
+_REMOTE_MEDIA_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+_DOWNLOAD_FAILED_NOTE = ("[voice message could not be transcribed: the audio could not be downloaded from the "
+                         "chat platform. Do not guess at its content; tell the user and ask them to resend it.]")
+
+
+def _is_remote_media_ref(path: Any) -> bool:
+    return bool(_REMOTE_MEDIA_RE.match(str(path or "")))
+
+
+def _voice_corr(event: Any) -> str:
+    """Opaque per-message correlation id for the ``voice_diag`` lines: a hash, never the raw ids."""
+    import hashlib
+    src = getattr(event, "source", None)
+    mid = getattr(event, "message_id", None)
+    if not mid:
+        return f"v-anon{id(event) & 0xffffff:06x}"
+    raw = f"{getattr(getattr(src, 'platform', None), 'value', '')}|{getattr(src, 'chat_id', '')}|{mid}"
+    return "v-" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _voice_diag(stage: str, event: Any, **fields: Any) -> None:
+    """One metadata-only INFO line per voice stage (intake -> transcribed -> model_input), correlated by
+    ``corr``. Carries counts, outcome and retry class only: never content, paths, URLs or keys.
+    A missing ``transcribed`` line after an ``intake`` line means the stage never finished."""
+    replay = bool(getattr(getattr(event, "source", None), "_restart_followup_session", None))
+    extra = " ".join(f"{k}={v}" for k, v in fields.items())
+    logger.info("voice_diag: stage=%s corr=%s restart_replay=%s %s", stage, _voice_corr(event),
+                "yes" if replay else "no", extra)
+
+
+def _voice_diag_summary(clips: List[Dict[str, Any]], n: int, stt_enabled: bool) -> Dict[str, Any]:
+    ok = sum(1 for c in clips if isinstance(c.get("transcript"), str) and c["transcript"].strip())
+    classes = sorted({str(c.get("retry_class") or "none") for c in clips}) or ["none"]
+    if not stt_enabled:
+        outcome = "disabled"
+    elif not clips:
+        outcome = "not_run"
+    else:
+        outcome = "transcribed" if ok == n else ("partial" if ok else "failed")
+    return {"clips": n, "ok": ok, "outcome": outcome, "retry_class": ",".join(classes),
+            "attempts": sum(int(c.get("attempts") or 0) for c in clips)}
+
 
 def _stt_after_stop() -> bool:
     cell = _STT_STOP_CELL.get()
@@ -1953,13 +2014,20 @@ class GatewayInboundMixin:
         _stt_chat_token = _STT_LOG_CHAT.set(str(getattr(source, "chat_id", None) or "unknown"))
         _clips: List[Dict[str, Any]] = []
         _clips_token = _STT_CLIPS.set(_clips)
+        _n = len(dict.fromkeys(audio_paths))
+        _voice_diag("intake", event, clips=_n, via="turn")
         try:
             message_text, _successful_transcripts = await self._stt_surviving_stop(
                 event, message_text, audio_paths, session_id, owner_key,
             )
+        except asyncio.CancelledError:
+            _voice_diag("transcribed", event, clips=_n, outcome="stopped_handed_off")
+            raise
         finally:
             _STT_CLIPS.reset(_clips_token)
             _STT_LOG_CHAT.reset(_stt_chat_token)
+        event._voice_diag = _voice_diag_summary(_clips, _n, getattr(self.config, "stt_enabled", True))
+        _voice_diag("transcribed", event, **event._voice_diag)
         inbound_record.attach_transcript(event, audio_paths, _clips)
         # Echo each successful transcript back immediately when configured so users can verify STT
         # quality in real time. On transcription failure do NOT send a hardcoded notice: that
@@ -2143,11 +2211,18 @@ class GatewayInboundMixin:
         if route and route != session_id:  # compressed meanwhile: the next turn looks it up by the tip
             self._register_voice_persist_barrier(route, asyncio.current_task(), report=False)
         waited_from = time.monotonic()
+        _n = len(dict.fromkeys(audio_paths))
         try:
-            text, _ = await asyncio.wait_for(asyncio.shield(stt), timeout=STT_AFTER_STOP_TIMEOUT_S)
+            text, _tx = await asyncio.wait_for(asyncio.shield(stt), timeout=STT_AFTER_STOP_TIMEOUT_S)
+            if hasattr(event, "_gateway_pending_stt_text") and not _tx:
+                _outcome = "already_prepared"  # the pending path transcribed it and logged its own line
+            else:
+                _outcome = "transcribed" if len(_tx) == _n else ("partial" if _tx else "failed")
+            _voice_diag("transcribed_after_stop", event, clips=_n, ok=len(_tx), outcome=_outcome)
         except asyncio.TimeoutError:
             stt.cancel()
             _stt_log_failed("timeout after stop", waited_from)
+            _voice_diag("transcribed_after_stop", event, clips=_n, outcome="timeout")
             text = self._untranscribed_voice_text(audio_paths, message_text, notes)
         if not session_id:
             return
@@ -2401,6 +2476,10 @@ class GatewayInboundMixin:
             message_text = await self._enrich_inbound_voice(
                 event, source, message_text, audio_paths, session_id=session_id, owner_key=session_key,
             )
+        if audio_paths or _pending_stt_prepared:
+            _diag = getattr(event, "_voice_diag", None) or {}
+            _voice_diag("model_input", event, clips=_diag.get("clips", len(audio_paths)),
+                        outcome=_diag.get("outcome", "unknown"), prepared="yes" if _pending_stt_prepared else "no")
         message_text = self._prepend_inbound_media_file_notes(message_text, audio_file_paths, video_paths)
         message_text = self._prepend_inbound_document_notes(event, message_text)
         # An internal event (async-delegation wake, steered leftover) carries already-rendered text:
@@ -2708,9 +2787,21 @@ class GatewayInboundMixin:
     def _untranscribed_audio_note(path: str) -> str:
         """One minimal neutral marker for every STT failure. Never mention "no STT provider" or setup
         steps — persisted in history they make the model keep volunteering STT-setup advice."""
+        if _is_remote_media_ref(path):
+            return _DOWNLOAD_FAILED_NOTE
         from tools.credential_files import to_agent_visible_cache_path
         agent_path = to_agent_visible_cache_path(os.path.abspath(path))
         return f"[voice message could not be transcribed automatically; the audio is available at: {agent_path}]"
+
+    @staticmethod
+    def _stt_unavailable_note(path: str, attempts: int) -> str:
+        """Terminal note after every transient retry failed: says so, so the model tells the user
+        instead of acting on a neutral marker or the empty-content placeholder."""
+        from tools.credential_files import to_agent_visible_cache_path
+        agent_path = to_agent_visible_cache_path(os.path.abspath(path))
+        return (f"[voice message could not be transcribed: the speech-to-text service was unavailable "
+                f"after {attempts} attempts; the audio is available at: {agent_path}. Do not guess at its "
+                "content; tell the user it could not be transcribed and ask them to resend or type it.]")
 
     async def _transcribe_one_clip(
         self, path: str, transcribe_audio, transcribe_audio_local_fallback, *, started: Optional[float] = None,
@@ -2719,19 +2810,74 @@ class GatewayInboundMixin:
         Every failure logs one ``stt FAILED`` INFO line keyed on ``_STT_LOG_CHAT`` (fork)."""
         if started is None:
             started = time.monotonic()
-        result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
-        if not result.get("success"):
-            fallback = await asyncio.to_thread(transcribe_audio_local_fallback, path)
-            if fallback.get("success"):
-                logger.info("Configured STT failed for %s; recovered with local STT", path)
-                result = fallback
+        if _is_remote_media_ref(path):
+            if (clips := _STT_CLIPS.get()) is not None:
+                clips.append({"path": path, "transcript": None, "provider": None,
+                              "retry_class": "download_failed", "attempts": 0})
+            _stt_log_failed("audio was not downloaded (remote reference); STT not called", started)
+            return None, _DOWNLOAD_FAILED_NOTE
+        attempts = len(_STT_RETRY_DELAYS_S) + 1
+        transient = missing = raised = False
+        for attempt in range(1, attempts + 1):
+            try:
+                try:
+                    result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
+                    transient = False
+                except (ConnectionError, TimeoutError) as exc:  # interrupted mid-request
+                    result = {"success": False, "transcript": "", "error": f"{type(exc).__name__}: {exc}"}
+                    transient = True
+                if not result.get("success"):
+                    fallback = await asyncio.to_thread(transcribe_audio_local_fallback, path)
+                    if fallback.get("success"):
+                        logger.info("Configured STT failed; recovered with local STT (chat=%s)", _STT_LOG_CHAT.get())
+                        result = fallback
+            except Exception as exc:
+                # Any other exception ends the clip, but on THIS attempt: the record carries the real count.
+                logger.error("Transcription error: %s", type(exc).__name__)
+                result = {"success": False, "transcript": "", "error": f"{type(exc).__name__}: {exc}"}
+                transient, raised = False, True
+                break
+            if result.get("success"):
+                break
+            # Missing file first, and match transient wording on the error with the path cut out:
+            # "Audio file not found: .../timeout.ogg" is a missing file, not a timeout.
+            error = str(result.get("error") or "")
+            missing = error.startswith("Audio file not found")
+            # A typed provider classification takes precedence over legacy wording.
+            flag = result.get("transient")
+            if not transient:
+                transient = flag if isinstance(flag, bool) else (
+                    not missing and _stt_error_is_transient(error.replace(os.path.abspath(path), "").replace(path, ""))
+                )
+            transient = transient and not missing
+            if not transient or attempt == attempts:
+                break
+            logger.info("stt retry: chat=%s attempt %d/%d after %.1fs: %s", _STT_LOG_CHAT.get(), attempt + 1,
+                        attempts, time.monotonic() - started,
+                        str(result.get("error")).replace(path, "<audio>")[:200])
+            await asyncio.sleep(_STT_RETRY_DELAYS_S[attempt - 1])
+        error = "" if result.get("success") else str(result.get("error", "unknown error"))
+        if result.get("success"):
+            retry_class = "none" if attempt == 1 else "transient_recovered"
+            if not (result.get("transcript") or "").strip():
+                retry_class = "empty"
+        else:
+            retry_class = ("error" if raised else "transient_exhausted" if transient
+                           else "missing" if missing else "invalid")
         clips = _STT_CLIPS.get()
         if clips is not None:
             clips.append({"path": path, "transcript": result.get("transcript") if result.get("success") else None,
-                          "provider": result.get("provider")})
+                          "provider": result.get("provider"), "retry_class": retry_class, "attempts": attempt})
         if not result["success"]:
-            logger.info("Voice transcription failed for %s: %s", path, result.get("error", "unknown error"))
-            _stt_log_failed(str(result.get("error", "unknown error"))[:200], started)
+            # Metadata only: the error text can name the cached audio path.
+            error = error.replace(os.path.abspath(path), "<audio>").replace(path, "<audio>")
+            if transient:
+                _stt_log_failed(f"gave up after {attempts} attempts: {error}"[:200], started)
+                return None, self._stt_unavailable_note(path, attempts)
+            _stt_log_failed(error[:200], started)
+            if missing:
+                return None, ("[voice message could not be transcribed: the audio file is missing. "
+                              "Do not guess at its content; ask the user to resend it.]")
             return None, self._untranscribed_audio_note(path)
         transcript = result["transcript"]
         # STT may return success=True with an empty/whitespace transcript (silence, cut-off);
@@ -2763,6 +2909,9 @@ class GatewayInboundMixin:
                 _stt_log_failed("stt disabled in config", time.monotonic())
             notes = []
             for path in audio_paths:
+                if _is_remote_media_ref(path):
+                    notes.append(_DOWNLOAD_FAILED_NOTE)
+                    continue
                 abs_path = os.path.abspath(path)
                 duration_str = await _probe_audio_duration(abs_path)
                 suffix = f" (duration: {duration_str})" if duration_str else ""
@@ -2798,9 +2947,12 @@ class GatewayInboundMixin:
                         _STT_LOG_CHAT.get(), len(transcript), time.monotonic() - _stt_started,
                     )
             except Exception as e:
-                logger.error("Transcription error: %s", e)
-                _stt_log_failed(f"{type(e).__name__}: {e}"[:200], _stt_started)
+                logger.error("Transcription error: %s", type(e).__name__)
+                _stt_log_failed(f"{type(e).__name__}: {e}".replace(path, "<audio>")[:200], _stt_started)
                 note = self._untranscribed_audio_note(path)
+                if (clips := _STT_CLIPS.get()) is not None:
+                    clips.append({"path": path, "transcript": None, "provider": None,
+                                  "retry_class": "error", "attempts": 1})
             enriched_parts.append(note)
             if notes_out is not None:
                 notes_out[path] = note
@@ -2836,6 +2988,8 @@ class GatewayInboundMixin:
         )
         _clips: List[Dict[str, Any]] = []
         _clips_token = _STT_CLIPS.set(_clips)
+        _n = len(dict.fromkeys(audio_paths))
+        _voice_diag("intake", event, clips=_n, via="pending")
         try:
             if persist_session_id:
                 enriched_text, successful_transcripts = await self._stt_surviving_stop(
@@ -2843,9 +2997,15 @@ class GatewayInboundMixin:
                 )
             else:
                 enriched_text, successful_transcripts = await self._enrich_message_with_transcription(text, audio_paths)
+        except asyncio.CancelledError:
+            _voice_diag("transcribed", event, clips=_n, outcome="stopped_handed_off" if persist_session_id
+                        else "cancelled")
+            raise
         finally:
             _STT_CLIPS.reset(_clips_token)
             _STT_LOG_CHAT.reset(_stt_chat_token)
+        event._voice_diag = _voice_diag_summary(_clips, _n, getattr(self.config, "stt_enabled", True))
+        _voice_diag("transcribed", event, **event._voice_diag)
         inbound_record.attach_transcript(event, audio_paths, _clips)
         event._gateway_pending_stt_text = enriched_text
         event._gateway_pending_stt_transcripts = list(successful_transcripts)
@@ -2887,7 +3047,11 @@ class GatewayInboundMixin:
             await self._echo_pending_stt_transcripts_once(
                 event, adapter, source, transcripts, metadata=metadata, log_context=log_context
             )
+            _diag = getattr(event, "_voice_diag", None) or {}
+            _voice_diag("handoff", event, clips=_diag.get("clips", "?"), outcome=_diag.get("outcome", "unknown"),
+                        via="pending")
             return enriched_text or text, transcripts
         except Exception as trans_exc:
-            logger.warning("%s transcription failed: %s", log_context, trans_exc)
+            logger.warning("%s transcription failed: %s", log_context, type(trans_exc).__name__)
+            _voice_diag("handoff", event, outcome="error", via="pending", error_class=type(trans_exc).__name__)
             return text, []

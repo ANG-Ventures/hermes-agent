@@ -2228,6 +2228,12 @@ def _reasoning_config_for_wire(agent):
         return cfg
     if ephemeral_off:
         cfg = {**(cfg or {}), "enabled": False, "effort": "none"}
+    # A custom endpoint with a closed level set (providers.<name>.reasoning_efforts) 400s on any
+    # other level; clamp here so the request never leaves with one (t_58a4be06).
+    from agent.custom_provider_efforts import clamp_custom_reasoning_config
+    cfg = clamp_custom_reasoning_config(
+        cfg, getattr(agent, "provider", None), getattr(agent, "model", None),
+        getattr(agent, "base_url", None), getattr(agent, "_custom_providers", None))
     # What actually went out: the reasoning-rejection rung reads it to tell a rejected
     # disable (drop the disable) from a rejected level (drop the reasoning fields).
     agent._wire_reasoning_config = cfg
@@ -3740,7 +3746,7 @@ _SWITCH_STATE_ATTRS = (
     "_anthropic_client", "_is_anthropic_oauth", "client", "_client_kwargs",
     "_use_prompt_caching", "_use_native_cache_layout", "request_overrides",
     "_cached_system_prompt", "_provider_fallback_active",
-    "_provider_fallback_route", "_fallback_model_slot",
+    "_provider_fallback_route", "_fallback_model_slot", "_route_tier_explicit",
 )
 
 
