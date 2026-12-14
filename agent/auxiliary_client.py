@@ -4835,6 +4835,8 @@ def _try_main_agent_model_fallback(
                     reason, failed_provider, main_provider)
         return None, None, ""
     main_base_url = _custom_health_base_url(main_provider)
+    if _skip_cyber(main_provider, main_base_url, "main agent model fallback"):
+        return None, None, ""
     if _failed_backend_skip(
             failed_provider, failed_model, failed_base_url=failed_base_url,
             failure_scope=failure_scope)(main_provider, main_model, main_base_url):
@@ -4949,6 +4951,9 @@ def _try_configured_fallback_chain(
             continue
         fb_model_raw = str(entry.get("model", "")).strip()
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
+        if _skip_cyber(fb_provider, fb_base_url, f"fallback_chain[{i}]"):
+            tried.append(f"fallback_chain[{i}]({fb_provider}) (cyber)")
+            continue
         if skip(fb_provider, fb_model_raw, fb_base_url):
             continue
         if _is_provider_unhealthy(fb_provider, fb_base_url):
@@ -5127,6 +5132,8 @@ def resolve_task_fallback_chain(
             if ident == primary:
                 continue
             entry = resolved
+        if _skip_cyber(entry.get("provider"), entry.get("base_url"), f"fallback_chain[{index}]"):
+            continue
         out.append((index, entry))
     return out
 
@@ -5177,7 +5184,7 @@ def _select_main_fallback_entry(
         if (fb_norm, fb_model.lower()) in (skip_routes or ()):
             continue
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
-        if fb_norm == "auto" or skip(fb_provider, fb_model, fb_base_url):
+        if fb_norm == "auto" or skip(fb_provider, fb_model, fb_base_url) or _skip_cyber(fb_provider, fb_base_url, label):
             tried.append(f"{label} (skipped)")
             continue
         if _is_provider_unhealthy(fb_norm, fb_base_url):
@@ -5322,11 +5329,27 @@ def _main_route_target(runtime: Dict[str, Any], task: Optional[str]) -> Tuple[st
     return main_provider, main_model, runtime_base_url, runtime_api_key, runtime_api_mode
 
 
+def _skip_cyber(provider: Any, base_url: Any = "", where: str = "") -> bool:
+    """True (logged) when an AUTOMATIC route would reach a cyber provider (hermes_cli.cyber_providers): those
+    are opt-in by /model only, so no auto/fallback candidate may send a session's context there (t_2ca37bad).
+    Checks the id, the given base_url, and a named custom provider's configured base_url."""
+    from hermes_cli.cyber_providers import is_cyber_route
+    hit = is_cyber_route(provider, base_url)
+    if not hit and provider:
+        with contextlib.suppress(Exception):
+            hit = is_cyber_route("", _custom_health_base_url(str(provider), str(base_url or "") or None))
+    if hit:
+        logger.info("Auxiliary auto: skipping %s %s (cyber provider, opt-in by /model only)", where or "route", provider)
+    return hit
+
+
 def _try_main_provider_route(
     main_provider: str, main_model: str, runtime_base_url: str, runtime_api_key: Any, runtime_api_mode: str,
 ) -> Optional[Tuple[Any, str, str]]:
     """Step 1: route aux onto the main provider + main model; None if unusable."""
     if not (main_provider and main_model and main_provider not in {"auto", ""}):
+        return None
+    if _skip_cyber(main_provider, runtime_base_url, "main provider"):
         return None
     health_base_url = _custom_health_base_url(main_provider, runtime_base_url or None)
     resolved_provider, explicit_base_url, explicit_api_key = _main_runtime_route(
@@ -5372,6 +5395,9 @@ def _try_discovery_chain() -> Tuple[Optional[OpenAI], Optional[str], str]:
             tried.append(f"{label} (unhealthy)")
             continue
         client, model = try_fn()
+        if client is not None and _skip_cyber(label, str(getattr(client, "base_url", "") or ""), "discovery"):
+            tried.append(f"{label} (cyber)")
+            continue
         if client is not None:
             if tried:
                 logger.info("Auxiliary auto-detect: using %s (%s) — skipped: %s",
@@ -6443,7 +6469,8 @@ def _vision_auto_route(
     # The capability check below must see the id, not a config slot name (``sol``).
     from hermes_cli.model_registry import slot_resolve
     main_model = slot_resolve(main_model)[0]
-    if main_provider and main_provider not in {"auto", "", "moa"}:
+    if main_provider and main_provider not in {"auto", "", "moa"} and not _skip_cyber(
+            main_provider, runtime.get("base_url"), "vision main provider"):
         client, default_model = _vision_main_provider_client(main_provider, main_model, runtime, resolved_model, resolved_api_mode)
         if client is not None:
             return _finalize_vision_client(main_provider, client, default_model, resolved_model, async_mode)

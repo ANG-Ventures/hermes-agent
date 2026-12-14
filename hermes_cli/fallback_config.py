@@ -21,6 +21,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
+from hermes_cli.cyber_providers import is_cyber_entry
+
 logger = logging.getLogger(__name__)
 
 # name -> callable(entry) -> list of chain entries. Populated by plugins.
@@ -215,6 +217,8 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     _LAST_EXPANSION.clear()
 
     def _append(entry: dict[str, Any]) -> None:
+        if is_cyber_entry(entry):  # opt-in by /model only: a fallback never sends context there (t_2ca37bad)
+            return
         identity = _entry_identity(entry)
         if identity in seen:
             return
