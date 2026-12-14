@@ -843,20 +843,19 @@ def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
 def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Optional[str]) -> None:
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
     (field names only — values never leave the DB via this payload)."""
-    if payload.title is not None and not payload.title.strip():
-        raise HTTPException(status_code=400, detail="title cannot be empty")
-    wanted = {"title": payload.title.strip() if payload.title is not None else None, "body": payload.body}
     with kanban_db.write_txn(conn):
-        row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        # Only values that differ from the stored ones: a Save with unchanged text must not
-        # record a new body edit.
-        fields = [f for f in ("title", "body") if wanted[f] is not None and (row is None or wanted[f] != row[f])]
-        if not fields:
-            return
-        conn.execute(
-            f"UPDATE tasks SET {', '.join(f'{f} = ?' for f in fields)} WHERE id = ?",
-            [wanted[f] for f in fields] + [task_id],
-        )
+        sets, vals = [], []
+        if payload.title is not None:
+            if not payload.title.strip():
+                raise HTTPException(status_code=400, detail="title cannot be empty")
+            sets.append("title = ?")
+            vals.append(payload.title.strip())
+        if payload.body is not None:
+            sets.append("body = ?")
+            vals.append(payload.body)
+        vals.append(task_id)
+        conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
+        fields = [f for f in ("title", "body") if getattr(payload, f) is not None]
         kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
     kanban_db.notify_task_updated(conn, task_id, fields, board=board)
 
