@@ -849,7 +849,7 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
     with kanban_db.write_txn(conn):
         row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
         # Only values that differ from the stored ones: a Save with unchanged text must not
-        # record the dashboard as the body's new author.
+        # record a new body edit.
         fields = [f for f in ("title", "body") if wanted[f] is not None and (row is None or wanted[f] != row[f])]
         if not fields:
             return
@@ -857,10 +857,7 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
             f"UPDATE tasks SET {', '.join(f'{f} = ?' for f in fields)} WHERE id = ?",
             [wanted[f] for f in fields] + [task_id],
         )
-        # A standalone dashboard has no session or profile env pin: stamp the dashboard's
-        # own profile so the edit is never anonymous (an already-bound actor still wins).
-        with kanban_db.event_actor(_active_profile_name()):
-            kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
+        kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
     kanban_db.notify_task_updated(conn, task_id, fields, board=board)
 
 
