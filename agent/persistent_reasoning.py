@@ -10,10 +10,19 @@ Routes (evidence in hermes-agent PR for t_470c9456):
 - api.openai.com Responses (``openai`` provider, codex_responses): the documented contract. SUPPORTED.
 - a relay whose provider profile sets ``persistent_reasoning_passthrough = True`` (it forwards the
   Responses body verbatim to api.openai.com): SUPPORTED, opt-in per profile.
-- ChatGPT Codex backend (``openai-codex``): codex-cli 0.177.1, captured against a local fake server,
-  does NOT send ``reasoning.experimental``; it sends ``reasoning.effort = "disabled"`` plus a
-  developer message carrying the catalog's ``persistent_turn_budget`` text and an absolute
-  deadline. That encoding is unverified against the backend from here, so the route is REFUSED.
+- ChatGPT subscription through the official Codex App Server (``openai-codex`` with ``api_mode ==
+  "codex_app_server"``, i.e. ``/codex-runtime on``): SUPPORTED, gated per turn. The official
+  contract is ``turn/start.effort = "persistent"`` (codex-rs rust-v0.177.4
+  ``app-server-protocol/src/protocol/v2/turn.rs``; the client itself maps it to the wire and adds the
+  catalog's ``persistent_turn_budget``). Before any ``turn/start`` the session proves, on the live
+  client: the app-server is codex >= 0.177.1 (``initialize.userAgent``), ``account/read`` reports a
+  ChatGPT sign-in (an API key would bill the paid API, refused), the thread's provider is codex's
+  built-in ``openai`` (ChatGPT auth routes it to chatgpt.com/backend-api/codex), and ``model/list``
+  offers ``persistent`` for the model. Any miss refuses before ``turn/start``; nothing falls back.
+- ChatGPT Codex backend over Hermes's own Responses client (``openai-codex``, ``codex_responses``):
+  the client would have to imitate codex's prompt encoding (codex-cli 0.177.1 sends
+  ``reasoning.effort = "disabled"`` plus a deadline developer message). REFUSED; the refusal names
+  ``/codex-runtime on``.
 - chat/completions routes (``cpa``, every other ``chat_completions`` provider): the body has no
   ``reasoning`` object to carry ``experimental``; cpa 7be22c060b06 copies ``reasoning_effort``
   verbatim into ``reasoning.effort`` and has no persistent handling. REFUSED.
@@ -33,6 +42,16 @@ PERSISTENT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
 #: Client-side bound for one persistent request: the 24h server deadline plus 15 min for queueing and
 #: the step that may finish after the cutoff. Replaces the minutes-scale stale/idle watchdogs.
 PERSISTENT_REQUEST_TIMEOUT_S = 24 * 3600 + 900
+#: Oldest codex app-server proven to accept ``turn/start.effort = "persistent"`` (catalog + capture, t_470c9456).
+MIN_CODEX_PERSISTENT_VERSION = (0, 177, 1)
+#: codex's built-in provider id; with a ChatGPT sign-in it targets chatgpt.com/backend-api/codex
+#: (codex-rs ``model-provider-info/src/lib.rs``).
+CODEX_CHATGPT_PROVIDER_ID = "openai"
+#: How often a waiting persistent App Server turn refreshes agent liveness (the gateway inactivity
+#: watchdog then sees a live turn; the single turn deadline above bounds it instead).
+PERSISTENT_WAIT_TICK_S = 60.0
+_APP_SERVER_GUIDANCE = ("for the ChatGPT subscription use provider `openai-codex` with `/codex-runtime on` "
+                        "(official Codex App Server); for the API use provider `openai`")
 
 _OPENAI_API_HOST = "api.openai.com"
 _PERSISTENT_CONFIG = {"enabled": True, "persistent": True}
@@ -104,15 +123,23 @@ def route_verdict(*, provider: Any, model: Any, base_url: Any, api_mode: Any,
     if wire not in PERSISTENT_MODELS:
         return Verdict(False, f"persistent reasoning is GPT-6.3 Astra only; this session's model is "
                               f"`{wire or model or 'unset'}`")
+    name = str(provider or "").strip().lower()
     if not api_mode:
         return Verdict(False, f"the route of provider `{provider}` could not be resolved (no api_mode)")
+    if api_mode == "codex_app_server":
+        if name != "openai-codex":
+            return Verdict(False, f"the Codex App Server trial is for provider `openai-codex` (ChatGPT sign-in); "
+                                  f"this session's provider is `{provider}`")
+        return Verdict(True, "official Codex App Server, turn/start effort=persistent on the ChatGPT subscription; "
+                             "ChatGPT sign-in and catalog support are checked before every turn")
     if api_mode != "codex_responses":
         return Verdict(False, f"provider `{provider}` sends {api_mode}, not the Responses API: chat/completions has "
-                              "no reasoning.experimental field (cpa copies reasoning_effort verbatim)")
-    if is_codex_backend or str(provider or "").strip().lower() == "openai-codex":
-        return Verdict(False, "the ChatGPT Codex backend uses a different, unverified encoding "
+                              f"no reasoning.experimental field (cpa copies reasoning_effort verbatim); "
+                              f"{_APP_SERVER_GUIDANCE}")
+    if is_codex_backend or name == "openai-codex":
+        return Verdict(False, "Hermes's own ChatGPT Codex client would have to imitate codex's private encoding "
                               "(codex-cli 0.177.1 sends reasoning.effort=disabled plus a deadline developer message); "
-                              "use the `openai` API provider")
+                              "run `/codex-runtime on` so the official Codex App Server sends it")
     if _host(base_url) == _OPENAI_API_HOST:
         return Verdict(True, "api.openai.com Responses: reasoning.experimental.persistent.deadline=24h + clock tool")
     profile = _profile(provider)
@@ -122,10 +149,14 @@ def route_verdict(*, provider: Any, model: Any, base_url: Any, api_mode: Any,
                           f"`{provider}` does not declare persistent_reasoning_passthrough")
 
 
-def selection_verdict(provider: Any, model: Any, *, base_url: Any = None, api_mode: Any = None) -> Verdict:
+def selection_verdict(provider: Any, model: Any, *, base_url: Any = None, api_mode: Any = None,
+                      runtime: Any = None) -> Verdict:
     """``route_verdict`` for a slash command that knows only the session's provider/model (base_url/api_mode
-    when the surface has them). Unknown pieces come from the provider profile; still fails closed."""
+    when the surface has them). Unknown pieces come from the provider profile; still fails closed.
+    ``runtime`` is ``model.openai_runtime``: ``codex_app_server`` puts an ``openai-codex`` session on the App Server."""
     name = str(provider or "").strip().lower()
+    if name == "openai-codex" and str(runtime or "").strip().lower() == "codex_app_server":
+        api_mode = "codex_app_server"
     profile = _profile(name)
     if api_mode is None:
         api_mode = getattr(profile, "api_mode", None) if profile is not None else None
@@ -185,6 +216,60 @@ def apply_wire(kwargs: dict) -> dict:
     return kwargs
 
 
+def _codex_version(user_agent: Any) -> Optional[tuple[int, int, int]]:
+    """``(major, minor, patch)`` from ``initialize.userAgent`` (``<originator>/<semver> (...)``), else None."""
+    import re
+
+    match = re.search(r"/(\d+)\.(\d+)\.(\d+)", str(user_agent or ""))
+    return tuple(int(g) for g in match.groups()) if match else None  # type: ignore[return-value]
+
+
+def app_server_preflight(request: Any, *, init_result: Any, thread_model_provider: Any, model: Any,
+                         max_pages: int = 10) -> tuple[Optional[str], dict]:
+    """Prove a Codex App Server can run a persistent turn on the ChatGPT subscription, BEFORE ``turn/start``.
+
+    ``request(method, params)`` is the live JSON-RPC client. Returns ``(refusal, facts)``: ``refusal`` is a
+    reason string (the caller sends nothing further) or None; ``facts`` carries what was read
+    (``default_effort`` of the model, for the switch back). Every unknown answer refuses."""
+    facts: dict = {}
+    version = _codex_version((init_result or {}).get("userAgent") if isinstance(init_result, dict) else None)
+    if version is None or version < MIN_CODEX_PERSISTENT_VERSION:
+        have = ".".join(map(str, version)) if version else "unknown"
+        need = ".".join(map(str, MIN_CODEX_PERSISTENT_VERSION))
+        return f"the Codex App Server is {have}; persistent needs codex >= {need} (update the codex CLI)", facts
+    account_result = request("account/read", {})
+    account = account_result.get("account") if isinstance(account_result, dict) else None
+    kind = account.get("type") if isinstance(account, dict) else None
+    if kind != "chatgpt":
+        what = "not signed in" if account is None else f"signed in with `{kind}`"
+        return (f"Codex is {what}; the persistent subscription trial needs a ChatGPT sign-in (`codex login`). "
+                "Refused rather than bill the paid API"), facts
+    facts["plan_type"] = account.get("planType")
+    if str(thread_model_provider or "") != CODEX_CHATGPT_PROVIDER_ID:
+        return (f"the Codex thread uses model provider `{thread_model_provider or 'unknown'}`, not codex's built-in "
+                f"`{CODEX_CHATGPT_PROVIDER_ID}` (ChatGPT backend)"), facts
+    wire = _wire_model(model)
+    entry, cursor = None, None
+    for _ in range(max_pages):
+        page = request("model/list", {"includeHidden": True, **({"cursor": cursor} if cursor else {})})
+        for candidate in (page.get("data") or []) if isinstance(page, dict) else []:
+            if isinstance(candidate, dict) and wire in {str(candidate.get("model") or ""), str(candidate.get("id") or "")}:
+                entry = candidate
+                break
+        cursor = page.get("nextCursor") if isinstance(page, dict) else None
+        if entry is not None or not cursor:
+            break
+    if entry is None:
+        return f"the signed-in ChatGPT catalog (model/list) does not list `{wire}`", facts
+    efforts = {str((opt or {}).get("reasoningEffort") or "") for opt in entry.get("supportedReasoningEfforts") or []
+               if isinstance(opt, dict)}
+    if PERSISTENT not in efforts:
+        return (f"the signed-in ChatGPT catalog does not offer `persistent` for `{wire}` "
+                f"(offers: {', '.join(sorted(e for e in efforts if e)) or 'none'})"), facts
+    facts["default_effort"] = entry.get("defaultReasoningEffort")
+    return None, facts
+
+
 def display_label() -> str:
     return f"{PERSISTENT} ({PERSISTENT_DEADLINE} deadline, session only)"
 
@@ -198,5 +283,6 @@ __all__ = [
     "PERSISTENT", "PERSISTENT_DEADLINE", "PERSISTENT_MODELS", "PERSISTENT_REQUEST_TIMEOUT_S",
     "PersistentReasoningUnsupported", "Verdict", "persistent_config", "is_persistent_config", "strip_for_child",
     "route_verdict", "selection_verdict", "agent_verdict", "raise_unless", "require_supported", "is_persistent_wire",
-    "apply_wire", "display_label", "parse_selection",
+    "apply_wire", "display_label", "parse_selection", "MIN_CODEX_PERSISTENT_VERSION", "CODEX_CHATGPT_PROVIDER_ID",
+    "PERSISTENT_WAIT_TICK_S", "app_server_preflight",
 ]

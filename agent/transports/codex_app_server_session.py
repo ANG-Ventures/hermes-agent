@@ -56,6 +56,8 @@ class TurnResult:
     compacted: bool = False
     # Codex likely wedged (turn timeout, dead subprocess, token refresh failure): caller respawns next turn.
     should_retire: bool = False
+    # Persistent preflight refused before ``turn/start``: nothing was sent to the model (t_470c9456).
+    refused: bool = False
 
 
 # Some codex versions stream ``<turn_aborted>`` as raw agentMessage text when an
@@ -256,6 +258,14 @@ class CodexAppServerSession:
         # approval params don't carry the changeset, so this feeds the prompt summary.
         self._pending_file_changes: dict[str, str] = {}
         self._closed = False
+        # What the app-server reported at handshake / thread start-resume, for the persistent preflight
+        # and the switch back: turn/start effort+model overrides persist into later turns of the thread.
+        self._init_result: dict = {}
+        self._thread_model: Optional[str] = None
+        self._thread_model_provider: Optional[str] = None
+        self._thread_effort: Optional[str] = None
+        self._base_model: Optional[str] = None
+        self._base_effort: Optional[str] = None
 
     def ensure_started(self) -> str:
         """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
@@ -265,7 +275,8 @@ class CodexAppServerSession:
             return self._thread_id
         if self._client is None:
             self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home, env=self._env)
-            self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
+            init = self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
+            self._init_result = init if isinstance(init, dict) else {}
         # Permissions are NOT sent on thread/start: codex gates ``thread/start.permissions``
         # behind experimentalApi + a matching ``[permissions]`` table in ~/.codex/config.toml.
         # Hermes supplies the agent identity through its own system prompt; ``personality: "none"`` strips
@@ -291,6 +302,7 @@ class CodexAppServerSession:
                 raise CodexAppServerError(
                     code=-32603, message=f"codex thread/start returned no thread id (payload keys: {sorted(result.keys())})",
                 )
+            self._record_thread_settings(result)
             logger.info("codex app-server thread started: id=%s profile=%s cwd=%s", thread_id[:8], self._permission_profile, self._cwd)
         self._thread_id = thread_id
         return thread_id
@@ -306,7 +318,14 @@ class CodexAppServerSession:
         thread_id = _extract_thread_id(result)
         if thread_id != wanted:
             raise CodexThreadResumeError(wanted, f"app-server answered with thread {str(thread_id)[:8]!r}")
+        self._record_thread_settings(result)
         return wanted
+
+    def _record_thread_settings(self, result: dict) -> None:
+        """thread/start|resume carry the thread's model, provider and reasoning effort (codex 0.177)."""
+        self._thread_model = self._base_model = result.get("model") or None
+        self._thread_model_provider = result.get("modelProvider") or None
+        self._thread_effort = self._base_effort = result.get("reasoningEffort") or None
 
     def close(self) -> None:
         if self._closed:
@@ -448,6 +467,8 @@ class CodexAppServerSession:
     def run_turn(
         self, user_input: Any, *, turn_timeout: float = 600.0,
         notification_poll_timeout: float = 0.25, post_tool_quiet_timeout: float = 90.0,
+        effort: Optional[str] = None, model: Optional[str] = None, restore_effort: Optional[str] = None,
+        wait_tick: Optional[Callable[[float], None]] = None,
     ) -> TurnResult:
         """Send a user message and block until turn/completed, bridging approvals and projecting items.
 
@@ -456,6 +477,14 @@ class CodexAppServerSession:
         waiting. Wire silence is not evidence of a wedged process: after a large tool output codex can
         reason for minutes without emitting a single event while the app-server still answers RPCs
         (#112928). Only subprocess death or ``turn_timeout`` retires the session.
+
+        ``effort="persistent"`` (with ``model``) runs the official persistent turn: the preflight in
+        :func:`agent.persistent_reasoning.app_server_preflight` must pass first, else the result is
+        ``refused`` and no ``turn/start`` is sent. Codex keeps turn/start effort/model for later turns, so
+        the first non-persistent turn after one sends ``restore_effort`` (else the thread's original
+        effort, else the catalog default, else ``medium``) and the original model. ``wait_tick(remaining_s)``
+        is called on every poll of the turn loop; ``turn_timeout`` is ONE deadline for the whole turn,
+        tool calls included.
         """
         result = TurnResult()
         if self._start_for(result):
@@ -464,20 +493,60 @@ class CodexAppServerSession:
             if self._interrupt_event.is_set():
                 result.interrupted = True
             else:
-                input_items, result.submitted_user_text = _build_turn_input(user_input)
-                ts = self._request_for(
-                    result, "turn/start",
-                    {"threadId": self._thread_id, "input": input_items},
-                    "turn/start",
-                )
-                if ts is not None:
-                    self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout, post_tool_quiet_timeout)
+                overrides = self._turn_overrides(result, effort, model, restore_effort)
+                if overrides is not None:
+                    input_items, result.submitted_user_text = _build_turn_input(user_input)
+                    ts = self._request_for(
+                        result, "turn/start",
+                        {"threadId": self._thread_id, "input": input_items, **overrides},
+                        "turn/start",
+                    )
+                    if ts is not None:
+                        if "effort" in overrides:
+                            self._thread_effort = overrides["effort"]
+                        if "model" in overrides:
+                            self._thread_model = overrides["model"]
+                        self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout,
+                                               post_tool_quiet_timeout, wait_tick=wait_tick)
         self._interrupt_event.clear()
         return result
 
+    def _turn_overrides(self, result: TurnResult, effort: Optional[str], model: Optional[str],
+                        restore_effort: Optional[str]) -> Optional[dict]:
+        """turn/start effort/model fields for this turn; None = refused (``result`` says why)."""
+        from agent import persistent_reasoning as pr
+
+        if effort == pr.PERSISTENT:
+            def call(method: str, params: dict) -> dict:
+                return self._client.request(method, params, timeout=15)
+
+            try:
+                refusal, facts = pr.app_server_preflight(
+                    call, init_result=self._init_result, thread_model_provider=self._thread_model_provider,
+                    model=model)
+            except (CodexAppServerError, TimeoutError) as exc:
+                refusal, facts = f"the Codex App Server preflight failed ({exc})", {}
+            if refusal is not None:
+                result.refused = True
+                result.error = (f"Persistent reasoning refused: {refusal}. Nothing was sent. "
+                                "Switch back with `/reasoning medium` (or `/reasoning reset`).")
+                return None
+            if self._base_effort in (None, pr.PERSISTENT) and facts.get("default_effort"):
+                self._base_effort = facts["default_effort"] if facts["default_effort"] != pr.PERSISTENT else None
+            return {"effort": pr.PERSISTENT, "model": pr._wire_model(model)}
+        if effort is not None:
+            raise ValueError(f"unsupported per-turn effort {effort!r}")
+        if self._thread_effort != pr.PERSISTENT:
+            return {}  # never persistent on this thread: today's request shape, unchanged
+        back = restore_effort or (self._base_effort if self._base_effort != pr.PERSISTENT else None) or "medium"
+        overrides: dict = {"effort": back}
+        if self._base_model and self._thread_model != self._base_model:
+            overrides["model"] = self._base_model
+        return overrides
+
     def _run_started_turn(
         self, result: TurnResult, ts: dict, turn_timeout: float, notification_poll_timeout: float,
-        post_tool_quiet_timeout: float,
+        post_tool_quiet_timeout: float, wait_tick: Optional[Callable[[float], None]] = None,
     ) -> None:
         """Drive an accepted ``turn/start`` to completion: quiet warning, approvals, projection."""
         projector = CodexEventProjector()
@@ -489,8 +558,15 @@ class CodexAppServerSession:
         # Observability only — it never interrupts or retires (see run_turn docstring).
         last_tool_completion_at: Optional[float] = None
 
+        turn_deadline = time.monotonic() + turn_timeout
+
         def warn_if_quiet() -> bool:
             nonlocal last_tool_completion_at
+            if wait_tick is not None:
+                try:
+                    wait_tick(max(0.0, turn_deadline - time.monotonic()))
+                except Exception:  # pragma: no cover - liveness hook is best-effort
+                    logger.debug("codex wait_tick raised", exc_info=True)
             if last_tool_completion_at is None or (time.monotonic() - last_tool_completion_at) <= post_tool_quiet_timeout:
                 return False
             last_tool_completion_at = None

@@ -13,7 +13,7 @@ import threading
 import time
 from contextlib import suppress
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
@@ -697,6 +697,25 @@ def _finish_codex_turn(agent, turn, messages: List[Dict[str, Any]], *, original_
     return usage_result
 
 
+def _persistent_wait_ticker(agent, *, interval: Optional[float] = None, clock=time.monotonic):
+    """``wait_tick`` for a persistent App Server turn: refresh agent liveness at most every ``interval`` s,
+    so the gateway inactivity watchdog (agent.gateway_timeout) does not end a turn that is still inside
+    its single 24h+15m deadline. Only these turns get it; every other turn keeps the watchdog as is."""
+    from agent.persistent_reasoning import PERSISTENT_WAIT_TICK_S
+    every = PERSISTENT_WAIT_TICK_S if interval is None else interval
+    last = [float("-inf")]
+
+    def tick(remaining_s: float) -> None:
+        now = clock()
+        if now - last[0] < every:
+            return
+        last[0] = now
+        touch = getattr(agent, "_touch_activity", None)
+        if callable(touch):
+            touch(f"codex persistent turn: waiting ({int(remaining_s)}s left of the 24h deadline)", progress=False)
+    return tick
+
+
 def run_codex_app_server_turn(agent, *, user_message: str, original_user_message: Any, messages: List[Dict[str, Any]],
                               effective_task_id: str, should_review_memory: bool = False) -> Dict[str, Any]:
     """Hand the turn to a ``codex app-server`` subprocess and project its events into ``messages``.
@@ -707,10 +726,26 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         from agent.conversation_compression import _checkpoint_blocked
         raise _checkpoint_blocked("codex_app_server owns the authoritative thread and compacts it "
                                   "without a truthful pre-compaction transcript boundary")
+    from agent import persistent_reasoning as _persistent
+    turn_kwargs: Dict[str, Any] = {}
+    if _persistent.is_persistent_config(getattr(agent, "reasoning_config", None)):
+        # Session-only persistent trial (t_470c9456): refuse before any spawn on an unproven route.
+        try:
+            _persistent.require_supported(agent)
+        except _persistent.PersistentReasoningUnsupported as exc:
+            return _turn_result(_consume_user_interrupt(agent), messages, api_calls=0, completed=False,
+                                error=str(exc), final_response=str(exc))
+        turn_kwargs = {"effort": _persistent.PERSISTENT, "model": getattr(agent, "model", None),
+                       "turn_timeout": float(_persistent.PERSISTENT_REQUEST_TIMEOUT_S),
+                       "wait_tick": _persistent_wait_ticker(agent)}
+    else:
+        effort = (getattr(agent, "reasoning_config", None) or {}).get("effort")
+        if isinstance(effort, str) and effort:
+            turn_kwargs = {"restore_effort": effort}  # used only when leaving a persistent turn
     _ensure_codex_session(agent, messages)
     try:
         _start_codex_thread(agent)
-        turn = agent._codex_session.run_turn(user_input=user_message)
+        turn = agent._codex_session.run_turn(user_input=user_message, **turn_kwargs)
     except Exception as exc:
         logger.exception("codex app-server turn failed")
         _close_codex_session(agent)
@@ -718,6 +753,9 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
             _consume_user_interrupt(agent), messages, api_calls=0, completed=False, error=str(exc),
             final_response=f"Codex app-server turn failed: {exc}. Fall back to default runtime with `/codex-runtime auto`.",
         )
+    if getattr(turn, "refused", False):
+        return _turn_result(_consume_user_interrupt(agent), messages, api_calls=0, completed=False,
+                            error=turn.error, final_response=turn.error)
     interrupt = _consume_user_interrupt(agent, turn.interrupted)
     # Wedged client (turn deadline blown, OAuth refresh died, subprocess exited): retire it. Post-tool
     # silence alone no longer retires — it only logs a warning (#112928).
