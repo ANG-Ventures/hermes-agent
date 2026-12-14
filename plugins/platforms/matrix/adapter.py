@@ -1543,6 +1543,9 @@ class MatrixAdapter(BasePlatformAdapter):
                     await client.sync_store.put_next_batch(None)
                 else:
                     if sync_data is None:
+                        # Until a full-state sync answers, the saved room list is our membership: an
+                        # incremental /sync omits idle rooms, and the next checkpoint must not drop them.
+                        self._joined_rooms.update(self._catchup_rooms or ())
                         self._needs_initial_sync = True
                         logger.warning("Matrix: initial sync unavailable; the sync loop resumes from the saved cursor")
                         return
@@ -2104,7 +2107,8 @@ class MatrixAdapter(BasePlatformAdapter):
             try:
                 # 45s outer cap guards TCP-level hangs the 30s long-poll timeout cannot catch.
                 # mautrix raises on every non-2xx, so a non-dict here is never an error object.
-                sync_data = await asyncio.wait_for(client.sync(since=next_batch, timeout=30000), timeout=45.0)
+                sync_data = await asyncio.wait_for(client.sync(
+                    since=next_batch, timeout=30000, full_state=self._needs_initial_sync), timeout=45.0)
                 if isinstance(sync_data, dict):
                     next_batch = await self._absorb_sync(client, sync_data, since=next_batch) or next_batch
                     await asyncio.sleep(0)  # let fresh invite joins start before the next sync
@@ -2131,7 +2135,9 @@ class MatrixAdapter(BasePlatformAdapter):
         self._last_sync_ts = time.time()
         rooms_join = sync_data.get("rooms", {}).get("join", {})
         known = set(self._joined_rooms) if self._catchup_rooms is None else set(self._catchup_rooms)
-        if rooms_join or initial:
+        rooms_left = sync_data.get("rooms", {}).get("leave", {})
+        if rooms_join or rooms_left or initial:
+            self._joined_rooms.difference_update(rooms_left.keys())
             self._joined_rooms.update(rooms_join.keys())
             self._invalidate_room_identities()
         nb = sync_data.get("next_batch")  # incremental syncs resume from here

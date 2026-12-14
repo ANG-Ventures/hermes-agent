@@ -63,9 +63,16 @@ class FakeHomeserver:
         self.window = None  # per-room timeline cap for incremental syncs (limited=true beyond it)
         self.messages_calls = []
         self.messages_error = None
+        self.full_state = False  # set by FakeClient.sync for the call in flight
+        self.left = {}  # room_id -> position of our leave
+
+    def leave_room(self, room_id):
+        del self.rooms[room_id]
+        self.left[room_id] = self.pos
 
     def add_room(self, room_id, members):
         self.rooms[room_id] = {"members": list(members), "joined_at": self.pos}
+        self.left.pop(room_id, None)
 
     def post(self, room_id, sender, content, *, age_seconds=0.0, event_id=None):
         self.pos += 1
@@ -96,12 +103,18 @@ class FakeHomeserver:
                 join[room_id] = {"timeline": {"events": timeline}}
                 continue
             items = [(p, ev) for p, r, ev in self.events if r == room_id and p > after]
+            if not items and not self.full_state:
+                continue  # an incremental /sync leaves out rooms with nothing new
             entry = {"events": [ev for _, ev in items]}
             if self.window and len(items) > self.window:
                 items = items[-self.window:]
                 entry = {"events": [ev for _, ev in items], "limited": True, "prev_batch": f"s{items[0][0] - 1}"}
             join[room_id] = {"timeline": entry}
-        return {"rooms": {"join": join}, "next_batch": f"s{self.pos}"}
+        rooms = {"join": join}
+        leave = {r: {"timeline": {"events": []}} for r, p in self.left.items() if after is not None and p >= after}
+        if leave:
+            rooms["leave"] = leave
+        return {"rooms": rooms, "next_batch": f"s{self.pos}"}
 
     def messages(self, room_id, query):
         """GET /rooms/{id}/messages?dir=b&from=&to=&limit= (backwards pagination)."""
@@ -154,6 +167,7 @@ class FakeClient:
         return types.SimpleNamespace(user_id=BOT, device_id="DEVTEST")
 
     async def sync(self, since=None, timeout=30000, full_state=False, **_):
+        self.server.full_state = full_state
         return self.server.sync(since)
 
     def handle_sync(self, data):
@@ -236,7 +250,8 @@ async def _sync_once(adapter):
     client = adapter._client
     since = await client.sync_store.get_next_batch()
     kwargs = {"since": since} if "since" in inspect.signature(adapter._absorb_sync).parameters else {}
-    return await adapter._absorb_sync(client, await client.sync(since=since, timeout=0), **kwargs)
+    full_state = bool(getattr(adapter, "_needs_initial_sync", False))
+    return await adapter._absorb_sync(client, await client.sync(since=since, timeout=0, full_state=full_state), **kwargs)
 
 
 def _texts(adapter):
@@ -715,3 +730,102 @@ async def test_offline_unlisted_sender_keeps_its_identity_for_gateway_auth(serve
     b = await _run(fake_mods, allowed_users=ALICE)
     assert [(e.text, e.source.user_id) for e in b.captured] == [("from-mallory", MALLORY), ("from-alice", ALICE)]
     await b.disconnect()
+
+
+def _cursor_rooms(adapter):
+    """Rooms in the checkpoint as written to disk (after the writer thread has flushed it)."""
+    assert adapter._cursor_writer.wait_idle()
+    return json.loads(adapter._sync_cursor_path().read_text(encoding="utf-8-sig"))["rooms"]
+
+
+def _sparse_incremental(server):
+    """The homeserver answers the next incremental /sync with only the rooms that changed,
+    whatever full_state says (the worst case for the deferred initial sync)."""
+    real = server.sync
+
+    def sparse(since):
+        data = real(since)
+        if since is not None:
+            data["rooms"]["join"] = {r: v for r, v in data["rooms"]["join"].items() if v["timeline"]["events"]}
+        return data
+
+    server.sync = sparse
+    return real
+
+
+@pytest.mark.asyncio
+async def test_deferred_startup_sync_keeps_idle_rooms_in_checkpoint(server, fake_mods):
+    """Two-room cursor -> 502 through connect -> DM-only incremental sync -> flushed save ->
+    fresh process: offline text and audio in the idle group room reach the agent once."""
+    a = await _run(fake_mods)
+    await _go_down(a)
+    assert _cursor_rooms(a) == sorted([DM, GROUP])
+    server.text(DM, "offline-A", age_seconds=60)
+    server.sync_failures = [FakeMatrixError(502, None, "Bad Gateway")] * 3  # every startup attempt
+    b = await _run(fake_mods)
+    assert b.captured == []
+    real = _sparse_incremental(server)
+    await _sync_once(b)
+    assert _texts(b) == ["offline-A"]
+    rooms_after_sparse_batch = _cursor_rooms(b)  # flushed to disk before the process stops
+    await _go_down(b)
+    server.sync = real
+    server.text(GROUP, "offline group text", age_seconds=60)
+    server.media["mxc://example.org/voice-g"] = b"OggS-group"
+    server.post(GROUP, ALICE, {
+        "msgtype": "m.audio", "body": "voice.ogg", "url": "mxc://example.org/voice-g",
+        "info": {"mimetype": "audio/ogg", "size": 10}, "org.matrix.msc3245.voice": {}}, age_seconds=50)
+    c = await _run(fake_mods)
+    assert len(c.captured) == 2 and c.captured[0].text == "offline group text"
+    assert c.captured[1].message_type == MessageType.VOICE
+    assert open(c.captured[1].media_urls[0], "rb").read() == b"OggS-group"
+    await _sync_once(c)
+    assert len(c.captured) == 2
+    await _go_down(c)
+    d = await _run(fake_mods)
+    assert d.captured == []  # delivered once across all restarts
+    await d.disconnect()
+    assert rooms_after_sparse_batch == sorted([DM, GROUP])  # the idle group survived the DM-only batch
+
+
+@pytest.mark.asyncio
+async def test_deferred_startup_sync_asks_for_full_state(server, fake_mods):
+    a = await _run(fake_mods)
+    await _go_down(a)
+    server.sync_failures = [FakeMatrixError(502, None, "Bad Gateway")] * 3
+    b = await _run(fake_mods)
+    real, seen = server.sync, []
+
+    def one_sync(since):  # let the real sync loop run one /sync, then stop it
+        seen.append(server.full_state)
+        b._closing = True
+        return real(since)
+
+    server.sync = one_sync
+    await b._sync_loop()
+    assert seen == [True]  # the deferred initial sync is a full-state one
+    b._closing = False
+    await b._sync_loop()
+    assert seen == [True, False]  # later syncs are incremental
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_room_left_while_down_leaves_checkpoint_and_rejoin_skips_history(server, fake_mods):
+    a = await _run(fake_mods)
+    await _go_down(a)
+    server.leave_room(GROUP)
+    server.sync_failures = [FakeMatrixError(502, None, "Bad Gateway")] * 3
+    b = await _run(fake_mods)
+    await _sync_once(b)
+    assert _cursor_rooms(b) == [DM]
+    await _go_down(b)
+    server.text(GROUP, "said while we were out", age_seconds=600)
+    server.add_room(GROUP, [BOT, ALICE, MALLORY])
+    server.post(GROUP, BOT, {"membership": "join"}, age_seconds=40)
+    server.events[-1][2].update(type="m.room.member", state_key=BOT)
+    server.text(GROUP, "after the rejoin", age_seconds=30)
+    c = await _run(fake_mods)
+    assert _texts(c) == ["after the rejoin"]
+    assert _cursor_rooms(c) == sorted([DM, GROUP])
+    await c.disconnect()
