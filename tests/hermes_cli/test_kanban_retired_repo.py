@@ -231,3 +231,19 @@ def test_retired_repo_after_the_first_slug_on_a_line_is_refused(board, body):
     # Prism 17984229df6a: every slug on a Repo: line counts, not only the first token.
     why = krr.refusal(body)
     assert why and "`Repo: kyzcreig/hermes-agent`" in why, why
+
+
+def test_worktree_minted_as_scratch_onto_a_retired_push_repo_is_refused(board, monkeypatch, tmp_path):
+    # create_task may append `Repo: <push repo>` after the callers checked the body (Prism aa03bd7bacac).
+    from hermes_cli import kanban_mint_scratch as kms
+    monkeypatch.setattr(kms, "foreign_origin_slug", lambda path, runner=None: "Kyzcreig/hermes-agent")
+    with kbc.connect_closing() as conn:
+        with pytest.raises(ValueError, match="retired-repo:.*ANG-Ventures/hermes-agent"):
+            kb.create_task(conn, title="wt", assignee="peer", body="fix it",
+                           workspace_kind="worktree", workspace_path=str(tmp_path))
+    assert _ids() == []
+    monkeypatch.setattr(kms, "foreign_origin_slug", lambda path, runner=None: "ANG-Ventures/hermes-agent")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="wt", assignee="peer", body="fix it",
+                             workspace_kind="worktree", workspace_path=str(tmp_path))
+        assert "Repo: ANG-Ventures/hermes-agent" in kb.get_task(conn, tid).body
