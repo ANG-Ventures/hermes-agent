@@ -1316,7 +1316,9 @@ def test_lease_released_publisher_clears_at_once(store):
     assert me.publish().get("shared_with")
     peer.publish()
     peer.stop_lease()
-    assert store.read_consumer(SERVE)["lease_released"] is True
+    # The peer's own record, not the "newest" of SERVE: on a coarse-mtime kernel (6.12, nas-fleet
+    # runners) peer's release and me's publish share one mtime, and hash-ordered readdir picks either.
+    assert store.read_consumer(SERVE, peer.instance)["lease_released"] is True
     assert "shared_with" not in me.publish()
     assert ca.evaluate(store)["verdict"] == QUIESCENT
 
