@@ -3151,7 +3151,7 @@ def _classify_probe_failure(exc: Exception) -> tuple[str, bool]:
         # t_e8a346b6: a pool relay forwards the listing to its seats; in a cap window every seat
         # answers 429 (measured 2026-12-13 18:45:03 on claude-alr). That endpoint DOES serve the
         # listing, so a 429/5xx must not be reported as "does not expose GET /v1/models".
-        code = getattr(exc, "code", None) or 0
+        code = exc.code
         if code == 429 or (code >= 500 and code != 501):   # 501 Not Implemented = no listing
             return "busy", True
         return "http", False
@@ -3248,6 +3248,7 @@ def probe_api_models(
         # mislabel a working endpoint as "does not expose GET /v1/models".
         # HTTP errors (404 etc.) are deterministic — never retried.
         data = None
+        saw_busy = False
         for attempt in range(2):
             try:
                 data = _get_json(url, timeout=timeout, headers=headers, **_open_kwargs)
@@ -3256,10 +3257,16 @@ def probe_api_models(
                 # TLS, authentication and parsing failures must not hide corrected settings.
                 cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
                 kind, transient = _classify_probe_failure(exc)
+                # t_e8a346b6 (Prism 6150f7ae228b): a 429/5xx on either attempt is the candidate's
+                # verdict, so a retry that then times out or 404s cannot erase it, and a candidate
+                # that answered at all never counts toward the all-timeout negative cache.
+                saw_busy = saw_busy or kind == "busy"
+                if kind == "busy":
+                    all_timed_out = False
                 if transient and attempt == 0:
                     continue
                 all_timed_out = all_timed_out and isinstance(cause, TimeoutError)
-                failures.append(kind)
+                failures.append("busy" if saw_busy else kind)
                 break
         if data is None:
             continue
@@ -3282,8 +3289,9 @@ def probe_api_models(
     # Prefer the transient classification for the overall verdict: a timeout
     # on one candidate means the endpoint may exist, which callers should
     # word differently from a clean 404.
+    # A 429/5xx from any candidate is the most specific answer (Prism 9f8859b0de62), then a transport fault.
     overall_failure = next(
-        (f for f in failures if f in ("timeout", "connection", "busy")),
+        (f for pref in ("busy", "timeout", "connection") for f in failures if f == pref),
         failures[-1] if failures else None,
     )
     return _probe_result(
