@@ -3453,11 +3453,23 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
         return None
     logger.info("kanban boomerang-wake: %s verdict comment refused by ruling-citation; retrying the child once "
                 "delegation=%s", live["task_id"], live.get("delegation_id"))
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE
+
+    # Prism 404f87be6e1b: the retry is ONE child, on the route whose child gave the refused verdict: the parent's
+    # when the override already fell back, else the override with no fallback rerun on the parent.
+    route = CURRENT_ROUTE.get()
+    if route and route.get("fell_back"):
+        retry_route, mode = None, route.get("parent_mode") or mode
+    else:
+        retry_route = {**route, "fall_back": _NoFallBack(runner)} if route else None
+    token = CURRENT_ROUTE.set(retry_route)
     try:
         status, final2 = await _run_child_watched(runner, live, state, parent, mode,
                                                   goal=citation_retry_goal(live, refusals[0], final))
     except Exception as exc:   # noqa: BLE001 -- a failed retry keeps the first read
         status, final2 = "failed", f"retry dispatch failed: {type(exc).__name__}: {exc}"
+    finally:
+        CURRENT_ROUTE.reset(token)
     live = await asyncio.to_thread(state.get_claim, key) or live
     if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
         await deliver_handbacks(runner, state, delegation_id=live.get("delegation_id"))
@@ -3522,9 +3534,15 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
     turn = f"{head}\n{inline}\n---\n{wake}" if inline else f"{head}\n---\n{wake}"
     did, row = handback_row(live, {"summary": detail, "action": CITATION_REFUSED}, turn_text=turn)
     row["parts"] = [PART_TURN]   # the home's turn only: no line in the owner's chat
-    await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="surfaced",
-                            reason=f"comment refused by ruling-citation ({outcome})", resurfaced=True,
-                            resurface_delivered=False, handback=(did, row))
+    # Prism d68fef839da8: compare-and-set. A timeout cancel that landed while the retry ran keeps the claim; its
+    # re-surface (_lost) is the one handback, and the read stays on the card.
+    closed = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
+                                     state=STATE_TERMINAL, outcome="surfaced",
+                                     reason=f"comment refused by ruling-citation ({outcome})", resurfaced=True,
+                                     resurface_delivered=False, handback=(did, row))
+    if closed and closed.get("outcome") != "surfaced":
+        logger.warning("kanban boomerang-wake: %s claim %s while the retry ran; the read is %s",
+                       live["task_id"], closed.get("state"), where)
     await deliver_handbacks(runner, state, delegation_id=did)
     return None
 
@@ -3621,6 +3639,20 @@ class _FallBackGate:
                            _first_line(f"{type(exc).__name__}: {exc}", 160))
             return True
         return not (live and live.get("state") in (STATE_CANCELLED, STATE_TERMINAL))
+
+
+class _NoFallBack:
+    """The citation retry's gate (Prism 404f87be6e1b): an overridden retry child that fails is not rerun on the
+    parent; the retry stays one child and its failure keeps both reads."""
+
+    def __init__(self, runner: Any):
+        self.runner = runner
+
+    def stopping(self) -> bool:
+        return _gateway_stopping(self.runner)
+
+    def __call__(self, line: str) -> bool:
+        return False
 
 
 async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState) -> None:

@@ -248,3 +248,80 @@ def test_clean_comment_runs_the_child_once(env, lint):
     entry = _claimed_entry(env, tid)
     goals = _run_children(env, entry, [_verdict(entry, "complete", summary=GOOD)])
     assert len(goals) == 1 and len(_receipts(tid)) == 1 and _warnings(env) == []
+
+
+def _run_override(env, entry, outcomes):
+    """The real run_entry and the real _run_child_delegate under a wake-model override. ``outcomes``: one
+    ``(status, final)`` per child run, in order. Returns ``[(route model or None, mode), ...]`` per child run."""
+    runs: list = []
+
+    def once(parent, goal, mode, route):
+        runs.append(((route or {}).get("model"), mode))
+        return outcomes[len(runs) - 1]
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", lambda *_a, **_k: _resolved())
+    env["monkeypatch"].setattr(ah, "_wake_route", lambda *_a, **_k: {"provider": "p", "model": "m-override",
+                                                                   "label": "m-override"})
+    env["monkeypatch"].setattr(ah, "run_child", ah._run_child_delegate)
+    env["monkeypatch"].setattr(ah, "_run_child_once", once)
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    return runs
+
+
+def test_retry_under_an_override_is_one_child_on_the_override(env, lint):
+    """Prism 404f87be6e1b: the override child gave the refused verdict; its retry fails. That is ONE retry child,
+    not a second run on the parent: the reads go to the attachment."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    first = "Read: the note is fine.\n" + _verdict(entry, "complete", summary=BAD)
+    runs = _run_override(env, entry, [("completed", first), ("failed", "provider 529"),
+                                      ("completed", _verdict(entry, "complete", summary=GOOD))])
+    assert runs == [("m-override", "fresh"), ("m-override", "fresh")]
+    assert _receipts(tid) == []
+    with kb.connect_closing() as conn:
+        assert [a.filename for a in kb.list_attachments(conn, tid)] == [f"boomerang-read-{entry['delegation_id']}.md"]
+    assert env["adapter"].sent == [] and _warnings(env) == []
+
+
+def test_retry_after_an_override_fell_back_runs_once_on_the_parent(env, lint):
+    """Prism 404f87be6e1b: the override failed and the parent gave the refused verdict. The retry runs once, on the
+    parent's route, never the failed override again and then the parent."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    runs = _run_override(env, entry, [("failed", "provider 529"),
+                                      ("completed", _verdict(entry, "complete", summary=BAD)),
+                                      ("completed", _verdict(entry, "complete", summary=GOOD)),
+                                      ("completed", _verdict(entry, "complete", summary=GOOD))])
+    assert runs == [("m-override", "fresh"), (None, "fork"), (None, "fork")]
+    assert len(_receipts(tid)) == 1 and _warnings(env) == []
+
+
+def test_timeout_cancel_during_the_attachment_store_is_not_overwritten(env, lint):
+    """Prism d68fef839da8: the reconcile's timeout cancel lands while the read is stored. The cancel keeps the
+    claim (its _lost re-surface is the one handback); the retry's terminal write does not overwrite it."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    real_store = ah._store_read_attachment
+
+    def store_then_cancel(live, text):
+        out = real_store(live, text)
+        ah.BoomerangWakeState().update_claim(entry["key"], state=ah.STATE_CANCELLED)   # reconcile, past budget
+        return out
+
+    env["monkeypatch"].setattr(ah, "_store_read_attachment", store_then_cancel)
+    goals = _run_children(env, entry, [_verdict(entry, "complete", summary=BAD),
+                                       _verdict(entry, "complete", summary=BAD + " Again.")])
+    assert len(goals) == 2
+    state = ah.BoomerangWakeState()
+    assert state.get_claim(entry["key"])["state"] == ah.STATE_CANCELLED
+    assert env["adapter"].handled == []                          # the read turn yields to the cancel
+    with kb.connect_closing() as conn:                           # the read itself is still on the card
+        assert [a.filename for a in kb.list_attachments(conn, tid)] == [f"boomerang-read-{entry['delegation_id']}.md"]
+    # _cancel_then_resurface's close: exactly one handback reaches the home (the timeout re-surface).
+    asyncio.run(ah._lost(env["runner"], dict(state.get_claim(entry["key"])), "timeout", state))
+    claim = state.get_claim(entry["key"])
+    assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "lost"
+    assert len(env["adapter"].handled) == 1
