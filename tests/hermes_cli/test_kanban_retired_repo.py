@@ -204,3 +204,30 @@ def test_web_chat_cannot_use_the_override(board, capsys):
     finally:
         kc.WEB_CHAT_SURFACE.reset(token)
     assert _body(tid) == before
+
+
+def test_web_chat_cli_child_cannot_use_the_override(board, capsys, monkeypatch):
+    # Prism 7a03e144f04e round 2: browser cli.exec runs a CLI child marked by WEB_CHAT_ENV, not the ContextVar.
+    monkeypatch.setenv(kc.WEB_CHAT_ENV, "1")
+    assert kc._cmd_create(_parse("create", "probe", "--unhomed", "--assignee", "peer", "--body", CBD32F4C,
+                                 "--retired-repo-ok", "fork work")) == 2
+    assert "--retired-repo-ok is an operator CLI flag" in capsys.readouterr().err
+    assert _ids() == []
+    monkeypatch.delenv(kc.WEB_CHAT_ENV)
+    tid = _create(LIVE)
+    before = _body(tid)
+    monkeypatch.setenv(kc.WEB_CHAT_ENV, "1")
+    assert kc._cmd_edit(_parse("edit", tid, "--body", CBD32F4C, "--retired-repo-ok", "fork work")) == 2
+    assert "--retired-repo-ok is an operator CLI flag" in capsys.readouterr().err
+    assert _body(tid) == before
+
+
+@pytest.mark.parametrize("body", [
+    "x\nRepo: ANG-Ventures/hermes-home, Kyzcreig/hermes-agent\n",
+    "x\nRepo: ANG-Ventures/hermes-home Kyzcreig/hermes-agent\n",
+    "x\nRepo: ANG-Ventures/hermes-home,https://github.com/Kyzcreig/hermes-agent.git\n",
+])
+def test_retired_repo_after_the_first_slug_on_a_line_is_refused(board, body):
+    # Prism 17984229df6a: every slug on a Repo: line counts, not only the first token.
+    why = krr.refusal(body)
+    assert why and "`Repo: kyzcreig/hermes-agent`" in why, why

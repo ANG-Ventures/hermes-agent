@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -36,7 +37,7 @@ def registry_path() -> Path:
 def dead_aliases(path: Optional[Path] = None) -> dict:
     """``{retired alias, lower-cased: canonical}`` from the registry's ``retired_aliases``; ``{}`` when unreadable."""
     try:
-        doc = json.loads(Path(path or registry_path()).read_text(encoding="utf-8"))
+        doc = json.loads(Path(path or registry_path()).read_text(encoding="utf-8-sig"))
         out = {}
         for row in (doc.get("repos") or {}).values():
             canon = str(row.get("canonical") or "")
@@ -48,16 +49,30 @@ def dead_aliases(path: Optional[Path] = None) -> dict:
         return {}
 
 
+_REPO_LINE_RE = re.compile(r"^[ \t]*repo:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+_LINE_SLUG_RE = re.compile(r"(?:github\.com[/:])?\b([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)")
+
+
+def _all_repo_line_slugs(text: str) -> list:
+    """Every ``owner/repo`` on every ``Repo:`` line, lower-cased: a line may list several (``a/b, c/d``)."""
+    out = []
+    for line in _REPO_LINE_RE.finditer(text):
+        for m in _LINE_SLUG_RE.finditer(line.group(1)):
+            slug = m.group(1).rstrip(".")
+            slug = slug[:-4] if slug.lower().endswith(".git") else slug
+            out.append(slug.lower())
+    return out
+
+
 def hits(body: Optional[str]) -> list:
     """``[(named slug, canonical)]`` for each ``Repo:`` line of BODY that names a retired alias."""
     if not body:
         return []
-    from hermes_cli.kanban_mint_scratch import _repo_line_slugs
     dead = dead_aliases()
     if not dead:
         return []
     out = []
-    for slug in _repo_line_slugs(body):
+    for slug in _all_repo_line_slugs(body):
         if slug and slug in dead and (slug, dead[slug]) not in out:
             out.append((slug, dead[slug]))
     return out

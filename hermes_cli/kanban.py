@@ -1031,7 +1031,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return _err(f"kanban create: {studio_pin}", 2)
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()):  # operator flag; not gateway/web chat
+    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()
+                        or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag; not gateway/web chat
         return _err("kanban create: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(args.body)
     if retired and not retired_ok:
@@ -3866,7 +3867,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     studio_pin = _ksbp.refusal(body) if body is not None else None
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()):  # operator flag, as on create
+    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()
+                        or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag, as on create
         return _err("kanban edit: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(body) if body is not None else None
 

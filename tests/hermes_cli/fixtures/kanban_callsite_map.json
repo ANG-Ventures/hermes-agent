@@ -62,6 +62,7 @@
    "hermes_cli.kanban_resources.mark",
    "hermes_cli.kanban_resources.outstanding",
    "hermes_cli.kanban_resources.release_finished",
+   "hermes_cli.kanban_retired_repo.record_override",
    "hermes_cli.kanban_studio_browser_pin.record_override"
   ],
   "local_policy": [
@@ -288,6 +289,7 @@
   "hermes_cli.kanban_resources.mark": "local_only",
   "hermes_cli.kanban_resources.outstanding": "local_only",
   "hermes_cli.kanban_resources.release_finished": "local_only",
+  "hermes_cli.kanban_retired_repo.record_override": "local_only",
   "hermes_cli.kanban_studio_browser_pin.record_override": "local_only",
   "hermes_cli.kanban_swarm.create_swarm": "admin",
   "hermes_cli.kanban_verb_input.build_coverage": "local_policy",
@@ -703,6 +705,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_retired_repo.record_override",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_studio_browser_pin.record_override",
      "count": 1,
      "kind": "handle",
@@ -726,7 +734,7 @@
     },
     {
      "callee": "conn.execute:SELECT",
-     "count": 3,
+     "count": 4,
      "kind": "raw_sql"
     },
     {
@@ -813,7 +821,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
-     "count": 4,
+     "count": 5,
      "kind": "handle",
      "mode": "positional"
     },
@@ -860,6 +868,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_retired_repo.record_override",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_studio_browser_pin.record_override",
      "count": 1,
      "kind": "handle",
@@ -877,7 +891,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.get_task",
-     "count": 2,
+     "count": 3,
      "kind": "store"
     },
     {
