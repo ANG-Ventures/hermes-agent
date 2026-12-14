@@ -767,8 +767,12 @@ def maybe_auto_title(
     runtime_validator: Optional[RuntimeValidator] = None,
     platform: Optional[str] = None,
     title_preview: str | None = None,
+    model_upgrade: bool = True,
 ) -> Optional[threading.Thread]:
     """Instant inline title, then a daemon-thread upgrade. Call at the START of a turn, before the model.
+
+    ``model_upgrade=False`` keeps titling local (instant title only, no auxiliary model call): a persistent
+    reasoning session sends nothing anywhere until its own turn has passed admission (t_470c9456).
 
     Returns the upgrade thread: already started, or — when ``title_upgrade_must_wait_for_turn`` — left
     UNSTARTED for the caller to hand to ``start_title_upgrade`` once the turn's model request settled."""
@@ -801,6 +805,9 @@ def maybe_auto_title(
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")
         return None
     apply_instant_title(session_db, session_id, user_message, title_callback, title_preview=title_preview)
+    if not model_upgrade:
+        logger.debug("Instant title persisted; model upgrade skipped for a persistent reasoning session")
+        return None
     if not _model_title_upgrade_enabled():
         logger.debug("Instant title persisted; model upgrade disabled by auxiliary.title_generation.model_upgrade_enabled=false")
         return None

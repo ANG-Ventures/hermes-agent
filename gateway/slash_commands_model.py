@@ -1216,8 +1216,9 @@ class GatewayModelCommandsMixin:
         over the network."""
         try:
             return await asyncio.to_thread(self._resolve_session_agent_runtime, source=source,
-                                           session_key=session_key, background=True)
+                                           session_key=session_key, background=True, refuse_fallback=True)
         except Exception as exc:  # noqa: BLE001 - an unresolvable route is refused, never guessed
+            logger.info("persistent reasoning: route resolution refused for %s: %s", session_key, type(exc).__name__)
             return exc
 
     def _apply_persistent_selection(self, session_key: str, persist_global: bool, source=None, route=None) -> str:
@@ -1236,8 +1237,9 @@ class GatewayModelCommandsMixin:
                     "permission for `/codex-runtime` (type `/reasoning persistent` as a user allowed it). "
                     "Session reasoning unchanged.")
         if not isinstance(route, tuple):
-            why = route if isinstance(route, Exception) else "not resolved"
-            return f"⚠️ Persistent reasoning refused: this session's route could not be resolved ({why}). Session reasoning unchanged."
+            # Fixed text: the resolver's exception can carry a URL or credential detail (Prism 7c887bfdc925).
+            return ("⚠️ Persistent reasoning refused: this session's primary route could not be resolved without a "
+                    "fallback. Session reasoning unchanged.")
         model, runtime = route
         provider = runtime.get("provider")
         verdict = pr.selection_verdict(provider, model, api_mode=runtime.get("api_mode"), base_url=runtime.get("base_url"))

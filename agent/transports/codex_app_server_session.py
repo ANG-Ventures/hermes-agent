@@ -266,6 +266,9 @@ class CodexAppServerSession:
         self._thread_effort: Optional[str] = None
         self._base_model: Optional[str] = None
         self._base_effort: Optional[str] = None
+        # True while a persistent turn runs: codex exec / file-change approval requests are declined outright
+        # (no prompt, no auto-approve), operator ruling t_470c9456 run 111047 (Prism 3de9b834e40a).
+        self._persistent_turn_active = False
 
     def ensure_started(self) -> str:
         """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
@@ -516,9 +519,13 @@ class CodexAppServerSession:
                             self._thread_effort = overrides["effort"]
                         if "model" in overrides:
                             self._thread_model = overrides["model"]
-                        self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout,
-                                               post_tool_quiet_timeout, **({"wait_tick": wait_tick} if wait_tick else {}),
-                                               **({"require_terminal": True} if effort == "persistent" else {}))
+                        self._persistent_turn_active = effort == "persistent"
+                        try:
+                            self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout,
+                                                   post_tool_quiet_timeout, **({"wait_tick": wait_tick} if wait_tick else {}),
+                                                   **({"require_terminal": True} if effort == "persistent" else {}))
+                        finally:
+                            self._persistent_turn_active = False
         self._interrupt_event.clear()
         return result
 
@@ -535,8 +542,9 @@ class CodexAppServerSession:
                 refusal, facts = pr.app_server_preflight(
                     call, init_result=self._init_result, thread_model_provider=self._thread_model_provider,
                     model=model, cwd=self._cwd)
-            except (CodexAppServerError, TimeoutError) as exc:
-                refusal, facts = f"the Codex App Server preflight failed ({exc})", {}
+            except (CodexAppServerError, TimeoutError):
+                logger.warning("codex app-server persistent preflight failed", exc_info=True)
+                refusal, facts = "the Codex App Server preflight did not answer", {}
             if refusal is not None:
                 result.refused = True
                 result.error = (f"Persistent reasoning refused: {refusal}. Nothing was sent. "
@@ -811,6 +819,8 @@ class CodexAppServerSession:
         Approval mode/timeout resolution lives upstream (codex_runtime.py derives the
         auto flags; the callback runs the shared gate). Do not re-read config here.
         """
+        if self._persistent_turn_active:
+            return "decline"  # persistent trial: no grants, prompts or bypass (t_470c9456)
         if auto_approve:
             return "accept"
         if self._approval_callback is None:

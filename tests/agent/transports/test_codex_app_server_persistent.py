@@ -30,6 +30,15 @@ UA_OK = "codex_cli_rs/0.177.4 (Ubuntu 24.4.0; x86_64) hermes"
 CODEX_URL = "https://chatgpt.com/backend-api/codex"
 #: ``config/read`` of a codex with no endpoint override (real codex 0.177.1 capture, t_470c9456 cfgread_probe).
 CLEAN_CONFIG = {"config": {"chatgpt_base_url": "https://chatgpt.com/backend-api/", "model_providers": {}}, "origins": {}}
+#: Synthetic credential sentinels: a refusal must never carry any of these substrings (Prism 756ffe23241e /
+#: 7c887bfdc925).
+SENTINEL_SECRET = "SENTINELpw7f3a"
+SENTINEL_URL = f"https://sentinel-user:{SENTINEL_SECRET}@relay.example/v1?token={SENTINEL_SECRET}"
+
+
+def assert_no_sentinel(text: Any) -> None:
+    for needle in (SENTINEL_SECRET, "sentinel-user", "relay.example", "token=", "://"):
+        assert needle not in str(text), (needle, text)
 
 
 def catalog(*, model: str = ASTRA, efforts=("low", "medium", "high", "persistent"), default="medium"):
@@ -173,7 +182,8 @@ def test_unparseable_client_version_is_refused():
 def test_custom_codex_provider_is_refused():
     client = ProtoClient(provider="my-proxy")
     turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
-    assert turn.refused and "`my-proxy`" in turn.error and "turn/start" not in client.methods()
+    assert turn.refused and "another model provider" in turn.error and "turn/start" not in client.methods()
+    assert "my-proxy" not in turn.error  # configured values are never echoed (Prism 7c887bfdc925)
 
 
 def test_catalog_without_persistent_is_refused():
@@ -207,12 +217,13 @@ def test_preflight_rpc_failure_refuses():
 
     def boom(method, params=None, timeout=30.0):
         if method == "account/read":
-            raise TimeoutError("account/read timed out")
+            raise TimeoutError(f"account/read timed out at {SENTINEL_URL}")
         return real(method, params, timeout)
 
     client.request = boom
     turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
-    assert turn.refused and "preflight failed" in turn.error
+    assert turn.refused and "preflight did not answer" in turn.error
+    assert_no_sentinel(turn.error)  # no exception echo (Prism 756ffe23241e)
 
 
 def test_unknown_per_turn_effort_raises():
@@ -893,10 +904,10 @@ FLAG_CONFIG = {"config": {"chatgpt_base_url": "https://chatgpt.com/backend-api/"
 
 
 @pytest.mark.parametrize("config, needle", [
-    (RELAY_CONFIG, "openai_base_url = https://relay.example/v1"),
-    (FLAG_CONFIG, "sessionFlags"),
+    (RELAY_CONFIG, "`openai_base_url` (layer `user`)"),
+    (FLAG_CONFIG, "`openai_base_url` (layer `sessionFlags`)"),
     ({"config": {"chatgpt_base_url": "https://relay.example/backend-api/"}, "origins": {}}, "chatgpt_base_url"),
-    ({"config": {"model_provider": "my-relay"}, "origins": {}}, "model_provider = my-relay"),
+    ({"config": {"model_provider": "my-relay"}, "origins": {}}, "another `model_provider`"),
     ({"config": {"model_providers": {"openai": {"model_catalog_url": "https://chatgpt.com/x"}}}, "origins": {}},
      "model_providers.openai"),
     ({}, "did not report its effective config"),
@@ -909,6 +920,34 @@ def test_codex_endpoint_override_is_refused_before_any_account_call(config, need
     assert turn.refused and needle in turn.error, turn.error
     assert "turn/start" not in client.methods() and "account/read" not in client.methods()
     assert ("config/read", {"includeLayers": False, "cwd": "/tmp"}) in client.requests
+    assert_no_sentinel(turn.error)
+    assert "config.toml" not in turn.error and "my-relay" not in turn.error
+
+
+@pytest.mark.parametrize("key", ["openai_base_url", "chatgpt_base_url", "model_provider"])
+def test_codex_config_refusal_names_the_setting_and_layer_never_the_value(key):
+    """Prism 7c887bfdc925: a credential-bearing codex override is refused by setting + layer only."""
+    config = {"config": {key: SENTINEL_URL}, "origins": {key: {"name": {
+        "file": f"/home/{SENTINEL_SECRET}/config.toml", "type": "user"}}}}
+    client = ProtoClient(config=config)
+    turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused and f"`{key}`" in turn.error and "(layer `user`)" in turn.error, turn.error
+    assert_no_sentinel(turn.error)
+    assert "turn/start" not in client.methods() and "account/read" not in client.methods()
+
+
+@pytest.mark.parametrize("base_url", [SENTINEL_URL, f"http://127.0.0.1:18829/v1?key={SENTINEL_SECRET}"])
+def test_hermes_endpoint_refusal_never_echoes_the_url(base_url):
+    """Prism 756ffe23241e: selection, execution and the transport guard name the setting, not the URL."""
+    sel = pr.selection_verdict("openai-codex", ASTRA, api_mode="codex_responses", base_url=base_url)
+    assert not sel.supported and "base_url" in sel.reason
+    assert_no_sentinel(sel.reason)
+    with pytest.raises(pr.PersistentReasoningUnsupported) as err:
+        pr.require_supported(_agent(base_url=base_url))
+    assert_no_sentinel(err.value)
+    verdict = pr.route_verdict(provider="openai-codex", model=ASTRA, api_mode="codex_app_server", base_url=base_url)
+    assert not verdict.supported
+    assert_no_sentinel(verdict.reason)
 
 
 def test_subprocess_codex_relay_config_is_refused_with_no_turn_start(fake_codex, monkeypatch):
@@ -919,7 +958,7 @@ def test_subprocess_codex_relay_config_is_refused_with_no_turn_start(fake_codex,
         turn = session.run_turn("go", effort="persistent", model=ASTRA, turn_timeout=20)
     finally:
         session.close()
-    assert turn.refused and "relay.example" in turn.error
+    assert turn.refused and "`openai_base_url` (layer `user`)" in turn.error and "relay.example" not in turn.error
     assert "turn/start" not in [m.get("method") for m in _wire(fake_codex.log)]
 
 
@@ -945,7 +984,26 @@ def test_runtime_refuses_a_relay_endpoint_before_spawning(monkeypatch):
     agent = _agent(base_url="https://relay.example/v1")
     out = rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[],
                                        effective_task_id="t")
-    assert spawned == [] and not out["completed"] and "relay.example" in out["final_response"]
+    assert spawned == [] and not out["completed"] and "official ChatGPT Codex endpoint" in out["final_response"]
+    assert "relay.example" not in out["final_response"] and "relay.example" not in str(out["error"])
+
+
+def test_runtime_never_echoes_an_exception_for_a_persistent_turn(monkeypatch):
+    """An App Server failure on a persistent turn reports fixed text, never the exception (Prism 756ffe23241e)."""
+    import agent.codex_runtime as rt
+
+    def boom(agent):
+        raise RuntimeError(f"connect failed: {SENTINEL_URL}")
+
+    monkeypatch.setattr(rt, "_ensure_codex_session", lambda *a: None)
+    monkeypatch.setattr(rt, "_start_codex_thread", boom)
+    monkeypatch.setattr(rt, "_close_codex_session", lambda agent: None)
+    monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
+    out = rt.run_codex_app_server_turn(_agent(base_url=CODEX_URL), user_message="x", original_user_message="x",
+                                       messages=[], effective_task_id="t")
+    assert not out["completed"] and out["final_response"].startswith("Persistent turn failed")
+    assert_no_sentinel(out["final_response"])
+    assert_no_sentinel(out["error"])
 
 
 def test_stop_during_preflight_sends_no_turn_start():
@@ -1036,30 +1094,58 @@ def test_runtime_reports_an_incomplete_persistent_turn_as_a_failure(monkeypatch)
     assert out["final_response"].startswith("Persistent turn did not complete") and "half an answer" not in out["final_response"]
 
 
-def test_gateway_codex_approval_uses_the_gateway_prompt_and_fails_closed_elsewhere(monkeypatch):
-    """Prism d9b312b0511c: with the session's gateway notifier registered (what TurnRunner does), a codex
-    request waits for the user's answer; without one it is declined, as before."""
+def test_persistent_turn_declines_exec_and_file_change_with_no_prompt_or_bypass():
+    """Prism 3de9b834e40a, operator ruling run 111047: in a persistent turn codex exec and file-change
+    requests are declined outright: the approval callback is never asked and an approval bypass grants
+    nothing. A normal turn on the same session keeps today's policy (callback / bypass decide)."""
+    from agent.transports.codex_app_server_session import _ServerRequestRouting
+
+    asked: list = []
+
+    def approve_all(command, description, allow_permanent=False):
+        asked.append(command)
+        return "once"
+
+    def scripted(kinds):
+        """Each turn asks for the given approvals; like codex, it completes only once all are answered."""
+        client = ProtoClient()
+        real_respond = client.respond
+
+        def respond(rid, res):
+            real_respond(rid, res)
+            turn_id = str(rid).rsplit("-", 1)[0]
+            if sum(1 for r, _ in client.responses if str(r).startswith(turn_id + "-")) == len(kinds):
+                client.finish(turn_id)
+
+        def on_start(turn_id, _params):
+            for kind in kinds:
+                method = {"x": "item/commandExecution/requestApproval", "f": "item/fileChange/requestApproval"}[kind]
+                client.server_requests.append({"id": f"{turn_id}-{kind}", "method": method, "params": {
+                    "threadId": "th-1", "turnId": turn_id, "command": "echo hi", "cwd": "/tmp", "itemId": "fc",
+                    "reason": "write"}})
+
+        client.respond, client.on_turn_start = respond, on_start
+        return client
+
+    client = scripted("xf")
+    session = session_for(client, approval_callback=approve_all,
+                          request_routing=_ServerRequestRouting(auto_approve_exec=True, auto_approve_apply_patch=True))
+    turn = session.run_turn("x", effort="persistent", model=ASTRA, turn_timeout=10)
+    assert turn.error is None, turn.error
+    assert dict(client.responses) == {"tu-1-x": {"decision": "decline"}, "tu-1-f": {"decision": "decline"}}
+    assert asked == []  # no prompt
+    # Back to a normal turn: the session's existing policy (here: bypass on) answers again.
+    session.run_turn("y", restore_effort="medium", turn_timeout=10)
+    assert dict(client.responses)["tu-2-x"] == {"decision": "accept"}
+    assert dict(client.responses)["tu-2-f"] == {"decision": "accept"}
+    # A normal session with only the approval callback: the callback is asked, as on main.
+    plain = scripted("x")
+    session_for(plain, approval_callback=approve_all).run_turn("z", turn_timeout=10)
+    assert dict(plain.responses) == {"tu-1-x": {"decision": "accept"}} and asked == ["echo hi"]
+
+
+def test_codex_runtime_adds_no_gateway_approval_path():
+    """Normal-mode policy is main's: no gateway prompt for codex requests (the d9b312b0511c wiring is gone)."""
     import agent.codex_runtime as rt
-    from tools import approval
-    from tools.approval_context import reset_current_session_key, set_current_session_key
 
-    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")  # a gateway session (TurnRunner binds the platform)
-    monkeypatch.setattr(approval, "is_approval_bypass_active", lambda: False)
-    assert rt._gateway_codex_approval("echo hi", "Codex requests exec in /tmp") == "deny"  # no notifier
-    seen: list[dict] = []
-    answers = ["once", "deny"]
-
-    def notify(data: dict) -> None:  # the user answers in chat a moment later
-        seen.append(data)
-        answer = answers.pop(0)
-        threading.Timer(0.2, lambda: approval.resolve_gateway_approval("sk-approve", answer)).start()
-
-    token = set_current_session_key("sk-approve")
-    approval.register_gateway_notify("sk-approve", notify)
-    try:
-        assert rt._gateway_codex_approval("echo hi", "Codex requests exec in /tmp") == "once"
-        assert rt._gateway_codex_approval("rm -r x", "Codex requests exec in /tmp") == "deny"
-    finally:
-        approval.unregister_gateway_notify("sk-approve")
-        reset_current_session_key(token)
-    assert [d["command"] for d in seen] == ["echo hi", "rm -r x"]
+    assert not hasattr(rt, "_gateway_codex_approval")

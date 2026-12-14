@@ -221,6 +221,7 @@ def _maybe_title_session_at_turn_start(
         return
     try:
         from agent.message_content import flatten_message_text
+        from agent.persistent_reasoning import is_persistent_config
         from agent.title_generator import apply_subagent_title, maybe_auto_title
 
         # Turn's user message as text; image-only turns yield "" and are skipped.
@@ -274,6 +275,7 @@ def _maybe_title_session_at_turn_start(
             ),
             platform=getattr(agent, "platform", None),
             title_preview=title_preview,
+            model_upgrade=not is_persistent_config(getattr(agent, "reasoning_config", None)),
         )
         # Unstarted = the title call would share a self-hosted endpoint with this turn's request
         # (#117296); ``finalize_turn`` starts it once the model has answered.

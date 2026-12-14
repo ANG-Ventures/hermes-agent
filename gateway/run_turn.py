@@ -252,7 +252,7 @@ class GatewayTurnMixin:
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,
         user_config: Optional[dict] = None,
         persisted_route_lookup: Optional["PersistedSessionRouteLookup"] = None,
-        background: bool = False,
+        background: bool = False, refuse_fallback: bool = False,
     ) -> tuple[str, dict]:
         """Resolve model/runtime for a session.
 
@@ -369,6 +369,9 @@ class GatewayTurnMixin:
         # Private notice metadata must never reach an ``AIAgent(**runtime_kwargs)`` spread; the turn
         # runner surfaces it through the agent's one-shot fallback notice (#74349).
         fallback_notice = runtime_kwargs.pop("_fallback_notice", None)
+        if refuse_fallback and (fallback_notice or unavailable_override):
+            # `/reasoning persistent` validates the intended primary only (t_470c9456, Prism 286411fd2279).
+            raise SessionRouteUnavailableError("the primary route is unavailable (a fallback would be used)")
         runtime_model = runtime_kwargs.pop("model", None)
         if runtime_model:
             logger.info("Runtime provider supplied explicit model override: %s -> %s", model, runtime_model)

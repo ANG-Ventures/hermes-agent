@@ -187,3 +187,44 @@ def test_session_model_tool_cannot_set_persistent_even_when_the_user_names_it():
 
     level, refusal = normalize_effort("persistent", "please use persistent reasoning")
     assert level is None and refusal
+
+
+# --- auto-title stays local for a persistent session (Prism 6fa643d770d7, operator ruling run 111047) ------------
+
+def _title_harness(monkeypatch, reasoning_config):
+    """Real ``_maybe_title_session_at_turn_start`` + real ``maybe_auto_title``; every remote title path recorded."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import agent.memory_provider as memory_provider
+    import agent.title_generator as tg
+    from agent.turn_context import _maybe_title_session_at_turn_start
+
+    sends: list = []
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setattr(tg, "_auto_title_enabled", lambda: True)
+    monkeypatch.setattr(tg, "_model_title_upgrade_enabled", lambda: True)
+    monkeypatch.setattr(tg, "_derived_only_platform", lambda platform: False)
+    monkeypatch.setattr(tg, "auto_title_session", lambda *a, **k: sends.append(("auto_title_session", a)))
+    monkeypatch.setattr(tg, "call_llm", lambda *a, **k: sends.append(("call_llm", a)), raising=False)
+    monkeypatch.setattr(memory_provider, "spawn_context_thread",
+                        lambda fn, **kw: sends.append(("spawn", kw.get("name"))) or MagicMock(ident=1))
+    instant: list = []
+    monkeypatch.setattr(tg, "apply_instant_title", lambda db, sid, msg, cb, **kw: instant.append(msg))
+    agent = SimpleNamespace(_session_db=MagicMock(), session_id="sid-1", platform="telegram", _session_db_created=True,
+                            model="gpt-6.3-astra", provider="openai-codex", base_url=_CHATGPT,
+                            api_key="SENTINELpw7f3a", api_mode="codex_app_server", reasoning_config=reasoning_config)
+    opener = "Plan the migration of the billing service to the new region"
+    _maybe_title_session_at_turn_start(agent, [{"role": "user", "content": opener}])
+    return sends, instant
+
+
+def test_persistent_session_titles_locally_and_sends_nothing(monkeypatch):
+    sends, instant = _title_harness(monkeypatch, pr.persistent_config())
+    assert sends == []  # no auxiliary title thread, no model call: nothing leaves before admission
+    assert instant and "billing service" in instant[0]  # the local instant title still applies
+
+
+def test_normal_session_still_gets_the_model_title_upgrade(monkeypatch):
+    sends, instant = _title_harness(monkeypatch, {"enabled": True, "effort": "medium"})
+    assert ("spawn", "auto-title") in sends and instant

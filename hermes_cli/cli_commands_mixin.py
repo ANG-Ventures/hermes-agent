@@ -2621,12 +2621,15 @@ class CLICommandsMixin:
         if arg == _persistent.PERSISTENT:  # session-only mode, route-gated, never saved (t_470c9456)
             if explicit_global:
                 return _cp(_dim_line("(._.) /reasoning persistent is session only; --global is refused. Unchanged."))
-            # Resolve the route the next turn takes (a fresh CLI's api_mode is a placeholder until then).
-            if not self._ensure_runtime_credentials():
-                return _cp(_dim_line("(._.) Persistent reasoning refused: this session's route could not be "
-                                     "resolved. Unchanged."))
-            verdict = _persistent.selection_verdict(self.provider, self.model, api_mode=self.api_mode,
-                                                    base_url=getattr(self, "base_url", None))
+            # Validate the intended primary route only: no credential fallback and no change to this CLI's
+            # route (Prism 286411fd2279). The next turn resolves it again, with fallback refused while persistent.
+            primary = self._resolve_primary_runtime_readonly()
+            if primary is None:
+                return _cp(_dim_line("(._.) Persistent reasoning refused: this session's primary route could not "
+                                     "be resolved without a fallback. Unchanged."))
+            verdict = _persistent.selection_verdict(
+                primary.get("provider"), self.model, api_mode=primary.get("api_mode") or self.api_mode,
+                base_url=primary.get("base_url"))
             if not verdict.supported:
                 return _cp(_dim_line(f"(._.) Persistent reasoning refused: {verdict.reason}. Unchanged."))
             self.reasoning_config = _persistent.persistent_config()

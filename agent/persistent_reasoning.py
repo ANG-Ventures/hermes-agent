@@ -46,6 +46,10 @@ _APP_SERVER_GUIDANCE = ("the trial runs only on the ChatGPT subscription: switch
                         "`/model gpt-6.3-astra --provider openai-codex`, then `/reasoning persistent` runs its turns "
                         "on the official Codex App Server (session only, no config change)")
 _CODEX_PROVIDER = "openai-codex"
+#: Refusal texts name the setting and its config layer only, never a URL or a configured value: a relay URL
+#: can carry userinfo or a token (Prism 756ffe23241e / 7c887bfdc925).
+_ENDPOINT_NOT_OFFICIAL = ("this session's endpoint (its provider base_url) is not the official ChatGPT Codex "
+                          "endpoint")
 _PERSISTENT_CONFIG = {"enabled": True, "persistent": True}
 
 
@@ -155,9 +159,8 @@ def route_verdict(*, provider: Any, model: Any, api_mode: Any, base_url: Any = N
             return Verdict(False, f"the Codex App Server trial is for provider `{_CODEX_PROVIDER}` (ChatGPT sign-in); "
                                   f"this session's provider is `{provider}`; {_APP_SERVER_GUIDANCE}")
         if not is_official_endpoint(base_url):
-            return Verdict(False, f"this session's endpoint `{base_url or 'unknown'}` is not the official ChatGPT "
-                                  f"Codex endpoint (https://chatgpt.com/backend-api/codex); a relay or proxy labelled "
-                                  f"`{_CODEX_PROVIDER}` is refused, never rerouted to ChatGPT")
+            return Verdict(False, f"{_ENDPOINT_NOT_OFFICIAL}; a relay or proxy labelled `{_CODEX_PROVIDER}` is refused, "
+                                  "never rerouted to ChatGPT")
         if _serves_routed_profile():
             return Verdict(False, "this session runs for a served profile other than the gateway's launch profile, "
                                   "and the Codex App Server signs in with the launch profile's Codex account "
@@ -166,9 +169,8 @@ def route_verdict(*, provider: Any, model: Any, api_mode: Any, base_url: Any = N
                              "(this session only); ChatGPT sign-in and catalog support are checked before every turn")
     if api_mode == "codex_responses":
         if name == _CODEX_PROVIDER and not is_official_endpoint(base_url):
-            return Verdict(False, f"this session's endpoint `{base_url or 'unknown'}` is not the official ChatGPT "
-                                  f"Codex endpoint (https://chatgpt.com/backend-api/codex); a relay or proxy "
-                                  f"labelled `{_CODEX_PROVIDER}` is refused; {_APP_SERVER_GUIDANCE}")
+            return Verdict(False, f"{_ENDPOINT_NOT_OFFICIAL}; a relay or proxy labelled `{_CODEX_PROVIDER}` is "
+                                  f"refused; {_APP_SERVER_GUIDANCE}")
         return Verdict(False, f"provider `{provider}` sends the Responses API directly (API key, credit relay or "
                               f"Hermes's own ChatGPT client), which is not part of this trial; {_APP_SERVER_GUIDANCE}")
     return Verdict(False, f"provider `{provider}` sends {api_mode}, not the Responses API: chat/completions has "
@@ -230,20 +232,22 @@ def _codex_endpoint_refusal(config_result: Any) -> Optional[str]:
 
     def where(key: str) -> str:
         name = (origins.get(key) or {}).get("name") if isinstance(origins.get(key), dict) else None
-        return f" (set by {name.get('file') or name.get('type')})" if isinstance(name, dict) else ""
+        layer = name.get("type") if isinstance(name, dict) else None
+        # The layer type only (user, project, sessionFlags, ...): a known word, never the file path or value.
+        return f" (layer `{layer}`)" if isinstance(layer, str) and layer.isidentifier() else ""
 
     openai_base_url = config.get("openai_base_url")
     if openai_base_url:
-        return f"codex config sets `openai_base_url = {openai_base_url}`{where('openai_base_url')}, not ChatGPT"
+        return f"codex config sets `openai_base_url`{where('openai_base_url')}, not ChatGPT"
     chatgpt_base_url = config.get("chatgpt_base_url")
     if chatgpt_base_url is not None and str(chatgpt_base_url).strip() not in _CODEX_DEFAULT_CHATGPT_BASE_URLS:
-        return f"codex config sets `chatgpt_base_url = {chatgpt_base_url}`{where('chatgpt_base_url')}"
+        return f"codex config sets a non-default `chatgpt_base_url`{where('chatgpt_base_url')}"
     provider = config.get("model_provider")
     if provider not in (None, CODEX_CHATGPT_PROVIDER_ID):
-        return f"codex config selects `model_provider = {provider}`{where('model_provider')}"
+        return f"codex config selects another `model_provider`{where('model_provider')}"
     providers = config.get("model_providers")
     if isinstance(providers, dict) and providers.get(CODEX_CHATGPT_PROVIDER_ID):
-        return f"codex config overrides `[model_providers.{CODEX_CHATGPT_PROVIDER_ID}]`"
+        return f"codex config overrides `[model_providers.{CODEX_CHATGPT_PROVIDER_ID}]`{where('model_providers')}"
     return None
 
 
@@ -268,12 +272,13 @@ def app_server_preflight(request: Any, *, init_result: Any, thread_model_provide
     account = account_result.get("account") if isinstance(account_result, dict) else None
     kind = account.get("type") if isinstance(account, dict) else None
     if kind != "chatgpt":
-        what = "not signed in" if account is None else f"signed in with `{kind}`"
+        what = "not signed in" if account is None else \
+            f"signed in with `{kind}`" if kind in ("apiKey", "amazonBedrock") else "not signed in with ChatGPT"
         return (f"Codex is {what}; the persistent subscription trial needs a ChatGPT sign-in (`codex login`). "
                 "Refused rather than bill the paid API"), facts
     facts["plan_type"] = account.get("planType")
     if str(thread_model_provider or "") != CODEX_CHATGPT_PROVIDER_ID:
-        return (f"the Codex thread uses model provider `{thread_model_provider or 'unknown'}`, not codex's built-in "
+        return (f"the Codex thread uses another model provider, not codex's built-in "
                 f"`{CODEX_CHATGPT_PROVIDER_ID}` (ChatGPT backend)"), facts
     wire = _wire_model(model)
     entry, cursor = None, None

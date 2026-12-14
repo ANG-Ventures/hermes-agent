@@ -153,6 +153,67 @@ async def test_unresolvable_route_is_refused(tmp_path, monkeypatch):
     assert key not in runner._session_reasoning_overrides and "could not be resolved" in reply
 
 
+SENTINEL_SECRET = "SENTINELpw7f3a"
+
+
+@pytest.mark.asyncio
+async def test_gateway_refusal_never_echoes_the_resolver_exception(tmp_path, monkeypatch):
+    """Prism 7c887bfdc925: fixed text only, no exception echo."""
+    runner, _ = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
+
+    def boom(**kw):
+        raise RuntimeError(f"401 at https://u:{SENTINEL_SECRET}@relay.example/v1?token={SENTINEL_SECRET}")
+
+    runner._resolve_session_agent_runtime = boom
+    event = _make_event("/reasoning persistent")
+    reply = await runner._handle_reasoning_command(event)
+    assert "refused" in reply and SENTINEL_SECRET not in reply and "relay.example" not in reply
+
+
+@pytest.mark.asyncio
+async def test_gateway_relay_base_url_refusal_never_echoes_the_url(tmp_path, monkeypatch):
+    """Prism 756ffe23241e: an openai-codex relay URL with userinfo and a token is refused by setting name."""
+    url = f"https://u:{SENTINEL_SECRET}@relay.example/v1?token={SENTINEL_SECRET}"
+    runner, _ = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
+    runner._resolve_session_agent_runtime = lambda **kw: ("gpt-6.3-astra", dict(_ROUTES["openai-codex"], base_url=url))
+    event = _make_event("/reasoning persistent")
+    key = runner._session_key_for_source(event.source)
+    reply = await runner._handle_reasoning_command(event)
+    assert key not in runner._session_reasoning_overrides and "base_url" in reply
+    assert SENTINEL_SECRET not in reply and "relay.example" not in reply and "://u:" not in reply
+
+
+_FALLBACK_ROUTE = dict(_ROUTES["openai-codex"], model="gpt-6.3-astra", _fallback_notice="primary down; using fallback")
+
+
+@pytest.mark.asyncio
+async def test_gateway_selection_refuses_a_configured_fallback_route(tmp_path, monkeypatch):
+    """Prism 286411fd2279: the primary (openai, API key) fails and the fallback chain would hand back an eligible
+    openai-codex/gpt-6.3-astra route. The REAL _resolve_session_agent_runtime runs; selection refuses, nothing
+    is committed and no fallback notice is stashed for the next turn."""
+    runner, cfg = _runner(tmp_path, monkeypatch, provider="openai", model="gpt-6.3-astra")
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: dict(_FALLBACK_ROUTE))
+    before = cfg.read_bytes()
+    runner._pre_agent_fallback_notice = "untouched"
+    event = _make_event("/reasoning persistent")
+    key = runner._session_key_for_source(event.source)
+    reply = await runner._handle_reasoning_command(event)
+    assert key not in runner._session_reasoning_overrides
+    assert "refused" in reply and "without a fallback" in reply
+    assert runner._pre_agent_fallback_notice == "untouched" and cfg.read_bytes() == before
+    assert key not in runner._session_model_overrides
+
+
+@pytest.mark.asyncio
+async def test_gateway_selection_without_fallback_still_accepts_the_primary(tmp_path, monkeypatch):
+    """Control: the same real resolver with no fallback accepts the official openai-codex primary."""
+    runner, _ = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
+    event = _make_event("/reasoning persistent")
+    key = runner._session_key_for_source(event.source)
+    await runner._handle_reasoning_command(event)
+    assert runner._session_reasoning_overrides[key] == persistent_config()
+
+
 @pytest.mark.asyncio
 async def test_status_shows_persistent_and_back_to_medium(tmp_path, monkeypatch):
     runner, _ = _runner(tmp_path, monkeypatch, provider="openai-codex", model="gpt-6.3-astra")
@@ -175,17 +236,21 @@ def test_help_lists_persistent():
 # --- CLI ---------------------------------------------------------------------------------------------------
 
 def _cli(provider, model, rc=None, *, resolved=None, ok=True, base_url="https://chatgpt.com/backend-api/codex"):
-    """``resolved`` is what ``_ensure_runtime_credentials`` resolves (a fresh CLI starts on a placeholder);
-    ``base_url`` is the endpoint it resolves with it."""
+    """``resolved`` is what the read-only primary resolution returns (a fresh CLI starts on a placeholder);
+    ``base_url`` is the endpoint it resolves with it. Selection never mutates the CLI route (Prism 286411fd2279),
+    so ``_ensure_runtime_credentials`` (fallback chain + route commit) must not run."""
     stub = SimpleNamespace(reasoning_config=rc, show_reasoning=False, agent=MagicMock(), provider=provider,
                            model=model, base_url=None, api_mode="chat_completions")
 
-    def ensure():
-        if resolved:
-            stub.provider, stub.api_mode = resolved
-            stub.base_url = base_url
-        return ok
+    def primary():
+        if not ok or not resolved:
+            return None
+        return {"provider": resolved[0], "api_mode": resolved[1], "base_url": base_url}
 
+    def ensure():
+        raise AssertionError("selection must not resolve with fallback or commit a route")
+
+    stub._resolve_primary_runtime_readonly = primary
     stub._ensure_runtime_credentials = ensure
     return stub
 
@@ -201,6 +266,7 @@ def test_cli_fresh_session_resolves_the_route_before_checking():
     save.assert_not_called()
     assert stub.reasoning_config == persistent_config()
     assert stub.agent is None  # retired so the next turn rebuilds on the App Server
+    assert (stub.provider, stub.api_mode, stub.base_url) == ("openai-codex", "chat_completions", None)  # unmutated
 
 
 def test_cli_relay_labelled_openai_codex_is_refused_at_selection():
@@ -216,7 +282,7 @@ def test_cli_relay_labelled_openai_codex_is_refused_at_selection():
     save.assert_not_called()
     assert stub.reasoning_config == medium
     printed = " ".join(str(c) for c in out.call_args_list)
-    assert "relay.example" in printed and "refused" in printed
+    assert "base_url" in printed and "refused" in printed and "relay.example" not in printed
 
 
 @pytest.mark.parametrize("cmd, resolved, ok", [
@@ -257,6 +323,43 @@ def test_cli_runtime_resolution_moves_only_a_persistent_session_to_the_app_serve
     assert stub.api_mode == "codex_responses"
 
 
+def test_cli_selection_refuses_the_fallback_and_mutates_nothing(monkeypatch):
+    """Prism 286411fd2279: medium CLI on `openai`, primary AuthError, an eligible openai-codex/gpt-6.3-astra
+    fallback configured. `/reasoning persistent` refuses; the fallback is never resolved and the CLI route,
+    key and model are unchanged."""
+    import cli as cli_mod
+    from hermes_cli.auth import AuthError
+    from hermes_cli.cli_commands_mixin import CLICommandsMixin
+
+    calls: list = []
+
+    def fail(**kw):
+        calls.append(kw)
+        raise AuthError(f"expired {SENTINEL_SECRET}")
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", fail)
+    medium = {"enabled": True, "effort": "medium"}
+    stub = object.__new__(cli_mod.HermesCLI)
+    stub.__dict__.update(requested_provider="openai", _explicit_api_key=None, _explicit_base_url=None,
+                         model="gpt-6.3-astra", provider="openai", api_mode="codex_responses",
+                         acp_command=None, acp_args=[], api_key="stub", base_url="https://api.openai.com/v1",
+                         agent=MagicMock(), _explicit_provider=None, _explicit_reasoning_config=None,
+                         reasoning_config=dict(medium), show_reasoning=False)
+    fallback = dict(_ROUTES["openai-codex"], model="gpt-6.3-astra")
+    tried: list = []
+    monkeypatch.setattr(stub, "_resolve_fallback_runtime", lambda *a, **k: tried.append(a) or dict(fallback),
+                        raising=False)
+    before = {k: stub.__dict__[k] for k in ("requested_provider", "provider", "model", "api_mode", "api_key",
+                                            "base_url", "reasoning_config", "agent")}
+    with patch("cli.save_config_value") as save, patch("cli._cprint") as out:
+        CLICommandsMixin._handle_reasoning_command(stub, "/reasoning persistent")
+    printed = " ".join(str(c) for c in out.call_args_list)
+    save.assert_not_called()
+    assert tried == [] and len(calls) == 1 and calls[0]["requested"] == "openai"
+    assert {k: stub.__dict__[k] for k in before} == before
+    assert "refused" in printed and "without a fallback" in printed and SENTINEL_SECRET not in printed
+
+
 def test_cli_credential_failure_never_falls_back_for_a_persistent_session(monkeypatch):
     """Prism f698d2f5d584: a primary credential failure must not move the trial to a (paid) fallback route."""
     import cli as cli_mod
@@ -275,9 +378,10 @@ def test_cli_credential_failure_never_falls_back_for_a_persistent_session(monkey
     tried: list = []
     monkeypatch.setattr(stub, "_resolve_fallback_runtime", lambda *a, **k: tried.append(a) or None, raising=False)
     monkeypatch.setattr(stub, "_maybe_print_free_tier_available_notice", lambda: None, raising=False)
-    with patch("cli._cprint"):
+    with patch("cli._cprint") as out:
         assert not stub._ensure_runtime_credentials()
     assert tried == [] and stub.model == "gpt-6.3-astra" and stub.reasoning_config == persistent_config()
+    assert "expired" not in " ".join(str(c) for c in out.call_args_list)  # no exception echo
 
 
 # --- carry-over: /new and /branch never carry the opt-in (Prism 6dcbdcab818a) ------------------------------

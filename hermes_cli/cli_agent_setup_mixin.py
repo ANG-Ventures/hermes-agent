@@ -272,6 +272,18 @@ def _carry_route_known(cli, new_session_id) -> None:
 class CLIAgentSetupMixin:
     """Agent construction + session-resume display methods for ``HermesCLI``."""
 
+    def _resolve_primary_runtime_readonly(self):
+        """The runtime of this CLI's intended primary route, or None when it does not resolve. No fallback
+        chain and no change to the CLI's provider, model, key or route: ``/reasoning persistent`` validates
+        the route it would run on, nothing else (t_470c9456, Prism 286411fd2279)."""
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        try:
+            return resolve_runtime_provider(
+                requested=self.requested_provider, explicit_api_key=self._explicit_api_key,
+                explicit_base_url=self._explicit_base_url, target_model=self.model or None)
+        except Exception:  # noqa: BLE001 - an unresolvable primary is refused, never replaced
+            return None
+
     def _ensure_runtime_credentials(self) -> bool:
         """Re-resolve provider credentials before agent use so key rotation / token
         refresh are picked up without restarting the CLI. False on auth failure."""
@@ -334,7 +346,7 @@ class CLIAgentSetupMixin:
         from agent.persistent_reasoning import is_persistent_config
         _persistent_trial = is_persistent_config(getattr(self, "reasoning_config", None))
         if runtime is None and _primary_exc is not None and _persistent_trial:
-            _cprint(f"⚠️  Persistent reasoning: {self.provider} unavailable ({_primary_exc}); no fallback for this "
+            _cprint(f"⚠️  Persistent reasoning: {self.provider} unavailable; no fallback for this "
                     "trial. Switch back with `/reasoning medium`.")
         if runtime is None and _primary_exc is not None and not _pinned and not _persistent_trial:
             runtime = self._resolve_fallback_runtime(_primary_exc, pin_model=_pin_model)
@@ -347,6 +359,8 @@ class CLIAgentSetupMixin:
             # resolver/network failures must not acquire the sticky Kanban block.
             self._credentials_terminal = isinstance(_primary_exc, AuthError) and _primary_exc.relogin_required
             message = format_runtime_provider_error(_primary_exc) if _primary_exc else t("cli.startup.provider_resolution_failed")
+            if _persistent_trial:  # fixed text: the provider error can carry a URL or token (Prism 756ffe23241e)
+                message = t("cli.startup.provider_resolution_failed")
             if getattr(self, "tool_progress_mode", "full") == "off":
                 print(message, file=sys.stderr)  # quiet/stream-json: stdout is machine-readable
             else:

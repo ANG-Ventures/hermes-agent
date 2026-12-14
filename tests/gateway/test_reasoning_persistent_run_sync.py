@@ -4,8 +4,9 @@ The slash commands go through the real ``GatewayRunner._handle_message``; each t
 which resolves the session's route, builds the real ``AIAgent`` and registers the session's gateway approval
 notifier itself. The agent drives the real ``CodexAppServerClient`` against the scripted app-server subprocess
 of ``test_codex_app_server_persistent`` (controlled transport: no codex, no network, no inference).
-Nothing injects an approval callback: a codex exec request reaches the chat as the gateway's approval prompt
-and is answered with ``/approve``.
+Nothing injects an approval callback. A codex exec request in a persistent turn is declined outright, even with
+an approval bypass active: no prompt reaches the chat and codex gets ``decline`` (operator ruling run 111047,
+Prism 3de9b834e40a).
 """
 
 from __future__ import annotations
@@ -99,7 +100,7 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
     slow_preflight = tmp_path / "slow-preflight"
     monkeypatch.setenv("FAKE_PREFLIGHT_SLEEP_FILE", str(slow_preflight))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+    monkeypatch.setenv("HERMES_YOLO_MODE", "1")  # an approval bypass grants nothing in a persistent turn
     monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda c: fake_codex.bin)
 
     runner = _make_runner()
@@ -126,17 +127,14 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
 
     agents: list = []
     try:
-        # 1. persistent turn with a codex exec request answered through the gateway approval prompt.
+        # 1. persistent turn with a codex exec request: declined with no prompt and no bypass grant.
         adapter.send.reset_mock()
         ctx1, turn1 = start("go")
         sent = lambda: " ".join(str(c) for c in adapter.send.call_args_list)  # noqa: E731
-        await _until(lambda: "echo hi" in sent() or turn1.done())
-        assert not turn1.done(), turn1.result()
-        print("approval prompt sent to chat:", sent()[:400])
-        await runner._handle_message(_make_event("/approve", src_a))
         first = await asyncio.wait_for(turn1, timeout=30)
         agents.append(ctx1.agent_holder[0])
-        assert first["final_response"] == "effort=persistent decision=accept", first
+        assert first["final_response"] == "effort=persistent decision=decline", first
+        assert "echo hi" not in sent() and not approval.has_blocking_approval(key_a)
         assert ctx1.agent_holder[0].api_mode == "codex_app_server"
 
         # 2. persistent turn stopped by /stop while it runs.
@@ -193,7 +191,7 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
     starts = [m["params"] for m in wire if m.get("method") == "turn/start"]
     assert [s["effort"] for s in starts] == ["persistent", "persistent"]
     approvals = [m for m in wire if m.get("id") == 901 and "result" in m]
-    assert approvals and approvals[0]["result"]["decision"] == "accept"
+    assert approvals and approvals[0]["result"]["decision"] == "decline"
     assert rc == {"enabled": True, "effort": "medium"} and back["runtime"]["api_mode"] == "codex_responses"
     assert route_b["runtime"]["api_mode"] == "codex_responses" and not pr.is_persistent_config(rc_b)
     assert key_b not in runner._session_reasoning_overrides
