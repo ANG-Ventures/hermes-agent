@@ -1389,34 +1389,43 @@ class GatewayInboundMixin:
         except Exception as e:
             return t("gateway.quick_command.error", error=e)
 
+    async def _hm_new_work_during_drain(self, event: "MessageEvent", source: SessionSource) -> Optional[str]:
+        """Admission is closed (``_draining``): new work is kept for the next boot or refused; the reply.
+
+        Called by the drain gate above and by the turn claim in ``_handle_message`` (the same decision
+        made again in the claim's synchronous step, for an event that passed the gate before admission
+        closed and reached the claim after)."""
+        # An internal event (kanban / control-socket wake) reaching an IDLE
+        # session mid-restart-drain: its producer has already advanced its
+        # cursor, so refusing it here loses it (t_cff27691). Spool it for
+        # the next boot like a busy session's follow-up.
+        if getattr(event, "internal", False) and self._queue_during_drain_enabled(
+            self._effective_busy_input_mode(source)
+        ):
+            await self._preserve_followup_across_restart(
+                self._session_key_for_source(source), event, None
+            )
+            return None
+        # Fetched before this process stopped Telegram polling for the drain, dispatched after: Telegram
+        # already counts it delivered, so refusing it loses it. Keep it for the next boot (t_99d63672); the
+        # "queued" reply goes out only once the restart spool holds it.
+        if (
+            not getattr(event, "internal", False)
+            and self._source_polling_fenced_for_drain(source)
+            and await self._preserve_followup_across_restart(
+                self._session_key_for_source(source), event, None
+            )
+        ):
+            return t("gateway.busy.drain_queued", action=self._status_action_gerund())
+        return t("gateway.busy.drain_rejected_new_work", action=self._status_action_gerund())
+
     async def _hm_dispatch_quick_and_plugin_commands(
         self, event: "MessageEvent", source: SessionSource, command: Optional[str]
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """Drain gate, user-defined quick commands (exec/alias) and plugin slash commands →
         ``(handled, result, command)``; an alias quick command rewrites ``command``."""
         if self._draining:
-            # An internal event (kanban / control-socket wake) reaching an IDLE
-            # session mid-restart-drain: its producer has already advanced its
-            # cursor, so refusing it here loses it (t_cff27691). Spool it for
-            # the next boot like a busy session's follow-up.
-            if getattr(event, "internal", False) and self._queue_during_drain_enabled(
-                self._effective_busy_input_mode(source)
-            ):
-                await self._preserve_followup_across_restart(
-                    self._session_key_for_source(source), event, None
-                )
-                return True, None, command
-            # Fetched before this process stopped Telegram polling for the drain, dispatched after: Telegram
-            # already counts it delivered, so refusing it loses it. Keep it for the next boot (t_99d63672).
-            if (
-                not getattr(event, "internal", False)
-                and self._source_polling_fenced_for_drain(source)
-                and await self._preserve_followup_across_restart(
-                    self._session_key_for_source(source), event, None
-                )
-            ):
-                return True, t("gateway.busy.drain_queued", action=self._status_action_gerund()), command
-            return True, t("gateway.busy.drain_rejected_new_work", action=self._status_action_gerund()), command
+            return True, await self._hm_new_work_during_drain(event, source), command
 
         # User-defined quick commands (bypass agent loop, no LLM call)
         qcmd = self._hm_quick_commands().get(command) if command else None
@@ -1757,6 +1766,15 @@ class GatewayInboundMixin:
         # Claim this session before any await: many awaits sit between here and _run_agent
         # registering the real AIAgent; without this sentinel a second message during any of them
         # passes the "already running" guard and spins up a duplicate agent for the same session.
+        # 🔴 TURN ADMISSION (t_99d63672): the drain check and the claim below are ONE synchronous step (no
+        # await from here to the sentinel). The drain gate earlier in this method sits several awaits up
+        # (lobby lookup, skill scan): an event that passed it with admission open and gets here after a stop
+        # closed admission (``_draining``, set synchronously with that stop's idle decision) must not start a
+        # turn the stop never counted; it takes the drain path instead (kept for the next boot or refused).
+        if self._draining:
+            if _checkout_ticket is not None:
+                _checkout_ticket.release()
+            return await self._hm_new_work_during_drain(event, source)
         _limit_message = self._active_session_limit_message(_quick_key)
         if _limit_message is not None:
             logger.info("Rejecting new active session %s: max_concurrent_sessions reached", _quick_key)

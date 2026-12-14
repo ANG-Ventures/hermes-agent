@@ -217,6 +217,10 @@ class GatewayAdapterLifecycleMixin:
 
     async def _connect_adapter_bounded(self, adapter, platform, *, is_reconnect: bool, initial: bool) -> bool:
         timeout = self._platform_connect_timeout_secs(platform, initial=initial)
+        # Every poller this connect starts re-reads the drain fence right before it starts (t_99d63672).
+        _gate = getattr(self, "_gate_poller_starts", None)
+        if callable(_gate):
+            _gate(adapter)
         if timeout <= 0:
             return await adapter.connect(is_reconnect=is_reconnect)
         task = asyncio.ensure_future(adapter.connect(is_reconnect=is_reconnect))
@@ -882,6 +886,10 @@ class GatewayAdapterLifecycleMixin:
         """Publish a freshly reconnected primary adapter and replay what it missed while down."""
         retired = self._failed_platforms.get(platform, {}).get("retired_adapter")
         self._publish_primary_adapter(platform, adapter)
+        # Its poller may have started just before a drain stop collected the adapters to stop (t_99d63672).
+        _fence = getattr(self, "_fence_late_published_poller", None)
+        if callable(_fence):
+            await _fence(adapter)
         digest = getattr(self, "_kanban_lifecycle_digest", None)
         if retired is not None and digest is not None:
             digest.replace_adapter(retired, adapter)
@@ -1451,6 +1459,10 @@ class GatewayAdapterLifecycleMixin:
                         if platform not in profile_map:
                             profile_map[platform] = adapter
                             self._sync_voice_mode_state_to_adapter(adapter)
+                            # As for a primary reconnect: a drain stop may already have collected its pollers.
+                            _fence = getattr(self, "_fence_late_published_poller", None)
+                            if callable(_fence):
+                                await _fence(adapter)
                             logger.info("✓ %s reconnected (profile: %s)", platform.value, profile_name)
                             await self._redeliver_failed_obligations_for_platform(
                                 platform, profile=profile_name

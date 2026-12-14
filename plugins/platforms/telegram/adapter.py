@@ -621,6 +621,17 @@ class TelegramAdapter(BasePlatformAdapter):
         """True once disconnect() fenced polling (tolerates object.__new__ test adapters)."""
         return getattr(self, "_polling_teardown_started", False)
 
+    def _poller_start_permitted(self) -> bool:
+        """The gateway's drain fence, read immediately before every poller start (t_99d63672). No gate
+        installed (a bare adapter outside a gateway) means permitted."""
+        gate = getattr(self, "_poller_start_gate", None)
+        if gate is None:
+            return True
+        try:
+            return bool(gate())
+        except Exception:
+            return True
+
     @property
     def message_len_fn(self):
         """Telegram measures message length in UTF-16 code units."""
@@ -2122,6 +2133,8 @@ class TelegramAdapter(BasePlatformAdapter):
         generation, progress = self._begin_polling_generation()
         if not self._polling_progress_accepting:
             raise _PollingLifecycleAbort("Telegram polling teardown started")
+        if not self._poller_start_permitted():  # no await from here to start_polling()
+            raise _PollingLifecycleAbort("the gateway stopped Telegram polling for a drain")
 
         def _generation_error_callback(error: Exception) -> None:
             if self._teardown_started or generation != self._polling_generation or error_callback is None:
@@ -3474,6 +3487,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 "Then register it with Telegram when setting the webhook via setWebhook's secret_token parameter.")
         from urllib.parse import urlparse
         webhook_path = urlparse(webhook_url).path or "/telegram"
+        if not self._poller_start_permitted():  # no await from here to start_webhook()
+            logger.info("[%s] Not starting the webhook server: the gateway stopped polling for a drain", self.name)
+            return
         await self._app.updater.start_webhook(
             listen=webhook_host, port=webhook_port, url_path=webhook_path, webhook_url=webhook_url,
             secret_token=webhook_secret, allowed_updates=Update.ALL_TYPES,
@@ -3511,7 +3527,9 @@ class TelegramAdapter(BasePlatformAdapter):
         drop_pending = self._cold_boot_drop_pending(is_reconnect=is_reconnect)
         polling_started = await self._start_polling_resilient(
             drop_pending_updates=drop_pending, error_callback=_polling_error_callback, require_progress=not is_reconnect)
-        if not polling_started:
+        if not polling_started and not self._poller_start_permitted():
+            logger.info("[%s] Telegram polling not started: the gateway stopped polling for a drain", self.name)
+        elif not polling_started:
             logger.warning(
                 "[%s] Connected in degraded Telegram mode: gateway is alive, polling will be retried in the background", self.name)
 
