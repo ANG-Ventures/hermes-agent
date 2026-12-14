@@ -1031,7 +1031,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return _err(f"kanban create: {studio_pin}", 2)
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and kb._process_is_gateway():  # operator flag, as --studio-pin-ok
+    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()):  # operator flag; not gateway/web chat
         return _err("kanban create: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(args.body)
     if retired and not retired_ok:
@@ -3866,7 +3866,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     studio_pin = _ksbp.refusal(body) if body is not None else None
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and kb._process_is_gateway():  # operator flag, as on create
+    if retired_ok and (kb._process_is_gateway() or WEB_CHAT_SURFACE.get()):  # operator flag, as on create
         return _err("kanban edit: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(body) if body is not None else None
 
@@ -3880,9 +3880,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             elif not studio_pin_ok:
                 return _err(f"kanban edit: {studio_pin}", 2)
         if retired:
-            # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: line.
+            # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
             old = kb.SqliteRecordStore(conn).get_task(args.task_id)
-            if old is None or _krr.hits(old.body):
+            old_slugs = {s for s, _ in _krr.hits(old.body)} if old is not None else set()
+            if old is None or all(s in old_slugs for s, _ in _krr.hits(body)):
                 retired = None
             elif not retired_ok:
                 return _err(f"kanban edit: {retired}", 2)

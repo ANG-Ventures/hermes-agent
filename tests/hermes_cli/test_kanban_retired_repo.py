@@ -173,3 +173,34 @@ def test_cli_edit_that_fixes_the_line_is_allowed(board):
     tid = _create(CBD32F4C, "--retired-repo-ok", "first")
     assert kc._cmd_edit(_parse("edit", tid, "--body", LIVE)) == 0
     assert _body(tid).startswith("Fix the thing.")
+
+
+def test_cli_edit_adding_a_second_retired_slug_is_refused(board, capsys):
+    # Prism 0df8 (t_40cfe0c3): an old retired line must not exempt a NEW retired alias.
+    tid = _create(CBD32F4C, "--retired-repo-ok", "first")
+    before = _body(tid)
+    new = CBD32F4C + "Repo: ANG-Ventures/hermes-agent-fork-archived\n"
+    assert kc._cmd_edit(_parse("edit", tid, "--body", new)) == 2
+    assert "kanban edit: retired-repo:" in capsys.readouterr().err
+    assert _body(tid) == before
+
+
+def test_web_chat_cannot_use_the_override(board, capsys):
+    # Prism 7a03e144f04e: browser /kanban runs in the slash worker, not the gateway process.
+    token = kc.WEB_CHAT_SURFACE.set(True)
+    try:
+        assert kc._cmd_create(_parse("create", "t", "--body", CBD32F4C, "--unhomed", "--assignee", "peer",
+                                     "--retired-repo-ok", "fork work")) == 2
+        assert "--retired-repo-ok is an operator CLI flag" in capsys.readouterr().err
+        assert _ids() == []
+    finally:
+        kc.WEB_CHAT_SURFACE.reset(token)
+    tid = _create(LIVE)
+    before = _body(tid)
+    token = kc.WEB_CHAT_SURFACE.set(True)
+    try:
+        assert kc._cmd_edit(_parse("edit", tid, "--body", CBD32F4C, "--retired-repo-ok", "fork work")) == 2
+        assert "--retired-repo-ok is an operator CLI flag" in capsys.readouterr().err
+    finally:
+        kc.WEB_CHAT_SURFACE.reset(token)
+    assert _body(tid) == before
