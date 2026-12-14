@@ -50,6 +50,11 @@ REPO = Path(__file__).resolve().parents[2]
 PEAK_HOUR = {"comments": 1246, "status_changes": 438, "creates": 40}
 DEFAULT_BUDGET_PER_HOUR = 120
 _ID_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
+LATE_COPY = "late-copy"  # the request id of the older request the rig itself replays late (ack_race)
+# the mirror-off control arm gets the URL of a destination of its own here: whatever in the CLI, tool,
+# worker or gateway path sends a request while mirroring is off is seen there
+CONTROL_ENDPOINT_ENV = "KANBAN_MIRROR_RIG_OFF_ENDPOINT"
+APPLIED_LOG = "destination.applied_log"
 
 
 class RigCheckFailed(AssertionError):
@@ -89,7 +94,9 @@ class Clock:
 class FakeProvider:
     """A local stand-in for the provider. Applies a card graph as a full replace of each card it
     names, monotonically by the envelope's board revision; deletes by tombstone; dedupes a request
-    id it has already applied. Reads back are the only thing the rig compares against."""
+    id it has already applied. Reads back are the only thing the rig compares against. Every request
+    it receives is logged with the card ids it actually APPLIED (``applied``: a stale or duplicate
+    request applies none), which is what the rig's applied-log check counts."""
 
     def __init__(self, clock: Clock) -> None:
         self.clock = clock
@@ -129,17 +136,17 @@ class FakeProvider:
             if doc.get("namespace") != NAMESPACE or headers.get("X-Mirror-Namespace") != NAMESPACE:
                 return 403, {"error": "namespace"}
             entry = {"t": self.clock(), "path": path, "rev": rev, "rid": rid, "body": body, "headers": headers,
-                     "cards": [c["id"] for c in doc.get("cards", [])] or doc.get("ids", []), "dup": rid in self.seen}
+                     "cards": [c["id"] for c in doc.get("cards", [])] or doc.get("ids", []), "dup": rid in self.seen,
+                     "applied": []}
             self.requests.append(entry)
-            entry["status"], out = self._apply(path, rev, rid, doc)
+            entry["status"], out = self._apply(path, rev, rid, doc, entry["applied"])
             return entry["status"], out
 
-    def _apply(self, path: str, rev: int, rid: str, doc: dict) -> tuple[int, dict]:
+    def _apply(self, path: str, rev: int, rid: str, doc: dict, applied: list) -> tuple[int, dict]:
         if rid in self.seen:
             self.duplicates += 1
             return 200, {"duplicate": True}
         self.seen.add(rid)
-        applied = 0
         if path == "/v1/graph":
             for card in doc["cards"]:
                 if self.rev.get(card["id"], -1) > rev:
@@ -150,17 +157,17 @@ class FakeProvider:
                     "comments": [c["body"] for c in card["comments"]],
                     "links": sorted([link["kind"], link["parent"]] for link in card["links"]),
                 }
-                applied += 1
+                applied.append(card["id"])
         elif path == "/v1/tombstone":
             for cid in doc["ids"]:
                 if self.rev.get(cid, -1) > rev:
                     continue
                 self.rev[cid] = rev
                 self.cards.pop(cid, None)
-                applied += 1
+                applied.append(cid)
         else:
             return 404, {"error": "path"}
-        return 200, {"applied": applied}
+        return 200, {"applied": len(applied)}
 
     def snapshot(self) -> dict[str, dict]:
         with self.lock:
@@ -175,12 +182,15 @@ class FaultProxy:
     """HTTP proxy in front of the provider. Modes: ``pass``; ``unreachable`` (drops the connection,
     nothing forwarded); ``rate_limited`` (429 + Retry-After, nothing forwarded); ``duplicate``
     (forwards every request twice); ``hold`` (forwards, then holds the response until
-    :meth:`release`); ``hook`` (forwards, runs ``self.hook()``, then responds). Every byte it
-    receives is kept in ``log`` (the outbound bytes the privacy check scans)."""
+    :meth:`release`; the request id goes in ``held``: its sender never sees the ACK, so the rig
+    expects that state to be delivered again); ``hook`` (forwards, runs ``self.hook()``, then
+    responds). Every byte it receives is kept in ``log`` (the outbound bytes the privacy check scans)."""
 
-    def __init__(self, provider: FakeProvider, clock: Clock, log: Optional[list] = None) -> None:
+    def __init__(self, provider: FakeProvider, clock: Clock, log: Optional[list] = None,
+                 held: Optional[set] = None) -> None:
         self.provider, self.clock = provider, clock
         self.mode = "pass"
+        self.held: set[str] = set() if held is None else held
         self.retry_after = 300
         self.hook: Optional[Callable[[], None]] = None
         self.log: list[dict] = [] if log is None else log  # a restarted proxy keeps its predecessor's
@@ -215,6 +225,7 @@ class FaultProxy:
                     status, data = proxy._forward(self.path, self.headers, body)
                 proxy.forwarded.set()
                 if mode == "hold":
+                    proxy.held.add(self.headers.get("X-Mirror-Request", ""))
                     proxy._release.wait(60)
                 elif mode == "hook" and proxy.hook is not None:
                     proxy.hook()
@@ -453,6 +464,8 @@ class Rig:
         self.comment_home: dict[str, str] = {}  # comment key -> the card it was last forwarded under
         self.last_dirty: Optional[dict] = None
         self.scenario_start = 0
+        self.passes = 0
+        self.request_pass: dict[int, tuple[int, set]] = {}  # provider request index -> (pass, cards it owed)
 
     # --- setup -------------------------------------------------------------------------------
     def config(self, *, backend: Any = "linear-mirror", mirror: Any = "default") -> None:
@@ -562,7 +575,13 @@ class Rig:
         report = self.sender.drain_once()
         after = self.capture_state()[1]
         cleared = [(k, g) for k, g in before.items() if k not in after]
-        comments, cards = self.source_keys() if cleared else ({}, set())
+        applied = [i for i in range(n_req, len(self.provider.requests)) if self.provider.requests[i]["applied"]]
+        comments, cards = self.source_keys() if cleared or applied else ({}, set())
+        if applied:
+            self.passes += 1
+            owed = self.owed_cards(before, comments, cards)
+            for i in applied:
+                self.request_pass[i] = (self.passes, owed)
         window = [r for r in self.provider.requests[n_req:] if 200 <= r["status"] < 300 and not r["dup"]]
         for (kind, key), gen in cleared:
             if kind == "card":
@@ -586,6 +605,39 @@ class Rig:
         self.outbound_check(n_log)
         self.scan()
         return report
+
+    def owed_cards(self, dirty: dict, comments: dict, cards: set) -> set:
+        """The cards a pass that started with ``dirty`` may apply at the destination: the cards its keys
+        name (a card; a comment's card and the card the destination holds it under; a link's child),
+        the live parents of those (a graph carries a card with its parents), and every card on the
+        board when a dirty comment's card cannot be named (its deletion is carried by re-sending them)."""
+        owed: set = set()
+        resync = False
+        for kind, key in dirty:
+            if kind == "card":
+                owed.add(key)
+            elif kind == "link":
+                owed.add(key.partition(">")[2])
+            else:
+                cur, home = comments.get(key), self.comment_home.get(key)
+                owed |= {c for c in (cur, home) if c}
+                resync = resync or cur not in cards
+        if resync:
+            return owed | cards
+        conn = self.raw()
+        try:
+            parents: dict[str, list] = {}
+            for parent, child in conn.execute("SELECT parent_id, child_id FROM task_links"):
+                parents.setdefault(child, []).append(parent)
+        finally:
+            conn.close()
+        todo = list(owed)
+        while todo:
+            for parent in parents.get(todo.pop(), ()):
+                if parent in cards and parent not in owed:
+                    owed.add(parent)
+                    todo.append(parent)
+        return owed
 
     def outbound_check(self, n_log: int) -> None:
         """Every card a pass put on the wire was one the destination may hold (projectable)."""
@@ -615,19 +667,35 @@ class Rig:
         check(not leaks and not shapes, "privacy.no_canary_outbound", f"canaries {leaks} shapes {shapes}")
         self.passed_check("privacy.no_canary_outbound")
 
-    def deliveries_check(self, scenario: str) -> None:
-        """At most one applied request per (card, revision): a second delivery of the same state under
-        a new request id is a duplicate the full-replace destination would hide. Only the scenarios
-        that inject a retry (a killed drainer, a stop in flight) may deliver one state twice."""
-        seen: dict[tuple, int] = {}
-        for r in self.provider.requests[self.scenario_start:]:
-            if 200 <= r["status"] < 300 and not r["dup"] and r["rid"] != "late-copy":
-                for c in r["cards"]:
-                    seen[(c, r["rev"])] = seen.get((c, r["rev"]), 0) + 1
-        limit = 2 if scenario in ("faults", "stop_in_flight") else 1
-        over = sorted((k, n) for k, n in seen.items() if n > limit)
-        check(not over, "delivery.once_per_revision", f"{scenario}: (card, revision) applied {over[:5]}")
-        self.passed_check("delivery.once_per_revision")
+    def applied_check(self, scenario: str) -> None:
+        """From the fake provider's own applied log since the scenario began: every card the destination
+        applied was applied by a sender pass that owed that card, once in that pass and once per
+        (card, board revision). A second create of a card under a fresh request id, cards re-sent as
+        new after a restart with nothing owed, a request from outside any pass: each is an applied
+        request no committed change asked for. The only exemptions are the requests the rig injected
+        itself: the ones the proxy held (their sender never saw the ACK, so the same state is owed
+        again) and the older request the rig replays late (``LATE_COPY``)."""
+        per_pass: dict[tuple, int] = {}
+        per_rev: dict[tuple, int] = {}
+        for i in range(self.scenario_start, len(self.provider.requests)):
+            r = self.provider.requests[i]
+            if not r["applied"] or r["rid"] in self.proxy.held or r["rid"] == LATE_COPY:
+                continue
+            where = self.request_pass.get(i)
+            check(where is not None, APPLIED_LOG,
+                  f"{scenario}: request {r['rid']} applied {r['applied'][:5]} outside any sender pass")
+            pass_no, owed = where
+            stray = sorted(set(r["applied"]) - owed)
+            check(not stray, APPLIED_LOG,
+                  f"{scenario}: request {r['rid']} applied cards its pass did not owe: {stray[:5]}")
+            for c in r["applied"]:
+                per_pass[(pass_no, c)] = per_pass.get((pass_no, c), 0) + 1
+                per_rev[(c, r["rev"])] = per_rev.get((c, r["rev"]), 0) + 1
+        over = sorted(k for k, n in per_pass.items() if n > 1)
+        check(not over, APPLIED_LOG, f"{scenario}: (pass, card) applied more than once: {over[:5]}")
+        over = sorted(k for k, n in per_rev.items() if n > 1)
+        check(not over, APPLIED_LOG, f"{scenario}: (card, revision) applied more than once: {over[:5]}")
+        self.passed_check(APPLIED_LOG)
 
     def passed_check(self, name: str) -> None:
         if name not in self.passed:
@@ -834,7 +902,7 @@ class Rig:
         # out-of-order effect: the older request arrives again, late; the destination keeps the newer state
         old = next(r for r in self.provider.requests if x in r["cards"] and r["path"] == "/v1/graph")
         before = self.provider.snapshot()
-        status, _ = self.provider.apply(old["path"], {**old["headers"], "X-Mirror-Request": "late-copy"}, old["body"])
+        status, _ = self.provider.apply(old["path"], {**old["headers"], "X-Mirror-Request": LATE_COPY}, old["body"])
         check(status == 200 and self.provider.snapshot() == before, "out_of_order.stale_not_applied",
               f"late older request changed the destination (status {status})")
         self.passed_check("out_of_order.stale_not_applied")
@@ -1058,7 +1126,7 @@ class Rig:
         cli("--board", BOARD, "comment", r, "alpha indigo note")
         self.sender.close()
         self.proxy.close()
-        self.proxy = FaultProxy(self.provider, self.clock, self.proxy.log)
+        self.proxy = FaultProxy(self.provider, self.clock, self.proxy.log, self.proxy.held)
         self.sender = self.new_sender()
         self.settle("restarted")
         check(r in self.provider.snapshot(), "parity", "a change undelivered at the restart was lost")
@@ -1125,7 +1193,7 @@ class Rig:
         dirty = self.capture_state()[1]
         self.cleared_outside_a_drain(dirty, f"end of {scenario}")
         self.last_dirty = dirty
-        self.deliveries_check(scenario)
+        self.applied_check(scenario)
         self.scenario_start = len(self.provider.requests)
 
     def ledger(self) -> None:
@@ -1150,9 +1218,14 @@ class Rig:
     def control(self) -> None:
         """Mirror off vs mirror on: the slice-1 public lifecycle oracle (CLI, tools, worker bridges,
         dispatcher) plus gateway ``/kanban`` steps, run once on a plain board and once on a board that
-        is enrolled for capture with the mirror configured: identical outputs, rows and files."""
+        is enrolled for capture with the mirror configured: identical outputs, rows and files. The
+        mirror-off arm is given a destination of its own, which must receive no request at all."""
         import tempfile
         from concurrent.futures import ThreadPoolExecutor
+
+        # the mirror-off arm can reach a destination of its own: any request it makes is seen there
+        off_provider = FakeProvider(self.clock)
+        off_proxy = FaultProxy(off_provider, self.clock)
 
         def arm(name: str) -> dict:
             base = Path(tempfile.mkdtemp(prefix=f"ctl-{name}-", dir=str(self.home)))
@@ -1160,6 +1233,8 @@ class Rig:
             out = base / "trace.json"
             env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN", "HERMES_SESSION"))}
             env.update(HOME=str(base), HERMES_HOME=str(base / ".hermes"), PYTHONPATH=str(REPO))
+            if name == "off":
+                env[CONTROL_ENDPOINT_ENV] = off_proxy.url
             proc = subprocess.run([sys.executable, "-m", "tests.live.kanban_mirror_rig", "--control-arm", name,
                                    "--out", str(out)], cwd=str(REPO), env=env, capture_output=True, text=True,
                                   timeout=900)
@@ -1167,8 +1242,15 @@ class Rig:
                 raise RigSetupError(f"control arm {name} rc={proc.returncode}: {proc.stderr[-3000:]}")
             return json.loads(out.read_text(encoding="utf-8"))
 
-        with ThreadPoolExecutor(2) as pool:
-            off, on = pool.map(arm, ("off", "mirror"))
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                off, on = pool.map(arm, ("off", "mirror"))
+        finally:
+            off_proxy.close()
+            off_provider.close()
+        check(not off_proxy.log and not off_provider.requests, APPLIED_LOG,
+              f"control: the mirror-off arm sent {len(off_proxy.log)} request(s), the destination applied "
+              f"{[r['applied'] for r in off_provider.requests]}")
         from tests.hermes_cli import kanban_public_oracle as oracle
 
         check(len(off["steps"]) == len(on["steps"]), "control.mirror_off_unchanged", "step count differs")
@@ -1203,8 +1285,7 @@ class Rig:
                 self.scenarios_run.append(name)
                 started = time.monotonic()
                 getattr(self, name)()
-                if name != "control":
-                    self.scenario_end(name)
+                self.scenario_end(name)
                 self.notes.setdefault("scenario_s", {})[name] = round(time.monotonic() - started, 1)
             if not self.passed:
                 raise RigSetupError("no check ran")
@@ -1256,7 +1337,7 @@ GATEWAY_STEPS = (
 )
 
 
-def _control_arm(name: str, out: Path) -> int:
+def _control_arm(name: str) -> dict:
     from tests.hermes_cli import kanban_public_oracle as oracle
 
     scenario = json.loads(oracle.SCENARIO_PATH.read_text(encoding="utf-8-sig"))
@@ -1296,9 +1377,7 @@ def _control_arm(name: str, out: Path) -> int:
                     conn.close()
             return got
 
-    trace = Runner(Path(os.environ["HERMES_HOME"]), scenario).run()
-    out.write_text(json.dumps(trace, sort_keys=True, default=str), encoding="utf-8")
-    return 0
+    return Runner(Path(os.environ["HERMES_HOME"]), scenario).run()
 
 
 def _drain_child(spec: dict) -> int:
@@ -1328,19 +1407,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _drain_child(json.loads(a.drain_child))
     if not a.out:
         ap.error("--out is required")
-    if a.control_arm:
-        error = _scratch_home_error()
-        if error:
-            ap.error(error)
-        return _control_arm(a.control_arm, Path(a.out))
     if os.path.lexists(a.out):
         ap.error(f"--out {a.out} exists: refusing to overwrite it")
     try:
-        rig = Rig(budget_per_hour=a.budget, peak_scale=a.peak_scale)  # refuses a home it may not write
+        if a.control_arm:
+            rig, error = None, _scratch_home_error()
+            if error:
+                raise RigSetupError(error)
+        else:
+            rig = Rig(budget_per_hour=a.budget, peak_scale=a.peak_scale)  # refuses a home it may not write
         out = open(a.out, "x", encoding="utf-8")  # never overwrite, never follow a planted link
     except (RigSetupError, OSError) as exc:
         ap.error(str(exc))
     with out:
+        if rig is None:
+            out.write(json.dumps(_control_arm(a.control_arm), sort_keys=True, default=str))
+            return 0
         report = rig.run(a.only)
         out.write(json.dumps(report, sort_keys=True, default=str, indent=1))
     return 0 if report["ok"] else 1

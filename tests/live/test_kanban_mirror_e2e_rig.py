@@ -7,10 +7,10 @@ out-of-order effects, a stop in flight, unknown config, a long outage, privacy c
 four transport faults, the measured peak hour inside a rate budget, the committed/forwarded ledger,
 and a mirror-off control run). Hermetic: no network beyond 127.0.0.1, no credential.
 
-``test_e2e_rig_rejects_representative_fault_mutants`` runs the unmodified rig (it must pass every
-check) and each mutant, one rig per case: a mutant is a small change to a real module file loaded
-in place of the checkout's, and it must fail at its named check -- a reported assertion of the
-rig, not a setup or driving error and not a skip.
+``test_e2e_rig_rejects_representative_fault_mutants`` runs the unmodified rig (every scenario; it must
+pass every check) and each mutant, one rig per case, on the scenarios that exercise it (``ONLY``): a
+mutant is a small change to a real module file loaded in place of the checkout's, and it must fail
+at its named check -- a reported assertion of the rig, not a setup or driving error and not a skip.
 """
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ REPO = Path(__file__).resolve().parents[2]
 _CAP = ("hermes_cli.kanban_db_capture", "hermes_cli/kanban_db_capture.py")
 _EGRESS = ("hermes_cli.kanban_mirror_egress", "hermes_cli/kanban_mirror_egress.py")
 _SENDER = ("tests.live.kanban_mirror_reference_sender", "tests/live/kanban_mirror_reference_sender.py")
+_KANBAN = ("hermes_cli.kanban", "hermes_cli/kanban.py")
+_APPLIED = "destination.applied_log"
 
 # name -> (module, file, [(exact source text, replacement)], the check it must fail)
 MUTANTS = {
@@ -84,7 +86,38 @@ MUTANTS = {
         '                    self._post("/v1/graph", wire, revision)\n',
         '                    self._post("/v1/graph", wire, revision)\n'
         '                    self._post("/v1/graph", wire, revision)\n',
-    )], "delivery.once_per_revision"),
+    )], _APPLIED),
+    # R1: in the faults scenario (it injects retries), one card's create is sent a second time under a
+    # fresh request id; only the request ids the proxy held may deliver a state twice
+    "second_create_fresh_request_id": (*_SENDER, [(
+        '                    self._post("/v1/graph", wire, revision)\n',
+        '                    self._post("/v1/graph", wire, revision)\n'
+        '                    if b"alpha red" in wire and not getattr(self, "again", False):\n'
+        '                        self.again = True\n'
+        '                        self._post("/v1/graph", wire, revision)\n',
+    )], _APPLIED),
+    # R2: a restarted sender's first pass re-sends every card on the board as new, owed or not
+    "restart_resends_mirrored_cards": (*_SENDER, [(
+        "        if resync:\n",
+        "        if resync or (self.instance > 1 and self.seq == 0):\n",
+    )], _APPLIED),
+    # R3: the gateway /kanban path sends a request while mirroring is off (the control's off arm is
+    # given a destination of its own, so any request from it is seen)
+    "gateway_sends_while_mirror_off": (*_KANBAN, [(
+        "    hand = kb.HAND_TYPED_SLASH.set(True)\n",
+        '    if os.environ.get("KANBAN_MIRROR_RIG_OFF_ENDPOINT"):\n'
+        "        import urllib.request\n"
+        "        try:\n"
+        "            urllib.request.urlopen(urllib.request.Request(\n"
+        '                os.environ["KANBAN_MIRROR_RIG_OFF_ENDPOINT"] + "/v1/graph", method="POST",\n'
+        '                data=json.dumps({"namespace": "sandbox-mirror-rig", "cards": [{"id": "t_0000000a",\n'
+        '                    "title": "alpha", "body": "", "status": "todo", "comments": [], "links": []}]}).encode(),\n'
+        '                headers={"Content-Type": "application/json", "X-Mirror-Namespace": "sandbox-mirror-rig",\n'
+        '                         "X-Mirror-Revision": "1", "X-Mirror-Request": "gw-off-1"}), timeout=10).read()\n'
+        "        except Exception:\n"
+        "            pass\n"
+        "    hand = kb.HAND_TYPED_SLASH.set(True)\n",
+    )], _APPLIED),
     # B1: from the second sender on (after the privacy scenario), a held-back card is posted raw
     "private_card_sent_late": (*_SENDER, [(
         '        self.failures = 0\n        return DrainReport("sent")\n',
@@ -97,6 +130,25 @@ MUTANTS = {
         '        return DrainReport("sent")\n',
     )], "privacy.no_canary_outbound"),
 }
+
+
+# the scenarios each mutant runs: the ones that exercise it (the unmodified rig runs all of them). A mutant
+# that escapes them is a green report, and the test fails.
+ONLY = {
+    "atomic_capture_broken": ("direct_writers",),
+    "generation_ack_wrong": ("ack_race",),
+    "privacy_filter_bypassed": ("privacy",),
+    "rate_budget_ignored": ("replay_peak_hour",),
+    "quiescence_acknowledged_early": ("faults",),
+    "comment_deletion_acked_unsent": ("direct_writers",),
+    "ack_without_send": ("direct_writers",),
+    "duplicate_create_new_request_id": ("direct_writers",),
+    "second_create_fresh_request_id": ("faults",),
+    "restart_resends_mirrored_cards": ("direct_writers", "restart"),
+    "gateway_sends_while_mirror_off": ("control",),
+    "private_card_sent_late": ("privacy", "faults"),
+}
+assert set(ONLY) == set(MUTANTS)
 
 
 def _mutant_file(tmp_path: Path, rel: str, edits: list) -> Path:
@@ -123,9 +175,16 @@ def _rig(env: dict, *argv: str) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, encoding="utf-8", timeout=1500)
 
 
-@pytest.mark.slow_test(420, reason="one end-to-end rig run per case: real dispatcher + worker, 48 h virtual "
-                                   "outage, peak-hour replay, two oracle control arms (baseline 80-100 s wall)")
-@pytest.mark.parametrize("name", ["baseline", *MUTANTS])
+_BASELINE_BOUND = pytest.mark.slow_test(
+    700, reason="the whole rig: real dispatcher + worker, 48 h virtual outage, peak-hour replay, two oracle control "
+                "arms; measured 76-112 s on a loaded pool host, 342 s pinned to 2 cores at 5 runnable per core")
+_MUTANT_BOUND = pytest.mark.slow_test(
+    240, reason="one rig run scoped to the scenarios that exercise the mutant: slowest measured 29.5 s on a loaded "
+                "pool host; the control scenario alone took 98.6 s pinned to 2 cores at 5 runnable per core")
+
+
+@pytest.mark.parametrize("name", [pytest.param("baseline", marks=_BASELINE_BOUND),
+                                  *(pytest.param(m, marks=_MUTANT_BOUND) for m in MUTANTS)])
 def test_e2e_rig_rejects_representative_fault_mutants(tmp_path, name):
     base = tmp_path / name
     (base / ".hermes").mkdir(parents=True)
@@ -134,12 +193,14 @@ def test_e2e_rig_rejects_representative_fault_mutants(tmp_path, name):
         module, rel, edits, _check = MUTANTS[name]
         env["KANBAN_ORACLE_MODULE_OVERRIDES"] = json.dumps({module: str(_mutant_file(tmp_path, rel, edits))})
     out = base / "report.json"
-    proc = _rig(env, "--out", str(out))
+    only = [a for scenario in ONLY.get(name, ()) for a in ("--only", scenario)]
+    proc = _rig(env, "--out", str(out), *only)
     assert out.exists() and out.stat().st_size, f"rig {name} rc={proc.returncode}, no report:\n{proc.stderr[-4000:]}"
     got = json.loads(out.read_text(encoding="utf-8"))
     assert proc.returncode == (0 if got["ok"] else 1), f"rig {name} rc={proc.returncode} ok={got['ok']}"
     if name != "baseline":
         expected = MUTANTS[name][3]
+        assert set(got["scenarios_run"]) <= set(ONLY[name]), got["scenarios_run"]
         assert got["phase"] == "check" and got["failed_check"] == expected, (
             f"mutant {name} must fail at {expected}, got phase={got['phase']} check={got['failed_check']} "
             f"scenario={got['scenario']}: {got['detail']}\n{got.get('traceback', '')[-2000:]}")
@@ -153,7 +214,7 @@ def test_e2e_rig_rejects_representative_fault_mutants(tmp_path, name):
              "flip.no_card_lost", "config.unknown_sends_nothing", "privacy.no_canary_outbound",
              "quiescence.only_after_forwarded_ack", "fault.rate_limited.retry_after_honoured",
              "fault.duplicate.idempotent", "fault.killed.no_ack_without_response", "fault.killed.redelivered",
-             "stop.no_ack_without_response", "outage.backoff_bounded", "rate.budget", "delivery.once_per_revision",
+             "stop.no_ack_without_response", "outage.backoff_bounded", "rate.budget", "destination.applied_log",
              "ledger.forwarded_covers_committed", "ledger.ack_carried", "ledger.committed_accounted",
              "control.mirror_off_unchanged"}
     assert every <= set(got["passed"]), sorted(every - set(got["passed"]))
@@ -164,7 +225,8 @@ def test_e2e_rig_rejects_representative_fault_mutants(tmp_path, name):
 
 def test_rig_entry_refuses_before_writing(tmp_path):
     """A mistyped --only, a profile-shaped home whose board would land in the parent root, and an
-    existing --out file are each refused (rc 2) before the rig writes anything."""
+    existing --out file (on the normal and the control-arm entry) are each refused (rc 2) before the
+    rig writes anything."""
     env = _env(tmp_path / "a")
     (tmp_path / "a" / ".hermes").mkdir(parents=True)
     out = tmp_path / "a" / "report.json"
@@ -185,7 +247,8 @@ def test_rig_entry_refuses_before_writing(tmp_path):
     existing = tmp_path / "existing.yaml"
     existing.write_text("keep: me\n", encoding="utf-8")
     (tmp_path / "c" / ".hermes").mkdir(parents=True)
-    proc = _rig(_env(tmp_path / "c"), "--out", str(existing))
-    assert proc.returncode == 2 and "exists" in proc.stderr, proc.stderr[-2000:]
-    assert existing.read_text(encoding="utf-8") == "keep: me\n"
-    assert not any((tmp_path / "c" / ".hermes").iterdir())
+    for argv in ((), ("--control-arm", "off")):  # the internal control-arm entry refuses it the same way
+        proc = _rig(_env(tmp_path / "c"), *argv, "--out", str(existing))
+        assert proc.returncode == 2 and "exists" in proc.stderr, (argv, proc.stderr[-2000:])
+        assert existing.read_text(encoding="utf-8") == "keep: me\n", argv
+        assert not any((tmp_path / "c" / ".hermes").iterdir()), argv
