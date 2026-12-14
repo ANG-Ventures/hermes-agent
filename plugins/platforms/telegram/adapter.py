@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
 import inspect
 import json
 import logging
@@ -12,6 +13,7 @@ import re
 import time
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set
 from hermes_cli import setup_platforms
 
@@ -171,12 +173,31 @@ from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, classify_send_error, unauthorized_action_notice,
     cache_image_from_bytes_async, cache_audio_from_bytes_async, cache_video_from_bytes_async, resolve_proxy_url, SUPPORTED_VIDEO_TYPES,
     SUPPORTED_DOCUMENT_TYPES, SUPPORTED_IMAGE_DOCUMENT_TYPES, _TEXT_INJECT_EXTENSIONS, utf16_len,
-    call_model_selected,
+    call_model_selected, coerce_plaintext_gateway_command,
 )
 
 # Telegram truncates ``answerCallbackQuery`` text at 200 chars; ``BotCommand`` descriptions at 256.
 _TOAST_LIMIT = 200
 _BOT_COMMAND_DESCRIPTION_LIMIT = 256
+# Cold-boot backlog cutoff per bot token, for this process. A fresh adapter the reconnect watcher builds
+# after a failed startup (e.g. a 409 on the first poll) inherits it, so the backlog that boot never
+# consumed is still treated as backlog. Keyed by a token digest, never the token.
+_PROCESS_COLD_BOOT_CUTOFFS: Dict[str, float] = {}
+
+
+def _token_digest(token) -> str:
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _gateway_routes_as_command(text, chat_type) -> bool:
+    """Whether the gateway would route this message text as a command: the real DM plaintext rewrite
+    (``restart gateway`` -> ``/restart``) and then ``MessageEvent.get_command``."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    event = MessageEvent(text=text, message_type=MessageType.TEXT,
+                         source=SimpleNamespace(chat_type="dm" if chat_type == "private" else "group"))
+    coerce_plaintext_gateway_command(event)
+    return bool(event.get_command())
 
 
 def _unauthorized() -> str:
@@ -744,11 +765,19 @@ class TelegramAdapter(BasePlatformAdapter):
         self._status_indicator_enabled: bool = bool(extra.get("status_indicator", False))
         self._status_online_text: str = str(extra.get("status_online", "Online"))
         self._status_offline_text: str = str(extra.get("status_offline", "Offline"))
-        # Cold-boot queue: drop server-side pending updates on first boot (default True,
-        # preserves historical behaviour). Set extra.drop_pending_on_cold_boot: false to
-        # receive messages sent while the gateway was offline (e.g. nightly-off hosts).
-        # Watcher reconnects always preserve the queue regardless of this setting.
-        self._drop_pending_on_cold_boot: bool = self._coerce_bool_extra("drop_pending_on_cold_boot", True)
+        # Cold-boot queue: keep updates sent while the gateway was offline (default). An explicit
+        # extra.drop_pending_on_cold_boot: true is the opt-out and drops them on a cold boot.
+        # Watcher reconnects and 409 conflict retries always preserve the queue.
+        self._drop_pending_on_cold_boot: bool = self._coerce_bool_extra("drop_pending_on_cold_boot", False)
+        # Backlog freshness (see _stale_backlog_reason). Wall-clock start of the polling session
+        # that may replay a backlog (cold boot or conflict retry); None = no backlog filtering.
+        self._backlog_cutoff: Optional[float] = None
+        # Fetch provenance: update_id -> the cutoff in force when getUpdates first returned it, so an update
+        # fetched before a 409 retry keeps its cutoff. Each entry lives until PTB dispatches that update
+        # (``TelegramApplication.process_update``), never evicted while it is still queued.
+        self._fetch_cutoffs: Dict[int, Optional[float]] = {}
+        self._pending_command_max_age = self._coerce_float_extra("pending_command_max_age_seconds", 0.0)
+        self._pending_message_max_age = self._coerce_float_extra("pending_message_max_age_seconds", 12 * 3600.0)
         self._dm_topics_config: List[Dict[str, Any]] = extra.get("dm_topics", [])
         # chat_ids with DM topics configured (O(1) root-DM ignore check)
         self._dm_topic_chat_ids: Set[str] = {str(e["chat_id"]) for e in self._dm_topics_config if "chat_id" in e}
@@ -1899,6 +1928,14 @@ class TelegramAdapter(BasePlatformAdapter):
         accepted generation, so a late response from a fenced poll cannot inflate the backlog."""
         if isinstance(result, list) and result:
             self._updates_received_total += len(result)
+            seen = self.__dict__.setdefault("_fetch_cutoffs", {})
+            cutoff = getattr(self, "_backlog_cutoff", None)
+            for u in result:
+                uid = u.get("update_id") if isinstance(u, dict) else None
+                if isinstance(uid, int):
+                    # First fetch wins: a redelivered copy keeps the original classification. A reused
+                    # (reset) id finds no entry, because the earlier one was consumed at dispatch.
+                    seen.setdefault(uid, cutoff)
 
     async def _observe_intake_update(self, update, context=None) -> None:
         """Log every raw update at the ingest boundary and detect silent drops.
@@ -1907,7 +1944,8 @@ class TelegramAdapter(BasePlatformAdapter):
         dispatches, before any filter, authorization prefilter, or text
         batching can discard it. Purely observational — it never consumes the
         update (``block=False`` handlers in a lower group cannot stop
-        propagation), so normal handling is unaffected.
+        propagation), so normal handling is unaffected. A stale backlog update never
+        reaches it: ``TelegramApplication.process_update`` hands it to ``_skip_stale_backlog_update``.
 
         Two signals, both previously missing:
 
@@ -1968,6 +2006,86 @@ class TelegramAdapter(BasePlatformAdapter):
             getattr(user, "id", None),
             _intake_update_kind(update),
         )
+
+    async def _skip_stale_backlog_update(self, update) -> bool:
+        """True when ``update`` is stale backlog and must not reach any handler group.
+
+        Called by ``TelegramApplication.process_update`` before PTB dispatches to ANY group, so no core,
+        plugin or native handler (in whatever group) executes it. The update still gets its intake line
+        and gap tracking. It is already offset-confirmed, so Telegram does not redeliver it."""
+        stale = self._stale_backlog_reason(update)  # consumes the update's fetch-time cutoff
+        if stale is None:
+            return False
+        await self._observe_intake_update(update)
+        logger.info("[%s] Skipping stale Telegram backlog update_id=%s chat=%s: %s", self.name,
+                    getattr(update, "update_id", None), getattr(getattr(update, "effective_chat", None), "id", None), stale)
+        return True
+
+    def _mark_backlog_cutoff(self) -> None:
+        """Updates dated before now were queued while nobody polled (cold boot, conflict retry).
+        Updates already fetched keep the cutoff recorded at fetch time (``_record_updates_received``),
+        so a 409 retry cannot reclassify live traffic still in PTB's dispatch queue."""
+        self._backlog_cutoff = time.time()
+
+    def _backlog_cutoff_for(self, update_id) -> Optional[float]:
+        """Consume the fetch-time cutoff of ``update_id``; unrecorded ids (webhook) use the current one."""
+        seen = getattr(self, "_fetch_cutoffs", None)
+        if seen and isinstance(update_id, int) and update_id in seen:
+            return seen.pop(update_id)
+        return getattr(self, "_backlog_cutoff", None)  # absent on __new__-built test adapters
+
+    def _backlog_routes_as_command(self, msg) -> bool:
+        """The dispatch path's text normalization (own @handle stripped, ``group_trigger_text``) and then
+        the gateway's command routing. The raw text counts too, so a failed normalization never hides one."""
+        text = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+        chat_type = getattr(getattr(msg, "chat", None), "type", None)
+        candidates = [text]
+        try:
+            from plugins.platforms.telegram.telegram_context import group_trigger_text
+            candidates.append(group_trigger_text(self, msg, text) or "")
+        except Exception:
+            logger.debug("[%s] Backlog trigger-text normalization failed", self.name, exc_info=True)
+        return any(_gateway_routes_as_command(t, chat_type) for t in candidates)
+
+    def _stale_backlog_reason(self, update) -> Optional[str]:
+        """Why a replayed backlog update must not run, or None to process it normally.
+
+        Only updates dated before ``_backlog_cutoff`` count as backlog; live traffic is untouched.
+        A backlog command older than ``extra.pending_command_max_age_seconds`` (default 0: every
+        backlog command) is skipped so a /restart or /stop typed while offline is not executed on
+        the next boot; any other backlog message older than ``extra.pending_message_max_age_seconds``
+        (default 12 h, 0 = no limit) is skipped as too old to answer. Callback queries carry no
+        timestamp of their own and are left to their handlers.
+
+        "Command" means what the gateway would route as one (``_backlog_routes_as_command``: own @handle
+        stripped, the DM ``restart gateway`` rewrite, then ``MessageEvent.get_command``), so ordinary text such as
+        ``/ is the root`` is kept. Telegram dates are whole seconds, so a message dated in the cutoff's
+        own second may be live: ordinary text and voice there stay live, while a command there is
+        treated as backlog (it may have been typed offline) and still gets the command age check."""
+        cutoff = self._backlog_cutoff_for(getattr(update, "update_id", None))
+        if cutoff is None:
+            return None
+        msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        sent = getattr(msg, "edit_date", None) or getattr(msg, "date", None)
+        if msg is None or sent is None or getattr(update, "callback_query", None) is not None:
+            return None
+        try:
+            sent_ts = float(sent.timestamp())
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+        if int(sent_ts) > int(cutoff):
+            return None
+        age = max(0.0, time.time() - sent_ts)
+        if self._backlog_routes_as_command(msg):
+            if self._pending_command_max_age <= 0 or age > self._pending_command_max_age:
+                return "command sent %ds ago, at or before this polling session start (pending_command_max_age_seconds=%g)" % (
+                    age, self._pending_command_max_age)
+            return None
+        if int(sent_ts) == int(cutoff):
+            return None  # same second as the cutoff: may be live, so a 1 s rounding never expires it
+        if self._pending_message_max_age and age > self._pending_message_max_age:
+            return "message sent %ds ago (pending_message_max_age_seconds=%g)" % (age, self._pending_message_max_age)
+        return None
 
     def _instrument_polling_request(self, request):
         """Instrument one dedicated PTB getUpdates request with progress tracking.
@@ -2491,7 +2609,7 @@ class TelegramAdapter(BasePlatformAdapter):
         """Report fetched updates PTB's dispatcher is not handing to handlers (#102260).
 
         ``received`` and ``dispatched`` count the same population (every fetched update reaches the
-        group-99 catch-all: no handler raises ApplicationHandlerStop, no error handler is registered),
+        admission count in ``TelegramApplication.process_update``, before any handler can stop it),
         so a backlog with no dispatch progress across ``_INGRESS_DISPATCH_STALL_HEARTBEATS`` heartbeats
         is a wedged dispatcher at any traffic rate. Reports once per stall, re-arms on progress.
         """
@@ -2653,15 +2771,14 @@ class TelegramAdapter(BasePlatformAdapter):
             expected_generation = self._polling_generation + 1
             if not app:
                 raise RuntimeError("Telegram application was torn down during conflict reconnect")
-            # drop_pending_updates=True makes Telegram terminate any other getUpdates session for this
-            # token (zombie or our own prior retry); without it each retry is immediately 409'd.
-            # The competing session is either a zombie from the previous gateway process (whose long-poll
-            # hasn't expired server-side yet) or our own previous retry's still-expiring session. Without
-            # this, each retry starts a new getUpdates session that immediately gets 409'd by the previous
-            # one, creating the very conflict we are trying to recover from (#75017).
+            # Preserve the queue: messages sent while the zombie held the session are real backlog.
+            # PTB's polling bootstrap calls deleteWebhook either way; drop_pending_updates only adds
+            # the discard. The retry ladder stays bounded (MAX_CONFLICT_RETRIES), and the backlog
+            # cutoff keeps a command typed during the outage from running on the restart.
             self._polling_conflict_recovery_generation = expected_generation
             try:
-                await self._start_polling_once(app, drop_pending_updates=True, error_callback=self._polling_error_callback_ref)
+                self._mark_backlog_cutoff()
+                await self._start_polling_once(app, drop_pending_updates=False, error_callback=self._polling_error_callback_ref)
                 logger.info(
                     "[%s] Telegram polling restarted after conflict retry %d/%d; health pending getUpdates progress",
                     self.name, self._polling_conflict_count, MAX_CONFLICT_RETRIES)
@@ -3322,10 +3439,17 @@ class TelegramAdapter(BasePlatformAdapter):
         """Whether THIS connection asks Telegram to discard its queued updates.
 
         A watcher reconnect always preserves them (#46621); a cold boot follows
-        ``platforms.telegram.extra.drop_pending_on_cold_boot`` (default true). The decision is logged
+        ``platforms.telegram.extra.drop_pending_on_cold_boot`` (default false: preserve). The decision is logged
         on every cold boot — a command that never ran is otherwise invisible (#71811)."""
         drop_pending = self._drop_pending_on_cold_boot if not is_reconnect else False
+        key = _token_digest(self.config.token)
         if not is_reconnect:
+            self._mark_backlog_cutoff()
+            _PROCESS_COLD_BOOT_CUTOFFS[key] = self._backlog_cutoff
+        elif getattr(self, "_backlog_cutoff", None) is None:
+            # Watcher-built adapter: inherit this process's cold-boot cutoff for the bot. Updates dated
+            # after it are live traffic and untouched; anything older is backlog the cold boot never consumed.
+            self._backlog_cutoff = _PROCESS_COLD_BOOT_CUTOFFS.get(key)
             logger.info(
                 "[%s] Cold boot: %s Telegram updates queued while offline "
                 "(platforms.telegram.extra.drop_pending_on_cold_boot: %s)",
@@ -3394,8 +3518,8 @@ class TelegramAdapter(BasePlatformAdapter):
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect via long polling, or a webhook server if ``TELEGRAM_WEBHOOK_URL`` is set.
 
-        ``is_reconnect``: False = cold boot (drop the Bot API queue unless
-        ``extra.drop_pending_on_cold_boot`` is false); True = watcher reconnect (preserve
+        ``is_reconnect``: False = cold boot (keep the Bot API queue unless
+        ``extra.drop_pending_on_cold_boot`` is true); True = watcher reconnect (preserve
         queued updates, else every message sent during the outage is lost). Webhook env:
         TELEGRAM_WEBHOOK_URL, TELEGRAM_WEBHOOK_PORT (8443), TELEGRAM_WEBHOOK_HOST,
         TELEGRAM_WEBHOOK_SECRET."""

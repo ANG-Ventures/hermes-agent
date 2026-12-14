@@ -11,7 +11,8 @@ Spike writeup: ~/.hermes/plans/2026-07-01_telegram-parity-SPIKE.md
 SPEC:          ~/.hermes/plans/2026-07-01_telegram-parity-regression-SPEC.md
 
 INV-1  reconnect (is_reconnect=True) preserves the server-side queue
-       (drop_pending_updates=False); cold boot (is_reconnect=False) drops it.
+       (drop_pending_updates=False); cold boot (is_reconnect=False) drops it
+       only on the explicit opt-out extra.drop_pending_on_cold_boot: true.
 INV-2  every non-bootstrap start_polling recovery ladder preserves the queue
        (drop_pending_updates=False) unconditionally.
 INV-3  disconnect() drains the handler queue before shutdown:
@@ -144,25 +145,17 @@ def _build_connect_harness(monkeypatch, captured, adapter=None):
     return app
 
 
-# PARITY-MERGE CARVE-OUT (2026-08-08): upstream's #75017 deliberately sets
-# drop_pending_updates=True inside _handle_polling_conflict. That is NOT a
-# violation of this invariant's intent — it is the documented fix for a 409
-# conflict loop: the flag tells Telegram to TERMINATE the competing getUpdates
-# session (a zombie from a previous gateway process, or our own still-expiring
-# retry). Without it every retry is immediately 409'd by the previous one, so
-# polling never recovers at all — and a bot that can never poll loses
-# infinitely more backlog than the single flush this costs.
-#
-# Two correct fixes with genuinely opposed semantics. Upstream's is newer,
-# narrower (ONE recovery ladder), and fixes an actively-firing loop, so it wins
-# on that single path. Every other call site is still bound by the invariant —
-# both tests below share this exemption set so they can never drift apart.
-_CONFLICT_RECOVERY_EXEMPT = frozenset({"_handle_polling_conflict"})
+# The 409 conflict ladder used to be exempt (upstream #75017 restarted it with
+# drop_pending_updates=True). It now preserves the queue like every other ladder:
+# PTB's polling bootstrap calls deleteWebhook whatever the flag, so the flag only
+# added the discard. No call site is exempt; the set stays so both tests below
+# keep sharing one definition.
+_CONFLICT_RECOVERY_EXEMPT: frozenset = frozenset()
 # The initial-connect bootstrap. Upstream (2026-10-01 parity) extracted the polling half of
 # ``connect`` into ``_start_polling_mode(is_reconnect=...)``, called only from ``connect``.
 _BOOTSTRAP_FNS = frozenset({"connect", "_start_polling_mode"})
 # The cold-boot gate as upstream now spells it: ``_cold_boot_drop_pending`` returns False on a
-# reconnect and ``extra.drop_pending_on_cold_boot`` (default true) on a cold boot — the same
+# reconnect and ``extra.drop_pending_on_cold_boot`` (default false) on a cold boot — the same
 # ``not is_reconnect`` contract behind a config knob (proven behaviourally by AC-1/AC-2 above).
 _COLD_BOOT_GATES = frozenset({"not is_reconnect", "self._cold_boot_drop_pending(is_reconnect=is_reconnect)"})
 
@@ -191,10 +184,11 @@ async def test_reconnect_preserves_pending_updates(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cold_boot_drops_pending_updates(monkeypatch):
-    """AC-2: connect(is_reconnect=False) drops the stale queue on a cold first
-    boot (intentional, #46621). This is the negative control that proves the
-    test can actually distinguish the two paths."""
-    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***"))
+    """AC-2: with the explicit opt-out (extra.drop_pending_on_cold_boot: true)
+    connect(is_reconnect=False) drops the queue on a cold first boot. This is the
+    negative control that proves the test can actually distinguish the two paths."""
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***",
+                                             extra={"drop_pending_on_cold_boot": True}))
     captured = {}
     _build_connect_harness(monkeypatch, captured, adapter)
 
