@@ -22,8 +22,8 @@ _TAIL = "; drop the override to fork, or report this line; a brief-only child on
 ROWS = {
     "fork_depth": "fork refused: a fork cannot fork again" + _TAIL,
     "same_lane": "fork refused: forks are not available on this lane yet" + _TAIL,
-    "bridge_fork_key": ("fork refused: forks on this lane wait for per-child bridge fork keys (claude-bpx, card "
-                        "t_15ae78a5): the bridge has one fork key per parent, shared with the background review" + _TAIL),
+    "bridge_fork_key": ("fork refused: no per-child bridge fork key can be formed for this fork (claude-bpx reads "
+                        "hermes-sess:<parent>-fork-<child id>, child id [A-Za-z0-9_.]{1,64}, 96 chars in all)" + _TAIL),
     "same_model": "fork refused: a fork cannot change model" + _TAIL,
     "cut_route_unservable": ("fork refused: the parent's last finished turn was cached on another model or lane than "
                              "the one it runs on now (a fallback in the turn), so the fork cannot read that cache" + _TAIL),
