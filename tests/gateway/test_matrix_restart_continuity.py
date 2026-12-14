@@ -778,9 +778,11 @@ async def test_deferred_startup_sync_keeps_idle_rooms_in_checkpoint(server, fake
         "msgtype": "m.audio", "body": "voice.ogg", "url": "mxc://example.org/voice-g",
         "info": {"mimetype": "audio/ogg", "size": 10}, "org.matrix.msc3245.voice": {}}, age_seconds=50)
     c = await _run(fake_mods)
-    assert len(c.captured) == 2 and c.captured[0].text == "offline group text"
-    assert c.captured[1].message_type == MessageType.VOICE
-    assert open(c.captured[1].media_urls[0], "rb").read() == b"OggS-group"
+    assert len(c.captured) == 2  # concurrent handler tasks: either may finish first
+    text, = [e for e in c.captured if e.message_type != MessageType.VOICE]
+    voice, = [e for e in c.captured if e.message_type == MessageType.VOICE]
+    assert text.text == "offline group text"
+    assert open(voice.media_urls[0], "rb").read() == b"OggS-group"
     await _sync_once(c)
     assert len(c.captured) == 2
     await _go_down(c)
@@ -988,4 +990,32 @@ async def test_cursor_without_room_list_never_delivers_pre_join_history(server, 
     server.text(NEW_DM, "after our join", age_seconds=30)
     b = await _run(fake_mods)
     assert _texts(b) == ["after our join"]
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_reinvite_while_down_after_deferred_startup_is_joined(server, fake_mods):
+    """Kicked and re-invited while down, 502 through connect: the restored room list must not
+    make the authorized re-invite look like a room we are already in."""
+    a = await _run(fake_mods, allowed_users=ALICE)
+    await _go_down(a)
+    server.sync_failures = [FakeMatrixError(502, None, "Bad Gateway")] * 3
+    b = await _run(fake_mods, allowed_users=ALICE)
+    assert GROUP in b._joined_rooms  # seeded from the checkpoint
+    joins = []
+    b._schedule_invite_join = lambda room_id, **kw: joins.append((room_id, kw.get("inviter")))
+    real = server.sync
+
+    def with_invite(since):
+        data = real(since)
+        data["rooms"]["join"].pop(GROUP, None)
+        data["rooms"]["invite"] = {GROUP: {"invite_state": {"events": [{
+            "type": "m.room.member", "state_key": BOT, "sender": ALICE,
+            "content": {"membership": "invite"}}]}}}
+        return data
+
+    server.sync = with_invite
+    await _sync_once(b)
+    assert GROUP not in b._joined_rooms
+    assert joins == [(GROUP, ALICE)]
     await b.disconnect()

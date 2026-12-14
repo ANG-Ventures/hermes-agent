@@ -2153,8 +2153,10 @@ class MatrixAdapter(BasePlatformAdapter):
         rooms_join = sync_data.get("rooms", {}).get("join", {})
         known = set(self._joined_rooms) if self._catchup_rooms is None else set(self._catchup_rooms)
         rooms_left = sync_data.get("rooms", {}).get("leave", {})
-        if rooms_join or rooms_left or initial:
+        rooms_invited = sync_data.get("rooms", {}).get("invite", {})  # invited: so not joined (re-invite while down)
+        if rooms_join or rooms_left or rooms_invited or initial:
             self._joined_rooms.difference_update(rooms_left.keys())
+            self._joined_rooms.difference_update(rooms_invited.keys())
             self._joined_rooms.update(rooms_join.keys())
             self._invalidate_room_identities()
         nb = sync_data.get("next_batch")  # incremental syncs resume from here
