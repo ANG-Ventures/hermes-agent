@@ -713,6 +713,15 @@ def test_persistent_turn_failure_never_activates_a_fallback():
     assert tried  # an ordinary turn keeps today's fallback
 
 
+def test_fallback_chain_never_activates_for_a_persistent_session():
+    """Prism r1 71bd4718f2cd / 8d4381b11763: no fallback rung (and its effort override) replaces the mode."""
+    from agent.chat_completion_helpers import try_activate_fallback
+
+    agent = _agent(_fallback_chain=[{"provider": "openai", "model": "gpt-6.2-sol", "reasoning_effort": "medium"}])
+    assert try_activate_fallback(agent) is False
+    assert agent.provider == "openai-codex" and pr.is_persistent_config(agent.reasoning_config)
+
+
 def test_refusal_names_only_a_way_back_the_cli_accepts():
     """Prism 2d37865cc2b7: the CLI has no `/reasoning reset`, so refusals point at `/reasoning medium` only."""
     with pytest.raises(pr.PersistentReasoningUnsupported) as exc:

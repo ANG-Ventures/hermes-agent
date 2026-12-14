@@ -3911,6 +3911,10 @@ def try_activate_fallback(
     # Phase 2 policy (fallback spec §4.1-4.3): the §4.2 construction-time
     # resume re-enters here with the chain index preset and must touch no
     # reason / cooldown / quota-gate / announce state.
+    from agent.persistent_reasoning import is_persistent_config
+
+    if is_persistent_config(getattr(agent, "reasoning_config", None)):
+        return False  # an explicit persistent session never fails over to another route (t_470c9456)
     from agent import fallback_wiring as _fw
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _provider_reset_delay, switch_deferred_by_reset,
