@@ -13662,7 +13662,7 @@ def edit_task(
             _append_event(
                 conn, task_id, "edited",
                 {
-                    "fields": ["result", "summary"] + (["metadata"] if metadata is not None else []),
+                    "fields": [field for field in changed_fields if field != "priority"],
                     "result_len": len(result) if result else 0,
                     "summary": _first_line(handoff_summary, 400) or None,
                 },

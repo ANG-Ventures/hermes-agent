@@ -855,11 +855,9 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
             vals.append(payload.body)
         vals.append(task_id)
         conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
-        conn.execute(
-            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
-            (task_id, int(time.time())))
-    kanban_db.notify_task_updated(
-        conn, task_id, [f for f in ("title", "body") if getattr(payload, f) is not None], board=board)
+        fields = [f for f in ("title", "body") if getattr(payload, f) is not None]
+        kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
+    kanban_db.notify_task_updated(conn, task_id, fields, board=board)
 
 
 @router.patch("/tasks/{task_id}")
