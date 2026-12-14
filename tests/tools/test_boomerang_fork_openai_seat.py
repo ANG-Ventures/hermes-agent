@@ -93,13 +93,21 @@ def test_openai_seat_parent_is_fork_eligible_without_a_seat(provider):
     assert fork.fork_eligible(parent, _rt(provider), {}) == (True, "")
 
 
-@pytest.mark.parametrize("provider", sorted(_LANES))
+@pytest.mark.parametrize("provider", ["cpa", "openai-codex"])
 @pytest.mark.parametrize("idle_s,ok", [(50 * 60, True), (56 * 60, False)])
 def test_warm_window_is_the_proxy_affinity_ttl(provider, idle_s, ok):
     """1h affinity ttl minus the 5 min margin, whatever the parent's Anthropic cache ttl attrs say."""
     parent = _parent(provider, idle_s=idle_s)
     parent._cache_ttl = "5m"
     assert fork.fork_eligible(parent, _rt(provider), {}) == ((True, "") if ok else (False, "warm"))
+
+
+@pytest.mark.parametrize("idle_s,ok", [(19 * 60, True), (21 * 60, False), (50 * 60, False)])
+def test_openai_elr_warm_window_is_the_measured_cache_bound(idle_s, ok):
+    """t_5dc686ba: the elr org's prompt cache read warm at 20 min idle and cold at 40 (probe), not the 1 h binding."""
+    parent = _parent("openai-elr", idle_s=idle_s)
+    assert fork.fork_eligible(parent, _rt("openai-elr"), {}) == ((True, "") if ok else (False, "warm"))
+    assert fork.refusal_line("warm", parent).endswith(" [lane=openai-elr reason=warm]")
 
 
 @pytest.mark.parametrize("provider", sorted(_LANES))
