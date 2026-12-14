@@ -32,6 +32,13 @@ def home(tmp_path, monkeypatch):
     root = tmp_path / "vhome"
     (root / "config").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(root))
+    # No models.dev: its any-provider scan answers the bare id from whichever aggregator lists it first
+    # (vivgrid 1,000,000 on 2026-12-13) while ``cpa/<id>`` misses it and reads the built-in table
+    # (1,050,000), so a live fetch makes the spellings disagree on outside data (t_5c26a3d3).
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda *args, **kwargs: {})
+    # No OpenRouter /models either (get_pricing_entry's relay-tariff lookup fetches it).
+    monkeypatch.setattr("agent.model_metadata.fetch_model_metadata", lambda *args, **kwargs: {})
+    monkeypatch.setattr("agent.usage_pricing.fetch_model_metadata", lambda *args, **kwargs: {})
     return root
 
 
