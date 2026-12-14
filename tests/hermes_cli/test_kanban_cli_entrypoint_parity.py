@@ -34,6 +34,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 CLI_REL = "hermes_cli/kanban.py"
 STORE = "SqliteRecordStore"
@@ -219,6 +221,7 @@ def _write(tmp_path: Path, name: str, text: str) -> Path:
     return dst
 
 
+@pytest.mark.slow_test(180, reason="real-entrypoint subprocesses, about 176 CPU-s; 43.6-44.3 s alone on 4 CPUs; 2 of 13 main push runs ran past 60 s with no assertion failure (t_543a22ca)")
 def test_cli_real_entrypoint_parity(tmp_path):
     import pytest
 
