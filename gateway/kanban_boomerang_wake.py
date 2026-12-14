@@ -3541,6 +3541,15 @@ async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, pa
                                      reason=f"comment refused by ruling-citation ({outcome})", resurfaced=True,
                                      resurface_delivered=False, handback=(did, row))
     if closed and closed.get("outcome") != "surfaced":
+        if inline:
+            # Prism ceb1520d3ae8: the attachment failed, so the dropped turn was the read's only copy. Keep it
+            # beside the state file; the cancelled claim and its one _lost turn are untouched.
+            kept = state.path.parent / f"boomerang-read-{did}.md"
+            try:
+                await asyncio.to_thread(kept.write_text, inline, encoding="utf-8")
+                where = f"in {kept} (attachment not stored)"
+            except Exception as exc:   # noqa: BLE001 -- logged below
+                where = f"lost (attachment not stored; {kept} not written: {type(exc).__name__})"
         logger.warning("kanban boomerang-wake: %s claim %s while the retry ran; the read is %s",
                        live["task_id"], closed.get("state"), where)
     await deliver_handbacks(runner, state, delegation_id=did)

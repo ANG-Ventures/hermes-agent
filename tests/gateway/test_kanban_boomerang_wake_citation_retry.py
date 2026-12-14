@@ -325,3 +325,26 @@ def test_timeout_cancel_during_the_attachment_store_is_not_overwritten(env, lint
     claim = state.get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "lost"
     assert len(env["adapter"].handled) == 1
+
+
+def test_cancel_wins_and_attachment_store_fails_keeps_the_read_on_disk(env, lint):
+    """Prism ceb1520d3ae8: the attachment store raises and the timeout cancel lands during it. The inline read loses
+    the close to the cancel; it is written beside the state file, the claim stays cancelled and no turn is added."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+
+    def cancel_then_fail(live, text):
+        ah.BoomerangWakeState().update_claim(entry["key"], state=ah.STATE_CANCELLED)   # reconcile, past budget
+        raise PermissionError("store refused")
+
+    env["monkeypatch"].setattr(ah, "_store_read_attachment", cancel_then_fail)
+    _run_children(env, entry, [_verdict(entry, "complete", summary=BAD),
+                               "Second read.\n" + _verdict(entry, "complete", summary=BAD + " Again.")])
+    state = ah.BoomerangWakeState()
+    assert state.get_claim(entry["key"])["state"] == ah.STATE_CANCELLED
+    assert env["adapter"].handled == []
+    kept = state.path.parent / f"boomerang-read-{entry['delegation_id']}.md"
+    assert kept.is_file() and "Second read." in kept.read_text(encoding="utf-8")
+    asyncio.run(ah._lost(env["runner"], dict(state.get_claim(entry["key"])), "timeout", state))
+    assert len(env["adapter"].handled) == 1
