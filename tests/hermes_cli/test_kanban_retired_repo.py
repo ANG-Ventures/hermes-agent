@@ -150,9 +150,10 @@ def _create(body, *extra):
 
 def test_cli_edit_that_adds_the_line_is_refused_and_writes_nothing(board, capsys):
     tid = _create(LIVE)
+    before = _body(tid)
     assert kc._cmd_edit(_parse("edit", tid, "--body", CBD32F4C)) == 2
     assert "kanban edit: retired-repo:" in capsys.readouterr().err
-    assert _body(tid) == LIVE
+    assert _body(tid) == before
 
 
 def test_cli_edit_override_stores_and_records(board):

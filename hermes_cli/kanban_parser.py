@@ -272,6 +272,12 @@ _STUDIO_PIN_OK = _arg(
          "requires: studio-host (normally refused; t_542759ce, t_5ef4be2f). The reason is recorded as a "
          "studio_pin_override event.",
 )
+_RETIRED_REPO_OK = _arg(
+    "--retired-repo-ok", dest="retired_repo_ok", metavar="REASON",
+    help="Create a card (or edit a body to one) whose Repo: line names a retired alias in "
+         "fleet/repo-registry.json (normally refused; t_40cfe0c3), e.g. a deliberate upstream-fork card. "
+         "The reason is recorded as a retired_repo_override event.",
+)
 _ALLOW_FLAGSHIP = _arg(
     "--allow-flagship", "--firepower", dest="allow_flagship", metavar="REASON",
     help="Allow an orchestrator-only flagship model for this task. Requires a non-empty "
@@ -447,6 +453,7 @@ _SPECS = [
                   "is recorded as a near_duplicate_forced event."),
         _REQUIRES_UNKNOWN_OK,
         _STUDIO_PIN_OK,
+        _RETIRED_REPO_OK,
         _arg("--until", metavar="TS",
              help="Mint the card parked in 'scheduled' until TS (ISO-8601, epoch, or +<N>[smhd]); "
                   "the dispatcher wakes it then (todo while parents are open). Use this for a "
@@ -823,6 +830,7 @@ _SPECS = [
         _arg("--body", help="Replace the task body"),
         _REQUIRES_UNKNOWN_OK,
         _STUDIO_PIN_OK,
+        _RETIRED_REPO_OK,
         _arg("--priority", type=int, metavar="N",
              help="Set the dispatch priority (higher first); records priority_set."),
         _group(
