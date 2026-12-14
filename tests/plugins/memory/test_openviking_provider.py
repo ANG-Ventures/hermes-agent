@@ -1027,28 +1027,70 @@ def _finalizer_threads(provider):
         return set(provider._deferred_commit_threads)
 
 
+class _PostDiscardPauseLock:
+    """Stands in for _deferred_commit_lock and parks a finalizer thread right after
+    _spawn_tracked has discarded it from the registry, before the thread exits.
+
+    That is the window where _drain_finalizers already returns True (the registry is
+    empty) while the captured thread still reports is_alive().
+    """
+
+    def __init__(self, provider):
+        self._provider = provider
+        self._lock = provider._deferred_commit_lock
+        self.paused = threading.Event()
+        self.resume = threading.Event()
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+        me = threading.current_thread()
+        if me.name.startswith("openviking-finalize-") and me not in self._provider._deferred_commit_threads:
+            self.paused.set()
+            self.resume.wait(timeout=10.0)
+        return False
+
+
 def test_on_session_switch_commits_old_session_and_rotates_id():
     provider = _make_provider_with_session("old-sid", turn_count=3)
     client = provider._client = _GatedCommitClient()
+    pause = provider._deferred_commit_lock = _PostDiscardPauseLock(provider)
+    finalizers = set()
+    try:
+        provider.on_session_switch("new-sid", parent_session_id="old-sid")
 
-    provider.on_session_switch("new-sid", parent_session_id="old-sid")
+        # Rotation is synchronous and does not wait on the old session's commit.
+        assert provider._session_id == "new-sid"
+        assert provider._turn_count == 0
+        assert client.posts == []
+        finalizers = _finalizer_threads(provider)
+        assert [t.name for t in finalizers] == ["openviking-finalize-old-sid"]
+        assert client.entered.wait(timeout=10.0), "finalizer never reached the commit POST"
+        assert client.posts == []
 
-    # Rotation is synchronous and does not wait on the old session's commit.
-    assert provider._session_id == "new-sid"
-    assert provider._turn_count == 0
-    assert client.posts == []
-    finalizers = _finalizer_threads(provider)
-    assert [t.name for t in finalizers] == ["openviking-finalize-old-sid"]
-    assert client.entered.wait(timeout=10.0), "finalizer never reached the commit POST"
-    assert client.posts == []
+        client.release.set()
+        # The finalizer commits, leaves the registry, then parks before it exits.
+        assert pause.paused.wait(timeout=10.0), "finalizer never left the registry"
+        assert provider._drain_finalizers(timeout=10.0)
+        assert _finalizer_threads(provider) == set()
+        assert client.posts == [("/api/v1/sessions/old-sid/commit", {"keep_recent_count": 0})]
+        # The drain is done but the thread has not exited: only a join proves it did.
+        assert all(t.is_alive() for t in finalizers)
 
-    client.release.set()
-    assert provider._drain_finalizers(timeout=10.0)
-
-    assert client.posts == [("/api/v1/sessions/old-sid/commit", {"keep_recent_count": 0})]
-    assert not any(t.is_alive() for t in finalizers)
-    assert _finalizer_threads(provider) == set()
-    assert provider._session_id == "new-sid"
+        pause.resume.set()
+        for t in finalizers:
+            t.join(timeout=10.0)
+        assert not any(t.is_alive() for t in finalizers)
+        assert client.posts == [("/api/v1/sessions/old-sid/commit", {"keep_recent_count": 0})]
+        assert provider._session_id == "new-sid"
+    finally:
+        client.release.set()
+        pause.resume.set()
+        for t in finalizers:
+            t.join(timeout=10.0)
 
 
 def test_sync_turn_captures_session_id_before_worker_runs():
