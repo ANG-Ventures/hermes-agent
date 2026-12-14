@@ -1458,7 +1458,7 @@ _LOOP = {"kind": "needs_input", "recurrences": 2, "limit": 2, "source_status": "
          "reason": "Need a ruling on the wave-2 split."}
 
 
-def _triage(env, monkeypatch, *, downgrade=None, sub=True, status="triage"):
+def _triage(env, monkeypatch, *, downgrade=None, sub=True, status="triage", assignee="worker"):
     from gateway import kanban_watchers as kw
 
     monkeypatch.setattr(kw, "_wake_downgrade_reason", lambda *a, **k: downgrade)
@@ -1466,7 +1466,7 @@ def _triage(env, monkeypatch, *, downgrade=None, sub=True, status="triage"):
     if sub:
         _wake_sub_on_owner_chat(env, tid)
     with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+        conn.execute("UPDATE tasks SET status = ?, assignee = ? WHERE id = ?", (status, assignee, tid))
     _event(tid, "block_loop_detected", dict(_LOOP))
     return tid
 
@@ -1508,6 +1508,15 @@ def test_triage_move_on_a_card_that_left_triage_does_not_wake(env, monkeypatch):
     _triage(env, monkeypatch, sub=False, status="ready")
     assert _tick(env) == []
 
+
+def test_triage_move_on_a_human_owned_card_is_left_to_the_deferral(env, monkeypatch):
+    """Send-back round 1 (F189 W4 / Prism b6fa11ff16ee): the downgraded wake of a human:* card is PARKED by the
+    human-owner deferral, which fires it. The owner-wake adds no turn of its own: at most one per event."""
+    tid = _triage(env, monkeypatch, downgrade="proc_paused", assignee="human:apollo")
+    _tick(env)
+    handled = _tick(env)  # a second tick: the owner-wake must not pick the event up later either
+    assert len(handled) == 1 and not _owner_turns(handled), [e.text for e in handled]
+    assert tid in handled[0].text and "(deferred " in handled[0].text, "the one turn is the deferral's"
 
 
 # --- t_3151f3fd: a routed review_deadman event wakes the recipient the producer resolved --------------------------

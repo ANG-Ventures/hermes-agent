@@ -1048,6 +1048,12 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
             return None
         item.update(trigger=trig, reason=_clip((payload or {}).get("reason")))
     elif kind == "block_loop_detected":
+        from types import SimpleNamespace
+
+        from gateway import kanban_wake_defer as _defer
+
+        if _defer.human_owner(SimpleNamespace(assignee=r["assignee"]), ()):
+            return None  # the human-owner deferral owns this wake: at most one turn per event
         p = payload or {}
         item.update(trigger=TRIGGER_TRIAGE, block_kind=str(p.get("kind") or ""), reason=_clip(p.get("reason")))
     elif is_stuck(kind, payload):
