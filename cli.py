@@ -1573,7 +1573,7 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
         from hermes_cli.models import FastModeCapability
 
         try:
-            from hermes_cli.models import resolve_fast_mode_capability
+            from hermes_cli.models import fast_gate_base_url, resolve_fast_mode_capability
             from hermes_cli.providers import infer_api_mode_from_provider
 
             agent = getattr(self, "agent", None)
@@ -1587,6 +1587,9 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
                 provider=provider,
                 api_mode=api_mode,
                 tier=tier,
+                base_url=fast_gate_base_url(
+                    provider, getattr(agent, "base_url", None) or getattr(self, "base_url", None)
+                ),
             )
         except Exception:
             logger.warning("fast-mode capability resolution failed", exc_info=True)

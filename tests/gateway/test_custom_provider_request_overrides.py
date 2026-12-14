@@ -128,7 +128,7 @@ def test_turn_route_preserves_provider_request_overrides_without_fast_mode():
         runner,
         "hi",
         "gpt-5.4",
-        runtime_kwargs,
+        runtime_kwargs, service_tier=runner._service_tier,
     )
 
     assert route["request_overrides"] == {
@@ -164,7 +164,7 @@ def test_turn_route_merges_fast_mode_with_provider_request_overrides():
             runner,
             "hi",
             "gpt-5.4",
-            runtime_kwargs,
+            runtime_kwargs, service_tier=runner._service_tier,
         )
 
     assert route["request_overrides"] == {

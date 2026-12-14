@@ -44,7 +44,6 @@ from hermes_cli.models_catalog_static import (
     _LIVE_FIRST_PICKER_PROVIDERS,
     _MODELS_DEV_PREFERRED,
     _OPENAI_FAST_MODE_PREFIXES,
-    _OPENAI_ULTRAFAST_MODELS,
     _PROVIDER_ALIASES,
     _PROVIDER_LABELS,
     _PROVIDER_MODELS,
@@ -85,6 +84,7 @@ from hermes_cli.models_catalog_static import ProviderEntry
 from hermes_cli.fast_mode_contracts import (
     FAST_MODE_CAPABILITY_CATALOG,
     ULTRAFAST_CAPABILITY_CONTRACT,
+    codex_service_tiers,
     normalize_fast_model_id,
 )
 from hermes_cli import provider_seam
@@ -1389,7 +1389,7 @@ def _fast_model_base(model_id: Optional[str]) -> str:
 
 
 def _resolve_ultrafast_capability(
-    *, provider: str, api_mode: str, model: Optional[str], route: str
+    *, provider: str, api_mode: str, model: Optional[str], route: str, cpa_codex: bool = False
 ) -> FastModeCapability:
     """Ultrafast is a Responses-API tier on native OpenAI / Codex routes only.
 
@@ -1398,7 +1398,7 @@ def _resolve_ultrafast_capability(
     """
     native = (
         provider in {"openai", "openai-api"} and api_mode == "codex_responses"
-    ) or (provider == "openai-codex" and api_mode == "codex_responses")
+    ) or (provider == "openai-codex" and api_mode == "codex_responses") or cpa_codex
     supported = native and model_supports_ultrafast(model)
     if supported:
         reason = None
@@ -1450,7 +1450,25 @@ def resolve_fast_mode_capability(
     base = _fast_model_base(model)
     route = f"{normalized_provider}/{base or '<unset>'}"
 
-    if base_url and not _fast_mode_route_supported(model, provider, base_url):
+    if normalized_provider == "openai-elr":
+        # Owner decision pending (t_73729dda): not built here.
+        return FastModeCapability(
+            supported=False,
+            family="unsupported",
+            request_overrides={},
+            reason=(
+                f"`{route}` is the API-credit relay; Priority/Ultrafast there is billed at a "
+                "higher API rate, so no fast tier is sent on it."
+            ),
+        )
+
+    # cpa is the local proxy in front of the Codex backend: its base_url is the proxy by design,
+    # so a Codex-table id on the CONFIGURED cpa endpoint skips the first-party-host gate (any other
+    # id, endpoint or transport keeps it).
+    cpa_codex = _is_trusted_cpa_route(normalized_provider, normalized_mode, base_url) and bool(
+        codex_service_tiers(model)
+    )
+    if base_url and not cpa_codex and not _fast_mode_route_supported(model, provider, base_url):
         return FastModeCapability(
             supported=False,
             family="unsupported",
@@ -1468,6 +1486,7 @@ def resolve_fast_mode_capability(
             api_mode=normalized_mode,
             model=model,
             route=route,
+            cpa_codex=cpa_codex,
         )
     if normalized_tier not in {"", "priority", "fast"}:
         # Never substitute a paid Priority tier for some other requested
@@ -1499,9 +1518,9 @@ def resolve_fast_mode_capability(
     if (
         normalized_provider == "openai-codex"
         and normalized_mode == "codex_responses"
-    ):
+    ) or cpa_codex:
         models = codex_contract["models"]
-        supported = base in models
+        supported = "priority" in codex_service_tiers(model)
         return FastModeCapability(
             supported=supported,
             family="codex_fast",
@@ -1590,6 +1609,7 @@ def service_tier_request_overrides(
     provider: Optional[str],
     api_mode: Optional[str],
     tier: Optional[str],
+    base_url: Optional[str] = None,
 ) -> dict[str, Any]:
     """Route-gated request_overrides for a static ``agent.service_tier``.
 
@@ -1603,7 +1623,7 @@ def service_tier_request_overrides(
         return {}
     try:
         capability = resolve_fast_mode_capability(
-            model=model, provider=provider, api_mode=api_mode, tier=tier
+            model=model, provider=provider, api_mode=api_mode, tier=tier, base_url=base_url
         )
     except Exception:
         logger.warning(
@@ -1704,11 +1724,97 @@ def _fast_mode_route_supported(
 
 
 def model_supports_ultrafast(model_id: Optional[str]) -> bool:
-    """OpenAI Ultrafast (``service_tier: "ultrafast"``) is published per model, not per family."""
+    """OpenAI Ultrafast (``service_tier: "ultrafast"``) is published per model, not per family.
+    Read from the one Codex tier table; a slot name resolves to its id first."""
     from agent.model_metadata import strip_codex_context_variant_suffix
 
-    base = _strip_vendor_prefix(strip_codex_context_variant_suffix(str(model_id or ""))).split(":")[0]
-    return base in _OPENAI_ULTRAFAST_MODELS
+    base = strip_codex_context_variant_suffix(str(model_id or "")).split(":")[0]
+    return "ultrafast" in codex_service_tiers(base)
+
+
+def _same_endpoint(a: str, b: str) -> bool:
+    """Same scheme, host, port and path (trailing ``/`` and host case ignored)."""
+    from urllib.parse import urlparse
+
+    def key(url: str):
+        u = urlparse(str(url).strip())
+        scheme = (u.scheme or "").lower()
+        try:
+            port = u.port or {"http": 80, "https": 443}.get(scheme)
+        except ValueError:
+            return None
+        return scheme, (u.hostname or "").lower(), port, u.path.rstrip("/")
+
+    ka = key(a)
+    return ka is not None and ka == key(b)
+
+
+def _is_trusted_cpa_route(provider: Optional[str], api_mode: Optional[str], base_url: Optional[str] = None) -> bool:
+    """The configured cpa lane: the registered cpa provider profile that declares the Codex
+    subscription backend (local proxy, passes ``service_tier`` through, t_73729dda), on its
+    chat_completions transport and, when the live endpoint is known, on the profile's own base_url.
+    A ``cpa`` name pointed anywhere else is not this route."""
+    if str(provider or "").strip().lower() != "cpa" or str(api_mode or "").strip().lower() != "chat_completions":
+        return False
+    try:
+        from providers import get_provider_profile
+
+        profile = get_provider_profile("cpa")
+    except Exception:
+        return False
+    configured = str(getattr(profile, "base_url", "") or "")
+    if profile is None or getattr(profile, "codex_subscription_backend", False) is not True or not configured:
+        return False
+    # No URL from the caller is never "trusted": the endpoint a request would use is resolved
+    # the way the runtime ladder resolves it, so a preview and the wire get one verdict.
+    endpoint = base_url or _cpa_effective_base_url(configured)
+    return bool(endpoint) and _same_endpoint(endpoint, configured)
+
+
+def _cpa_effective_base_url(profile_base_url: str) -> str:
+    """The endpoint a cpa request goes to when the caller names none, in the runtime ladder's order
+    (hermes_cli.runtime_provider ``_api_key_provider_runtime``): ``model.base_url`` when
+    ``model.provider`` is cpa, else the provider's base-URL env var, else the profile's own."""
+    try:
+        from hermes_cli.runtime_provider import _config_base_url_for_provider
+
+        configured = _config_base_url_for_provider(_get_model_config_dict(), "cpa")
+    except Exception:
+        return ""
+    if configured:
+        return configured
+    try:
+        from hermes_cli.auth import _provider_env_base_url, _registry_lookup
+
+        pconfig = _registry_lookup("cpa")
+        env_url = _provider_env_base_url(pconfig).rstrip("/") if pconfig else ""
+    except Exception:
+        return ""
+    return env_url or profile_base_url
+
+
+def fast_gate_base_url(provider: Optional[str], base_url: Optional[str]) -> Optional[str]:
+    """The live endpoint a request-path Fast gate passes: cpa's verdict is bound to its configured
+    endpoint, so cpa passes it; every other provider keeps its existing endpoint-free verdict."""
+    return base_url if str(provider or "").strip().lower() == "cpa" else None
+
+
+def pre_agent_rung_request_overrides(runtime: dict, entry: dict) -> Optional[dict]:
+    """``request_overrides`` for an agent built on a resolution-time fallback rung (gateway, one-shot):
+    the runtime's own overrides plus the rung's OWN ``service_tier``, gated for the rung's route and
+    endpoint. Normal, omitted or an unknown word sends no tier; nothing is inherited from the primary's
+    or the session's tier (t_73729dda)."""
+    from hermes_cli.fast_mode_contracts import parse_service_tier
+
+    overrides = dict(runtime.get("request_overrides") or {})
+    tier = parse_service_tier((entry or {}).get("service_tier"))
+    if tier:
+        provider = runtime.get("provider")
+        overrides.update(service_tier_request_overrides(
+            model=(entry or {}).get("model"), provider=provider, api_mode=runtime.get("api_mode"), tier=tier,
+            base_url=fast_gate_base_url(provider, runtime.get("base_url")),
+        ))
+    return overrides or runtime.get("request_overrides")
 
 
 def resolve_fast_mode_overrides(

@@ -3736,7 +3736,7 @@ _SWITCH_STATE_ATTRS = (
     "_anthropic_client", "_is_anthropic_oauth", "client", "_client_kwargs",
     "_use_prompt_caching", "_use_native_cache_layout", "request_overrides",
     "_cached_system_prompt", "_provider_fallback_active",
-    "_provider_fallback_route", "_fallback_model_slot",
+    "_provider_fallback_route", "_fallback_model_slot", "_route_tier_explicit",
 )
 
 

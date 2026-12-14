@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 
 from gateway.config import Platform
+from gateway.run_turn import RouteOrigin
 from gateway.session import SessionSource
 from gateway.turn_context import TurnContext
 
@@ -87,7 +88,7 @@ class TestTurnRunner:
         gateway_runner._pending_skills_reload_notes = {}
         gateway_runner.session_store._entries = {}
         gateway_runner._get_system_prompt_for_channel.return_value = None
-        gateway_runner._resolve_session_agent_runtime.return_value = ("test-model", {})
+        gateway_runner._resolve_session_agent_runtime.return_value = ("test-model", {}, RouteOrigin())
         gateway_runner._resolve_session_reasoning_config.return_value = None
         gateway_runner._resolve_session_service_tier.return_value = None
         gateway_runner._resolve_turn_agent_config.return_value = {

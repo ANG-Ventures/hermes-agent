@@ -2541,13 +2541,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # agent.service_tier alone is inert; only request_overrides reach
             # the wire. Route-gated like every other tier attach site.
             from hermes_cli.fast_mode_contracts import parse_service_tier
-            from hermes_cli.models import service_tier_request_overrides
+            from hermes_cli.models import fast_gate_base_url, service_tier_request_overrides
 
             tier_overrides = service_tier_request_overrides(
                 model=model,
                 provider=runtime_kwargs.get("provider"),
                 api_mode=runtime_kwargs.get("api_mode"),
                 tier=parse_service_tier(request_service_tier),
+                base_url=fast_gate_base_url(runtime_kwargs.get("provider"), runtime_kwargs.get("base_url")),
             )
             if tier_overrides:
                 agent_kwargs["request_overrides"] = {

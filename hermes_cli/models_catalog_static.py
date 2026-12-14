@@ -574,9 +574,11 @@ _OPENAI_FAST_MODE_PREFIXES: tuple[str, ...] = ("gpt-", "o1", "o3", "o4")
 # OpenAI Ultrafast (service_tier="ultrafast"): GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Sol, GPT-6.2 Astra
 # (developers.openai.com/api/docs/guides/ultrafast-mode, checked 2026-11-19; the Codex backend
 # /models advertises the ultrafast tier for gpt-6.1-sol too, and answered 200 to it for both 6.2
-# slugs on 2026-11-19). Same list as fast_mode_contracts.ULTRAFAST_CAPABILITY_CONTRACT.
+# slugs on 2026-11-19). Derived from the one Codex tier table (fast_mode_contracts.CODEX_SERVICE_TIERS).
 # Exact wire slugs, matched after stripping the vendor prefix and the Hermes-side ``-900k`` alias.
-_OPENAI_ULTRAFAST_MODELS: frozenset[str] = frozenset({"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"})
+from hermes_cli.fast_mode_contracts import ULTRAFAST_CAPABILITY_CONTRACT as _ULTRAFAST_CONTRACT  # noqa: E402
+
+_OPENAI_ULTRAFAST_MODELS: frozenset[str] = frozenset(_ULTRAFAST_CONTRACT["models"])
 
 
 # Providers where models.dev is authoritative: the curated list is an offline fallback plus custom

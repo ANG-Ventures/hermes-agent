@@ -589,14 +589,22 @@ def _run_agent(
         # The resolved provider's request body (a custom entry's extra_body), as `hermes chat`
         # passes it; the tier overrides layer on top of it.
         _request_overrides = dict(runtime.get("request_overrides") or {})
+        if fallback_entry is not None:
+            # A resolution-time rung sends only its OWN tier (gated for its route); agent.service_tier is
+            # the primary's and never rides it, nor does its auto/cold window (t_73729dda).
+            from hermes_cli.models import pre_agent_rung_request_overrides
+
+            _service_tier = None
+            _request_overrides = dict(pre_agent_rung_request_overrides(runtime, fallback_entry) or {})
         if _service_tier:
-            from hermes_cli.models import service_tier_request_overrides
+            from hermes_cli.models import fast_gate_base_url, service_tier_request_overrides
 
             _request_overrides.update(service_tier_request_overrides(
                 model=choice.model,
                 provider=runtime.get("provider"),
                 api_mode=runtime.get("api_mode"),
                 tier=_service_tier,
+                base_url=fast_gate_base_url(runtime.get("provider"), runtime.get("base_url")),
             ))
 
         agent = AIAgent(
