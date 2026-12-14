@@ -180,8 +180,11 @@ _OPUS_5_5_FAMILY_SUBSTRINGS = (
 # Unlike the two lists above, the failure here is asymmetric: a missing entry
 # 400s the turn, while a spurious one only leaves thinking on. When in doubt,
 # add the family.
+#
+# ``claude-mythos`` is family-wide like ``claude-fable``: claude-mythos-5-2 answered
+# a thinking disable with this 400 on 2026-12-14 (alr relay, seat 0, t_837dca62).
 _MANDATORY_THINKING_CLAUDE_SUBSTRINGS = (
-    "claude-fable",
+    "claude-fable", "claude-mythos",
 ) + _OPUS_5_5_FAMILY_SUBSTRINGS
 
 # Claude families that REJECT a forced tool call: ``tool_choice`` of type
