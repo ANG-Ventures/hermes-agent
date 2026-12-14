@@ -1453,6 +1453,62 @@ def test_rejected_sub_wake_falls_back_to_the_owner_wake(env, monkeypatch):
     assert len(owner_turns) == 1 and tid in owner_turns[0].text, [e.text for e in handled]
 
 
+# --- t_a80a80d1: a repeat needs_input block routed to TRIAGE (block_loop_detected) -----------------------------
+_LOOP = {"kind": "needs_input", "recurrences": 2, "limit": 2, "source_status": "ready",
+         "reason": "Need a ruling on the wave-2 split."}
+
+
+def _triage(env, monkeypatch, *, downgrade=None, sub=True, status="triage"):
+    from gateway import kanban_watchers as kw
+
+    monkeypatch.setattr(kw, "_wake_downgrade_reason", lambda *a, **k: downgrade)
+    tid = _card(env, title="wave 2 split")
+    if sub:
+        _wake_sub_on_owner_chat(env, tid)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+    _event(tid, "block_loop_detected", dict(_LOOP))
+    return tid
+
+
+def _owner_turns(handled):
+    return [e for e in handled if (e.metadata or {}).get("kanban_owner_wake")]
+
+
+def test_triage_move_with_downgraded_sub_wake_still_wakes_the_owner(env, monkeypatch):
+    """RED before t_a80a80d1: the sub's wake went out as a notify and the owner-wake never scanned the kind."""
+    tid = _triage(env, monkeypatch, downgrade="host load 89")
+    handled = _tick(env)
+    turns = _owner_turns(handled)
+    assert len(turns) == 1 and len(handled) == 1, [e.text for e in handled]
+    assert tid in turns[0].text and "TRIAGE" in turns[0].text and "waits on your ruling" in turns[0].text
+    assert "needs_input" in turns[0].text and "Need a ruling on the wave-2 split." in turns[0].text
+
+
+def test_triage_move_with_no_subscription_wakes_the_owner_once(env, monkeypatch):
+    """RED before t_a80a80d1: a reopened card had no sub left, and nothing else woke the home session."""
+    tid = _triage(env, monkeypatch, sub=False)
+    handled = _tick(env)
+    turns = _owner_turns(handled)
+    assert len(turns) == 1 and len(handled) == 1, [e.text for e in handled]
+    assert tid in turns[0].text and "TRIAGE" in turns[0].text
+
+
+def test_triage_move_with_delivered_sub_wake_is_one_turn(env, monkeypatch):
+    """The notifier's DELIVERED wake marks the event carried: the owner-wake adds no second turn."""
+    tid = _triage(env, monkeypatch, downgrade=None)
+    handled = _tick(env)
+    assert len(handled) == 1, [e.text for e in handled]
+    assert not (handled[0].metadata or {}).get("kanban_owner_wake"), "the notifier's wake is the turn"
+    assert tid in handled[0].text
+
+
+def test_triage_move_on_a_card_that_left_triage_does_not_wake(env, monkeypatch):
+    """Freshness: the card was ruled on (back to ready) before the tick; the triage wake is stale."""
+    _triage(env, monkeypatch, sub=False, status="ready")
+    assert _tick(env) == []
+
+
 
 # --- t_3151f3fd: a routed review_deadman event wakes the recipient the producer resolved --------------------------
 def _recipient_session(env):
