@@ -542,3 +542,34 @@ def test_subprocess_interrupt_is_propagated(fake_codex, monkeypatch):
     assert turn.interrupted and time.monotonic() - started < 10
     interrupts = [m for m in _wire(fake_codex.log) if m.get("method") == "turn/interrupt"]
     assert interrupts and interrupts[0]["params"] == {"threadId": "th-1", "turnId": "tu-1"}
+
+
+def test_aiagent_end_to_end_persistent_then_medium_through_the_subprocess(fake_codex, monkeypatch, tmp_path):
+    """Real AIAgent.run_conversation -> codex runtime -> session -> client -> scripted app-server."""
+    import run_agent
+
+    monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
+    monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda cfg: fake_codex.bin)
+    agent = run_agent.AIAgent(api_key="stub", base_url="https://chatgpt.com/backend-api/codex", provider="openai-codex",
+                              model=ASTRA, api_mode="codex_app_server", quiet_mode=True, skip_context_files=True,
+                              skip_memory=True, reasoning_config=pr.persistent_config())
+    agent.session_cwd = str(tmp_path)
+    touches: list[str] = []
+    real_touch = agent._touch_activity
+    monkeypatch.setattr(agent, "_touch_activity", lambda desc, **kw: (touches.append(desc), real_touch(desc, **kw)))
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(agent, "_spawn_background_review", lambda **kw: None)
+            first = agent.run_conversation("go")
+            agent.reasoning_config = {"enabled": True, "effort": "medium"}
+            second = agent.run_conversation("again")
+    finally:
+        run_agent_close = getattr(agent, "_codex_session", None)
+        if run_agent_close is not None:
+            run_agent_close.close()
+    assert first["final_response"] == "effort=persistent" and first["completed"]
+    assert second["final_response"] == "effort=medium" and second["completed"]
+    assert any("codex persistent turn: waiting" in t for t in touches)
+    starts = [m["params"] for m in _wire(fake_codex.log) if m.get("method") == "turn/start"]
+    assert starts[0]["effort"] == "persistent" and starts[0]["model"] == ASTRA
+    assert starts[1]["effort"] == "medium" and starts[1]["model"] == "gpt-6.2-sol"
