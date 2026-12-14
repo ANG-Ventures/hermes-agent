@@ -72,7 +72,12 @@ def test_edit_task_with_result_records_body_and_title(kanban_home):
     assert actor == "editor-profile"
 
 
-def test_dashboard_patch_body_records_fields_and_actor(kanban_home):
+def test_dashboard_patch_body_records_fields_and_actor(kanban_home, monkeypatch):
+    # A normally launched dashboard: no profile or session env pin.
+    for env in ("HERMES_PROFILE_NAME", "HERMES_PROFILE", "HERMES_SESSION_ID"):
+        monkeypatch.delenv(env, raising=False)
+    import hermes_cli.profiles as profiles_mod
+    monkeypatch.setattr(profiles_mod, "get_active_profile_name", lambda: "dash-profile")
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="t", body="old body", assignee="alice")
@@ -86,4 +91,4 @@ def test_dashboard_patch_body_records_fields_and_actor(kanban_home):
     payload, actor, body = _last_edited(tid)
     assert body == "new body"
     assert payload is not None and payload["fields"] == ["body"]
-    assert actor == "editor-profile"
+    assert actor == "dash-profile"

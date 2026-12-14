@@ -856,7 +856,10 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
         vals.append(task_id)
         conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
         fields = [f for f in ("title", "body") if getattr(payload, f) is not None]
-        kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
+        # A standalone dashboard has no session or profile env pin: stamp the dashboard's
+        # own profile so the edit is never anonymous (an already-bound actor still wins).
+        with kanban_db.event_actor(_active_profile_name()):
+            kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
     kanban_db.notify_task_updated(conn, task_id, fields, board=board)
 
 
