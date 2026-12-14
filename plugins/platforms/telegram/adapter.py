@@ -3722,7 +3722,8 @@ class TelegramAdapter(BasePlatformAdapter):
         setattr(self, attr, None)
 
     async def stop_polling_for_drain(self) -> bool:
-        """Restart/shutdown drain start: stop fetching updates (getUpdates or the webhook server).
+        """Restart/shutdown drain end (no turn running any more), before teardown: stop fetching updates
+        (getUpdates or the webhook server).
 
         Everything sent from now on stays on Telegram (it keeps unconfirmed updates for 24 h) and is
         fetched by the next boot, which preserves its queue by default (``_cold_boot_drop_pending``).
@@ -3747,8 +3748,8 @@ class TelegramAdapter(BasePlatformAdapter):
         try:
             await self._await_disconnect_step(updater.stop(), _UPDATER_STOP_TIMEOUT, "drain updater.stop()")
         except Exception as stop_error:
-            logger.warning("[%s] updater.stop() failed at drain start: %s", self.name, _redact_telegram_error_text(stop_error))
-        logger.info("[%s] Drain started: stopped Telegram polling; updates sent from now on wait on Telegram "
+            logger.warning("[%s] updater.stop() failed at drain end: %s", self.name, _redact_telegram_error_text(stop_error))
+        logger.info("[%s] Drain ended: stopped Telegram polling; updates sent from now on wait on Telegram "
                     "for the next boot", self.name)
         return True
 
