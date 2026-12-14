@@ -213,8 +213,8 @@ class _Standin(TelegramStandin):
     def voice(self, user_id: int, data: bytes) -> Dict[str, Any]:
         return self._media(user_id, "voice", data, ".oga", duration=1, mime_type="audio/ogg")
 
-    def audio_file(self, user_id: int, data: bytes, name: str = "memo.ogg") -> Dict[str, Any]:
-        return self._media(user_id, "audio", data, ".ogg", duration=1, mime_type="audio/ogg", file_name=name)
+    def audio_file(self, user_id: int, data: bytes) -> Dict[str, Any]:
+        return self._media(user_id, "audio", data, ".ogg", duration=1, mime_type="audio/ogg", file_name="memo.ogg")
 
     def pending(self) -> int:
         with self._lock:
@@ -384,8 +384,7 @@ async def _second_boot(env, **extra) -> "_Boot":
     boot = await _Boot(env, **extra).start()
     await boot.replay_restart_spool()
     await asyncio.sleep(0.3)
-    await boot.settle()
-    await _drain_other_tasks()
+    await boot.settle()   # the replayed turn is an adapter background task; the poller runs on
     return boot
 
 
@@ -510,6 +509,67 @@ async def test_restart_after_download_before_transcription_recovers_one_transcri
         assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, (
             f"model inputs {env.model_inputs}; speech calls {env.speech.calls}")
         assert all(os.path.isfile(c) for c in env.speech.calls)
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_download_finishing_during_drain_teardown_is_spooled_not_refused(env):
+    """The runner drains (refuses new turns) before adapter teardown; a download teardown waits
+    for must reach the restart spool, not the drain refusal."""
+    first = await _Boot(env).start()
+    path = f"voice/voice-{len(env.standin.files) + 1}.oga"
+    gate = env.standin.download_hold[path] = threading.Event()
+    update = env.standin.voice(USER, synthetic_ogg_opus(900))
+    await _wait(lambda: path in env.standin.downloads, "download started")
+    await _confirmed(env.standin, update)
+    first.runner._draining = True   # as run_shutdown sets it before tearing adapters down
+    restart = asyncio.create_task(first.restart())
+    await asyncio.sleep(0.3)
+    gate.set()
+    await restart
+    await _drain_other_tasks()
+    assert len(_spooled(env)) == 1, _spooled(env)
+    assert env.model_inputs == [] and env.speech.calls == []
+
+    second = await _second_boot(env)
+    try:
+        assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, env.model_inputs
+        assert "synthetic voice note 900 ms" in env.model_inputs[0]
+    finally:
+        await second.adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_stalled_reaction_clear_does_not_lose_the_spool(env, monkeypatch):
+    """A cancelled turn's reaction clear outlasting the teardown bound must not skip the spool."""
+    from gateway.run import GatewayRunner
+
+    gate, parked = asyncio.Event(), asyncio.Event()
+    original = GatewayRunner._await_voice_persist_barrier
+
+    async def _parked(self, session_id):
+        parked.set()
+        await gate.wait()
+
+    async def _stalled_clear(self, chat_id, message_id):
+        await asyncio.sleep(6)   # setMessageReaction hanging past the 5 s teardown bound
+        return False
+
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", _parked)
+    monkeypatch.setattr(TelegramAdapter, "_clear_reactions", _stalled_clear)
+    first = await _Boot(env, reactions=True).start()
+    update = env.standin.voice(USER, synthetic_ogg_opus(700))
+    await asyncio.wait_for(parked.wait(), 15)
+    await _confirmed(env.standin, update)
+    await first.restart()
+    assert len(_spooled(env)) == 1, _spooled(env)
+    monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", original)
+    await _drain_other_tasks()
+
+    second = await _second_boot(env)
+    try:
+        assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, env.model_inputs
     finally:
         await second.adapter.disconnect()
 

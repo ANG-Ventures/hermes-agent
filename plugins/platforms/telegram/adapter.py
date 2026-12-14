@@ -3240,6 +3240,7 @@ class TelegramAdapter(BasePlatformAdapter):
 
     # Leave time for cancellation and the restart spool inside the adapter teardown budget.
     _MEDIA_INTAKE_SHUTDOWN_WAIT_S = 2.0
+    _MEDIA_TURN_CANCEL_WAIT_S = 1.0
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         # The processing seam also sees events taken from the busy queue. Admission alone
@@ -3270,24 +3271,36 @@ class TelegramAdapter(BasePlatformAdapter):
         if not turns or sink is None:
             await super().cancel_background_tasks()
             return
-
-        async def _sink_media_first(adapter) -> None:
-            # Keep the live slot visible while the sink awaits disk. The active turn goes before
-            # parked follow-ups, deduplicating an active event already bounced into the slot.
-            slot = adapter._pending_messages
-            for task, event, key in turns:
-                if not task.cancelled() or event._goal_execution_started:
-                    continue
-                carried = {key: event}
+        # Spool before the base adapter's join: a cancelled turn's network cleanup (a reaction clear)
+        # can outlast the runner's whole teardown bound, and the sink would then never run.
+        for task, _ev, _key in turns:
+            self._expected_cancelled_tasks.add(task)
+            task.cancel()
+        await asyncio.wait([t for t, _e, _k in turns], timeout=self._MEDIA_TURN_CANCEL_WAIT_S)
+        spooled: Set[int] = set()
+        for task, event, key in turns:
+            # Still in cancellation cleanup (not done) is still before the model.
+            if task.done() and not task.cancelled() or event._goal_execution_started:
+                continue
+            carried = {key: event}
+            try:
                 await sink(SimpleNamespace(_pending_messages=carried))
-                if key not in carried:
-                    if slot.get(key) is event:
-                        slot.pop(key)
-                else:
-                    slot.setdefault(key, event)  # best-effort shutdown flush if spool write failed
+            except Exception:
+                logger.warning("[%s] voice/audio restart spool failed", self.name, exc_info=True)
+            if key in carried:
+                self._pending_messages.setdefault(key, event)  # best-effort shutdown flush if the write failed
+            else:
+                spooled.add(id(event))
+
+        async def _sink_after_media(adapter) -> None:
+            # Parked follow-ups next; drop an active event a cancelled turn bounced back into the slot.
+            slot = adapter._pending_messages
+            for key, event in list(slot.items()):
+                if id(event) in spooled:
+                    slot.pop(key, None)
             await sink(adapter)
 
-        self._shutdown_pending_sink = _sink_media_first
+        self._shutdown_pending_sink = _sink_after_media
         try:
             await super().cancel_background_tasks()
         finally:
