@@ -287,7 +287,10 @@ def test_unknown_body_still_renders_hop_unknown():
     row = fbe.build_row(agent, "failover", from_provider="claude-dtlrf", from_model="m",
                         to_provider="x", to_model="m")
     assert not row.get("hop") and not row.get("relay_error")
-    assert fp.HOP_UNKNOWN in fp.format_cause_rider(row, tz=UTC)
+    # No hop is invented; "relay sent no headers" says why none is named (t_11b1ba0e).
+    rider = fp.format_cause_rider(row, tz=UTC)
+    assert "(relay sent no headers)" in rider, rider
+    assert not any(w in rider for w in ("to the relay", "at the relay", "bridge", "proxy")), rider
 
 
 def test_relay_json_in_exception_text_is_recognised():

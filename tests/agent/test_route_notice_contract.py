@@ -67,7 +67,12 @@ def test_rider_carries_all_four_fields(cls, hop, seat, attempts):
         assert _TIME_RE.search(rider) and "?" not in rider, rider
         return
     assert _CAUSE_RE.search(rider)
-    assert _HOP_RE.search(rider), rider
+    if cls == "quota_model" and seat is None and hop is None:
+        # t_11b1ba0e: an all-subs claim spans every seat the relay tried, so it has no
+        # single hop to call unknown.
+        assert "on all subs, " in rider and "hop unknown" not in rider, rider
+    else:
+        assert _HOP_RE.search(rider), rider
     assert _SUB_RE.search(rider), rider
     assert _TIME_RE.search(rider), rider
     assert bool(_COUNT_RE.match(rider)) is (attempts > 1)
@@ -83,7 +88,7 @@ def test_rider_carries_all_four_fields(cls, hop, seat, attempts):
         assert "hop unknown" not in rider and "hop=relay-200" in rider, rider
         assert ("sub=sub-vps-9" if seat else "sub=unknown") in rider, rider
         return
-    if hop is None:
+    if hop is None and not (cls == "quota_model" and seat is None):
         assert "hop unknown" in rider
     if seat is None and cls != "quota_model":
         assert "sub unknown" in rider
