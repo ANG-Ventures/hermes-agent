@@ -54,7 +54,7 @@ def _gateway_banner(monkeypatch, err):
     _patch_resolver(monkeypatch)
     classified = classify_api_error(err, provider="claude-apr")
     a = _apr_agent()
-    fbe.stash_api_error(a, err, None)
+    fbe.stash_api_error(a, err, getattr(err, "status_code", None))
     assert try_activate_fallback(a, reason=classified.reason,
                                  display_reason=classified.display_reason) is True
     return classified, a
@@ -66,21 +66,51 @@ def _decoding_error():
     return httpx.DecodingError("Error -3 while decompressing data: incorrect header check")
 
 
-@pytest.mark.parametrize("make,want_reason", [
-    (_decoding_error, "decode_error"),
-    (lambda: RuntimeError("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"), "unknown"),
-], ids=["decoding-error", "sha1-runtime-error"])
-def test_statusless_unclassified_exception_label_is_the_detail_class(_home, monkeypatch,
-                                                                       make, want_reason):
-    classified, _ = _gateway_banner(monkeypatch, make())
-    assert classified.reason.value == want_reason
-    row = _rows(_home)[0]
-    text = row["notice_text"]
+def test_statusless_sha1_runtime_error_label_is_the_detail_class(_home, monkeypatch):
+    """Hole 2: hash-only text confirms no class, so label and detail both read
+    ``unclassified error`` (was "(connection issue) — unclassified error")."""
+    classified, _ = _gateway_banner(
+        monkeypatch, RuntimeError("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"))
+    assert classified.reason.value == "unknown"
+    text = _rows(_home)[0]["notice_text"]
     label, detail = _label_detail(text)
     assert detail.startswith("unclassified error (relay sent no headers)"), text
     assert label == fp.UNCLASSIFIED_CAUSE, text
     a, b = _cls(label, detail)
     assert a == b == "format", (a, b, text)
+
+
+def test_statusless_decoding_error_detail_carries_the_confirmed_class(_home, monkeypatch):
+    """Hole 1: the exception type confirms a decode error, so the detail says
+    "corrupt response" too (was "(corrupt response) — unclassified error")."""
+    classified, _ = _gateway_banner(monkeypatch, _decoding_error())
+    assert classified.reason.value == "decode_error"
+    text = _rows(_home)[0]["notice_text"]
+    label, detail = _label_detail(text)
+    assert label == "corrupt response", text
+    assert detail.startswith("corrupt response"), text
+    assert fp.UNCLASSIFIED_CAUSE not in text, text
+
+
+def test_express_404_endpoint_not_found_in_label_and_detail(_home, monkeypatch):
+    """Prism 7e069e2c6566: Express's "Cannot POST /chat/completions" 404 is
+    classed endpoint_not_found from the body; label and detail both keep it."""
+    import httpx
+    import openai
+
+    body = ('<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+            "<title>Error</title>\n</head>\n<body>\n"
+            "<pre>Cannot POST /chat/completions</pre>\n</body>\n</html>\n")
+    req = httpx.Request("POST", "http://relay.example:3556/chat/completions")
+    err = openai.NotFoundError(f"Error code: 404 - {body!r}",
+                               response=httpx.Response(404, request=req, text=body), body=body)
+    classified, _ = _gateway_banner(monkeypatch, err)
+    assert classified.reason.value == "endpoint_not_found"
+    text = _rows(_home)[0]["notice_text"]
+    label, detail = _label_detail(text)
+    assert label == "endpoint not found, check base_url", text
+    assert detail.startswith("endpoint not found, check base_url"), text
+    assert fp.UNCLASSIFIED_CAUSE not in text, text
 
 
 def _announce(row, reason):

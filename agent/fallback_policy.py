@@ -1647,6 +1647,26 @@ def _reason_only_cause(row: Mapping[str, Any]) -> Optional[str]:
     return _fallback_reason_label(reason)
 
 
+# Reasons the classifier sets only from the error itself (the exception type or
+# the response body: ProviderStreamParseError, a decode error, Express's "Cannot
+# POST /..."), never from an HTTP status alone. Their label is a class the
+# evidence confirms, so an unclassified row carries it into the detail and the
+# label keeps it (t_ee4cff33, Prism 7e069e2c6566). A reason missing here costs
+# specificity ("unclassified error" in both), never a claim the detail lacks.
+_EVIDENCE_CONFIRMED_REASONS = frozenset({"endpoint_not_found", "stream_parse", "decode_error"})
+
+
+def _confirmed_reason_cause(row: Mapping[str, Any]) -> Optional[str]:
+    """The reason's own label when the classifier read it off the error itself
+    (``_EVIDENCE_CONFIRMED_REASONS``); None otherwise."""
+    reason = row.get("display_reason") or row.get("reason")
+    if getattr(reason, "value", reason) not in _EVIDENCE_CONFIRMED_REASONS:
+        return None
+    from agent.chat_completion_helpers import _fallback_reason_label
+
+    return _fallback_reason_label(reason)
+
+
 def _cause_phrase(row: Mapping[str, Any]) -> str:
     cls = row.get("trigger_class") or "unclassified"
     if cls == "unclassified" and row.get("display_reason") == "content_policy_blocked":
@@ -1655,7 +1675,7 @@ def _cause_phrase(row: Mapping[str, Any]) -> str:
         # agree; routing still uses trigger_class (t_b163e2e6).
         cls = "refusal"
     if cls == "unclassified":
-        by_reason = _reason_only_cause(row)
+        by_reason = _reason_only_cause(row) or _confirmed_reason_cause(row)
         if by_reason:
             return by_reason
     if cls == INVALID_RESPONSE_CLASS:
