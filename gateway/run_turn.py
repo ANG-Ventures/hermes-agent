@@ -275,6 +275,7 @@ class GatewayTurnMixin:
         # notice must never attach to another session's next turn (#74349).
         if not background:
             self._pre_agent_fallback_notice = None
+            self._pre_agent_fallback_rung = False
 
         persisted_identity = None
         route_lookup = None
@@ -370,6 +371,9 @@ class GatewayTurnMixin:
         # runner surfaces it through the agent's one-shot fallback notice (#74349).
         fallback_notice = runtime_kwargs.pop("_fallback_notice", None)
         runtime_model = runtime_kwargs.pop("model", None)
+        # Only a resolution-time fallback rung supplies a model here; its own tier is already in its
+        # request_overrides and the session's /fast tier must not ride it (t_73729dda).
+        pre_agent_rung = bool(runtime_model)
         if runtime_model:
             logger.info("Runtime provider supplied explicit model override: %s -> %s", model, runtime_model)
             model = runtime_model
@@ -394,6 +398,7 @@ class GatewayTurnMixin:
                     model = ch.model
                 if ch.provider:
                     runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(ch.provider, target_model=model or None)
+                    pre_agent_rung = False
                     ch_runtime_model = runtime_kwargs.pop("model", None)
                     # Adopt the provider's bundled model only when the override named none.
                     if ch_runtime_model and not ch.model:
@@ -401,6 +406,16 @@ class GatewayTurnMixin:
 
         if override and skey:
             model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
+        if pre_agent_rung and (model != runtime_model or (override and skey)):
+            # The rung's route was replaced (channel / session override): its tier is not this route's.
+            from agent.agent_init import _SERVICE_TIER_OVERRIDE_KEYS
+            pre_agent_rung = False
+            ro = runtime_kwargs.get("request_overrides")
+            if isinstance(ro, dict):
+                runtime_kwargs["request_overrides"] = {
+                    k: v for k, v in ro.items() if k not in _SERVICE_TIER_OVERRIDE_KEYS} or None
+        if not background:
+            self._pre_agent_fallback_rung = pre_agent_rung
 
         # Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
         # provider's first catalog model.
@@ -437,9 +452,14 @@ class GatewayTurnMixin:
 
         return model, runtime_kwargs
 
-    def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict) -> dict:
+    def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict,
+                                   *, pre_agent_rung: bool = False) -> dict:
         """Effective model/runtime config for one turn. With `/fast` priority on, fast-mode
-        ``request_overrides`` are deep-merged OVER the per-provider ones so both reach the model."""
+        ``request_overrides`` are deep-merged OVER the per-provider ones so both reach the model.
+
+        ``route["service_tier"]`` is the tier the turn's agent carries. On a resolution-time fallback
+        rung (``pre_agent_rung``) it is None: the rung's own tier is already in its request overrides,
+        and the session's static or auto/cold tier belongs to the primary (t_73729dda)."""
         from gateway.run import _deep_merge_request_overrides
         from agent.fast_mode import STATIC_TIERS
         from hermes_cli.models import fast_gate_base_url, resolve_fast_mode_capability
@@ -461,7 +481,8 @@ class GatewayTurnMixin:
                 runtime["api_mode"], runtime["command"], tuple(runtime["args"]),
             ),
         }
-        tier = getattr(self, "_service_tier", None)
+        tier = None if pre_agent_rung else getattr(self, "_service_tier", None)
+        route["service_tier"] = tier
         if tier not in STATIC_TIERS:
             # None / auto / cold: the bounded window is applied per request by agent.fast_mode.
             route["request_overrides"] = base_request_overrides
@@ -2995,7 +3016,9 @@ class GatewayTurnMixin:
             reasoning_config = self._resolve_session_reasoning_config(source=source, model=model)
             self._reasoning_config = reasoning_config
             self._service_tier = self._resolve_session_service_tier(source=source)
-            turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
+            turn_route = self._resolve_turn_agent_config(
+                prompt, model, runtime_kwargs,
+                **({"pre_agent_rung": True} if getattr(self, "_pre_agent_fallback_rung", False) is True else {}))
 
             # Enrich the prompt with image descriptions (same as the main flow).
             enriched_prompt = prompt
@@ -3020,7 +3043,7 @@ class GatewayTurnMixin:
                     enabled_toolsets=enabled_toolsets,
                     disabled_toolsets=disabled_toolsets,
                     reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
+                    service_tier=turn_route["service_tier"],
                     request_overrides=turn_route.get("request_overrides"),
                     **provider_routing_agent_kwargs(pr),
                     session_id=task_id,

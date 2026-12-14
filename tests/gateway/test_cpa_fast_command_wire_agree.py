@@ -90,6 +90,9 @@ async def test_gateway(case, monkeypatch, tmp_path):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
     runner._resolve_configured_session_route_identity = MagicMock(return_value=(MODEL, "cpa", "chat_completions"))
+    # The turn's own route resolver answers with the endpoint the runtime resolved (None = unresolved).
+    runner._resolve_session_agent_runtime = MagicMock(return_value=(
+        MODEL, {"provider": "cpa", "api_mode": "chat_completions", "base_url": case.runtime_url}))
     reply = await runner._handle_fast_command(_make_event(f"/fast {TIER}"))
     accepted = reply == "gateway.fast.route_saved"
     if not accepted:

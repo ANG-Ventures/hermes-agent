@@ -356,6 +356,10 @@ async def test_fast_on_cpa_slot_seat_is_accepted_and_reaches_the_turn(monkeypatc
     runner._resolve_configured_session_route_identity = MagicMock(
         return_value=("astra", "cpa", "chat_completions")
     )
+    # The turn's route resolver: the session runs cpa on its configured endpoint.
+    runner._resolve_session_agent_runtime = MagicMock(side_effect=lambda **_kw: (
+        runner._resolve_configured_session_route_identity.return_value[0],
+        {"provider": "cpa", "api_mode": "chat_completions", "base_url": "http://127.0.0.1:18812/v1"}))
     assert await runner._handle_fast_command(_make_event("/fast fast")) == "gateway.fast.route_saved"
     assert await runner._handle_fast_command(_make_event("/fast ultrafast")) == "gateway.fast.route_unavailable"
 

@@ -1358,9 +1358,13 @@ class GatewayModelCommandsMixin:
         from hermes_cli.models import resolve_fast_mode_capability_for_configured_route
 
         _, provider, api_mode = self._configured_route_identity(ctx["user_config"])
+        model = _resolve_gateway_model(ctx["user_config"])
+        base_url = ctx.get("configured_cpa_base_url")
+        if base_url is False:
+            return self._fast_cpa_indeterminate(f"{provider}/{model or '<unset>'}")
         return resolve_fast_mode_capability_for_configured_route(
-            model=_resolve_gateway_model(ctx["user_config"]), provider=provider, api_mode=api_mode,
-            tier="ultrafast" if ultra else None,
+            model=model, provider=provider, api_mode=api_mode, tier="ultrafast" if ultra else None,
+            base_url=base_url,
         )
 
     async def _fast_route_context(self, event: MessageEvent, session_key: str) -> Optional[dict]:
@@ -1377,19 +1381,75 @@ class GatewayModelCommandsMixin:
             source=event.source, session_key=session_key, user_config=user_config,
             persisted_route_lookup=lookup,
         )
-        capability = resolve_fast_mode_capability(model=model, provider=provider, api_mode=api_mode)
         route = f"{provider or '<unknown>'}/{model or '<unset>'}"
+        base_url = None
+        if str(provider or "").strip().lower() == "cpa":
+            # cpa's verdict is bound to the endpoint the session's turns actually use: read it from
+            # the turn's own resolver, never the global config the session may override (t_73729dda).
+            base_url = await asyncio.to_thread(
+                self._fast_session_cpa_endpoint, event.source, session_key, user_config, lookup, model)
+        if base_url is False:
+            capability = ultrafast_capability = self._fast_cpa_indeterminate(route)
+        else:
+            capability = resolve_fast_mode_capability(
+                model=model, provider=provider, api_mode=api_mode, base_url=base_url)
+            ultrafast_capability = resolve_fast_mode_capability(
+                model=model, provider=provider, api_mode=api_mode, tier="ultrafast", base_url=base_url)
+        configured_cpa_base_url = None
+        if str(self._configured_route_identity(user_config)[1] or "").strip().lower() == "cpa":
+            # `--global` and the picker judge the configured route: its endpoint comes from the same
+            # default-route resolver a turn without a session override uses.
+            configured_cpa_base_url = await asyncio.to_thread(self._fast_configured_cpa_endpoint)
         logger.debug("Fast capability route=%s api_mode=%s family=%s supported=%s",
                      route, api_mode or "", capability.family, capability.supported)
         return {
+            "configured_cpa_base_url": configured_cpa_base_url,
             "user_config": user_config,
             "capability": capability,
-            "ultrafast_capability": resolve_fast_mode_capability(
-                model=model, provider=provider, api_mode=api_mode, tier="ultrafast"),
+            "ultrafast_capability": ultrafast_capability,
             "route": route,
             "persisted_preference": lookup.identity,
             "preference_unavailable": session_key in getattr(self, "_session_model_override_unavailable", set()),
         }
+
+    def _fast_session_cpa_endpoint(self, source, session_key: str, user_config: dict, lookup, model):
+        """The base_url this session's next turn sends cpa requests to, from the turn's own route
+        resolver (session /model override > channel > config). False when it cannot be proven: the
+        resolve fails, or it lands on another provider or model (a resolution-time fallback)."""
+        try:
+            resolved_model, runtime = self._resolve_session_agent_runtime(
+                source=source, session_key=session_key, user_config=user_config,
+                persisted_route_lookup=lookup, background=True)
+        except Exception:
+            logger.debug("Fast: cpa session route unresolved for %s", session_key, exc_info=True)
+            return False
+        same_model = str(resolved_model or "").strip().lower() == str(model or "").strip().lower()
+        if str(runtime.get("provider") or "").strip().lower() != "cpa" or not same_model:
+            return False
+        return runtime.get("base_url") or False
+
+    @staticmethod
+    def _fast_configured_cpa_endpoint():
+        """The configured (default) route's cpa base_url from the turn's default-route resolver;
+        False when it fails or resolves to a fallback rung instead of the configured route."""
+        from gateway.run import _resolve_runtime_agent_kwargs
+
+        try:
+            runtime = _resolve_runtime_agent_kwargs()
+        except Exception:
+            logger.debug("Fast: configured cpa route unresolved", exc_info=True)
+            return False
+        if runtime.get("model") or str(runtime.get("provider") or "").strip().lower() != "cpa":
+            return False
+        return runtime.get("base_url") or False
+
+    @staticmethod
+    def _fast_cpa_indeterminate(route: str):
+        from hermes_cli.models import FastModeCapability
+
+        return FastModeCapability(
+            supported=False, family="unsupported", request_overrides={},
+            reason=f"the endpoint `{route}` sends to could not be resolved, so no fast tier is sent on it.")
 
     async def _send_fast_picker(
         self, event: MessageEvent, session_key: str, ctx: dict, persist: bool, tier: Optional[str],
@@ -1402,7 +1462,10 @@ class GatewayModelCommandsMixin:
 
         try:
             _, provider, api_mode = self._configured_route_identity(ctx["user_config"])
-            route = dict(model=_resolve_gateway_model(ctx["user_config"]), provider=provider, api_mode=api_mode)
+            if ctx.get("configured_cpa_base_url") is False:
+                return False
+            route = dict(model=_resolve_gateway_model(ctx["user_config"]), provider=provider, api_mode=api_mode,
+                         base_url=ctx.get("configured_cpa_base_url"))
             if not resolve_fast_mode_capability_for_configured_route(**route).supported:
                 return False
             ultrafast = resolve_fast_mode_capability_for_configured_route(**route, tier="ultrafast").supported

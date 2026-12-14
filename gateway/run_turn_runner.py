@@ -1571,7 +1571,7 @@ class TurnRunner:
             enabled_toolsets=ctx.enabled_toolsets, disabled_toolsets=ctx.disabled_toolsets,
             ephemeral_system_prompt=combined_ephemeral or None,
             prefill_messages=runner._prefill_messages or None,
-            reasoning_config=reasoning_config, service_tier=runner._service_tier,
+            reasoning_config=reasoning_config, service_tier=turn_route.get("service_tier", runner._service_tier),
             request_overrides=turn_route.get("request_overrides"),
             **provider_routing_agent_kwargs(pr),
             session_id=ctx.session_id, platform=platform_key,
@@ -1803,7 +1803,7 @@ class TurnRunner:
                 applied_provider=getattr(agent, "provider", None), applied_model=getattr(agent, "model", None),
             )
             _fw.flush_unconsumed_recovery_row(agent)
-        agent.service_tier = runner._service_tier
+        agent.service_tier = turn_route.get("service_tier", runner._service_tier)
         self._merge_turn_request_overrides(agent, turn_route)
         runner._bind_route_known(agent, ctx.session_key)
         # Must-deliver notes for THIS turn ride the current user message (api_content sidecar), never
@@ -2508,6 +2508,8 @@ class TurnRunner:
             # fallback was resolved before any agent exists (#74349); one-shot per turn.
             pending_fallback_notice = getattr(runner, "_pre_agent_fallback_notice", None)
             runner._pre_agent_fallback_notice = None
+            pre_agent_rung = getattr(runner, "_pre_agent_fallback_rung", False) is True
+            runner._pre_agent_fallback_rung = False
             logger.debug(
                 "run_agent resolved: model=%s provider=%s session=%s",
                 model, runtime_kwargs.get("provider"), ctx.session_key or "",
@@ -2541,7 +2543,8 @@ class TurnRunner:
         runner._reasoning_config = reasoning_config
         runner._service_tier = runner._resolve_session_service_tier(source=ctx.source, session_key=ctx.session_key)
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
-        turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs)
+        turn_route = runner._resolve_turn_agent_config(
+            ctx.message, model, runtime_kwargs, **({"pre_agent_rung": True} if pre_agent_rung else {}))
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )

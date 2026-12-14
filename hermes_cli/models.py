@@ -1799,6 +1799,24 @@ def fast_gate_base_url(provider: Optional[str], base_url: Optional[str]) -> Opti
     return base_url if str(provider or "").strip().lower() == "cpa" else None
 
 
+def pre_agent_rung_request_overrides(runtime: dict, entry: dict) -> Optional[dict]:
+    """``request_overrides`` for an agent built on a resolution-time fallback rung (gateway, one-shot):
+    the runtime's own overrides plus the rung's OWN ``service_tier``, gated for the rung's route and
+    endpoint. Normal, omitted or an unknown word sends no tier; nothing is inherited from the primary's
+    or the session's tier (t_73729dda)."""
+    from hermes_cli.fast_mode_contracts import parse_service_tier
+
+    overrides = dict(runtime.get("request_overrides") or {})
+    tier = parse_service_tier((entry or {}).get("service_tier"))
+    if tier:
+        provider = runtime.get("provider")
+        overrides.update(service_tier_request_overrides(
+            model=(entry or {}).get("model"), provider=provider, api_mode=runtime.get("api_mode"), tier=tier,
+            base_url=fast_gate_base_url(provider, runtime.get("base_url")),
+        ))
+    return overrides or runtime.get("request_overrides")
+
+
 def resolve_fast_mode_overrides(
     model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None,
     tier: Optional[str] = None,

@@ -12,6 +12,11 @@ Scenario: cpa/sol primary with ``/fast ultrafast``, falls back to the openai-cod
 (``service_tier: priority``) with openai-elr behind it. ``/fast off`` while the fallback is active
 must evict the cached agent; the next turn rebuilds on the primary and sends no tier, during the
 cooldown and after it, and the previous ``ultrafast`` never comes back.
+
+Operator HOLD 422129a0 extends it to a STORED sticky episode: a real session id keys the episode the
+real failover writes; after ``/fast off`` the fresh agent goes through the real per-turn wiring, whose
+construction-time decision resumes the rung. The resumed rung sends only its own tier (priority, or
+none when it names none), and the restored primary never sends Ultrafast again.
 """
 
 from __future__ import annotations
@@ -75,6 +80,7 @@ def _runner():
     runner._session_model_overrides = {}
     runner.config = SimpleNamespace(streaming=None)
     runner._resolve_configured_session_route_identity = MagicMock(return_value=("sol", "cpa", "chat_completions"))
+    runner._resolve_session_agent_runtime = MagicMock(return_value=("sol", dict(RUNTIME)))  # the turn's route
     runner._refresh_fallback_model = lambda: list(RUNGS)
     runner._send_fast_picker = AsyncMock(return_value=False)
     return runner
@@ -213,3 +219,143 @@ async def test_fast_off_then_fallback_and_primary_recovery_on_the_rebuilt_agent_
     assert reused is True and (agent.provider, agent._fallback_activated) == ("cpa", False)
     wire = _wire_body(agent)
     assert wire["url"].startswith(CPA_URL) and "service_tier" not in wire["body"]
+
+
+# ── stored sticky episode: the real construction-time decision resumes the rung ─────────────────
+
+
+def _wired_turn(runner, rungs):
+    """One gateway turn through the real selection, fresh-agent build and per-turn wiring
+    (``_wire_turn_agent_callbacks``, which runs ``fallback_wiring.decide_rebuild_for_agent`` on a fresh
+    agent), then the turn-start restore. The session id is real and keys the sticky episode."""
+    session_key = runner._session_key_for_source(_source())
+    runner._service_tier = runner._resolve_session_service_tier(source=_source(), session_key=session_key)
+    turn_route = runner._resolve_turn_agent_config("hi", "gpt-6.2-sol", dict(RUNTIME))
+
+    def build(**kwargs):
+        with (
+            patch("model_tools.get_tool_definitions", return_value=[]),
+            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("agent.process_bootstrap.OpenAI"),
+            patch("agent.context_compressor.get_model_context_length", return_value=200_000),
+        ):
+            agent = AIAgent(**{**kwargs, "skip_memory": True})
+        agent.client = MagicMock()
+        agent._primary_runtime["request_overrides"] = dict(agent.request_overrides or {})
+        return agent
+
+    ctx = SimpleNamespace(
+        session_key=session_key, session_id="sess-sticky-1", user_config={}, enabled_toolsets=[],
+        disabled_toolsets=[], source=_source(), _interrupt_depth=0, AIAgent=build,
+        progress_callback=None, native_tool_start_callback=None, voice_ack_callback=None,
+        _voice_ack_guild=[None], _native_slack_task_cards=False, native_tool_complete_callback=None,
+        _step_callback_sync=None, _hooks_ref=SimpleNamespace(loaded_hooks=[]), _status_callback_sync=None,
+        _event_callback_sync=None, _status_adapter=None, mute_notification_reply=False,
+        _thinking_enabled=False, agent_holder=[None], tools_holder=[None], process_task_id=None,
+        process_baseline=None, run_generation=0,
+    )
+    runner._refresh_fallback_model = lambda: [dict(r) for r in rungs]
+    runner._prefill_messages = None
+    runner._override_target_just_changed = {}
+    # Presentation-only hooks of the wiring (announce / route-known / sidecar notes): no sinks here.
+    runner._announce_reinit_recovery = lambda **_kw: None
+    runner._bind_route_known = lambda agent, session_key: None
+    runner._consume_pending_turn_sidecar_notes = lambda session_key: []
+    runner._switch_announce_enabled = lambda cfg: False
+    tr = TurnRunner(runner, ctx)
+    tr._make_bg_review_callbacks = lambda: (lambda message: None, lambda: None)
+    tr._flush_route_notice_outbox = lambda: 0
+    tr._attach_session_title_callback = lambda agent, ctx: None
+    codex = MagicMock()
+    codex.base_url, codex.api_key = CODEX_URL, "fb-" + "key-1234"
+    with patch("agent.auxiliary_client.resolve_provider_client", return_value=(codex, "gpt-6.3-astra")), \
+            patch("agent.model_metadata.get_model_context_length", return_value=128_000):
+        agent, reused = tr._resolve_turn_agent(turn_route, "telegram", "", 90, None, {})
+        tr._wire_turn_agent_callbacks(agent, turn_route, None, None, None, False, reused_cached_agent=reused)
+        with patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()):
+            agent._restore_primary_runtime()
+    fast_mode.begin_turn(agent, [{"role": "user", "content": "x"}])
+    return agent, reused
+
+
+def _primary_quota_failure(agent):
+    """The primary's relay says the model's budget is capped (a sticky ``quota_model`` episode); the real
+    failover moves to the codex rung and records the episode; the rung then serves a call."""
+    from agent import fallback_events, fallback_wiring
+
+    class _Capped(Exception):
+        status_code = 503
+        response = SimpleNamespace(headers={})
+        body = None
+
+    fallback_events.stash_api_error(agent, _Capped("this model's budget is capped"), 503,
+                                    {"message": "this model's budget is capped"})
+    codex = MagicMock()
+    codex.base_url, codex.api_key = CODEX_URL, "fb-" + "key-1234"
+    with patch("agent.auxiliary_client.resolve_provider_client", return_value=(codex, "gpt-6.3-astra")), \
+            patch("agent.model_metadata.get_model_context_length", return_value=128_000):
+        assert agent._try_activate_fallback() is True
+    fallback_wiring.note_success(agent, {})
+
+
+@pytest.fixture
+def sticky_home(monkeypatch):
+    import os
+    import pathlib
+
+    import agent.auxiliary_client as aux
+
+    home = pathlib.Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text("blackbox:\n  enabled: true\n")
+    aux.clear_runtime_main()
+    return home
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rung_tier, resumed_tier", [("priority", "priority"), (None, None)],
+                         ids=["rung-priority", "rung-omitted"])
+async def test_fast_off_then_stored_sticky_episode_resumes_rung_with_only_its_own_tier(
+        sticky_home, rung_tier, resumed_tier):
+    from agent import fallback_sticky_store as fss
+    from agent import fallback_wiring
+
+    rungs = [dict(RUNGS[0]), dict(RUNGS[1])]
+    rungs[0].pop("service_tier", None)
+    if rung_tier:
+        rungs[0]["service_tier"] = rung_tier
+    runner = _runner()
+    session_key = runner._session_key_for_source(_source())
+    assert await _command(runner, "/fast ultrafast") == "gateway.fast.route_saved"
+
+    agent, reused = _wired_turn(runner, rungs)
+    assert reused is False and agent.session_id == "sess-sticky-1"
+    wire = _wire_body(agent)
+    assert wire["url"].startswith(CPA_URL) and wire["body"]["service_tier"] == "ultrafast"
+
+    _primary_quota_failure(agent)
+    episode = fss.get(fallback_wiring.key_for(agent))
+    assert episode is not None and episode.active and episode.cls == "quota_model"  # stored, keyed on the session
+
+    assert await _command(runner, "/fast off") == "gateway.fast.route_saved"
+    assert session_key not in runner._agent_cache
+
+    resumed, reused = _wired_turn(runner, rungs)  # fresh agent: the stored episode resumes the rung
+    assert reused is False and resumed is not agent
+    assert (resumed.provider, resumed._fallback_activated) == ("openai-codex", True)
+    wire = _wire_body(resumed)
+    assert wire["url"].startswith(CODEX_URL)
+    assert wire["body"].get("service_tier") == resumed_tier  # the rung's own tier, never the old session one
+
+    again, reused = _wired_turn(runner, rungs)  # cached follow-up inside the episode
+    assert reused is True and again is resumed and again._fallback_activated is True
+    assert _wire_body(again)["body"].get("service_tier") == resumed_tier
+
+    key = fallback_wiring.key_for(again)  # the episode ends: the next turn restores the primary
+    from agent import fallback_policy
+
+    fallback_policy.record_return(fss.default_store(), key, time.time(), fallback_policy.USER_ROUTE_BRANCH)
+    again._rate_limited_until = 0
+    restored, reused = _wired_turn(runner, rungs)
+    assert reused is True and (restored.provider, restored._fallback_activated) == ("cpa", False)
+    wire = _wire_body(restored)
+    assert wire["url"].startswith(CPA_URL) and "service_tier" not in wire["body"]  # never Ultrafast again
