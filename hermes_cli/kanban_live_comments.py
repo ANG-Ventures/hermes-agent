@@ -47,11 +47,13 @@ def live_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return int(row[0]) if row else None
 
 
-def _watermark(conn: sqlite3.Connection, task_id: str, run_id: int, kind: str = DELIVERED_EVENT) -> Optional[int]:
+def _watermark(conn: sqlite3.Connection, task_id: str, run_id: int, kind: str = DELIVERED_EVENT,
+               field: str = "through_comment_id") -> Optional[int]:
+    """Max integer ``payload.<field>`` over the run's ``kind`` events, or None."""
     row = conn.execute(
-        "SELECT MAX(CAST(json_extract(payload, '$.through_comment_id') AS INTEGER)) "
+        "SELECT MAX(CAST(json_extract(payload, ?) AS INTEGER)) "
         "FROM task_events WHERE task_id = ? AND run_id = ? AND kind = ? AND json_valid(payload)",
-        (task_id, run_id, kind),
+        ("$." + field, task_id, run_id, kind),
     ).fetchone()
     return None if row[0] is None else int(row[0])
 
@@ -91,12 +93,7 @@ def _context_boundary(conn: sqlite3.Connection, task_id: str, run_id: int) -> Op
         seen = _CONTEXT.get((_board_file(conn), task_id, run_id))
     except Exception:  # noqa: BLE001
         seen = None
-    row = conn.execute(
-        "SELECT MAX(CAST(json_extract(payload, '$.context_through_comment_id') AS INTEGER)) "
-        "FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'claimed' AND json_valid(payload)",
-        (task_id, run_id),
-    ).fetchone()
-    claimed = row[0]
+    claimed = _watermark(conn, task_id, run_id, "claimed", field="context_through_comment_id")
     legacy = _watermark(conn, task_id, run_id, CONTEXT_EVENT)
     if seen is None:
         return legacy if legacy is not None else claimed
