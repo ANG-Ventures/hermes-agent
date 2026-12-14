@@ -23,26 +23,33 @@ Guarantees, in the order a write passes them:
   (``<kanban home>/kanban-mirror/KILL``) is absent, the board owner's enrollment still names this
   board and the destination team the sender was started with (egress ``enrollment_gate``, the
   approval fingerprint unchanged), the capture enrollment is the one first seen, and the board is
-  not paused. Every mutation is then checked by the team pin: each ``teamId`` is the destination
-  team and each issue id is one the sender OWNS. An issue id is owned only after a create reply
-  confirmed it or a read-back showed the destination team on our caller-supplied id (the marker is
-  that id: a UUIDv5 of the board's capture namespace, enrollment id and card id), never because the
-  sender proposed it.
+  not paused. Every mutation is then checked by the team pin: it is one of the approved operation
+  documents (exact text), each ``teamId`` is the destination team and each issue id is one the
+  sender OWNS. An issue id is owned only after a create reply returned that same id or a read-back
+  showed the destination team on our caller-supplied id (the marker is that id: a UUIDv5 of the
+  board's capture namespace, enrollment id and card id), never because the sender proposed it. The
+  token is workspace-wide and an issue can be moved, so a write to an existing issue leaves only
+  after a fresh read shows it still in the destination team. A board's ids are bound to the team
+  they were written in: a sender started for another team halts that board. Redirects are never
+  followed (the bearer token is never forwarded).
 * **Completion fence, one write in flight.** Linear has no stale-write precondition (a late old
   write wins), so the sender has at most ONE request in flight and sends the next write for an issue
   only after the previous one is known complete: its reply was seen, or a read-back shows its
   effect. A write whose completion is unknown (timeout, dropped reply, 5xx, killed process) is kept
   as an ``inflight`` row, written BEFORE the request leaves and removed only on confirmation; it is
   resolved by read-back first and, while unconfirmed, only the SAME payload is ever re-sent (safe:
-  caller ids make creates idempotent, a repeated update writes the same value). Past its deadline it
-  halts the board.
+  caller ids make creates idempotent, a repeated update writes the same value), each copy only once
+  the previous copy can no longer land (``inflight_horizon_s``, counted from the moment that copy
+  left). An update is confirmed by read-back only past that horizon too: equal values may already
+  have been there. Past its deadline it halts the board; ``start`` gives it a fresh one.
 * **Coalescing and exact-revision acks.** The capture table keeps one row per key at its newest
   generation, so pending revisions coalesce to the latest. The sender acknowledges exactly the
   generation it delivered (``ack`` is a compare-and-swap): a change committed meanwhile stays dirty.
 * **Pacing.** Requests and complexity points stay inside ``budget_share`` of the hourly quotas
   (defaults from the measured contract, all in :class:`SenderConfig`), the sender honours the
   rate-limit headers (it stops when ``remaining`` reaches the share it must leave to others, until
-  the reset) and ``Retry-After``. A rate-limited request was not applied and is re-sent after the wait.
+  the reset) and ``Retry-After``. A rate-limited request was not applied: it is not a write of unknown
+  completion, its capture row stays dirty and goes out after the wait, however long.
 * **Pause.** ``pause`` sets the capture pause flag. The sender sends no new write for a paused board,
   keeps resolving writes whose completion is unknown (read-back only), and ``status`` reports the
   board QUIESCENT only when it is paused with no write of unknown completion. Nothing is dropped.
@@ -51,8 +58,10 @@ Guarantees, in the order a write passes them:
   every capture row and inflight row, and prints ONE alarm line. The board keeps running on SQLite.
   A halt is cleared only by the next ``start``.
 * **Quarantine.** An item the egress projection refuses (non-synthetic text, a graph over its limits)
-  or a change Linear cannot be sent safely (a comment edit, a link removal) is held with its code
-  and stays dirty; a newer generation of the item is tried again. ``status`` lists holds.
+  is held with its code and re-checked every round, since the refusal may come from an ancestor; a
+  change Linear cannot be sent safely (a comment edit, a link removal) is held until a newer
+  generation of the item. Either stays dirty. ``status`` lists holds. Cards are read before links
+  and comments, so rows waiting on a card never crowd it out of a batch.
 
 No network call is made while any SQLite transaction is open; every transaction is short.
 Credentials and the team id come from the environment at ``start`` and are never printed.
@@ -61,7 +70,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import json
 import logging
 import os
@@ -108,6 +116,12 @@ M_RELATION_CREATE = ("mutation RelationCreate($input: IssueRelationCreateInput!)
 MUTATIONS = {"IssueCreate": M_ISSUE_CREATE, "IssueUpdate": M_ISSUE_UPDATE, "IssueArchive": M_ISSUE_ARCHIVE,
              "CommentCreate": M_COMMENT_CREATE, "RelationCreate": M_RELATION_CREATE}
 _ISSUE_ID_OPS = {"IssueUpdate", "IssueArchive"}
+# The only (operation, document) pairs the client sends: a mutation is recognised by its approved
+# name AND exact document, never by parsing the text (a leading comment cannot slip past the pin).
+DOCUMENTS = {"Team": Q_TEAM, "Issue": Q_ISSUE, "Comment": Q_COMMENT, "Relation": Q_RELATION, **MUTATIONS}
+_RESULT = {"IssueCreate": ("issueCreate", "issue"), "IssueUpdate": ("issueUpdate", "issue"),
+           "IssueArchive": ("issueArchive", None), "CommentCreate": ("commentCreate", "comment"),
+           "RelationCreate": ("issueRelationCreate", "issueRelation")}
 
 # halt codes (one alarm line names one of these)
 HALT_AUTH = "auth_failed"
@@ -116,6 +130,8 @@ HALT_TEAM_PIN = "team_pin_refused"
 HALT_CAPTURE = "capture_unsupported"
 HALT_UNCONFIRMED = "effect_unconfirmed"
 HALT_FOREIGN = "foreign_record"
+HALT_IDENTITY = "caller_id_not_honoured"
+HALT_DESTINATION = "destination_changed"
 
 
 @dataclass(frozen=True)
@@ -177,10 +193,21 @@ class Response:
         return " ".join(str((e or {}).get("message") or "") for e in self.errors or []).lower()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is returned as its 3xx status and never followed: following it would forward the
+    workspace-wide bearer token to whatever the Location names."""
+
+    def redirect_request(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http_post(url: str, body: bytes, headers: dict, timeout: float) -> tuple[int, dict, bytes]:
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https endpoint
+        with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - fixed https endpoint
             return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
@@ -236,7 +263,9 @@ class LinearClient:
             raise TeamPinViolation(f"{op}: team off-pin={len(foreign_team)} issues not owned={len(foreign_issue)}")
 
     def call(self, op: str, query: str, variables: dict) -> Response:
-        if query.lstrip().startswith("mutation"):
+        if DOCUMENTS.get(op) != query:
+            raise TeamPinViolation(f"{op}: not an approved operation document")
+        if op in MUTATIONS:
             self.check_team_pin(op, variables)
         body = json.dumps({"query": query, "variables": variables, "operationName": op}).encode()
         status, headers, raw = self._post(
@@ -244,6 +273,8 @@ class LinearClient:
             {"Content-Type": "application/json", "Authorization": f"Bearer {self._token}"}, self._timeout)
         if status >= 500:
             raise Uncertain(f"HTTP {status}")
+        if 300 <= status < 400:  # never followed (see _NoRedirect); the caller halts on it
+            return Response(status, None, None, headers)
         try:
             payload = json.loads(raw)
             if not isinstance(payload, dict):
@@ -268,6 +299,30 @@ def _auth_failed(resp: Response) -> bool:
 def _duplicate(resp: Response) -> bool:
     text = resp.text()
     return any(s in text for s in ("already exists", "conflict on insert", "duplicate"))
+
+
+def _issue_refs(op: str, variables: dict) -> list:
+    """Existing issues a mutation writes to (an IssueCreate names only the team)."""
+    if op in _ISSUE_ID_OPS:
+        return [variables.get("id")]
+    inp = variables.get("input") or {}
+    return [inp[k] for k in ("issueId", "relatedIssueId") if k in inp]
+
+
+def _lock_nb(handle) -> bool:
+    """Non-blocking exclusive lock (flock on POSIX, msvcrt on Windows); False when held elsewhere."""
+    from hermes_cli import kanban_db_connect as kbc
+
+    try:
+        return kbc._try_lock_nb(handle)
+    except OSError:
+        return False
+
+
+def _unlock(handle) -> None:
+    from hermes_cli import kanban_db_connect as kbc
+
+    kbc._unlock(handle)
 
 
 # --- pacing -----------------------------------------------------------------------------------
@@ -316,8 +371,10 @@ class Pacer:
 # --- sender state (a file of its own, never the board) -----------------------------------------
 
 _STATE_SCHEMA = (
+    # The capture enrollment AND the destination team the board's records were written to: the
+    # sender's ownership of ids is only meaningful for that pair.
     "CREATE TABLE IF NOT EXISTS boards (board TEXT PRIMARY KEY, enrollment_id TEXT NOT NULL,"
-    " halted TEXT, halted_at REAL)",
+    " team_id TEXT NOT NULL, halted TEXT, halted_at REAL)",
     # A remote record the sender owns (confirmed), and the generation it last confirmed there.
     "CREATE TABLE IF NOT EXISTS remotes (board TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,"
     " remote_id TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (board, kind, key))",
@@ -326,8 +383,12 @@ _STATE_SCHEMA = (
     " generation INTEGER NOT NULL, issue TEXT NOT NULL, remote_id TEXT NOT NULL, op TEXT NOT NULL,"
     " variables TEXT NOT NULL, expect TEXT NOT NULL, sent_at REAL NOT NULL, attempts INTEGER NOT NULL,"
     " next_at REAL NOT NULL, deadline REAL NOT NULL, PRIMARY KEY (board, kind, key))",
+    # sticky=1: tied to the item's own generation (only a newer generation retries it). sticky=0: a
+    # projection refusal whose inputs include OTHER rows (ancestors, their comments): re-checked
+    # every round, cleared when the projection passes.
     "CREATE TABLE IF NOT EXISTS holds (board TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,"
-    " generation INTEGER NOT NULL, code TEXT NOT NULL, PRIMARY KEY (board, kind, key))",
+    " generation INTEGER NOT NULL, code TEXT NOT NULL, sticky INTEGER NOT NULL DEFAULT 1,"
+    " PRIMARY KEY (board, kind, key))",
 )
 
 
@@ -414,11 +475,17 @@ class Sender:
         self._board: Optional[_Board] = None
         self.kill_path = (state_path.parent if state_path else state_dir()) / "KILL"
         self.requests = 0
+        self._moved = 0  # sends and acks: progress made by a handler
+        self._skipped: dict[tuple[str, str], int] = {}  # (board, kind) -> items that made no progress
 
     # ----- startup
     def clear_halts(self) -> None:
+        """``start`` is the operator's retry: halts are cleared and every write of unknown completion
+        gets a fresh deadline (its fence stays: it is still resolved by read-back first)."""
         with _txn(self.state):
             self.state.execute("UPDATE boards SET halted = NULL, halted_at = NULL")
+            self.state.execute("UPDATE inflight SET deadline = ?",
+                               (self.clock.now() + self.cfg.unconfirmed_deadline_s,))
 
     def resolve_states(self) -> None:
         resp = self.client.call("Team", Q_TEAM, {"id": self.team_id})
@@ -461,19 +528,28 @@ class Sender:
             logger.error(line)
             self.alarm(line)
 
-    def _hold(self, kind: str, key: str, generation: int, code: str) -> None:
+    def _hold(self, kind: str, key: str, generation: int, code: str, *, sticky: bool = True) -> None:
         with _txn(self.state):
-            self.state.execute("INSERT OR REPLACE INTO holds VALUES (?, ?, ?, ?, ?)",
-                               (self._b.slug, kind, key, generation, code))
+            self.state.execute("INSERT OR REPLACE INTO holds VALUES (?, ?, ?, ?, ?, ?)",
+                               (self._b.slug, kind, key, generation, code, int(sticky)))
 
     def _held(self, kind: str, key: str, generation: int) -> bool:
         return self.state.execute(
-            "SELECT 1 FROM holds WHERE board = ? AND kind = ? AND key = ? AND generation = ?",
+            "SELECT 1 FROM holds WHERE board = ? AND kind = ? AND key = ? AND generation = ? AND sticky = 1",
             (self._b.slug, kind, key, generation)).fetchone() is not None
+
+    def _unhold_projection(self, kind: str, key: str) -> None:
+        with _txn(self.state):
+            self.state.execute("DELETE FROM holds WHERE board = ? AND kind = ? AND key = ? AND sticky = 0",
+                               (self._b.slug, kind, key))
 
     def _ack(self, kind: str, key: str, generation: int) -> None:
         b = self._b
         cap.ack(b.conn, [(kind, key, generation)], namespace=b.namespace, enrollment_id=b.enrollment_id)
+        self._moved += 1
+        with _txn(self.state):
+            self.state.execute("DELETE FROM holds WHERE board = ? AND kind = ? AND key = ? AND generation <= ?",
+                               (b.slug, kind, key, generation))
 
     # ----- the gate, checked fresh before every request
     def _fresh_gate(self) -> None:
@@ -498,15 +574,29 @@ class Sender:
                 return
             self.clock.sleep(min(wait, self.cfg.poll_s))
 
-    def _request(self, op: str, query: str, variables: dict, *, write: bool) -> Response:
-        """One request: gate, pacing, team pin, no transaction open anywhere."""
+    def _request(self, op: str, query: str, variables: dict, *, write: bool,
+                 on_wire: Optional[Callable[[], None]] = None) -> Response:
+        """One request: gate, pacing, team pin, no transaction open anywhere. ``on_wire`` runs after
+        every wait, immediately before the request leaves."""
         b = self._b
+        if write:
+            # The token is workspace-wide and an issue can be moved to another team: a write to an
+            # existing issue leaves only after a fresh read shows it still in the destination team.
+            for iid in _issue_refs(op, variables):
+                resp = self._request("Issue", Q_ISSUE, {"id": iid}, write=False)
+                if _rate_limited(resp):
+                    return resp
+                got = (resp.data or {}).get("issue")
+                if not got or (got.get("team") or {}).get("id") != self.team_id:
+                    raise _Halt(HALT_FOREIGN)
         cost = self.cfg.cost_of(op) if write else 1
         self._pace(cost)
         self._fresh_gate()
         if write and b.paused:
             raise _Stop("paused")
         assert not b.conn.in_transaction and not self.state.in_transaction
+        if on_wire is not None:
+            on_wire()
         self.pacer.note_sent(cost)
         self.requests += 1
         try:
@@ -516,6 +606,8 @@ class Sender:
         self.pacer.note_reply(resp)
         if _auth_failed(resp):
             raise _Halt(HALT_AUTH)
+        if 300 <= resp.status < 400:
+            raise _Halt(HALT_CONFIG)
         return resp
 
     # ----- read-back
@@ -557,37 +649,47 @@ class Sender:
                 "INSERT INTO inflight VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
                 (b.slug, item.kind, item.key, item.generation, issue, rid, op, json.dumps(variables),
                  json.dumps(expect), now, now, now + self.cfg.unconfirmed_deadline_s))
+        self._moved += 1
         self._attempt(item.kind, item.key)
 
     def _attempt(self, kind: str, key: str) -> None:
         """Send (or re-send the SAME payload of) an inflight write, then settle it if possible."""
         b = self._b
         row = self.state.execute(
-            "SELECT generation, remote_id, op, variables, attempts FROM inflight"
+            "SELECT generation, remote_id, op, variables FROM inflight"
             " WHERE board = ? AND kind = ? AND key = ?", (b.slug, kind, key)).fetchone()
-        generation, rid, op, variables, attempts = row
-        if attempts:  # a re-send: it is the copy whose age the horizon now counts from
+        generation, rid, op, variables = row
+
+        def on_wire() -> None:  # the horizon counts from the moment THIS copy leaves (after any wait)
             with _txn(self.state):
                 self.state.execute("UPDATE inflight SET sent_at = ? WHERE board = ? AND kind = ? AND key = ?",
                                    (self.clock.now(), b.slug, kind, key))
+
         try:
-            resp = self._request(op, MUTATIONS[op], json.loads(variables), write=True)
+            resp = self._request(op, MUTATIONS[op], json.loads(variables), write=True, on_wire=on_wire)
         except Uncertain:
             return self._resolve(kind, key, just_sent=True)
-        if _rate_limited(resp):  # refused before it was applied; the pacer now holds every request
-            return self._unsettled(kind, key, attempts, retry_now=True)
-        node = (resp.data or {}).get({"IssueCreate": "issueCreate", "IssueUpdate": "issueUpdate",
-                                      "IssueArchive": "issueArchive", "CommentCreate": "commentCreate",
-                                      "RelationCreate": "issueRelationCreate"}[op]) or {}
+        if _rate_limited(resp):
+            # Refused before it was applied (or never sent). A copy is only re-sent once any earlier
+            # copy can no longer land, so nothing of this write is outstanding: it stops being a write
+            # of unknown completion, and its capture row, still dirty, goes out after the pacer's wait.
+            with _txn(self.state):
+                self.state.execute("DELETE FROM inflight WHERE board = ? AND kind = ? AND key = ?",
+                                   (b.slug, kind, key))
+            return None
+        top, field_ = _RESULT[op]
+        node = (resp.data or {}).get(top) or {}
         if not resp.errors and node.get("success"):
+            if field_ is not None and (node.get(field_) or {}).get("id") != rid:
+                raise _Halt(HALT_IDENTITY)  # the provider did not keep our id: nothing is ours yet
             return self._settle(kind, key, generation, rid)
         if (op in ("IssueCreate", "CommentCreate", "RelationCreate") and _duplicate(resp)) or (
                 op == "IssueArchive" and "already archived" in resp.text()):
             return self._resolve(kind, key, just_sent=True, after_duplicate=True)
         raise _Halt(HALT_CONFIG)
 
-    def _unsettled(self, kind: str, key: str, attempts: int, *, retry_now: bool = False) -> None:
-        delay = 0.0 if retry_now else min(self.cfg.retry_max_s, self.cfg.retry_base_s * (2 ** attempts))
+    def _unsettled(self, kind: str, key: str, attempts: int) -> None:
+        delay = min(self.cfg.retry_max_s, self.cfg.retry_base_s * (2 ** attempts))
         with _txn(self.state):
             self.state.execute("UPDATE inflight SET attempts = attempts + 1, next_at = ?"
                                " WHERE board = ? AND kind = ? AND key = ?",
@@ -614,6 +716,14 @@ class Sender:
         now = self.clock.now()
         if not just_sent and now < next_at and now < deadline:
             return
+        if op == "IssueUpdate" and now < sent_at + self.cfg.inflight_horizon_s:
+            # A read-back cannot tell this update from the same values already being there (a
+            # coalesced revision can equal the remote), so it is confirmed only once it can no
+            # longer land; until then the issue stays fenced.
+            with _txn(self.state):
+                self.state.execute("UPDATE inflight SET next_at = ? WHERE board = ? AND kind = ? AND key = ?",
+                                   (sent_at + self.cfg.inflight_horizon_s, b.slug, kind, key))
+            return None
         try:
             got = self._read(op, rid)
         except Uncertain:
@@ -658,8 +768,9 @@ class Sender:
             if outcome.code in (eg.APPROVAL_REVOKED, eg.BOARD_NOT_ENROLLED, eg.TARGET_UNAUTHORIZED,
                                 eg.CONFIG_UNKNOWN, eg.NAMESPACE_NOT_SANDBOX, eg.BOARD_MISMATCH):
                 raise _Stop("gate")
-            self._hold(item.kind, item.key, item.generation, outcome.code or eg.WIRE_SHAPE)
+            self._hold(item.kind, item.key, item.generation, outcome.code or eg.WIRE_SHAPE, sticky=False)
             return None
+        self._unhold_projection(item.kind, item.key)
         delivered: list[bytes] = []
         if not eg.deliver(req, delivered.append, designated_destination=self.team_id).ok:
             raise _Stop("gate")
@@ -771,12 +882,16 @@ class Sender:
             return None
         board = _Board(slug, conn, meta.namespace, meta.enrollment_id, enr.fingerprint, meta.paused)
         with _txn(self.state):
-            self.state.execute("INSERT OR IGNORE INTO boards (board, enrollment_id) VALUES (?, ?)",
-                               (slug, meta.enrollment_id))
-            pinned = self.state.execute("SELECT enrollment_id, halted FROM boards WHERE board = ?",
+            self.state.execute("INSERT OR IGNORE INTO boards (board, enrollment_id, team_id) VALUES (?, ?, ?)",
+                               (slug, meta.enrollment_id, self.team_id))
+            pinned = self.state.execute("SELECT enrollment_id, halted, team_id FROM boards WHERE board = ?",
                                         (slug,)).fetchone()
         if pinned[1]:
             conn.close()
+            return None
+        if pinned[2] != self.team_id:  # its records live in another team: none of its ids are ours here
+            conn.close()
+            self._halt(slug, HALT_DESTINATION)
             return None
         if pinned[0] != meta.enrollment_id or meta.namespace != enr.namespace:
             conn.close()
@@ -816,21 +931,26 @@ class Sender:
         busy = {r[0] for r in self.state.execute("SELECT issue FROM inflight WHERE board = ?", (b.slug,))}
         if b.paused:
             return
-        # 2. dirty keys at their newest generation (coalesced), cards before what hangs off them
-        parked = self.state.execute("SELECT (SELECT count(*) FROM holds WHERE board = ?)"
-                                    " + (SELECT count(*) FROM inflight WHERE board = ?)", (b.slug, b.slug)).fetchone()[0]
-        _, items = cap.read_batch(b.conn, namespace=b.namespace, enrollment_id=b.enrollment_id,
-                                  limit=self.cfg.batch + parked)  # held items never starve the rest
-        order = {"card": 0, "link": 1, "comment": 2}
-        for item in sorted(items, key=lambda i: (order[i.kind], i.generation)):
-            if self._held(item.kind, item.key, item.generation):
-                continue
-            issue = item.key if item.kind == "card" else (
-                (item.state or {}).get("task_id") if item.kind == "comment" else item.key.partition(">")[2])
-            if issue in busy:
-                continue  # the fence: this issue has a write of unknown completion
-            {"card": self._card, "comment": self._comment, "link": self._link}[item.kind](item)
-            busy |= {r[0] for r in self.state.execute("SELECT issue FROM inflight WHERE board = ?", (b.slug,))}
+        # 2. dirty keys at their newest generation (coalesced). Each kind is read on its own, cards
+        # first, so rows waiting on a card never crowd the card out of the batch; a kind's batch grows
+        # by the rows that made no progress last round (held, fenced, waiting), so they never starve
+        # the rest.
+        handlers = {"card": self._card, "link": self._link, "comment": self._comment}
+        for kind, handler in handlers.items():
+            _, items = cap.read_batch(b.conn, namespace=b.namespace, enrollment_id=b.enrollment_id,
+                                      limit=self.cfg.batch + self._skipped.get((b.slug, kind), 0), kind=kind)
+            skipped = 0
+            for item in items:
+                moved = self._moved
+                issue = item.key if kind == "card" else (
+                    (item.state or {}).get("task_id") if kind == "comment" else item.key.partition(">")[2])
+                # issue in busy: the fence, this issue has a write of unknown completion
+                if not self._held(kind, item.key, item.generation) and issue not in busy:
+                    handler(item)
+                    busy |= {r[0] for r in self.state.execute("SELECT issue FROM inflight WHERE board = ?",
+                                                              (b.slug,))}
+                skipped += self._moved == moved
+            self._skipped[(b.slug, kind)] = skipped
 
     def run(self, *, stop: Callable[[], bool] = lambda: False, rounds: Optional[int] = None) -> None:
         n = 0
@@ -843,14 +963,17 @@ class Sender:
 
 # --- status / pause --------------------------------------------------------------------------
 
-def status(state_path: Optional[Path] = None) -> dict:
+def status(state_path: Optional[Path] = None, boards: Optional[list[str]] = None) -> dict:
+    """Every board configured for the mirror, named in ``boards``, or holding sender state (a board
+    removed from the config still shows its uncertain writes)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
 
     st = open_state(state_path)
     out: dict = {"sender_running": _lock_held(), "kill_switch": (state_dir() / "KILL").exists(), "boards": {}}
     try:
-        for slug in mirror_boards():
+        known = {r[0] for t in ("boards", "inflight", "holds") for r in st.execute(f"SELECT board FROM {t}")}
+        for slug in sorted(set(mirror_boards()) | set(boards or []) | known):
             row = st.execute("SELECT halted FROM boards WHERE board = ?", (slug,)).fetchone()
             inflight = [f"{k}:{key}@{g}" for k, key, g in st.execute(
                 "SELECT kind, key, generation FROM inflight WHERE board = ? ORDER BY sent_at", (slug,))]
@@ -878,11 +1001,9 @@ def _lock_held() -> bool:
     if not path.exists():
         return False
     with open(path, "a+", encoding="utf-8") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        if not _lock_nb(fh):
             return True
-        fcntl.flock(fh, fcntl.LOCK_UN)
+        _unlock(fh)
     return False
 
 
@@ -950,8 +1071,8 @@ def main(argv: Optional[list[str]] = None, *, api_url: str = LINEAR_API_URL,
         print(f"{'resumed' if args.resume else 'paused'}: {', '.join(done) or 'none'}", file=out)
         deadline = time.monotonic() + args.wait
         while True:
-            s = status()
-            quiet = all(s["boards"][b]["quiescent"] for b in done if b in s["boards"])
+            s = status(boards=done)
+            quiet = all(s["boards"][b]["quiescent"] for b in done)
             if args.resume or quiet or time.monotonic() >= deadline:
                 break
             time.sleep(1.0)
@@ -970,9 +1091,7 @@ def main(argv: Optional[list[str]] = None, *, api_url: str = LINEAR_API_URL,
     lock_path = state_dir() / "sender.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock = open(lock_path, "a+", encoding="utf-8")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    if not _lock_nb(lock):
         print(f"refused: another sender owns {lock_path}", file=out)
         lock.close()
         return 3
@@ -1000,7 +1119,7 @@ def main(argv: Optional[list[str]] = None, *, api_url: str = LINEAR_API_URL,
             pass
         return 0
     finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        _unlock(lock)
         lock.close()
 
 

@@ -162,7 +162,10 @@ class _Ctx:
 
     def sender(self, fake: FaultyLinear, **cfg) -> ms.Sender:
         token = ms.mint_token(fake.token_url, "cid", "csecret")
-        config = ms.SenderConfig(**{"request_timeout_s": 0.3, "poll_s": 2.0, **cfg})
+        # Horizon 60 virtual s: at least 30 rounds of >= 0.03 s real sleep, so >= 0.9 s real, longer
+        # than any scripted hang (<= 0.8 s), so a copy past the horizon really can no longer land.
+        config = ms.SenderConfig(**{"request_timeout_s": 0.3, "poll_s": 2.0, "inflight_horizon_s": 60.0,
+                                    "unconfirmed_deadline_s": 300.0, **cfg})
         s = ms.Sender(team_id=TEAM, token=token, api_url=fake.api_url, config=config, clock=self.clock,
                       alarm=self.alarms.append)
         s.clear_halts()
@@ -427,6 +430,8 @@ def test_fence_mutant_lets_a_late_old_write_win(tmp_path, monkeypatch):
 
 
 def test_team_pin_refuses_foreign_team_and_unowned_issue():
+    """Every refusal is decided before the wire; a real mutation document behind a GraphQL comment
+    is refused too (the pin binds the approved name to its exact document)."""
     owned = {"issue-ours"}
     client = ms.LinearClient("http://127.0.0.1:9/graphql", "tok", TEAM, owned=lambda: set(owned),
                              post=lambda *a: pytest.fail("a refused mutation reached the wire"))
@@ -439,8 +444,219 @@ def test_team_pin_refuses_foreign_team_and_unowned_issue():
         ("IssueDelete", {"id": "issue-ours"}),
     ):
         with pytest.raises(ms.TeamPinViolation):
-            client.call(op, "mutation X { x }", variables)
+            client.call(op, ms.MUTATIONS.get(op, "mutation X { x }"), variables)
+    with pytest.raises(ms.TeamPinViolation):
+        client.call("IssueUpdate", "# a comment\n" + ms.M_ISSUE_UPDATE, {"id": "issue-theirs", "input": {"title": "a"}})
+    with pytest.raises(ms.TeamPinViolation):
+        client.call("Issue", "mutation Issue { x }", {"id": "issue-theirs"})
     client.check_team_pin("IssueUpdate", {"id": "issue-ours", "input": {"title": "a"}})
+
+
+def test_redirect_is_not_followed_and_the_token_stays_home():
+    import http.server
+
+    seen: list = []
+
+    class Other(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    other = http.server.HTTPServer(("127.0.0.1", 0), Other)
+
+    class Redirect(Other):
+        def do_POST(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{other.server_port}/graphql")
+            self.end_headers()
+
+    first = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+    for srv in (first, other):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        status, _, _ = ms.http_post(f"http://127.0.0.1:{first.server_port}/graphql", b"{}",
+                                    {"Authorization": "Bearer secret"}, 5.0)
+        assert status == 302 and seen == [], seen
+        client = ms.LinearClient(f"http://127.0.0.1:{first.server_port}/graphql", "secret", TEAM, owned=set)
+        assert client.call("Team", ms.Q_TEAM, {"id": TEAM}).status == 302
+        assert seen == []
+    finally:
+        for srv in (first, other):
+            srv.shutdown()
+            srv.server_close()
+
+
+# --- one test per send-back finding (Prism round 1); each fails on the round-0 sender ------------
+
+def _mirrored(tmp_path, monkeypatch, fake_kw=None, **cfg):
+    ctx = _Ctx(tmp_path, monkeypatch)
+    ctx.config(enrolled=True)
+    fake = FaultyLinear(ctx.clock, team_id=TEAM, client_id="cid", client_secret="csecret", **(fake_kw or {}))
+    return ctx, fake, cfg
+
+
+def test_update_matching_the_remote_stays_fenced_until_it_cannot_land(tmp_path, monkeypatch):
+    """False Confirmation: B then A coalesce to an update equal to the remote. Its read-back cannot
+    tell it from the old A, so the issue stays fenced past the horizon; C then wins."""
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch)
+    c = _card(ctx, 3)
+    with fake:
+        s = ctx.sender(fake, **cfg)
+        ctx.drain(s)
+        a = fake.issues[ctx.rid("card", c)]["title"]
+        kb.edit_task(ctx.conn, c, title=synthetic_text(90, 3))
+        kb.edit_task(ctx.conn, c, title=a)
+        fake.fault("IssueUpdate", "hang", when=lambda v: v["input"]["title"] == a, hang_s=0.6)
+        s.run(rounds=1)
+        title_c = synthetic_text(91, 3)
+        kb.edit_task(ctx.conn, c, title=title_c)
+        ctx.drain(s)
+        time.sleep(1.0)  # the hung copy has landed by now
+        assert fake.issues[ctx.rid("card", c)]["title"] == title_c, "a late old write won"
+
+
+def test_create_reply_with_another_id_halts(tmp_path, monkeypatch):
+    """Unverified Identity: a provider that ignores the caller id is not trusted with a single ack."""
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch, fake_kw={"caller_ids": False})
+    _card(ctx, 3)
+    with fake:
+        s = ctx.sender(fake, **cfg)
+        s.run(rounds=3)
+    assert len(ctx.alarms) == 1 and "code=caller_id_not_honoured" in ctx.alarms[0], ctx.alarms
+    assert ctx.dirty() == 1, "the unconfirmed create was acknowledged"
+
+
+def test_comments_waiting_on_their_card_do_not_starve_it(tmp_path, monkeypatch):
+    """Dependent rows: more comments than a batch, all older than the card's newest generation."""
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch, batch=3)
+    c = _card(ctx, 3)
+    for i in range(5):
+        kb.add_comment(ctx.conn, c, "fixture-author", synthetic_text(40 + i, 4))
+    kb.edit_task(ctx.conn, c, title=synthetic_text(50, 3))
+    with fake:
+        s = ctx.sender(fake, **cfg)
+        ctx.drain(s, rounds=30)
+        ctx.assert_mirrored(fake)
+
+
+def test_replay_after_a_crash_restarts_the_horizon(tmp_path, monkeypatch):
+    """Stale Timestamp: killed after a copy left (nothing recorded), restarted past the horizon; each
+    later copy of the same write leaves only once the previous copy can no longer land."""
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch)
+    c = _card(ctx, 3)
+
+    class Killed(BaseException):
+        pass
+
+    with fake:
+        s = ctx.sender(fake, **cfg)
+        ctx.drain(s)
+        t = synthetic_text(60, 3)
+        fake.fault("IssueUpdate", "blackhole", times=2, when=lambda v: v["input"]["title"] == t, hang_s=0.35)
+        kb.edit_task(ctx.conn, c, title=t)
+        real = ms.Sender._resolve
+
+        def die(self, *a, **k):
+            monkeypatch.setattr(ms.Sender, "_resolve", real)
+            raise Killed()
+
+        monkeypatch.setattr(ms.Sender, "_resolve", die)
+        with pytest.raises(Killed):
+            s.run(rounds=1)
+        ctx.clock.sleep(61.0)
+        ctx.drain(ctx.sender(fake, **cfg))
+        sends = [tv for tv, o, v in fake.log if o == "IssueUpdate" and v["input"]["title"] == t]
+        assert len(sends) == 3, sends
+        gaps = [b - a for a, b in zip(sends, sends[1:])]
+        assert all(g >= 60.0 for g in gaps), f"a copy left inside the previous copy's horizon: {gaps}"
+
+
+def test_destination_change_halts_before_any_write(tmp_path, monkeypatch):
+    """Destination Binding: ids owned in team A are never used by a sender started for team B."""
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch)
+    c = _card(ctx, 3)
+    with fake:
+        ctx.drain(ctx.sender(fake, **cfg))
+    ctx.config(enrolled=True, destination=OTHER_TEAM)
+    kb.add_comment(ctx.conn, c, "fixture-author", synthetic_text(70, 4))
+    other = FaultyLinear(ctx.clock, team_id=OTHER_TEAM, client_id="cid", client_secret="csecret")
+    with other:
+        token = ms.mint_token(other.token_url, "cid", "csecret")
+        s = ms.Sender(team_id=OTHER_TEAM, token=token, api_url=other.api_url, clock=ctx.clock,
+                      config=ms.SenderConfig(request_timeout_s=0.3), alarm=ctx.alarms.append)
+        s.clear_halts()
+        s.resolve_states()
+        s.run(rounds=3)
+        assert other.sent_mutations() == 0
+    assert len(ctx.alarms) == 1 and "code=destination_changed" in ctx.alarms[0], ctx.alarms
+
+
+def test_issue_moved_to_another_team_is_not_written(tmp_path, monkeypatch):
+    """Moved Issues / Stale Ownership: a confirmed id is re-checked against the issue's CURRENT team."""
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch)
+    c = _card(ctx, 3)
+    with fake:
+        s = ctx.sender(fake, **cfg)
+        ctx.drain(s)
+        fake.issues[ctx.rid("card", c)]["teamId"] = OTHER_TEAM
+        kb.add_comment(ctx.conn, c, "fixture-author", synthetic_text(71, 4))
+        kb.edit_task(ctx.conn, c, title=synthetic_text(72, 3))
+        before = fake.sent_mutations()
+        s.run(rounds=3)
+        assert fake.sent_mutations() == before, "a write reached an issue now in another team"
+    assert len(ctx.alarms) == 1 and "code=foreign_record" in ctx.alarms[0], ctx.alarms
+
+
+def test_pause_wait_counts_a_board_removed_from_the_config(tmp_path, monkeypatch):
+    """False Quiescence: an uncertain write on a board no longer configured still blocks success."""
+    import io
+
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch)
+    c = _card(ctx, 3)
+    with fake:
+        s = ctx.sender(fake, **cfg)
+        ctx.drain(s)
+        t = synthetic_text(73, 3)
+        fake.fault("IssueUpdate", "blackhole", when=lambda v: v["input"]["title"] == t, hang_s=0.35)
+        kb.edit_task(ctx.conn, c, title=t)
+        s.run(rounds=1)
+        assert ctx.inflight() == 1
+    ctx.config(enrolled=False)
+    out = io.StringIO()
+    assert ms.main(["pause", "--board", BOARD, "--wait", "0"], out=out) == 1, out.getvalue()
+    assert "uncertain=1" in out.getvalue()
+
+
+def test_long_retry_after_does_not_halt(tmp_path, monkeypatch):
+    """Hourly throttle: a 429 was not applied; waiting past the unknown-completion deadline is fine."""
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch, unconfirmed_deadline_s=50.0, inflight_horizon_s=20.0)
+    _card(ctx, 3)
+    fake.fault("IssueCreate", "ratelimit", retry_after="60")
+    with fake:
+        s = ctx.sender(fake, **cfg)
+        ctx.drain(s, rounds=60)
+        ctx.assert_mirrored(fake)
+    assert not ctx.alarms, ctx.alarms
+
+
+def test_fixing_a_refused_ancestor_releases_its_descendant(tmp_path, monkeypatch):
+    """Projection holds depend on other rows: they are re-checked, not pinned to the item's generation."""
+    ctx, fake, cfg = _mirrored(tmp_path, monkeypatch)
+    p = kb.create_task(ctx.conn, title="private", body=synthetic_text(2, 10))
+    c = _card(ctx, 3)
+    kb.link_tasks(ctx.conn, p, c)
+    with fake:
+        s = ctx.sender(fake, **cfg)
+        s.run(rounds=3)
+        held = ms.status()["boards"][BOARD]["held"]
+        assert any(k.startswith(f"card:{c}@") for k in held), held
+        kb.edit_task(ctx.conn, p, title=synthetic_text(4, 3))
+        ctx.drain(s, rounds=30)
+        ctx.assert_mirrored(fake)
 
 
 def test_cli_help_and_single_owner(tmp_path, monkeypatch, capsys):
@@ -454,10 +670,9 @@ def test_cli_help_and_single_owner(tmp_path, monkeypatch, capsys):
         monkeypatch.setenv(var, "x" if var != ms.ENV_TEAM_ID else TEAM)
     lock_path = ms.state_dir() / "sender.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    import fcntl
 
     with open(lock_path, "a+", encoding="utf-8") as held:
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert ms._lock_nb(held)
         out = []
         rc = ms.main(["start", "--once"], out=type("O", (), {"write": lambda self, s: out.append(s),
                                                              "flush": lambda self: None})())

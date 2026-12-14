@@ -324,17 +324,20 @@ def _state(conn: sqlite3.Connection, kind: str, key: str) -> Optional[dict]:
 
 def read_batch(
     conn: sqlite3.Connection, *, namespace: str, enrollment_id: str, limit: int = 100,
+    kind: Optional[str] = None,
 ) -> tuple[int, list[Item]]:
-    """``(revision, items)``: up to ``limit`` dirty keys, oldest generation first, each with the
-    state committed at its generation, all from ONE read transaction. Writes nothing."""
+    """``(revision, items)``: up to ``limit`` dirty keys (of ``kind`` only, when given), oldest
+    generation first, each with the state committed at its generation, all from ONE read
+    transaction. Writes nothing."""
     if conn.in_transaction:
         raise CaptureError("read_batch needs a connection with no open transaction")
     conn.execute("BEGIN")
     try:
         meta = _verify(conn, namespace, enrollment_id)
         rows = conn.execute(
-            "SELECT kind, key, generation FROM kanban_capture_dirty ORDER BY generation, kind, key LIMIT ?",
-            (int(limit),),
+            "SELECT kind, key, generation FROM kanban_capture_dirty WHERE ? IS NULL OR kind = ?"
+            " ORDER BY generation, kind, key LIMIT ?",
+            (kind, kind, int(limit)),
         ).fetchall()
         items = [Item(str(k), str(key), int(g), _state(conn, str(k), str(key))) for k, key, g in rows]
     finally:
