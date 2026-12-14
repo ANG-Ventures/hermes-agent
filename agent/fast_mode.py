@@ -65,7 +65,12 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
     """``agent.request_overrides`` plus the fast override while the window is open, minus
     ``speed`` for a model this session learned has no fast capacity."""
     overrides = dict(getattr(agent, "request_overrides", None) or {})
-    if getattr(agent, "service_tier", None) in BOUNDED_MODES and time.monotonic() < getattr(agent, "_fast_until", 0.0):
+    # An active fallback rung that named its own tier (``normal``/``priority``/``ultrafast``) owns the
+    # tier on its route; the session's bounded window applies only where the rung omitted one.
+    rung_owns_tier = (getattr(agent, "_fallback_activated", False) is True
+                      and getattr(agent, "_route_tier_explicit", False) is True)
+    if (not rung_owns_tier and getattr(agent, "service_tier", None) in BOUNDED_MODES
+            and time.monotonic() < getattr(agent, "_fast_until", 0.0)):
         # Fork: the route-aware verdict (model + provider + api_mode + live base_url), the same gate
         # the static tiers use (tests/cli/test_fast_route_capability.py forbids the model-only wrapper).
         from hermes_cli.models import resolve_fast_mode_capability

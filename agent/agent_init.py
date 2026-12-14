@@ -357,10 +357,14 @@ def _regate_service_tier_overrides(agent, entry_tier: Any = None) -> None:
     route's contract; an unknown word is ignored with a warning (t_6513f937)."""
     overrides = dict(getattr(agent, "request_overrides", {}) or {})
     tier_raw = getattr(agent, "service_tier", None)
+    # True only while this route's tier came from an explicit static/normal rung word: the session's
+    # bounded /fast auto|cold overlay must not override it (agent/fast_mode.py). Omitted = inherit.
+    agent._route_tier_explicit = False
     if entry_tier is not None:
         from hermes_cli.fast_mode_contracts import is_known_service_tier_word, parse_service_tier
         if is_known_service_tier_word(entry_tier):
             tier_raw = parse_service_tier(entry_tier)
+            agent._route_tier_explicit = tier_raw not in ("auto", "cold")
         else:
             logger.warning("fallback service_tier %r is not a tier word; using the session tier", entry_tier)
     if not tier_raw and not any(k in overrides for k in _SERVICE_TIER_OVERRIDE_KEYS):
