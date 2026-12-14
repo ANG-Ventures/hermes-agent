@@ -999,17 +999,56 @@ def _make_provider_with_session(session_id: str, turn_count: int):
     return provider
 
 
+class _GatedCommitClient:
+    """Local fake client whose commit POST parks until the test releases it.
+
+    on_session_switch hands the old session's commit to _finalize_session_async,
+    so the POST runs on a daemon thread. Gating it lets the test prove the switch
+    returned before the commit landed, then wait for the commit deterministically.
+    """
+
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.posts = []
+
+    def post(self, path, payload=None, **kwargs):
+        self.entered.set()
+        assert self.release.wait(timeout=10.0), "test never released the gated commit"
+        self.posts.append((path, payload))
+        return {}
+
+    def get(self, path, params=None, **kwargs):
+        raise AssertionError(f"unexpected GET {path}: turn_count > 0 must skip the pending-token probe")
+
+
+def _finalizer_threads(provider):
+    with provider._deferred_commit_lock:
+        return set(provider._deferred_commit_threads)
+
+
 def test_on_session_switch_commits_old_session_and_rotates_id():
     provider = _make_provider_with_session("old-sid", turn_count=3)
+    client = provider._client = _GatedCommitClient()
 
     provider.on_session_switch("new-sid", parent_session_id="old-sid")
 
-    provider._client.post.assert_called_once_with(
-        "/api/v1/sessions/old-sid/commit",
-        {"keep_recent_count": 0},
-    )
+    # Rotation is synchronous and does not wait on the old session's commit.
     assert provider._session_id == "new-sid"
     assert provider._turn_count == 0
+    assert client.posts == []
+    finalizers = _finalizer_threads(provider)
+    assert [t.name for t in finalizers] == ["openviking-finalize-old-sid"]
+    assert client.entered.wait(timeout=10.0), "finalizer never reached the commit POST"
+    assert client.posts == []
+
+    client.release.set()
+    assert provider._drain_finalizers(timeout=10.0)
+
+    assert client.posts == [("/api/v1/sessions/old-sid/commit", {"keep_recent_count": 0})]
+    assert not any(t.is_alive() for t in finalizers)
+    assert _finalizer_threads(provider) == set()
+    assert provider._session_id == "new-sid"
 
 
 def test_sync_turn_captures_session_id_before_worker_runs():
@@ -1091,6 +1130,8 @@ def test_end_then_switch_does_not_double_commit():
 
     provider.on_session_end([])
     provider.on_session_switch("new-sid", parent_session_id="old-sid")
+    # The switch's finalizer runs on a thread; join it so a stray second commit is visible.
+    assert provider._drain_finalizers(timeout=10.0)
 
     # Exactly one commit call, on the OLD session, fired by on_session_end.
     provider._client.post.assert_called_once_with(
