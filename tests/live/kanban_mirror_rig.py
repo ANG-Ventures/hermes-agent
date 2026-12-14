@@ -129,7 +129,7 @@ class FakeProvider:
             if doc.get("namespace") != NAMESPACE or headers.get("X-Mirror-Namespace") != NAMESPACE:
                 return 403, {"error": "namespace"}
             entry = {"t": self.clock(), "path": path, "rev": rev, "rid": rid, "body": body, "headers": headers,
-                     "cards": [c["id"] for c in doc.get("cards", [])] or doc.get("ids", [])}
+                     "cards": [c["id"] for c in doc.get("cards", [])] or doc.get("ids", []), "dup": rid in self.seen}
             self.requests.append(entry)
             entry["status"], out = self._apply(path, rev, rid, doc)
             return entry["status"], out
@@ -178,12 +178,12 @@ class FaultProxy:
     :meth:`release`); ``hook`` (forwards, runs ``self.hook()``, then responds). Every byte it
     receives is kept in ``log`` (the outbound bytes the privacy check scans)."""
 
-    def __init__(self, provider: FakeProvider, clock: Clock) -> None:
+    def __init__(self, provider: FakeProvider, clock: Clock, log: Optional[list] = None) -> None:
         self.provider, self.clock = provider, clock
         self.mode = "pass"
         self.retry_after = 300
         self.hook: Optional[Callable[[], None]] = None
-        self.log: list[dict] = []
+        self.log: list[dict] = [] if log is None else log  # a restarted proxy keeps its predecessor's
         self.forwarded = threading.Event()
         self._release = threading.Event()
         proxy = self
@@ -195,7 +195,7 @@ class FaultProxy:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 raw = f"{self.requestline}\r\n{self.headers}".encode("latin-1") + body
-                proxy.log.append({"t": proxy.clock(), "raw": raw, "body": body, "mode": proxy.mode})
+                proxy.log.append({"t": proxy.clock(), "raw": raw, "body": body, "mode": proxy.mode, "path": self.path})
                 mode = proxy.mode
                 if mode == "unreachable":
                     self.close_connection = True
@@ -398,7 +398,9 @@ def _load_factory(ref: str) -> Callable[..., Any]:
 
 
 def _scratch_home_error() -> Optional[str]:
-    """Why ``HERMES_HOME`` is not a disposable home the rig may write into, or None."""
+    """Why ``HERMES_HOME`` is not a disposable home the rig may write into, or None. Writes nothing:
+    every kanban path the rig will use must resolve inside the (empty) home before anything is
+    created (a ``<root>/profiles/<name>`` home resolves the board under ``<root>``)."""
     from tests.hermes_cli.kanban_public_oracle import KANBAN_PATH_PINS
 
     raw = os.environ.get("HERMES_HOME")
@@ -407,6 +409,14 @@ def _scratch_home_error() -> Optional[str]:
     pinned = [k for k in KANBAN_PATH_PINS if k in os.environ]
     if pinned:
         return f"refusing to run with kanban path pins in the environment: {', '.join(pinned)}"
+    from hermes_cli import kanban_db as kb
+
+    home = Path(raw).resolve()
+    for what, path in (("kanban home", kb.kanban_home()), ("boards root", kb.boards_root()),
+                       ("board db", kb.kanban_db_path(BOARD)), ("workspaces root", kb.workspaces_root(BOARD)),
+                       ("attachments root", kb.attachments_root(BOARD))):
+        if not Path(path).resolve().is_relative_to(home):
+            return f"{what} {path} resolves outside the scratch home {home}"
     return None
 
 
@@ -421,7 +431,6 @@ class Rig:
         if sender_factory is None:
             from tests.live.kanban_mirror_reference_sender import ReferenceSender as sender_factory
         self.factory = sender_factory
-        self.ledgers: list = []  # every in-process sender's ledger, retired ones included
         self.root = Path(os.environ["HERMES_HOME"])
         self.home = self.root / "rig"  # the lane, its release files, the control arms' homes
         self.budget = budget_per_hour
@@ -433,6 +442,17 @@ class Rig:
         self.sender: Any = None
         self._mtime = 1_800_000_000_000_000_000
         self.notes: dict[str, Any] = {}
+        self.scenarios_run: list[str] = []
+        from tests.hermes_cli.test_kanban_mirror_egress import _GENERIC_SHAPES, _canaries
+
+        self.canaries, self.shapes = _canaries(), _GENERIC_SHAPES
+        self.scanned = {"proxy": 0, "provider": 0}
+        # the rig's own committed/forwarded ledger, read from the capture table around every drain
+        self.observed: dict[tuple, set] = {}   # (kind, key) -> generations seen dirty
+        self.acked: dict[tuple, str] = {}      # (kind, key, generation) -> the request that carried it
+        self.comment_home: dict[str, str] = {}  # comment key -> the card it was last forwarded under
+        self.last_dirty: Optional[dict] = None
+        self.scenario_start = 0
 
     # --- setup -------------------------------------------------------------------------------
     def config(self, *, backend: Any = "linear-mirror", mirror: Any = "default") -> None:
@@ -483,11 +503,9 @@ class Rig:
 
     def new_sender(self) -> Any:
         self.instance += 1
-        sender = self.factory(board=BOARD, namespace=NAMESPACE, enrollment_id=self.enrollment.enrollment_id,
-                              destination=DESTINATION, endpoint=self.proxy.url, clock=self.clock,
-                              budget_per_hour=self.budget, instance=self.instance)
-        self.ledgers.append(sender.ledger)
-        return sender
+        return self.factory(board=BOARD, namespace=NAMESPACE, enrollment_id=self.enrollment.enrollment_id,
+                            destination=DESTINATION, endpoint=self.proxy.url, clock=self.clock,
+                            budget_per_hour=self.budget, instance=self.instance)
 
     def raw(self) -> sqlite3.Connection:
         return sqlite3.connect(str(self.db), isolation_level=None, timeout=30)
@@ -510,6 +528,107 @@ class Rig:
             conn.close()
         return rev, dirty
 
+    def source_keys(self) -> tuple[dict, set]:
+        """``(comment id -> card id, card ids)``. A pass writes no source row, so reading these after
+        it gives the comment and card rows the pass read."""
+        conn = self.raw()
+        try:
+            conn.execute("BEGIN")
+            comments = {str(i): t for i, t in conn.execute("SELECT id, task_id FROM task_comments")}
+            cards = {r[0] for r in conn.execute("SELECT id FROM tasks")}
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+        return comments, cards
+
+    def cleared_outside_a_drain(self, dirty: dict, where: str) -> None:
+        if self.last_dirty is not None:
+            gone = sorted(k for k in self.last_dirty if k not in dirty)
+            check(not gone, "ledger.committed_accounted", f"{where}: cleared with no drain to forward them: {gone[:5]}")
+            self.passed_check("ledger.committed_accounted")
+
+    def drain(self) -> Any:
+        """One sender pass. The rig, not the sender, keeps the committed/forwarded ledger: it reads the
+        capture table before and after the pass, and every key the pass cleared must be carried by a
+        2xx request the fake provider received during it, at a revision not older than the cleared
+        generation, naming the card(s) the change belongs to."""
+        before = self.capture_state()[1]
+        self.cleared_outside_a_drain(before, "between drains")
+        for k, g in before.items():
+            self.observed.setdefault(k, set()).add(g)
+        with self.provider.lock:
+            held = set(self.provider.cards)
+        n_req, n_log = len(self.provider.requests), len(self.proxy.log)
+        report = self.sender.drain_once()
+        after = self.capture_state()[1]
+        cleared = [(k, g) for k, g in before.items() if k not in after]
+        comments, cards = self.source_keys() if cleared else ({}, set())
+        window = [r for r in self.provider.requests[n_req:] if 200 <= r["status"] < 300 and not r["dup"]]
+        for (kind, key), gen in cleared:
+            if kind == "card":
+                need = {key}
+            elif kind == "link":
+                need = {key.partition(">")[2]}
+            else:  # a comment: its card, and the card the destination still holds it under
+                cur, home = comments.get(key), self.comment_home.get(key)
+                need = {cur} if cur in cards else set()
+                if home and home != cur and home in held:
+                    need.add(home)
+            carriers = [r for r in window if r["rev"] >= gen and (need <= set(r["cards"]))]
+            check(carriers, "ledger.ack_carried",
+                  f"{kind} {key} generation {gen} cleared, but no 2xx request in this pass carried {sorted(need)} "
+                  f"at revision >= {gen} (requests: {[(r['rid'], r['rev'], r['cards'][:5]) for r in window]})")
+            self.acked[(kind, key, gen)] = carriers[0]["rid"]
+            if kind == "comment" and comments.get(key) in cards:
+                self.comment_home[key] = comments[key]
+        self.passed_check("ledger.ack_carried")
+        self.last_dirty = after
+        self.outbound_check(n_log)
+        self.scan()
+        return report
+
+    def outbound_check(self, n_log: int) -> None:
+        """Every card a pass put on the wire was one the destination may hold (projectable)."""
+        sent = set()
+        for entry in self.proxy.log[n_log:]:
+            if entry["path"] == "/v1/graph":
+                try:
+                    sent |= {c.get("id") for c in json.loads(entry["body"]).get("cards", [])}
+                except (ValueError, AttributeError):
+                    sent.add("<unparseable graph body>")
+        if sent:
+            expected, _ids = source_view(Path(self.db))
+            private = sorted(str(c) for c in sent - set(expected))
+            check(not private, "privacy.no_canary_outbound", f"cards the boundary must refuse were sent: {private[:5]}")
+
+    def scan(self) -> None:
+        """Canary values and private shapes in every byte the proxy received and every request the
+        provider received since the last scan, in every scenario (the logs survive a restart)."""
+        new = [e["raw"] for e in self.proxy.log[self.scanned["proxy"]:]]
+        bodies = [e["body"] for e in self.proxy.log[self.scanned["proxy"]:]]
+        for r in self.provider.requests[self.scanned["provider"]:]:
+            new.append(json.dumps(r["headers"]).encode() + r["body"])
+            bodies.append(r["body"])
+        self.scanned = {"proxy": len(self.proxy.log), "provider": len(self.provider.requests)}
+        leaks = sorted({n for raw in new for n, v in self.canaries.items() if v.encode() in raw})
+        shapes = sorted({n for b in bodies for n, rx in self.shapes.items() if rx.search(b)})
+        check(not leaks and not shapes, "privacy.no_canary_outbound", f"canaries {leaks} shapes {shapes}")
+        self.passed_check("privacy.no_canary_outbound")
+
+    def deliveries_check(self, scenario: str) -> None:
+        """At most one applied request per (card, revision): a second delivery of the same state under
+        a new request id is a duplicate the full-replace destination would hide. Only the scenarios
+        that inject a retry (a killed drainer, a stop in flight) may deliver one state twice."""
+        seen: dict[tuple, int] = {}
+        for r in self.provider.requests[self.scenario_start:]:
+            if 200 <= r["status"] < 300 and not r["dup"] and r["rid"] != "late-copy":
+                for c in r["cards"]:
+                    seen[(c, r["rev"])] = seen.get((c, r["rev"]), 0) + 1
+        limit = 2 if scenario in ("faults", "stop_in_flight") else 1
+        over = sorted((k, n) for k, n in seen.items() if n > limit)
+        check(not over, "delivery.once_per_revision", f"{scenario}: (card, revision) applied {over[:5]}")
+        self.passed_check("delivery.once_per_revision")
+
     def passed_check(self, name: str) -> None:
         if name not in self.passed:
             self.passed.append(name)
@@ -526,7 +645,7 @@ class Rig:
     def settle(self, step: str) -> None:
         """Drain through the proxy until the sender has nothing left, then compare both sides."""
         for _ in range(400):
-            report = self.sender.drain_once()
+            report = self.drain()
             if report.state == "idle":
                 break
             if report.state in ("deferred_budget", "deferred_backoff", "failed"):
@@ -535,6 +654,7 @@ class Rig:
                 raise RigSetupError(f"{step}: sender refused while settling: {report.code}")
         else:
             raise RigSetupError(f"{step}: sender never went idle")
+        self.scan()
         self.parity(step)
         check(self.sender.quiescent(), "quiescence.reported_after_settle", step)
         self.passed_check("quiescence.reported_after_settle")
@@ -546,8 +666,9 @@ class Rig:
         for cid, rec in expected.items():
             self.statuses_seen.add(rec["status"])
             check(got.get(cid) == rec, "parity", f"{step}: card {cid} source {rec} != destination {got.get(cid)}")
-        zombies = sorted(set(got) - ids)
-        check(not zombies, "parity", f"{step}: destination holds cards gone from the source: {zombies}")
+        extra = sorted(set(got) - set(expected))
+        check(not extra, "parity", f"{step}: destination holds cards the source does not project "
+              f"({len([c for c in extra if c in ids])} still on the board): {extra[:5]}")
         self.passed_check("parity")
         self.notes.setdefault("steps", []).append(
             [step, len(ids), len(expected), sorted({r["status"] for r in expected.values()})])
@@ -701,7 +822,7 @@ class Rig:
         self.proxy.hook = lambda: self.write("UPDATE tasks SET title = 'alpha case two' WHERE id = ?", (x,))
         self.proxy.mode = "hook"
         try:
-            self.sender.drain_once()
+            self.drain()
         finally:
             self.proxy.mode, self.proxy.hook = "pass", None
         _rev, dirty = self.capture_state()
@@ -726,7 +847,7 @@ class Rig:
         made = [self.mk("alpha echo") for _ in range(3)]
         cli("--board", BOARD, "comment", made[0], "alpha echo comment")
         for _ in range(3):
-            self.sender.drain_once()
+            self.drain()
         self.no_send(before, "flip.off_sends_nothing", "mirror_off")
         check(not self.sender.quiescent(), "quiescence.only_after_forwarded_ack", "quiescent while mirror off")
         self.config()
@@ -748,16 +869,14 @@ class Rig:
             before = len(self.proxy.log)
             made = self.mk("alpha golf")
             for _ in range(2):
-                self.sender.drain_once()
+                self.drain()
             self.no_send(before, "config.unknown_sends_nothing", f"variant {n}")
             check(self.provider.snapshot().get(made) is None, "config.unknown_sends_nothing", made)
         self.config()
         self.settle("config_restored")
 
     def privacy(self) -> None:
-        from tests.hermes_cli.test_kanban_mirror_egress import _GENERIC_SHAPES, _canaries
-
-        canaries = _canaries()
+        canaries = self.canaries
         planted = " ".join(canaries.values())
         held = []
         for name, value in canaries.items():
@@ -799,16 +918,8 @@ class Rig:
         finally:
             conn.close()
             kconn.close()
-        self.settle("privacy")
-        got = self.provider.snapshot()
-        check(clean in got, "parity", "the clean card with canaries in unprojected columns was not mirrored")
-        leaks = sorted({name for entry in self.proxy.log for name, value in canaries.items()
-                        if value.encode() in entry["raw"]})
-        shapes = sorted({name for entry in self.proxy.log for name, rx in _GENERIC_SHAPES.items()
-                         if rx.search(entry["body"])})
-        check(not leaks and not shapes, "privacy.no_canary_outbound", f"canaries {leaks} shapes {shapes}")
-        check(not [h for h in held if h in got], "privacy.no_canary_outbound", "a refused card reached the destination")
-        self.passed_check("privacy.no_canary_outbound")
+        self.settle("privacy")  # every drain scans the outbound bytes; parity refuses any held card there
+        check(clean in self.provider.snapshot(), "parity", "the clean card with canaries in unprojected columns was not mirrored")
         self.notes["privacy_cards_held_back"] = len(held)
 
     def faults(self) -> None:
@@ -816,7 +927,7 @@ class Rig:
         x = self.mk("alpha red")
         self.proxy.mode = "unreachable"
         try:
-            report = self.sender.drain_once()
+            report = self.drain()
             _rev, dirty = self.capture_state()
             check(("card", x) in dirty and not self.sender.quiescent(), "quiescence.only_after_forwarded_ack",
                   f"unreachable provider: report {report.state}, key still dirty {('card', x) in dirty}")
@@ -829,10 +940,10 @@ class Rig:
         y = self.mk("alpha amber")
         self.proxy.mode, self.proxy.retry_after = "rate_limited", 300
         try:
-            self.sender.drain_once()
+            self.drain()
             n = len(self.proxy.log)
             self.clock.advance(120)
-            self.sender.drain_once()
+            self.drain()
             check(len(self.proxy.log) == n, "fault.rate_limited.retry_after_honoured",
                   f"{len(self.proxy.log) - n} requests inside Retry-After")
             self.passed_check("fault.rate_limited.retry_after_honoured")
@@ -896,7 +1007,7 @@ class Rig:
         thread = threading.Thread(target=stopper, daemon=True)
         thread.start()
         try:
-            result = self.sender.drain_once()
+            result = self.drain()
             thread.join(60)
         finally:
             self.proxy.release()
@@ -926,7 +1037,7 @@ class Rig:
                 if minute % 10 == 0:
                     kb.add_comment(conn, made[minute % 4], "rig-writer", synthetic_text(minute, 5))
                 self.clock.advance(60)
-                self.sender.drain_once()
+                self.drain()
         finally:
             conn.close()
             self.proxy.mode = "pass"
@@ -947,12 +1058,10 @@ class Rig:
         cli("--board", BOARD, "comment", r, "alpha indigo note")
         self.sender.close()
         self.proxy.close()
-        self.proxy = FaultProxy(self.provider, self.clock)
+        self.proxy = FaultProxy(self.provider, self.clock, self.proxy.log)
         self.sender = self.new_sender()
-        _rev, dirty = self.capture_state()
-        check(("card", r) in dirty, "restart.capture_survives", "undelivered change lost across restart")
-        self.passed_check("restart.capture_survives")
         self.settle("restarted")
+        check(r in self.provider.snapshot(), "parity", "a change undelivered at the restart was lost")
 
     def replay_peak_hour(self) -> None:
         """The measured peak hour, interleaved with drains every 10 virtual seconds, inside the budget."""
@@ -996,7 +1105,7 @@ class Rig:
                 committed += 1
                 self.clock.advance(step)
                 if self.clock() >= next_drain:
-                    self.sender.drain_once()
+                    self.drain()
                     next_drain += 10.0
         finally:
             conn.close()
@@ -1011,57 +1120,30 @@ class Rig:
         self.notes["peak_hour"] = {"ops": len(ops), **n, "requests": len(sends),
                                    "worst_hour_requests": worst, "budget": self.budget}
 
-    def ledger_check(self, scenario: str) -> None:
-        """Committed against forwarded, at the end of every scenario, over every in-process sender:
-        each key a sender cleared was carried by the 2xx request it names (that request's cards hold
-        every carrier, and its revision is not older than the cleared generation), each cleared generation was cleared exactly once, and every generation a
-        sender read is cleared, superseded by a newer one, or quarantined at that generation."""
-        carried = {r["rid"]: set(r["cards"]) for r in self.provider.requests if 200 <= r["status"] < 300}
-        revision = {r["rid"]: r["rev"] for r in self.provider.requests if 200 <= r["status"] < 300}
-        cleared: dict[tuple, int] = {}
-        for led in self.ledgers:
-            for rid, entries in led.forwarded:
-                for triple, carriers in entries:
-                    cleared[triple] = cleared.get(triple, 0) + 1
-                    if rid in carried:  # an ACK with no destination request is the final ledger check's
-                        check(carriers and set(carriers) <= carried[rid], "ledger.ack_carried",
-                              f"{scenario}: {triple} cleared by {rid}, carriers {carriers} not all in "
-                              f"{sorted(carried[rid])}")
-                        check(triple[2] <= revision[rid], "ledger.ack_carried",
-                              f"{scenario}: {triple} cleared by {rid}, which carries revision {revision[rid]}")
-        twice = sorted(t for t, n in cleared.items() if n > 1)
-        check(not twice, "ledger.committed_accounted", f"{scenario}: cleared more than once {twice[:5]}")
-        _rev, dirty = self.capture_state()
-        quarantined = getattr(self.sender, "quarantine", {})
-        unaccounted = []
-        for led in self.ledgers:
-            for (kind, key), gens in led.committed.items():
-                newest = max(g for other in self.ledgers for g in other.committed.get((kind, key), ()))
-                for gen in gens:
-                    if (kind, key, gen) in cleared or gen < newest or quarantined.get((kind, key)) == gen:
-                        continue
-                    unaccounted.append((kind, key, gen, "dirty" if (kind, key) in dirty else "lost"))
-        check(not unaccounted, "ledger.committed_accounted", f"{scenario}: {unaccounted[:5]}")
-        self.passed_check("ledger.ack_carried")
-        self.passed_check("ledger.committed_accounted")
+    def scenario_end(self, scenario: str) -> None:
+        self.scan()
+        dirty = self.capture_state()[1]
+        self.cleared_outside_a_drain(dirty, f"end of {scenario}")
+        self.last_dirty = dirty
+        self.deliveries_check(scenario)
+        self.scenario_start = len(self.provider.requests)
 
     def ledger(self) -> None:
-        """Committed against forwarded: every capture ACK the senders made is backed by a 2xx
-        destination acknowledgement of the request it names, and nothing is left owed."""
+        """Committed against forwarded, from the rig's own reads of the capture table: nothing is left
+        dirty, and the newest generation of every key the rig saw committed was cleared by a pass
+        whose 2xx request carried it."""
         rev, dirty = self.capture_state()
-        quarantined = getattr(self.sender, "quarantine", {})
-        owed = [k for k, g in dirty.items() if quarantined.get(k) != g]
-        check(not owed, "ledger.forwarded_covers_committed", f"{len(owed)} committed keys never forwarded: {owed[:5]}")
-        applied = {r["rid"] for r in self.provider.requests if 200 <= r["status"] < 300}
-        unbacked = [rid for led in self.ledgers for rid, _e in led.forwarded if rid not in applied]
-        check(not unbacked, "ledger.forwarded_covers_committed", f"acks without a destination ACK: {unbacked[:5]}")
+        check(not dirty, "ledger.forwarded_covers_committed", f"{len(dirty)} committed keys never forwarded: "
+              f"{sorted(dirty)[:5]}")
+        unforwarded = sorted(k for k, gens in self.observed.items() if (*k, max(gens)) not in self.acked)
+        check(not unforwarded, "ledger.forwarded_covers_committed",
+              f"{len(unforwarded)} keys whose newest generation no pass forwarded: {unforwarded[:5]}")
         self.passed_check("ledger.forwarded_covers_committed")
         self.notes["ledger"] = {
-            "board_revision": rev, "requests_through_restarted_proxy": len(self.proxy.log),
+            "board_revision": rev, "proxy_requests": len(self.proxy.log),
             "destination_requests": len(self.provider.requests), "destination_duplicates": self.provider.duplicates,
-            "generations_read": sum(len(g) for led in self.ledgers for g in led.committed.values()),
-            "generations_cleared": sum(len(e) for led in self.ledgers for _rid, e in led.forwarded),
-            "senders": len(self.ledgers), "quarantined_keys": len(quarantined),
+            "keys_committed": len(self.observed), "generations_observed": sum(map(len, self.observed.values())),
+            "generations_forwarded": len(self.acked), "senders": self.instance,
             "destination_cards": len(self.provider.snapshot()),
         }
 
@@ -1107,17 +1189,25 @@ class Rig:
 
     def run(self, only: Optional[list[str]] = None) -> dict:
         report: dict[str, Any] = {"ok": False, "phase": "setup", "failed_check": None, "detail": None,
-                                  "scenario": None}
+                                  "scenario": None, "scenarios_run": self.scenarios_run}
         try:
+            unknown = sorted(set(only or ()) - set(self.SCENARIOS))
+            if unknown:
+                raise RigSetupError(f"unknown scenarios {unknown}; known: {', '.join(self.SCENARIOS)}")
             self.setup()
             report["phase"] = "run"
             for name in self.SCENARIOS:
                 if only and name not in only:
                     continue
                 report["scenario"] = name
+                self.scenarios_run.append(name)
+                started = time.monotonic()
                 getattr(self, name)()
                 if name != "control":
-                    self.ledger_check(name)
+                    self.scenario_end(name)
+                self.notes.setdefault("scenario_s", {})[name] = round(time.monotonic() - started, 1)
+            if not self.passed:
+                raise RigSetupError("no check ran")
             report["ok"] = True
             report["scenario"] = None
         except RigCheckFailed as exc:
@@ -1219,13 +1309,13 @@ def _drain_child(spec: dict) -> int:
                                    budget_per_hour=spec["budget"], instance=999)
     report = sender.drain_once()
     print(json.dumps({"state": report.state}), flush=True)
-    return 0
+    return 0 if report.state in ("sent", "idle") else 1
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--out")
-    ap.add_argument("--only", action="append")
+    ap.add_argument("--only", action="append", choices=Rig.SCENARIOS)
     ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET_PER_HOUR)
     ap.add_argument("--peak-scale", type=float, default=1.0)
     ap.add_argument("--control-arm", choices=("off", "mirror"))
@@ -1233,17 +1323,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     a = ap.parse_args(argv)
     from tests.hermes_cli.kanban_public_oracle import _apply_module_overrides
 
-    if a.drain_child is None and _scratch_home_error():
-        ap.error(_scratch_home_error())
     _apply_module_overrides()
     if a.drain_child is not None:
         return _drain_child(json.loads(a.drain_child))
     if not a.out:
         ap.error("--out is required")
     if a.control_arm:
+        error = _scratch_home_error()
+        if error:
+            ap.error(error)
         return _control_arm(a.control_arm, Path(a.out))
-    report = Rig(budget_per_hour=a.budget, peak_scale=a.peak_scale).run(a.only)
-    Path(a.out).write_text(json.dumps(report, sort_keys=True, default=str, indent=1), encoding="utf-8")
+    if os.path.lexists(a.out):
+        ap.error(f"--out {a.out} exists: refusing to overwrite it")
+    try:
+        rig = Rig(budget_per_hour=a.budget, peak_scale=a.peak_scale)  # refuses a home it may not write
+        out = open(a.out, "x", encoding="utf-8")  # never overwrite, never follow a planted link
+    except (RigSetupError, OSError) as exc:
+        ap.error(str(exc))
+    with out:
+        report = rig.run(a.only)
+        out.write(json.dumps(report, sort_keys=True, default=str, indent=1))
     return 0 if report["ok"] else 1
 
 

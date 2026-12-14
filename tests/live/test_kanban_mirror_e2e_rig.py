@@ -8,9 +8,9 @@ four transport faults, the measured peak hour inside a rate budget, the committe
 and a mirror-off control run). Hermetic: no network beyond 127.0.0.1, no credential.
 
 ``test_e2e_rig_rejects_representative_fault_mutants`` runs the unmodified rig (it must pass every
-check) and six mutants, each a small change to a real module file loaded in place of the
-checkout's. Each mutant must fail at its named check -- a reported assertion of the rig, not a setup
-or driving error and not a skip.
+check) and each mutant, one rig per case: a mutant is a small change to a real module file loaded
+in place of the checkout's, and it must fail at its named check -- a reported assertion of the
+rig, not a setup or driving error and not a skip.
 """
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ import json
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -62,18 +61,41 @@ MUTANTS = {
         "        if self._window_count() >= self.budget_per_hour:\n",
         "        if False:\n",
     )], "rate.budget"),
-    # the capture is acknowledged when the request is built, before the destination acknowledged it
+    # quiescence is reported while keys are still owed
     "quiescence_acknowledged_early": (*_SENDER, [(
-        "            outcome = eg.deliver(request, sink, designated_destination=self.destination)\n",
-        "            self._ack([(t, [card]) for t, card in owner.items() if card in set(ids)], \"early\")\n"
-        "            outcome = eg.deliver(request, sink, designated_destination=self.destination)\n",
+        "        return not self.inflight and not self.pending()\n",
+        "        return not self.inflight\n",
     )], "quiescence.only_after_forwarded_ack"),
     # a gone comment no card can be named for is acknowledged on the tombstone request, which does
     # not carry its deletion (no card is re-sent, no card id names it)
     "comment_deletion_acked_unsent": (*_SENDER, [
         ("                    resync.append(t)\n", "                    tomb[t] = None\n"),
-        ('"ids": sorted(set(tomb.values()) | held)}', '"ids": sorted({c for c in tomb.values() if c} | held)}'),
+        ('"ids": sorted(set(tomb.values()) | refused)}', '"ids": sorted({c for c in tomb.values() if c} | refused)}'),
     ], "ledger.ack_carried"),
+    # B3: relation changes are acknowledged straight to the capture, with no request carrying them
+    "ack_without_send": (*_SENDER, [(
+        '            return DrainReport("idle")\n',
+        '            return DrainReport("idle")\n'
+        '        self._ack([(i.kind, i.key, i.generation) for i in items if i.kind == "link"])\n'
+        '        items = [i for i in items if i.kind != "link"]\n',
+    )], "ledger.ack_carried"),
+    # B2: every graph request is sent twice under two request ids (a second create of each new card)
+    "duplicate_create_new_request_id": (*_SENDER, [(
+        '                    self._post("/v1/graph", wire, revision)\n',
+        '                    self._post("/v1/graph", wire, revision)\n'
+        '                    self._post("/v1/graph", wire, revision)\n',
+    )], "delivery.once_per_revision"),
+    # B1: from the second sender on (after the privacy scenario), a held-back card is posted raw
+    "private_card_sent_late": (*_SENDER, [(
+        '        self.failures = 0\n        return DrainReport("sent")\n',
+        '        self.failures = 0\n'
+        '        row = self.conn.execute("SELECT id, title, status FROM tasks WHERE title LIKE \'%.lan%\'").fetchone()\n'
+        '        if self.instance > 1 and row:\n'
+        '            self._post("/v1/graph", json.dumps({"namespace": self.namespace, "cards": [{\n'
+        '                "id": row[0], "title": row[1], "body": "", "status": row[2], "comments": [],\n'
+        '                "links": []}]}).encode(), revision)\n'
+        '        return DrainReport("sent")\n',
+    )], "privacy.no_canary_outbound"),
 }
 
 
@@ -88,52 +110,82 @@ def _mutant_file(tmp_path: Path, rel: str, edits: list) -> Path:
     return dst
 
 
-def _run(tmp_path: Path, name: str, overrides: dict | None = None) -> dict:
-    base = tmp_path / name
-    (base / ".hermes").mkdir(parents=True)
-    out = base / "report.json"
+def _env(base: Path) -> dict:
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("HERMES_", "KANBAN_ORACLE_", "KANBAN_MIRROR_RIG_"))}
     env.update(HOME=str(base), HERMES_HOME=str(base / ".hermes"), PYTHONPATH=str(REPO),
                PYTHONDONTWRITEBYTECODE="1", HERMES_DISABLE_LAZY_INSTALLS="1")
-    if overrides:
-        env["KANBAN_ORACLE_MODULE_OVERRIDES"] = json.dumps(overrides)
-    proc = subprocess.run([sys.executable, "-m", "tests.live.kanban_mirror_rig", "--out", str(out)],
-                          cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8", timeout=1500)
-    assert out.exists(), f"rig {name} rc={proc.returncode}, no report:\n{proc.stderr[-4000:]}"
-    report = json.loads(out.read_text(encoding="utf-8"))
-    assert proc.returncode == (0 if report["ok"] else 1), f"rig {name} rc={proc.returncode} ok={report['ok']}"
-    return report
+    return env
 
 
-@pytest.mark.slow_test(420, reason="end-to-end rig: real dispatcher + worker, 48 h virtual outage, peak-hour "
-                                   "replay, two oracle control arms; baseline and six mutants run in parallel "
-                                   "(81-96 s wall on a 256-CPU runner)")
-def test_e2e_rig_rejects_representative_fault_mutants(tmp_path):
-    runs = {"baseline": None}
-    for name, (module, rel, edits, _check) in MUTANTS.items():
-        runs[name] = {module: str(_mutant_file(tmp_path / name, rel, edits))}
-    with ThreadPoolExecutor(len(runs)) as pool:
-        futures = {name: pool.submit(_run, tmp_path, name, ov) for name, ov in runs.items()}
-        reports = {name: f.result() for name, f in futures.items()}
+def _rig(env: dict, *argv: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "tests.live.kanban_mirror_rig", *argv], cwd=str(REPO), env=env,
+                          capture_output=True, text=True, encoding="utf-8", timeout=1500)
 
-    base = reports["baseline"]
-    assert base["ok"] is True and base["phase"] == "run", json.dumps(base, indent=1)[:6000]
+
+@pytest.mark.slow_test(420, reason="one end-to-end rig run per case: real dispatcher + worker, 48 h virtual "
+                                   "outage, peak-hour replay, two oracle control arms (baseline 80-100 s wall)")
+@pytest.mark.parametrize("name", ["baseline", *MUTANTS])
+def test_e2e_rig_rejects_representative_fault_mutants(tmp_path, name):
+    base = tmp_path / name
+    (base / ".hermes").mkdir(parents=True)
+    env = _env(base)
+    if name != "baseline":
+        module, rel, edits, _check = MUTANTS[name]
+        env["KANBAN_ORACLE_MODULE_OVERRIDES"] = json.dumps({module: str(_mutant_file(tmp_path, rel, edits))})
+    out = base / "report.json"
+    proc = _rig(env, "--out", str(out))
+    assert out.exists() and out.stat().st_size, f"rig {name} rc={proc.returncode}, no report:\n{proc.stderr[-4000:]}"
+    got = json.loads(out.read_text(encoding="utf-8"))
+    assert proc.returncode == (0 if got["ok"] else 1), f"rig {name} rc={proc.returncode} ok={got['ok']}"
+    if name != "baseline":
+        expected = MUTANTS[name][3]
+        assert got["phase"] == "check" and got["failed_check"] == expected, (
+            f"mutant {name} must fail at {expected}, got phase={got['phase']} check={got['failed_check']} "
+            f"scenario={got['scenario']}: {got['detail']}\n{got.get('traceback', '')[-2000:]}")
+        return
+    assert got["ok"] is True and got["phase"] == "run", json.dumps(got, indent=1)[:6000]
+    from tests.live.kanban_mirror_rig import Rig
+
+    assert got["scenarios_run"] == list(Rig.SCENARIOS), got["scenarios_run"]
     every = {"capture.stamped_at_commit", "parity", "quiescence.reported_after_settle", "lifecycle.every_state",
              "ack.newer_generation_stays_dirty", "out_of_order.stale_not_applied", "flip.off_sends_nothing",
              "flip.no_card_lost", "config.unknown_sends_nothing", "privacy.no_canary_outbound",
              "quiescence.only_after_forwarded_ack", "fault.rate_limited.retry_after_honoured",
              "fault.duplicate.idempotent", "fault.killed.no_ack_without_response", "fault.killed.redelivered",
-             "stop.no_ack_without_response", "outage.backoff_bounded", "restart.capture_survives", "rate.budget",
+             "stop.no_ack_without_response", "outage.backoff_bounded", "rate.budget", "delivery.once_per_revision",
              "ledger.forwarded_covers_committed", "ledger.ack_carried", "ledger.committed_accounted",
              "control.mirror_off_unchanged"}
-    assert every <= set(base["passed"]), sorted(every - set(base["passed"]))
-    peak = base["notes"]["peak_hour"]
+    assert every <= set(got["passed"]), sorted(every - set(got["passed"]))
+    peak = got["notes"]["peak_hour"]
     assert (peak["comments"], peak["status_changes"], peak["creates"]) == (1246, 438, 40), peak
     assert peak["worst_hour_requests"] <= peak["budget"], peak
 
-    for name, (_module, _rel, _edits, expected) in MUTANTS.items():
-        got = reports[name]
-        assert got["phase"] == "check" and got["failed_check"] == expected, (
-            f"mutant {name} must fail at {expected}, got phase={got['phase']} check={got['failed_check']} "
-            f"scenario={got['scenario']}: {got['detail']}\n{got.get('traceback', '')[-2000:]}")
+
+def test_rig_entry_refuses_before_writing(tmp_path):
+    """A mistyped --only, a profile-shaped home whose board would land in the parent root, and an
+    existing --out file are each refused (rc 2) before the rig writes anything."""
+    env = _env(tmp_path / "a")
+    (tmp_path / "a" / ".hermes").mkdir(parents=True)
+    out = tmp_path / "a" / "report.json"
+    proc = _rig(env, "--only", "lifecylce", "--out", str(out))
+    assert proc.returncode == 2 and "invalid choice" in proc.stderr and not out.exists(), proc.stderr[-2000:]
+    assert not any((tmp_path / "a" / ".hermes").iterdir())
+
+    root = tmp_path / "root"
+    profile = root / "profiles" / "empty-profile"
+    profile.mkdir(parents=True)
+    env = {**_env(tmp_path / "b"), "HERMES_HOME": str(profile)}
+    proc = _rig(env, "--out", str(tmp_path / "b.json"))
+    assert proc.returncode == 2 and "outside the scratch home" in proc.stderr, proc.stderr[-2000:]
+    assert [p.name for p in root.iterdir()] == ["profiles"], sorted(root.rglob("*"))  # no board in the parent
+    assert [p.name for p in (root / "profiles").iterdir()] == ["empty-profile"]
+    assert not (tmp_path / "b.json").exists()
+
+    existing = tmp_path / "existing.yaml"
+    existing.write_text("keep: me\n", encoding="utf-8")
+    (tmp_path / "c" / ".hermes").mkdir(parents=True)
+    proc = _rig(_env(tmp_path / "c"), "--out", str(existing))
+    assert proc.returncode == 2 and "exists" in proc.stderr, proc.stderr[-2000:]
+    assert existing.read_text(encoding="utf-8") == "keep: me\n"
+    assert not any((tmp_path / "c" / ".hermes").iterdir())

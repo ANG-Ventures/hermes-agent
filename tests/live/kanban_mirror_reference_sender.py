@@ -15,21 +15,19 @@ One :meth:`ReferenceSender.drain_once` pass:
    card a comment belongs to, the child of a link), or a gone card's tombstone (the card, a link
    whose child is gone, a comment whose orphan row names a card deleted in this batch). A gone
    comment whose card cannot be named is carried by re-sending every card on the board: the
-   destination replaces each card's comments whole, so that removes it wherever it was (a card the
-   boundary refuses is tombstoned instead, and that request carries the comment);
+   destination replaces each card's comments whole, so that removes it wherever it was;
 4. builds the graph request through the egress boundary (``kanban_mirror_egress.prepare``); a card
-   the boundary refuses at a ``cards[i]`` path is quarantined at its current generation and the
-   request is rebuilt without it; the bytes go to the endpoint through
-   ``kanban_mirror_egress.deliver`` with the envelope headers (namespace, board revision of the
-   batch, request id);
-5. sends card deletes as a separate tombstone request (ids only), if the budget still has a slot;
+   the boundary refuses at a ``cards[i]`` path is dropped from the request, which is rebuilt
+   without it; the bytes go to the endpoint through ``kanban_mirror_egress.deliver`` with the
+   envelope headers (namespace, board revision of the batch, request id);
+5. sends gone cards AND refused cards as a separate tombstone request (ids only), if the budget
+   still has a slot: a card the boundary refuses must not stay at the destination;
 6. acknowledges to the capture (``kanban_db_capture.ack``, generation CAS) ONLY keys whose carrying
-   request the destination acknowledged with a 2xx, and records each cleared key with that request
-   id and its carrier cards in ``ledger.forwarded``. Every generation it read is in
-   ``ledger.committed``.
+   request the destination acknowledged with a 2xx. It keeps no ledger of its own: the rig reads
+   the capture table around every pass and matches each cleared key to a request the fake
+   provider received.
 
-``quiescent()`` is true only when no request is in flight and every dirty key is either quarantined
-at its current generation or gone.
+``quiescent()`` is true only when no request is in flight and no key is dirty.
 """
 from __future__ import annotations
 
@@ -37,7 +35,7 @@ import http.client
 import json
 import re
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
@@ -63,13 +61,6 @@ class DrainReport:
     code: Optional[str] = None
 
 
-@dataclass
-class Ledger:
-    committed: dict = field(default_factory=dict)   # (kind, key) -> generations read from the capture
-    forwarded: list = field(default_factory=list)   # (request_id, [((kind, key, gen), [carrier ids])]) cleared
-    sends: list = field(default_factory=list)       # virtual send times
-
-
 class ReferenceSender:
     def __init__(self, *, board: str, namespace: str, enrollment_id: str, destination: str,
                  endpoint: str, clock: Callable[[], float], budget_per_hour: int,
@@ -84,8 +75,7 @@ class ReferenceSender:
         self.budget_per_hour = int(budget_per_hour)
         self.instance, self.seq = int(instance), 0
         self.conn: sqlite3.Connection = kbc.connect(board=board)
-        self.quarantine: dict[tuple[str, str], int] = {}
-        self.ledger = Ledger()
+        self.sends: list[float] = []  # virtual send times (the rate budget)
         self.backoff_until = 0.0
         self.failures = 0
         self.inflight = False
@@ -114,10 +104,9 @@ class ReferenceSender:
 
     # --- quiescence ------------------------------------------------------------------------------
     def pending(self) -> list:
-        """Dirty keys this sender still owes the destination (quarantined generations excluded)."""
-        _rev, items = cap.read_batch(self.conn, namespace=self.namespace,
-                                     enrollment_id=self.enrollment_id, limit=1_000_000)
-        return [i for i in items if self.quarantine.get((i.kind, i.key)) != i.generation]
+        """Dirty keys this sender still owes the destination."""
+        return cap.read_batch(self.conn, namespace=self.namespace, enrollment_id=self.enrollment_id,
+                              limit=1_000_000)[1]
 
     def quiescent(self) -> bool:
         return not self.inflight and not self.pending()
@@ -125,13 +114,13 @@ class ReferenceSender:
     # --- budget ----------------------------------------------------------------------------------
     def _window_count(self) -> int:
         now = self.clock()
-        return sum(1 for t in self.ledger.sends if now - t < 3600.0)
+        return sum(1 for t in self.sends if now - t < 3600.0)
 
     # --- transport -------------------------------------------------------------------------------
     def _post(self, path: str, body: bytes, revision: int) -> str:
         self.seq += 1
         request_id = f"r{self.instance}-{self.seq}"
-        self.ledger.sends.append(self.clock())
+        self.sends.append(self.clock())
         conn = http.client.HTTPConnection(self.host, self.port, timeout=60)
         self._http = conn
         self.inflight = True
@@ -164,19 +153,10 @@ class ReferenceSender:
             wait = min(BACKOFF_MAX_S, BACKOFF_FIRST_S * (2 ** (self.failures - 1)))
         self.backoff_until = self.clock() + wait
 
-    def _ack(self, entries: list, request_id: str) -> None:
-        """Generation-CAS ack of ``[(triple, carriers)]``; the ledger records the keys it cleared."""
-        def held(t: tuple) -> bool:
-            return self.conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = ? AND key = ? "
-                                     "AND generation = ?", t).fetchone() is not None
-
-        if not entries:
-            return
-        before = [held(t) for t, _c in entries]
-        cap.ack(self.conn, [t for t, _c in entries], namespace=self.namespace, enrollment_id=self.enrollment_id)
-        cleared = [(t, c) for (t, c), was in zip(entries, before) if was and not held(t)]
-        if cleared:
-            self.ledger.forwarded.append((request_id, cleared))
+    def _ack(self, triples: list) -> None:
+        """Generation-CAS ack of ``[(kind, key, generation)]``."""
+        if triples:
+            cap.ack(self.conn, triples, namespace=self.namespace, enrollment_id=self.enrollment_id)
 
     # --- one pass --------------------------------------------------------------------------------
     def _closure(self, ids: list[str]) -> list[str]:
@@ -201,11 +181,8 @@ class ReferenceSender:
             return DrainReport("deferred_budget")
         revision, items = cap.read_batch(self.conn, namespace=self.namespace,
                                          enrollment_id=self.enrollment_id, limit=BATCH_LIMIT)
-        items = [i for i in items if self.quarantine.get((i.kind, i.key)) != i.generation]
         if not items:
             return DrainReport("idle")
-        for it in items:
-            self.ledger.committed.setdefault((it.kind, it.key), set()).add(it.generation)
 
         owner: dict[tuple, str] = {}    # key -> live card whose graph carries it
         tomb: dict[tuple, str] = {}     # key -> gone card whose tombstone carries it
@@ -235,7 +212,7 @@ class ReferenceSender:
             live += sorted(board - set(live))
 
         refused: set[str] = set()
-        delivered: set[str] = set()
+        sent: set[str] = set()
         ids = self._closure(live)[: eg.MAX_CARDS]
         while ids:
             request, outcome = eg.prepare(self.conn, self.board, ids, designated_destination=self.destination)
@@ -246,17 +223,13 @@ class ReferenceSender:
                     return DrainReport("refused", outcome.code)
                 bad = ids[int(m.group(1))]
                 refused.add(bad)
-                for t, card in owner.items():
-                    if card == bad:
-                        self.quarantine[(t[0], t[1])] = t[2]
                 ids = [i for i in ids if i != bad]
                 continue
-            sent_id: list[str] = []
             failure: list[BaseException] = []
 
             def sink(wire: bytes) -> None:
                 try:
-                    sent_id.append(self._post("/v1/graph", wire, revision))
+                    self._post("/v1/graph", wire, revision)
                 except BaseException as exc:
                     failure.append(exc)
                     raise
@@ -265,34 +238,33 @@ class ReferenceSender:
             if not outcome.ok:
                 self._failed(failure[0] if failure else RuntimeError(outcome.code))
                 return DrainReport("failed", outcome.code)
-            delivered = set(ids)
-            acks = [(t, [card]) for t, card in owner.items() if card in delivered
-                    and self.quarantine.get((t[0], t[1])) != t[2]]
+            sent = set(ids)
+            acks = [t for t, card in owner.items() if card in sent]
             # a gone comment no card can be named for: carried only once every card was re-sent
-            if resync and not refused and board <= delivered:
-                acks += [(t, sorted(board)) for t in resync]
-            self._ack(acks, sent_id[0])
+            if resync and not refused and board <= sent:
+                acks += resync
+            self._ack(acks)
             break
-        # ... and when a card is refused, it may still hold the comment at the destination: the
-        # refused cards are tombstoned, and that request carries the comment
-        held = refused if resync and refused and board <= delivered | refused else set()
 
-        # tombstones: ids only; a key whose card is gone rides on its card's tombstone
-        if (tomb or held) and self._window_count() >= self.budget_per_hour:
+        # tombstones: ids only; a key whose card is gone rides on its card's tombstone, and a card the
+        # boundary refused is tombstoned too (it may hold an older copy, or a gone comment, there)
+        if (tomb or refused) and self._window_count() >= self.budget_per_hour:
             return DrainReport("deferred_budget")  # the graph took the last slot: the tombstone waits
-        if tomb or held:
+        if tomb or refused:
             enrollment, outcome = eg.enrollment_gate(self.board, designated_destination=self.destination)
             if enrollment is None:
                 return DrainReport("refused", outcome.code)
             body = json.dumps({"schema": TOMBSTONE_SCHEMA, "namespace": self.namespace,
-                               "ids": sorted(set(tomb.values()) | held)}, sort_keys=True,
+                               "ids": sorted(set(tomb.values()) | refused)}, sort_keys=True,
                               separators=(",", ":")).encode("ascii")
             try:
-                request_id = self._post("/v1/tombstone", body, revision)
+                self._post("/v1/tombstone", body, revision)
             except BaseException as exc:
                 self._failed(exc)
                 return DrainReport("failed", "tombstone")
-            self._ack([(t, [card]) for t, card in tomb.items()] + [(t, sorted(held)) for t in resync if held],
-                      request_id)
+            acks = list(tomb) + [t for t, card in owner.items() if card in refused]
+            if resync and refused and board <= sent | refused:
+                acks += resync
+            self._ack(acks)
         self.failures = 0
         return DrainReport("sent")
