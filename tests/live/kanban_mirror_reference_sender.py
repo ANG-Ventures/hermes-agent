@@ -15,13 +15,14 @@ One :meth:`ReferenceSender.drain_once` pass:
    card a comment belongs to, the child of a link), or a gone card's tombstone (the card, a link
    whose child is gone, a comment whose orphan row names a card deleted in this batch). A gone
    comment whose card cannot be named is carried by re-sending every card on the board: the
-   destination replaces each card's comments whole, so that removes it wherever it was;
+   destination replaces each card's comments whole, so that removes it wherever it was (a card the
+   boundary refuses is tombstoned instead, and that request carries the comment);
 4. builds the graph request through the egress boundary (``kanban_mirror_egress.prepare``); a card
    the boundary refuses at a ``cards[i]`` path is quarantined at its current generation and the
    request is rebuilt without it; the bytes go to the endpoint through
    ``kanban_mirror_egress.deliver`` with the envelope headers (namespace, board revision of the
    batch, request id);
-5. sends card deletes as a separate tombstone request (ids only);
+5. sends card deletes as a separate tombstone request (ids only), if the budget still has a slot;
 6. acknowledges to the capture (``kanban_db_capture.ack``, generation CAS) ONLY keys whose carrying
    request the destination acknowledged with a 2xx, and records each cleared key with that request
    id and its carrier cards in ``ledger.forwarded``. Every generation it read is in
@@ -234,6 +235,7 @@ class ReferenceSender:
             live += sorted(board - set(live))
 
         refused: set[str] = set()
+        delivered: set[str] = set()
         ids = self._closure(live)[: eg.MAX_CARDS]
         while ids:
             request, outcome = eg.prepare(self.conn, self.board, ids, designated_destination=self.destination)
@@ -267,24 +269,30 @@ class ReferenceSender:
             acks = [(t, [card]) for t, card in owner.items() if card in delivered
                     and self.quarantine.get((t[0], t[1])) != t[2]]
             # a gone comment no card can be named for: carried only once every card was re-sent
-            if resync and board <= delivered | refused:
-                acks += [(t, sorted(board - refused)) for t in resync]
+            if resync and not refused and board <= delivered:
+                acks += [(t, sorted(board)) for t in resync]
             self._ack(acks, sent_id[0])
             break
+        # ... and when a card is refused, it may still hold the comment at the destination: the
+        # refused cards are tombstoned, and that request carries the comment
+        held = refused if resync and refused and board <= delivered | refused else set()
 
         # tombstones: ids only; a key whose card is gone rides on its card's tombstone
-        if tomb:
+        if (tomb or held) and self._window_count() >= self.budget_per_hour:
+            return DrainReport("deferred_budget")  # the graph took the last slot: the tombstone waits
+        if tomb or held:
             enrollment, outcome = eg.enrollment_gate(self.board, designated_destination=self.destination)
             if enrollment is None:
                 return DrainReport("refused", outcome.code)
             body = json.dumps({"schema": TOMBSTONE_SCHEMA, "namespace": self.namespace,
-                               "ids": sorted(set(tomb.values()))}, sort_keys=True,
+                               "ids": sorted(set(tomb.values()) | held)}, sort_keys=True,
                               separators=(",", ":")).encode("ascii")
             try:
                 request_id = self._post("/v1/tombstone", body, revision)
             except BaseException as exc:
                 self._failed(exc)
                 return DrainReport("failed", "tombstone")
-            self._ack([(t, [card]) for t, card in tomb.items()], request_id)
+            self._ack([(t, [card]) for t, card in tomb.items()] + [(t, sorted(held)) for t in resync if held],
+                      request_id)
         self.failures = 0
         return DrainReport("sent")

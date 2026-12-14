@@ -72,7 +72,7 @@ MUTANTS = {
     # not carry its deletion (no card is re-sent, no card id names it)
     "comment_deletion_acked_unsent": (*_SENDER, [
         ("                    resync.append(t)\n", "                    tomb[t] = None\n"),
-        ('"ids": sorted(set(tomb.values()))}', '"ids": sorted({c for c in tomb.values() if c})}'),
+        ('"ids": sorted(set(tomb.values()) | held)}', '"ids": sorted({c for c in tomb.values() if c} | held)}'),
     ], "ledger.ack_carried"),
 }
 

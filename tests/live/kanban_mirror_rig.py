@@ -128,35 +128,39 @@ class FakeProvider:
                 return 400, {"error": "bad request"}
             if doc.get("namespace") != NAMESPACE or headers.get("X-Mirror-Namespace") != NAMESPACE:
                 return 403, {"error": "namespace"}
-            self.requests.append({"t": self.clock(), "path": path, "rev": rev, "rid": rid,
-                                  "body": body, "headers": headers,
-                                  "cards": [c["id"] for c in doc.get("cards", [])] or doc.get("ids", [])})
-            if rid in self.seen:
-                self.duplicates += 1
-                return 200, {"duplicate": True}
-            self.seen.add(rid)
-            applied = 0
-            if path == "/v1/graph":
-                for card in doc["cards"]:
-                    if self.rev.get(card["id"], -1) > rev:
-                        continue  # an older state arriving late: never roll back
-                    self.rev[card["id"]] = rev
-                    self.cards[card["id"]] = {
-                        "title": card["title"], "body": card["body"], "status": card["status"],
-                        "comments": [c["body"] for c in card["comments"]],
-                        "links": sorted([link["kind"], link["parent"]] for link in card["links"]),
-                    }
-                    applied += 1
-            elif path == "/v1/tombstone":
-                for cid in doc["ids"]:
-                    if self.rev.get(cid, -1) > rev:
-                        continue
-                    self.rev[cid] = rev
-                    self.cards.pop(cid, None)
-                    applied += 1
-            else:
-                return 404, {"error": "path"}
-            return 200, {"applied": applied}
+            entry = {"t": self.clock(), "path": path, "rev": rev, "rid": rid, "body": body, "headers": headers,
+                     "cards": [c["id"] for c in doc.get("cards", [])] or doc.get("ids", [])}
+            self.requests.append(entry)
+            entry["status"], out = self._apply(path, rev, rid, doc)
+            return entry["status"], out
+
+    def _apply(self, path: str, rev: int, rid: str, doc: dict) -> tuple[int, dict]:
+        if rid in self.seen:
+            self.duplicates += 1
+            return 200, {"duplicate": True}
+        self.seen.add(rid)
+        applied = 0
+        if path == "/v1/graph":
+            for card in doc["cards"]:
+                if self.rev.get(card["id"], -1) > rev:
+                    continue  # an older state arriving late: never roll back
+                self.rev[card["id"]] = rev
+                self.cards[card["id"]] = {
+                    "title": card["title"], "body": card["body"], "status": card["status"],
+                    "comments": [c["body"] for c in card["comments"]],
+                    "links": sorted([link["kind"], link["parent"]] for link in card["links"]),
+                }
+                applied += 1
+        elif path == "/v1/tombstone":
+            for cid in doc["ids"]:
+                if self.rev.get(cid, -1) > rev:
+                    continue
+                self.rev[cid] = rev
+                self.cards.pop(cid, None)
+                applied += 1
+        else:
+            return 404, {"error": "path"}
+        return 200, {"applied": applied}
 
     def snapshot(self) -> dict[str, dict]:
         with self.lock:
@@ -393,15 +397,33 @@ def _load_factory(ref: str) -> Callable[..., Any]:
     return getattr(importlib.import_module(module), attr)
 
 
+def _scratch_home_error() -> Optional[str]:
+    """Why ``HERMES_HOME`` is not a disposable home the rig may write into, or None."""
+    from tests.hermes_cli.kanban_public_oracle import KANBAN_PATH_PINS
+
+    raw = os.environ.get("HERMES_HOME")
+    if not raw or not Path(raw).is_dir() or any(Path(raw).iterdir()):
+        return f"HERMES_HOME must be an existing EMPTY scratch directory: {raw}"
+    pinned = [k for k in KANBAN_PATH_PINS if k in os.environ]
+    if pinned:
+        return f"refusing to run with kanban path pins in the environment: {', '.join(pinned)}"
+    return None
+
+
 class Rig:
-    def __init__(self, home: Path, *, budget_per_hour: int = DEFAULT_BUDGET_PER_HOUR,
-                 peak_scale: float = 1.0, sender_factory: Optional[Callable[..., Any]] = None) -> None:
+    """Every file the rig writes is under ``HERMES_HOME``, which must be empty when it starts."""
+
+    def __init__(self, *, budget_per_hour: int = DEFAULT_BUDGET_PER_HOUR, peak_scale: float = 1.0,
+                 sender_factory: Optional[Callable[..., Any]] = None) -> None:
+        error = _scratch_home_error()
+        if error:
+            raise RigSetupError(error)
         if sender_factory is None:
             from tests.live.kanban_mirror_reference_sender import ReferenceSender as sender_factory
         self.factory = sender_factory
         self.ledgers: list = []  # every in-process sender's ledger, retired ones included
-        self.home = home
         self.root = Path(os.environ["HERMES_HOME"])
+        self.home = self.root / "rig"  # the lane, its release files, the control arms' homes
         self.budget = budget_per_hour
         self.peak_scale = peak_scale
         self.clock = Clock()
@@ -445,6 +467,7 @@ class Rig:
             conn.close()
         profile = self.root / "profiles" / WORKER
         profile.mkdir(parents=True)
+        self.home.mkdir()
         lane = self.home / "lane.py"
         lane.write_text(LANE, encoding="utf-8")
         import yaml
@@ -990,10 +1013,11 @@ class Rig:
 
     def ledger_check(self, scenario: str) -> None:
         """Committed against forwarded, at the end of every scenario, over every in-process sender:
-        each key a sender cleared was carried by the request it names (that request's cards hold
-        every carrier), each cleared generation was cleared exactly once, and every generation a
+        each key a sender cleared was carried by the 2xx request it names (that request's cards hold
+        every carrier, and its revision is not older than the cleared generation), each cleared generation was cleared exactly once, and every generation a
         sender read is cleared, superseded by a newer one, or quarantined at that generation."""
-        carried = {r["rid"]: set(r["cards"]) for r in self.provider.requests}
+        carried = {r["rid"]: set(r["cards"]) for r in self.provider.requests if 200 <= r["status"] < 300}
+        revision = {r["rid"]: r["rev"] for r in self.provider.requests if 200 <= r["status"] < 300}
         cleared: dict[tuple, int] = {}
         for led in self.ledgers:
             for rid, entries in led.forwarded:
@@ -1003,6 +1027,8 @@ class Rig:
                         check(carriers and set(carriers) <= carried[rid], "ledger.ack_carried",
                               f"{scenario}: {triple} cleared by {rid}, carriers {carriers} not all in "
                               f"{sorted(carried[rid])}")
+                        check(triple[2] <= revision[rid], "ledger.ack_carried",
+                              f"{scenario}: {triple} cleared by {rid}, which carries revision {revision[rid]}")
         twice = sorted(t for t, n in cleared.items() if n > 1)
         check(not twice, "ledger.committed_accounted", f"{scenario}: cleared more than once {twice[:5]}")
         _rev, dirty = self.capture_state()
@@ -1026,7 +1052,7 @@ class Rig:
         quarantined = getattr(self.sender, "quarantine", {})
         owed = [k for k, g in dirty.items() if quarantined.get(k) != g]
         check(not owed, "ledger.forwarded_covers_committed", f"{len(owed)} committed keys never forwarded: {owed[:5]}")
-        applied = {r["rid"] for r in self.provider.requests}
+        applied = {r["rid"] for r in self.provider.requests if 200 <= r["status"] < 300}
         unbacked = [rid for led in self.ledgers for rid, _e in led.forwarded if rid not in applied]
         check(not unbacked, "ledger.forwarded_covers_committed", f"acks without a destination ACK: {unbacked[:5]}")
         self.passed_check("ledger.forwarded_covers_committed")
@@ -1205,15 +1231,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--control-arm", choices=("off", "mirror"))
     ap.add_argument("--drain-child")
     a = ap.parse_args(argv)
-    from tests.hermes_cli.kanban_public_oracle import KANBAN_PATH_PINS, _apply_module_overrides
+    from tests.hermes_cli.kanban_public_oracle import _apply_module_overrides
 
-    home = Path(os.environ["HERMES_HOME"])
-    if a.drain_child is None:
-        if not home.is_dir() or any(home.iterdir()):
-            ap.error(f"HERMES_HOME must be an existing EMPTY scratch directory: {home}")
-        pinned = [k for k in KANBAN_PATH_PINS if k in os.environ]
-        if pinned:
-            ap.error(f"refusing to run with kanban path pins in the environment: {', '.join(pinned)}")
+    if a.drain_child is None and _scratch_home_error():
+        ap.error(_scratch_home_error())
     _apply_module_overrides()
     if a.drain_child is not None:
         return _drain_child(json.loads(a.drain_child))
@@ -1221,7 +1242,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.error("--out is required")
     if a.control_arm:
         return _control_arm(a.control_arm, Path(a.out))
-    report = Rig(home.parent, budget_per_hour=a.budget, peak_scale=a.peak_scale).run(a.only)
+    report = Rig(budget_per_hour=a.budget, peak_scale=a.peak_scale).run(a.only)
     Path(a.out).write_text(json.dumps(report, sort_keys=True, default=str, indent=1), encoding="utf-8")
     return 0 if report["ok"] else 1
 
