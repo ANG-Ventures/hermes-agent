@@ -458,16 +458,20 @@ class SessionTranscriptMixin:
             self._dirty_transcripts.pop(session_id, None)
             self._transcript_append_failures.pop(session_id, None)
 
-    def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
+    def has_platform_message_id(self, session_id: str, platform_message_id: str,
+                                unless_flag: Optional[str] = None) -> bool:
         """Whether a message with this platform_message_id is persisted (False without a DB).
 
         Thin wrapper over SessionDB.has_platform_message_id(). Returns False when no DB is available
         (in-memory sessions). Used by the gateway's transient-failure dedupe guard (#47237).
+        ``unless_flag``: rows whose ``display_metadata`` sets that flag do not count.
         """
         db = self._db_for_session_id(session_id)
         if not db:
             return False
         try:
+            if unless_flag:
+                return db.has_platform_message_id(session_id, platform_message_id, unless_flag=unless_flag)
             return db.has_platform_message_id(session_id, platform_message_id)
         except Exception:
             logger.debug("has_platform_message_id lookup failed", exc_info=True)

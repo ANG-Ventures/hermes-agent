@@ -2176,7 +2176,11 @@ class GatewayTurnMixin:
                 # Transient failure / hidden-reasoning incomplete: persist the user message without
                 # the provider error text (a gateway hint, not model output). Dedupe on platform
                 # message_id (Telegram retries after transient failures).
-                if event.message_id and await store.has_platform_message_id(sid, str(event.message_id)):
+                # An unanswered voice-note row (a drain cut its turn mid-STT) is not this message's
+                # turn: the replay that fails here still writes its own row, so it is not replayed again.
+                from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
+                if event.message_id and await store.has_platform_message_id(
+                        sid, str(event.message_id), unless_flag=UNANSWERED_VOICE_NOTE_KEY):
                     logger.info(
                         "Skipping duplicate user turn (message_id=%s) in session %s",
                         event.message_id, sid,
