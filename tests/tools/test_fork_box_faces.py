@@ -140,3 +140,50 @@ def test_alx_off_both_the_relay_and_its_apx_origin_is_same_lane(monkeypatch):
     assert rh.fork_seat_lane("claude-alx-26") == ""
     assert fork.fork_eligible(a, _rt("claude-alx-26", _URLS["claude-alx-26"], "anthropic_messages"), {}, now=_NOW) \
         == (False, "same_lane")
+
+
+# ── send-back round 1 (Prism dff031a68aa8, 2a1a3ff4a2ff, d8b3462dfb7d) ──────────────────────
+
+@pytest.mark.parametrize("provider,seat", [("claude-btpx-26", "sub-vps-26"), ("claude-apx-26", "sub-vps-26")])
+def test_box_lane_served_with_no_headers_records_its_seat_and_forks(provider, seat):
+    """The non-streaming path hands a plain response (headers None): a box lane's seat is its NAME."""
+    a = _alx(provider, _URLS[provider])
+    rh.note_main_turn_served_by(a, provider, None)
+    assert a.last_served_by == seat and isinstance(a.last_served_at, float)
+    mode = "chat_completions" if "btpx" in provider else "anthropic_messages"
+    assert fork.fork_eligible(a, _rt(provider, _URLS[provider], mode), {}, now=a.last_served_at + 60)[1] != "seat_known"
+
+
+def test_pooled_lane_with_no_headers_still_records_nothing():
+    a = _alx("claude-alx-5", _URLS["claude-alx-5"])
+    rh.note_main_turn_served_by(a, "claude-alx-5", None)
+    assert a.last_served_by is None
+
+
+@pytest.mark.parametrize("provider,api_mode,usage", [
+    ("openai-elr", "codex_responses",
+     {"input_tokens": 1000, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 990}}),
+    ("cpa", "chat_completions",
+     {"prompt_tokens": 1000, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 990}}),
+    ("claude-alr", "anthropic_messages",
+     {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 990, "cache_creation_input_tokens": 0}),
+])
+def test_first_fork_response_logs_the_real_read_share_on_every_usage_shape(caplog, provider, api_mode, usage):
+    from types import SimpleNamespace
+    a = SimpleNamespace(provider=provider, api_mode=api_mode, session_id="c", _boomerang_fork_log_pending=True)
+    with caplog.at_level("INFO", logger="tools.delegate_tool"):
+        rh.note_fork_first_response(a, None, usage)
+    assert "read_share=0.9900 prefix_tokens=1000" in caplog.text
+
+
+def test_blackbox_warm_bound_is_the_enforced_bound_per_provider():
+    from types import SimpleNamespace
+    from plugins.blackbox import fork_floor as ff
+    for provider in ("openai-elr", "cpa", "claude-alr"):
+        bound = fork.fork_warm_bound_for(provider)
+        p = SimpleNamespace(provider=provider, _blackbox_last_call={"ts": 0.0, "provider": provider})
+        assert ff.parent_facts(p, cut=False, now=10.0)["warm_bound_s"] == bound
+        assert ff.cold_cause({"ts": 0.0, "provider": provider}, bound + 1.0, None, None) == "cold_parent_expected"
+        assert ff.cold_cause({"ts": 0.0, "provider": provider}, bound - 1.0, None, None) == "unexplained"
+    assert fork.fork_warm_bound_for("openai-elr") == fork.OPENAI_ELR_WARM_BOUND_S == 20 * 60
+    assert fork.fork_warm_bound_for("cpa") == fork.fork_warm_bound_s() == 55 * 60

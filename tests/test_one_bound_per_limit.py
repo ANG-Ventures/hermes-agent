@@ -211,10 +211,10 @@ def test_fork_warm_bound_has_one_source(monkeypatch):
     from tools import delegate_tool_fork as dtf
     assert dtf.fork_warm_bound_s() == 55 * 60  # unchanged value on the real path
     assert not hasattr(ff, "COLD_PARENT_S")
-    monkeypatch.setattr(ff, "fork_warm_bound_s", lambda: 100)
+    monkeypatch.setattr(ff, "fork_warm_bound_for", lambda provider=None: 100)
     assert ff.cold_cause({"ts": 0.0}, 101.0, None, None) == "cold_parent_expected"
     assert ff.cold_cause({"ts": 0.0}, 100.0, None, None) == "unexplained"
     assert ff.parent_facts(types.SimpleNamespace(), cut=False, now=0.0)["warm_bound_s"] == 100
     body = list(ast.walk(ast.parse(inspect.getsource(dtf.fork_eligible))))
-    assert any(_is_call_to(n, "fork_warm_bound_s") for n in body)
+    assert any(_is_call_to(n, "fork_warm_bound_for") for n in body)
     assert not any(isinstance(n, ast.Name) and n.id == "_WARM_MARGIN_S" for n in body)

@@ -693,7 +693,7 @@ POOL_PIN_SUB_HEADER = "x-hermes-pin-sub"
 # accounts by the session id (X-Session-ID), and the cache bucket is prompt_cache_key; openai-codex is
 # one account. A fork child sends the PARENT's id and cache scope, so it lands on the parent's account
 # and reads its cache (probe t_80b9ebeb). 1h = cliproxyapi routing.session-affinity-ttl.
-OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex", "openai-elr"})   # elr: credit relay, 1 h binding (t_5dc686ba)
+OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex", "openai-elr"})   # elr: credit relay; bound 20 min (t_5dc686ba)
 OPENAI_SEAT_AFFINITY_TTL_S = 3600
 
 
@@ -733,16 +733,16 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
         # last_served_on only: a Claude lane's fork_eligible reads last_served_at, which this serve must not touch
         agent.last_served_on = (provider, time.time())   # warm = served on THIS provider (F91)
         return
-    if not isinstance(headers, dict):
-        return
     lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
-    if (not lane and provider not in _POOL_AFFINITY_PROVIDERS   # t_39f96e9c: lane relays (dlr, bpr tui) too
+    if lane in ("apx", "btpx"):   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N),
+        n = str(provider).strip().lower().rsplit("-", 1)[1]   # from the NAME: recorded with no headers too (t_5dc686ba)
+        served_by = "local" if n == "0" else f"sub-vps-{n}"
+    elif not isinstance(headers, dict) or (
+            not lane and provider not in _POOL_AFFINITY_PROVIDERS   # t_39f96e9c: lane relays (dlr, bpr tui) too
             and not (provider == _provider_of(agent) and (_on_affinity_relay(agent) or _on_lane_relay(agent)))):
         return
-    served_by = headers.get(_POOL_SERVED_BY_HEADER)
-    if lane in ("apx", "btpx"):   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N)
-        n = str(provider).strip().lower().rsplit("-", 1)[1]
-        served_by = "local" if n == "0" else f"sub-vps-{n}"
+    else:
+        served_by = headers.get(_POOL_SERVED_BY_HEADER)
     if not fork_lane_seat_ok(provider, served_by):
         return
     import time
@@ -769,14 +769,6 @@ def note_main_turn_cache_split(agent, usage) -> None:
         agent._last_cache_creation_split = {"1h": one_h, "5m": five_m}
 
 
-def _usage_int(usage, *names) -> int:
-    for name in names:
-        v = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
-        if isinstance(v, int):
-            return v
-    return 0
-
-
 def note_fork_first_response(agent, headers, usage) -> None:
     """Log ``boomerang.fork served_by=<seat> read_share=<r>`` once, on a fork child's FIRST
     successful response (the observable docs/boomerang-v2/README.md §5 and smoke step 3 read).
@@ -786,9 +778,10 @@ def note_fork_first_response(agent, headers, usage) -> None:
         return
     agent._boomerang_fork_log_pending = False
     seat = (headers or {}).get(_POOL_SERVED_BY_HEADER) if isinstance(headers, dict) else None
-    read = _usage_int(usage, "cache_read_input_tokens")
-    write = _usage_int(usage, "cache_creation_input_tokens")
-    fresh = _usage_int(usage, "input_tokens")
+    from agent.usage_pricing import CanonicalUsage, normalize_usage   # t_5dc686ba: Responses/Chat usage too
+    if not isinstance(usage, CanonicalUsage):
+        usage = normalize_usage(usage, provider=getattr(agent, "provider", None), api_mode=getattr(agent, "api_mode", None))
+    read, write, fresh = usage.cache_read_tokens, usage.cache_write_tokens, usage.input_tokens
     total = read + write + fresh
     share = f"{read / total:.4f}" if total else "n/a"
     import logging
