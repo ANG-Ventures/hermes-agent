@@ -125,8 +125,9 @@ class FakeHomeserver:
         hi, lo, limit = int(query["from"][1:]), int(query["to"][1:]), int(query["limit"])
         items = sorted(((p, ev) for p, r, ev in self.events if r == room_id and lo < p <= hi), reverse=True)
         chunk = items[:limit]
-        end = f"s{chunk[-1][0] - 1}" if chunk else query["from"]
-        return {"start": query["from"], "end": end, "chunk": [ev for _, ev in chunk]}
+        if not chunk:  # spec: no ``end`` when there are no more events in this direction
+            return {"start": query["from"], "chunk": []}
+        return {"start": query["from"], "end": f"s{chunk[-1][0] - 1}", "chunk": [ev for _, ev in chunk]}
 
 
 class FakeAPI:
@@ -728,7 +729,8 @@ async def test_offline_unlisted_sender_keeps_its_identity_for_gateway_auth(serve
     server.text(GROUP, "from-mallory", sender=MALLORY, age_seconds=60)
     server.text(GROUP, "from-alice", age_seconds=50)
     b = await _run(fake_mods, allowed_users=ALICE)
-    assert [(e.text, e.source.user_id) for e in b.captured] == [("from-mallory", MALLORY), ("from-alice", ALICE)]
+    # Handlers run as concurrent tasks, so the two may finish in either order.
+    assert sorted((e.text, e.source.user_id) for e in b.captured) == [("from-alice", ALICE), ("from-mallory", MALLORY)]
     await b.disconnect()
 
 
@@ -829,3 +831,161 @@ async def test_room_left_while_down_leaves_checkpoint_and_rejoin_skips_history(s
     assert _texts(c) == ["after the rejoin"]
     assert _cursor_rooms(c) == sorted([DM, GROUP])
     await c.disconnect()
+
+
+def _empty_pages_first(server, n):
+    """The first *n* /messages pages come back empty with an end token that still moves (the
+    homeserver filtered every event in that range). ``s0<pos>`` names the same stream position."""
+    real, calls = server.messages, {"n": 0}
+
+    def messages(room_id, query):
+        calls["n"] += 1
+        if calls["n"] <= n:
+            server.messages_calls.append((room_id, dict(query)))
+            return {"start": query["from"], "end": "s0" + query["from"][1:], "chunk": []}
+        return real(room_id, query)
+
+    server.messages = messages
+
+
+@pytest.mark.asyncio
+async def test_backfill_continues_past_empty_page_with_advancing_end(server, fake_mods):
+    a = await _run(fake_mods)
+    await _go_down(a, downtime=600)
+    server.window = 10
+    for i in range(25):
+        server.text(DM, f"off{i}", age_seconds=500 - i)
+    _empty_pages_first(server, 1)
+    b = await _run(fake_mods)
+    assert _texts(b) == [f"off{i}" for i in range(25)]
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_backfill_of_only_empty_pages_is_bounded_and_logged_as_gap(server, fake_mods, caplog):
+    import plugins.platforms.matrix.adapter as matrix_mod
+    a = await _run(fake_mods)
+    await _go_down(a, downtime=600)
+    server.window = 10
+    for i in range(25):
+        server.text(DM, f"off{i}", age_seconds=500 - i)
+    _empty_pages_first(server, 10 ** 6)
+    with caplog.at_level("WARNING", logger="plugins.platforms.matrix.adapter"):
+        b = await _run(fake_mods)
+    assert len(server.messages_calls) == matrix_mod._BACKFILL_PAGES
+    assert _texts(b) == [f"off{i}" for i in range(15, 25)]
+    assert any("message gap in " + DM in r.getMessage() for r in caplog.records)
+    await b.disconnect()
+
+
+def _fail_handoff_once(adapter, body, exc):
+    """The agent hand-off raises (or is cancelled) the first time it sees *body*."""
+    real, seen = adapter.handle_message, set()
+
+    async def handle(event):
+        if event.text == body and body not in seen:
+            seen.add(body)
+            raise exc
+        await real(event)
+
+    adapter.handle_message = handle
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", [RuntimeError("agent hand-off failed"), asyncio.CancelledError()])
+async def test_failed_decrypted_handoff_keeps_checkpoint_for_fresh_process(server, fake_mods, monkeypatch, exc):
+    _encrypted_dispatch(monkeypatch)
+    a = await _run(fake_mods)
+    await _go_down(a)
+    saved = _cursor(a)
+    _post_encrypted(server, "encrypted-offline")
+    b = _make_adapter()
+    _fail_handoff_once(b, "encrypted-offline", exc)
+    await _run(fake_mods, b)
+    await asyncio.sleep(0.2)
+    assert b.captured == [] and _cursor(b) == saved  # the failed hand-off still holds the checkpoint
+    await _go_down(b)
+    c = await _run(fake_mods)
+    await asyncio.sleep(0.2)
+    assert _texts(c) == ["encrypted-offline"]
+    assert _cursor(c) == f"s{server.pos}"
+    await _go_down(c)
+    d = await _run(fake_mods)
+    await asyncio.sleep(0.2)
+    assert d.captured == []
+    await d.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_failed_plaintext_handoff_is_retried_once_and_successes_are_not(server, fake_mods):
+    a = _make_adapter(ignore_user_patterns="^@mallory:")
+    await _run(fake_mods, a)
+    saved = _cursor(a)
+    server.text(DM, "first")
+    server.text(GROUP, "ignored sender", sender=MALLORY)
+    server.text(DM, "second")
+    _fail_handoff_once(a, "second", RuntimeError("agent hand-off failed"))
+    assert await _sync_once(a) is None  # the batch is fetched again
+    assert _texts(a) == ["first"] and _cursor(a) == saved
+    await _sync_once(a)
+    assert _texts(a) == ["first", "second"]  # the success is not repeated, the drop stays dropped
+    assert _cursor(a) == f"s{server.pos}"
+    await a.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_failed_plaintext_handoff_then_crash_retries_in_fresh_process(server, fake_mods):
+    a = await _run(fake_mods)
+    server.text(DM, "first")
+    server.text(DM, "second")
+    _fail_handoff_once(a, "second", RuntimeError("agent hand-off failed"))
+    assert await _sync_once(a) is None
+    await _go_down(a, downtime=30)  # the process dies before the re-fetch
+    b = await _run(fake_mods)
+    assert _texts(b) == ["second"]
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_long_hold_behind_encrypted_event_does_not_redeliver_after_restart(server, fake_mods, monkeypatch):
+    """Over 256 events handed off while the checkpoint waits on one encrypted event: a restart
+    replays them all from the held cursor and delivers only the encrypted one."""
+    _encrypted_dispatch(monkeypatch, decrypt=False)
+    a = await _run(fake_mods)
+    held = _cursor(a)
+    _post_encrypted(server, "encrypted-late", age_seconds=0)
+    await _sync_once(a)
+    for batch in range(3):
+        for i in range(100):
+            server.text(DM, f"live-{batch}-{i}")
+        await _sync_once(a)
+    assert len(a.captured) == 300 and _cursor(a) == held
+    await _go_down(a, downtime=30)
+    _encrypted_dispatch(monkeypatch)
+    b = await _run(fake_mods)
+    await asyncio.sleep(0.2)
+    assert _texts(b) == ["encrypted-late"]
+    assert _cursor(b) == f"s{server.pos}"
+    assert len(json.loads(b._sync_cursor_path().read_text(encoding="utf-8-sig"))["delivered"]) <= 1
+    await b.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_cursor_without_room_list_never_delivers_pre_join_history(server, fake_mods):
+    """A cursor with no ``rooms`` (written only by an unmerged head of this change; main never
+    persisted a cursor) treats every room as joined meanwhile: nothing from before our join."""
+    a = await _run(fake_mods)
+    await _go_down(a)
+    path = a._sync_cursor_path()
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    del data["rooms"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    server.text(GROUP, "older room history", age_seconds=200)
+    server.text(NEW_DM, "history from before our join", age_seconds=86400)
+    server.add_room(NEW_DM, [BOT, ALICE])
+    server.post(NEW_DM, BOT, {"membership": "join"}, age_seconds=40)
+    server.events[-1][2].update(type="m.room.member", state_key=BOT)
+    server.text(NEW_DM, "after our join", age_seconds=30)
+    b = await _run(fake_mods)
+    assert _texts(b) == ["after our join"]
+    await b.disconnect()

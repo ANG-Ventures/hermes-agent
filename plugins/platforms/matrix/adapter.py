@@ -413,7 +413,6 @@ _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds befor
 # MATRIX_OFFLINE_CATCHUP_SECONDS (default 24h; 0 disables persistence) is not used.
 _SYNC_CURSOR_FILE = "sync_cursor.json"
 _DEFAULT_OFFLINE_CATCHUP_SECONDS = 86400
-_CURSOR_DELIVERED_KEEP = 256  # ids handed to the agent, persisted so a crash replay repeats nothing
 _ENCRYPTED_HANDOFF_TIMEOUT = 120.0  # an m.room.encrypted event not decrypted by then stops holding the checkpoint
 _DISPATCH_RETRIES = 2  # a batch whose dispatch raised is re-fetched this often before the checkpoint passes it
 _RESUME_SYNC_ATTEMPTS = 3  # /sync from the saved cursor at startup, transient/throttled failures only
@@ -911,7 +910,10 @@ class MatrixAdapter(BasePlatformAdapter):
         self._committed_cursor: Optional[str] = None  # newest next_batch whose events were all handed off
         self._cursor_saved_at: float = 0.0
         self._cursor_rooms: list = []
-        self._cursor_queue: list = []  # [(next_batch, m.room.encrypted ids)] not yet committed
+        self._cursor_queue: list = []  # [(next_batch, m.room.encrypted ids, batch seq)] not yet committed
+        self._batch_seq = 0  # sync batches dispatched by this process
+        self._committed_seq = 0  # seq of the batch the restart checkpoint was last moved past
+        self._failed_handoffs: Set[str] = set()  # plaintext events whose handler raised this batch
         self._pending_encrypted: Dict[str, float] = {}  # encrypted event id -> monotonic time first seen
         self._handing_off: Set[str] = set()
         self._cursor_writer: Optional[CoalescingJsonWriter] = None  # off-loop, created in connect()
@@ -931,7 +933,9 @@ class MatrixAdapter(BasePlatformAdapter):
         from collections import deque
         self._processed_events: deque = deque(maxlen=1000)  # event dedup, newest kept
         self._processed_events_set: set = set()
-        self._delivered_ids: deque = deque(maxlen=_CURSOR_DELIVERED_KEEP)
+        # Event id -> batch seq when it was handed to the agent. Kept (and persisted) until the restart
+        # checkpoint moves past that batch, so a replay from the checkpoint repeats none of them.
+        self._delivered_ids: Dict[str, int] = {}
         self._threads = ThreadParticipationTracker("matrix")  # require_mention bypass
         self._parked_voices = ParkedVoices()  # unmentioned voice awaiting a bare @mention
         self._require_mention: bool = self._parse_require_mention(config)
@@ -986,7 +990,7 @@ class MatrixAdapter(BasePlatformAdapter):
         """Return True if this event was already processed. Tracks the ID otherwise."""
         if not event_id:
             return False
-        if event_id in self._processed_events_set:
+        if event_id in self._processed_events_set or event_id in getattr(self, "_delivered_ids", ()):
             return True
         if len(self._processed_events) == self._processed_events.maxlen:
             self._processed_events_set.discard(self._processed_events[0])
@@ -1393,9 +1397,8 @@ class MatrixAdapter(BasePlatformAdapter):
         data = self._read_cursor_file()
         delivered = data.get("delivered")
         for eid in delivered if isinstance(delivered, list) else []:
-            if isinstance(eid, str) and eid and eid not in self._delivered_ids:
-                self._delivered_ids.append(eid)
-                self._is_duplicate_event(eid)
+            if isinstance(eid, str) and eid:
+                self._delivered_ids.setdefault(eid, 0)  # replayed by the first batch after the cursor
         token, rooms = data.get("next_batch"), data.get("rooms")
         try:
             saved_at = float(data.get("saved_at") or 0)
@@ -1433,12 +1436,23 @@ class MatrixAdapter(BasePlatformAdapter):
             return
         self._committed_cursor, self._cursor_saved_at = token, self._last_sync_ts or time.time()
         self._cursor_rooms = sorted(self._joined_rooms)
+        # Ids handed off in batches the checkpoint has now passed can no longer be replayed.
+        self._delivered_ids = {k: g for k, g in self._delivered_ids.items() if g > self._committed_seq}
         self._write_cursor_file()
 
     def _record_delivered(self, event_id: str) -> None:
         if event_id and getattr(self, "_offline_catchup_seconds", 0) > 0:
-            self._delivered_ids.append(event_id)
+            self._delivered_ids[event_id] = self._batch_seq
             self._write_cursor_file()
+
+    def _forget_event(self, event_id: str) -> None:
+        """Undo the dedup mark of an event whose handler failed, so a re-fetch delivers it."""
+        if event_id in self._processed_events_set:
+            self._processed_events_set.discard(event_id)
+            try:
+                self._processed_events.remove(event_id)
+            except ValueError:
+                pass
 
     def _advance_cursor(self) -> None:
         """Commit the newest queued next_batch with no encrypted event still awaiting its decrypted
@@ -1451,7 +1465,8 @@ class MatrixAdapter(BasePlatformAdapter):
                                "checkpoint moves past it", eid, _ENCRYPTED_HANDOFF_TIMEOUT)
         token = None
         while self._cursor_queue and not (self._cursor_queue[0][1] & self._pending_encrypted.keys()):
-            token = self._cursor_queue.pop(0)[0]
+            token, _, seq = self._cursor_queue.pop(0)
+            self._committed_seq = seq
         self._save_sync_cursor(token)
 
     def _release_encrypted(self, event_id: str) -> None:
@@ -1489,12 +1504,13 @@ class MatrixAdapter(BasePlatformAdapter):
         for _ in range(_BACKFILL_PAGES):
             resp = await client.api.request(get, path, query_params={
                 "from": token, "to": since, "dir": "b", "limit": str(_BACKFILL_PAGE_SIZE)})
-            chunk = [ev for ev in (resp or {}).get("chunk") or [] if isinstance(ev, dict)]
-            chunks.extend(chunk)
+            chunks.extend(ev for ev in (resp or {}).get("chunk") or [] if isinstance(ev, dict))
             end = (resp or {}).get("end")
-            if not chunk or not end or end == token:
+            if not end:  # no end token: no more events in this direction
                 return chunks[::-1], True
-            token = end
+            if end == token:  # the token stopped moving: that proves nothing about the rest
+                return chunks[::-1], False
+            token = end  # an empty page with a new end token (filtered events) is not the end
         return chunks[::-1], False
 
     async def _backfill_limited_timelines(self, client: Any, rooms_join: Dict[str, Any], known: Set[str],
@@ -1596,6 +1612,7 @@ class MatrixAdapter(BasePlatformAdapter):
         self._reset_clock_skew_detector()  # a reconnect after an NTP fix starts clean
         self._closing = False
         self._cursor_queue, self._pending_encrypted, self._catchup_ids = [], {}, set()
+        self._failed_handoffs = set()
         self._dispatch_failures, self._needs_initial_sync = 0, False
         cursor, rooms = self._load_sync_cursor()
         self._catchup_rooms = rooms if cursor else None
@@ -2163,6 +2180,8 @@ class MatrixAdapter(BasePlatformAdapter):
         if initial:
             logger.info("Matrix: initial sync complete, joined %d rooms", len(self._joined_rooms))
             await self._refresh_dm_cache()
+        self._batch_seq += 1
+        seq = self._batch_seq
         try:
             await self._dispatch_sync(sync_data)
         except Exception as exc:
@@ -2177,7 +2196,7 @@ class MatrixAdapter(BasePlatformAdapter):
         self._dispatch_failures = 0
         if nb:
             await client.sync_store.put_next_batch(nb)
-            self._cursor_queue.append((nb, encrypted))
+            self._cursor_queue.append((nb, encrypted, seq))
         self._advance_cursor()
         self._schedule_pending_invite_joins(sync_data)
         return nb
@@ -2196,6 +2215,10 @@ class MatrixAdapter(BasePlatformAdapter):
             for result in results:
                 if isinstance(result, Exception):
                     logger.warning("Matrix: event handler failed during sync dispatch: %s", result)
+        # mautrix logs and swallows handler errors, so failures are tracked by _on_room_message.
+        failed, self._failed_handoffs = getattr(self, "_failed_handoffs", set()), set()
+        if failed:
+            raise RuntimeError(f"{len(failed)} message handler(s) failed before hand-off")
 
     def _is_self_sender(self, sender: str) -> bool:
         """True if *sender* is the bot itself (case-insensitive: homeservers vary localpart case). With
@@ -2270,17 +2293,26 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def _on_room_message(self, event: Any) -> None:
         """Handle one message; an event that got past the filters is recorded as handed off once the
-        handler returns, and a decrypted event releases the checkpoint it was holding."""
+        handler returns, and a decrypted event releases the checkpoint it was holding. A handler that
+        raises or is cancelled leaves the event undelivered: its dedup mark is undone, a decrypted
+        event keeps holding the checkpoint, and a plaintext one makes the sync batch be fetched again."""
         event_id = str(getattr(event, "event_id", "") or "")
         if not hasattr(self, "_handing_off"):  # adapters built with __new__ in tests skip __init__
             self._handing_off = set()
         try:
             await self._handle_room_message(event)
+        except BaseException:
+            if event_id in self._handing_off:
+                self._forget_event(event_id)
+            if event_id and event_id not in getattr(self, "_pending_encrypted", {}):
+                getattr(self, "_failed_handoffs", set()).add(event_id)
+            raise
+        else:
             if event_id in self._handing_off:
                 self._record_delivered(event_id)
+            self._release_encrypted(event_id)
         finally:
             self._handing_off.discard(event_id)
-            self._release_encrypted(event_id)
 
     async def _handle_room_message(self, event: Any) -> None:
         room_id = str(getattr(event, "room_id", ""))
