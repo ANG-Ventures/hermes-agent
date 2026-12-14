@@ -204,6 +204,15 @@ providers:
     session_affinity_header: x-litellm-session-id
 ```
 
+**`reasoning_efforts`** — the reasoning-effort levels the endpoint accepts, on the entry or on one model under `models`. Hermes otherwise sends the session's effort as-is, and an upstream with a closed set answers 400 for any other level. With a declared set the effort is clamped to the nearest weaker level it lists; a Kimi K3 model (`kimi-k3*`) uses Moonshot's mapping instead (`medium` sends `high`, `xhigh` sends `max`). `/reasoning` shows what the route sends, e.g. `xhigh (sends high on this route)`. If such an endpoint still rejects a level ("does not offer reasoning effort ..."), the turn retries on the same provider without the effort instead of falling back to another provider:
+
+```yaml
+providers:
+  refuseless:
+    api: https://api.refuseless.com/v1
+    reasoning_efforts: [low, high, max]
+```
+
 **`discover_models`** — set to `false` (default `true`) to skip querying the endpoint's `/models` listing and use only the `models` you configured on the entry. Handy for gateways whose model listing is slow, unreliable, or noisy:
 
 ```yaml

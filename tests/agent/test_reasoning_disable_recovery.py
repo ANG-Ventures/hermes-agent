@@ -161,3 +161,18 @@ def test_rejected_reasoning_level_retries_without_the_effort():
     _recover(agent, _REVERSED_400)
     assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "high"}
     assert any("rejects disabling reasoning" in n for n in agent.notices)
+
+
+# Refuseless Kimi K3.1 (t_58a4be06): "does not offer reasoning effort <x>" used to classify
+# format_error and fall back to another provider (Claude). It is a rejected LEVEL: same-provider
+# retry at the route default, with the visible notice.
+_DOES_NOT_OFFER_400 = "This model does not offer reasoning effort medium. Use low, high, or max."
+
+
+def test_does_not_offer_level_retries_on_the_same_provider():
+    agent = _WireAgent({"enabled": True, "effort": "medium"})
+    assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "medium"}  # the request that 400ed
+    _recover(agent, _DOES_NOT_OFFER_400)
+    assert _wire_reasoning_config(agent) is None
+    assert any("rejects reasoning effort medium" in n for n in agent.notices)
+    assert agent.activated == [], "must not take the fallback chain"
