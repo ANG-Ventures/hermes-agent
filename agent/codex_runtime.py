@@ -740,8 +740,11 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
                        "wait_tick": _persistent_wait_ticker(agent)}
     else:
         effort = (getattr(agent, "reasoning_config", None) or {}).get("effort")
+        # Used only when leaving a persistent turn: the session's effort and model are the way back.
         if isinstance(effort, str) and effort and effort != _persistent.PERSISTENT:
-            turn_kwargs = {"restore_effort": effort}  # used only when leaving a persistent turn
+            turn_kwargs["restore_effort"] = effort
+        if getattr(agent, "model", None):
+            turn_kwargs["restore_model"] = agent.model
     _ensure_codex_session(agent, messages)
     try:
         _start_codex_thread(agent)

@@ -326,6 +326,10 @@ class CodexAppServerSession:
         self._thread_model = self._base_model = result.get("model") or None
         self._thread_model_provider = result.get("modelProvider") or None
         self._thread_effort = self._base_effort = result.get("reasoningEffort") or None
+        if self._thread_effort == "persistent":
+            # Resumed while left persistent: model and effort are the trial's, not the pre-trial ones; the
+            # switch back takes the Hermes session's own (``restore_model`` / ``restore_effort``).
+            self._base_model = self._base_effort = None
 
     def close(self) -> None:
         if self._closed:
@@ -468,6 +472,7 @@ class CodexAppServerSession:
         self, user_input: Any, *, turn_timeout: float = 600.0,
         notification_poll_timeout: float = 0.25, post_tool_quiet_timeout: float = 90.0,
         effort: Optional[str] = None, model: Optional[str] = None, restore_effort: Optional[str] = None,
+        restore_model: Optional[str] = None,
         wait_tick: Optional[Callable[[float], None]] = None,
     ) -> TurnResult:
         """Send a user message and block until turn/completed, bridging approvals and projecting items.
@@ -482,7 +487,8 @@ class CodexAppServerSession:
         :func:`agent.persistent_reasoning.app_server_preflight` must pass first, else the result is
         ``refused`` and no ``turn/start`` is sent. Codex keeps turn/start effort/model for later turns, so
         the first non-persistent turn after one sends ``restore_effort`` (else the thread's original
-        effort, else the catalog default, else ``medium``) and the original model. ``wait_tick(remaining_s)``
+        effort, else the catalog default, else ``medium``) and the original model (``restore_model`` when the
+        thread was resumed already persistent). ``wait_tick(remaining_s)``
         is called on every poll of the turn loop; ``turn_timeout`` is ONE deadline for the whole turn,
         tool calls included.
         """
@@ -493,7 +499,7 @@ class CodexAppServerSession:
             if self._interrupt_event.is_set():
                 result.interrupted = True
             else:
-                overrides = self._turn_overrides(result, effort, model, restore_effort)
+                overrides = self._turn_overrides(result, effort, model, restore_effort, restore_model)
                 if overrides is not None:
                     input_items, result.submitted_user_text = _build_turn_input(user_input)
                     ts = self._request_for(
@@ -512,7 +518,7 @@ class CodexAppServerSession:
         return result
 
     def _turn_overrides(self, result: TurnResult, effort: Optional[str], model: Optional[str],
-                        restore_effort: Optional[str]) -> Optional[dict]:
+                        restore_effort: Optional[str], restore_model: Optional[str] = None) -> Optional[dict]:
         """turn/start effort/model fields for this turn; None = refused (``result`` says why)."""
         from agent import persistent_reasoning as pr
 
@@ -542,8 +548,9 @@ class CodexAppServerSession:
             restore_effort = None  # only the preflighted path above may send persistent
         back = restore_effort or (self._base_effort if self._base_effort != pr.PERSISTENT else None) or "medium"
         overrides: dict = {"effort": back}
-        if self._base_model and self._thread_model != self._base_model:
-            overrides["model"] = self._base_model
+        back_model = self._base_model or (pr._wire_model(restore_model) if restore_model else None)
+        if back_model and self._thread_model != back_model:
+            overrides["model"] = back_model
         return overrides
 
     def _run_started_turn(

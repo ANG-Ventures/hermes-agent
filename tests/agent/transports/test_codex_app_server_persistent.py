@@ -254,6 +254,26 @@ def test_resumed_persistent_thread_is_reset_on_a_normal_turn():
     assert client.turn_starts()[0]["effort"] == "medium"
 
 
+def test_resumed_persistent_thread_restores_the_session_model_not_astra():
+    # Prism 0fbb08c8c052: a thread resumed while left persistent reports the trial's model and effort, so
+    # neither is the pre-trial one; the Hermes session's own model is the authoritative way back.
+    client = ProtoClient(thread_effort="persistent")
+    real = client.request
+
+    def resumed(method, params=None, timeout=30.0):
+        out = real(method, params, timeout)
+        return {**out, "model": ASTRA} if method == "thread/start" else out
+
+    client.request = resumed
+    auto_finish(client)
+    session = session_for(client)
+    session.run_turn("b", restore_effort="medium", restore_model="openai-codex/gpt-6.2-sol")
+    session.run_turn("c", restore_effort="medium", restore_model="openai-codex/gpt-6.2-sol")
+    starts = client.turn_starts()
+    assert starts[0]["effort"] == "medium" and starts[0]["model"] == "gpt-6.2-sol"
+    assert "effort" not in starts[1] and "model" not in starts[1]
+
+
 # ---- fail closed on tool requests, interrupt, single deadline ------------------------------------
 
 def test_unsupported_tool_requests_fail_closed_during_a_persistent_turn():
@@ -408,7 +428,7 @@ def test_runtime_normal_turn_carries_only_the_restore_effort(monkeypatch):
     monkeypatch.setattr(rt, "_close_codex_session", lambda *a: None)
     monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
     rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[], effective_task_id="t")
-    assert seen == {"user_input": "x", "restore_effort": "medium"}
+    assert seen == {"user_input": "x", "restore_effort": "medium", "restore_model": agent.model}
 
 
 # ---- route verdicts ------------------------------------------------------------------------------
@@ -676,7 +696,7 @@ def test_runtime_never_passes_a_persistent_config_effort_as_restore(monkeypatch)
     monkeypatch.setattr(rt, "_close_codex_session", lambda *a: None)
     monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
     rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[], effective_task_id="t")
-    assert seen == {"user_input": "x"}
+    assert "restore_effort" not in seen and seen["user_input"] == "x"
 
 
 def test_persistent_turn_failure_never_activates_a_fallback():
