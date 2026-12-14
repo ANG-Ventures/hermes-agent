@@ -644,11 +644,14 @@ async def test_speech_service_still_starting_after_restart_is_retried_once(env, 
     await asyncio.wait_for(parked.wait(), 15)
     await first.restart()
     monkeypatch.setattr(GatewayRunner, "_await_voice_persist_barrier", original)
+    # The first boot's teardown may finish STT on the shielded note (#965); count this boot only.
+    before = len(env.speech.calls)
 
     env.speech.fail_with = ["speech service unavailable (HTTP 503): model is still loading"]
     second = await _second_boot(env)
     try:
-        assert len(env.speech.calls) == 2 and len(set(env.speech.calls)) == 1, env.speech.calls
+        calls = env.speech.calls[before:]
+        assert len(calls) == 2 and len(set(env.speech.calls)) == 1, env.speech.calls
         assert _transcripts(env) == env.model_inputs and len(env.model_inputs) == 1, env.model_inputs
     finally:
         await second.adapter.disconnect()
