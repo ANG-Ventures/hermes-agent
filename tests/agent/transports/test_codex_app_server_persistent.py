@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import textwrap
 import threading
@@ -318,7 +319,12 @@ def test_unsupported_tool_requests_fail_closed_during_a_persistent_turn():
     turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)  # no approval callback wired
     assert turn.error is None
     assert {rid for rid, _code, _msg in client.error_responses} == {7, 8}
-    assert dict(client.responses) == {9: {"decision": "decline"}, 10: {"decision": "decline"}}
+    assert dict(client.responses) == {9: {"decision": "decline"}, 10: {"permissions": {}, "scope": "turn"}}
+    # Prism 35e449a232b2: the permissions reply is a protocol-valid PermissionsRequestApprovalResponse (an
+    # empty grant for this turn), not the exec-shaped ``{"decision": ...}`` codex cannot deserialize.
+    from tests.fakes.providers.codex_app_server import SERVER_REQUEST_RESULTS, validate
+    assert validate(SERVER_REQUEST_RESULTS["item/permissions/requestApproval"], dict(client.responses)[10]) == (None, [])
+    assert validate(SERVER_REQUEST_RESULTS["item/permissions/requestApproval"], {"decision": "decline"})[0]
 
 
 def test_interrupt_during_persistent_turn_sends_turn_interrupt():
@@ -418,8 +424,8 @@ def test_runtime_passes_persistent_effort_deadline_and_ticker(monkeypatch):
             seen.update(kw)
             return SimpleNamespace(refused=True, error="Persistent reasoning refused: test. Nothing was sent.")
 
-    agent = _agent(_codex_session=Sess())
-    monkeypatch.setattr(rt, "_ensure_codex_session", lambda *a: None)
+    agent = _agent(_codex_session=None)
+    monkeypatch.setattr(rt, "_ensure_codex_session", lambda agent, *a: setattr(agent, "_codex_session", Sess()))
     monkeypatch.setattr(rt, "_start_codex_thread", lambda *a: None)
     monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
     out = rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[],
@@ -559,7 +565,8 @@ def fake_codex(tmp_path):
     script = tmp_path / "fake_app_server.py"
     script.write_text(FAKE_SERVER)
     launcher = tmp_path / "codex"
-    launcher.write_text(f"#!/bin/sh\nshift\nexec {sys.executable} -P {script}\n")
+    # Quoted: an interpreter or tmp path with a space or shell metacharacter must not split (Prism d9c271d9777a).
+    launcher.write_text(f"#!/bin/sh\nshift\nexec {shlex.quote(sys.executable)} -P {shlex.quote(str(script))}\n")
     launcher.chmod(0o755)
     log = tmp_path / "wire.jsonl"
     return SimpleNamespace(bin=str(launcher), log=log)
@@ -600,19 +607,24 @@ def test_subprocess_api_key_is_refused_with_no_turn_start(fake_codex, monkeypatc
 
 
 def test_subprocess_interrupt_is_propagated(fake_codex, monkeypatch):
+    """Bounded (Prism 3a5024a26bf9): a 60 s deadline instead of 24 h, so a lost /stop fails in a minute, and the
+    result must be the /stop's (confirmed, well before the deadline), never the deadline's timeout path."""
     monkeypatch.setenv("FAKE_LOG", str(fake_codex.log))
     monkeypatch.setenv("FAKE_HANG", "1")
     session = CodexAppServerSession(cwd="/tmp", codex_bin=fake_codex.bin, client_factory=CodexAppServerClient)
     stopper = _stop_when_turn_active(lambda: session, hold_s=0.5)
+    started = time.monotonic()
     try:
-        turn = session.run_turn("go", effort="persistent", model=ASTRA,
-                                turn_timeout=float(pr.PERSISTENT_REQUEST_TIMEOUT_S))
+        turn = session.run_turn("go", effort="persistent", model=ASTRA, turn_timeout=60.0)
     finally:
         stopper.join(timeout=5)
         session.close()
-    assert turn.interrupted
+    elapsed = time.monotonic() - started
+    assert turn.interrupted and turn.interrupt_confirmed is True
+    assert elapsed < 30.0, elapsed  # the /stop ended it, not the 60 s deadline
+    assert "timed out" not in (turn.error or "") and not turn.should_retire
     interrupts = [m for m in _wire(fake_codex.log) if m.get("method") == "turn/interrupt"]
-    assert interrupts and interrupts[0]["params"] == {"threadId": "th-1", "turnId": "tu-1"}
+    assert len(interrupts) == 1 and interrupts[0]["params"] == {"threadId": "th-1", "turnId": "tu-1"}
 
 
 def test_aiagent_end_to_end_persistent_then_medium_through_the_subprocess(fake_codex, monkeypatch, tmp_path):
@@ -842,7 +854,7 @@ async def test_gateway_slash_selection_drives_a_session_only_app_server_trial(fa
     def turn_route(src, key):
         model, rk = runner._resolve_session_agent_runtime(source=src, session_key=key)
         rc = runner._resolve_session_reasoning_config(source=src, session_key=key, model=model)
-        return runner._resolve_turn_agent_config("go", model, rk, rc), rc
+        return runner._resolve_turn_agent_config("go", model, rk, reasoning_config=rc), rc
 
     reply = await runner._handle_message(_make_event("/reasoning persistent", src_a))
     assert "persistent" in reply and "Codex App Server" in reply, reply
@@ -878,8 +890,12 @@ async def test_gateway_slash_selection_drives_a_session_only_app_server_trial(fa
     wire = _wire(fake_codex.log)
     starts = [m["params"] for m in wire if m.get("method") == "turn/start"]
     assert [s_["effort"] for s_ in starts] == ["persistent", "persistent"]
+    # Every persistent turn runs on a fresh App Server process (Prism 7164b4b8e7c2): the second turn is turn 1
+    # of a second process, and the /stop interrupts exactly that turn.
+    assert [m.get("method") for m in wire].count("initialize") == 2
     interrupts = [m for m in wire if m.get("method") == "turn/interrupt"]
-    assert interrupts and interrupts[0]["params"]["turnId"] == "tu-2"
+    assert len(interrupts) == 1 and interrupts[0]["params"]["turnId"] == "tu-1"
+    assert second["final_response"].startswith("Persistent turn stopped") and second.get("codex_thread_id") is None
 
     await runner._handle_message(_make_event("/reasoning medium", src_a))
     back, rc_back = turn_route(src_a, key_a)
@@ -1149,3 +1165,298 @@ def test_codex_runtime_adds_no_gateway_approval_path():
     import agent.codex_runtime as rt
 
     assert not hasattr(rt, "_gateway_codex_approval")
+
+
+# ---- final-only publishing, non-success, abandoned threads (operator HOLD 0df8cd34, t_470c9456) ----------
+
+PARTIAL = "PARTIAL-ASSISTANT-TEXT"
+
+
+def _partial_items(client: ProtoClient, turn_id: str) -> None:
+    """A turn's visible output before its terminal event: a delta, a tool card and a completed agentMessage."""
+    client.notes += [
+        {"method": "item/agentMessage/delta", "params": {"threadId": "th-1", "turnId": turn_id, "itemId": "m",
+                                                         "delta": PARTIAL}},
+        {"method": "item/reasoning/summaryTextDelta", "params": {"threadId": "th-1", "turnId": turn_id,
+                                                                 "itemId": "r", "delta": "thinking"}},
+        {"method": "item/started", "params": {"threadId": "th-1", "turnId": turn_id, "item": {
+            "type": "commandExecution", "id": "c1", "command": "ls", "status": "inProgress"}}},
+        {"method": "item/completed", "params": {"threadId": "th-1", "turnId": turn_id, "item": {
+            "type": "commandExecution", "id": "c1", "command": "ls", "status": "completed",
+            "aggregatedOutput": "a", "exitCode": 0}}},
+        {"method": "item/completed", "params": {"threadId": "th-1", "turnId": turn_id, "item": {
+            "type": "agentMessage", "id": "m", "text": PARTIAL}}},
+    ]
+
+
+def _terminal(client: ProtoClient, turn_id: str, status: Any, error: Any = None) -> None:
+    turn = {"id": turn_id, "error": error}
+    if status is not None:
+        turn["status"] = status
+    client.notes.append({"method": "turn/completed", "params": {"threadId": "th-1", "turn": turn}})
+
+
+def _scenario(client: ProtoClient, name: str) -> None:
+    """Script ``client`` for one terminal outcome; every scenario first emits partial output."""
+    def on_start(turn_id, _params):
+        _partial_items(client, turn_id)
+        if name == "completed":
+            client.notes.append({"method": "item/completed", "params": {"threadId": "th-1", "turnId": turn_id,
+                                 "item": {"type": "agentMessage", "id": "m2", "text": "FINAL ANSWER"}}})
+            _terminal(client, turn_id, "completed")
+        elif name == "failed":
+            _terminal(client, turn_id, "failed", {"message": f"upstream said no at {SENTINEL_URL}"})
+        elif name == "failed_no_error":
+            _terminal(client, turn_id, "failed")
+        elif name == "status_interrupted":
+            _terminal(client, turn_id, "interrupted")
+        elif name == "status_missing":
+            _terminal(client, turn_id, None)
+        elif name == "status_unknown":
+            _terminal(client, turn_id, "weird-new-status")
+        # "silent", "stop", "stop_unconfirmed": no terminal event at all
+    client.on_turn_start = on_start
+
+
+def _recording_agent(**kw: Any):
+    calls: dict[str, list] = {}
+
+    def rec(name):
+        return lambda *a, **k: calls.setdefault(name, []).append((a, k))
+
+    def flush(msgs):
+        calls.setdefault("flush", []).append([dict(m) for m in msgs])
+        return True
+
+    db = SimpleNamespace(patch_session_model_config=rec("thread_binding"),
+                         get_session_model_config_value=lambda *a: None)
+    agent = _agent(
+        session_id="s1", _session_db=db, _flush_messages_to_session_db=flush,
+        _fire_stream_delta=rec("stream_delta"), _fire_reasoning_delta=rec("reasoning_delta"),
+        _emit_interim_assistant_message=rec("interim"), tool_progress_callback=rec("tool_progress"),
+        tool_start_callback=rec("tool_start"), tool_complete_callback=rec("tool_complete"),
+        _sync_external_memory_for_turn=rec("memory_sync"), _spawn_background_review=rec("background_review"),
+        _try_activate_fallback=rec("fallback"), _has_pending_fallback=lambda: True,
+        _skill_nudge_interval=1, valid_tool_names={"skill_manage"}, _iters_since_skill=5,
+        _interrupt_requested=False, clear_interrupt=lambda: None, show_commentary=True,
+        _current_streamed_assistant_text="", _codex_session=None, **kw)
+    return agent, calls
+
+
+_DISPLAY = ("stream_delta", "reasoning_delta", "interim", "tool_progress", "tool_start", "tool_complete")
+_AUXILIARY = ("memory_sync", "background_review", "fallback")
+
+
+def _run_runtime_turn(monkeypatch, client: ProtoClient, agent, *, stop: Optional[str] = None,
+                      timeout_s: float = 1.0) -> dict:
+    """The real ``run_codex_app_server_turn`` -> real CodexAppServerSession (real event bridge) -> fake client."""
+    import agent.codex_runtime as rt
+    from agent.turn_recovery import activate_codex_app_server_fallback
+
+    sessions: list = []
+
+    def ensure(a, messages=None):
+        if a._codex_session is None:
+            a._codex_session = CodexAppServerSession(cwd="/tmp", client_factory=lambda **_: client,
+                                                     on_event=rt.make_codex_app_server_event_bridge(a))
+            sessions.append(a._codex_session)
+
+    monkeypatch.setattr(rt, "_ensure_codex_session", ensure)
+    monkeypatch.setattr(rt, "_record_codex_app_server_usage", lambda *a, **k: {})
+    monkeypatch.setattr(rt, "_record_codex_app_server_compaction", lambda *a, **k: None)
+    monkeypatch.setattr(pr, "PERSISTENT_REQUEST_TIMEOUT_S", timeout_s)
+    if stop is not None:
+        real_take = client.take_notification
+
+        def take(timeout=0.0):
+            if client.turns and not client.notes and sessions and not sessions[-1]._interrupt_event.is_set():
+                sessions[-1].request_interrupt()  # /stop once the partial output has been drained
+            return real_take(timeout)
+
+        client.take_notification = take
+        if stop == "unconfirmed":
+            real = client.request
+
+            def no_ack(method, params=None, timeout=30.0):
+                if method == "turn/interrupt":
+                    client.requests.append((method, params or {}))
+                    raise TimeoutError("turn/interrupt timed out")
+                return real(method, params, timeout)
+
+            client.request = no_ack
+    messages = [{"role": "user", "content": "go"}]
+    out = rt.run_codex_app_server_turn(agent, user_message="go", original_user_message="go", messages=messages,
+                                       effective_task_id="t", should_review_memory=True)
+    # The conversation loop's very next step for an app-server result.
+    out["_fallback_activated"] = activate_codex_app_server_fallback(agent, out)
+    return out
+
+
+@pytest.mark.parametrize("scenario,stop", [
+    ("failed", None), ("failed_no_error", None), ("status_interrupted", None), ("status_missing", None),
+    ("status_unknown", None), ("silent", None), ("stop", "confirmed"), ("stop_unconfirmed", "unconfirmed"),
+])
+def test_non_success_persistent_turn_publishes_persists_and_infers_nothing(monkeypatch, scenario, stop):
+    client = ProtoClient()
+    _scenario(client, scenario)
+    agent, calls = _recording_agent()
+    out = _run_runtime_turn(monkeypatch, client, agent, stop=stop, timeout_s=0.6)
+    assert "turn/start" in client.methods()  # the turn really ran and produced partial output
+    # Nothing it produced left the session: no deltas, commentary or tool cards ...
+    assert {k: calls.get(k) for k in _DISPLAY} == {k: None for k in _DISPLAY}
+    # ... and nothing was persisted: no projected rows, no DB flush, no thread binding.
+    assert out["messages"] == [{"role": "user", "content": "go"}]
+    assert "flush" not in calls and "thread_binding" not in calls
+    # No auxiliary inference: no memory sync, review fork or fallback.
+    assert {k: calls.get(k) for k in _AUXILIARY} == {k: None for k in _AUXILIARY}
+    assert out["_fallback_activated"] is False
+    # The thread is abandoned: the session (and its client) closed, the next turn starts fresh.
+    assert agent._codex_session is None and client.closed
+    assert not out["completed"] and out["codex_thread_id"] is None
+    assert PARTIAL not in str(out["final_response"]) and PARTIAL not in str(out["error"])
+    assert_no_sentinel(out["final_response"])
+    assert_no_sentinel(out["error"])
+    if stop == "confirmed":
+        assert out["final_response"].startswith("Persistent turn stopped: Codex confirmed")
+    elif stop == "unconfirmed":
+        # Never claim confirmation on an interrupt timeout.
+        assert "did not confirm" in out["final_response"] and "confirmed the" not in out["final_response"]
+    else:
+        assert out["final_response"].startswith("Persistent turn did not complete")
+    if stop is not None:
+        assert [m for m in client.methods() if m == "turn/interrupt"] == ["turn/interrupt"]
+
+
+def test_completed_persistent_turn_publishes_only_the_final_answer(monkeypatch):
+    client = ProtoClient()
+    _scenario(client, "completed")
+    agent, calls = _recording_agent()
+    out = _run_runtime_turn(monkeypatch, client, agent)
+    assert out["completed"] and out["final_response"] == "FINAL ANSWER" and out["error"] is None
+    # Final-only: no deltas, commentary or tool cards streamed; the caller delivers final_response once.
+    assert {k: calls.get(k) for k in _DISPLAY} == {k: None for k in _DISPLAY}
+    # Success persists the turn's rows and binds the thread.
+    assert [m.get("role") for m in out["messages"]][0] == "user" and out["messages"][-1]["content"] == "FINAL ANSWER"
+    assert len(calls["flush"]) == 1 and calls["thread_binding"] == [(("s1", {"codex_thread_id": "th-1"}), {})]
+    # Background review is off for persistent even when its triggers tripped; memory sync runs once.
+    assert "background_review" not in calls and len(calls["memory_sync"]) == 1
+    assert agent._codex_session is not None and not client.closed
+
+
+def test_normal_turn_control_keeps_streaming_and_review(monkeypatch):
+    """Control: the same scripted turn on a normal session streams, reviews and syncs exactly as on main."""
+    client = ProtoClient()
+    _scenario(client, "completed")
+    agent, calls = _recording_agent(reasoning_config={"enabled": True, "effort": "medium"})
+    out = _run_runtime_turn(monkeypatch, client, agent)
+    assert out["completed"] and out["final_response"] == "FINAL ANSWER"
+    assert calls.get("stream_delta") and calls.get("interim") and calls.get("tool_start")
+    assert len(calls["background_review"]) == 1 and len(calls["memory_sync"]) == 1
+
+
+def test_failed_preflight_abandons_the_thread(monkeypatch):
+    client = ProtoClient(account={"type": "apiKey"})
+    agent, calls = _recording_agent()
+    out = _run_runtime_turn(monkeypatch, client, agent)
+    assert out["final_response"].startswith("Persistent reasoning refused") and out["api_calls"] == 0
+    assert "turn/start" not in client.methods()
+    assert agent._codex_session is None and client.closed  # the thread the preflight ran on is not reused
+    assert {k: calls.get(k) for k in _AUXILIARY + ("flush", "thread_binding")} == \
+        {k: None for k in _AUXILIARY + ("flush", "thread_binding")}
+
+
+def test_persistent_turn_never_reuses_a_cached_session(monkeypatch):
+    """Prism 7164b4b8e7c2: a session cached from an earlier turn (other route or Codex config) is closed and a
+    fresh App Server process and thread run the persistent turn."""
+    stale = ProtoClient()
+    auto_finish(stale)
+    stale_session = session_for(stale)
+    stale_session.run_turn("earlier normal turn")
+    client = ProtoClient()
+    _scenario(client, "completed")
+    agent, _calls = _recording_agent()
+    agent._codex_session = stale_session
+    out = _run_runtime_turn(monkeypatch, client, agent)
+    assert out["completed"] and stale.closed and stale_session._closed
+    assert stale.methods() == ["thread/start", "turn/start"]  # the stale thread got no persistent turn
+    assert client.methods()[:1] == ["thread/start"] and client.turn_starts()[0]["effort"] == "persistent"
+
+
+@pytest.mark.parametrize("ack,confirmed", [("ok", True), ("timeout", False), ("error", False)])
+def test_interrupt_confirmation_is_reported_only_when_codex_answers(ack, confirmed):
+    from agent.transports.codex_app_server import CodexAppServerError
+
+    client = ProtoClient()
+    session = session_for(client)
+    real = client.request
+
+    def request(method, params=None, timeout=30.0):
+        if method == "turn/interrupt" and ack != "ok":
+            client.requests.append((method, params or {}))
+            if ack == "timeout":
+                raise TimeoutError("no answer")
+            raise CodexAppServerError(code=-32600, message="no active turn")
+        return real(method, params, timeout)
+
+    client.request = request
+    client.on_turn_start = lambda turn_id, _p: session.request_interrupt()
+    turn = session.run_turn("x", effort="persistent", model=ASTRA, turn_timeout=10)
+    assert turn.interrupted and turn.interrupt_confirmed is confirmed
+
+
+def test_persistent_preflight_failure_logs_only_the_category(caplog):
+    """Prism 250d5ecfac03: the preflight failure log carries the exception class, never its text."""
+    import logging
+
+    client = ProtoClient()
+    real = client.request
+
+    def boom(method, params=None, timeout=30.0):
+        if method == "account/read":
+            raise TimeoutError(f"account/read timed out at {SENTINEL_URL}")
+        return real(method, params, timeout)
+
+    client.request = boom
+    with caplog.at_level(logging.DEBUG, logger="agent.transports.codex_app_server_session"):
+        turn = session_for(client).run_turn("x", effort="persistent", model=ASTRA)
+    assert turn.refused
+    assert "TimeoutError" in caplog.text
+    assert_no_sentinel(caplog.text)
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_persistent_runtime_failure_logs_only_the_category(monkeypatch, caplog):
+    import logging
+    import agent.codex_runtime as rt
+
+    def boom(agent):
+        raise RuntimeError(f"connect failed: {SENTINEL_URL}")
+
+    monkeypatch.setattr(rt, "_ensure_codex_session", lambda *a: None)
+    monkeypatch.setattr(rt, "_start_codex_thread", boom)
+    monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
+    with caplog.at_level(logging.DEBUG, logger="agent.codex_runtime"):
+        rt.run_codex_app_server_turn(_agent(_codex_session=None), user_message="x", original_user_message="x",
+                                     messages=[], effective_task_id="t")
+    assert "RuntimeError" in caplog.text
+    assert_no_sentinel(caplog.text)
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_launcher_survives_paths_with_spaces(tmp_path, monkeypatch):
+    """Prism d9c271d9777a: the fake launcher quotes the interpreter and script paths."""
+    spaced = tmp_path / "dir with space;$x"
+    spaced.mkdir()
+    script = spaced / "fake app server.py"
+    script.write_text(FAKE_SERVER)
+    launcher = spaced / "codex"
+    launcher.write_text(f"#!/bin/sh\nshift\nexec {shlex.quote(sys.executable)} -P {shlex.quote(str(script))}\n")
+    launcher.chmod(0o755)
+    log = tmp_path / "wire.jsonl"
+    monkeypatch.setenv("FAKE_LOG", str(log))
+    session = CodexAppServerSession(cwd="/tmp", codex_bin=str(launcher), client_factory=CodexAppServerClient)
+    try:
+        turn = session.run_turn("go", effort="persistent", model=ASTRA, turn_timeout=20)
+    finally:
+        session.close()
+    assert turn.error is None and turn.final_text == "effort=persistent"

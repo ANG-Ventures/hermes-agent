@@ -60,10 +60,10 @@ async def test_persistent_sets_a_session_override_on_openai_codex_without_config
     assert "persistent" in reply and "24h" in reply and "Codex App Server" in reply
     assert cfg.read_bytes() == before  # session only: no config write, no openai_runtime
     route = runner._resolve_turn_agent_config("hi", "gpt-6.3-astra", dict(_ROUTES["openai-codex"]),
-                                              runner._session_reasoning_overrides[key])
+                                              reasoning_config=runner._session_reasoning_overrides[key])
     assert route["runtime"]["api_mode"] == "codex_app_server"
     medium = runner._resolve_turn_agent_config("hi", "gpt-6.3-astra", dict(_ROUTES["openai-codex"]),
-                                               {"enabled": True, "effort": "medium"})
+                                               reasoning_config={"enabled": True, "effort": "medium"})
     assert medium["runtime"]["api_mode"] == "codex_responses" and medium["signature"] != route["signature"]
 
 
@@ -382,6 +382,30 @@ def test_cli_credential_failure_never_falls_back_for_a_persistent_session(monkey
         assert not stub._ensure_runtime_credentials()
     assert tried == [] and stub.model == "gpt-6.3-astra" and stub.reasoning_config == persistent_config()
     assert "expired" not in " ".join(str(c) for c in out.call_args_list)  # no exception echo
+
+
+def test_cli_persistent_credential_warning_goes_to_stderr_only(monkeypatch, capsys):
+    """Prism 529579de59d4: in quiet / JSON output modes stdout is machine-readable; the persistent no-fallback
+    warning (and the fixed failure line) go to stderr and leave stdout empty."""
+    import cli as cli_mod
+    from hermes_cli.auth import AuthError
+
+    def fail(**kw):
+        raise AuthError(f"expired {SENTINEL_SECRET}")
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", fail)
+    stub = object.__new__(cli_mod.HermesCLI)
+    stub.__dict__.update(requested_provider="openai-codex", _explicit_api_key=None, _explicit_base_url=None,
+                         model="gpt-6.3-astra", provider="openai-codex", api_mode="codex_responses",
+                         acp_command=None, acp_args=[], api_key="stub", base_url="https://chatgpt.com/backend-api/codex",
+                         agent=None, _explicit_provider=None, _explicit_reasoning_config=None,
+                         reasoning_config=persistent_config(), tool_progress_mode="off")
+    monkeypatch.setattr(stub, "_resolve_fallback_runtime", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(stub, "_maybe_print_free_tier_available_notice", lambda: None, raising=False)
+    assert not stub._ensure_runtime_credentials()
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "Persistent reasoning" in out.err and "no fallback" in out.err and SENTINEL_SECRET not in out.err
 
 
 # --- carry-over: /new and /branch never carry the opt-in (Prism 6dcbdcab818a) ------------------------------

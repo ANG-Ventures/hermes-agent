@@ -58,6 +58,11 @@ class TurnResult:
     should_retire: bool = False
     # Persistent preflight refused before ``turn/start``: nothing was sent to the model (t_470c9456).
     refused: bool = False
+    # ``turn/completed`` status as reported (None: never seen). A persistent turn succeeds only on "completed".
+    terminal_status: Optional[str] = None
+    # Outcome of the ``turn/interrupt`` this turn sent: True only when codex answered it; False on an error or
+    # timeout (cancellation unconfirmed); None when no interrupt was sent.
+    interrupt_confirmed: Optional[bool] = None
 
 
 # Some codex versions stream ``<turn_aborted>`` as raw agentMessage text when an
@@ -269,6 +274,9 @@ class CodexAppServerSession:
         # True while a persistent turn runs: codex exec / file-change approval requests are declined outright
         # (no prompt, no auto-approve), operator ruling t_470c9456 run 111047 (Prism 3de9b834e40a).
         self._persistent_turn_active = False
+        # False while a persistent turn runs: no display events (deltas, commentary, tool cards) leave the
+        # session; only a successful turn's final answer is published, by the caller (t_470c9456).
+        self._publish_events = True
 
     def ensure_started(self) -> str:
         """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
@@ -449,7 +457,7 @@ class CodexAppServerSession:
 
         Returns (projection, aborted); aborted = agent text carried a terminal ``<turn_aborted>`` marker.
         """
-        if self._on_event is not None:
+        if self._on_event is not None and self._publish_events:
             try:
                 self._on_event(note)
             except Exception:  # pragma: no cover - display callback
@@ -520,12 +528,14 @@ class CodexAppServerSession:
                         if "model" in overrides:
                             self._thread_model = overrides["model"]
                         self._persistent_turn_active = effort == "persistent"
+                        self._publish_events = effort != "persistent"
                         try:
                             self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout,
                                                    post_tool_quiet_timeout, **({"wait_tick": wait_tick} if wait_tick else {}),
                                                    **({"require_terminal": True} if effort == "persistent" else {}))
                         finally:
                             self._persistent_turn_active = False
+                            self._publish_events = True
         self._interrupt_event.clear()
         return result
 
@@ -542,8 +552,9 @@ class CodexAppServerSession:
                 refusal, facts = pr.app_server_preflight(
                     call, init_result=self._init_result, thread_model_provider=self._thread_model_provider,
                     model=model, cwd=self._cwd)
-            except (CodexAppServerError, TimeoutError):
-                logger.warning("codex app-server persistent preflight failed", exc_info=True)
+            except (CodexAppServerError, TimeoutError) as exc:
+                # Category only: the error text can carry a URL or a credential (Prism 250d5ecfac03).
+                logger.warning("codex app-server persistent preflight failed (%s)", type(exc).__name__)
                 refusal, facts = "the Codex App Server preflight did not answer", {}
             if refusal is not None:
                 result.refused = True
@@ -572,8 +583,9 @@ class CodexAppServerSession:
         require_terminal: bool = False,
     ) -> None:
         """Drive an accepted ``turn/start`` to completion: quiet warning, approvals, projection.
-        ``require_terminal`` (persistent turns): only ``turn/completed`` ends the turn; assistant text at the
-        deadline is partial, so the turn is interrupted and the session retired."""
+        ``require_terminal`` (persistent turns): only ``turn/completed`` with status ``completed`` is success;
+        any other, missing or unknown status is an error, and assistant text at the deadline is partial, so the
+        turn is interrupted and the session retired."""
         projector = CodexEventProjector()
         client = self._client
         result.turn_id = (ts.get("turn") or {}).get("id")
@@ -633,6 +645,14 @@ class CodexAppServerSession:
                 return aborted
             turn_obj = (note.get("params") or {}).get("turn") or {}
             turn_status = turn_obj.get("status")
+            result.terminal_status = str(turn_status) if turn_status else None
+            if require_terminal and turn_status != "completed":
+                # Persistent: only an explicit "completed" is success (t_470c9456). Fixed category text.
+                known = turn_status if turn_status in {"interrupted", "failed", "inProgress"} else "missing or unknown"
+                if turn_status == "interrupted":
+                    result.interrupted = True
+                result.error = result.error or f"persistent turn ended with status {known}"
+                return True
             if turn_status and turn_status not in {"completed", "interrupted"} and turn_obj.get("error"):
                 err_msg = _format_responses_error(turn_obj["error"], str(turn_status))
                 self._set_classified_error(result, f"turn ended status={turn_status}", err_msg, err_msg)
@@ -666,7 +686,7 @@ class CodexAppServerSession:
         client = self._client
         while time.monotonic() < deadline and not turn_complete:
             if self._interrupt_event.is_set():
-                self._issue_interrupt(result.turn_id)
+                result.interrupt_confirmed = self._issue_interrupt(result.turn_id)
                 result.interrupted = True
                 break
             if self._subprocess_died(result, client) or client is None:  # `is None` narrows only; already retired
@@ -700,7 +720,7 @@ class CodexAppServerSession:
             turn_complete = True
 
         if not turn_complete and not result.interrupted:
-            self._issue_interrupt(result.turn_id)
+            result.interrupt_confirmed = self._issue_interrupt(result.turn_id)
             result.interrupted = True
             if not result.error:
                 result.error = self._format_error_with_stderr(f"{timeout_label} timed out after {turn_timeout}s")
@@ -769,17 +789,22 @@ class CodexAppServerSession:
         )
         return result
 
-    def _issue_interrupt(self, turn_id: Optional[str]) -> None:
+    def _issue_interrupt(self, turn_id: Optional[str]) -> bool:
+        """Send ``turn/interrupt``; True only when codex answered it. An error answer or a timeout leaves the
+        cancellation unconfirmed (False), and no caller may report it as confirmed."""
         client = self._client
         if client is None or self._thread_id is None or turn_id is None:
-            return
+            return False
         try:
             client.request("turn/interrupt", {"threadId": self._thread_id, "turnId": turn_id}, timeout=5)
         except CodexAppServerError as exc:
             # "no active turn to interrupt" is fine — already done.
             logger.debug("turn/interrupt non-fatal: %s", exc)
+            return False
         except TimeoutError:
             logger.warning("turn/interrupt timed out")
+            return False
+        return True
 
     def _handle_server_request(self, req: dict) -> None:
         """Answer a codex server request (approval / elicitation) via Hermes' approval flow.
@@ -809,7 +834,8 @@ class CodexAppServerSession:
     _SERVER_REQUEST_HANDLERS: dict[str, Callable[..., dict]] = {
         "item/commandExecution/requestApproval": lambda self, p: {"decision": self._decide_exec_approval(p)},
         "item/fileChange/requestApproval": lambda self, p: {"decision": self._decide_apply_patch_approval(p)},
-        "item/permissions/requestApproval": lambda self, p: {"decision": "decline"},
+        # PermissionsRequestApprovalResponse (app-server-protocol v2): an empty grant for this turn is the decline.
+        "item/permissions/requestApproval": lambda self, p: {"permissions": {}, "scope": "turn"},
         "mcpServer/elicitation/request": _respond_elicitation,
     }
 

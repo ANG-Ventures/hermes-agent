@@ -346,8 +346,9 @@ class CLIAgentSetupMixin:
         from agent.persistent_reasoning import is_persistent_config
         _persistent_trial = is_persistent_config(getattr(self, "reasoning_config", None))
         if runtime is None and _primary_exc is not None and _persistent_trial:
-            _cprint(f"⚠️  Persistent reasoning: {self.provider} unavailable; no fallback for this "
-                    "trial. Switch back with `/reasoning medium`.")
+            # stderr: stdout is machine-readable in -q / JSON output modes (Prism 529579de59d4).
+            print(f"⚠️  Persistent reasoning: {self.provider} unavailable; no fallback for this "
+                  "trial. Switch back with `/reasoning medium`.", file=sys.stderr)
         if runtime is None and _primary_exc is not None and not _pinned and not _persistent_trial:
             runtime = self._resolve_fallback_runtime(_primary_exc, pin_model=_pin_model)
             if runtime is not None:

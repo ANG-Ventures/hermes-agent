@@ -679,8 +679,10 @@ def _persist_projected_messages(agent, turn, messages: List[Dict[str, Any]]) -> 
 
 
 def _finish_codex_turn(agent, turn, messages: List[Dict[str, Any]], *, original_user_message: Any,
-                       should_review_memory: bool) -> dict[str, Any]:
-    """Post-turn bookkeeping mirroring the chat_completions loop; returns usage fields."""
+                       should_review_memory: bool, persistent: bool = False) -> dict[str, Any]:
+    """Post-turn bookkeeping mirroring the chat_completions loop; returns usage fields.
+    ``persistent``: no background review fork ever, and external memory sync only for a turn that ended
+    ``completed`` (no auxiliary inference on a failed, silent or interrupted persistent turn, t_470c9456)."""
     # run_conversation() already bumped _turns_since_memory / _user_turn_count; only _iters_since_skill is ours.
     agent._iters_since_skill = getattr(agent, "_iters_since_skill", 0) + turn.tool_iterations
     _record_codex_app_server_compaction(agent, turn)
@@ -691,12 +693,12 @@ def _finish_codex_turn(agent, turn, messages: List[Dict[str, Any]], *, original_
     if should_review_skills:
         agent._iters_since_skill = 0
     # External memory sync skipped on interrupt/error (no partial transcripts).
-    if not turn.interrupted and turn.error is None:
+    if not turn.interrupted and turn.error is None and (not persistent or turn.terminal_status == "completed"):
         _call_guarded(getattr(agent, "_sync_external_memory_for_turn", None), "external memory sync raised", kwargs=dict(
             original_user_message=original_user_message, final_response=turn.final_text, interrupted=False, messages=messages,
         ))
     # Background review fork: only when a trigger tripped AND a real final response exists.
-    if turn.final_text and not turn.interrupted and (should_review_memory or should_review_skills):
+    if turn.final_text and not turn.interrupted and not persistent and (should_review_memory or should_review_skills):
         _call_guarded(getattr(agent, "_spawn_background_review", None), "background review spawn raised", kwargs=dict(
             messages_snapshot=list(messages), review_memory=should_review_memory, review_skills=should_review_skills,
         ))
@@ -707,6 +709,42 @@ _PERSISTENT_FAILED = ("Persistent turn failed: the Codex App Server stopped befo
                       "log. Switch back with `/reasoning medium`.")
 _PERSISTENT_INCOMPLETE = ("Persistent turn did not complete (deadline reached or the Codex App Server stopped); details "
                           "are in the log. Switch back with `/reasoning medium`.")
+_PERSISTENT_STOPPED = ("Persistent turn stopped: Codex confirmed the cancellation. No answer was kept and its Codex "
+                       "thread was closed. Switch back with `/reasoning medium`.")
+_PERSISTENT_STOP_UNCONFIRMED = ("Persistent turn stop requested, but Codex did not confirm the cancellation; its Codex "
+                                "process was closed and no answer was kept. Switch back with `/reasoning medium`.")
+
+
+def _status_category(status: Any) -> str:
+    """A codex turn status for logs: one of the protocol's values, never server-supplied free text."""
+    return status if status in {"completed", "interrupted", "failed", "inProgress"} else ("missing" if not status else "unknown")
+
+
+def _persistent_turn_succeeded(turn) -> bool:
+    """Only an explicit ``turn/completed`` status ``completed`` with no error or interrupt is success."""
+    return (turn.error is None and not turn.interrupted and getattr(turn, "terminal_status", None) == "completed"
+            and not getattr(turn, "should_retire", False))
+
+
+def _persistent_failure_result(agent, turn, messages: List[Dict[str, Any]], *, original_user_message: Any,
+                               should_review_memory: bool) -> Dict[str, Any]:
+    """A persistent turn that did not end ``completed``: nothing it produced is published or persisted (the
+    projected rows are dropped, not spliced into ``messages``), the thread is abandoned (session closed, binding
+    not stored) and no auxiliary call runs. Token usage is still recorded. Fixed text only (t_470c9456)."""
+    interrupt = _consume_user_interrupt(agent, turn.interrupted)
+    if turn.interrupted and turn.error is None:
+        text = _PERSISTENT_STOPPED if getattr(turn, "interrupt_confirmed", None) is True else _PERSISTENT_STOP_UNCONFIRMED
+    else:
+        text = _PERSISTENT_INCOMPLETE
+    logger.warning("codex app-server persistent turn ended without success (status=%s, interrupted=%s, "
+                   "interrupt_confirmed=%s); thread abandoned", _status_category(getattr(turn, "terminal_status", None)),
+                   bool(turn.interrupted), getattr(turn, "interrupt_confirmed", None))
+    _close_codex_session(agent)
+    turn.projected_messages = []
+    usage_result = _finish_codex_turn(agent, turn, messages, original_user_message=original_user_message,
+                                      should_review_memory=should_review_memory, persistent=True)
+    return _turn_result(interrupt, messages, api_calls=1, completed=False, error=text, final_response=text,
+                        agent_persisted=True, codex_thread_id=None, codex_turn_id=turn.turn_id, **usage_result)
 
 
 def _persistent_wait_ticker(agent, *, interval: Optional[float] = None, clock=time.monotonic):
@@ -757,14 +795,23 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
             turn_kwargs["restore_effort"] = effort
         if getattr(agent, "model", None):
             turn_kwargs["restore_model"] = agent.model
+    persistent = turn_kwargs.get("effort") == _persistent.PERSISTENT
+    if persistent and getattr(agent, "_codex_session", None) is not None:
+        # Every persistent turn runs on a fresh App Server process and thread: a cached one may predate the
+        # current route or Codex config (Prism 7164b4b8e7c2). The new thread is seeded with the transcript.
+        _close_codex_session(agent)
     _ensure_codex_session(agent, messages)
     try:
         _start_codex_thread(agent)
         turn = agent._codex_session.run_turn(user_input=user_message, **turn_kwargs)
     except Exception as exc:
-        logger.exception("codex app-server turn failed")
+        if persistent:
+            # Category only: the exception text can carry a URL or a credential (Prism 250d5ecfac03).
+            logger.warning("codex app-server persistent turn failed (%s)", type(exc).__name__)
+        else:
+            logger.exception("codex app-server turn failed")
         _close_codex_session(agent)
-        if turn_kwargs.get("effort") == _persistent.PERSISTENT:
+        if persistent:
             # Fixed text: an exception can carry a URL or a token (Prism 756ffe23241e / 7c887bfdc925).
             return _turn_result(_consume_user_interrupt(agent), messages, api_calls=0, completed=False,
                                 error=_PERSISTENT_FAILED, final_response=_PERSISTENT_FAILED)
@@ -773,8 +820,13 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
             final_response=f"Codex app-server turn failed: {exc}. Fall back to default runtime with `/codex-runtime auto`.",
         )
     if getattr(turn, "refused", False):
+        if persistent:
+            _close_codex_session(agent)  # abandon the thread the failed preflight ran on
         return _turn_result(_consume_user_interrupt(agent), messages, api_calls=0, completed=False,
                             error=turn.error, final_response=turn.error)
+    if persistent and not _persistent_turn_succeeded(turn):
+        return _persistent_failure_result(agent, turn, messages, original_user_message=original_user_message,
+                                          should_review_memory=should_review_memory)
     interrupt = _consume_user_interrupt(agent, turn.interrupted)
     # Wedged client (turn deadline blown, OAuth refresh died, subprocess exited): retire it. Post-tool
     # silence alone no longer retires — it only logs a warning (#112928).
@@ -787,18 +839,12 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         _store_codex_thread_id(agent, turn.thread_id)
     usage_result = _finish_codex_turn(
         agent, turn, messages, original_user_message=original_user_message, should_review_memory=should_review_memory,
+        persistent=persistent,
     )
-    final_response = turn.final_text
-    if turn_kwargs.get("effort") == _persistent.PERSISTENT and turn.error is not None:
-        # A persistent turn that never reached turn/completed (deadline, dead client) is not an answer, even
-        # if some assistant text streamed first: report the failure, not the partial text (t_470c9456).
-        final_response = _PERSISTENT_INCOMPLETE
-    error = _PERSISTENT_INCOMPLETE if turn_kwargs.get("effort") == _persistent.PERSISTENT and turn.error is not None \
-        else turn.error
     return _turn_result(
-        interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=error,
+        interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=turn.error,
         # We flushed the projected rows ourselves (agent_persisted); the gateway must skip its own DB write.
-        final_response=final_response, agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id,
+        final_response=turn.final_text, agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id,
         **usage_result,
     )
 

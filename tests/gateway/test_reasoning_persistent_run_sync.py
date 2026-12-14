@@ -168,10 +168,10 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
         await runner._handle_message(_make_event("/reasoning medium", src_a))
         model, rk = runner._resolve_session_agent_runtime(source=src_a, session_key=key_a)
         rc = runner._resolve_session_reasoning_config(source=src_a, session_key=key_a, model=model)
-        back = runner._resolve_turn_agent_config("x", model, rk, rc)
+        back = runner._resolve_turn_agent_config("x", model, rk, reasoning_config=rc)
         model_b, rk_b = runner._resolve_session_agent_runtime(source=src_b, session_key=key_b)
         rc_b = runner._resolve_session_reasoning_config(source=src_b, session_key=key_b, model=model_b)
-        route_b = runner._resolve_turn_agent_config("x", model_b, rk_b, rc_b)
+        route_b = runner._resolve_turn_agent_config("x", model_b, rk_b, reasoning_config=rc_b)
     finally:
         if approval.has_blocking_approval(key_a):  # never leave a turn thread parked on a failed assertion
             approval.resolve_gateway_approval(key_a, "deny")
