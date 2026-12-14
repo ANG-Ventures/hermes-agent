@@ -64,6 +64,13 @@ class TestThinkingOffIsSentExplicitly:
         kwargs = _kwargs("anthropic/claude-fable-5", {"enabled": False})
         assert "thinking" not in kwargs
 
+    @pytest.mark.parametrize("model", ["claude-mythos-5-2", "claude-alx-0/claude-mythos-5-2"])
+    def test_mythos_5_2_keeps_the_omission(self, model: str) -> None:
+        """claude-mythos-5-2 answered a disable with HTTP 400 on 2026-12-14
+        ("thinking.type.disabled" is not supported for this model), t_837dca62."""
+        kwargs = _kwargs(model, {"enabled": False})
+        assert "thinking" not in kwargs
+
     def test_legacy_manual_thinking_models_keep_the_omission(self) -> None:
         """Pre-4.6 thinking is opt-in via budget_tokens: absence IS off."""
         kwargs = _kwargs("claude-sonnet-4-5", {"enabled": False})

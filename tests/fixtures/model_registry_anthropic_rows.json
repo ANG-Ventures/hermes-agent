@@ -1,0 +1,18 @@
+{
+  "_comment": "Anthropic rows of hermes-home config/model-registry.json (id -> status), read by tests/agent/test_model_family_tables.py. Copied from hermes-home b9f87e63215a (registry sha256 cb6ccb2885db...) on 2026-12-14, t_837dca62. Refresh: run `python tests/agent/test_model_family_tables.py <hermes-home>/config/model-registry.json` (prints the misses) and copy the new rows here.",
+  "models": {
+    "claude-fable-5-2": "active",
+    "claude-mythos-5-2": "active",
+    "claude-mythos-5-1": "retiring",
+    "claude-fable-5-1": "retired",
+    "claude-opus-5-5": "active",
+    "claude-sonnet-5-5": "active",
+    "claude-haiku-5-5": "active",
+    "claude-opus-5": "retired",
+    "claude-opus-4-8": "retired",
+    "claude-sonnet-5": "retired",
+    "claude-sonnet-4-6": "retired",
+    "claude-haiku-4-5": "retired",
+    "claude-fable-5": "retired"
+  }
+}
