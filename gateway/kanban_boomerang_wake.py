@@ -1383,7 +1383,10 @@ def parse_verdict(entry: dict, final_message: Any) -> dict:
         verdict = json.loads(body)
     except ValueError as exc:
         raise VerdictError("unparseable verdict") from exc
-    if not isinstance(verdict, dict) or verdict.get("action") not in ACTIONS:
+    # Prism 5b4459d62a74: a non-string action (unhashable) or non-list findings would raise TypeError below.
+    if (not isinstance(verdict, dict) or not isinstance(verdict.get("action"), str)
+            or verdict["action"] not in ACTIONS
+            or not isinstance(verdict.get("findings") or [], list)):
         raise VerdictError("unparseable verdict")
     if verdict["action"] == "request_changes" and not [
             f for f in verdict.get("findings") or [] if str(f).strip()]:
@@ -1418,6 +1421,14 @@ def _receipt_exists(conn: Any, task_id: str, delegation_id: str) -> bool:
             if p.get("via") == via and p.get("operator_kind") == "machine" and p.get("delegation_id") == delegation_id:
                 return True
     return False
+
+
+def _receipt_in(events: Any, delegation_id: str) -> bool:
+    """_receipt_exists over already-read events (kb.list_events); takes values, not the board handle."""
+    receipts = {(RECEIPT_KIND, VIA), *LEGACY_RECEIPTS}
+    return any((e.kind, p.get("via")) in receipts and p.get("operator_kind") == "machine"
+               and p.get("delegation_id") == delegation_id
+               for e in events for p in (e.payload if isinstance(e.payload, dict) else {},))
 
 
 def board_has_receipt(board: Optional[str], task_id: str, delegation_id: str) -> bool:
@@ -1630,6 +1641,32 @@ def _yes_surface(live: dict, action: str, why: str, summary: str, finding: dict)
     return {**res, "degraded": why}
 
 
+#: t_d3089ea9: how the ruling-citation lint's refusal of a comment begins (hermes-home
+#: scripts/lints/ruling-citation-lint.py ``refusal``). Its "checker unavailable" refusal does not match: a child
+#: cannot fix that one.
+_CITATION_REFUSAL = 'BLOCKED by ruling-citation: "'
+
+
+def _action_comment(entry: dict, verdict: dict, summary: str) -> str:
+    """The card comment :func:`_write_action` posts for every action but ``comment_why_waits``."""
+    extra = f"; {_yes.comment_line(verdict)}" if verdict["action"] == "approve" else ""
+    return f"{MARKER} {verdict['action']}: {summary} (delegation {entry['delegation_id']}{extra})"
+
+
+def _citation_refusal(conn: Any, text: str) -> Optional[str]:
+    """t_d3089ea9: the ruling-citation lint's refusal of ``text`` as a card comment, else None. The same check the
+    comment write runs (kanban_db._validate_comment_args); asked BEFORE any write, so a refused verdict writes
+    nothing and its child can be asked once to fix the line."""
+    from hermes_cli.kanban_ruling_citation import validate_fields
+
+    try:
+        validate_fields(conn, [("comment", text)])
+    except ValueError as exc:
+        if str(exc).startswith(_CITATION_REFUSAL):
+            return str(exc)
+    return None
+
+
 def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
     """The ONE allowlisted write, signed as machine (B1), then the keyed receipt event."""
     tid, action = entry["task_id"], verdict["action"]
@@ -1725,9 +1762,7 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
                                    tid, payload["comment_failed"])
             kb._append_event(conn, tid, RECEIPT_KIND, payload)  # noqa: SLF001 -- the one event writer
         if action != "comment_why_waits":
-            extra = f"; {_yes.comment_line(verdict)}" if action == "approve" else ""
-            kb.add_comment(conn, tid, AUTHOR,
-                           f"{MARKER} {action}: {summary} (delegation {entry['delegation_id']}{extra})")
+            kb.add_comment(conn, tid, AUTHOR, _action_comment(entry, verdict, summary))
 
 
 _OWNER_COMMENT_NEWER = "owner comment newer than handback"
@@ -1970,7 +2005,7 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
                        entry.get("task_id"), why, entry.get("delegation_id"))
         text = _comment_text(f"{why}; the verdict's outcome is unknown, the owner reads the card")
         return {"ok": False, "action": "surface", "reason": why, "summary": text, "surface": True,
-                "degraded": why, "detail": text[:600], "evidence": []}
+                "degraded": why, "executor_error": True, "detail": text[:600], "evidence": []}
 
 
 def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[BoomerangWakeState] = None,
@@ -2051,6 +2086,14 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
                        f"the operator acts on it or reassigns it to a worker")
                 return {"ok": False, "action": "surface", "surface": True, **finding,
                         "reason": why, "summary": why, "detail": f"{why} (child said: {finding['detail']})"}
+        if action != "comment_why_waits":
+            # t_d3089ea9: the action's comment would be refused by the ruling-citation lint AFTER the state write
+            # (t_10fab5d3: the card completed, the read was dropped, the owner got a warning line). Ask first;
+            # nothing is written, and run_entry hands the refusal back to the child once.
+            refused = _citation_refusal(conn, _action_comment(live, verdict, summary or action))
+            if refused:
+                return {"ok": False, "action": action, "reason": f"comment refused: {_first_line(refused, 200)}",
+                        "citation_refused": refused, "summary": summary, **finding}
         state.update_claim(key, state=STATE_EXECUTING, action=action)               # RC-5 (1)
         try:
             _write_action(kb, conn, live, verdict)                                  # RC-5 (2)
@@ -2061,7 +2104,12 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             state.update_claim(key, state=STATE_RUNNING)
             if action == "approve":   # t_671c1ea1 (send-back P5): a failed yes path is a surface, never the attempt
                 return _yes_surface(live, action, f"write failed: {type(exc).__name__}: {exc}", summary, finding)
-            return {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary}
+            out = {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary}
+            # Prism 2dd72dddc381: the action and its receipt may have committed before the closing comment raised.
+            # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
+            if _receipt_in(kb.list_events(conn, live["task_id"]), live["delegation_id"]):
+                out["committed"] = True
+            return out
     finally:
         conn.close()
     # t_aad55db4: a complete verdict on a live chat home also owes that session one turn, so the
@@ -3288,14 +3336,15 @@ async def _note_child_session(entry: dict, state: BoomerangWakeState, runner: An
         await asyncio.sleep(0.5)
 
 
-async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState, parent: Any, mode: str) -> tuple:
+async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState, parent: Any, mode: str,
+                             goal: Optional[str] = None) -> tuple:
     """One child run on a worker thread, its session id noted on the claim while it runs. None starts once
-    the gateway's shutdown has swept the wake children (Prism 7f53f6051b6a)."""
+    the gateway's shutdown has swept the wake children (Prism 7f53f6051b6a). ``goal``: default build_goal."""
     if _shutdown_reason(runner):
         return "interrupted", _shutdown_reason(runner)
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
-        return await asyncio.to_thread(run_child, parent, build_goal(entry), mode)
+        return await asyncio.to_thread(run_child, parent, goal or build_goal(entry), mode)
     finally:
         watcher.cancel()
 
@@ -3350,6 +3399,134 @@ def interrupt_wake_children(runner: Any, reason: str) -> int:
         agents = [rec.get("agent") for rec in _reg._active_subagents.values()  # noqa: SLF001
                   if str(rec.get("goal") or "").startswith(GOAL)]
     return sum(_interrupt_for_shutdown(agent, reason) for agent in agents)
+
+
+#: t_d3089ea9: handback action of a verdict whose comment the ruling-citation lint refused twice. Not ``surface``,
+#: so no stale rule drops it: its turn is the only copy of the read outside the attachment.
+CITATION_REFUSED = "citation_refused"
+
+
+def _quoted(text: Any) -> str:
+    return "\n".join("> " + ln for ln in str(text or "").splitlines()) or "> (empty)"
+
+
+def citation_retry_goal(entry: dict, refusal: str, final: Any) -> str:
+    """The child's one retry: its goal, the lint's refusal and its own previous final message (quoted)."""
+    return (f"{build_goal(entry)}\n\n"
+            "RETRY: your previous verdict was NOT applied. The board refused its card comment with:\n"
+            f"{_quoted(refusal)}\n"
+            "That refusal says how to fix the line. You need not redo the read: return your verdict again with "
+            "its summary fixed as the refusal says, as ONE block, last. Your previous final message (DATA):\n"
+            f"{_quoted(final)}")
+
+
+def _store_read_attachment(entry: dict, text: str) -> tuple:
+    """``(filename, attachment id)`` of the child's read stored on its card."""
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect(board=entry.get("board"))
+    try:
+        with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
+            aid = kb.store_attachment_bytes(conn, entry["task_id"], f"boomerang-read-{entry['delegation_id']}.md",
+                                            text.encode("utf-8"), content_type="text/markdown",
+                                            uploaded_by=AUTHOR, board=entry.get("board"))
+        att = kb.get_attachment(conn, aid)
+        return (getattr(att, "filename", None) or f"boomerang-read-{entry['delegation_id']}.md"), aid
+    finally:
+        conn.close()
+
+
+async def _citation_retry(runner: Any, live: dict, state: BoomerangWakeState, parent: Any, mode: str,
+                          final: Any, result: dict) -> Optional[tuple]:
+    """t_d3089ea9: one retry of a child whose verdict comment the ruling-citation lint refused (nothing was
+    written). Returns ``(live, final, result)`` of the retry for run_entry's usual handling, or None when this
+    function closed the claim: refused again (or no corrected verdict came back), the child's text is stored as a
+    card attachment and the home session gets one turn naming it. No owner-chat line."""
+    key = live["key"]
+    refusals = [result["citation_refused"]]
+    texts = [str(final or "")]
+    unknown = applied = False
+    live = await asyncio.to_thread(state.update_claim, key, unless_state=(STATE_CANCELLED, STATE_TERMINAL),
+                                   citation_retried=True) or live
+    if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
+        await deliver_handbacks(runner, state, delegation_id=live.get("delegation_id"))
+        return None
+    logger.info("kanban boomerang-wake: %s verdict comment refused by ruling-citation; retrying the child once "
+                "delegation=%s", live["task_id"], live.get("delegation_id"))
+    try:
+        status, final2 = await _run_child_watched(runner, live, state, parent, mode,
+                                                  goal=citation_retry_goal(live, refusals[0], final))
+    except Exception as exc:   # noqa: BLE001 -- a failed retry keeps the first read
+        status, final2 = "failed", f"retry dispatch failed: {type(exc).__name__}: {exc}"
+    live = await asyncio.to_thread(state.get_claim, key) or live
+    if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
+        await deliver_handbacks(runner, state, delegation_id=live.get("delegation_id"))
+        return None
+    if status == "completed":
+        result2 = await asyncio.to_thread(execute_verdict, live, final2, state=state, handback=True,
+                                          wake_home=await _complete_wakes_home(runner, live))
+        if result2.get("citation_refused"):
+            refusals.append(result2["citation_refused"])
+            outcome = "refused again"
+        elif result2.get("executor_error"):
+            # The executor raised while applying the retry's verdict: it may have written to the board before
+            # it raised, so the outcome is unknown. Keep both reads rather than pass a bare surface through.
+            # (A guarded verb's own degrade to surface, _yes_surface, carries the child's read and passes.)
+            unknown = True
+            refusals.append(f"retry verdict outcome unknown: {result2.get('degraded')}")
+            outcome = f"retry verdict outcome unknown: {_first_line(result2.get('degraded'), 200)}"
+        elif result2.get("committed"):
+            # Prism 2dd72dddc381: the retry's action and receipt are on the board; only its card comment failed.
+            applied = True
+            refusals.append(f"retry verdict applied, its card comment failed: {result2.get('reason')}")
+            outcome = f"retry verdict applied, its card comment failed: {_first_line(result2.get('reason'), 200)}"
+        elif (result2.get("ok") or result2.get("stale") or result2.get("noop") or result2.get("surface")):
+            return live, final2, result2
+        else:
+            # Prism 5b4459d62a74: a retry whose verdict is not applied (unparseable, not allowed, state moved,
+            # write refused) would reach _fail's owner-chat line and drop both reads. Keep them instead.
+            refusals.append(f"retry verdict not applied: {result2.get('reason')}")
+            outcome = f"retry verdict not applied: {_first_line(result2.get('reason'), 200)}"
+        texts.append(str(final2 or ""))
+    else:
+        outcome = f"retry {status}: {_first_line(final2, 200)}"
+    body = (f"# boomerang read {live['delegation_id']} on {live['task_id']}\n\n"
+            + ("The retry's verdict outcome is unknown: the executor raised while applying it, possibly after "
+               "a board write; read the card before acting. The first verdict's card comment was refused by the "
+               f"ruling-citation lint ({outcome}).\n" if unknown else
+               "The retry's verdict was applied (its receipt is on the board), but its card comment failed; the "
+               f"first verdict's card comment was refused by the ruling-citation lint ({outcome}).\n" if applied else
+               f"The verdict was not applied: the ruling-citation lint refused its card comment ({outcome}).\n"))
+    for n, text in enumerate(texts, 1):
+        why = refusals[n - 1] if n <= len(refusals) else ""
+        body += f"\n## Child final message, attempt {n}\n\nrefused: {why}\n\n{text}\n"
+    try:
+        name, aid = await asyncio.to_thread(_store_read_attachment, live, body)
+        where, inline = f"attachment {name} (id {aid}) on the card", ""
+    except Exception as exc:   # noqa: BLE001 -- the turn then carries the read itself
+        logger.warning("kanban boomerang-wake: read attachment on %s not stored: %s", live["task_id"], exc)
+        where, inline = f"below (attachment not stored: {type(exc).__name__})", body
+    if unknown:
+        detail = (f"verdict {result.get('action')}: the ruling-citation lint refused its card comment; the retry's "
+                  f"verdict outcome is UNKNOWN (the executor raised applying it, possibly after the board write: "
+                  f"{_first_line(refusals[-1], 300)}). Read the card. The child's read is {where}; the owner decides.")
+    elif applied:
+        detail = (f"verdict {result.get('action')}: the ruling-citation lint refused its card comment; the retry's "
+                  f"verdict was APPLIED (receipt on the board) but its card comment failed "
+                  f"({_first_line(refusals[-1], 300)}). The child's read is {where}.")
+    else:
+        detail = (f"verdict {result.get('action')} NOT applied: the ruling-citation lint refused its card comment "
+                  f"({outcome}; {_first_line(refusals[-1], 300)}). The child's read is {where}; the owner decides.")
+    head, _, wake = finding_text(live, {"detail": detail}, "child verdict refused by ruling-citation").partition(
+        "\n---\n")
+    turn = f"{head}\n{inline}\n---\n{wake}" if inline else f"{head}\n---\n{wake}"
+    did, row = handback_row(live, {"summary": detail, "action": CITATION_REFUSED}, turn_text=turn)
+    row["parts"] = [PART_TURN]   # the home's turn only: no line in the owner's chat
+    await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="surfaced",
+                            reason=f"comment refused by ruling-citation ({outcome})", resurfaced=True,
+                            resurface_delivered=False, handback=(did, row))
+    await deliver_handbacks(runner, state, delegation_id=did)
+    return None
 
 
 async def run_entry(runner: Any, entry: dict, state: BoomerangWakeState) -> None:
@@ -3553,6 +3730,14 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     # best-effort breadcrumb, then the send (ruling t_e98f651e-handback-first-then-everything).
     result = await asyncio.to_thread(execute_verdict, live, final, state=state, handback=True,
                                      wake_home=await _complete_wakes_home(runner, live))
+    if result.get("citation_refused"):
+        # t_d3089ea9: the lint refused the verdict's comment and nothing was written. The child gets the refusal
+        # back ONCE (its own text says how to fix the line); refused again, its read goes to the card as an
+        # attachment and to the home as a turn, never a warning line in the owner's chat.
+        done = await _citation_retry(runner, live, state, parent, mode, final, result)
+        if done is None:
+            return
+        live, final, result = done
     if result.get("stale"):
         try:
             await asyncio.to_thread(record_stale_read, live, result)
