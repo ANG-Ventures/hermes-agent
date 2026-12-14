@@ -8,9 +8,10 @@ Behaviour modelled on purpose (each switchable so a test can remove it):
   meter_headers     rate-limit / complexity headers on every response
 The mirror sender's reconcile reads (``MirrorIssues``: every issue carrying a marker in any team,
 paginated; ``MirrorDetail``: comments and relations of a batch of issues, each child list paged by
-``child_page`` and continued with ``MoreComments`` / ``MoreRelations``; ``Viewer``: the app user, the
-author of every comment created through the API) and its repair writes (unarchive, comment
-update/delete, relation delete) are modelled the same way.
+``child_page``, comments continued with ``MoreComments``; ``Viewer``: the app user, the author of
+every comment created through the API) and its repair writes (unarchive, comment update/delete) are
+modelled the same way. A relation created without a caller id that duplicates a live one (same
+issues, same type) is a no-op answering success, as measured.
 Writes are last-writer-wins with no stale-write precondition, like the real
 schema; bodies over ``max_body`` and titles over ``max_title`` are rejected.
 """
@@ -46,7 +47,6 @@ COST = {
     "IssueUnarchive": 5,
     "CommentUpdate": 10,
     "CommentDelete": 5,
-    "RelationDelete": 5,
 }
 
 
@@ -388,6 +388,10 @@ class FakeLinear:
             or inp["relatedIssueId"] not in self.issues
         ):
             return {"issueRelationCreate": None}, _err("Entity not found")
+        same = [r["id"] for r in self.relations.values() if not inp.get("id") and (r["issueId"], r["type"],
+                r["relatedIssueId"]) == (inp["issueId"], inp["type"], inp["relatedIssueId"])]
+        if same:  # measured: a duplicate relation create is a no-op
+            return {"issueRelationCreate": {"success": True, "issueRelation": {"id": same[0]}}}, None
         rid = self._new_id(self.relations, inp.get("id"))
         if rid is None:
             return {"issueRelationCreate": None}, _err("Entity already exists")
@@ -443,9 +447,6 @@ class FakeLinear:
     def _op_MoreComments(self, v):
         return {"issue": {"comments": self._children(v["id"], "comments", v.get("after"))}}, None
 
-    def _op_MoreRelations(self, v):
-        return {"issue": {"relations": self._children(v["id"], "relations", v.get("after"))}}, None
-
     def _op_Viewer(self, v):
         return {"viewer": {"id": self.app_user}}, None
 
@@ -471,7 +472,3 @@ class FakeLinear:
             return {"commentDelete": None}, _err("Entity not found")
         return {"commentDelete": {"success": True}}, None
 
-    def _op_RelationDelete(self, v):
-        if self.relations.pop(v["id"], None) is None:
-            return {"issueRelationDelete": None}, _err("Entity not found")
-        return {"issueRelationDelete": {"success": True}}, None
