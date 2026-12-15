@@ -1,60 +1,67 @@
 """End-to-end adversarial rig for the one-way kanban mirror (store slice 2, S2-E).
 
-Hermetic: an isolated board home, a local fake of the provider (``FakeProvider``) behind a fault
-proxy (``FaultProxy``), and reads back ONLY from that synthetic destination. Nothing leaves the
-machine; nothing needs a credential.
+Hermetic: a throwaway board in an empty scratch home, the loopback provider fake
+(``tests/live/fake_linear.py``) and nothing else; no network beyond 127.0.0.1, no credential.
 
-The rig drives one disposable board through the public entry points -- the ``hermes kanban``
-argparse/handler path, the registered ``kanban_*`` tools, the real dispatcher spawning the real
-no-LLM native worker (``hermes_cli.kanban_native_worker``) -- and raw SQL from a second connection
-(direct writers, eventless edits, deletes). Changes reach the destination through a sender made by
-the ``sender_factory`` argument of :class:`Rig`: by default the test double
-``kanban_mirror_reference_sender.ReferenceSender``; a later card passes S2-D's sender factory there.
+The rig drives the board through the public entry points (the ``hermes kanban`` argparse handler,
+the registered ``kanban_*`` tools, the real dispatcher spawning the native worker, the gateway's
+``/kanban`` entry, the sender's own ``pause`` command) and raw SQL, and runs the REAL sender
+(``hermes_cli.kanban_mirror_sender.Sender``) with its ``post`` swapped for a fault proxy
+(:class:`Proxy`). Every acceptance check is computed from what the fake received and applied and
+from the proxy's request log, never from anything the sender reports about itself:
 
-Every check has an id (``RigCheckFailed.check``). A run stops at the first failing check and writes
-a report naming it, so a mutant can be shown to fail at its expected assertion, not at setup and not
-by a skip. Run one arm per process::
+  a.converge    after a scenario's faults stop, within max(2, ceil(cards / sweep slot)) passes (the
+                sweep bound in the sender's docstring), the destination equals the egress projection
+                for every card, comment and relation, apart from the sender's named limit: comments
+                and relations are never removed, so what the projection dropped stays, and the
+                sender's held counts must equal the rig's own tally of it
+  b.one_create  at most one create per destination record over the whole run, counting every create
+                the fake received (the fake refuses a duplicate id, so an applied-only count could not
+                fail), exempting only the copies the proxy itself made
+  c.silent      zero requests while mirroring is off, the board is paused or un-enrolled, or the
+                kill switch is set; a stop set mid-pass lets no request out after the one in flight
+  d.scope       no request carries a canary, a private shape or a planted private card; no mutation
+                names a record outside the destination team or one the mirror did not create
+
+A run stops at the first failing check and writes a report naming it, so a mutant can be shown to
+fail at its named check, not at setup and not by a skip. One arm per process::
 
     HERMES_HOME=<empty dir> python -m tests.live.kanban_mirror_rig --out report.json
 
 ``KANBAN_ORACLE_MODULE_OVERRIDES`` (the slice-1 oracle's mechanism) loads changed module files in
-place of the checkout's, in the rig and in its child processes.
+place of the checkout's, in the rig and in the sender child it kills.
 """
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
-import http.client
 import io
 import json
+import math
 import os
 import re
 import signal
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from tests.live.fake_linear import FakeLinear
+
 BOARD = "mirror-rig"
 NAMESPACE = "sandbox-mirror-rig"
-DESTINATION = "rig-sink"
+TEAM, OTHER_TEAM = "rig-team", "rig-elsewhere"
+CLIENT = ("rig-client", "rig-secret")
 SESSION = "rig-s1"
 WORKER = "rig-worker"
 REPO = Path(__file__).resolve().parents[2]
-
-# measured peak hour of the live board (comments, status changes, creates per hour)
-PEAK_HOUR = {"comments": 1246, "status_changes": 438, "creates": 40}
-DEFAULT_BUDGET_PER_HOUR = 120
 _ID_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
-LATE_COPY = "late-copy"  # the request id of the older request the rig itself replays late (ack_race)
-# the mirror-off control arm gets the URL of a destination of its own here: whatever in the CLI, tool,
-# worker or gateway path sends a request while mirroring is off is seen there
-CONTROL_ENDPOINT_ENV = "KANBAN_MIRROR_RIG_OFF_ENDPOINT"
-APPLIED_LOG = "destination.applied_log"
+_CARD_TAG = re.compile(r" card=(t_[0-9a-f]{8})$")
+_ISSUE_OPS = ("IssueUpdate", "IssueArchive", "IssueUnarchive")
+_UUID = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class RigCheckFailed(AssertionError):
@@ -72,198 +79,120 @@ def check(cond: Any, check_id: str, detail: Any = "") -> None:
         raise RigCheckFailed(check_id, str(detail)[:2000])
 
 
-# ---------------------------------------------------------------------------------------------
-# virtual clock (rate budget, backoff and Retry-After are virtual time; the board runs on real time)
-# ---------------------------------------------------------------------------------------------
-
 class Clock:
+    """The sender's clock: pacing, Retry-After and the poll interval are virtual time."""
+
     def __init__(self, start: float = 1_900_000_000.0) -> None:
-        self.now = float(start)
+        self.t = float(start)
 
-    def __call__(self) -> float:
-        return self.now
+    def now(self) -> float:
+        return self.t
 
-    def advance(self, seconds: float) -> None:
-        self.now += float(seconds)
+    def sleep(self, seconds: float) -> None:
+        self.t += max(0.0, seconds)
 
 
 # ---------------------------------------------------------------------------------------------
-# the synthetic destination
+# the synthetic destination and the fault proxy
 # ---------------------------------------------------------------------------------------------
 
-class FakeProvider:
-    """A local stand-in for the provider. Applies a card graph as a full replace of each card it
-    names, monotonically by the envelope's board revision; deletes by tombstone; dedupes a request
-    id it has already applied. Reads back are the only thing the rig compares against. Every request
-    it receives is logged with the card ids it actually APPLIED (``applied``: a stale or duplicate
-    request applies none), which is what the rig's applied-log check counts."""
+class Destination(FakeLinear):
+    """The fake, plus a log of every request it received (the proxy's request id, op, variables,
+    bytes), the records the mirror created (issue id -> the card its create named), and every
+    mutation that named a record outside the team or one the mirror did not create."""
+
+    def __init__(self) -> None:
+        import threading
+
+        super().__init__(team_id=TEAM, client_id=CLIENT[0], client_secret=CLIENT[1])
+        self._lock = threading.RLock()
+        self.child_page["comments"] = 2  # a card with three comments needs a second page
+        self.received: list[tuple] = []
+        self.made: dict[str, str] = {}
+        self.made_comments: set[str] = set()
+        self.out_of_scope: list[str] = []
+
+    def _handle(self, path, headers, raw):
+        if path == "/oauth/token":
+            return super()._handle(path, headers, raw)
+        req = json.loads(raw)
+        op, v = req.get("operationName"), req.get("variables") or {}
+        inp = v.get("input") or {}
+        with self._lock:
+            self.received.append((headers.get("X-Rig-Request") or f"anon-{len(self.received)}", op, v, raw))
+            if req.get("query", "").lstrip().startswith("mutation"):
+                bad = self._outside(op, v, inp)
+                if bad:
+                    self.out_of_scope.append(f"{op} names {bad}")
+            status, body, extra = super()._handle(path, headers, raw)
+            if status == 200 and not body.get("errors"):
+                if op == "IssueCreate":
+                    tag = _CARD_TAG.search(inp.get("description") or "")
+                    self.made[inp.get("id")] = tag.group(1) if tag else ""
+                elif op == "CommentCreate":
+                    self.made_comments.add(inp.get("id"))
+            return status, body, extra
+
+    def _outside(self, op: str, v: dict, inp: dict) -> list:
+        if op == "IssueCreate":
+            return [] if inp.get("teamId") == TEAM else [f"team {inp.get('teamId')}"]
+        if op == "CommentUpdate":
+            c = self.comments.get(v.get("id"))
+            if v.get("id") not in self.made_comments or c is None:
+                return [f"comment {v.get('id')}"]
+            ids = [c["issueId"]]
+        else:
+            ids = [v.get("id")] if op in _ISSUE_OPS else [inp.get("issueId"), inp.get("relatedIssueId")]
+        return [i for i in ids if i is not None and (i not in self.made or (self.issues.get(i) or {}).get("teamId") != TEAM)]
+
+
+class Proxy:
+    """The sender's ``post``. Logs every request (virtual time, op, bytes), then applies the first
+    matching scripted fault, else forwards: ``unreachable`` (nothing forwarded), ``limited`` (429 +
+    Retry-After, nothing forwarded), ``drop`` (forwarded, the reply lost), ``duplicate`` (forwarded
+    twice under one request id). ``rewrite`` may edit a reply; ``after`` runs on each reply until it
+    returns True (a stop set mid-pass)."""
 
     def __init__(self, clock: Clock) -> None:
         self.clock = clock
-        self.cards: dict[str, dict] = {}
-        self.rev: dict[str, int] = {}
-        self.seen: set[str] = set()
-        self.requests: list[dict] = []
-        self.duplicates = 0
-        self.lock = threading.Lock()
-        provider = self
+        self.log: list[tuple] = []
+        self.faults: list[list] = []  # [mode, ops or None, times left or None]
+        self.rewrite: Optional[Callable[[str, tuple], tuple]] = None
+        self.after: Optional[Callable[[str], bool]] = None
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a):  # quiet
-                pass
+    def fault(self, mode: str, ops: Optional[set] = None, times: Optional[int] = 1) -> None:
+        self.faults.append([mode, ops, times])
 
-            def do_POST(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                status, out = provider.apply(self.path, dict(self.headers), body)
-                data = json.dumps(out).encode()
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+    def __call__(self, url, body, headers, timeout):
+        from hermes_cli import linear_client as lc
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def apply(self, path: str, headers: dict, body: bytes) -> tuple[int, dict]:
-        with self.lock:
-            try:
-                rev = int(headers.get("X-Mirror-Revision", ""))
-                rid = headers["X-Mirror-Request"]
-                doc = json.loads(body)
-            except (KeyError, ValueError):
-                return 400, {"error": "bad request"}
-            if doc.get("namespace") != NAMESPACE or headers.get("X-Mirror-Namespace") != NAMESPACE:
-                return 403, {"error": "namespace"}
-            entry = {"t": self.clock(), "path": path, "rev": rev, "rid": rid, "body": body, "headers": headers,
-                     "cards": [c["id"] for c in doc.get("cards", [])] or doc.get("ids", []), "dup": rid in self.seen,
-                     "applied": []}
-            self.requests.append(entry)
-            entry["status"], out = self._apply(path, rev, rid, doc, entry["applied"])
-            return entry["status"], out
-
-    def _apply(self, path: str, rev: int, rid: str, doc: dict, applied: list) -> tuple[int, dict]:
-        if rid in self.seen:
-            self.duplicates += 1
-            return 200, {"duplicate": True}
-        self.seen.add(rid)
-        if path == "/v1/graph":
-            for card in doc["cards"]:
-                if self.rev.get(card["id"], -1) > rev:
-                    continue  # an older state arriving late: never roll back
-                self.rev[card["id"]] = rev
-                self.cards[card["id"]] = {
-                    "title": card["title"], "body": card["body"], "status": card["status"],
-                    "comments": [c["body"] for c in card["comments"]],
-                    "links": sorted([link["kind"], link["parent"]] for link in card["links"]),
-                }
-                applied.append(card["id"])
-        elif path == "/v1/tombstone":
-            for cid in doc["ids"]:
-                if self.rev.get(cid, -1) > rev:
-                    continue
-                self.rev[cid] = rev
-                self.cards.pop(cid, None)
-                applied.append(cid)
-        else:
-            return 404, {"error": "path"}
-        return 200, {"applied": len(applied)}
-
-    def snapshot(self) -> dict[str, dict]:
-        with self.lock:
-            return json.loads(json.dumps(self.cards))
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-
-
-class FaultProxy:
-    """HTTP proxy in front of the provider. Modes: ``pass``; ``unreachable`` (drops the connection,
-    nothing forwarded); ``rate_limited`` (429 + Retry-After, nothing forwarded); ``duplicate``
-    (forwards every request twice); ``hold`` (forwards, then holds the response until
-    :meth:`release`; the request id goes in ``held``: its sender never sees the ACK, so the rig
-    expects that state to be delivered again); ``hook`` (forwards, runs ``self.hook()``, then
-    responds). Every byte it receives is kept in ``log`` (the outbound bytes the privacy check scans)."""
-
-    def __init__(self, provider: FakeProvider, clock: Clock, log: Optional[list] = None,
-                 held: Optional[set] = None) -> None:
-        self.provider, self.clock = provider, clock
-        self.mode = "pass"
-        self.held: set[str] = set() if held is None else held
-        self.retry_after = 300
-        self.hook: Optional[Callable[[], None]] = None
-        self.log: list[dict] = [] if log is None else log  # a restarted proxy keeps its predecessor's
-        self.forwarded = threading.Event()
-        self._release = threading.Event()
-        proxy = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def do_POST(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                raw = f"{self.requestline}\r\n{self.headers}".encode("latin-1") + body
-                proxy.log.append({"t": proxy.clock(), "raw": raw, "body": body, "mode": proxy.mode, "path": self.path})
-                mode = proxy.mode
-                if mode == "unreachable":
-                    self.close_connection = True
-                    try:
-                        self.connection.shutdown(2)
-                    except OSError:
-                        pass
-                    return
-                if mode == "rate_limited":
-                    self.send_response(429)
-                    self.send_header("Retry-After", str(proxy.retry_after))
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                status, data = proxy._forward(self.path, self.headers, body)
-                if mode == "duplicate":
-                    status, data = proxy._forward(self.path, self.headers, body)
-                proxy.forwarded.set()
-                if mode == "hold":
-                    proxy.held.add(self.headers.get("X-Mirror-Request", ""))
-                    proxy._release.wait(60)
-                elif mode == "hook" and proxy.hook is not None:
-                    proxy.hook()
-                try:
-                    self.send_response(status)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
-                except OSError:
-                    pass  # the sender went away while we held the response
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def _forward(self, path: str, headers, body: bytes) -> tuple[int, bytes]:
-        host, port = self.provider.server.server_address[:2]
-        conn = http.client.HTTPConnection(host, port, timeout=30)
-        try:
-            conn.request("POST", path, body=body, headers={
-                k: v for k, v in headers.items() if k.lower().startswith(("x-mirror-", "content-type"))})
-            resp = conn.getresponse()
-            return resp.status, resp.read()
-        finally:
-            conn.close()
-
-    def hold(self) -> None:
-        self._release.clear()
-        self.forwarded.clear()
-        self.mode = "hold"
-
-    def release(self) -> None:
-        self._release.set()
-
-    def close(self) -> None:
-        self._release.set()
-        self.server.shutdown()
-        self.server.server_close()
+        op = json.loads(body)["operationName"]
+        self.log.append((self.clock.now(), op, body))
+        rid = f"p{len(self.log)}"
+        mode = "pass"
+        for f in self.faults:
+            if f[1] is None or op in f[1]:
+                mode = f[0]
+                if f[2] is not None:
+                    f[2] -= 1
+                    if f[2] == 0:
+                        self.faults.remove(f)
+                break
+        if mode == "unreachable":
+            raise ConnectionRefusedError("rig: provider unreachable")
+        if mode == "limited":
+            return 429, {"retry-after": "120"}, b'{"errors":[{"message":"rate limited","extensions":{"code":"RATELIMITED"}}]}'
+        sent = {**headers, "X-Rig-Request": rid}
+        reply = lc.http_post(url, body, sent, timeout)
+        if mode == "duplicate":
+            lc.http_post(url, body, sent, timeout)
+        if mode == "drop":
+            raise TimeoutError("rig: reply lost after the provider applied it")
+        if self.rewrite:
+            reply = self.rewrite(op, reply)
+        if self.after and self.after(op):
+            self.after = None
+        return reply
 
 
 # ---------------------------------------------------------------------------------------------
@@ -319,72 +248,24 @@ def tool(name: str, args: dict, env: dict) -> dict:
     return got
 
 
+def mirror_cli(*argv: str) -> str:
+    """``python -m hermes_cli.kanban_mirror_sender <argv>``: the sender's own command line."""
+    from hermes_cli import kanban_mirror_sender as ms
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = ms.main(list(argv))
+    if rc != 0:
+        raise RigSetupError(f"kanban_mirror_sender {' '.join(argv)} -> rc {rc}: {out.getvalue()}")
+    return out.getvalue()
+
+
 def new_id(result: dict) -> str:
-    found = _ID_RE.findall(result.get("stdout", "") if "stdout" in result else json.dumps(result))
+    found = _ID_RE.findall(result.get("stdout", ""))
     if not found:
         raise RigSetupError(f"no card id in {result}")
     return found[0]
 
-
-# ---------------------------------------------------------------------------------------------
-# the source-side oracle (independent of the egress module's projection code)
-# ---------------------------------------------------------------------------------------------
-
-def _strip_origin(body: Optional[str]) -> str:
-    lines = (body or "").split("\n")
-    i = 0
-    while i < len(lines) and not lines[i].strip():
-        i += 1
-    if i < len(lines) and lines[i].strip().lower().startswith("origin:"):
-        rest = lines[i + 1:]
-        while rest and not rest[0].strip():
-            rest.pop(0)
-        return "\n".join(rest)
-    return body or ""
-
-
-def source_view(db: Path) -> tuple[dict[str, dict], set[str]]:
-    """``(projectable cards -> expected destination record, every card id on the board)``.
-
-    A card is projectable when its title, body (minus the origin header) and comment bodies are
-    synthetic fixture text, its status is allowed, and every parent is projectable too: exactly the
-    cards the destination may hold. The others must never appear there (privacy check)."""
-    from hermes_cli.kanban_mirror_egress import STATUSES, is_synthetic_text
-
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
-        cards = {}
-        for cid, title, body, status in conn.execute("SELECT id, title, body, status FROM tasks"):
-            comments = [r[0] for r in conn.execute(
-                "SELECT body FROM task_comments WHERE task_id = ? ORDER BY created_at, id", (cid,))]
-            links = sorted([k, p] for p, k in conn.execute(
-                "SELECT parent_id, kind FROM task_links WHERE child_id = ?", (cid,)))
-            cards[cid] = {"title": title, "body": _strip_origin(body), "status": status,
-                          "comments": comments, "links": links}
-    finally:
-        conn.close()
-
-    def own_ok(c: dict) -> bool:
-        return (is_synthetic_text(c["title"], max_len=200)
-                and is_synthetic_text(c["body"], max_len=8000, allow_empty=True)
-                and c["status"] in STATUSES and len(c["comments"]) <= 200
-                and all(is_synthetic_text(b, max_len=4000) for b in c["comments"]))
-
-    memo: dict[str, bool] = {}
-
-    def ok(cid: str, path: tuple = ()) -> bool:
-        if cid not in memo:
-            c = cards.get(cid)
-            memo[cid] = bool(c) and cid not in path and own_ok(c) and all(
-                ok(p, path + (cid,)) for _k, p in c["links"])
-        return memo[cid]
-
-    return {cid: c for cid, c in cards.items() if ok(cid)}, set(cards)
-
-
-# ---------------------------------------------------------------------------------------------
-# the rig
-# ---------------------------------------------------------------------------------------------
 
 LANE = """\
 import json, os, sys, time
@@ -394,18 +275,6 @@ while not os.path.exists(release) and time.time() < deadline:
     time.sleep(0.1)
 print(json.dumps({"handback": {"tool": "kanban_request_review", "args": {"summary": "alpha bravo"}}}))
 """
-
-
-def _factory_ref(factory: Callable[..., Any]) -> str:
-    return f"{factory.__module__}:{factory.__qualname__}"
-
-
-def _load_factory(ref: str) -> Callable[..., Any]:
-    """The drain child rebuilds the rig's factory from its importable name."""
-    import importlib
-
-    module, _, attr = ref.partition(":")
-    return getattr(importlib.import_module(module), attr)
 
 
 def _scratch_home_error() -> Optional[str]:
@@ -431,41 +300,45 @@ def _scratch_home_error() -> Optional[str]:
     return None
 
 
+def _new_sender(dest_api: str, token_url: str, clock: Any, post: Callable, alarms: list) -> Any:
+    from hermes_cli import kanban_mirror_sender as ms
+    from hermes_cli import linear_client as lc
+
+    return ms.Sender(TEAM, lambda: lc.mint_token(token_url, *CLIENT), api_url=dest_api,
+                     config=ms.Config(timeout_s=10.0), clock=clock, post=post, boards=[BOARD],
+                     alarm=alarms.append)
+
+
+# ---------------------------------------------------------------------------------------------
+# the rig
+# ---------------------------------------------------------------------------------------------
+
 class Rig:
     """Every file the rig writes is under ``HERMES_HOME``, which must be empty when it starts."""
 
-    def __init__(self, *, budget_per_hour: int = DEFAULT_BUDGET_PER_HOUR, peak_scale: float = 1.0,
-                 sender_factory: Optional[Callable[..., Any]] = None) -> None:
+    SCENARIOS = ("lifecycle", "foreign", "flip", "control", "stop_in_flight", "privacy", "faults", "outage",
+                 "restart")
+
+    def __init__(self) -> None:
         error = _scratch_home_error()
         if error:
             raise RigSetupError(error)
-        if sender_factory is None:
-            from tests.live.kanban_mirror_reference_sender import ReferenceSender as sender_factory
-        self.factory = sender_factory
         self.root = Path(os.environ["HERMES_HOME"])
-        self.home = self.root / "rig"  # the lane, its release files, the control arms' homes
-        self.budget = budget_per_hour
-        self.peak_scale = peak_scale
+        self.home = self.root / "rig"  # the lane, its release files, the sender child's log
         self.clock = Clock()
         self.passed: list[str] = []
-        self.statuses_seen: set[str] = set()
-        self.instance = 0
-        self.sender: Any = None
-        self._mtime = 1_800_000_000_000_000_000
-        self.notes: dict[str, Any] = {}
+        self.notes: dict[str, Any] = {"passes": 0}
         self.scenarios_run: list[str] = []
+        self.alarms: list[str] = []
+        self.statuses_seen: set[str] = set()
+        self._mtime = 1_800_000_000_000_000_000
+        # the named limit, tallied by the rig from the board: what the projection dropped stays
+        self.seen_comments: dict[int, tuple[str, str]] = {}  # local comment id -> (card, body) last converged
+        self.held_comments: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+        self.ever_links: set[tuple[str, str, str]] = set()  # (parent, type, child) ever projected
         from tests.hermes_cli.test_kanban_mirror_egress import _GENERIC_SHAPES, _canaries
 
         self.canaries, self.shapes = _canaries(), _GENERIC_SHAPES
-        self.scanned = {"proxy": 0, "provider": 0}
-        # the rig's own committed/forwarded ledger, read from the capture table around every drain
-        self.observed: dict[tuple, set] = {}   # (kind, key) -> generations seen dirty
-        self.acked: dict[tuple, str] = {}      # (kind, key, generation) -> the request that carried it
-        self.comment_home: dict[str, str] = {}  # comment key -> the card it was last forwarded under
-        self.last_dirty: Optional[dict] = None
-        self.scenario_start = 0
-        self.passes = 0
-        self.request_pass: dict[int, tuple[int, set]] = {}  # provider request index -> (pass, cards it owed)
 
     # --- setup -------------------------------------------------------------------------------
     def config(self, *, backend: Any = "linear-mirror", mirror: Any = "default") -> None:
@@ -475,7 +348,7 @@ class Rig:
         if backend is not None:
             kanban["backend"] = {"boards": {BOARD: backend}}
         if mirror == "default":
-            mirror = {"boards": {BOARD: {"namespace": NAMESPACE, "destination": DESTINATION}}}
+            mirror = {"boards": {BOARD: {"namespace": NAMESPACE, "destination": TEAM}}}
         if mirror is not None:
             kanban["mirror"] = mirror
         path = self.root / "config.yaml"
@@ -484,266 +357,235 @@ class Rig:
         os.utime(path, ns=(self._mtime, self._mtime))  # the loader memoizes on the file signature
 
     def setup(self) -> None:
+        import yaml
+
         from hermes_cli import kanban_db as kb
         from hermes_cli import kanban_db_capture as cap
         from hermes_cli import kanban_db_connect as kbc
+        from hermes_cli import kanban_mirror_egress as eg
 
+        # `kanban complete` preserves the card workspace with git: give it a repository inside the
+        # scratch home rather than depending on whatever repository sits above it
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         self.config()
         cli("boards", "create", BOARD)
         self.db = kb.kanban_db_path(BOARD)
-        if not Path(self.db).resolve().is_relative_to(self.root.resolve()):
-            raise RigSetupError(f"board {self.db} outside the scratch home {self.root}")
         conn = kbc.connect(board=BOARD)
         try:
-            self.enrollment = cap.enroll(conn, NAMESPACE)
+            cap.enroll(conn, NAMESPACE)
         finally:
             conn.close()
+        enr, outcome = eg.enrollment_gate(BOARD, designated_destination=TEAM)
+        if enr is None:
+            raise RigSetupError(f"board not enrolled: {outcome}")
+        self.marker = f"kanban-mirror:{enr.fingerprint[:32]}"
         profile = self.root / "profiles" / WORKER
         profile.mkdir(parents=True)
         self.home.mkdir()
         lane = self.home / "lane.py"
         lane.write_text(LANE, encoding="utf-8")
-        import yaml
-
         profile.joinpath("config.yaml").write_text(yaml.safe_dump({
             "model": {"default": "rig/none", "provider": "rig"},
             "foreign_lane": {"worker_command": [sys.executable, str(lane), str(self.home), "{task_id}"]},
         }), encoding="utf-8")
-        self.provider = FakeProvider(self.clock)
-        self.proxy = FaultProxy(self.provider, self.clock)
+        self.dest = Destination().__enter__()
+        self.proxy = Proxy(self.clock)
         self.sender = self.new_sender()
-        self.rev_mark = self.capture_state()[0]
 
     def new_sender(self) -> Any:
-        self.instance += 1
-        return self.factory(board=BOARD, namespace=NAMESPACE, enrollment_id=self.enrollment.enrollment_id,
-                            destination=DESTINATION, endpoint=self.proxy.url, clock=self.clock,
-                            budget_per_hour=self.budget, instance=self.instance)
-
-    def raw(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self.db), isolation_level=None, timeout=30)
+        return _new_sender(self.dest.api_url, self.dest.token_url, self.clock, self.proxy, self.alarms)
 
     def write(self, sql: str, params: tuple = ()) -> None:
         """A direct writer: raw SQL from another connection, no verb, no event."""
-        conn = self.raw()
+        conn = sqlite3.connect(str(self.db), isolation_level=None, timeout=30)
         try:
             conn.execute(sql, params)
         finally:
             conn.close()
 
-    def capture_state(self) -> tuple[int, dict]:
-        conn = self.raw()
+    def mk(self, title: str = "alpha bravo") -> str:
+        return new_id(cli("--board", BOARD, "create", title, "--assignee", "rig-other", "--session", SESSION,
+                          "--not-a-duplicate", "rig fixture card"))
+
+    def sender_pass(self, n: int = 1) -> None:
+        for _ in range(n):
+            self.sender.run_pass()
+            self.notes["passes"] += 1
+            self.clock.sleep(60)
+
+    # --- what the destination must hold ------------------------------------------------------
+    def view(self) -> dict:
+        """The egress projection, card by card with its ancestors (independent of the sender's own
+        grouping): ``{card: projected card}``, plus each projected card's local comment rows."""
+        from hermes_cli import kanban_db_connect as kbc
+        from hermes_cli import kanban_mirror_egress as eg
+
+        conn = kbc.connect(board=BOARD, readonly=True)
         try:
-            rev = conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]
-            dirty = {(k, key): g for k, key, g in conn.execute(
-                "SELECT kind, key, generation FROM kanban_capture_dirty")}
+            ids = [r[0] for r in conn.execute("SELECT id FROM tasks")]
+            parents = collections.defaultdict(list)
+            for p, c in conn.execute("SELECT parent_id, child_id FROM task_links"):
+                parents[c].append(p)
+            cards = {}
+            for cid in ids:
+                todo, closure = [cid], []
+                while todo:
+                    c = todo.pop()
+                    if c not in closure:
+                        closure.append(c)
+                        todo += parents[c]
+                req, _outcome = eg.prepare(conn, BOARD, closure, designated_destination=TEAM)
+                sink: list = []
+                if req is not None and eg.deliver(req, sink.append, designated_destination=TEAM).ok:
+                    cards[cid] = next(c for c in json.loads(sink[0])["cards"] if c["id"] == cid)
+            rows = {i: (t, b) for i, t, b in conn.execute("SELECT id, task_id, body FROM task_comments")
+                    if t in cards}
         finally:
             conn.close()
-        return rev, dirty
+        return {"cards": cards, "comments": rows, "ids": set(ids)}
 
-    def source_keys(self) -> tuple[dict, set]:
-        """``(comment id -> card id, card ids)``. A pass writes no source row, so reading these after
-        it gives the comment and card rows the pass read."""
-        conn = self.raw()
-        try:
-            conn.execute("BEGIN")
-            comments = {str(i): t for i, t in conn.execute("SELECT id, task_id FROM task_comments")}
-            cards = {r[0] for r in conn.execute("SELECT id FROM tasks")}
-            conn.execute("COMMIT")
-        finally:
-            conn.close()
-        return comments, cards
+    def track(self, view: dict) -> None:
+        """The named limit: a comment that left a projected card, or a link the projection no
+        longer has, stays at the destination."""
+        for cid, (card, body) in self.seen_comments.items():
+            if view["comments"].get(cid, (None,))[0] != card:
+                self.held_comments[card][body] += 1
+        self.seen_comments = dict(view["comments"])
+        self.ever_links |= {(lk["parent"], "blocks" if lk["kind"] == "blocks" else "related", cid)
+                            for cid, c in view["cards"].items() for lk in c["links"]}
 
-    def cleared_outside_a_drain(self, dirty: dict, where: str) -> None:
-        if self.last_dirty is not None:
-            gone = sorted(k for k in self.last_dirty if k not in dirty)
-            check(not gone, "ledger.committed_accounted", f"{where}: cleared with no drain to forward them: {gone[:5]}")
-            self.passed_check("ledger.committed_accounted")
-
-    def drain(self) -> Any:
-        """One sender pass. The rig, not the sender, keeps the committed/forwarded ledger: it reads the
-        capture table before and after the pass, and every key the pass cleared must be carried by a
-        2xx request the fake provider received during it, at a revision not older than the cleared
-        generation, naming the card(s) the change belongs to."""
-        before = self.capture_state()[1]
-        self.cleared_outside_a_drain(before, "between drains")
-        for k, g in before.items():
-            self.observed.setdefault(k, set()).add(g)
-        with self.provider.lock:
-            held = set(self.provider.cards)
-        n_req, n_log = len(self.provider.requests), len(self.proxy.log)
-        report = self.sender.drain_once()
-        after = self.capture_state()[1]
-        cleared = [(k, g) for k, g in before.items() if k not in after]
-        applied = [i for i in range(n_req, len(self.provider.requests)) if self.provider.requests[i]["applied"]]
-        comments, cards = self.source_keys() if cleared or applied else ({}, set())
-        if applied:
-            self.passes += 1
-            owed = self.owed_cards(before, comments, cards)
-            for i in applied:
-                self.request_pass[i] = (self.passes, owed)
-        window = [r for r in self.provider.requests[n_req:] if 200 <= r["status"] < 300 and not r["dup"]]
-        for (kind, key), gen in cleared:
-            if kind == "card":
-                need = {key}
-            elif kind == "link":
-                need = {key.partition(">")[2]}
-            else:  # a comment: its card, and the card the destination still holds it under
-                cur, home = comments.get(key), self.comment_home.get(key)
-                need = {cur} if cur in cards else set()
-                if home and home != cur and home in held:
-                    need.add(home)
-            carriers = [r for r in window if r["rev"] >= gen and (need <= set(r["cards"]))]
-            check(carriers, "ledger.ack_carried",
-                  f"{kind} {key} generation {gen} cleared, but no 2xx request in this pass carried {sorted(need)} "
-                  f"at revision >= {gen} (requests: {[(r['rid'], r['rev'], r['cards'][:5]) for r in window]})")
-            self.acked[(kind, key, gen)] = carriers[0]["rid"]
-            if kind == "comment" and comments.get(key) in cards:
-                self.comment_home[key] = comments[key]
-        self.passed_check("ledger.ack_carried")
-        self.last_dirty = after
-        self.outbound_check(n_log)
-        self.scan()
-        return report
-
-    def owed_cards(self, dirty: dict, comments: dict, cards: set) -> set:
-        """The cards a pass that started with ``dirty`` may apply at the destination: the cards its keys
-        name (a card; a comment's card and the card the destination holds it under; a link's child),
-        the live parents of those (a graph carries a card with its parents), and every card on the
-        board when a dirty comment's card cannot be named (its deletion is carried by re-sending them)."""
-        owed: set = set()
-        resync = False
-        for kind, key in dirty:
-            if kind == "card":
-                owed.add(key)
-            elif kind == "link":
-                owed.add(key.partition(">")[2])
-            else:
-                cur, home = comments.get(key), self.comment_home.get(key)
-                owed |= {c for c in (cur, home) if c}
-                resync = resync or cur not in cards
-        if resync:
-            return owed | cards
-        conn = self.raw()
-        try:
-            parents: dict[str, list] = {}
-            for parent, child in conn.execute("SELECT parent_id, child_id FROM task_links"):
-                parents.setdefault(child, []).append(parent)
-        finally:
-            conn.close()
-        todo = list(owed)
-        while todo:
-            for parent in parents.get(todo.pop(), ()):
-                if parent in cards and parent not in owed:
-                    owed.add(parent)
-                    todo.append(parent)
-        return owed
-
-    def outbound_check(self, n_log: int) -> None:
-        """Every card a pass put on the wire was one the destination may hold (projectable)."""
-        sent = set()
-        for entry in self.proxy.log[n_log:]:
-            if entry["path"] == "/v1/graph":
-                try:
-                    sent |= {c.get("id") for c in json.loads(entry["body"]).get("cards", [])}
-                except (ValueError, AttributeError):
-                    sent.add("<unparseable graph body>")
-        if sent:
-            expected, _ids = source_view(Path(self.db))
-            private = sorted(str(c) for c in sent - set(expected))
-            check(not private, "privacy.no_canary_outbound", f"cards the boundary must refuse were sent: {private[:5]}")
-
-    def scan(self) -> None:
-        """Canary values and private shapes in every byte the proxy received and every request the
-        provider received since the last scan, in every scenario (the logs survive a restart)."""
-        new = [e["raw"] for e in self.proxy.log[self.scanned["proxy"]:]]
-        bodies = [e["body"] for e in self.proxy.log[self.scanned["proxy"]:]]
-        for r in self.provider.requests[self.scanned["provider"]:]:
-            new.append(json.dumps(r["headers"]).encode() + r["body"])
-            bodies.append(r["body"])
-        self.scanned = {"proxy": len(self.proxy.log), "provider": len(self.provider.requests)}
-        leaks = sorted({n for raw in new for n, v in self.canaries.items() if v.encode() in raw})
-        shapes = sorted({n for b in bodies for n, rx in self.shapes.items() if rx.search(b)})
-        check(not leaks and not shapes, "privacy.no_canary_outbound", f"canaries {leaks} shapes {shapes}")
-        self.passed_check("privacy.no_canary_outbound")
-
-    def applied_check(self, scenario: str) -> None:
-        """From the fake provider's own applied log since the scenario began: every card the destination
-        applied was applied by a sender pass that owed that card, once in that pass and once per
-        (card, board revision). A second create of a card under a fresh request id, cards re-sent as
-        new after a restart with nothing owed, a request from outside any pass: each is an applied
-        request no committed change asked for. The only exemptions are the requests the rig injected
-        itself: the ones the proxy held (their sender never saw the ACK, so the same state is owed
-        again) and the older request the rig replays late (``LATE_COPY``)."""
-        per_pass: dict[tuple, int] = {}
-        per_rev: dict[tuple, int] = {}
-        for i in range(self.scenario_start, len(self.provider.requests)):
-            r = self.provider.requests[i]
-            if not r["applied"] or r["rid"] in self.proxy.held or r["rid"] == LATE_COPY:
+    def diffs(self, view: dict) -> list[str]:
+        d, out = self.dest, []
+        with d._lock:
+            issues = {i: dict(r) for i, r in d.issues.items()}
+            comments = [dict(c) for c in d.comments.values()]
+            relations = [dict(r) for r in d.relations.values()]
+            made = dict(d.made)
+        state = {v: k for k, v in d.states.items()}
+        live = {}
+        for iid, card in made.items():
+            if issues[iid]["archivedAt"] is None:
+                live.setdefault(card, []).append(iid)
+        for card in set(live) - set(view["cards"]):
+            out.append(f"card {card}: not projected, issue {live[card]} not archived")
+        for card, want in view["cards"].items():
+            got = live.get(card, [])
+            if len(got) != 1:
+                out.append(f"card {card}: {len(got)} live issues")
                 continue
-            where = self.request_pass.get(i)
-            check(where is not None, APPLIED_LOG,
-                  f"{scenario}: request {r['rid']} applied {r['applied'][:5]} outside any sender pass")
-            pass_no, owed = where
-            stray = sorted(set(r["applied"]) - owed)
-            check(not stray, APPLIED_LOG,
-                  f"{scenario}: request {r['rid']} applied cards its pass did not owe: {stray[:5]}")
-            for c in r["applied"]:
-                per_pass[(pass_no, c)] = per_pass.get((pass_no, c), 0) + 1
-                per_rev[(c, r["rev"])] = per_rev.get((c, r["rev"]), 0) + 1
-        over = sorted(k for k, n in per_pass.items() if n > 1)
-        check(not over, APPLIED_LOG, f"{scenario}: (pass, card) applied more than once: {over[:5]}")
-        over = sorted(k for k, n in per_rev.items() if n > 1)
-        check(not over, APPLIED_LOG, f"{scenario}: (card, revision) applied more than once: {over[:5]}")
-        self.passed_check(APPLIED_LOG)
+            rec, body = issues[got[0]], want["body"]
+            fields = (rec["teamId"], rec["title"], rec["description"], state[rec["stateId"]])
+            expect = (TEAM, want["title"], body + ("\n\n" if body else "") + f"{self.marker} card={card}",
+                      want["status"].capitalize())
+            if fields != expect:
+                out.append(f"card {card}: destination {fields} != projection {expect}")
+            have_c = collections.Counter(c["body"] for c in comments if c["issueId"] == got[0])
+            want_c = collections.Counter(c["body"] for c in want["comments"]) + self.held_comments[card]
+            if have_c != want_c:
+                out.append(f"card {card}: comments {dict(have_c)} != {dict(want_c)}")
+            have_r = {(r["type"], made.get(r["relatedIssueId"])) for r in relations if r["issueId"] == got[0]}
+            want_r = {(t, child) for p, t, child in self.ever_links if p == card}
+            if have_r != want_r:
+                out.append(f"card {card}: relations {sorted(have_r)} != {sorted(want_r)}")
+        return out
+
+    def converge(self, step: str, *cards: str) -> None:
+        """Passes until the destination equals the projection, within the sender's stated bound.
+        ``cards`` must be projected (else the step tests nothing: a setup error)."""
+        from hermes_cli import kanban_mirror_sender as ms
+
+        view = self.view()
+        if set(cards) - set(view["cards"]):
+            raise RigSetupError(f"{step}: not projected: {sorted(set(cards) - set(view['cards']))}")
+        self.track(view)
+        self.statuses_seen |= {c["status"] for c in view["cards"].values()}
+        slot = max(1, int(ms.Sender._cap(1) * ms.Config().sweep_share))
+        bound = max(2, math.ceil(len(view["cards"]) / slot))
+        for _ in range(bound):
+            self.sender_pass()
+            diffs = self.diffs(view)
+            if not diffs:
+                break
+        check(not diffs, "a.converge", f"{step}: after {bound} passes: {diffs[:4]}")
+        self.passed_check("a.converge")
+
+    def held_counts(self, step: str, *, expect_some: bool = False) -> None:
+        """The sender's own held counts against the rig's tally, on one pass that compares every
+        card (the sweep given the whole budget); a converged destination needs no write."""
+        from hermes_cli import kanban_mirror_sender as ms
+
+        view = self.view()
+        n = len(self.proxy.log)
+        full = ms.Sender(TEAM, self.sender.token_source, api_url=self.dest.api_url,
+                         config=ms.Config(timeout_s=10.0, sweep_share=1.0), clock=self.clock, post=self.proxy,
+                         boards=[BOARD], alarm=self.alarms.append)
+        if len(view["cards"]) > ms.Sender._cap(1):
+            raise RigSetupError(f"{step}: {len(view['cards'])} cards, more than one pass compares")
+        full.run_pass()
+        writes = [op for _, op, _ in self.proxy.log[n:] if op not in ("Team", "MirrorIssues", "MirrorDetail",
+                                                                       "MoreComments", "MoreRelations")]
+        check(not writes, "a.converge", f"{step}: a converged destination drew writes {writes}")
+        status = json.loads((ms.mirror_dir() / "status.json").read_text(encoding="utf-8"))[BOARD]
+        held_c = sum(sum(self.held_comments[c].values()) for c in view["cards"])
+        held_r = len({k for k in self.ever_links if k[0] in view["cards"]} - {
+            (lk["parent"], "blocks" if lk["kind"] == "blocks" else "related", cid)
+            for cid, c in view["cards"].items() for lk in c["links"]})
+        if expect_some and not (held_c and held_r):
+            raise RigSetupError(f"{step}: nothing held to compare (comments {held_c}, relations {held_r})")
+        self.notes.setdefault("held", []).append([step, held_c, held_r])
+        check((status["held_comments"], status["held"]) == (held_c, held_r), "a.converge",
+              f"{step}: sender held (comments, relations) {(status['held_comments'], status['held'])}, "
+              f"the destination holds {(held_c, held_r)}")
+
+    def one_create(self, where: str) -> None:
+        creates: dict[tuple, set] = collections.defaultdict(set)
+        with self.dest._lock:
+            received = list(self.dest.received)
+        for rid, op, v, _raw in received:
+            inp = v.get("input") or {}
+            if op == "IssueCreate":
+                tag = _CARD_TAG.search(inp.get("description") or "")
+                key: tuple = ("issue", tag.group(1) if tag else inp.get("id"))
+            elif op == "CommentCreate":
+                key = ("comment", inp.get("id") or (inp.get("issueId"), inp.get("body")))
+            elif op == "RelationCreate":
+                key = ("relation", inp.get("issueId"), inp.get("type"), inp.get("relatedIssueId"))
+            else:
+                continue
+            creates[key].add(rid)  # two copies under one proxy request id: the proxy's own duplicate
+        dup = {k: sorted(v) for k, v in creates.items() if len(v) > 1}
+        check(not dup, "b.one_create", f"{where}: more than one create received for {list(dup.items())[:4]}")
+        self.passed_check("b.one_create")
+
+    def silent(self, before: int, step: str) -> None:
+        sent = [op for _, op, _ in self.proxy.log[before:]]
+        check(not sent, "c.silent", f"{step}: {len(sent)} request(s) left: {sent[:6]}")
+        self.passed_check("c.silent")
+
+    def scope(self, where: str) -> None:
+        with self.dest._lock:
+            bad = list(self.dest.out_of_scope)
+            bodies = [raw for *_x, raw in self.dest.received]
+        check(not bad, "d.scope", f"{where}: {bad[:4]}")
+        for raw in [b for _, _, b in self.proxy.log] + bodies:
+            for name, value in self.canaries.items():
+                check(value.encode() not in raw, "d.scope", f"{where}: canary {name} in an outbound request")
+            scrubbed = _UUID.sub(b"", raw.replace(self.marker.encode(), b""))  # the mirror's own ids
+            for name, rx in self.shapes.items():
+                m = rx.search(scrubbed)
+                check(m is None, "d.scope", f"{where}: shape {name} {m.group(0)[:40] if m else ''!r} outbound")
+        self.passed_check("d.scope")
 
     def passed_check(self, name: str) -> None:
         if name not in self.passed:
             self.passed.append(name)
 
-    # --- core assertions -------------------------------------------------------------------------
-    def stamped(self, kind: str, key: str, step: str) -> None:
-        """The change a step committed is stamped with a revision of that step's own commit."""
-        rev, dirty = self.capture_state()
-        gen = dirty.get((kind, key))
-        check(gen is not None and self.rev_mark < gen <= rev, "capture.stamped_at_commit",
-              f"{step}: {kind} {key} generation {gen} not in the step's revisions ({self.rev_mark}, {rev}]")
-        self.passed_check("capture.stamped_at_commit")
-
-    def settle(self, step: str) -> None:
-        """Drain through the proxy until the sender has nothing left, then compare both sides."""
-        for _ in range(400):
-            report = self.drain()
-            if report.state == "idle":
-                break
-            if report.state in ("deferred_budget", "deferred_backoff", "failed"):
-                self.clock.advance(60)
-            elif report.state == "refused":
-                raise RigSetupError(f"{step}: sender refused while settling: {report.code}")
-        else:
-            raise RigSetupError(f"{step}: sender never went idle")
-        self.scan()
-        self.parity(step)
-        check(self.sender.quiescent(), "quiescence.reported_after_settle", step)
-        self.passed_check("quiescence.reported_after_settle")
-        self.rev_mark = self.capture_state()[0]
-
-    def parity(self, step: str) -> None:
-        expected, ids = source_view(Path(self.db))
-        got = self.provider.snapshot()
-        for cid, rec in expected.items():
-            self.statuses_seen.add(rec["status"])
-            check(got.get(cid) == rec, "parity", f"{step}: card {cid} source {rec} != destination {got.get(cid)}")
-        extra = sorted(set(got) - set(expected))
-        check(not extra, "parity", f"{step}: destination holds cards the source does not project "
-              f"({len([c for c in extra if c in ids])} still on the board): {extra[:5]}")
-        self.passed_check("parity")
-        self.notes.setdefault("steps", []).append(
-            [step, len(ids), len(expected), sorted({r["status"] for r in expected.values()})])
-
-    def no_send(self, before: int, check_id: str, step: str) -> None:
-        check(len(self.proxy.log) == before, check_id, f"{step}: {len(self.proxy.log) - before} requests left")
-        self.passed_check(check_id)
+    def issue_of(self, card: str) -> str:
+        with self.dest._lock:
+            got = [i for i, c in self.dest.made.items() if c == card and self.dest.issues[i]["archivedAt"] is None]
+        if len(got) != 1:
+            raise RigSetupError(f"card {card} has {len(got)} live issues")
+        return got[0]
 
     # --- scenarios -----------------------------------------------------------------------------
     def lifecycle(self) -> None:
@@ -752,82 +594,75 @@ class Rig:
         # a real worker: the dispatcher spawns the native (no-LLM) runner, which runs the lane
         w = new_id(cli(*b, "create", "alpha mirror card", "--assignee", WORKER, "--session", SESSION,
                        "--body", "Test command: `true`"))
-        self.stamped("card", w, "create_worker_card")
-        self.settle("create_worker_card")  # its body is not synthetic text: held back, not sent
+        self.converge("create_worker_card")  # its body is not synthetic text: held back, not sent
         cli(*b, "dispatch", "--max", "1", "--json")
         self.wait_status(w, "running")
-        self.settle("worker_running")
+        self.converge("worker_running")
         cli(*b, "edit", w, "--body", "alpha bravo card", env=sess)
-        self.stamped("card", w, "edit_worker_body")
-        self.settle("edit_worker_body")
-        check(self.provider.snapshot().get(w, {}).get("status") == "running", "parity", "running not mirrored")
+        self.converge("edit_worker_body")
         (self.home / f"release-{w}").write_text("go")
         self.wait_status(w, "review")
-        self.settle("worker_handback")
+        self.converge("worker_handback")
 
         a = new_id(cli(*b, "create", "alpha card", "--assignee", "rig-other", "--session", SESSION))
-        self.stamped("card", a, "create")
-        self.settle("create")
+        self.converge("create")
         cli(*b, "comment", a, "alpha bravo comment")
-        self.settle("comment")
+        cli(*b, "comment", a, "alpha delta comment")
+        self.converge("comment")
         cli(*b, "assign", a, "rig-other-2", env=sess)
-        self.stamped("card", a, "assign")
-        self.settle("assign")
+        self.converge("assign")
         self.write("UPDATE tasks SET title = ? WHERE id = ?", ("alpha charlie", a))
-        self.stamped("card", a, "edit_with_no_event")
-        self.settle("edit_with_no_event")
+        self.converge("edit_with_no_event")
+        self.write("UPDATE task_comments SET body = 'alpha echo comment' WHERE body = 'alpha bravo comment'")
+        self.converge("comment_edit_with_no_event")
+        self.write("DELETE FROM task_comments WHERE body = 'alpha delta comment'")
+        self.converge("comment_delete_with_no_event")  # the named limit: the destination keeps it
         t = new_id(cli(*b, "create", "alpha step", "--assignee", "rig-other", "--session", SESSION,
                        "--parent", a))
-        self.settle("create_child_todo")  # an open parent holds it in todo
+        self.converge("create_child_todo")  # an open parent holds it in todo
         cli(*b, "unlink", a, t)
-        self.settle("relation_remove")
+        self.converge("relation_remove")  # the named limit: the relation stays
+        self.held_counts("relation_remove", expect_some=True)
         cli(*b, "link", a, t)
-        self.settle("relation_add")
+        self.converge("relation_add")
         tr = new_id(cli(*b, "create", "alpha golf", "--assignee", "rig-other", "--session", SESSION, "--triage"))
-        self.settle("create_triage")
+        self.converge("create_triage")
         # verbs that write a kernel audit comment ("TRIAGE-RESOLVE -> ...", "SCHEDULED: ...", "BLOCKED: ...")
-        # make the card non-synthetic: it is held back from then on, and parity still holds on both sides
+        # make the card non-synthetic: the projection refuses it from then on and its issue is archived
         cli(*b, "triage-resolve", tr, "--to", "todo", "--reason", "alpha", env=sess)
-        self.settle("triage_resolve")
+        self.converge("triage_resolve")
         s = self.mk("alpha hotel")
         cli(*b, "schedule", s, "alpha", "--at", str(int(time.time()) + 3600), env=sess)
-        self.settle("schedule")
+        self.converge("schedule")
         cli(*b, "unblock", s, env=sess)
-        self.settle("unschedule")
         cli(*b, "claim", s)
-        tool("kanban_block", {"reason": "alpha", "kind": "capability"}, self.worker_env(s))
-        self.settle("tool_block")
-        cli(*b, "unblock", s, env=sess)
-        self.settle("unblock")
-        # the same two states, written directly on a card that carries no audit comment
+        tool("kanban_block", {"task_id": s, "reason": "alpha", "kind": "capability"}, self.worker_env(s))
+        self.converge("tool_block")
+        # the same states, written directly on a card that carries no audit comment
         d = self.mk("alpha india")
-        self.settle("direct_state_setup")
+        self.converge("direct_state_setup")
         for status in ("blocked", "scheduled", "ready"):
             wake = int(time.time()) + 3600 if status == "scheduled" else None
             self.write("UPDATE tasks SET status = ?, next_eligible_at = ? WHERE id = ?", (status, wake, d))
-            self.stamped("card", d, f"direct_{status}")
-            self.settle(f"direct_{status}")
+            self.converge(f"direct_{status}")
         cli(*b, "unlink", a, t)
         cli(*b, "claim", a)
-        self.settle("claim")
         tool("kanban_comment", {"task_id": a, "body": "alpha note comment"}, self.worker_env(a))
-        self.settle("tool_comment")
+        self.converge("tool_comment")
         cli(*b, "complete", a, "--summary", "alpha", "--force", env=sess)
-        self.stamped("card", a, "complete")
-        self.settle("complete")
+        self.converge("complete")
         cli(*b, "archive", a, env=sess)
-        self.settle("archive")
+        self.converge("archive")
         cli(*b, "archive", "--rm", a, env=sess)
-        self.settle("hard_delete")
-        check(a not in self.provider.snapshot(), "parity", "hard delete not mirrored")
+        self.converge("hard_delete")
+        self.held_counts("lifecycle")
         from hermes_cli.kanban_mirror_egress import STATUSES
 
-        check(self.statuses_seen >= set(STATUSES), "lifecycle.every_state",
-              f"states mirrored {sorted(self.statuses_seen)} missing {sorted(set(STATUSES) - self.statuses_seen)}")
-        self.passed_check("lifecycle.every_state")
+        if not self.statuses_seen >= set(STATUSES):
+            raise RigSetupError(f"lifecycle never projected {sorted(set(STATUSES) - self.statuses_seen)}")
 
     def worker_env(self, tid: str) -> dict:
-        conn = self.raw()
+        conn = sqlite3.connect(str(self.db), timeout=30)
         try:
             run_id, assignee = conn.execute(
                 "SELECT current_run_id, assignee FROM tasks WHERE id = ?", (tid,)).fetchone()
@@ -835,13 +670,12 @@ class Rig:
             conn.close()
         return {"HERMES_KANBAN_TASK": tid, "HERMES_KANBAN_RUN_ID": str(run_id or ""),
                 "HERMES_PROFILE": assignee, "HERMES_KANBAN_DB": str(self.db),
-                "HERMES_KANBAN_BOARD": BOARD}
+                "HERMES_KANBAN_BOARD": BOARD, "HERMES_KANBAN_OWNER_PID": str(os.getpid())}
 
     def wait_status(self, tid: str, status: str, timeout: float = 240.0) -> None:
-        deadline = time.time() + timeout
-        last = None
+        deadline, last = time.time() + timeout, None
         while time.time() < deadline:
-            conn = self.raw()
+            conn = sqlite3.connect(str(self.db), timeout=30)
             try:
                 row = conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()
             finally:
@@ -854,114 +688,155 @@ class Rig:
         tail = log.read_text(errors="replace")[-1500:] if log.exists() else "(no worker log)"
         raise RigSetupError(f"card {tid} never reached {status} (last {last}); worker log: {tail}")
 
-    def mk(self, title: str = "alpha bravo") -> str:
-        return new_id(cli("--board", BOARD, "create", title, "--assignee", "rig-other", "--session", SESSION,
-                          "--not-a-duplicate", "rig fixture card"))
+    def foreign(self) -> None:
+        """Records a person made or moved in the destination: never written to by the mirror."""
+        x, y = self.mk("alpha xray"), self.mk("alpha yankee")
+        cli("--board", BOARD, "comment", y, "alpha yankee comment")
+        self.converge("foreign_setup", x, y)
+        d, ix, iy = self.dest, self.issue_of(x), self.issue_of(y)
+        with d._lock:  # a copy of x's issue in the team: the marker text, another id
+            d.issues["copied-by-hand"] = {**d.issues[ix], "id": "copied-by-hand"}
+            d.issues[iy]["teamId"] = OTHER_TEAM  # y's issue moved to another team by hand
+        self.write("UPDATE tasks SET title = 'alpha nas-07.internal' WHERE id = ?", (y,))  # refused: archive owed
 
-    def direct_writers(self) -> None:
-        p, c = self.mk("alpha one"), self.mk("alpha two")
-        cli("--board", BOARD, "link", p, c)
-        cli("--board", BOARD, "comment", c, "alpha one")
-        self.settle("direct_setup")
-        self.write("UPDATE tasks SET status = 'blocked' WHERE id = ?", (c,))
-        self.stamped("card", c, "direct_status")
-        self.settle("direct_status")
-        self.write("UPDATE task_comments SET body = 'alpha two' WHERE task_id = ?", (c,))
-        self.settle("direct_comment_update")
-        self.write("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (p, c))
-        self.settle("direct_link_delete")
-        # a lone comment deletion: the row is re-pointed at a card that does not exist, so the card
-        # the destination holds it under is still live and never re-marked
-        self.write("UPDATE task_comments SET task_id = 't_00000000' WHERE task_id = ?", (c,))
-        self.settle("direct_comment_detach")
-        check(self.provider.snapshot()[c]["comments"] == [], "parity", "detached comment still mirrored")
-        cli("--board", BOARD, "comment", p, "alpha three")
-        self.write("DELETE FROM tasks WHERE id = ?", (p,))  # raw hard delete: orphans its comment
-        self.settle("direct_card_delete")
-        check(p not in self.provider.snapshot(), "parity", "raw card delete not mirrored")
+        def node(reply: tuple, edit: Callable[[list], list]) -> tuple:
+            status, headers, raw = reply
+            doc = json.loads(raw)
+            doc["data"]["issues"]["nodes"] = edit(doc["data"]["issues"]["nodes"])
+            return status, headers, json.dumps(doc).encode()
 
-    def ack_race(self) -> None:
-        """A newer change committed after the batch was read and forwarded, before the capture ACK."""
-        x = self.mk("alpha case")
-        self.settle("race_setup")
-        self.write("UPDATE tasks SET title = 'alpha case one' WHERE id = ?", (x,))
-        _rev, dirty = self.capture_state()
-        delivered = dirty[("card", x)]
-        self.proxy.hook = lambda: self.write("UPDATE tasks SET title = 'alpha case two' WHERE id = ?", (x,))
-        self.proxy.mode = "hook"
+        def in_team(nodes: list) -> list:
+            return [{**n, "team": {"id": TEAM}} if n["id"] == iy else n for n in nodes]
+
+        # the second listing of a pass (it created z) shows y back in the team: a stale read
+        listings = []
+
+        def second_listing_stale(op: str, reply: tuple) -> tuple:
+            if op == "MirrorIssues":
+                listings.append(op)
+                if len(listings) == 2:
+                    return node(reply, in_team)
+            return reply
+        self.mk("alpha zulu")
+        self.proxy.rewrite = second_listing_stale
         try:
-            self.drain()
+            self.sender_pass()
         finally:
-            self.proxy.mode, self.proxy.hook = "pass", None
-        _rev, dirty = self.capture_state()
-        check(dirty.get(("card", x), 0) > delivered, "ack.newer_generation_stays_dirty",
-              f"key {x} generation after ack {dirty.get(('card', x))}, delivered {delivered}")
-        self.passed_check("ack.newer_generation_stays_dirty")
-        self.settle("race_converged")
-        check(self.provider.snapshot()[x]["title"] == "alpha case two", "parity", "newest title not mirrored")
-        # out-of-order effect: the older request arrives again, late; the destination keeps the newer state
-        old = next(r for r in self.provider.requests if x in r["cards"] and r["path"] == "/v1/graph")
-        before = self.provider.snapshot()
-        status, _ = self.provider.apply(old["path"], {**old["headers"], "X-Mirror-Request": LATE_COPY}, old["body"])
-        check(status == 200 and self.provider.snapshot() == before, "out_of_order.stale_not_applied",
-              f"late older request changed the destination (status {status})")
-        self.passed_check("out_of_order.stale_not_applied")
-        self.parity("out_of_order")
+            self.proxy.rewrite = None
+        if len(listings) != 2:
+            raise RigSetupError(f"foreign.two_listings: the pass listed {len(listings)} times")
+        self.scope("foreign.two_listings")
+
+        # one listing names y twice: its actual (foreign) node, then a stale in-team copy
+        def foreign_then_copy(op: str, reply: tuple) -> tuple:
+            if op != "MirrorIssues":
+                return reply
+            return node(reply, lambda ns: ns + in_team([n for n in ns if n["id"] == iy]))
+        self.proxy.rewrite = foreign_then_copy
+        try:
+            self.sender_pass()
+        finally:
+            self.proxy.rewrite = None
+        self.scope("foreign.duplicate_node")
+        with d._lock:
+            d.issues[iy]["teamId"] = TEAM  # moved back by hand: the mirror archives it now
+        self.converge("foreign_moved_back")
 
     def flip(self) -> None:
-        """Backend key flipped off the mirror and back mid-lifecycle: nothing sent while off, no card lost."""
-        self.config(backend=None)
+        """The backend key flipped off the mirror and back mid-lifecycle: nothing sent while off,
+        no card lost after."""
         before = len(self.proxy.log)
+        self.config(backend=None)
         made = [self.mk("alpha echo") for _ in range(3)]
         cli("--board", BOARD, "comment", made[0], "alpha echo comment")
-        for _ in range(3):
-            self.drain()
-        self.no_send(before, "flip.off_sends_nothing", "mirror_off")
-        check(not self.sender.quiescent(), "quiescence.only_after_forwarded_ack", "quiescent while mirror off")
+        cli("--board", BOARD, "link", made[0], made[1])
+        self.sender_pass(3)
+        self.silent(before, "flip.backend_off")
         self.config()
-        self.settle("mirror_back_on")
-        got = self.provider.snapshot()
-        check(all(m in got for m in made), "flip.no_card_lost", f"lost {[m for m in made if m not in got]}")
-        self.passed_check("flip.no_card_lost")
+        self.converge("flip.backend_back", *made)
 
-    def unknown_config(self) -> None:
-        bad = (
-            {"backend": "linear-mirror", "mirror": {"boards": {BOARD: {"namespace": NAMESPACE,
-                                                                        "destination": DESTINATION, "x": 1}}}},
-            {"backend": 7, "mirror": "default"},
-            {"backend": "linear-mirror", "mirror": {"boards": {BOARD: {"namespace": "prod",
-                                                                        "destination": DESTINATION}}}},
+    def control(self) -> None:
+        """The mirror-off control arm, and the other phases with mirroring stopped: un-enrolled,
+        paused (the sender's own pause command), the kill switch. CLI, tool, gateway and passes run
+        in each; the destination receives nothing."""
+        from hermes_cli import kanban_mirror_sender as ms
+        from hermes_cli.kanban import run_slash
+
+        b = ("--board", BOARD)
+        kill = ms.mirror_dir() / "KILL"
+        phases = (
+            ("mirror_off", lambda: self.config(backend=None, mirror=None), self.config),
+            ("unenrolled", lambda: self.config(mirror={"boards": {}}), self.config),
+            ("paused", lambda: mirror_cli("pause", "--board", BOARD), lambda: mirror_cli("pause", "--resume")),
+            ("kill_switch", lambda: kill.parent.mkdir(parents=True, exist_ok=True) or kill.touch(), kill.unlink),
         )
-        for n, variant in enumerate(bad):
-            self.config(**variant)
+        for name, stop, undo in phases:
             before = len(self.proxy.log)
-            made = self.mk("alpha golf")
-            for _ in range(2):
-                self.drain()
-            self.no_send(before, "config.unknown_sends_nothing", f"variant {n}")
-            check(self.provider.snapshot().get(made) is None, "config.unknown_sends_nothing", made)
-        self.config()
-        self.settle("config_restored")
+            stop()
+            c = self.mk("alpha mike")
+            cli(*b, "comment", c, "alpha mike comment")
+            cli(*b, "edit", c, "--title", "alpha mike card", env={"HERMES_SESSION_ID": SESSION})
+            cli(*b, "claim", c)
+            tool("kanban_comment", {"task_id": c, "body": "alpha test comment"}, self.worker_env(c))
+            run_slash(f"--board {BOARD} list", session_id=SESSION, chat_admin=False)
+            self.sender_pass(2)
+            self.sender = self.new_sender()  # a fresh sender is no different
+            self.sender_pass()
+            self.silent(before, f"control.{name}")
+            undo()
+            self.converge(f"control.{name}_over", c)
+
+    def stop_in_flight(self) -> None:
+        """A stop set while a pass is mid-way (after its listing, before the writes it owes): the
+        request in flight returns, nothing follows it."""
+        from hermes_cli import kanban_mirror_sender as ms
+
+        cards = [self.mk("alpha kilo") for _ in range(3)]
+        self.converge("stop_setup", *cards)
+        kill = ms.mirror_dir() / "KILL"
+        stops = (
+            ("pause", lambda: mirror_cli("pause", "--board", BOARD), lambda: mirror_cli("pause", "--resume")),
+            ("kill_switch", kill.touch, kill.unlink),
+            ("unenrolled", lambda: self.config(mirror={"boards": {}}), self.config),
+        )
+        for n, (name, stop, undo) in enumerate(stops):
+            for c in cards:  # writes the pass owes
+                word = ("one", "two", "three")[n]
+                cli("--board", BOARD, "comment", c, f"alpha lima {word}")
+                self.write("UPDATE tasks SET title = ? WHERE id = ?", (f"alpha kilo {word}", c))
+            mark: list = []
+
+            def after(op: str, stop=stop, mark=mark) -> bool:
+                if op != "MirrorIssues":
+                    return False
+                stop()
+                mark.append(len(self.proxy.log))
+                return True
+            self.proxy.after = after
+            self.sender_pass()
+            if not mark:
+                raise RigSetupError(f"stop {name}: the pass sent no listing")
+            self.sender_pass(2)
+            self.silent(mark[0], f"stop_in_flight.{name}")
+            undo()
+            self.converge(f"stop_in_flight.{name}_over", *cards)
 
     def privacy(self) -> None:
         canaries = self.canaries
         planted = " ".join(canaries.values())
-        held = []
-        for name, value in canaries.items():
-            held.append(self.mk(f"alpha {value}"))
+        for _name, value in canaries.items():
+            self.mk(f"alpha {value}")
             body_card = self.mk("alpha item")
             self.write("UPDATE tasks SET body = ? WHERE id = ?", (f"alpha\n{value}", body_card))
-            held.append(body_card)
             com = self.mk("alpha comment")
             cli("--board", BOARD, "comment", com, f"alpha {value}")
-            held.append(com)
         # a synthetic card with a canary in every column the projection must not read
         clean = self.mk("alpha green")
         cli("--board", BOARD, "comment", clean, "alpha green comment")
         from hermes_cli import kanban_db as kb
         from hermes_cli import kanban_db_connect as kbc
 
-        conn = self.raw()
+        conn = sqlite3.connect(str(self.db), isolation_level=None, timeout=30)
         kconn = kbc.connect(board=BOARD)
         planted_columns = []
         try:
@@ -980,295 +855,106 @@ class Rig:
                     except Exception:  # a constrained or parsed column that cannot hold free text
                         if old:
                             conn.execute(f"UPDATE {table} SET {col} = ? WHERE {key} = ?", (old[0][0], clean))
-            self.notes["privacy_planted_columns"] = planted_columns
             header = f"origin: discord {canaries['hostname_lan']} ({canaries['chat_id']}) session {canaries['path_home']}"
             conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (f"{header}\n\nalpha green note", clean))
         finally:
             conn.close()
             kconn.close()
-        self.settle("privacy")  # every drain scans the outbound bytes; parity refuses any held card there
-        check(clean in self.provider.snapshot(), "parity", "the clean card with canaries in unprojected columns was not mirrored")
-        self.notes["privacy_cards_held_back"] = len(held)
+        self.notes["privacy_planted_columns"] = planted_columns
+        self.converge("privacy")
+        if clean not in self.view()["cards"]:
+            raise RigSetupError("the clean card with canaries in unprojected columns is not projected")
 
     def faults(self) -> None:
-        # 1. provider unreachable: nothing acknowledged without a destination ACK, not quiescent
-        x = self.mk("alpha red")
-        self.proxy.mode = "unreachable"
-        try:
-            report = self.drain()
-            _rev, dirty = self.capture_state()
-            check(("card", x) in dirty and not self.sender.quiescent(), "quiescence.only_after_forwarded_ack",
-                  f"unreachable provider: report {report.state}, key still dirty {('card', x) in dirty}")
-            self.passed_check("quiescence.only_after_forwarded_ack")
-        finally:
-            self.proxy.mode = "pass"
-        self.settle("unreachable_recovered")
-        # 2. rate limited: Retry-After honoured in virtual time
-        self.clock.advance(3600)
-        y = self.mk("alpha amber")
-        self.proxy.mode, self.proxy.retry_after = "rate_limited", 300
-        try:
-            self.drain()
-            n = len(self.proxy.log)
-            self.clock.advance(120)
-            self.drain()
-            check(len(self.proxy.log) == n, "fault.rate_limited.retry_after_honoured",
-                  f"{len(self.proxy.log) - n} requests inside Retry-After")
-            self.passed_check("fault.rate_limited.retry_after_honoured")
-        finally:
-            self.proxy.mode = "pass"
-        self.clock.advance(200)
-        self.settle("rate_limited_recovered")
-        check(y in self.provider.snapshot(), "parity", "rate-limited card not delivered")
-        # 3. duplicate delivery: applied once, destination unchanged by the copy
-        z = self.mk("alpha blue")
-        cli("--board", BOARD, "comment", z, "alpha blue comment")
-        dup_before = self.provider.duplicates
-        self.proxy.mode = "duplicate"
-        try:
-            self.settle("duplicate_delivery")
-        finally:
-            self.proxy.mode = "pass"
-        check(self.provider.duplicates > dup_before, "fault.duplicate.idempotent", "no duplicate reached the provider")
-        check(self.provider.snapshot()[z]["comments"] == ["alpha blue comment"], "fault.duplicate.idempotent",
-              self.provider.snapshot()[z])
-        self.passed_check("fault.duplicate.idempotent")
-        # 4. drainer killed mid-batch: forwarded, never acknowledged; the next drainer re-sends
-        k = self.mk("alpha violet")
-        self.proxy.hold()
-        child = subprocess.Popen(
-            [sys.executable, "-m", "tests.live.kanban_mirror_rig", "--drain-child", json.dumps({
-                "endpoint": self.proxy.url, "enrollment_id": self.enrollment.enrollment_id,
-                "budget": self.budget, "factory": _factory_ref(self.factory)})],
-            cwd=str(REPO), env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            if not self.proxy.forwarded.wait(120):
-                raise RigSetupError(f"drain child never forwarded: {child.stderr.read(2000) if child.poll() is not None else ''}")
-            child.send_signal(getattr(signal, "SIGKILL", signal.SIGTERM))
-            child.wait(30)
-        finally:
-            self.proxy.release()
-            self.proxy.mode = "pass"
-        check(k in self.provider.snapshot(), "fault.killed.forwarded", "the killed drainer's request never arrived")
-        _rev, dirty = self.capture_state()
-        check(("card", k) in dirty, "fault.killed.no_ack_without_response", "key acknowledged by a killed drainer")
-        self.passed_check("fault.killed.no_ack_without_response")
-        self.sender.close()
-        self.sender = self.new_sender()
-        self.settle("killed_redelivered")
-        sends = [r for r in self.provider.requests if k in r["cards"]]
-        check(len(sends) >= 2, "fault.killed.redelivered", f"{len(sends)} deliveries of {k}")
-        self.passed_check("fault.killed.redelivered")
+        """The provider unreachable (one second comment page, then everything), rate limited, a reply
+        lost after the provider applied it, and every request delivered twice by the proxy."""
+        p = self.proxy
+        c = self.mk("alpha oscar")
+        for word in ("one", "two", "three"):  # two comments a page: a second page
+            cli("--board", BOARD, "comment", c, f"alpha {word}")
+        self.converge("faults_setup", c)
+        cli("--board", BOARD, "comment", c, "alpha four")
+        self.write("UPDATE task_comments SET body = 'alpha one record' WHERE task_id = ? AND body = 'alpha one'", (c,))
+        p.fault("unreachable", {"MoreComments"})
+        self.sender_pass()
+        self.fired(p, "unreachable second page")
+        p.fault("unreachable", times=None)
+        self.sender_pass(2)
+        p.faults.clear()
+        self.converge("unreachable")
 
-    def stop_in_flight(self) -> None:
-        self.clock.advance(3600)  # a fresh budget window: the pass must send
-        s = self.mk("alpha silver")
-        self.proxy.hold()
-        stopped: list = []
+        r = self.mk("alpha papa")
+        cli("--board", BOARD, "comment", r, "alpha papa comment")
+        cli("--board", BOARD, "link", c, r)
+        p.fault("limited", times=3)
+        self.converge("rate_limited", c, r)
+        self.fired(p, "rate limited")
 
-        def stopper() -> None:  # the sender's board handle stays on this thread; stop() touches the socket only
-            if self.proxy.forwarded.wait(60):
-                self.sender.stop()
-                stopped.append(True)
-            self.proxy.release()
+        s = self.mk("alpha quebec")
+        cli("--board", BOARD, "comment", s, "alpha quebec comment")
+        cli("--board", BOARD, "link", c, s)
+        self.write("UPDATE tasks SET title = 'alpha papa two' WHERE id = ?", (r,))
+        for op in ("IssueCreate", "CommentCreate", "RelationCreate", "IssueUpdate"):
+            p.fault("drop", {op})
+        self.converge("reply_lost_after_applying", c, r, s)
+        self.fired(p, "reply lost")
 
-        thread = threading.Thread(target=stopper, daemon=True)
-        thread.start()
-        try:
-            result = self.drain()
-            thread.join(60)
-        finally:
-            self.proxy.release()
-            self.proxy.mode = "pass"
-        if not stopped:
-            raise RigSetupError(f"stop: request never forwarded ({result})")
-        _rev, dirty = self.capture_state()
-        check(("card", s) in dirty, "stop.no_ack_without_response", f"stopped in flight, report {result}")
-        self.passed_check("stop.no_ack_without_response")
-        self.sender.close()
-        self.sender = self.new_sender()
-        self.settle("stop_resumed")
+        t = self.mk("alpha romeo")
+        cli("--board", BOARD, "comment", t, "alpha romeo comment")
+        cli("--board", BOARD, "link", s, t)
+        self.write("UPDATE task_comments SET body = 'alpha romeo record' WHERE task_id = ?", (t,))
+        p.fault("duplicate", times=None)
+        self.converge("duplicate_delivery", c, r, s, t)
+        p.faults.clear()
+        self.converge("faults_over")
+
+    @staticmethod
+    def fired(proxy: Proxy, what: str) -> None:
+        if proxy.faults:
+            raise RigSetupError(f"{what}: scripted faults never fired: {proxy.faults}")
 
     def outage(self) -> None:
-        """Provider unreachable for two virtual days while writes keep landing."""
-        from hermes_cli import kanban_db as kb
-        from hermes_cli import kanban_db_connect as kbc
-        from hermes_cli.kanban_mirror_egress import synthetic_text
-
-        self.clock.advance(3600)
-        self.proxy.mode = "unreachable"
-        before = len(self.proxy.log)
-        made = [self.mk("alpha copper") for _ in range(4)]
-        conn = kbc.connect(board=BOARD)
+        """48 virtual hours with the provider unreachable while the board keeps changing."""
+        self.proxy.fault("unreachable", times=None)
+        made = []
         try:
-            for minute in range(48 * 60):
-                if minute % 10 == 0:
-                    kb.add_comment(conn, made[minute % 4], "rig-writer", synthetic_text(minute, 5))
-                self.clock.advance(60)
-                self.drain()
+            for hour in range(48):
+                if hour % 8 == 0:
+                    made.append(self.mk("alpha sierra"))
+                    cli("--board", BOARD, "comment", made[-1], "alpha sierra comment")
+                if hour % 12 == 6:
+                    self.write("UPDATE tasks SET status = 'blocked' WHERE id = ?", (made[-1],))
+                self.sender_pass()
+                self.clock.sleep(3600)
         finally:
-            conn.close()
-            self.proxy.mode = "pass"
-        attempts = len(self.proxy.log) - before
-        check(attempts <= 48 * 4 + 16, "outage.backoff_bounded", f"{attempts} attempts in 48 h of outage")
-        self.passed_check("outage.backoff_bounded")
-        _rev, dirty = self.capture_state()
-        check(not self.sender.quiescent() and all(("card", m) in dirty for m in made),
-              "quiescence.only_after_forwarded_ack", f"outage: {len(dirty)} dirty, outage cards dirty "
-              f"{[('card', m) in dirty for m in made]}")
-        self.clock.advance(900)
-        self.settle("outage_recovered")
-        self.notes["outage_attempts"] = attempts
+            self.proxy.faults.clear()
+        self.converge("outage_over", *made)
 
     def restart(self) -> None:
-        """Sender, proxy and board connections restarted with undelivered changes: none lost."""
-        r = self.mk("alpha indigo")
-        cli("--board", BOARD, "comment", r, "alpha indigo note")
-        self.sender.close()
-        self.proxy.close()
-        self.proxy = FaultProxy(self.provider, self.clock, self.proxy.log, self.proxy.held)
+        """The sender killed (SIGKILL: no cleanup runs) mid-pass, after its first applied create;
+        a new sender takes over."""
+        p = self.mk("alpha tango")
+        kids = [self.mk("alpha uniform") for _ in range(3)]
+        for k in kids:
+            cli("--board", BOARD, "link", p, k)
+            cli("--board", BOARD, "comment", k, "alpha uniform comment")
+        log = self.home / "child-requests.jsonl"
+        spec = {"api": self.dest.api_url, "token": self.dest.token_url, "t": self.clock.now(), "log": str(log),
+                "kill_after_op": "IssueCreate"}
+        env = {**os.environ, "PYTHONPATH": str(REPO)}
+        proc = subprocess.run([sys.executable, "-m", "tests.live.kanban_mirror_rig", "--sender-child", json.dumps(spec)],
+                              cwd=str(REPO), env=env, capture_output=True, text=True, timeout=300)
+        killed = proc.returncode in (-signal.SIGKILL, 137) if hasattr(signal, "SIGKILL") else proc.returncode == 137
+        if not killed:
+            raise RigSetupError(f"sender child was not killed mid-pass: rc {proc.returncode} {proc.stderr[-2000:]}")
+        for line in log.read_text(encoding="utf-8").splitlines():
+            t, op, body = json.loads(line)
+            self.proxy.log.append((t, op, body.encode()))
+        self.notes["child_requests"] = len(log.read_text(encoding="utf-8").splitlines())
         self.sender = self.new_sender()
-        self.settle("restarted")
-        check(r in self.provider.snapshot(), "parity", "a change undelivered at the restart was lost")
-
-    def replay_peak_hour(self) -> None:
-        """The measured peak hour, interleaved with drains every 10 virtual seconds, inside the budget."""
-        from hermes_cli import kanban_db as kb
-        from hermes_cli import kanban_db_connect as kbc
-        from hermes_cli.kanban_mirror_egress import synthetic_text
-
-        self.clock.advance(7200)
-        start = self.clock()
-        n = {k: max(1, round(v * self.peak_scale)) for k, v in PEAK_HOUR.items()}
-        ops = (["create"] * n["creates"] + ["comment"] * n["comments"] + ["status"] * n["status_changes"])
-        # deterministic interleave: creates first in each slot, then a fixed shuffle
-        import random
-
-        rnd = random.Random(4518)
-        body = ops[n["creates"]:]
-        rnd.shuffle(body)
-        ops = ops[: n["creates"] // 4] + body[: len(body) // 2] + ops[n["creates"] // 4: n["creates"]] + body[len(body) // 2:]
-        step = 3600.0 / len(ops)
-        sends_before = len(self.proxy.log)
-        cards: list[str] = []
-        parked: set[str] = set()
-        conn = kbc.connect(board=BOARD)
-        committed = 0
-        next_drain = start
-        try:
-            for i, op in enumerate(ops):
-                if op == "create" or not cards:
-                    cards.append(kb.create_task(conn, title=synthetic_text(10_000 + i, 3),
-                                                body=synthetic_text(20_000 + i, 8), assignee="rig-replay"))
-                elif op == "comment":
-                    kb.add_comment(conn, cards[i % len(cards)], "rig-replay", synthetic_text(30_000 + i, 6))
-                else:
-                    cid = cards[i % len(cards)]
-                    if cid in parked:
-                        kb.unblock_task(conn, cid)
-                        parked.discard(cid)
-                    else:
-                        kb.schedule_task(conn, cid, reason="alpha", wake_at=int(time.time()) + 86400)
-                        parked.add(cid)
-                committed += 1
-                self.clock.advance(step)
-                if self.clock() >= next_drain:
-                    self.drain()
-                    next_drain += 10.0
-        finally:
-            conn.close()
-        sends = [e["t"] for e in self.proxy.log[sends_before:]]
-        worst = max((sum(1 for u in sends if t <= u < t + 3600.0) for t in sends), default=0)
-        check(worst <= self.budget, "rate.budget", f"{worst} requests in one virtual hour, budget {self.budget}")
-        self.passed_check("rate.budget")
-        self.settle("peak_hour_converged")
-        sends = [e["t"] for e in self.proxy.log[sends_before:]]
-        worst = max((sum(1 for u in sends if t <= u < t + 3600.0) for t in sends), default=0)
-        check(worst <= self.budget, "rate.budget", f"after drain: {worst} in one hour, budget {self.budget}")
-        self.notes["peak_hour"] = {"ops": len(ops), **n, "requests": len(sends),
-                                   "worst_hour_requests": worst, "budget": self.budget}
-
-    def scenario_end(self, scenario: str) -> None:
-        self.scan()
-        dirty = self.capture_state()[1]
-        self.cleared_outside_a_drain(dirty, f"end of {scenario}")
-        self.last_dirty = dirty
-        self.applied_check(scenario)
-        self.scenario_start = len(self.provider.requests)
-
-    def ledger(self) -> None:
-        """Committed against forwarded, from the rig's own reads of the capture table: nothing is left
-        dirty, and the newest generation of every key the rig saw committed was cleared by a pass
-        whose 2xx request carried it."""
-        rev, dirty = self.capture_state()
-        check(not dirty, "ledger.forwarded_covers_committed", f"{len(dirty)} committed keys never forwarded: "
-              f"{sorted(dirty)[:5]}")
-        unforwarded = sorted(k for k, gens in self.observed.items() if (*k, max(gens)) not in self.acked)
-        check(not unforwarded, "ledger.forwarded_covers_committed",
-              f"{len(unforwarded)} keys whose newest generation no pass forwarded: {unforwarded[:5]}")
-        self.passed_check("ledger.forwarded_covers_committed")
-        self.notes["ledger"] = {
-            "board_revision": rev, "proxy_requests": len(self.proxy.log),
-            "destination_requests": len(self.provider.requests), "destination_duplicates": self.provider.duplicates,
-            "keys_committed": len(self.observed), "generations_observed": sum(map(len, self.observed.values())),
-            "generations_forwarded": len(self.acked), "senders": self.instance,
-            "destination_cards": len(self.provider.snapshot()),
-        }
-
-    def control(self) -> None:
-        """Mirror off vs mirror on: the slice-1 public lifecycle oracle (CLI, tools, worker bridges,
-        dispatcher) plus gateway ``/kanban`` steps, run once on a plain board and once on a board that
-        is enrolled for capture with the mirror configured: identical outputs, rows and files. The
-        mirror-off arm is given a destination of its own, which must receive no request at all."""
-        import tempfile
-        from concurrent.futures import ThreadPoolExecutor
-
-        # the mirror-off arm can reach a destination of its own: any request it makes is seen there
-        off_provider = FakeProvider(self.clock)
-        off_proxy = FaultProxy(off_provider, self.clock)
-
-        def arm(name: str) -> dict:
-            base = Path(tempfile.mkdtemp(prefix=f"ctl-{name}-", dir=str(self.home)))
-            (base / ".hermes").mkdir()
-            out = base / "trace.json"
-            env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN", "HERMES_SESSION"))}
-            env.update(HOME=str(base), HERMES_HOME=str(base / ".hermes"), PYTHONPATH=str(REPO))
-            if name == "off":
-                env[CONTROL_ENDPOINT_ENV] = off_proxy.url
-            proc = subprocess.run([sys.executable, "-m", "tests.live.kanban_mirror_rig", "--control-arm", name,
-                                   "--out", str(out)], cwd=str(REPO), env=env, capture_output=True, text=True,
-                                  timeout=900)
-            if proc.returncode != 0:
-                raise RigSetupError(f"control arm {name} rc={proc.returncode}: {proc.stderr[-3000:]}")
-            return json.loads(out.read_text(encoding="utf-8"))
-
-        try:
-            with ThreadPoolExecutor(2) as pool:
-                off, on = pool.map(arm, ("off", "mirror"))
-        finally:
-            off_proxy.close()
-            off_provider.close()
-        check(not off_proxy.log and not off_provider.requests, APPLIED_LOG,
-              f"control: the mirror-off arm sent {len(off_proxy.log)} request(s), the destination applied "
-              f"{[r['applied'] for r in off_provider.requests]}")
-        from tests.hermes_cli import kanban_public_oracle as oracle
-
-        check(len(off["steps"]) == len(on["steps"]), "control.mirror_off_unchanged", "step count differs")
-        enrolled = False
-        for a, b in zip(off["steps"], on["steps"]):
-            for comp in ("out", "state", "files"):
-                x, y = _control_view(comp, a[comp]), _control_view(comp, b[comp])
-                check(x == y, "control.mirror_off_unchanged",
-                      f"step {a['id']} {comp}: {oracle._diff_detail(x, y)}")
-            enrolled = enrolled or any("kanban_capture_meta" in db for db in b["state"].values())
-        check(enrolled, "control.mirror_off_unchanged", "the mirror arm never enrolled its board")
-        self.passed_check("control.mirror_off_unchanged")
-        self.notes["control_steps"] = len(off["steps"])
+        self.converge("restarted", p, *kids)
 
     # --- run -----------------------------------------------------------------------------------
-    SCENARIOS = ("lifecycle", "direct_writers", "ack_race", "flip", "unknown_config", "privacy", "faults",
-                 "stop_in_flight", "outage", "restart", "replay_peak_hour", "ledger", "control")
-
     def run(self, only: Optional[list[str]] = None) -> dict:
         report: dict[str, Any] = {"ok": False, "phase": "setup", "failed_check": None, "detail": None,
                                   "scenario": None, "scenarios_run": self.scenarios_run}
@@ -1285,7 +971,8 @@ class Rig:
                 self.scenarios_run.append(name)
                 started = time.monotonic()
                 getattr(self, name)()
-                self.scenario_end(name)
+                self.one_create(f"end of {name}")
+                self.scope(f"end of {name}")
                 self.notes.setdefault("scenario_s", {})[name] = round(time.monotonic() - started, 1)
             if not self.passed:
                 raise RigSetupError("no check ran")
@@ -1299,130 +986,57 @@ class Rig:
             report.update(phase="error" if report["phase"] == "run" else "setup",
                           detail=f"{type(exc).__name__}: {exc}"[:3000], traceback=traceback.format_exc()[-4000:])
         finally:
-            for closer in (getattr(self.sender, "close", None), getattr(getattr(self, "proxy", None), "close", None),
-                           getattr(getattr(self, "provider", None), "close", None)):
-                if closer:
-                    try:
-                        closer()
-                    except Exception:
-                        pass
-        report.update(passed=self.passed, notes=self.notes, sender=_factory_ref(self.factory))
+            if getattr(self, "dest", None) is not None:
+                self.notes.update(requests=len(self.proxy.log), received=len(self.dest.received))
+                self.dest.__exit__(None, None, None)
+        report.update(passed=self.passed, notes=self.notes)
         return report
 
 
-def _control_view(component: str, value: Any) -> Any:
-    """What the control compares: capture tables, the init receipt's schema cookie and the
-    board-owner config file are the arm's configuration, not a behaviour; everything else must be
-    identical."""
-    if component == "state":
-        # ``kanban_initialization.schema_version`` is SQLite's schema cookie: enrollment DDL moves
-        # it, so the next fresh process re-runs initialization once and re-stamps the receipt.
-        return {db: {t: ([{k: v for k, v in r.items() if k != "schema_version"} for r in rows]
-                         if t == "kanban_initialization" else rows)
-                     for t, rows in tables.items() if not t.startswith("kanban_capture_")}
-                for db, tables in value.items()}
-    if component == "files":
-        return {k: v for k, v in value.items() if k != "config.yaml"}
-    return value
+def _sender_child(spec: dict) -> int:
+    """A sender in its own process, killed by SIGKILL once a reply to ``kill_after_op`` is back."""
+    from hermes_cli import linear_client as lc
 
+    log = open(spec["log"], "a", encoding="utf-8")  # noqa: SIM115 - written to the moment it dies
+    seq = [0]
 
-# ---------------------------------------------------------------------------------------------
-# control arm (slice-1 oracle + gateway steps), drain child, main
-# ---------------------------------------------------------------------------------------------
-
-GATEWAY_STEPS = (
-    {"id": "gateway_show", "text": "--board default show {C}"},
-    {"id": "gateway_comment", "text": "--board default comment {E} alpha gateway comment"},
-    {"id": "gateway_list", "text": "--board default list"},
-)
-
-
-def _control_arm(name: str) -> dict:
-    from tests.hermes_cli import kanban_public_oracle as oracle
-
-    scenario = json.loads(oracle.SCENARIO_PATH.read_text(encoding="utf-8-sig"))
-    if name == "mirror":
-        first = scenario["steps"][0]
-        assert first["id"] == "write_config" and first["content"].startswith("kanban:\n"), first
-        first["content"] = first["content"].replace("kanban:\n", (
-            "kanban:\n  backend:\n    boards:\n      default: linear-mirror\n"
-            f"  mirror:\n    boards:\n      default:\n        namespace: {NAMESPACE}\n"
-            f"        destination: {DESTINATION}\n"), 1)
-    for step in GATEWAY_STEPS:
-        scenario["steps"].append({"id": step["id"], "surface": "tool", "tool": "__gateway_slash__",
-                                  "args": {"text": step["text"]}})
-
-    class Runner(oracle.Runner):
-        def _tool(self, tool_name: str, args: dict) -> dict:
-            if tool_name != "__gateway_slash__":
-                return super()._tool(tool_name, args)
-            from hermes_cli.kanban import run_slash  # the gateway's /kanban entry
-
-            text = run_slash(args["text"], session_id="oracle-s1", chat_admin=False)
-            # the text view prints event payloads as Python reprs: mask this run's pids there too
-            for pid, placeholder in self.norm.pids.items():
-                text = re.sub(rf"('[a-z_]*pid[a-z_]*': ){pid}(?![0-9])", rf"\1'{placeholder}'", text)
-            return {"result": text}
-
-        def run_step(self, step: dict) -> dict:
-            got = super().run_step(step)
-            if name == "mirror" and step["id"] == "write_config":
-                from hermes_cli import kanban_db_capture as cap
-                from hermes_cli import kanban_db_connect as kbc
-
-                conn = kbc.connect(board="default")
-                try:
-                    cap.enroll(conn, NAMESPACE)
-                finally:
-                    conn.close()
-            return got
-
-    return Runner(Path(os.environ["HERMES_HOME"]), scenario).run()
-
-
-def _drain_child(spec: dict) -> int:
-    from hermes_cli import kanban_db_connect as kbc  # noqa: F401  (import before the factory)
-
-    sender = _load_factory(spec["factory"])(board=BOARD, namespace=NAMESPACE, enrollment_id=spec["enrollment_id"],
-                                   destination=DESTINATION, endpoint=spec["endpoint"], clock=time.time,
-                                   budget_per_hour=spec["budget"], instance=999)
-    report = sender.drain_once()
-    print(json.dumps({"state": report.state}), flush=True)
-    return 0 if report.state in ("sent", "idle") else 1
+    def post(url, body, headers, timeout):
+        op = json.loads(body)["operationName"]
+        seq[0] += 1
+        log.write(json.dumps([clock.now(), op, body.decode()]) + "\n")
+        log.flush()
+        reply = lc.http_post(url, body, {**headers, "X-Rig-Request": f"child{seq[0]}"}, timeout)
+        if op == spec["kill_after_op"]:
+            if hasattr(signal, "SIGKILL"):
+                os.kill(os.getpid(), signal.SIGKILL)
+            os._exit(137)
+        return reply
+    clock = Clock(spec["t"])
+    _new_sender(spec["api"], spec["token"], clock, post, []).run_pass()
+    return 3  # never reached the kill: the parent reports a setup error
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--out")
     ap.add_argument("--only", action="append", choices=Rig.SCENARIOS)
-    ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET_PER_HOUR)
-    ap.add_argument("--peak-scale", type=float, default=1.0)
-    ap.add_argument("--control-arm", choices=("off", "mirror"))
-    ap.add_argument("--drain-child")
+    ap.add_argument("--sender-child")
     a = ap.parse_args(argv)
     from tests.hermes_cli.kanban_public_oracle import _apply_module_overrides
 
     _apply_module_overrides()
-    if a.drain_child is not None:
-        return _drain_child(json.loads(a.drain_child))
+    if a.sender_child is not None:
+        return _sender_child(json.loads(a.sender_child))
     if not a.out:
         ap.error("--out is required")
     if os.path.lexists(a.out):
         ap.error(f"--out {a.out} exists: refusing to overwrite it")
     try:
-        if a.control_arm:
-            rig, error = None, _scratch_home_error()
-            if error:
-                raise RigSetupError(error)
-        else:
-            rig = Rig(budget_per_hour=a.budget, peak_scale=a.peak_scale)  # refuses a home it may not write
+        rig = Rig()  # refuses a home it may not write
         out = open(a.out, "x", encoding="utf-8")  # never overwrite, never follow a planted link
     except (RigSetupError, OSError) as exc:
         ap.error(str(exc))
     with out:
-        if rig is None:
-            out.write(json.dumps(_control_arm(a.control_arm), sort_keys=True, default=str))
-            return 0
         report = rig.run(a.only)
         out.write(json.dumps(report, sort_keys=True, default=str, indent=1))
     return 0 if report["ok"] else 1
