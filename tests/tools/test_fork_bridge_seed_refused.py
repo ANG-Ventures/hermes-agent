@@ -31,9 +31,9 @@ _TOOLS = [{"type": "function", "function": {"name": n, "description": n,
           for n in ("read_file", "terminal")]
 
 
-def _refusal(code):
-    return {"error": {"type": "invalid_request_error", "code": code, "reason": _BRIDGE_REASON, "retryable": False,
-                      "message": f"refused before any upstream turn ({_BRIDGE_REASON})"}}
+def _refusal(code, reason=_BRIDGE_REASON):
+    return {"error": {"type": "invalid_request_error", "code": code, "reason": reason, "retryable": False,
+                      "message": f"refused before any upstream turn ({reason})"}}
 
 
 def _handler(name, log, script):
@@ -123,20 +123,46 @@ def _run(script, *, stream=False, chain=True, as_fork=True):
             s.server_close()
 
 
-def _bridge_refuses(code):
-    return lambda name, body, n: (409, _refusal(code)) if name == "bridge" else _ok("served by fallback")
+def _bridge_refuses(code, payload=None):
+    return lambda name, body, n: (409, payload or _refusal(code)) if name == "bridge" else _ok("served by fallback")
 
 
 @pytest.mark.parametrize("chain", [True, False], ids=["chain", "no-chain"])
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
 def test_seed_refusal_on_the_first_call_is_one_refusal_line_and_nothing_else(caplog, stream, chain):
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO):
         log, result, child = _run(_bridge_refuses("fork_seed_refused"), stream=stream, chain=chain)
     assert result["error"] == _LINE
     assert _BRIDGE_REASON not in result["error"]               # nothing copied from the bridge's reason text
     assert log == ["bridge"]                                    # one bridge call, no retry, fallback endpoint: 0
     assert (child.provider, child.model) == ("claude-btpr", "claude-fable-5-2")
     assert "boomerang.fork_ineligible reason=bridge_seed_refused" in caplog.text   # the refused-fork record
+    # Route record: requested fork, got refused; not counted as a cold first call, not a route mismatch.
+    assert (child._inherit_route_requested, child._inherit_route) == ("fork", "refused")
+    assert "blackbox.fork_first_call_cold" not in caplog.text
+    assert "blackbox.fork_route_mismatch" not in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_seed_refusal_is_decided_before_text_recovery_can_resend(caplog, stream):
+    """Prism f5004ae70f7a: a reason text the image-rejection heuristic recognises never drives a resend."""
+    with caplog.at_level(logging.INFO):
+        log, result, child = _run(_bridge_refuses("fork_seed_refused", _refusal("fork_seed_refused",
+                                                                                "image_url is not supported")),
+                                  stream=stream)
+    assert result["error"] == _LINE and log == ["bridge"]
+    assert not child._image_rejecting_models                    # no state changed by a recovery heuristic
+    assert "blackbox.fork_first_call_cold" not in caplog.text
+
+
+def test_an_alias_code_is_not_a_seed_refusal(caplog):
+    """Prism f790549b7d5c: ``error_code`` (no ``error.code``) is a plain 409, handled as on main."""
+    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+        log, result, child = _run(_bridge_refuses(None, {"error": {"error_code": "fork_seed_refused",
+                                                                   "message": "session conflict"}}))
+    assert result["error"].startswith("fork refused: the fork's first call failed on the parent's lane")
+    assert "bridge_seed_refused" not in result["error"] and log == ["bridge"] and child._inherit_route == "fork"
+    assert "boomerang.fork_ineligible reason=pin_refused:format_error" in caplog.text
 
 
 def test_another_409_code_on_the_first_call_is_handled_as_before(caplog):
@@ -170,6 +196,10 @@ def test_the_code_on_a_later_child_turn_is_handled_as_before():
     ({}, 409, _refusal("fork_seed_refused"), True),
     ({}, 409, {"error": {"code": "FORK_SEED_REFUSED"}}, True),                         # code only, no reason
     ({}, 409, {"error": {"code": "other", "reason": "fork_seed_refused"}}, False),     # never on the reason
+    ({}, 409, {"type": "invalid_request_error", "code": "fork_seed_refused"}, True),   # SDK-unwrapped error object
+    ({}, 409, {"error": {"error_code": "fork_seed_refused"}}, False),                  # no alias
+    ({}, 409, {"error_code": "fork_seed_refused"}, False),
+    ({}, 409, {"error": {"message": json.dumps({"error": {"code": "fork_seed_refused"}})}}, False),  # no JSON in text
     ({}, 400, _refusal("fork_seed_refused"), False),
     ({"_fork_first_served": True}, 409, _refusal("fork_seed_refused"), False),
     ({"_inherit_mode": None}, 409, _refusal("fork_seed_refused"), False),
@@ -180,7 +210,7 @@ def test_match_is_a_fork_childs_unserved_first_call_and_the_code(agent, status, 
     err = SimpleNamespace(status_code=status, body=body, response=SimpleNamespace(headers={}))
     if hit:
         with pytest.raises(fork.ForkSeedRefused) as exc:
-            fork.raise_if_fork_pin_refused(a, err)
-        assert exc.value.reason == "bridge_seed_refused" and str(exc.value) == _LINE
+            fork.raise_if_fork_seed_refused(a, err)
+        assert exc.value.reason == "bridge_seed_refused" and str(exc.value) == _LINE and a._inherit_route == "refused"
     else:
-        assert fork.raise_if_fork_pin_refused(a, err) is False
+        assert fork.raise_if_fork_seed_refused(a, err) is None and not hasattr(a, "_inherit_route")

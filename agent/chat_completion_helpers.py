@@ -737,6 +737,8 @@ def _record_failed_api_call(
     status = getattr(error, "status_code", None)
     if status is None:
         status = getattr(response, "status_code", None)
+    from tools.delegate_tool_fork import mark_fork_seed_refused
+    mark_fork_seed_refused(agent, error)   # t_311416a3: route=refused before the record's cold-first-call check
     _emit_api_call_record(
         agent,
         usage=None,

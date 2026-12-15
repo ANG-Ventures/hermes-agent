@@ -146,8 +146,28 @@ def _is_bridge_seed_refusal(agent: Any, error: Any) -> bool:
     if (getattr(agent, "_inherit_mode", None) != "fork" or getattr(agent, "_fork_pin_armed", False) is not True
             or getattr(agent, "_fork_first_served", False) or getattr(error, "status_code", None) != 409):
         return False
-    from agent.error_classifier import _extract_error_body, _extract_error_code
-    return _extract_error_code(_extract_error_body(error)).strip().lower() == "fork_seed_refused"
+    body = getattr(error, "body", None)   # the response JSON, or the SDK's unwrapped ``error`` object
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    code = body.get("code") if isinstance(body, dict) else None   # ``code`` only: no alias, no JSON in a message
+    return isinstance(code, str) and code.strip().lower() == "fork_seed_refused"
+
+
+def mark_fork_seed_refused(agent: Any, error: Any) -> bool:
+    """Route record of a seed refusal: requested fork, got ``refused``. Set where the failed attempt is
+    recorded (``_record_failed_api_call``, before blackbox's cold-first-call check reads the route), so
+    neither the cold line nor the route-mismatch line counts a refused fork."""
+    if _is_bridge_seed_refusal(agent, error):
+        agent._inherit_route = "refused"
+        return True
+    return False
+
+
+def raise_if_fork_seed_refused(agent: Any, error: Any) -> None:
+    """First thing ``handle_api_error`` does with a call's error, before any recovery reads its text (an
+    image or unicode heuristic could resend), classification, retry or fallback: one refusal, no resend."""
+    if mark_fork_seed_refused(agent, error):
+        raise ForkSeedRefused(lane=agent)
 
 
 FORK_PIN_RETRY_TOKEN = "boomerang.fork_pin_retry"
@@ -182,8 +202,6 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> bool:
     seat (:func:`retry_fork_on_next_seat`): the caller re-sends the call at once."""
     if isinstance(error, ForkPinRefused):
         raise error  # a refusal raised inside the call path (an invalid 200's fallback step) is not retried
-    if _is_bridge_seed_refusal(agent, error):
-        raise ForkSeedRefused(lane=agent)
     retried = getattr(agent, "_fork_pin_retried", False)
     if (retried and getattr(agent, "_inherit_mode", None) == "fork" and getattr(agent, "_fork_pin_armed", False)
             and not getattr(agent, "_fork_first_served", False)):
