@@ -601,7 +601,9 @@ def _ranked(query: str, limit: int, *, wait: bool = True) -> List[Tuple[float, D
         # destination vanished that way is served as itself until the index rebuilds.
         if not _still_present(index.entries[i]):
             continue
-        c = index.canon[i] if _present(index, i) else i
+        c = index.canon[i]
+        if c != i and not _still_present(index.entries[c]):
+            c = i
         if c in seen:
             continue
         seen.add(c)
@@ -683,7 +685,7 @@ def build_skill_hints(query: str, *, exclude: Iterable[str] = (), max_hints: int
         if len(picked) >= want or (floor is not None and score < floor):
             break
         if c not in considered and len(considered) >= MAX_LIMIT:
-            break
+            continue
         if not _present(index, i):
             continue
         considered.add(c)

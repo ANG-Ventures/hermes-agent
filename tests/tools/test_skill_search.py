@@ -926,6 +926,28 @@ def test_redirect_previous_hint_under_other_name_not_repeated(home, redirect_cor
                                                          "ang closeout local stub declaring done", "")
 
 
+def test_redirect_hint_late_alias_can_qualify_in_window(monkeypatch):
+    entries = [{"name": name, "description": name} for name in ("current", "outside", "alias")]
+    index = SimpleNamespace(entries=entries, canon=[0, 1, 0], redirect_invalid=[False] * 3)
+    rows = [(10, 0, 3, False), (9, 1, 3, True), (8, 2, 3, True)]
+    monkeypatch.setattr(ss, "MAX_LIMIT", 1)
+    monkeypatch.setattr(ss, "_matches", lambda *a, **kw: (index, rows))
+    monkeypatch.setattr(ss, "_still_present", lambda e: True)
+    assert ss.build_skill_hints("late alias")[1] == ["current"]
+
+
+def test_redirect_ranking_checks_distinct_source_and_destination(monkeypatch):
+    index = SimpleNamespace(entries=[{"name": "old"}, {"name": "new"}], canon=[1, 1])
+    monkeypatch.setattr(ss, "_matches", lambda *a, **kw: (index, [(10, 0, 3, True)]))
+    seen = []
+    def available(entry):
+        seen.append(entry["name"])
+        return seen.count(entry["name"]) == 1
+    monkeypatch.setattr(ss, "_still_present", available)
+    assert ss._ranked("alias", 1)[0][1]["name"] == "new"
+    assert seen == ["old", "new"]
+
+
 def test_redirect_hint_threshold_applies_per_actual_match(home, redirect_corpus):
     _warm()
     # One word: the stub and the target each fail the two-term floor on their own; no summing lifts them.
@@ -1074,6 +1096,26 @@ def test_redirect_to_name_skill_view_finds_ambiguous_is_ignored(home, tmp_path, 
     assert got == ["unique-procedure"]
     assert json.loads(registry.dispatch("skill_view", {"name": "unique-procedure"}))["success"] is True
     assert ss.build_skill_hints("lychee grove procedure")[1] == ["unique-procedure"]
+
+
+@pytest.mark.parametrize("case", ["mirror", "project"])
+def test_redirect_follows_real_view_precedence(home, tmp_path, monkeypatch, case):
+    root = home / "skills"
+    _kumquat_pair(root)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    if case == "mirror":
+        (other / "current-procedure.md").write_text("outside mirror")
+        (root / "mirror").symlink_to(other, target_is_directory=True)
+    else:
+        (root / "ops" / "current-procedure").rename(other / "current-procedure")
+        (root / "current-procedure.md").write_text("shadowed flat")
+        monkeypatch.setattr("agent.skill_utils.get_project_skills_dirs", lambda: [other])
+    _set_config(home, search=True)
+    st._SKILLS_CACHE.clear()
+    viewed = json.loads(registry.dispatch("skill_view", {"name": "current-procedure"}))
+    assert "current procedure steps" in viewed["content"]
+    assert _names(registry.dispatch("skill_search", {"query": "kumquat", "limit": 1})) == ["current-procedure"]
 
 
 def test_redirect_to_name_with_legacy_flat_md_collision_is_ignored(home):

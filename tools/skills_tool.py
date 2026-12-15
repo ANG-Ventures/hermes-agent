@@ -241,10 +241,13 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
         return [_public_skill_entry(s, with_paths) for s in cached[2]]
     skills = []
     seen_names: set = set()
-    # Names a bare-name skill_view may refuse as ambiguous: claimed (frontmatter name or dir
-    # name, gated or not) by more than one distinct file. Read only by redirect validation.
-    claims: Dict[str, Path] = {}
-    ambiguous: set = set()
+    # Preserve project precedence across both directory and legacy flat claims.
+    claims: Dict[str, set] = {}
+    project_claims: Dict[str, set] = {}
+
+    def record_claim(name, path):
+        table = project_claims if project_dirs and _under_any(path, project_dirs) else claims
+        table.setdefault(name, set()).add(os.path.realpath(path))
     for scan_dir in dirs_to_scan:  # project dirs go through the quarantine chokepoint
         _iter = iter_project_skill_files if scan_dir in project_dirs else lambda d: iter_skill_index_files(d, "SKILL.md")
         for skill_md in _iter(scan_dir):
@@ -252,10 +255,8 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
                 continue
             try:
                 frontmatter, body = _parse_frontmatter(_read_skill_text(skill_md)[:4000])
-                for claim in {str(frontmatter.get("name", skill_md.parent.name))[:MAX_NAME_LENGTH], skill_md.parent.name}:
-                    first = claims.setdefault(claim, skill_md)
-                    if first != skill_md and os.path.realpath(first) != os.path.realpath(skill_md):
-                        ambiguous.add(claim)
+                record_claim(str(frontmatter.get("name", skill_md.parent.name))[:MAX_NAME_LENGTH], skill_md)
+                record_claim(skill_md.parent.name, skill_md)
                 if not skill_matches_platform(frontmatter) or not skill_matches_environment(frontmatter) or not skill_matches_apps(frontmatter):
                     continue
                 name = frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH]
@@ -280,30 +281,19 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
                 logger.debug("Failed to read skill file %s: %s", skill_md, e)
             except Exception as e:
                 logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
-    # skill_view also counts a legacy flat <name>.md (same predicate as the loader). Only redirect
-    # targets need the check, so the extra walk runs only when the catalog declares redirects.
+    # Like skill_view, rglob does not recurse into symlinked directories. Scan once,
+    # not once per alias, and do not walk flat files for catalogs without redirects.
     targets = {e["_redirect_to"] for e in skills if isinstance(e.get("_redirect_to"), str)}
     for scan_dir in dirs_to_scan if targets else ():
-        walked: set = set()  # symlinked dirs are followed (a superset of the loader); no cycles
-        for dirpath, dirnames, filenames in os.walk(scan_dir, followlinks=True):
-            real = os.path.realpath(dirpath)
-            if real in walked:
-                dirnames[:] = []
-                continue
-            walked.add(real)
-            if "SKILL.md" in filenames and dirpath != str(scan_dir):
-                dirnames[:] = []  # everything below a directory skill is package-owned
-                continue
-            for fname in filenames:
-                if fname.endswith(".md") and fname[:-3] in targets:
-                    flat = Path(dirpath) / fname
-                    if _is_legacy_flat_candidate(flat, scan_dir):
-                        first = claims.setdefault(fname[:-3], flat)
-                        if first != flat and os.path.realpath(first) != os.path.realpath(flat):
-                            ambiguous.add(fname[:-3])
+        for flat in scan_dir.rglob("*.md"):
+            if flat.stem in targets and _is_legacy_flat_candidate(flat, scan_dir):
+                record_claim(flat.stem, flat)
     for entry in skills:
-        if entry["name"] in ambiguous:
-            entry["_view_ambiguous"] = True
+        name = entry["name"]
+        if name in targets:
+            candidates = project_claims.get(name) or claims.get(name, set())
+            if candidates != {os.path.realpath(entry["_skill_md"])}:
+                entry["_view_ambiguous"] = True
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
     _SKILLS_CACHE[cache_key] = (signature, now, skills)
