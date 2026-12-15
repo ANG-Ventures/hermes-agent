@@ -366,7 +366,7 @@ class Sender:
             except _Halt as h:
                 if h.args[0]:
                     self._raise(b, h.args[0])
-            except sqlite3.OperationalError:  # e.g. database is locked: this board's pass ends unclean
+            except (sqlite3.OperationalError, kb.KanbanDbNotABoardError):  # e.g. a locked board: its pass ends unclean
                 b.stats["failed"] += 1
             finally:
                 if b.conn is not None:

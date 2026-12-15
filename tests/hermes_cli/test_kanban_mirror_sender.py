@@ -1213,33 +1213,34 @@ def test_a_page_without_a_boolean_has_next_page_is_incomplete(ctx):
 
 
 def test_a_locked_database_ends_that_boards_pass_unclean_and_the_loop_goes_on(ctx, monkeypatch):
-    """A sqlite OperationalError (database is locked) during a pass ends that board's pass unclean,
-    the status is still written, and ``run()`` keeps looping."""
+    """Another connection holds a real exclusive lock on the board: the sender's open fails, that
+    board's pass ends unclean with the status still written, ``run()`` keeps looping, and the next
+    pass after the lock is released converges."""
     import sqlite3
 
     from hermes_cli import kanban_mirror_sender as ms
 
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "50")
     ctx.card(1)
-    real, calls = ms.Sender._dirty, []
-
-    def locked_once(self, b, since):
-        calls.append(since)
-        if len(calls) == 1:
-            raise sqlite3.OperationalError("database is locked")
-        return real(self, b, since)
-    monkeypatch.setattr(ms.Sender, "_dirty", locked_once)
-    ctx.passes()
-    assert _status(ctx)["clean"] is False and _status(ctx)["failed"] >= 1
-    passes = []
+    ctx.conn.execute("PRAGMA journal_mode=DELETE")  # under WAL a writer's lock does not shut out readers
+    locker = sqlite3.connect(str(ctx.kb.kanban_db_path(BOARD)), isolation_level=None, timeout=0.05)
+    locker.execute("BEGIN EXCLUSIVE")
+    passes, before = [], len(ctx.wire.log)
     real_pass = ms.Sender.run_pass
 
     def counted(self):
         passes.append(1)
-        if len(passes) > 2:
+        if len(passes) == 2:
+            assert _status(ctx)["clean"] is False and _status(ctx)["failed"] >= 1
+            assert len(ctx.wire.log) == before  # nothing was sent while the board was locked
+            locker.rollback()
+        if len(passes) > 3:
             raise Killed()
         return real_pass(self)
     monkeypatch.setattr(ms.Sender, "run_pass", counted)
-    calls.clear()
-    with pytest.raises(Killed):
-        ctx.sender.run()
-    assert len(passes) == 3 and not ctx.diffs()
+    try:
+        with pytest.raises(Killed):
+            ctx.sender.run()
+    finally:
+        locker.close()
+    assert len(passes) == 4 and _status(ctx)["clean"] is True and not ctx.diffs()
