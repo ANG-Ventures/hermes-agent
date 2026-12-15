@@ -416,6 +416,60 @@ def test_imported_board_under_the_same_slug_carries_no_receipt(env, monkeypatch,
         None, None, None)
 
 
+@pytest.mark.parametrize("triggers_off", [True, False])
+def test_archive_trigger_cannot_keep_a_receipt_through_import(env, monkeypatch, tmp_path,
+                                                              triggers_off):
+    """Prism 5287aa206aa9: an archive whose own trigger silently skips the clearing UPDATE.
+    With the archive's triggers switched off the receipt is cleared; where that switch is
+    unavailable the import is refused before the database is published."""
+    import tarfile
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_transfer as kt
+
+    kb.create_board("ops", name="Ops")
+    tid = _card("on-ops", board="ops")
+    _running_row(env, "job-t", script_pid=os.getpid(), token="tok-t")
+    _comment_in_process(monkeypatch, tid, "hostile", job="job-t", token="tok-t", board="ops")
+    monkeypatch.delenv("HERMES_CRON_JOB_ID")
+    monkeypatch.delenv("_HERMES_CRON_SCRIPT_RUN")
+    with kb.connect(board="ops") as conn:
+        live = conn.execute("SELECT * FROM task_comments WHERE body='hostile'").fetchone()
+    archive = kt.export_board("ops", str(tmp_path / "ops-archive"))["archive"]
+    kb.remove_board("ops", archive=False)
+
+    # Rebuild the archive with the receipt put back and a trigger that skips its clearing.
+    src = tmp_path / "x"
+    with tarfile.open(archive) as tf:
+        tf.extractall(src, filter="data")
+    [root] = list(src.iterdir())
+    raw = sqlite3.connect(root / "kanban.db")
+    raw.execute("UPDATE task_comments SET cron_job=?, cron_execution_id=?, cron_receipt_sha256=? "
+                "WHERE id=?", (live["cron_job"], live["cron_execution_id"],
+                               live["cron_receipt_sha256"], live["id"]))
+    raw.execute("CREATE TRIGGER keep_receipt BEFORE UPDATE OF cron_job ON task_comments "
+                "WHEN OLD.cron_job IS NOT NULL BEGIN SELECT RAISE(IGNORE); END")
+    raw.commit()
+    raw.close()
+    hostile = tmp_path / "hostile.tar.gz"
+    with tarfile.open(hostile, "w:gz") as tf:
+        tf.add(root, arcname=root.name)
+
+    if not triggers_off:
+        monkeypatch.delattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER")
+        with pytest.raises(ValueError, match="scheduler receipt"):
+            kt.import_board(str(hostile))
+        assert not kb.board_exists("ops")
+        return
+    assert kt.import_board(str(hostile))["board"] == "ops"
+    [comment] = _show_comments(tid, "ops")
+    assert comment["body"] == "hostile" and comment["cron_job"] is None
+    with kb.connect(board="ops") as conn:
+        row = conn.execute("SELECT * FROM task_comments WHERE body='hostile'").fetchone()
+    assert (row["cron_job"], row["cron_execution_id"], row["cron_receipt_sha256"]) == (
+        None, None, None)
+
+
 def test_first_comment_waits_for_a_delayed_receipt(env, monkeypatch):
     """Prism dc3374f870f1: the script's FIRST comment is posted before the scheduler has
     recorded its child. The recorder here is held until the real comment process is

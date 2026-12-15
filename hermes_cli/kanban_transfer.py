@@ -374,6 +374,8 @@ def import_board(
         staged_db = extracted / "kanban.db"
         if not staged_db.is_file():
             raise ValueError("archive is missing kanban.db")
+        # Before the database is published under any slug (Prism 5287aa206aa9).
+        kb.scrub_archive_cron_receipts(staged_db)
 
         requested = kb._normalize_board_slug(slug or manifest.get("board") or archive_root)
         if not requested:

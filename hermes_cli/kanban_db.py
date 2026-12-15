@@ -9523,14 +9523,35 @@ def drop_cron_receipts(conn: sqlite3.Connection) -> int:
     in another root would otherwise still read as verified there. The comments themselves are
     kept, as unverified. A board without the receipt columns clears nothing. The caller owns
     the transaction."""
-    if "cron_receipt_sha256" not in {
-            r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}:
+    cols = [c for c in ("cron_job", "cron_execution_id", "cron_receipt_sha256") if c in {
+        r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}]
+    if not cols:
         return 0
     cur = conn.execute(
-        "UPDATE task_comments SET cron_job = NULL, cron_execution_id = NULL, "
-        "cron_receipt_sha256 = NULL WHERE cron_job IS NOT NULL OR cron_execution_id IS NOT NULL "
-        "OR cron_receipt_sha256 IS NOT NULL")
+        "UPDATE task_comments SET " + ", ".join(f"{c} = NULL" for c in cols)
+        + " WHERE " + " OR ".join(f"{c} IS NOT NULL" for c in cols))
     return int(cur.rowcount or 0)
+
+
+def scrub_archive_cron_receipts(db_path: Path) -> None:
+    """Clear the receipts in an imported archive's database BEFORE it is published as a board,
+    with the archive's own triggers off, and refuse the archive if any survive
+    (Prism 5287aa206aa9: a trigger in the archive could skip the clearing UPDATE). Run on the
+    private staged copy only. Raises ``ValueError`` when a receipt is still present."""
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER"):
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}
+        if not {"cron_job", "cron_execution_id", "cron_receipt_sha256"} & cols:
+            return
+        drop_cron_receipts(conn)
+        conn.commit()
+        held = " OR ".join(f"{c} IS NOT NULL" for c in
+                           ("cron_job", "cron_execution_id", "cron_receipt_sha256") if c in cols)
+        left = conn.execute(f"SELECT COUNT(*) FROM task_comments WHERE {held}").fetchone()[0]
+    if left:
+        raise ValueError(f"archive keeps {left} scheduler receipt(s) after the scrub; refusing "
+                         "to import it")
 
 
 def comments_from_rows(conn: sqlite3.Connection, rows: list) -> list[Comment]:
