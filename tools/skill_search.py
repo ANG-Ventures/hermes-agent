@@ -309,11 +309,36 @@ def _doc_terms(entry: Dict[str, Any], roots: List[Path], used: Optional[list] = 
     return result
 
 
+def _resolve_redirects(entries: List[Dict[str, Any]], by_name: Dict[str, int],
+                       trusted: List[bool]) -> Tuple[List[int], List[bool]]:
+    """``(canon, invalid)``. ``canon[i]`` is the entry whose public metadata stands for entry
+    ``i``: its ``metadata.hermes.redirect_to`` target when that names an entry of this same
+    visible catalog that a bare-name ``skill_view`` loads (no other file claims the name), both
+    files were read inside the authorized roots, it is not ``i`` itself and the target declares
+    no redirect of its own (no chains, no cycles). Anything else (missing / disabled / gated /
+    ambiguous target, non-string value) leaves ``i`` as itself and sets ``invalid[i]``, which
+    keeps it out of hints. Names only: no path is ever followed."""
+    canon, invalid = list(range(len(entries))), [False] * len(entries)
+    for i, entry in enumerate(entries):
+        if "_redirect_to" not in entry:
+            continue
+        target = entry["_redirect_to"]
+        j = by_name.get(target) if isinstance(target, str) else None
+        if (j is None or j == i or not trusted[i] or not trusted[j] or "_redirect_to" in entries[j]
+                or entries[j].get("_view_ambiguous")):
+            invalid[i] = True
+        else:
+            canon[i] = j
+    return canon, invalid
+
+
 class _Index:
     """Postings-list BM25 index over the visible skill entries."""
 
-    def __init__(self, entries: List[Dict[str, Any]], docs: List[Counter]):
+    def __init__(self, entries: List[Dict[str, Any]], docs: List[Counter], trusted: List[bool]):
         self.entries = entries
+        self.by_name = {e["name"]: i for i, e in enumerate(entries)}
+        self.canon, self.redirect_invalid = _resolve_redirects(entries, self.by_name, trusted)
         self.meta = [frozenset(tokenize(f"{e['name'].replace('-', ' ')} {e.get('description') or ''}"))
                      for e in entries]
         self.lengths = [sum(d.values()) for d in docs]
@@ -323,8 +348,10 @@ class _Index:
             for term, tf in doc.items():
                 self.postings.setdefault(term, []).append((i, tf))
 
-    def rank(self, terms: List[str], limit: int) -> List[Tuple[float, Dict[str, Any], int, bool]]:
-        """``[(score, entry, distinct_terms_matched, matched_in_name_or_description)]``."""
+    def rank_all(self, terms: List[str]) -> List[Tuple[float, int, int, bool]]:
+        """Every positive match, best first, ties by name:
+        ``[(score, entry_index, distinct_terms_matched, matched_in_name_or_description)]``.
+        One row per actual entry; scores of aliases are never combined."""
         n = len(self.entries)
         if not n or not terms:
             return []
@@ -342,7 +369,7 @@ class _Index:
                 hits[i] = hits.get(i, 0) + 1
                 meta_hit[i] = meta_hit.get(i, False) or term in self.meta[i]
         ranked = sorted(scores.items(), key=lambda kv: (-kv[1], self.entries[kv[0]]["name"]))
-        return [(score, self.entries[i], hits[i], meta_hit[i]) for i, score in ranked[:limit] if score > 0]
+        return [(score, i, hits[i], meta_hit[i]) for i, score in ranked if score > 0]
 
 
 def _scope_key(all_dirs: List[Path]) -> tuple:
@@ -364,13 +391,14 @@ def _build_index(scope: tuple, validity: tuple, all_dirs: List[Path]) -> "_Index
     _load_disk_memo(home)
     used: list = []
     computed: list = []
-    docs = []
+    docs, trusted = [], []
     for i, entry in enumerate(entries):
         terms, body_ok = _doc_terms(entry, roots, used, computed)
         if not body_ok and entry.get("_body_description"):
             entries[i] = dict(entry, description="")  # never show text from an unread body
         docs.append(terms)
-    index = _Index(entries, docs)
+        trusted.append(body_ok)  # redirects only between files read inside the authorized roots
+    index = _Index(entries, docs, trusted)
     with _lock:
         _index_cache[scope] = (validity, time.monotonic(), index)
         _index_cache.move_to_end(scope)
@@ -543,18 +571,46 @@ def clear_cache() -> None:
         _disk_loaded.clear()
 
 
-def _ranked(query: str, limit: int, *, wait: bool = True) -> List[Tuple[float, Dict[str, Any], int, bool]]:
+def _matches(query: str, *, wait: bool = True) -> Tuple[Optional["_Index"], List[Tuple[float, int, int, bool]]]:
     terms = _query_terms(query or "")
     if not terms:
-        return []
+        return None, []
     index = _get_index(wait=wait)
     if index is None:
         if not wait:
             _bump(hint_index_unready=1)
-        return []
-    # A delete deeper than the directory signature sees is still never served: <= MAX_LIMIT stats.
-    return [row for row in index.rank(terms, max(1, min(int(limit), MAX_LIMIT)))
-            if _still_present(row[1])]
+        return None, []
+    return index, index.rank_all(terms)
+
+
+def _present(index: "_Index", i: int) -> bool:
+    """Entry ``i`` and the entry standing for it still exist on disk."""
+    return _still_present(index.entries[i]) and (index.canon[i] == i or _still_present(index.entries[index.canon[i]]))
+
+
+def _ranked(query: str, limit: int, *, wait: bool = True) -> List[Tuple[float, Dict[str, Any], int, bool]]:
+    """Distinct results best first: each row is the canonical entry carrying the best single
+    score among the matches that resolve to it. Distinct results are collected before the limit
+    applies, so a collapsed alias frees its slot for the next distinct match."""
+    index, rows = _matches(query, wait=wait)
+    limit = max(1, min(int(limit), MAX_LIMIT))
+    out: List[Tuple[float, Dict[str, Any], int, bool]] = []
+    seen: set = set()
+    for score, i, hits, meta_hit in rows:
+        # A delete deeper than the directory signature sees is still never served. A stub whose
+        # destination vanished that way is served as itself until the index rebuilds.
+        if not _still_present(index.entries[i]):
+            continue
+        c = index.canon[i]
+        if c != i and not _still_present(index.entries[c]):
+            c = i
+        if c in seen:
+            continue
+        seen.add(c)
+        out.append((score, index.entries[c], hits, meta_hit))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _still_present(entry: Dict[str, Any]) -> bool:
@@ -616,14 +672,30 @@ def build_skill_hints(query: str, *, exclude: Iterable[str] = (), max_hints: int
     """``(hint_block, names)`` for at most ``max_hints`` clearly relevant skills not in
     ``exclude``; ``("", [])`` when nothing clears the bar or no current index is ready within
     ``HINT_INDEX_WAIT_SECONDS``. Never loads a skill."""
-    excluded = set(exclude)
-    ranked = _ranked(query, MAX_LIMIT, wait=False)  # waits <= HINT_INDEX_WAIT_SECONDS when cold
-    if not ranked:
-        return "", []
-    floor = max(HINT_MIN_SCORE, ranked[0][0] * HINT_RELATIVE_CUT)
-    picked = [entry for score, entry, hits, meta_hit in ranked
-              if score >= floor and hits >= HINT_MIN_TERMS and meta_hit
-              and entry["name"] not in excluded][:max(0, min(max_hints, MAX_HINTS))]
+    index, rows = _matches(query, wait=False)  # waits <= HINT_INDEX_WAIT_SECONDS when cold
+    # Exclusion is by canonical identity: a skill hinted under an alias is not hinted again
+    # under its current name, nor the other way round.
+    excluded = {index.canon[index.by_name[n]] for n in exclude if n in index.by_name} if index else set()
+    want = max(0, min(max_hints, MAX_HINTS))
+    floor: Optional[float] = None
+    picked: List[Dict[str, Any]] = []
+    considered: set = set()  # the same window as before: the best MAX_LIMIT distinct results
+    for score, i, hits, meta_hit in rows:
+        c = index.canon[i]
+        if len(picked) >= want or (floor is not None and score < floor):
+            break
+        if c not in considered and len(considered) >= MAX_LIMIT:
+            continue
+        if not _present(index, i):
+            continue
+        considered.add(c)
+        if floor is None:  # relative to the best present match
+            floor = max(HINT_MIN_SCORE, score * HINT_RELATIVE_CUT)
+        # Thresholds apply to each actual match; a stub whose redirect is invalid is never hinted.
+        if (score < floor or hits < HINT_MIN_TERMS or not meta_hit or index.redirect_invalid[i]
+                or c in excluded or any(e is index.entries[c] for e in picked)):
+            continue
+        picked.append(index.entries[c])
     if not picked:
         return "", []
     lines = [HINT_HEADER]
