@@ -1283,7 +1283,8 @@ def carry_turn_sidecar_into_compacted(agent: Any, compressed: List[Any]) -> None
     if not isinstance(anchor, dict) or not anchor.get("api_content") or any(m is anchor for m in compressed):
         return
     copies = [m for m in compressed if isinstance(m, dict) and m.get("role") == "user"
-              and m.get("content") == anchor.get("content")]
+              and m.get("content") == anchor.get("content") and not m.get("api_content")
+              and m.get(MESSAGE_UID) in (None, "", anchor.get(MESSAGE_UID))]  # a history row has its own uid
     if len(copies) != 1:
         logger.warning("api_content not carried into the compacted copy of the current turn for session=%s "
                        "(%d matching rows)", agent.session_id or "none", len(copies))

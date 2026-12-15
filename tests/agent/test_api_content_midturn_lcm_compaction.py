@@ -195,3 +195,38 @@ def test_carry_anchor_itself_in_compacted_set_is_left_alone(caplog):
         carry_turn_sidecar_into_compacted(_Agent(anchor), [twin, anchor])
     assert twin == {"role": "user", "content": SENT}
     assert caplog.text == ""
+
+
+def test_carry_earlier_identical_history_row_with_its_own_uid_is_untouched(caplog):
+    """F201 C1 / Prism 693a5b3f3aa4: this turn's copy is absent; an earlier turn's row with the same
+    content (carrying its own uid) must not get this turn's sidecar or uid."""
+    from agent.turn_context import carry_turn_sidecar_into_compacted
+
+    earlier = {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
+    compressed = [earlier, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "summary"}]
+    with caplog.at_level("WARNING", logger="agent.turn_context"):
+        carry_turn_sidecar_into_compacted(_Agent(_anchor()), compressed)
+    assert earlier == {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
+    assert "(0 matching rows)" in caplog.text
+
+
+def test_carry_staged_path_copy_carrying_the_anchor_uid_is_stamped():
+    """Staged input (session_workdir.py stamps the uid at submit): the turn-start copy already carries
+    the anchor's own uid; it is this turn's copy and gets the sidecar."""
+    from agent.turn_context import carry_turn_sidecar_into_compacted
+
+    copy = {"role": "user", "content": SENT, "message_uid": "uid-anchor"}
+    earlier = {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
+    carry_turn_sidecar_into_compacted(_Agent(_anchor()), [earlier, copy])
+    assert copy == {"role": "user", "content": SENT, "api_content": SENT + "\n\nCTX", "message_uid": "uid-anchor"}
+    assert earlier == {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
+
+
+def test_carry_copy_already_with_a_sidecar_is_not_overwritten(caplog):
+    from agent.turn_context import carry_turn_sidecar_into_compacted
+
+    row = {"role": "user", "content": SENT, "api_content": "older bytes"}
+    with caplog.at_level("WARNING", logger="agent.turn_context"):
+        carry_turn_sidecar_into_compacted(_Agent(_anchor()), [row])
+    assert row == {"role": "user", "content": SENT, "api_content": "older bytes"}
+    assert "(0 matching rows)" in caplog.text
