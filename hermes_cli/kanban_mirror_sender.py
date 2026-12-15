@@ -8,7 +8,9 @@ worth of cards per pass: the cards the capture table marks dirty since the water
 hint, never acknowledged) first, then a sweep from a rotating cursor that keeps at least
 ``sweep_share`` of that budget, so every card is reached within ceil(cards / slot) passes. The
 watermark moves only over cards compared: to the pass's revision when every dirty card fitted, or
-to the revision a lap of the cursor began at once that lap ran clean. The gate (kill switch,
+to the revision a lap of the cursor began at once that lap ran clean. The cursor passes a card
+whose child read was incomplete (the pass is unclean, the watermark holds): it waits one lap. A
+card whose issue a listing shows in another team is counted pending. The gate (kill switch,
 enrollment fingerprint, pause) is checked before EVERY request.
 A write goes only to an issue this pass saw in the destination team whose id is the uuid5 of its
 card: from its own listing (a pass that created issues lists again before their children), or,
@@ -23,10 +25,14 @@ Named limits. (1) Linear has no team-scoped token or mutation: a record moved to
 after this pass saw it can receive every write the pass still owes it, until a reply shows it
 outside the team or the pass ends. No request is sent later than ``max_pass_s`` (default 300 s,
 monotonic) after the reply to the pass's first listing page: the pass ends there, unclean, and the
-next starts with a fresh listing. (2) An enrollment's namespace is immutable: a new namespace
-makes new ids, i.e. a second mirror; retire the old records by hand first. (3) ``status.json`` is
-an input (watermark, cursor, lap): after a kill before it is replaced, the next pass replays from
-the older entry (cards compared again, none skipped).
+next starts with a fresh listing. (2) Ids and the marker derive from the enrollment fingerprint
+and ``_ID_NS``; the fingerprint hashes the egress ``SCHEMA`` constant, the board slug, the backend
+value, the namespace and the destination. Changing any of them makes new ids and a new marker, i.e.
+a second mirror that cannot see the first; retire the old records by hand first. (3)
+``status.json`` is an input (watermark, cursor, lap): after a kill before it is replaced, the next
+pass replays from the older entry (cards compared again, none skipped). (4) An issue whose marker
+was removed remotely is found only through a create; once its card is deleted or refused no create
+is sent, so no pass sees it and it stays live.
 The board is opened read-only; ``<kanban home>/kanban-mirror/`` holds ``paused/<board>``,
 ``status.json`` and ``KILL``. Usage: ``python -m hermes_cli.kanban_mirror_sender
 start|status|pause [--board SLUG ...] [--resume]`` (start reads the KANBAN_MIRROR_* environment).
@@ -448,6 +454,7 @@ class Sender:
                         "description": body + ("\n\n" if body else "") + tag,
                         "stateId": self.states[card["status"].capitalize()]}
                 if rid in b.deny:
+                    b.stats["pending"] += 1  # not compared: the pass is unclean, the watermark holds
                     self._raise(b, FOREIGN, f" card={cid}")
                 elif got is None and again:
                     b.stats["pending"] += 1

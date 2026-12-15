@@ -824,6 +824,8 @@ def test_record_moved_after_the_listing_gets_at_most_one_write_then_none(ctx):
             and rid("card", a) in (v.get("id"), (v.get("input") or {}).get("issueId"))]
     assert to_a == ["IssueUpdate"], to_a
     assert len(ctx.alarms) == 1 and "foreign_record" in ctx.alarms[0]
+    status = json.loads((ctx.home / "status.json").read_text(encoding="utf-8-sig"))[BOARD]
+    assert status["pending"] == 1 and status["clean"] is False  # the moved card was not compared
 
 
 def test_a_bad_board_key_is_skipped_never_joined_into_a_path(ctx, capsys):
@@ -1098,3 +1100,52 @@ def test_8_a_token_mint_429_is_pacing_not_an_auth_failure(ctx, monkeypatch):
     monkeypatch.setattr(ctx.fake, "_handle", handle)
     ctx.passes()
     assert len(mints) == 2 and mints[1] - mints[0] >= 120 and not ctx.alarms and not ctx.diffs()
+
+
+# --- last push before the fresh outside read: the two rules no test needed ----------------------
+
+def test_the_cursor_moves_only_over_contiguously_compared_cards(ctx, monkeypatch):
+    """Cursor contiguity: the first detail chunk of a pass fails and the second succeeds. The cursor
+    stays where it was, so the next pass compares the failed chunk first instead of skipping it."""
+    from hermes_cli import kanban_mirror_sender as ms
+
+    monkeypatch.setattr(ms.Sender, "_cap", lambda self, pages: 4)
+    monkeypatch.setattr(ms, "DETAIL_BATCH", 2)
+    monkeypatch.setattr(ms.Sender, "_dirty", lambda self, b, since: set())  # a quiet board: sweep only
+    for n in range(8):
+        ctx.card(n * 10)
+    ctx.converge()
+    ctx.passes(2)
+    cursor = _status(ctx)["cursor"]
+    ctx.wire.fault("MirrorDetail", lambda *x: (200, {}, b'{"errors":[{"message":"detail unavailable"}]}'))
+    before = len(ctx.wire.log)
+    ctx.passes()
+    chunks = [v["ids"] for _, op, v, _ in ctx.wire.log[before:] if op == "MirrorDetail"]
+    assert len(chunks) == 2 and _status(ctx)["cursor"] == cursor, (chunks, _status(ctx)["cursor"], cursor)
+    before = len(ctx.wire.log)
+    ctx.passes()
+    nxt = [v["ids"] for _, op, v, _ in ctx.wire.log[before:] if op == "MirrorDetail"]
+    assert nxt and nxt[0] == chunks[0], (nxt, chunks)
+
+
+def test_the_team_pin_refuses_a_mutation_an_earlier_check_let_through(ctx, monkeypatch):
+    """The team pin is the backstop under every mutation: with a planted bug that writes to an id
+    this pass does not own, and one that creates in another team, neither request leaves; the board
+    halts with one team_pin_refused line."""
+    from hermes_cli import kanban_mirror_sender as ms
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, _ = _mirrored(ctx)
+    real = ms.Sender._sync
+
+    def buggy_sync(self, b, rid, got, want):
+        self._write(b, "IssueUpdate", {"id": "not-ours", "input": want})
+        self._write(b, "IssueCreate", {"input": {"id": "elsewhere", "teamId": OTHER_TEAM, **want}})
+        return real(self, b, rid, got, want)
+    monkeypatch.setattr(ms.Sender, "_sync", buggy_sync)
+    ctx.sql("UPDATE tasks SET title = ? WHERE id = ?", T(95, 3), a)
+    start = len(ctx.wire.log)
+    ctx.passes(2)
+    sent = b"".join(body for _, _, _, body in ctx.wire.log[start:])
+    assert b"not-ours" not in sent and b"elsewhere" not in sent and OTHER_TEAM.encode() not in sent
+    assert len(ctx.alarms) == 1 and ms.HALT_PIN in ctx.alarms[0], ctx.alarms
