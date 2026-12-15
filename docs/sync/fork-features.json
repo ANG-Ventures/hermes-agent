@@ -1826,7 +1826,9 @@
     "feature": "/model <effort word> (and /m high, /m med --global) sets reasoning effort instead of switching model",
     "tests": [
       "tests/fork_canaries/test_fork_canary_model_effort_typo.py",
-      "tests/tui_gateway/test_slash_reasoning_live_mirror.py",
+      "tests/tui_gateway/test_slash_reasoning_live_mirror.py"
+    ],
+    "native_tests": [
       "ui-tui/src/__tests__/modelEffortTypo.test.ts"
     ],
     "paths": [
@@ -1842,7 +1844,7 @@
       "ui-tui/src/app/slash/commands/session.ts"
     ],
     "why": "Ace types /m high meaning /r high (2026-12-07). A bare effort word or synonym (med, mid, min, x-high) as the whole /model argument is rewritten to /reasoning <level> at the gateway's shared entry, CLI process_command, TUI slash.exec + its live reasoning mirror, and the TUI client /model handler (which calls config.set itself and never reaches slash.exec). Real model ids are never captured.",
-    "lifecycle": "fork-only",
+    "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
     "surfaces": [
