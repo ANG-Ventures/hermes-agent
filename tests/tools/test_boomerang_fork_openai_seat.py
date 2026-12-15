@@ -112,11 +112,13 @@ def test_openai_elr_warm_window_is_the_measured_cache_bound(idle_s, ok):
 
 @pytest.mark.parametrize("model,idle_s,ok", [
     ("kimi-k3.1-pro", 28 * 60, True), ("kimi-k3.1-pro", 30 * 60, False), ("kimi-k3", 30 * 60, False),
-    ("gpt-6.2-sol", 40 * 60, True),
+    ("cpa/kimi-k3.1-pro", 30 * 60, False), ("kimi", 30 * 60, False), ("k3", 30 * 60, False),
+    ("k3-256k", 30 * 60, False), ("gpt-6.2-sol", 40 * 60, True), ("cpa/gpt-6.3-astra", 40 * 60, True),
 ])
 def test_cpa_kimi_warm_window_is_the_measured_cache_cliff(model, idle_s, ok):
     """t_48e7c7e7: kimi on cpa reads cold past 30 min idle (largest warm fork 29.3 min); gpt on cpa keeps 55."""
     parent = _parent("cpa", idle_s=idle_s, model=model)
+    assert parent.model == model   # cpa passes the configured id through verbatim
     assert fork.fork_eligible(parent, _rt("cpa", model=model), {}) == ((True, "") if ok else (False, "warm"))
 
 
@@ -131,6 +133,7 @@ def test_cpa_kimi_blackbox_bound_is_the_eligibility_bound():
         == "cold_parent_expected"
     assert fork.fork_warm_bound_for("cpa", model="gpt-6.2-sol") == fork.fork_warm_bound_for("cpa") == 55 * 60
     assert fork.fork_warm_bound_for("openai-elr", model="kimi-k3.1-pro") == 20 * 60
+    assert fork.fork_warm_bound_for("claude-alr", model="kimi-k3") == fork.fork_warm_bound_for("claude-alr")
 
 
 @pytest.mark.parametrize("provider", sorted(_LANES))

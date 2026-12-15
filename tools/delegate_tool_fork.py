@@ -55,7 +55,8 @@ CPA_KIMI_WARM_BOUND_S = 29 * 60
 def fork_warm_bound_for(provider, ttl_s: int = _TTL_SECONDS["1h"], model=None) -> int:
     """The ONE warm bound per provider: fork_eligible enforces it, blackbox fork_floor records it."""
     p = str(provider or "").strip().lower()
-    if p == "cpa" and str(model or "").strip().lower().startswith("kimi"):
+    # Last path segment: cpa/kimi-k3.1-pro, the family alias kimi, membership ids k3 / k3-256k.
+    if p == "cpa" and str(model or "").strip().lower().split("/")[-1].startswith(("kimi", "k3")):
         return CPA_KIMI_WARM_BOUND_S
     return OPENAI_ELR_WARM_BOUND_S if p == "openai-elr" else fork_warm_bound_s(ttl_s)
 
