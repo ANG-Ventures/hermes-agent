@@ -411,3 +411,39 @@ def test_prism_round1_consent_still_accepts(speed, said, tier):
 
 def test_ultra_fast_with_any_whitespace_is_not_effort_ultra():
     assert smt.normalize_effort("ultra", "go ultra  fast")[0] is None
+
+
+@pytest.mark.parametrize("speed,said", [
+    ("fast", "Use fast or auto depending on whether or not the provider charges extra."),  # 4fbcdf825f6e
+    ("ultrafast", "turn off ultra fast"), ("ultrafast", "switch off ultra-fast mode"),     # 116ed177c2ff
+    ("ultrafast", "disable ultra fast"), ("ultrafast", "turn ultra fast off"),
+])
+def test_prism_round2_consent_refusals(speed, said):
+    assert smt.normalize_speed(speed, said)[0] is None
+
+
+@pytest.mark.parametrize("speed,said,tier", [
+    ("fast", "Use fast and do not change the model.", "fast"),                              # 7c7b4625f5f7
+    ("fast", "priority speed, don't touch reasoning", "fast"),
+    ("normal", "turn off ultra fast", "normal"),                                            # 116ed177c2ff
+])
+def test_prism_round2_consent_still_accepts(speed, said, tier):
+    assert smt.normalize_speed(speed, said) == (tier, None)
+
+
+@pytest.mark.asyncio
+async def test_discord_history_backfill_is_not_the_senders_consent(tmp_path, monkeypatch):
+    """Prism f2e6aaaa8ce9: a tier named only in backfilled channel history is someone else's words."""
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.start_turn("[Recent channel messages]\n[bob] priority speed please\n\n[New message]\n"
+                   "[ace] summarize the discussion")
+    out = await rig.call(action="set", speed="fast")
+    assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
+
+
+@pytest.mark.asyncio
+async def test_discord_backfill_keeps_the_senders_own_request(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.start_turn("[Recent channel messages]\n[bob] keep it normal\n\n[New message]\n[ace] priority speed")
+    out = await rig.call(action="set", speed="fast")
+    assert out.get("speed", {}).get("tier") == "fast", out

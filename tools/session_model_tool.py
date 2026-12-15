@@ -35,13 +35,18 @@ _EFFORT_WORDS = {
 # A negation shortly before the word in the same clause ("do not use max", "no opus") withdraws it.
 # Contractions take either apostrophe (smart keyboards send U+2019): don't, don’t, won’t, dont.
 _NEGATION = re.compile(
-    r"\b(?:no|not|never|\w*n['\u2019]t|dont|do not|without|avoid|instead of|stop)\b[^.!?;,]{0,24}$", re.I)
-# A denial right AFTER a speed word in the same clause ("fast mode is not wanted") withdraws it too.
+    r"\b(?:no|(?<!whether or )not|never|\w*n['\u2019]t|dont|do not|without|avoid|instead of|stop)\b"
+    r"[^.!?;,]{0,24}$", re.I)
+# A denial of the speed word itself, right after it ("fast mode is not wanted", "fast isn't
+# needed") withdraws it too. Only the tier's own predicate counts: "fast and do not change the
+# model" and "fast or auto, whether or not ..." deny something else.
 _NEGATION_AFTER = re.compile(
-    r"^[^.!?;,]{0,30}?\b(?:no|not|never|\w*n['\u2019]t|dont|nope)\b", re.I)
+    r"^\s*(?:(?:mode|speed|tier)\s+)?(?:(?:is|are|was|would|will|should|be)\s+)?"
+    r"(?:no|not|never|\w*n['\u2019]t|dont|nope)\b", re.I)
 # gateway/run_inbound.py _expand_inbound_context_references (agent/context_references.py) appends
 # the expanded @file/@url text after these markers: file content, never the sender's words.
 _EXPANSION_MARKERS = ("\n\n--- Context Warnings ---\n", "\n\n--- Attached Context ---\n")
+_BACKFILL_MARKER = "\n\n[New message]\n"
 _LOOP_WAIT_S = 15.0
 
 # Speed: the tool's argument words -> the /fast argument queued (cold is not offered here).
@@ -53,12 +58,14 @@ _SPEED_ALIASES = {
 }
 # The user's words for each tier. "ultra fast" is not consent to plain fast, and "turn fast mode
 # off" / "disable fast" name normal, never fast.
+_OFF_FAST = r"(?:(?:turn|switch)(?:ing)?\s+off|disable)\s+(?:ultra[- ]?)?fast"
 _SPEED_WORDS = {
-    "ultrafast": r"ultra[- ]?fast",
+    # "turn off ultra fast" / "ultra fast off" name normal, never ultrafast.
+    "ultrafast": r"(?<!off )(?<!disable )ultra[- ]?fast(?!\s+(?:mode\s+)?off)",
     "fast": r"(?<!ultra )(?<!ultra-)(?<!off )(?<!disable )fast(?!\s+(?:mode\s+)?off)|priority",
     # "turn off" alone names no speed ("turn off reasoning"): the off has to be fast's.
-    "normal": (r"normal|standard|regular|(?:turn|switch)(?:ing)?\s+fast(?:\s+mode)?\s+off"
-               r"|(?:turn|switch)(?:ing)?\s+off\s+fast|disable\s+fast"),
+    "normal": (r"normal|standard|regular|(?:turn|switch)(?:ing)?\s+(?:ultra[- ]?)?fast(?:\s+mode)?\s+off"
+               rf"|{_OFF_FAST}"),
     "auto": r"auto",
 }
 
@@ -99,6 +106,11 @@ def _current_user_text(runner, session_key: str) -> str:
     if isinstance(content, list):
         content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
     text = _strip_reply_quote(str(content or ""))
+    # Discord history backfill (_prefix_inbound_sender_context) is other people's words, joined
+    # before the trigger message as '<backfill>\n\n[New message]\n<text>'.
+    marker = text.rfind(_BACKFILL_MARKER)
+    if marker >= 0:
+        text = text[marker + len(_BACKFILL_MARKER):]
     cut = min((i for i in (text.find(m) for m in _EXPANSION_MARKERS) if i >= 0), default=len(text))
     return text[:cut]
 
