@@ -119,6 +119,8 @@ SIZE_REJECTION = re.compile(r"validation|too long|too large|\blength\b", re.I)
 NOT_FOUND = re.compile(r"not found", re.I)
 # live: "conflict on insert of Issue"; the fake: "Entity already exists".
 DUPLICATE = re.compile(r"conflict on insert|already exists", re.I)
+# live: HTTP 200, "Argument Validation Error", userPresentableMessage "id must be a UUID.", data null.
+ID_REFUSED = re.compile(r"argument validation error|must be a uuid", re.I)
 ALREADY_ARCHIVED = re.compile(r"already archived", re.I)
 SECRET_SHAPES = re.compile(
     r"(bearer\s+|access_token\W{1,4}|client_secret\W{1,4})[A-Za-z0-9._~+/=-]+", re.I
@@ -635,6 +637,28 @@ class Harness:
         ev["records_with_marker"], ev["count_samples"] = n, samples
         return (PASS if n == 1 else FAIL), ev
 
+    def _id_version(self) -> tuple[str, dict]:
+        """A create whose caller id is version-5 shaped is refused; the same with version 4 applies.
+        Version 4 goes first: a create whose reply is lost then lands and is cleaned up by its marker."""
+        ev: dict = {}
+        for version, sid in ((4, str(uuid.uuid4())), (5, str(uuid.uuid5(uuid.uuid4(), self.run_tag)))):
+            title, tok = self._title()
+            inp = {"id": sid, "teamId": self.c.team_id, "title": title, "stateId": self.states["Todo"]}
+            self.unresolved_tokens.add(tok)
+            r = self.c.call("IssueCreate", M_ISSUE_CREATE, {"input": inp},
+                            expect=ID_REFUSED if version == 5 else None)
+            self.unresolved_tokens.discard(tok)  # a reply arrived
+            applied = succeeded(r, "issueCreate")
+            if version == 5 and r.data is None and ID_REFUSED.search(r.error_excerpt()):
+                self.c.candidate_issue_ids.remove(sid)  # refused at validation: nothing to clean up
+            ev[f"v{version}"] = {"supplied_id": sid, "applied": applied, "data": r.data,
+                                 "error": r.error_excerpt()[:200]}
+        if ev["v5"]["applied"] or ev["v5"]["data"] is not None:
+            return FAIL, {**ev, "reason": "a version-5 caller id was not refused as the fake refuses it"}
+        if not ev["v4"]["applied"]:
+            return FAIL, {**ev, "reason": "a version-4 caller id was not applied"}
+        return PASS, ev
+
     # ------------------------------------------------------------ 3 ordering
     def check_ordering(self) -> None:
         iid = self.create_issue()
@@ -974,6 +998,7 @@ class Harness:
                     self.record(
                         f"lost_response.{kind}", lambda k=kind: self._identity(k, lost=True)
                     )
+                self.record("identity.id_version", self._id_version)
                 self._group("ordering", self.check_ordering)
                 self._group("idempotent", self.check_idempotent)
                 self._group("bounds", self.check_bounds)

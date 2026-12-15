@@ -24,6 +24,7 @@ import socket
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -233,7 +234,8 @@ class Ctx:
         from hermes_cli import kanban_mirror_sender as ms
 
         fp = eg.enrollment_gate(BOARD, designated_destination=TEAM)[0].fingerprint
-        rid = lambda kind, key: str(uuid.uuid5(ms._ID_NS, f"{NAMESPACE}/{fp}/{kind}/{key}"))  # noqa: E731
+        board = SimpleNamespace(namespace=NAMESPACE, fingerprint=fp)
+        rid = lambda kind, key: ms.Sender.rid(None, board, kind, key)  # noqa: E731 - the sender's own ids
         marker = f"kanban-mirror:{fp[:32]}"
         issues, comments, relations = {}, {}, []
         for t in self.kb.list_tasks(self.conn, include_archived=True):
@@ -409,6 +411,21 @@ def test_reconcile_sender_converges_under_faults(ctx):
     assert not ctx.diffs() and n <= 2
     assert {op for op in ctx.wire.ops()} >= {"IssueCreate", "IssueUpdate", "IssueArchive", "CommentCreate",
                                               "CommentUpdate", "RelationCreate"}
+    assert not ctx.alarms
+
+
+def test_created_ids_are_version_4_so_the_provider_accepts_the_creates(ctx):
+    """Linear refuses a caller id that is not version-4 shaped; the fake refuses it the same way."""
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, b = _mirrored(ctx)
+    ctx.kb.add_comment(ctx.conn, a, "fixture", T(60, 5))
+    ctx.converge()
+    _, comments, _, rid = ctx.expected()
+    assert rid("card", a) in ctx.fake.issues and rid("card", b) in ctx.fake.issues
+    assert set(comments) <= set(ctx.fake.comments) and comments
+    for i in [*ctx.fake.issues, *ctx.fake.comments]:
+        assert uuid.UUID(i).version == 4, i
     assert not ctx.alarms
 
 
