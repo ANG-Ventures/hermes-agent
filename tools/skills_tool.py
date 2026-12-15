@@ -44,6 +44,8 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     ``agent.skill_utils.sys`` so test patches are honored."""
     from agent import skill_utils as _skill_utils
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
+    # The org marker is rewritten in place on an org switch (no directory mtime moves), so the
+    # active org rides in the signature: a switch invalidates the scan and skill_search's index.
     sig = []
     for d in dirs_to_scan:
         try:
@@ -55,7 +57,7 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
                 with suppress(OSError):
                     if entry.is_dir(follow_symlinks=False):
                         m = max(m, entry.stat(follow_symlinks=False).st_mtime)
-        sig.append((str(d), m))
+        sig.append((str(d), m, _skill_utils.read_active_org_id(d)))
     return (tuple(sig), frozenset(disabled), platform)
 
 
@@ -216,9 +218,16 @@ def _session_skill_group_dirs(external_dirs: list) -> list:
     return out
 
 
-def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
+def _public_skill_entry(entry: Dict[str, Any], with_path: bool) -> Dict[str, Any]:
+    """Shallow copy of a cached entry; internal ``_``-prefixed keys (``_skill_md`` path,
+    ``_body_description`` flag) ride only when asked."""
+    return dict(entry) if with_path else {k: v for k, v in entry.items() if not k.startswith("_")}
+
+
+def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -> List[Dict[str, Any]]:
     """All skills (name, description, category) across project/local/external dirs, first-wins
-    by name; cached per session. ``skip_disabled=True`` ignores disabled state (config UI)."""
+    by name; cached per session. ``skip_disabled=True`` ignores disabled state (config UI).
+    ``with_paths=True`` adds the internal ``_skill_md`` Path (skill_search's index only)."""
     from agent.skill_utils import iter_project_skill_files, iter_skill_index_files
     cache_key = "with_disabled" if skip_disabled else "filtered"
     disabled = set() if skip_disabled else _get_disabled_skill_names()
@@ -229,7 +238,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     if cached is not None and cached[0] == signature and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS:
         # Shallow copies: callers mutate the returned dicts (web_server annotates
         # s["enabled"]/s["usage"]); handing out cached objects would poison the cache.
-        return [dict(s) for s in cached[2]]
+        return [_public_skill_entry(s, with_paths) for s in cached[2]]
     skills = []
     seen_names: set = set()
     for scan_dir in dirs_to_scan:  # project dirs go through the quarantine chokepoint
@@ -245,12 +254,14 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
                 if name in seen_names or name in disabled:
                     continue
                 description = frontmatter.get("description", "")
+                body_description = not description
                 if not description:  # first non-heading body line (a null value stays null)
                     description = next((ln for ln in map(str.strip, body.strip().split("\n"))
                                         if ln and not ln.startswith("#")), description)
                 seen_names.add(name)
                 skills.append({"name": name, "description": _truncate_description(description),
-                               "category": _get_category_from_path(skill_md)})
+                               "category": _get_category_from_path(skill_md), "_skill_md": skill_md,
+                               "_body_description": body_description})
             except (UnicodeDecodeError, PermissionError) as e:
                 logger.debug("Failed to read skill file %s: %s", skill_md, e)
             except Exception as e:
@@ -258,7 +269,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
     _SKILLS_CACHE[cache_key] = (signature, now, skills)
-    return [dict(s) for s in skills]
+    return [_public_skill_entry(s, with_paths) for s in skills]
 
 
 def _sort_skills(skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

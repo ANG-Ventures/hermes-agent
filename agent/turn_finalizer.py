@@ -955,6 +955,10 @@ def emit_session_end(
         _blackbox_compaction = getattr(agent, "_blackbox_compaction", None)
         if not isinstance(_blackbox_compaction, dict):
             _blackbox_compaction = {}
+        # Optional skill-hint overhead (count / chars / ms); absent unless suggestions are on.
+        _skill_hint_usage = getattr(agent, "_skill_hint_usage", None)
+        if not isinstance(_skill_hint_usage, dict):
+            _skill_hint_usage = {}
         try:
             if _turn_calls:
                 # Last-call cache split — the FINAL provider call's own
@@ -1030,6 +1034,7 @@ def emit_session_end(
                     # construction time (0 for parents, parent+1 for children).
                     "depth": getattr(agent, "_blackbox_depth", None),
                     **_blackbox_compaction,
+                    **_skill_hint_usage,
                 }
             elif any(k != "idle_compaction_fired" or v for k, v in _blackbox_compaction.items()):
                 # The prologue seeds {"idle_compaction_fired": False} on every

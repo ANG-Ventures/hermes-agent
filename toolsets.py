@@ -15,6 +15,7 @@ _HERMES_CORE_TOOLS = [
     "read_file", "write_file", "patch", "search_files",
     "vision_analyze", "image_generate",
     "skills_list", "skill_view", "skill_manage",
+    "skill_search",  # its check_fn hides it unless skills.search.enabled is true
     "browser_navigate", "browser_snapshot", "browser_click",
     "browser_type", "browser_scroll", "browser_back",
     "browser_press", "browser_get_images",
@@ -114,7 +115,7 @@ TOOLSETS = {
     "skills": _ts(
         "Access, create, edit, and manage skill documents with specialized "
         "instructions and knowledge",
-        ["skills_list", "skill_view", "skill_manage"],
+        ["skills_list", "skill_view", "skill_manage", "skill_search"],
     ),
     # web_search belongs to `web`/`search` only. Listing it here too let
     # `disabled_toolsets: [browser]` (headless/Docker deployments) strip
@@ -139,7 +140,8 @@ TOOLSETS = {
     # that must be unable to write by construction. Toolsets are atomic, so
     # dropping ``file``/``skills`` would also drop the read tools.
     "file_read": _ts("Read-only file tools: read and search (no write/patch)", ["read_file", "search_files"]),
-    "skills_read": _ts("Read-only skill tools: list and view (no skill_manage)", ["skills_list", "skill_view"]),
+    "skills_read": _ts("Read-only skill tools: list and view (no skill_manage)",
+                       ["skills_list", "skill_view", "skill_search"]),
     "tts": _ts("Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI", ["text_to_speech"]),
     "todo": _ts("Task planning and tracking for multi-step work", ["todo_list"]),
     "memory": _ts("Persistent memory across sessions (personal notes + user profile)", ["memory"]),

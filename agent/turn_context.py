@@ -1050,6 +1050,66 @@ def _merge_gateway_notes(
     )
 
 
+def _merge_skill_hints(
+    agent: Any, messages: List[Any], current_turn_user_idx: int, original_user_message: Any,
+    plugin_user_context: str,
+) -> str:
+    """Optional skill hints (``skills.suggestions.enabled``): up to three skills the shared
+    skill_search ranker matches to THIS incoming message, once per user turn. Rides the
+    user-message sidecar like plugin context, so the saved user text, the system prompt and
+    every earlier row stay byte-identical, and tool-loop calls of the same turn replay the
+    same bytes. Nothing is loaded. Only when skill_view is one of this agent's tools (so
+    worker / delegate / cron toolset restrictions apply unchanged) and only for string
+    content (a list would take a durable text part). A skill hinted earlier in the session
+    is not hinted again. Fail-open: any error means no hint."""
+    if getattr(agent, "_skill_hint_usage", None) is not None:
+        agent._skill_hint_usage = None  # never report the previous turn's numbers
+    try:
+        from tools.skill_search import build_skill_hints, previously_hinted, suggestions_enabled
+        if not suggestions_enabled():
+            return plugin_user_context
+    except Exception:
+        return plugin_user_context
+    agent._skill_hint_usage = None
+    if "skill_view" not in (getattr(agent, "valid_tool_names", None) or ()):
+        return plugin_user_context
+    turn_msg = messages[current_turn_user_idx] if 0 <= current_turn_user_idx < len(messages) else None
+    if (not isinstance(turn_msg, dict) or not isinstance(turn_msg.get("content"), str)
+            or not isinstance(original_user_message, str) or not original_user_message.strip()):
+        return plugin_user_context
+    import time as _time
+    started = _time.perf_counter()
+    try:
+        # Keyed by session: a CLI /new keeps the agent object but starts a new session.
+        session = getattr(agent, "session_id", None)
+        held = getattr(agent, "_skill_hints_offered", None)
+        if not (isinstance(held, tuple) and len(held) == 2 and held[0] == session
+                and isinstance(held[1], set)):
+            held = (session, set())
+            agent._skill_hints_offered = held
+        offered = held[1]
+        offered |= previously_hinted(
+            m.get("api_content") for m in messages[:current_turn_user_idx]
+            if isinstance(m, dict) and m.get("role") == "user")
+        hint_text, names = build_skill_hints(original_user_message, exclude=offered)
+        offered.update(names)
+    except Exception:
+        logger.debug("skill hints skipped", exc_info=True)
+        from tools.skill_search import _bump
+        _bump(hint_errors=1)
+        return plugin_user_context
+    elapsed_ms = (_time.perf_counter() - started) * 1000
+    agent._skill_hint_usage = {
+        "skill_hints": len(names), "skill_hint_chars": len(hint_text),
+        "skill_hint_ms": round(elapsed_ms, 2)}
+    from tools.skill_search import _bump
+    _bump(hint_turns=1, hints_offered=len(names), hint_chars_total=len(hint_text),
+          hint_ms_total=elapsed_ms)
+    if not hint_text:
+        return plugin_user_context
+    return plugin_user_context + "\n\n" + hint_text if plugin_user_context else hint_text
+
+
 def _merge_turn_handoff_context(
     agent: Any, messages: List[Any], current_turn_user_idx: int, plugin_user_context: str
 ) -> str:
@@ -1487,6 +1547,9 @@ def build_turn_context(
     )
     plugin_user_context = _merge_turn_handoff_context(
         agent, messages, current_turn_user_idx, plugin_user_context
+    )
+    plugin_user_context = _merge_skill_hints(
+        agent, messages, current_turn_user_idx, original_user_message, plugin_user_context
     )
 
     _bind_interrupt_scope(agent, ra)
