@@ -315,3 +315,99 @@ def test_report_carries_no_payload(boards):
     for payload in (PREFIX[:20], "synthetic body", "someone", "back from the dead", "comment 150"):
         assert payload not in report, payload
     assert rs.format_report([]) == "records identical"
+
+
+# --- round 1 send-back (operator, 960a11ed) ---------------------------------
+
+def _kanban_conn(path: Path, monkeypatch, tmp_path):
+    """A normal kanban_db connection (it installs the lossy text_factory) on a board copy."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes-rt"))
+    monkeypatch.setenv("HERMES_KANBAN_SANDBOX", "1")
+    return kb.connect(db_path=path)
+
+
+def test_invalid_utf8_is_rejected_not_collapsed_on_kanban_connections(boards, tmp_path, monkeypatch):
+    """CAST(X'FF' AS TEXT) and char(65533) must never compare equal."""
+    conn_a, conn_b, ids = boards
+    _sql(conn_a, "UPDATE tasks SET title = CAST(X'FF' AS TEXT) WHERE id = ?", ids["q"])
+    _sql(conn_b, "UPDATE tasks SET title = char(65533) WHERE id = ?", ids["q"])
+    paths = [Path(c.execute("PRAGMA database_list").fetchone()[2]) for c in (conn_a, conn_b)]
+    ka, kbb = (_kanban_conn(p, monkeypatch, tmp_path) for p in paths)
+    try:
+        lossy = ka.text_factory
+        assert lossy is kb._lossy_text and kbb.text_factory is kb._lossy_text
+        # the hazard: the kanban connection's own decoding makes the two titles equal
+        raw = [c.execute("SELECT title FROM tasks WHERE id = ?", (ids["q"],)).fetchone()[0]
+               for c in (ka, kbb)]
+        assert raw[0] == raw[1] == "\ufffd"
+        with pytest.raises(ValueError) as exc:
+            rs.snapshot(ka)
+        assert "\ufffd" not in str(exc.value) and "title" in str(exc.value)
+        assert ka.text_factory is lossy  # connection unchanged on failure
+        good = rs.snapshot(kbb)
+        assert kbb.text_factory is lossy
+        assert good["cards"][ids["q"]]["title"] == "\ufffd"
+        # the clean board still snapshots identically through a kanban connection
+        assert rs.canonical_bytes(rs.snapshot(kbb)) == rs.canonical_bytes(good)
+    finally:
+        ka.close()
+        kbb.close()
+
+
+def test_kanban_connection_snapshot_matches_plain_connection(boards, tmp_path, monkeypatch):
+    conn_a, _, _ = boards
+    path = Path(conn_a.execute("PRAGMA database_list").fetchone()[2])
+    kc = _kanban_conn(path, monkeypatch, tmp_path)
+    try:
+        assert rs.canonical_bytes(rs.snapshot(kc)) == rs.canonical_bytes(rs.snapshot(conn_a))
+    finally:
+        kc.close()
+
+
+SENTINEL = "SENTINEL-payload-7f3a"
+
+
+@pytest.mark.parametrize("stmt", [
+    "UPDATE tasks SET status = '" + SENTINEL + "' WHERE id = ?",
+    "UPDATE task_links SET kind = '" + SENTINEL + "' WHERE parent_id = ?",
+])
+def test_unknown_enum_value_is_not_echoed(boards, stmt):
+    conn_a, conn_b, ids = boards
+    _sql(conn_b, stmt, ids["p"])
+    got = _exactly(conn_a, conn_b)
+    assert got and all(d.verdict == "changed" for d in got)
+    report = rs.format_report(got)
+    assert SENTINEL not in report, report
+    assert "sha256=" in report
+
+
+def test_unexpected_value_type_is_not_echoed():
+    snap = {"schema": rs.SNAPSHOT_SCHEMA, "cards": {"t_1": {"priority": 1}},
+            "comments": {}, "links": {}, "attachments": {}}
+    other = {**snap, "cards": {"t_1": {"priority": [SENTINEL]}}}
+    with pytest.raises(ValueError) as exc:
+        rs.compare(snap, other)
+    assert SENTINEL not in str(exc.value)
+
+
+def test_untrusted_key_is_not_echoed():
+    snap = {"schema": rs.SNAPSHOT_SCHEMA, "cards": {}, "comments": {}, "links": {}, "attachments": {}}
+    other = {**snap, "cards": {SENTINEL + " body text": {"title": "x"}}}
+    report = rs.format_report(rs.compare(snap, other))
+    assert report.startswith("1 record discrepancies") and SENTINEL not in report, report
+
+
+@pytest.mark.parametrize("direction", ["absent-in-actual", "absent-in-expected"])
+def test_missing_field_is_not_equal_to_null(boards, direction):
+    conn_a, conn_b, ids = boards
+    _sql(conn_a, "UPDATE tasks SET assignee = NULL WHERE id = ?", ids["q"])
+    _sql(conn_b, "UPDATE tasks SET assignee = NULL WHERE id = ?", ids["q"])
+    exp, act = rs.snapshot(conn_a), rs.snapshot(conn_b)
+    assert exp["cards"][ids["q"]]["assignee"] is None
+    victim = act if direction == "absent-in-actual" else exp
+    del victim["cards"][ids["q"]]["assignee"]
+    got = rs.compare(exp, act)
+    side = "absent"
+    want = "null -> absent" if direction == "absent-in-actual" else "absent -> null"
+    assert got == [Discrepancy("changed", "cards", ids["q"], "assignee", want)], rs.format_report(got)
+    assert side in rs.format_report(got)

@@ -26,16 +26,25 @@ A column the schema has and this module does not classify fails
 ``unclassified_columns`` (and the test that calls it), so a new column forces a
 decision instead of silently dropping out of the comparison.
 
-Discrepancy output names the record class, key and field, never the value of a
-text field: text is reported by length and a sha256 prefix.
+Discrepancy output names the record class, key and field, never a stored string:
+text is reported by length and a sha256 prefix, an enum value only when it is in
+the schema's own vocabulary, and a key only when it has the shape of an id.
+
+Text is read as raw bytes and decoded strictly, whatever ``text_factory`` the
+connection carries: a normal ``kanban_db`` connection decodes invalid UTF-8 to
+U+FFFD, which would make a corrupt cell equal to a real U+FFFD. Invalid UTF-8 and
+BLOB cells in a record column raise ``ValueError`` instead.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from typing import Any, NamedTuple
+
+from hermes_cli import kanban_db as _kb
 
 SNAPSHOT_SCHEMA = "kanban-record-snapshot/1"
 
@@ -79,8 +88,15 @@ COLUMN_CLASSES: dict[str, dict[str, tuple[str, ...]]] = {
     },
 }
 
-# Closed-vocabulary fields whose value is shown verbatim in a discrepancy.
-ENUM_FIELDS = frozenset({"status", "kind"})
+# Closed vocabularies: a value in one is shown verbatim in a discrepancy, any other
+# value of that field is hashed like free text.
+ENUM_VALUES: dict[tuple[str, str], frozenset[str]] = {
+    ("cards", "status"): frozenset(_kb.VALID_STATUSES),
+    ("links", "kind"): frozenset(_kb.VALID_LINK_KINDS),
+}
+_SAFE_KEY = re.compile(r"[A-Za-z0-9_]{1,64}(->[A-Za-z0-9_]{1,64})?")
+_VALUE_TYPES = (type(None), int, float, str)
+_ABSENT = object()  # a field one record has and the other lacks; never equal to null
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
@@ -103,21 +119,51 @@ def _record_key(row: dict[str, Any], key_cols: tuple[str, ...]) -> str:
     return "->".join(str(row[c]) for c in key_cols)
 
 
+def _strict_row(table: str, cols: tuple[str, ...], row: tuple) -> dict[str, Any]:
+    """Pair ``(value, typeof)`` cells; decode TEXT strictly, refuse BLOB."""
+    rec: dict[str, Any] = {}
+    for i, col in enumerate(cols):
+        value, storage = row[2 * i], row[2 * i + 1]  # typeof() is TEXT too: read as bytes
+        if storage == b"blob":
+            raise ValueError(f"BLOB cell in record column {table}.{col}")
+        if storage == b"text":
+            try:
+                value = bytes(value).decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError(f"invalid UTF-8 in record column {table}.{col}") from None
+        rec[col] = value
+    return rec
+
+
 def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Read the record columns of every record table into a normalized snapshot."""
+    """Read the record columns of every record table into a normalized snapshot.
+
+    The connection's ``text_factory`` is swapped to ``bytes`` for the read and
+    restored on every exit path, so the caller's connection is left as it was.
+    """
     snap: dict[str, Any] = {"schema": SNAPSHOT_SCHEMA}
-    for cls, (table, key_cols) in RECORD_TABLES.items():
-        cols = COLUMN_CLASSES[table]["record"]
-        rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
-        records: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            rec = dict(zip(cols, tuple(row)))
-            key = _record_key(rec, key_cols)
-            if key in records:
-                raise ValueError(f"duplicate {cls} key {key}")
-            records[key] = {c: rec[c] for c in cols if c not in key_cols}
-        snap[cls] = dict(sorted(records.items()))
+    saved = conn.text_factory
+    conn.text_factory = bytes
+    try:
+        for cls, (table, key_cols) in RECORD_TABLES.items():
+            snap[cls] = _read_class(conn, cls, table, key_cols)
+    finally:
+        conn.text_factory = saved
     return snap
+
+
+def _read_class(conn: sqlite3.Connection, cls: str, table: str,
+                key_cols: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    cols = COLUMN_CLASSES[table]["record"]
+    select = ", ".join(f"{c}, typeof({c})" for c in cols)
+    records: dict[str, dict[str, Any]] = {}
+    for row in conn.execute(f"SELECT {select} FROM {table}").fetchall():
+        rec = _strict_row(table, cols, tuple(row))
+        key = _record_key(rec, key_cols)
+        if key in records:
+            raise ValueError(f"duplicate {cls} key {_safe_key(key)}")
+        records[key] = {c: rec[c] for c in cols if c not in key_cols}
+    return dict(sorted(records.items()))
 
 
 def canonical_bytes(snap: dict[str, Any]) -> bytes:
@@ -134,15 +180,31 @@ class Discrepancy(NamedTuple):
     detail: str           # value shape only, never a text payload
 
 
-def _shape(field: str, value: Any) -> str:
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+def _safe_key(key: str) -> str:
+    return key if _SAFE_KEY.fullmatch(key) else f"key sha256={_digest(key)}"
+
+
+def _shape(cls: str, field: str, value: Any) -> str:
+    if value is _ABSENT:
+        return "absent"
     if value is None:
         return "null"
     if isinstance(value, str):
-        if field in ENUM_FIELDS:
+        if value in ENUM_VALUES.get((cls, field), ()):
             return value
-        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
-        return f"str len={len(value)} sha256={digest}"
-    return f"{type(value).__name__} {value!r}"
+        return f"str len={len(value)} sha256={_digest(value)}"
+    return f"{type(value).__name__} {value!r}"  # int / float only (checked in compare)
+
+
+def _check_types(cls: str, record: dict[str, Any]) -> None:
+    for field, value in record.items():
+        if isinstance(value, bool) or not isinstance(value, _VALUE_TYPES):
+            raise ValueError(f"unexpected {type(value).__name__} in {cls} field "
+                             f"{_safe_key(str(field))}")
 
 
 def compare(expected: dict[str, Any], actual: dict[str, Any]) -> list[Discrepancy]:
@@ -159,11 +221,13 @@ def compare(expected: dict[str, Any], actual: dict[str, Any]) -> list[Discrepanc
             out.append(Discrepancy("extra", cls, key, None, ""))
         for key in sorted(exp.keys() & act.keys()):
             e, a = exp[key], act[key]
+            _check_types(cls, e)
+            _check_types(cls, a)
             for field in sorted(e.keys() | a.keys()):
-                ev, av = e.get(field), a.get(field)
-                if ev != av or type(ev) is not type(av):
+                ev, av = e.get(field, _ABSENT), a.get(field, _ABSENT)
+                if ev is _ABSENT or av is _ABSENT or ev != av or type(ev) is not type(av):
                     out.append(Discrepancy("changed", cls, key, field,
-                                           f"{_shape(field, ev)} -> {_shape(field, av)}"))
+                                           f"{_shape(cls, field, ev)} -> {_shape(cls, field, av)}"))
     return out
 
 
@@ -173,6 +237,6 @@ def format_report(discrepancies: list[Discrepancy]) -> str:
         return "records identical"
     lines = [f"{len(discrepancies)} record discrepancies"]
     for d in discrepancies:
-        where = f"{d.record_class}[{d.key}]" + (f".{d.field}" if d.field else "")
+        where = f"{d.record_class}[{_safe_key(d.key)}]" + (f".{_safe_key(d.field)}" if d.field else "")
         lines.append(f"{d.verdict} {where}" + (f": {d.detail}" if d.detail else ""))
     return "\n".join(lines)
