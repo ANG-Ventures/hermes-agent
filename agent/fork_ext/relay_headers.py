@@ -779,11 +779,14 @@ def note_fork_first_response(agent, headers, usage) -> None:
     agent._boomerang_fork_log_pending = False
     seat = (headers or {}).get(_POOL_SERVED_BY_HEADER) if isinstance(headers, dict) else None
     from agent.usage_pricing import CanonicalUsage, normalize_usage   # t_5dc686ba: Responses/Chat usage too
-    if not isinstance(usage, CanonicalUsage):
-        usage = normalize_usage(usage, provider=getattr(agent, "provider", None), api_mode=getattr(agent, "api_mode", None))
-    read, write, fresh = usage.cache_read_tokens, usage.cache_write_tokens, usage.input_tokens
-    total = read + write + fresh
-    share = f"{read / total:.4f}" if total else "n/a"
+    try:   # t_0cd34409: the log line can never cost the child its first response
+        if not isinstance(usage, CanonicalUsage):
+            usage = normalize_usage(usage, provider=getattr(agent, "provider", None), api_mode=getattr(agent, "api_mode", None))
+        read, write, fresh = usage.cache_read_tokens, usage.cache_write_tokens, usage.input_tokens
+        total = read + write + fresh
+        share = f"{read / total:.4f}" if total else "n/a"
+    except Exception:
+        share, total = "n/a", 0
     import logging
 
     logging.getLogger("tools.delegate_tool").info(

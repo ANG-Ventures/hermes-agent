@@ -176,6 +176,23 @@ def test_first_fork_response_logs_the_real_read_share_on_every_usage_shape(caplo
     assert "read_share=0.9900 prefix_tokens=1000" in caplog.text
 
 
+def test_first_fork_response_log_never_raises_when_usage_model_dump_raises(caplog):
+    """t_0cd34409: a usage object that cannot be normalised costs only the share, never the response."""
+    from types import SimpleNamespace
+
+    class _BadUsage:
+        input_tokens = cache_read_input_tokens = 0
+
+        def model_dump(self, *a, **k):
+            raise RuntimeError("sdk model_dump broke")
+
+    a = SimpleNamespace(provider="claude-alr", api_mode="anthropic_messages", session_id="c",
+                        _boomerang_fork_log_pending=True)
+    with caplog.at_level("INFO", logger="tools.delegate_tool"):
+        rh.note_fork_first_response(a, None, _BadUsage())
+    assert "read_share=n/a prefix_tokens=0" in caplog.text
+
+
 def test_blackbox_warm_bound_is_the_enforced_bound_per_provider():
     from types import SimpleNamespace
     from plugins.blackbox import fork_floor as ff
