@@ -84,6 +84,19 @@ USER_ROUTE_BRANCH = "user_route"
 # /eligibility, not a direct pin): once the quota cooldown passes, the primary is
 # retried; a seat still out refuses at once and re-arms the cooldown (t_b163e2e6).
 PIN_COOLDOWN_BRANCH = "pin_cooldown"
+# The credit lane (``claude-e*``: claude-elr/epr/elx-N) has no seat signal
+# either. An episode armed by its own relay code (credit_lane_exhausted ->
+# quota_model, credit_lane_off -> pool_pressure) retries the lane once the
+# cooldown passes; a lane still dry refuses at once and re-arms with a doubled
+# cooldown (t_0acbfa66, Prism c86de1ea0efd).
+CREDIT_COOLDOWN_BRANCH = "credit_cooldown"
+CREDIT_COOLDOWN_CLASSES = frozenset({"quota_model", "pool_pressure"})
+_CREDIT_LANE_RE = re.compile(r"^claude-e[thsa]?[pl][xr][fs]?(?:-\d+)?$")
+
+
+def is_credit_lane(provider: Optional[str]) -> bool:
+    """A credit-family lane (``claude-elr``, ``claude-epr``, ``claude-elx-2``)."""
+    return bool(_CREDIT_LANE_RE.fullmatch(str(provider or "").strip().lower()))
 
 MIN = 60.0
 HOUR = 3600.0
@@ -944,6 +957,10 @@ def restore_allowed(state: Optional[StickyState], now: float, *, probe: bool = F
             and not has_seat_signal(_pin)):
         return Decision(True, PIN_COOLDOWN_BRANCH,
                         f"pinned seat quota ({state.cls}); cooldown elapsed, "
+                        "primary has no seat signal")
+    if state.cls in CREDIT_COOLDOWN_CLASSES and is_credit_lane(_pin):
+        return Decision(True, CREDIT_COOLDOWN_BRANCH,
+                        f"credit lane ({state.cls}); cooldown elapsed, "
                         "primary has no seat signal")
     reasons: List[str] = []
     exp: Optional[float] = None
@@ -2458,6 +2475,8 @@ def format_recovery_rider(row: Mapping[str, Any], *, seat_names: bool = True) ->
         return f"cleared by /model ({expect}), {dwell}"
     if branch == PIN_COOLDOWN_BRANCH:
         return f"pinned seat's quota cooldown passed; retrying primary ({expect}), {dwell}"
+    if branch == CREDIT_COOLDOWN_BRANCH:
+        return f"credit lane cooldown passed; retrying primary ({expect}), {dwell}"
     return f"branch ?{on_seat} ({expect}), {dwell}"
 
 

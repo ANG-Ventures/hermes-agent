@@ -393,3 +393,45 @@ def test_503_without_credit_code_on_elr_arms_nothing(wired):
     assert (a.provider, a.model) == DTLR
     st = _state(a)
     assert st is None or not st.active
+
+
+def test_dry_lane_episode_retries_elr_once_the_cooldown_passes(wired):
+    """Prism c86de1ea0efd: the fallback stays warm (turns 11-16 min apart), so
+    fallback_cold never opens and claude-elr has no seat signal. Past
+    ``until`` the next turn retries the credit lane; a lane still dry refuses
+    at once and re-arms with the doubled cooldown."""
+    from tests.agent.test_fallback_policy import _age_episode
+
+    home, _ = wired
+    a = _elr_agent()
+    assert _fail_elr(a, DRY_BODY) is True
+    _age_episode(a, until_ago=60.0, fallback_idle=12 * 60)   # fallback still warm
+    assert _restore(a) is True
+    assert (a.provider, a.model) == ELR
+    [rec] = _policy_rows(home, "recovery")
+    assert rec["return_branch"] == fp.CREDIT_COOLDOWN_BRANCH
+    assert "credit lane cooldown passed" in rec["notice_text"]
+    assert _fail_elr(a, DRY_BODY) is True                    # still dry
+    assert (a.provider, a.model) == DTLR
+    st = _state(a)
+    assert st.active and st.cls == "quota_model"
+    base = fp.compute_cooldown_s("quota_model", 1)
+    assert base == 2 * fp.compute_cooldown_s("quota_model", 0)
+    assert base <= st.until_epoch - time.time() <= base * 1.11
+
+
+def test_credit_cooldown_branch_is_the_credit_family_only():
+    assert all(fp.is_credit_lane(p) for p in ("claude-elr", "claude-epr", "claude-elx-2"))
+    assert not any(fp.is_credit_lane(p) for p in (
+        "claude-alr", "claude-dtlr", "claude-bpx-12", "openrouter", "anthropic", ""))
+    now = time.time()
+    for prov, cls, want in (("claude-elr", "quota_model", True),
+                            ("claude-elr", "pool_pressure", True),
+                            ("openrouter", "quota_model", False)):
+        st = fp.StickyState()
+        st.active, st.cls, st.primary_provider = True, cls, prov
+        st.until_epoch = now - 1
+        st.last_fallback_call_epoch = now - 60
+        d = fp.restore_allowed(st, now, primary_provider=prov)
+        assert d.allowed is want, (prov, cls, d)
+        assert (d.branch == fp.CREDIT_COOLDOWN_BRANCH) is want
