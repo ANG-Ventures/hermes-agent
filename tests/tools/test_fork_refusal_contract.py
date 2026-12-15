@@ -30,6 +30,8 @@ ROWS = {
     "seat_known": "fork refused: the parent's seat is unknown, so the fork cannot read its cache" + _TAIL,
     "warm": "fork refused: the parent's cache is cold" + _TAIL,
     "turn_complete": "fork refused: the parent has no complete turn to fork from" + _TAIL,
+    "parent_turns": ("fork refused: on this bridge lane a fork needs a parent with two finished turns; after one "
+                     "the child runs cold" + _TAIL),
     "same_request_params": "fork refused: the fork's request parameters would differ from the parent's" + _TAIL,
     "explicit_child_route": "fork refused: a fork cannot change model, provider or effort" + _TAIL,
     "pin_refused": "fork refused: the relay refused the parent's seat for the fork" + _TAIL,

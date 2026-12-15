@@ -107,7 +107,8 @@ def test_seat_outside_the_lane_form_is_seat_known(lane, seat):
 ])
 def test_bridge_lane_is_fork_eligible_and_keeps_its_refusal_line(provider, url):
     """t_39f96e9c: eligible on the lane test; bridge_fork_key is decided once the child (and its key) exists."""
-    parent = _agent(provider, url, api_mode="chat_completions", seat="sub-vps-5")
+    two_turns = [{"role": r, "content": r[0]} for _ in range(2) for r in ("user", "assistant")]   # btpr: t_6aaf8f33
+    parent = _agent(provider, url, api_mode="chat_completions", seat="sub-vps-5", _session_messages=two_turns)
     assert fork.fork_eligible(parent, _rt(provider, url, "chat_completions"), {}, now=_NOW) == (True, "")
     assert fork.refusal_line("bridge_fork_key") == _BRIDGE_LINE
     assert fork.refusal_line("bridge_fork_key", parent) == _BRIDGE_LINE + f" [lane={provider} reason=bridge_fork_key]"

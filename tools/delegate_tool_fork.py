@@ -80,6 +80,7 @@ REFUSAL_REASONS = {
     "seat_known": "the parent's seat is unknown, so the fork cannot read its cache",
     "warm": "the parent's cache is cold",
     "turn_complete": "the parent has no complete turn to fork from",
+    "parent_turns": "on this bridge lane a fork needs a parent with two finished turns; after one the child runs cold",
     "same_request_params": "the fork's request parameters would differ from the parent's",
     "explicit_child_route": "a fork cannot change model, provider or effort",
     "pin_refused": "the relay refused the parent's seat for the fork",
@@ -300,6 +301,11 @@ def fork_eligible(
     prefix = fork_prefix_messages(_parent_history(parent))
     if not prefix or _has_orphan_tool_calls(prefix):
         return False, "turn_complete"
+    # t_6aaf8f33 (t_25f1aebb: one-turn parent read 0.20/0.19, two-turn 0.97): finished turns in the fork prefix.
+    if (provider == "claude-btpr" or fork_seat_lane(provider) == "btpx") and sum(
+            1 for m in prefix if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("tool_calls")
+            and m.get("finish_reason") != "incomplete") < 2:
+        return False, "parent_turns"
     if not isinstance(getattr(parent, "_cached_system_prompt", None), str):
         return False, "same_request_params"
     # No prefix-size ceiling (Ace 2026-10-21, supersedes D-9): a fork child over the

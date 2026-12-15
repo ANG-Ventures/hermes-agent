@@ -65,7 +65,7 @@ def _patches(stack):
     stack.enter_context(patch("run_agent.OpenAI", return_value=MagicMock()))
 
 
-def _parent(provider, url, *, sid=_PARENT_SID, seat="sub-vps-5", idle_s=60.0):
+def _parent(provider, url, *, sid=_PARENT_SID, seat="sub-vps-5", idle_s=60.0, turns=2):
     with ExitStack() as stack:
         _patches(stack)
         parent = AIAgent(api_key="test-key", base_url=url, provider=provider, model=_MODEL,  # gitleaks:allow
@@ -73,7 +73,8 @@ def _parent(provider, url, *, sid=_PARENT_SID, seat="sub-vps-5", idle_s=60.0):
                          session_id=sid)
     parent._cached_system_prompt = "SYS"
     parent._cache_ttl = "1h"
-    parent._session_messages = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
+    # two finished turns: a btpr/btpx parent with one is refused parent_turns (t_6aaf8f33)
+    parent._session_messages = [{"role": r, "content": r[0]} for _ in range(turns) for r in ("user", "assistant")]
     rh.note_main_turn_served_by(parent, provider, {"x-pool-served-by": seat} if seat else {})   # the real recorder
     if getattr(parent, "last_served_at", None):
         parent.last_served_at -= idle_s
