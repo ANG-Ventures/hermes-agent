@@ -74,3 +74,12 @@ def test_edit_body_file_missing_path_refuses(kanban_home, tmp_path, capsys):
     assert _edit([kanban_home, "--body-file", str(tmp_path / "nope.md")]) == 2
     assert "--body-file" in capsys.readouterr().err
     assert _body(kanban_home) == before
+
+
+def test_slash_edit_body_file_dash_refuses_and_keeps_body(kanban_home, monkeypatch):
+    # /kanban has no body stream: '-' would read the gateway's own stdin (EOF -> empty body).
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    before = _body(kanban_home)
+    out = kc.run_slash(f"edit {kanban_home} --body-file -")
+    assert "--body-file -" in out and "Edited" not in out
+    assert _body(kanban_home) == before
