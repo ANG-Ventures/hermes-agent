@@ -60,9 +60,11 @@ def _sent_copy(req):
 import pytest
 
 
-@pytest.mark.parametrize("engine", ["lcm", "lcm-no-turn-start-ingest", "builtin"],
-                         ids=["live-shape", "control-no-turn-start-ingest", "builtin-compressor"])
-def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_path, engine):
+@pytest.mark.parametrize(("engine", "trigger"), [
+    ("lcm", "threshold"), ("lcm", "pre_api_pressure"), ("lcm-no-turn-start-ingest", "threshold"),
+    ("builtin", "threshold"),
+], ids=["live-shape", "live-shape-pre-api-pressure", "control-no-turn-start-ingest", "builtin-compressor"])
+def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_path, monkeypatch, engine, trigger):
     make_agent, handler, db, sid = wire_env
     db.create_session(sid, source="discord")
     history = _history()
@@ -87,10 +89,23 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_p
             return True
         return False
 
-    cc.should_compress = _should_compress
+    if trigger == "threshold":
+        cc.should_compress = _should_compress
+    else:  # the pre-API request-pressure gate (turn_preflight.py), before the second call
+        cc.should_compress = lambda _tokens=None: False
+        monkeypatch.setattr("agent.turn_preflight._should_compress_request",
+                            lambda *_a, **_k: _should_compress())
     if engine == "lcm-no-turn-start-ingest":
         # Control: LCM does not see the row before the stamp (no turn-start ingest, so no cached copy).
         cc.should_compress_preflight = lambda _messages: False
+    reasons = []
+    _orig_compress = agent._compress_context
+
+    def _recording_compress(*a, **k):
+        reasons.append(k.get("trigger_reason"))
+        return _orig_compress(*a, **k)
+
+    agent._compress_context = _recording_compress
     handler.response_queue += [_tc_resp("read_file", '{"file_path": "/nonexistent"}'), _text_resp("done")]
     summary = MagicMock()
     summary.choices = [MagicMock()]
@@ -100,6 +115,7 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_p
         agent.run_conversation(SENT, conversation_history=history, task_id="n",
                                persist_user_message=CLEAN, persist_user_display_kind="internal_notification")
     assert fired["n"] == 1 and cc.compression_count > 0, "mid-turn compaction did not run"
+    assert reasons == [trigger], reasons
     assert agent._last_compaction_in_place is True
     sent_n = _sent_copy(_chat_requests(handler)[-1])
     assert sent_n == SENT + "\n\nPLUGIN-CTX"  # the turn sent the injected context after the compaction
