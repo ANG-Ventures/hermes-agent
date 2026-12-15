@@ -747,3 +747,271 @@ def test_org_switch_in_place_drops_previous_org_from_warm_index(home):
         fh.write("org-b")
     assert _names(ss.skill_search("persimmonword")) == []
     assert _names(ss.skill_search("loquatword")) == ["beta-runbook"]
+
+
+# ── redirects (t_36592246): one canonical result per procedure ───────────────
+
+def _write_redirect(root, category, name, description, target, body=""):
+    """A stub skill whose frontmatter carries metadata.hermes.redirect_to (raw YAML value)."""
+    d = root / category / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: {json.dumps(description)}\nmetadata:\n  hermes:\n    redirect_to: {target}\n"
+        f"---\n# {name}\n{body}\n", encoding="utf-8")
+    return d
+
+
+def _fillers(root, n=8):
+    for i in range(n):  # a realistic corpus so idf is meaningful
+        _write_skill(root, f"misc{i % 3}", f"filler-{i:02d}", f"generic helper number {i}",
+                     body="nothing relevant here at all")
+
+
+@pytest.fixture
+def redirect_corpus(home):
+    """Synthetic equivalents of the two motivating queries: two closeout stubs plus the current
+    procedure, two gateway-fd stubs plus the current procedure, and one distinct neighbour."""
+    root = home / "skills"
+    _fillers(root)
+    _write_skill(root, "ang", "ang-closeout", "Close out a spec or build properly before declaring it done",
+                 body="Closeout checklist: tests, docs, PR, follow-ups before declaring done.")
+    _write_redirect(root, "ang", "ang-closeout-local", "Folded into ang-closeout; load ang-closeout instead.",
+                    "ang-closeout", body="Folded into ang-closeout. ang closeout")
+    _write_redirect(root, "ops", "closeout-ops-local", "Folded into ang-closeout; load ang-closeout instead.",
+                    "ang-closeout", body="Folded into ang-closeout. ang closeout")
+    _write_skill(root, "ops", "closeout-ops", "Operational closeout checks that stop fake greens",
+                 body="Operational closeout checks for ang builds.")
+    _write_skill(root, "ops", "process-fd-leak-attribution",
+                 "fd leak or EMFILE in a long-lived process: attribute, fix, gateway",
+                 body="Gateway fd leak remediation: attribute the leak, fix it, add a gate.")
+    _write_redirect(root, "ops", "gateway-fd-leak-remediation",
+                    "Folded into process-fd-leak-attribution (fd leak: fix, gateway).",
+                    "process-fd-leak-attribution", body="Gateway fd leak remediation moved.")
+    _write_redirect(root, "ops", "gateway-fd-leak-remediation-local",
+                    "Folded into process-fd-leak-attribution (fd leak landing).",
+                    "process-fd-leak-attribution", body="Gateway fd leak remediation local moved.")
+    return root
+
+
+_CLOSEOUT_STUBS = {"ang-closeout-local", "closeout-ops-local"}
+_FD_STUBS = {"gateway-fd-leak-remediation", "gateway-fd-leak-remediation-local"}
+
+
+def test_redirect_collapses_motivating_queries_in_search(home, redirect_corpus):
+    got = _names(ss.skill_search("ang closeout", limit=5))
+    assert got[0] == "ang-closeout" and not (_CLOSEOUT_STUBS & set(got))
+    assert len(got) == len(set(got))
+    assert "closeout-ops" in got  # the next distinct qualified choice fills the slot
+    got = _names(ss.skill_search("gateway fd leak remediation", limit=5))
+    assert got[0] == "process-fd-leak-attribution" and not (_FD_STUBS & set(got))
+    assert len(got) == len(set(got))
+
+
+def test_redirect_shows_destination_public_metadata(home, redirect_corpus):
+    payload = json.loads(ss.skill_search("gateway fd leak remediation local", limit=3))
+    top = payload["results"][0]
+    assert top == {"name": "process-fd-leak-attribution", "category": "ops",
+                   "description": "fd leak or EMFILE in a long-lived process: attribute, fix, gateway"}
+    assert "Folded" not in json.dumps(payload)
+
+
+def test_old_name_alone_finds_current_procedure(home, redirect_corpus):
+    for old, new in (("ang-closeout-local", "ang-closeout"), ("closeout-ops-local", "ang-closeout"),
+                     ("gateway-fd-leak-remediation-local", "process-fd-leak-attribution")):
+        got = _names(ss.skill_search(old.replace("-", " "), limit=5))
+        assert got[0] == new and old not in got and len(got) == len(set(got))
+
+
+def test_redirect_best_individual_score_never_summed(home, redirect_corpus):
+    index = ss._get_index()
+    terms = ss._query_terms("ang closeout")
+    raw = {index.entries[i]["name"]: s for s, i, _h, _m in index.rank_all(terms)}
+    best = max(raw[n] for n in ({"ang-closeout"} | _CLOSEOUT_STUBS))
+    (score, entry), *_ = ss.rank_skills("ang closeout", 1)
+    assert entry["name"] == "ang-closeout" and score == best
+
+
+def test_redirect_ties_are_deterministic(home):
+    root = home / "skills"
+    _fillers(root)
+    _write_skill(root, "same", "zeta-tool", "identical widget description", body="identical body")
+    _write_skill(root, "same", "mid-tool", "identical widget description", body="identical body")
+    _write_redirect(root, "same", "alpha-tool", "identical widget description", "zeta-tool", body="identical body")
+    first = _names(ss.skill_search("widget"))
+    assert sorted(first) == ["mid-tool", "zeta-tool"]  # the alias stands for its destination, once
+    for _ in range(3):
+        ss.clear_cache()
+        st._SKILLS_CACHE.clear()
+        assert _names(ss.skill_search("widget")) == first
+
+
+def test_redirect_similar_names_both_remain(home):
+    root = home / "skills"
+    _fillers(root)
+    _write_skill(root, "ops", "gateway-liveness-triage", "gateway alive but mute triage", body="liveness")
+    _write_skill(root, "ops", "gateway-liveness-triage-local", "gateway alive but mute triage local", body="liveness")
+    got = _names(ss.skill_search("gateway liveness triage"))
+    assert {"gateway-liveness-triage", "gateway-liveness-triage-local"} <= set(got)
+
+
+@pytest.mark.parametrize("case", ["missing", "disabled", "platform"])
+def test_redirect_unreachable_target_not_disclosed(home, monkeypatch, case):
+    root = home / "skills"
+    _fillers(root)
+    _write_redirect(root, "old", "kumquat-old", "Old kumquat orchard procedure", "kumquat-new",
+                    body="kumquat orchard procedure")
+    if case == "disabled":
+        _write_skill(root, "new", "kumquat-new", "kumquat orchard procedure", body="kumquat orchard")
+        _set_config(home, search=True, suggestions=True, disabled=["kumquat-new"])
+    elif case == "platform":
+        d = root / "new" / "kumquat-new"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text("---\nname: kumquat-new\ndescription: kumquat orchard\nplatforms: [windows]\n---\nkumquat\n")
+        monkeypatch.setattr("agent.skill_utils.sys.platform", "linux")
+    payload = ss.skill_search("kumquat orchard procedure", limit=5)
+    names = _names(payload)
+    assert "kumquat-old" in names  # invalid routing ignored: the stub stays itself
+    assert "kumquat-new" not in payload
+    _warm()
+    assert ss.build_skill_hints("kumquat orchard procedure") == ("", [])
+
+
+@pytest.mark.parametrize("target", ["self-loop", "[a, b]", "'../../etc/passwd'", "chain-mid", "cyc-b"])
+def test_redirect_invalid_routing_ignored_and_not_hinted(home, target):
+    root = home / "skills"
+    _fillers(root)
+    _write_skill(root, "end", "chain-end", "chain end", body="chain end")
+    _write_redirect(root, "mid", "chain-mid", "chain mid", "chain-end", body="chain mid")
+    _write_redirect(root, "cyc", "cyc-b", "cycle b", "self-loop", body="cycle b")
+    _write_redirect(root, "src", "self-loop", "persimmon grove maintenance guide", target,
+                    body="persimmon grove maintenance pruning")
+    q = "persimmon grove maintenance pruning"
+    got = _names(ss.skill_search(q, limit=3))
+    assert got[0] == "self-loop"  # ignored routing: result is the source itself, not a guess
+    assert not ({"chain-end", "chain-mid", "cyc-b"} & set(got))
+    _warm()
+    assert ss.build_skill_hints(q) == ("", [])  # a declared redirect with no valid target is never hinted
+
+
+def test_redirect_chain_source_keeps_own_identity(home):
+    root = home / "skills"
+    _fillers(root)
+    _write_skill(root, "end", "chain-end", "chain end", body="chain end")
+    _write_redirect(root, "mid", "chain-mid", "chain mid", "chain-end", body="chain mid")
+    _write_redirect(root, "src", "chain-src", "chain source quince", "chain-mid", body="quince")
+    assert _names(ss.skill_search("quince", limit=3)) == ["chain-src"]
+    assert _names(ss.skill_search("chain mid", limit=1)) == ["chain-end"]  # one valid hop still works
+
+
+def test_redirect_hints_collapse_and_fill_next_distinct(home, redirect_corpus):
+    _warm()
+    text, names = ss.build_skill_hints("ang closeout checklist before declaring done")
+    assert names and names[0] == "ang-closeout"
+    assert not (_CLOSEOUT_STUBS & set(names)) and len(names) == len(set(names))
+    assert text.count("- ang-closeout:") == 1
+    text, names = ss.build_skill_hints("gateway fd leak remediation attribute fix")
+    assert names and names[0] == "process-fd-leak-attribution" and not (_FD_STUBS & set(names))
+
+
+def test_redirect_previous_hint_under_other_name_not_repeated(home, redirect_corpus):
+    _warm()
+    q = "ang closeout checklist before declaring done"
+    for prior in ("ang-closeout", "ang-closeout-local", "closeout-ops-local"):
+        assert "ang-closeout" not in ss.build_skill_hints(q, exclude={prior})[1], prior
+    _set_config(home, suggestions=True)
+    agent = SimpleNamespace(valid_tool_names={"skill_view"}, session_id="s1")
+    first = _merge_skill_hints(agent, _turn(q), 0, q, "")
+    assert first.count("- ang-closeout:") == 1
+    assert "- ang-closeout:" not in _merge_skill_hints(agent, _turn("ang closeout local"), 0,
+                                                         "ang closeout local stub declaring done", "")
+
+
+def test_redirect_hint_threshold_applies_per_actual_match(home, redirect_corpus):
+    _warm()
+    # One word: the stub and the target each fail the two-term floor on their own; no summing lifts them.
+    assert ss.build_skill_hints("closeout") == ("", [])
+
+
+def test_redirect_direct_view_of_old_name_unchanged(home, redirect_corpus):
+    _set_config(home, search=True)
+    viewed = json.loads(registry.dispatch("skill_view", {"name": "gateway-fd-leak-remediation"}))
+    assert viewed["success"] is True and "Gateway fd leak remediation moved." in viewed["content"]
+    assert {s["name"] for s in st._find_all_skills()} >= _FD_STUBS | _CLOSEOUT_STUBS  # listing unchanged
+    assert all(not k.startswith("_") for s in st._find_all_skills() for k in s)
+
+
+def test_redirect_mapping_refreshes_with_scoped_index(home, redirect_corpus, monkeypatch):
+    assert _names(ss.skill_search("gateway fd leak remediation local", limit=1)) == ["process-fd-leak-attribution"]
+    _set_config(home, search=True, disabled=["process-fd-leak-attribution"])  # disable target
+    got = _names(ss.skill_search("gateway fd leak remediation local", limit=3))
+    assert "process-fd-leak-attribution" not in got and "gateway-fd-leak-remediation-local" in got
+    _set_config(home, search=True)
+    assert _names(ss.skill_search("gateway fd leak remediation local", limit=1)) == ["process-fd-leak-attribution"]
+    import shutil  # rename the target: the old mapping must not survive
+    shutil.move(str(redirect_corpus / "ops" / "process-fd-leak-attribution"), str(redirect_corpus / "ops" / "fd-renamed"))
+    md = redirect_corpus / "ops" / "fd-renamed" / "SKILL.md"
+    md.write_text(md.read_text().replace("name: process-fd-leak-attribution", "name: fd-renamed"))
+    st._SKILLS_CACHE.clear()
+    got = _names(ss.skill_search("gateway fd leak remediation local", limit=3))
+    assert "process-fd-leak-attribution" not in got and got[0] == "gateway-fd-leak-remediation-local"
+    # In-place metadata edit (no directory change): picked up once the index TTL lapses.
+    stub = redirect_corpus / "ops" / "gateway-fd-leak-remediation-local" / "SKILL.md"
+    stub.write_text(stub.read_text().replace("redirect_to: process-fd-leak-attribution", "redirect_to: fd-renamed"))
+    st._SKILLS_CACHE.clear()
+    monkeypatch.setattr(ss, "INDEX_TTL_SECONDS", 0.0)
+    assert _names(ss.skill_search("gateway fd leak remediation local", limit=1)) == ["fd-renamed"]
+
+
+def test_redirect_non_alias_queries_unchanged(home, redirect_corpus, monkeypatch):
+    """A query that matches no alias ranks exactly as it would with no redirect metadata."""
+    queries = ["generic helper number", "nothing relevant", "fake greens operational",
+               "emfile long lived", "spec build properly"]
+    stubs = _CLOSEOUT_STUBS | _FD_STUBS
+    index = ss._get_index()
+    for q in queries:  # premise: none of these touches a stub
+        assert not stubs & {index.entries[i]["name"] for _s, i, _h, _m in index.rank_all(ss._query_terms(q))}, q
+    with_redirects = {q: [(s, e["name"]) for s, e in ss.rank_skills(q, 20)] for q in queries}
+    hints_with = {q: ss.build_skill_hints(q) for q in queries}
+    monkeypatch.setattr(ss, "_resolve_redirects",
+                        lambda entries, trusted: (list(range(len(entries))), [False] * len(entries)))
+    ss.clear_cache()
+    st._SKILLS_CACHE.clear()
+    for q in queries:
+        assert with_redirects[q] == [(s, e["name"]) for s, e in ss.rank_skills(q, 20)], q
+        assert hints_with[q] == ss.build_skill_hints(q), q
+    assert any(with_redirects.values())
+
+
+@pytest.mark.parametrize("search,suggestions", [(False, False), (True, False), (False, True), (True, True)])
+def test_redirect_all_switch_combinations(home, redirect_corpus, search, suggestions):
+    _set_config(home, search=search, suggestions=suggestions)
+    assert ("skill_search" in _defs(["skills"])) is search
+    q = "ang closeout checklist before declaring done"
+    hint = _merge_skill_hints(_agent(), _turn(q), 0, q, "")
+    if suggestions:
+        assert hint.count("- ang-closeout:") == 1 and not any(f"- {s}:" in hint for s in _CLOSEOUT_STUBS)
+    else:
+        assert hint == ""
+    if search:
+        got = _names(registry.dispatch("skill_search", {"query": "ang closeout"}))
+        assert got[0] == "ang-closeout" and not (_CLOSEOUT_STUBS & set(got))
+
+
+def test_redirect_no_skill_view_profile_gets_nothing(home, redirect_corpus):
+    _set_config(home, suggestions=True)
+    q = "ang closeout checklist before declaring done"
+    assert _merge_skill_hints(_agent(tools=("read_file",)), _turn(q), 0, q, "x") == "x"
+
+
+def test_redirect_out_of_root_source_not_routed(home, tmp_path):
+    root = home / "skills"
+    _fillers(root)
+    _write_skill(root, "new", "lychee-new", "lychee orchard guide", body="lychee orchard")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("---\nname: lychee-old\ndescription: lychee orchard old\n"
+                                      "metadata:\n  hermes:\n    redirect_to: lychee-new\n---\nlychee\n")
+    (root / "old" / "lychee-old").mkdir(parents=True)
+    (root / "old" / "lychee-old" / "SKILL.md").symlink_to(outside / "SKILL.md")
+    got = _names(ss.skill_search("lychee orchard old", limit=3))
+    assert "lychee-old" in got  # routing from a file outside the authorized roots is ignored

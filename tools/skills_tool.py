@@ -259,9 +259,15 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
                     description = next((ln for ln in map(str.strip, body.strip().split("\n"))
                                         if ln and not ln.startswith("#")), description)
                 seen_names.add(name)
-                skills.append({"name": name, "description": _truncate_description(description),
-                               "category": _get_category_from_path(skill_md), "_skill_md": skill_md,
-                               "_body_description": body_description})
+                entry = {"name": name, "description": _truncate_description(description),
+                         "category": _get_category_from_path(skill_md), "_skill_md": skill_md,
+                         "_body_description": body_description}
+                # Optional metadata.hermes.redirect_to (raw; skill_search validates it).
+                metadata = frontmatter.get("metadata")
+                hermes_meta = metadata.get("hermes") if isinstance(metadata, dict) else None
+                if isinstance(hermes_meta, dict) and "redirect_to" in hermes_meta:
+                    entry["_redirect_to"] = hermes_meta["redirect_to"]
+                skills.append(entry)
             except (UnicodeDecodeError, PermissionError) as e:
                 logger.debug("Failed to read skill file %s: %s", skill_md, e)
             except Exception as e:
