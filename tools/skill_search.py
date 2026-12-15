@@ -19,6 +19,7 @@ aggregate counts and latency only.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -261,8 +262,12 @@ def _doc_terms(entry: Dict[str, Any], roots: List[Path], used: Optional[list] = 
             linked = _linked_files(skill_md.parent)
     except (OSError, RuntimeError):
         pass
-    key = json.dumps([str(skill_md), name, description, bool(entry.get("_body_description")),
-                      stat_key, [(str(p), i, m, z) for p, i, m, z in linked], [str(r) for r in roots]])
+    # Real paths ride in the key: a file whose path now resolves elsewhere (outside the roots)
+    # is a miss and goes back through _read_inside's containment check, never a memo hit.
+    key = json.dumps([str(skill_md), os.path.realpath(skill_md), name, description,
+                      bool(entry.get("_body_description")), stat_key,
+                      [(str(p), os.path.realpath(p), i, m, z) for p, i, m, z in linked],
+                      [str(r) for r in roots]])
     if used is not None:
         used.append(key)
     with _lock:
@@ -420,9 +425,16 @@ def _save_disk_memo(home: str, keys: List[str]) -> None:
             rows = [[k, _doc_memo[k][1], dict(_doc_memo[k][0])] for k in keys if k in _doc_memo]
         path = _disk_memo_path(home)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{_DISK_MEMO_NAME}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps({"v": 1, "docs": rows}, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, path)
+        import tempfile
+        fd, tmp = tempfile.mkstemp(prefix=f".{_DISK_MEMO_NAME}.", suffix=".tmp", dir=path.parent)
+        try:  # O_EXCL-created staging file: never follows a pre-placed symlink
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"v": 1, "docs": rows}, fh, separators=(",", ":"))
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
     except Exception:
         logger.debug("skill_search: term cache not written", exc_info=True)
 

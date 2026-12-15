@@ -556,11 +556,15 @@ def test_agent_init_prewarm_builds_index_in_background(home, monkeypatch):
     assert builds == [1]  # off: no prewarm work at all
 
 
-def test_agent_init_calls_prewarm():
-    import inspect
+def test_agent_init_load_tools_prewarms_with_resolved_tools(monkeypatch):
     import agent.agent_init as ai
-    src = inspect.getsource(ai)
-    assert "prewarm_for_agent(agent)" in src
+    seen = []
+    tools = [{"type": "function", "function": {"name": "skill_view"}}]
+    monkeypatch.setattr(ai, "_tool_catalog_fn", lambda name: (lambda **kw: list(tools)))
+    monkeypatch.setattr(ss, "prewarm_for_agent", lambda agent: seen.append(set(agent.valid_tool_names)))
+    agent = SimpleNamespace(quiet_mode=True, side_agent=False)
+    ai._load_tools(agent, None, None)
+    assert seen == [{"skill_view"}]  # called once, after valid_tool_names is resolved
 
 
 # ── Prism round 1 (65e53b48): containment bound to the opened file, body-derived text, Unicode ──
@@ -686,3 +690,60 @@ def test_hint_usage_not_stale_and_suppression_resets_on_new_session(home, corpus
     _set_config(home, suggestions=False)
     _merge_skill_hints(agent, _turn(text), 0, text, "")
     assert agent._skill_hint_usage is None  # switched off: no leftover numbers from the last turn
+
+
+# ── Prism round 2 (10e81309): memo containment, cache staging, org switch ──
+
+def test_memo_hit_rechecks_containment_after_target_moves_outside(home, tmp_path):
+    root = home / "skills"
+    store = root / "store"
+    store.mkdir()
+    real = store / "real.md"
+    real.write_text("---\nname: roaming\ndescription: roaming helper\n---\nquincebodyword\n")
+    (root / "cat" / "roaming").mkdir(parents=True)
+    link = root / "cat" / "roaming" / "SKILL.md"
+    link.symlink_to(real)
+    for i in range(3):
+        _write_skill(root, "misc", f"filler-{i}", "filler entry")
+    assert _names(ss.skill_search("quincebodyword")) == ["roaming"]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    moved = outside / "real.md"
+    import os
+    os.rename(real, moved)  # same inode, mtime and size
+    link.unlink()
+    link.symlink_to(moved)
+    ss._index_cache.clear()  # rebuild, but the term memo survives (as on disk across processes)
+    st._SKILLS_CACHE.clear()
+    assert _names(ss.skill_search("quincebodyword")) == []
+    assert _names(ss.skill_search("roaming helper")) == ["roaming"]  # metadata still listed
+
+
+def test_term_cache_staging_never_follows_a_planted_symlink(home, corpus, tmp_path):
+    import os
+    import threading as _t
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    cache_dir = home / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    planted = cache_dir / f".{ss._DISK_MEMO_NAME}.{os.getpid()}.{_t.get_ident()}.tmp"
+    planted.symlink_to(victim)
+    assert _names(ss.skill_search("zebrafish")) == ["obsidian"]
+    assert victim.read_text() == "keep me"
+    assert (cache_dir / ss._DISK_MEMO_NAME).is_file() and not (cache_dir / ss._DISK_MEMO_NAME).is_symlink()
+    assert sorted(p.name for p in cache_dir.iterdir()) == sorted([ss._DISK_MEMO_NAME, planted.name])
+
+
+def test_org_switch_in_place_drops_previous_org_from_warm_index(home):
+    root = home / "skills"
+    for i in range(3):
+        _write_skill(root, "misc", f"filler-{i}", "filler entry")
+    _write_skill(root / "_org" / "org-a", "team", "alpha-runbook", "alpha team runbook", body="persimmonword")
+    _write_skill(root / "_org" / "org-b", "team", "beta-runbook", "beta team runbook", body="loquatword")
+    marker = root / "_org" / ".active_org"
+    marker.write_text("org-a")
+    assert _names(ss.skill_search("persimmonword")) == ["alpha-runbook"]
+    with open(marker, "r+", encoding="utf-8") as fh:  # in place, as the sync client does
+        fh.write("org-b")
+    assert _names(ss.skill_search("persimmonword")) == []
+    assert _names(ss.skill_search("loquatword")) == ["beta-runbook"]

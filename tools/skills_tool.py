@@ -44,6 +44,8 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     ``agent.skill_utils.sys`` so test patches are honored."""
     from agent import skill_utils as _skill_utils
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
+    # The org marker is rewritten in place on an org switch (no directory mtime moves), so the
+    # active org rides in the signature: a switch invalidates the scan and skill_search's index.
     sig = []
     for d in dirs_to_scan:
         try:
@@ -55,7 +57,7 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
                 with suppress(OSError):
                     if entry.is_dir(follow_symlinks=False):
                         m = max(m, entry.stat(follow_symlinks=False).st_mtime)
-        sig.append((str(d), m))
+        sig.append((str(d), m, _skill_utils.read_active_org_id(d)))
     return (tuple(sig), frozenset(disabled), platform)
 
 
