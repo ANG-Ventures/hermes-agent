@@ -878,9 +878,8 @@ class Rig:
         p.fault("unreachable", {"MoreComments"})
         self.sender_pass()
         self.fired(p, "unreachable second page")
-        p.fault("unreachable", times=None)
-        self.sender_pass(2)
-        p.faults.clear()
+        with self.unreachable("everything, two passes"):
+            self.sender_pass(2)
         self.converge("unreachable")
 
         r = self.mk("alpha papa")
@@ -908,6 +907,25 @@ class Rig:
         p.faults.clear()
         self.converge("faults_over")
 
+    @contextlib.contextmanager
+    def unreachable(self, what: str):
+        """The provider unreachable for the whole block. A sticky fault cannot be counted down, so
+        the block proves itself: the sender tried, and nothing reached the destination (else the
+        outage never happened and the step tested nothing: a setup error)."""
+        with self.dest._lock:
+            got = len(self.dest.received)
+        tried = len(self.proxy.log)
+        self.proxy.faults.insert(0, ["unreachable", None, None])
+        try:
+            yield
+        finally:
+            self.proxy.faults.clear()
+        with self.dest._lock:
+            reached = len(self.dest.received) - got
+        if reached or len(self.proxy.log) == tried:
+            raise RigSetupError(f"{what}: the outage was not injected ({reached} request(s) reached the "
+                                f"destination, {len(self.proxy.log) - tried} attempted)")
+
     @staticmethod
     def fired(proxy: Proxy, what: str) -> None:
         if proxy.faults:
@@ -915,9 +933,8 @@ class Rig:
 
     def outage(self) -> None:
         """48 virtual hours with the provider unreachable while the board keeps changing."""
-        self.proxy.fault("unreachable", times=None)
         made = []
-        try:
+        with self.unreachable("48 hour outage"):
             for hour in range(48):
                 if hour % 8 == 0:
                     made.append(self.mk("alpha sierra"))
@@ -926,8 +943,6 @@ class Rig:
                     self.write("UPDATE tasks SET status = 'blocked' WHERE id = ?", (made[-1],))
                 self.sender_pass()
                 self.clock.sleep(3600)
-        finally:
-            self.proxy.faults.clear()
         self.converge("outage_over", *made)
 
     def restart(self) -> None:
