@@ -60,8 +60,9 @@ def _sent_copy(req):
 import pytest
 
 
-@pytest.mark.parametrize("turn_start_ingest", [True, False], ids=["live-shape", "control-no-turn-start-ingest"])
-def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_path, turn_start_ingest):
+@pytest.mark.parametrize("engine", ["lcm", "lcm-no-turn-start-ingest", "builtin"],
+                         ids=["live-shape", "control-no-turn-start-ingest", "builtin-compressor"])
+def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_path, engine):
     make_agent, handler, db, sid = wire_env
     db.create_session(sid, source="discord")
     history = _history()
@@ -72,7 +73,11 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_p
 
     # ── Turn N: a notice turn; one tool round, then a mid-turn compaction, then the answer ──
     agent = make_agent()
-    cc = _lcm(agent, sid, tmp_path)
+    if engine == "builtin":
+        cc = agent.context_compressor
+        agent.compression_enabled = True
+    else:
+        cc = _lcm(agent, sid, tmp_path)
     fired = {"n": 0}
 
     def _should_compress(_tokens=None):
@@ -83,7 +88,7 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_p
         return False
 
     cc.should_compress = _should_compress
-    if not turn_start_ingest:
+    if engine == "lcm-no-turn-start-ingest":
         # Control: LCM does not see the row before the stamp (no turn-start ingest, so no cached copy).
         cc.should_compress_preflight = lambda _messages: False
     handler.response_queue += [_tc_resp("read_file", '{"file_path": "/nonexistent"}'), _text_resp("done")]
@@ -108,3 +113,69 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_p
                             task_id="n1")
     replayed = _sent_copy(_chat_requests(handler)[0])
     assert replayed == sent_n, f"next turn resent {len(replayed)} B, the turn sent {len(sent_n)} B"
+
+
+# ── carry_turn_sidecar_into_compacted, unit arms ──
+
+class _Agent:
+    session_id = "sess-unit"
+
+    def __init__(self, anchor):
+        self._turn_user_row = anchor
+
+
+def _anchor(**extra):
+    return {"role": "user", "content": SENT, "api_content": SENT + "\n\nCTX", "message_uid": "uid-anchor", **extra}
+
+
+def test_carry_copies_sidecar_and_uid_onto_the_one_matching_copy():
+    from agent.turn_context import carry_turn_sidecar_into_compacted
+
+    copy = {"role": "user", "content": SENT}
+    compressed = [{"role": "user", "content": "summary"}, copy, {"role": "assistant", "content": "ok"}]
+    carry_turn_sidecar_into_compacted(_Agent(_anchor()), compressed)
+    assert copy == {"role": "user", "content": SENT, "api_content": SENT + "\n\nCTX", "message_uid": "uid-anchor"}
+
+
+def test_carry_two_matching_copies_untouched_and_warns(caplog):
+    from agent.turn_context import carry_turn_sidecar_into_compacted
+
+    a, b = {"role": "user", "content": SENT}, {"role": "user", "content": SENT}
+    with caplog.at_level("WARNING", logger="agent.turn_context"):
+        carry_turn_sidecar_into_compacted(_Agent(_anchor()), [a, b])
+    assert a == b == {"role": "user", "content": SENT}
+    assert "api_content not carried into the compacted copy of the current turn" in caplog.text
+    assert "(2 matching rows)" in caplog.text
+
+
+def test_carry_no_matching_copy_warns(caplog):
+    from agent.turn_context import carry_turn_sidecar_into_compacted
+
+    other = {"role": "user", "content": "something else"}
+    with caplog.at_level("WARNING", logger="agent.turn_context"):
+        carry_turn_sidecar_into_compacted(_Agent(_anchor()), [other])
+    assert other == {"role": "user", "content": "something else"}
+    assert "(0 matching rows)" in caplog.text
+
+
+def test_carry_anchor_without_sidecar_changes_nothing(caplog):
+    from agent.turn_context import carry_turn_sidecar_into_compacted
+
+    anchor = {"role": "user", "content": SENT, "message_uid": "uid-anchor"}
+    copy = {"role": "user", "content": SENT}
+    with caplog.at_level("WARNING", logger="agent.turn_context"):
+        carry_turn_sidecar_into_compacted(_Agent(anchor), [copy])
+        carry_turn_sidecar_into_compacted(_Agent(None), [copy])
+    assert copy == {"role": "user", "content": SENT}
+    assert caplog.text == ""
+
+
+def test_carry_anchor_itself_in_compacted_set_is_left_alone(caplog):
+    from agent.turn_context import carry_turn_sidecar_into_compacted
+
+    anchor = _anchor()
+    twin = {"role": "user", "content": SENT}
+    with caplog.at_level("WARNING", logger="agent.turn_context"):
+        carry_turn_sidecar_into_compacted(_Agent(anchor), [twin, anchor])
+    assert twin == {"role": "user", "content": SENT}
+    assert caplog.text == ""

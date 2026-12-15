@@ -24,7 +24,8 @@ from agent.memory_manager import build_memory_context_block
 from agent.memory_provider import is_trivial_prompt
 from agent.message_content import flatten_message_text
 from agent.message_metadata import (
-    PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, recorded_route_note_prefix, stamp_message_timestamp,
+    MESSAGE_UID, PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, recorded_route_note_prefix,
+    stamp_message_timestamp,
 )
 from agent.message_sanitization import is_interrupt_close_row, provider_owns_transcript
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
@@ -1272,6 +1273,24 @@ def _stamp_api_content_sidecar(
                                _row_id if isinstance(_row_id, int) else "latest-active-user")
         except Exception:
             logger.warning("api_content backfill failed for session=%s", agent.session_id or "none", exc_info=True)
+
+
+def carry_turn_sidecar_into_compacted(agent: Any, compressed: List[Any]) -> None:
+    """A context engine may hand back a copy of this turn's user row taken before the sidecar was
+    stamped (LCM's turn-start ingest, t_1bd794a7); give that copy the anchor's api_content and uid so
+    the compaction stores what was sent. Exactly one content match, or nothing is touched."""
+    anchor = getattr(agent, "_turn_user_row", None)
+    if not isinstance(anchor, dict) or not anchor.get("api_content") or any(m is anchor for m in compressed):
+        return
+    copies = [m for m in compressed if isinstance(m, dict) and m.get("role") == "user"
+              and m.get("content") == anchor.get("content")]
+    if len(copies) != 1:
+        logger.warning("api_content not carried into the compacted copy of the current turn for session=%s "
+                       "(%d matching rows)", agent.session_id or "none", len(copies))
+        return
+    copies[0]["api_content"] = anchor["api_content"]
+    if anchor.get(MESSAGE_UID):
+        copies[0][MESSAGE_UID] = anchor[MESSAGE_UID]
 
 
 def quarantine_oversized_user_prompt(

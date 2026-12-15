@@ -5245,6 +5245,8 @@ def compress_context(
             )
         _fold_todo_snapshot(agent, compressed)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        from agent.turn_context import carry_turn_sidecar_into_compacted
+        carry_turn_sidecar_into_compacted(agent, compressed)
         new_system_prompt = _rebuild_system_prompt_at_boundary(
             agent, system_message,
             transcript_changed=_wire_view(compressed) != _wire_view(messages_before_compression or messages),
