@@ -403,7 +403,7 @@ def _load_disk_memo(home: str) -> None:
         path = _disk_memo_path(home)
         if not path.is_file() or path.is_symlink():
             return
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         rows = data.get("docs") if isinstance(data, dict) and data.get("v") == 1 else None
         if not isinstance(rows, list):
             return
