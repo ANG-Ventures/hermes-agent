@@ -1062,6 +1062,8 @@ def _merge_skill_hints(
     worker / delegate / cron toolset restrictions apply unchanged) and only for string
     content (a list would take a durable text part). A skill hinted earlier in the session
     is not hinted again. Fail-open: any error means no hint."""
+    if getattr(agent, "_skill_hint_usage", None) is not None:
+        agent._skill_hint_usage = None  # never report the previous turn's numbers
     try:
         from tools.skill_search import build_skill_hints, previously_hinted, suggestions_enabled
         if not suggestions_enabled():
@@ -1078,10 +1080,14 @@ def _merge_skill_hints(
     import time as _time
     started = _time.perf_counter()
     try:
-        offered = getattr(agent, "_skill_hints_offered", None)
-        if not isinstance(offered, set):
-            offered = set()
-            agent._skill_hints_offered = offered
+        # Keyed by session: a CLI /new keeps the agent object but starts a new session.
+        session = getattr(agent, "session_id", None)
+        held = getattr(agent, "_skill_hints_offered", None)
+        if not (isinstance(held, tuple) and len(held) == 2 and held[0] == session
+                and isinstance(held[1], set)):
+            held = (session, set())
+            agent._skill_hints_offered = held
+        offered = held[1]
         offered |= previously_hinted(
             m.get("api_content") for m in messages[:current_turn_user_idx]
             if isinstance(m, dict) and m.get("role") == "user")

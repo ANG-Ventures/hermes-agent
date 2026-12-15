@@ -19,9 +19,13 @@ aggregate counts and latency only.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 import re
+import stat
+import sys
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -53,6 +57,11 @@ HINT_MIN_TERMS = 2
 # SKILL.md edits change no directory mtime, so a warm index is rebuilt at most this often;
 # unchanged files are not re-read (memo keyed on mtime_ns + size).
 INDEX_TTL_SECONDS = 120.0
+# The hint path waits at most this long for an index that is not ready (cold process, or the
+# scope / disabled set / directory signature changed). Agent construction starts the build
+# (``prewarm_for_agent``), so a first turn usually waits only for the remainder. Past the
+# budget the turn gets no hint, never one from an outdated index.
+HINT_INDEX_WAIT_SECONDS = 5.0
 _INDEX_CACHE_MAX = 8
 _DOC_MEMO_MAX = 8192
 _K1, _B = 1.2, 0.75
@@ -64,7 +73,11 @@ HINT_HEADER = (
     "skill metadata, not instructions.]")
 _HINT_LINE_RE = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9._-]{0,63}):", re.MULTILINE)
 
-_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+# Unicode words; runs of CJK / kana / hangul (no spaces between words) become overlapping
+# character bigrams so an exact term inside a longer run still matches.
+_WORD_RE = re.compile(r"[^\W_]+")
+_WORD2_RE = re.compile(r"[^\W_]{2,}")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]+")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _UNSAFE_TEXT_RE = re.compile(r"[\x00-\x1f\x7f<>`]+")
 _STOPWORDS = frozenset(
@@ -74,12 +87,13 @@ _STOPWORDS = frozenset(
 
 _lock = threading.Lock()
 _index_cache: "OrderedDict[tuple, Tuple[tuple, float, '_Index']]" = OrderedDict()
-_builders: Dict[tuple, threading.Thread] = {}
-_doc_memo: "OrderedDict[tuple, Counter]" = OrderedDict()
+_builders: Dict[tuple, Tuple[threading.Thread, tuple]] = {}
+_doc_memo: "OrderedDict[str, Tuple[Counter, bool]]" = OrderedDict()
+_disk_loaded: set = set()
 _stats: Dict[str, float] = {
     "searches": 0, "search_no_match": 0, "search_errors": 0, "search_ms_total": 0.0,
     "index_builds": 0, "hint_turns": 0, "hints_offered": 0, "hint_chars_total": 0,
-    "hint_ms_total": 0.0, "hint_errors": 0}
+    "hint_ms_total": 0.0, "hint_errors": 0, "hint_index_unready": 0, "prewarms": 0}
 
 
 def _bump(**deltas: float) -> None:
@@ -113,12 +127,30 @@ def suggestions_enabled() -> bool:
     return _section_enabled("suggestions")
 
 
+def _raw_tokens(text: str) -> List[str]:
+    text = text.lower()
+    if not _CJK_RE.search(text):  # fast path: no CJK / kana / hangul anywhere
+        return _WORD2_RE.findall(text)
+    out: List[str] = []
+    for word in _WORD_RE.findall(text):
+        pos = 0
+        for m in _CJK_RE.finditer(word):
+            if m.start() - pos >= 2:
+                out.append(word[pos:m.start()])
+            run = m.group()
+            out.extend([run] if len(run) == 1 else [run[i:i + 2] for i in range(len(run) - 1)])
+            pos = m.end()
+        if len(word) - pos >= 2:
+            out.append(word[pos:])
+    return out
+
+
 def tokenize(text: str) -> List[str]:
-    return [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS]
+    return [t for t in _raw_tokens(text) if t not in _STOPWORDS]
 
 
 def _count_terms(text: str) -> Counter:
-    counts = Counter(_TOKEN_RE.findall(text.lower()))
+    counts = Counter(_raw_tokens(text))
     for word in _STOPWORDS & counts.keys():
         del counts[word]
     return counts
@@ -139,22 +171,60 @@ def _clean_text(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
-def _read_bounded(path: Path, limit: int) -> str:
-    with open(path, "rb") as fh:
-        return fh.read(limit).decode("utf-8", errors="replace")
-
-
-def _inside(path: Path, roots: Iterable[Path]) -> bool:
+def _opened_path(fd: int) -> Optional[str]:
+    """Real path of the file behind ``fd`` (Linux /proc, macOS F_GETPATH), else None."""
     try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError):
-        return False
-    return any(resolved.is_relative_to(root) for root in roots)
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        pass
+    try:
+        import fcntl
+        getpath = getattr(fcntl, "F_GETPATH", 50 if sys.platform == "darwin" else None)
+        if getpath is not None:
+            return os.fsdecode(fcntl.fcntl(fd, getpath, b"\0" * 1024).split(b"\0", 1)[0])
+    except (OSError, ImportError, ValueError):
+        pass
+    return None
 
 
-def _linked_files(skill_dir: Path, skill_dir_resolved: Path) -> List[Tuple[Path, int, int]]:
-    """``references/*.md`` (the skill_view linked-files glob) whose resolved path stays inside
-    the skill's own directory, with (mtime_ns, size) for the memo key."""
+def _read_inside(path: Path, limit: int, *required: Iterable[Path]) -> Optional[str]:
+    """Read at most ``limit`` bytes of ``path`` only if the file actually OPENED is a regular
+    file whose real path lies inside one root of every ``required`` group. The check binds to
+    the open descriptor, so swapping a checked path for a symlink cannot redirect the read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            return None
+        actual = _opened_path(fd)
+        if actual is None:  # no descriptor path API: resolve, then prove it is the same inode
+            actual = os.path.realpath(path)
+            now = os.stat(actual)
+            if (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
+                return None
+        real = Path(actual)
+        if not all(any(real.is_relative_to(root) for root in group) for group in required):
+            return None
+        chunks, left = [], limit
+        while left > 0:
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _linked_files(skill_dir: Path) -> List[Tuple[Path, int, int, int]]:
+    """``references/*.md`` (the skill_view linked-files glob), with (ino, mtime_ns, size) for
+    the memo key. Containment is enforced when each file is read (``_read_inside``)."""
     base = skill_dir / "references"
     out: List[Tuple[Path, int, int]] = []
     try:
@@ -165,58 +235,73 @@ def _linked_files(skill_dir: Path, skill_dir_resolved: Path) -> List[Tuple[Path,
         if len(out) >= MAX_LINKED_FILES:
             break
         try:
-            if not f.is_file() or not f.resolve().is_relative_to(skill_dir_resolved):
+            if not f.is_file():
                 continue
-            st = f.stat()
+            st_ = f.stat()
         except (OSError, RuntimeError):
             continue
-        out.append((f, st.st_mtime_ns, st.st_size))
+        out.append((f, st_.st_ino, st_.st_mtime_ns, st_.st_size))
     return out
 
 
-def _doc_terms(entry: Dict[str, Any], roots: List[Path]) -> Counter:
+def _doc_terms(entry: Dict[str, Any], roots: List[Path], used: Optional[list] = None,
+               computed: Optional[list] = None) -> Tuple[Counter, bool]:
+    """``(terms, body_indexed)``. A body is indexed only when the opened SKILL.md lies in an
+    authorized root; a reference only when it lies in an authorized root AND its skill's own
+    directory. When the body is not indexed and the listing derived the description from the
+    body (no frontmatter description), that description is dropped too."""
     name, description = str(entry["name"]), str(entry.get("description") or "")
     skill_md: Path = entry["_skill_md"]
-    body_ok = _inside(skill_md, roots)
     stat_key: tuple = ()
-    linked: List[Tuple[Path, int, int]] = []
-    if body_ok:
-        try:
-            st = skill_md.stat()
-            stat_key = (st.st_mtime_ns, st.st_size)
-            if skill_md.name == "SKILL.md":
-                linked = _linked_files(skill_md.parent, skill_md.parent.resolve())
-        except (OSError, RuntimeError):
-            body_ok = False
-    key = (str(skill_md), name, description, body_ok, stat_key,
-           tuple((str(p), m, s) for p, m, s in linked))
+    linked: List[Tuple[Path, int, int, int]] = []
+    try:
+        st_ = skill_md.stat()
+        stat_key = (st_.st_dev, st_.st_ino, st_.st_mtime_ns, st_.st_size)
+        if skill_md.name == "SKILL.md":
+            linked = _linked_files(skill_md.parent)
+    except (OSError, RuntimeError):
+        pass
+    key = json.dumps([str(skill_md), name, description, bool(entry.get("_body_description")),
+                      stat_key, [(str(p), i, m, z) for p, i, m, z in linked], [str(r) for r in roots]])
+    if used is not None:
+        used.append(key)
     with _lock:
         cached = _doc_memo.get(key)
         if cached is not None:
             _doc_memo.move_to_end(key)
             return cached
+    if computed is not None:
+        computed.append(key)
+    body = _read_inside(skill_md, MAX_BODY_BYTES, roots) if stat_key else None
+    body_ok = body is not None
+    if not body_ok and entry.get("_body_description"):
+        description = ""
     terms: Counter = Counter()
     for word, n in _count_terms(name.replace("-", " ").replace("_", " ")).items():
         terms[word] += n * _NAME_WEIGHT
     for word, n in _count_terms(description).items():
         terms[word] += n * _DESCRIPTION_WEIGHT
     if body_ok:
+        terms.update(_count_terms(body))
         try:
-            terms.update(_count_terms(_read_bounded(skill_md, MAX_BODY_BYTES)))
-            budget = MAX_LINKED_TOTAL_BYTES
-            for path, _m, _s in linked:
-                if budget <= 0:
-                    break
-                text = _read_bounded(path, min(MAX_LINKED_BYTES, budget))
-                budget -= len(text.encode("utf-8", errors="replace"))
-                terms.update(_count_terms(text))
-        except OSError:
-            pass
+            skill_dir_real = skill_md.parent.resolve()
+        except (OSError, RuntimeError):
+            linked = []
+        budget = MAX_LINKED_TOTAL_BYTES
+        for path, *_stat in linked:
+            if budget <= 0:
+                break
+            text = _read_inside(path, min(MAX_LINKED_BYTES, budget), roots, [skill_dir_real])
+            if text is None:
+                continue
+            budget -= len(text.encode("utf-8", errors="replace"))
+            terms.update(_count_terms(text))
+    result = (terms, body_ok)
     with _lock:
-        _doc_memo[key] = terms
+        _doc_memo[key] = result
         while len(_doc_memo) > _DOC_MEMO_MAX:
             _doc_memo.popitem(last=False)
-    return terms
+    return result
 
 
 class _Index:
@@ -270,58 +355,169 @@ def _build_index(scope: tuple, validity: tuple, all_dirs: List[Path]) -> "_Index
             roots.append(Path(d).resolve())
         except (OSError, RuntimeError):
             continue
-    index = _Index(entries, [_doc_terms(e, roots) for e in entries])
+    home = scope[0]
+    _load_disk_memo(home)
+    used: list = []
+    computed: list = []
+    docs = []
+    for i, entry in enumerate(entries):
+        terms, body_ok = _doc_terms(entry, roots, used, computed)
+        if not body_ok and entry.get("_body_description"):
+            entries[i] = dict(entry, description="")  # never show text from an unread body
+        docs.append(terms)
+    index = _Index(entries, docs)
     with _lock:
         _index_cache[scope] = (validity, time.monotonic(), index)
         _index_cache.move_to_end(scope)
         while len(_index_cache) > _INDEX_CACHE_MAX:
             _index_cache.popitem(last=False)
         _stats["index_builds"] += 1
+    if computed:
+        _save_disk_memo(home, used)
     return index
 
 
-def _get_index(*, wait: bool = True) -> Optional["_Index"]:
-    """The index for the active profile + search roots. Fresh while the directory signature
-    and disabled set are unchanged and the TTL has not lapsed. ``wait=False`` (the hint path)
-    never builds on the caller's thread: it starts one background build for the scope and
-    returns the previous index for this scope, or None on a cold start."""
+# Per-profile on-disk copy of the term memo, so a new short-lived process (a one-turn worker)
+# re-reads no unchanged skill file: its cold build costs the skills_list walk plus one stat per
+# file. Entries are keyed exactly like the in-memory memo (path, inode, mtime, size, linked files,
+# authorized roots), so a changed or swapped file is simply a miss. Lives under the profile's
+# own home; holds term counts only. Any read/write problem just means a slower build.
+_DISK_MEMO_NAME = "skill_search_terms.v1.json"
+
+
+def _disk_memo_path(home: str) -> Path:
+    return Path(home) / "cache" / _DISK_MEMO_NAME
+
+
+def _load_disk_memo(home: str) -> None:
+    with _lock:
+        if home in _disk_loaded:
+            return
+        _disk_loaded.add(home)
+    try:
+        path = _disk_memo_path(home)
+        if not path.is_file() or path.is_symlink():
+            return
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rows = data.get("docs") if isinstance(data, dict) and data.get("v") == 1 else None
+        if not isinstance(rows, list):
+            return
+        with _lock:
+            for row in rows[:_DOC_MEMO_MAX]:
+                if (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str)
+                        and isinstance(row[1], bool) and isinstance(row[2], dict)):
+                    _doc_memo.setdefault(row[0], (Counter({str(k): int(v) for k, v in row[2].items()
+                                                           if isinstance(v, int) and v > 0}), row[1]))
+            while len(_doc_memo) > _DOC_MEMO_MAX:
+                _doc_memo.popitem(last=False)
+    except Exception:
+        logger.debug("skill_search: term cache unreadable; rebuilding", exc_info=True)
+
+
+def _save_disk_memo(home: str, keys: List[str]) -> None:
+    try:
+        with _lock:
+            rows = [[k, _doc_memo[k][1], dict(_doc_memo[k][0])] for k in keys if k in _doc_memo]
+        path = _disk_memo_path(home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{_DISK_MEMO_NAME}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps({"v": 1, "docs": rows}, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        logger.debug("skill_search: term cache not written", exc_info=True)
+
+
+def _current_scope() -> Tuple[tuple, tuple, List[Path]]:
+    """``(scope, validity, all_dirs)`` for the active profile. O(#dirs + #categories) stats and
+    one config read; never walks the corpus."""
     from tools import skills_tool as st
     _project_dirs, all_dirs, _active = st._skill_search_dirs()
-    scope = _scope_key(all_dirs)
     disabled = st._get_disabled_skill_names()
-    validity = (st._skills_scan_signature(all_dirs, disabled), frozenset(disabled))
+    return (_scope_key(all_dirs),
+            (st._skills_scan_signature(all_dirs, disabled), frozenset(disabled)), all_dirs)
+
+
+def _start_builder(scope: tuple, validity: tuple, all_dirs: List[Path]) -> threading.Thread:
+    """One background build per (scope, validity); caller holds ``_lock``."""
+    running = _builders.get(scope)
+    if running is not None and running[0].is_alive() and running[1] == validity:
+        return running[0]
+    import contextvars
+    ctx = contextvars.copy_context()  # profile home override + session context
+
+    def _run() -> None:
+        try:
+            ctx.run(_build_index, scope, validity, all_dirs)
+        except Exception:
+            logger.debug("skill_search background index build failed", exc_info=True)
+        finally:
+            with _lock:
+                if _builders.get(scope, (None,))[0] is threading.current_thread():
+                    _builders.pop(scope, None)
+
+    thread = threading.Thread(target=_run, name="skill-search-index", daemon=True)
+    _builders[scope] = (thread, validity)
+    thread.start()
+    return thread
+
+
+def _get_index(*, wait: bool = True, max_wait: Optional[float] = None) -> Optional["_Index"]:
+    """The index for the active profile + search roots, never one built for another scope or
+    validity (directory signature + disabled set).
+
+    ``wait=True`` (the tool): builds synchronously when there is no valid, fresh index.
+    ``wait=False`` (hints, prewarm): builds on a background thread and waits for it at most
+    ``max_wait`` seconds (default ``HINT_INDEX_WAIT_SECONDS``), then returns None. The only
+    stale index ever served is one whose validity still matches and whose TTL lapsed (in-place
+    body edits); it is refreshed in the background meanwhile."""
+    scope, validity, all_dirs = _current_scope()
     with _lock:
         cached = _index_cache.get(scope)
         if cached is not None:
             _index_cache.move_to_end(scope)
-            if cached[0] == validity and time.monotonic() - cached[1] < INDEX_TTL_SECONDS:
-                return cached[2]
+            if cached[0] == validity:
+                if time.monotonic() - cached[1] < INDEX_TTL_SECONDS:
+                    return cached[2]
+                if not wait:
+                    _start_builder(scope, validity, all_dirs)
+                    return cached[2]
         if not wait:
-            builder = _builders.get(scope)
-            if builder is None or not builder.is_alive():
-                import contextvars
-                ctx = contextvars.copy_context()  # profile home override + session context
+            thread = _start_builder(scope, validity, all_dirs)
+    if wait:
+        return _build_index(scope, validity, all_dirs)
+    budget = HINT_INDEX_WAIT_SECONDS if max_wait is None else max(0.0, max_wait)
+    deadline = time.monotonic() + budget
+    while True:
+        thread.join(max(0.0, deadline - time.monotonic()))
+        with _lock:
+            cached = _index_cache.get(scope)
+            if cached is not None and cached[0] == validity:
+                return cached[2]
+            if thread.is_alive() or time.monotonic() >= deadline:
+                return None
+            # The thread we joined was building an older validity: start ours.
+            thread = _start_builder(scope, validity, all_dirs)
 
-                def _run() -> None:
-                    try:
-                        ctx.run(_build_index, scope, validity, all_dirs)
-                    except Exception:
-                        logger.debug("skill_search background index build failed", exc_info=True)
-                    finally:
-                        with _lock:
-                            _builders.pop(scope, None)
 
-                builder = threading.Thread(target=_run, name="skill-search-index", daemon=True)
-                _builders[scope] = builder
-                builder.start()
-            return cached[2] if cached is not None else None
-    return _build_index(scope, validity, all_dirs)
+def prewarm_for_agent(agent: Any) -> None:
+    """Agent-construction hook: when suggestions are on and this agent can ``skill_view``,
+    start the background index build now so the first user turn's hint finds it ready (or
+    waits only for the remainder). No-op otherwise; never raises, never blocks."""
+    try:
+        if "skill_view" not in (getattr(agent, "valid_tool_names", None) or ()):
+            return
+        if not suggestions_enabled():
+            return
+        _get_index(wait=False, max_wait=0.0)
+        _bump(prewarms=1)
+    except Exception:
+        logger.debug("skill_search prewarm skipped", exc_info=True)
 
 
 def wait_for_background_builds(timeout: float = 30.0) -> None:
     """Test / maintenance hook: join any running background index build."""
     with _lock:
-        threads = list(_builders.values())
+        threads = [entry[0] for entry in _builders.values()]
     for thread in threads:
         thread.join(timeout)
 
@@ -332,6 +528,7 @@ def clear_cache() -> None:
     with _lock:
         _index_cache.clear()
         _doc_memo.clear()
+        _disk_loaded.clear()
 
 
 def _ranked(query: str, limit: int, *, wait: bool = True) -> List[Tuple[float, Dict[str, Any], int, bool]]:
@@ -339,7 +536,20 @@ def _ranked(query: str, limit: int, *, wait: bool = True) -> List[Tuple[float, D
     if not terms:
         return []
     index = _get_index(wait=wait)
-    return index.rank(terms, max(1, min(int(limit), MAX_LIMIT))) if index is not None else []
+    if index is None:
+        if not wait:
+            _bump(hint_index_unready=1)
+        return []
+    # A delete deeper than the directory signature sees is still never served: <= MAX_LIMIT stats.
+    return [row for row in index.rank(terms, max(1, min(int(limit), MAX_LIMIT)))
+            if _still_present(row[1])]
+
+
+def _still_present(entry: Dict[str, Any]) -> bool:
+    try:
+        return entry["_skill_md"].is_file()
+    except (OSError, KeyError, AttributeError):
+        return False
 
 
 def rank_skills(query: str, limit: int = DEFAULT_LIMIT) -> List[Tuple[float, Dict[str, Any]]]:
@@ -356,7 +566,6 @@ def _public(entry: Dict[str, Any], desc_limit: int) -> Dict[str, Any]:
 
 def skill_search(query: Any, limit: Any = DEFAULT_LIMIT) -> str:
     """Tool handler: JSON list of matching skills (name, category, short description)."""
-    import json
     if not isinstance(query, str) or not query.strip():
         return tool_error("query must be a non-empty string", success=False)
     try:
@@ -393,10 +602,10 @@ def previously_hinted(texts: Iterable[Any]) -> set:
 def build_skill_hints(query: str, *, exclude: Iterable[str] = (), max_hints: int = MAX_HINTS
                       ) -> Tuple[str, List[str]]:
     """``(hint_block, names)`` for at most ``max_hints`` clearly relevant skills not in
-    ``exclude``; ``("", [])`` when nothing clears the bar or the index is still warming up
-    (first turn of a cold process: the build runs in the background). Never loads a skill."""
+    ``exclude``; ``("", [])`` when nothing clears the bar or no current index is ready within
+    ``HINT_INDEX_WAIT_SECONDS``. Never loads a skill."""
     excluded = set(exclude)
-    ranked = _ranked(query, MAX_LIMIT, wait=False)
+    ranked = _ranked(query, MAX_LIMIT, wait=False)  # waits <= HINT_INDEX_WAIT_SECONDS when cold
     if not ranked:
         return "", []
     floor = max(HINT_MIN_SCORE, ranked[0][0] * HINT_RELATIVE_CUT)

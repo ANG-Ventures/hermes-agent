@@ -226,6 +226,11 @@ skills:
 - Hints use the same ranker on each new user message and attach at most three clear matches
   to that message's API copy. Nothing is loaded, the saved message is unchanged, a skill is
   hinted at most once per session, and hints only appear when `skill_view` is available.
+- Freshness: adding, removing or disabling a skill takes effect on the next search or hint;
+  an index built before such a change is never used. In-place edits to a skill's text are
+  picked up within 2 minutes. With suggestions on, a new agent starts building the index in
+  the background, and a turn waits at most 5 seconds for it; if it is not ready, that turn
+  gets no hint.
 - Only a literal `true` turns a feature on. A new session picks up the change.
 - Rollback: set the switch back to `false` (or delete it) and start a new session.
 

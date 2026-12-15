@@ -217,8 +217,9 @@ def _session_skill_group_dirs(external_dirs: list) -> list:
 
 
 def _public_skill_entry(entry: Dict[str, Any], with_path: bool) -> Dict[str, Any]:
-    """Shallow copy of a cached entry; the internal ``_skill_md`` path rides only when asked."""
-    return dict(entry) if with_path else {k: v for k, v in entry.items() if k != "_skill_md"}
+    """Shallow copy of a cached entry; internal ``_``-prefixed keys (``_skill_md`` path,
+    ``_body_description`` flag) ride only when asked."""
+    return dict(entry) if with_path else {k: v for k, v in entry.items() if not k.startswith("_")}
 
 
 def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -> List[Dict[str, Any]]:
@@ -251,12 +252,14 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
                 if name in seen_names or name in disabled:
                     continue
                 description = frontmatter.get("description", "")
+                body_description = not description
                 if not description:  # first non-heading body line (a null value stays null)
                     description = next((ln for ln in map(str.strip, body.strip().split("\n"))
                                         if ln and not ln.startswith("#")), description)
                 seen_names.add(name)
                 skills.append({"name": name, "description": _truncate_description(description),
-                               "category": _get_category_from_path(skill_md), "_skill_md": skill_md})
+                               "category": _get_category_from_path(skill_md), "_skill_md": skill_md,
+                               "_body_description": body_description})
             except (UnicodeDecodeError, PermissionError) as e:
                 logger.debug("Failed to read skill file %s: %s", skill_md, e)
             except Exception as e:

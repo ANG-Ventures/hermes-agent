@@ -1273,6 +1273,9 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     agent._kanban_worker_guidance = (
         KANBAN_GUIDANCE if owned_kanban_task() and "kanban_show" in agent.valid_tool_names else ""
     )
+    # Optional skill hints (off by default): start the index build now so the first turn has it.
+    from tools.skill_search import prewarm_for_agent
+    prewarm_for_agent(agent)
     if agent.quiet_mode:
         return
     if agent.tools:

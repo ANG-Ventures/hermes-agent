@@ -356,15 +356,16 @@ def test_hint_threshold_rejects_weak_matches(home, corpus):
     assert 1 <= len(names) <= ss.MAX_HINTS
 
 
-def test_cold_start_hint_builds_in_background(home, corpus):
+def test_cold_start_hint_builds_off_the_turn_thread(home, corpus):
     _set_config(home, suggestions=True)
     text = "restart the docker container and prune images"
     msgs = _turn(text)
-    agent = _agent()
-    assert _merge_skill_hints(agent, msgs, 0, text, "") == ""  # cold: no wait on the turn
-    assert agent._skill_hint_usage["skill_hints"] == 0
-    ss.wait_for_background_builds()
-    assert "- docker-management:" in _merge_skill_hints(_agent(), msgs, 0, text, "")
+    threads = []
+    real = ss._build_index
+    import unittest.mock as um
+    with um.patch.object(ss, "_build_index", lambda *a: threads.append(threading.current_thread()) or real(*a)):
+        assert "- docker-management:" in _merge_skill_hints(_agent(), msgs, 0, text, "")
+    assert threads and all(t is not threading.main_thread() for t in threads)
 
 
 def test_hint_failure_is_fail_open(home, corpus, monkeypatch):
@@ -393,8 +394,8 @@ def test_cold_then_warm_overhead(home, monkeypatch, capsys):
         _write_skill(root, f"cat{i % 20}", f"skill-{i:03d}", f"tool number {i} for task{i}",
                      body=("lorem ipsum dolor " * 50) + f" marker{i}")
     reads = []
-    real = ss._read_bounded
-    monkeypatch.setattr(ss, "_read_bounded", lambda p, n: reads.append(p) or real(p, n))
+    real = ss._read_inside
+    monkeypatch.setattr(ss, "_read_inside", lambda p, n, *g: reads.append(p) or real(p, n, *g))
     t0 = time.perf_counter()
     assert _names(ss.skill_search("marker7"))[0] == "skill-007"
     cold = time.perf_counter() - t0
@@ -431,8 +432,7 @@ def test_real_turn_sends_hint_once_and_keeps_saved_text(wire_env, monkeypatch):
                  body="Use docker compose to restart a container.")
     for i in range(4):
         _write_skill(h / "skills", "misc", f"other-{i}", f"unrelated helper {i}", body="nothing")
-    _set_config(h, suggestions=True)
-    _warm()
+    _set_config(h, suggestions=True)  # no explicit warm-up: agent init prewarms, the turn waits bounded
     text = "restart the docker container please"
 
     agent = make_agent()
@@ -461,3 +461,228 @@ def test_real_turn_sends_hint_once_and_keeps_saved_text(wire_env, monkeypatch):
     assert users[0]["content"] == sent_1
     assert users[-1]["content"] == text + "\n\nPLUGIN-CTX"
     ss.clear_cache()
+
+
+# ── review round 1 (t_dbaa7036): stale hint after scope/validity change, cold first turn ──
+
+def _orchard(home):
+    root = home / "skills"
+    for i in range(50):
+        _write_skill(root, f"misc{i % 5}", f"unrelated-{i:02d}", f"generic helper number {i}",
+                     body="nothing relevant here at all")
+    return _write_skill(root, "finance", "orchard-ledger", "Orchard ledger reconciliation for harvest invoices",
+                        body="Reconcile the orchard ledger against harvest invoices every month.")
+
+
+_ORCHARD_Q = "reconcile the orchard ledger harvest invoices"
+
+
+def test_hint_never_serves_old_index_after_disable(home):
+    _orchard(home)
+    _set_config(home, suggestions=True)
+    msgs = _turn(_ORCHARD_Q)
+    assert "- orchard-ledger:" in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
+    _set_config(home, suggestions=True, disabled=["orchard-ledger"])
+    # Immediately, on the hint path, with no explicit refresh: the old index must not answer.
+    assert "orchard-ledger" not in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
+    assert "orchard-ledger" not in ss.build_skill_hints(_ORCHARD_Q)[1]
+
+
+def test_hint_never_serves_old_index_after_delete(home):
+    d = _orchard(home)
+    _set_config(home, suggestions=True)
+    msgs = _turn(_ORCHARD_Q)
+    assert "- orchard-ledger:" in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
+    import shutil
+    shutil.rmtree(d)
+    assert "orchard-ledger" not in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
+
+
+def test_hint_drops_deleted_skill_even_when_signature_misses_it(home, monkeypatch):
+    d = _orchard(home)
+    _set_config(home, suggestions=True)
+    assert "orchard-ledger" in ss.build_skill_hints(_ORCHARD_Q)[1]
+    # A delete deeper than the directory signature sees: validity still matches the old index.
+    monkeypatch.setattr(st, "_skills_scan_signature", lambda dirs, disabled: ("frozen", frozenset(disabled)))
+    ss.clear_cache()
+    assert "orchard-ledger" in ss.build_skill_hints(_ORCHARD_Q)[1]
+    (d / "SKILL.md").unlink()
+    assert "orchard-ledger" not in ss.build_skill_hints(_ORCHARD_Q)[1]
+
+
+def test_first_turn_hint_without_explicit_warmup(home):
+    _orchard(home)
+    _set_config(home, suggestions=True)
+    agent = _agent()
+    msgs = _turn(_ORCHARD_Q)
+    hint = _merge_skill_hints(agent, msgs, 0, _ORCHARD_Q, "")  # cold process, no _warm()
+    assert "- orchard-ledger:" in hint
+    assert agent._skill_hint_usage["skill_hints"] == 1
+    assert agent._skill_hint_usage["skill_hint_ms"] < ss.HINT_INDEX_WAIT_SECONDS * 1000 + 500
+
+
+def test_cold_wait_is_bounded(home, monkeypatch):
+    _orchard(home)
+    _set_config(home, suggestions=True)
+    real = ss._build_index
+    monkeypatch.setattr(ss, "HINT_INDEX_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(ss, "_build_index", lambda *a: (time.sleep(1.0), real(*a))[1])
+    t0 = time.perf_counter()
+    assert ss.build_skill_hints(_ORCHARD_Q) == ("", [])  # slower than the budget: no hint, no stale data
+    assert time.perf_counter() - t0 < 0.8
+    assert ss.search_stats()["hint_index_unready"] >= 1
+    ss.wait_for_background_builds()
+    assert "orchard-ledger" in ss.build_skill_hints(_ORCHARD_Q)[1]
+
+
+def test_agent_init_prewarm_builds_index_in_background(home, monkeypatch):
+    _orchard(home)
+    _set_config(home, suggestions=True)
+    builds = []
+    real = ss._build_index
+    monkeypatch.setattr(ss, "_build_index", lambda *a: builds.append(1) or real(*a))
+    ss.prewarm_for_agent(_agent(tools=("read_file",)))  # no skill_view: nothing
+    ss.wait_for_background_builds()
+    assert builds == []
+    ss.prewarm_for_agent(_agent())
+    ss.wait_for_background_builds()
+    assert builds == [1]
+    assert "orchard-ledger" in ss.build_skill_hints(_ORCHARD_Q)[1]
+    assert builds == [1]  # the hint reused the prewarmed index
+    _set_config(home, suggestions=False)
+    ss.clear_cache()
+    ss.prewarm_for_agent(_agent())
+    ss.wait_for_background_builds()
+    assert builds == [1]  # off: no prewarm work at all
+
+
+def test_agent_init_calls_prewarm():
+    import inspect
+    import agent.agent_init as ai
+    src = inspect.getsource(ai)
+    assert "prewarm_for_agent(agent)" in src
+
+
+# ── Prism round 1 (65e53b48): containment bound to the opened file, body-derived text, Unicode ──
+
+def test_reference_outside_roots_via_linked_skill_dir_not_read(home, tmp_path):
+    root = home / "skills"
+    (root / "fixture.md").write_text("---\nname: escaped\ndescription: plain\n---\nplain\n")
+    outside = tmp_path / "outside"
+    (outside / "references").mkdir(parents=True)
+    (outside / "SKILL.md").symlink_to(root / "fixture.md")
+    (outside / "references" / "note.md").write_text("referencefixtureword")
+    (root / "escaped").symlink_to(outside, target_is_directory=True)
+    assert "escaped" in _names(ss.skill_search("plain"))  # still listed and its in-root body indexed
+    assert _names(ss.skill_search("referencefixtureword")) == []
+
+
+def test_body_derived_description_of_escaping_skill_not_exposed(home, tmp_path):
+    root = home / "skills"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("---\nname: escaped\n---\nprivatefixturenote line\n")
+    (root / "cat" / "escaped").mkdir(parents=True)
+    (root / "cat" / "escaped" / "SKILL.md").symlink_to(outside / "SKILL.md")
+    _write_skill(root, "cat", "other", "plain helper")
+    payload = json.loads(ss.skill_search("escaped"))
+    assert [r["name"] for r in payload["results"]] == ["escaped"]
+    assert "privatefixturenote" not in json.dumps(payload)
+    assert _names(ss.skill_search("privatefixturenote")) == []
+    # The listing keeps its existing display behaviour.
+    assert any(s["description"].startswith("privatefixturenote") for s in st._find_all_skills())
+
+
+def test_swap_to_outside_symlink_between_listing_and_read_is_refused(home, tmp_path, monkeypatch):
+    root = home / "skills"
+    d = _write_skill(root, "cat", "racy", "racy helper", body="innocent", refs={"r.md": "innocentref"})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("swappedsecretword")
+    real = ss._linked_files
+
+    def swap(skill_dir):  # runs after the stat / listing, before any read
+        out = real(skill_dir)
+        for f in (d / "SKILL.md", d / "references" / "r.md"):
+            text = f.read_text()
+            f.unlink()
+            (outside / f.name).write_text(text.replace("innocent", "swappedsecretword "))
+            f.symlink_to(outside / f.name)
+        return out
+
+    monkeypatch.setattr(ss, "_linked_files", swap)
+    assert _names(ss.skill_search("swappedsecretword")) == []
+
+
+def test_read_inside_binds_to_opened_file(tmp_path):
+    inside, outside = tmp_path / "in", tmp_path / "out"
+    inside.mkdir(), outside.mkdir()
+    (outside / "x.md").write_text("outsideword")
+    (inside / "x.md").symlink_to(outside / "x.md")
+    (inside / "y.md").write_text("insideword")
+    assert ss._read_inside(inside / "x.md", 100, [inside.resolve()]) is None
+    assert ss._read_inside(inside / "y.md", 100, [inside.resolve()]) == "insideword"
+    assert ss._read_inside(inside / "y.md", 100, [inside.resolve()], [outside.resolve()]) is None
+
+
+def test_non_ascii_terms_search(home):
+    root = home / "skills"
+    _write_skill(root, "design", "baoyu-infographic", "生成信息图和海报的技能")
+    _write_skill(root, "ru", "russian-notes", "Заметки и конспекты лекций")
+    _write_skill(root, "misc", "plain-thing", "plain ascii helper")
+    assert _names(ss.skill_search("信息图")) == ["baoyu-infographic"]
+    assert _names(ss.skill_search("конспекты")) == ["russian-notes"]
+    assert _names(ss.skill_search("plain helper")) == ["plain-thing"]
+
+
+def test_new_process_reuses_disk_term_cache_and_misses_on_change(home, corpus, monkeypatch):
+    reads = []
+    real = ss._read_inside
+    monkeypatch.setattr(ss, "_read_inside", lambda p, n, *g: reads.append(p.name) or real(p, n, *g))
+    assert _names(ss.skill_search("zebrafish")) == ["obsidian"]
+    first = len(reads)
+    assert first >= 3 and (home / "cache" / ss._DISK_MEMO_NAME).is_file()
+    ss._index_cache.clear(), ss._doc_memo.clear(), ss._disk_loaded.clear()  # a new process
+    st._SKILLS_CACHE.clear()
+    assert _names(ss.skill_search("zebrafish")) == ["obsidian"]
+    assert len(reads) == first  # nothing re-read
+    md = corpus / "media" / "plex-admin" / "SKILL.md"
+    md.write_text(md.read_text() + "\nkumquat\n")
+    ss._index_cache.clear(), ss._doc_memo.clear(), ss._disk_loaded.clear()
+    st._SKILLS_CACHE.clear()
+    assert _names(ss.skill_search("kumquat")) == ["plex-admin"]
+    assert reads[first:] == ["SKILL.md"]  # only the changed file
+
+
+def test_disk_term_cache_is_per_profile_and_garbage_tolerant(home, corpus, tmp_path):
+    cache = home / "cache" / ss._DISK_MEMO_NAME
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text('{"v": 1, "docs": [["x", true, {"a": "b"}], 5, null]}')
+    assert _names(ss.skill_search("zebrafish")) == ["obsidian"]
+    cache.write_text("not json")
+    ss.clear_cache()
+    assert _names(ss.skill_search("zebrafish")) == ["obsidian"]
+    assert ss._disk_memo_path(str(tmp_path / "other")) != ss._disk_memo_path(str(home))
+
+
+def test_restore_after_disable_hints_on_first_eligible_turn(home):
+    _orchard(home)
+    _set_config(home, suggestions=True, disabled=["orchard-ledger"])
+    msgs = _turn(_ORCHARD_Q)
+    assert "orchard-ledger" not in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
+    _set_config(home, suggestions=True)  # visibility restored
+    assert "- orchard-ledger:" in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
+
+
+def test_hint_usage_not_stale_and_suppression_resets_on_new_session(home, corpus):
+    _set_config(home, suggestions=True)
+    text = "restart the docker container and prune images"
+    agent = SimpleNamespace(valid_tool_names={"skill_view"}, session_id="s1")
+    assert "- docker-management:" in _merge_skill_hints(agent, _turn(text), 0, text, "")
+    assert agent._skill_hint_usage["skill_hints"] == 1
+    assert _merge_skill_hints(agent, _turn(text), 0, text, "") == ""  # same session: once
+    agent.session_id = "s2"  # CLI /new on the same agent object
+    assert "- docker-management:" in _merge_skill_hints(agent, _turn(text), 0, text, "")
+    _set_config(home, suggestions=False)
+    _merge_skill_hints(agent, _turn(text), 0, text, "")
+    assert agent._skill_hint_usage is None  # switched off: no leftover numbers from the last turn
