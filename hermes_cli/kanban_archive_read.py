@@ -128,8 +128,8 @@ def comments_with_archive(conn: sqlite3.Connection, task_id: str) -> list:
     from hermes_cli import kanban_db as kb
 
     live = kb.list_comments(conn, task_id)
-    comments = live + [kb.Comment.from_row(r) for r in full_rows(conn, "task_comments", task_id,
-                                                                  live_ids=[c.id for c in live])]
+    comments = live + kb.comments_from_rows(conn, full_rows(conn, "task_comments", task_id,
+                                                            live_ids=[c.id for c in live]))
     return sorted(comments, key=lambda c: (c.created_at, c.id))
 
 

@@ -698,15 +698,37 @@ def _apply_cron_default_gh_lane(env: dict, script: Path) -> None:
     return _sched._apply_cron_default_gh_lane(env, script)
 
 
+def _begin_kanban_comment_receipt(job_id: str, execution_id: str, run_token: str) -> bool:
+    """Announce the receipt BEFORE ``Popen`` (Prism dc3374f870f1): sha256(run token) on the
+    running attempt, so the child's first comment waits for ``_record_kanban_comment_receipt``
+    instead of racing it. False (no receipt for this run) on any failure; never fails the run."""
+    import hashlib
+
+    try:
+        from cron.executions import begin_script_receipt
+
+        ok = begin_script_receipt(
+            execution_id, job_id,
+            token_sha256=hashlib.sha256(run_token.encode("utf-8")).hexdigest())
+    except Exception:
+        logger.warning("Job '%s': kanban comment receipt not announced", job_id, exc_info=True)
+        return False
+    if not ok:
+        logger.warning("Job '%s': kanban comment receipt not announced (attempt %s not running)",
+                       job_id, execution_id)
+    return ok
+
+
 def _record_kanban_comment_receipt(
     job_id: str, execution_id: str, pid: int, run_token: str,
 ) -> bool:
     """Record the scheduler-owned receipt for a script child (t_9a759526).
 
-    Stores the child pid, its start fingerprint and sha256(run token) on the running attempt.
-    ``hermes_cli.kanban_identity.cron_comment_receipt`` later proves a comment writer descends
-    from exactly this child of this attempt. Best effort: a failure leaves the attempt without a
-    receipt (its comments read as unverified) and never fails the run.
+    Stores the child pid and its start fingerprint on the running attempt that
+    ``_begin_kanban_comment_receipt`` announced. ``hermes_cli.kanban_identity.cron_comment_receipt``
+    later proves a comment writer descends from exactly this child of this attempt. Best
+    effort: a failure leaves the attempt without a receipt (its comments read as unverified)
+    and never fails the run.
     """
     import hashlib
 
@@ -843,6 +865,8 @@ def _run_job_script(
         run_token = uuid.uuid4().hex
         env[SCRIPT_RUN_TOKEN_ENV] = run_token  # finds setsid escapees (Prism 85c0395583d8)
         run_started = time.time()
+        receipt_announced = bool(kanban_comment_receipt and execution_id and job_id) and \
+            _begin_kanban_comment_receipt(str(job_id), str(execution_id), run_token)
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
@@ -852,7 +876,7 @@ def _run_job_script(
             cwd=workdir or str(path.parent), env=env, **popen_kwargs)
         setattr(proc, _SCRIPT_RUN_TOKEN_ATTR, run_token)
         setattr(proc, _SCRIPT_RUN_STARTED_ATTR, run_started)
-        if kanban_comment_receipt and execution_id and job_id:
+        if receipt_announced:
             _record_kanban_comment_receipt(str(job_id), str(execution_id), proc.pid, run_token)
         if outcome_record is not None:
             _outcome_records.note_pid(outcome_record, proc.pid)

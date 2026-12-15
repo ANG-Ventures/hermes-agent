@@ -53,10 +53,10 @@ def env(hermes_env, monkeypatch):
     sched.clear_shutdown()
 
 
-def _card(title="t") -> str:
+def _card(title="t", board="default") -> str:
     from hermes_cli import kanban as kc
 
-    return json.loads(kc.run_slash(f"--board default create '{title}' --assignee alice --json"))["id"]
+    return json.loads(kc.run_slash(f"--board {board} create '{title}' --assignee alice --json"))["id"]
 
 
 def _job(home: Path, tid: str, body: str, *, opt_in=True):
@@ -73,10 +73,10 @@ def _job(home: Path, tid: str, body: str, *, opt_in=True):
     return get_job(job["id"]), envdump
 
 
-def _show_comments(tid: str) -> list[dict]:
+def _show_comments(tid: str, board="default") -> list[dict]:
     from hermes_cli import kanban as kc
 
-    return json.loads(kc.run_slash(f"--board default show {tid} --json"))["comments"]
+    return json.loads(kc.run_slash(f"--board {board} show {tid} --json"))["comments"]
 
 
 def _commented_payloads(tid: str) -> list[dict]:
@@ -115,14 +115,15 @@ def _running_row(home: Path, job_id: str, *, script_pid: int, token: str,
     return exec_id
 
 
-def _comment_in_process(monkeypatch, tid: str, body: str, *, job: str, token: str):
+def _comment_in_process(monkeypatch, tid: str, body: str, *, job: str, token: str,
+                        board="default"):
     """``hermes kanban comment`` run by THIS process with the scheduler env copied in."""
     from hermes_cli import kanban as kc
 
     monkeypatch.setenv("HERMES_CRON_JOB_ID", job)
     monkeypatch.setenv("_HERMES_CRON_SCRIPT_RUN", token)
-    kc.run_slash(f"comment {tid} '{body}'")
-    return next(c for c in _show_comments(tid) if c["body"] == body)
+    kc.run_slash(f"--board {board} comment {tid} '{body}'")
+    return next(c for c in _show_comments(tid, board) if c["body"] == body)
 
 
 # --- the real scheduled positive -----------------------------------------------------------
@@ -309,15 +310,57 @@ def test_receipt_is_bound_to_board_card_comment_and_body(env, monkeypatch):
     assert by_body["original"]["cron_job"] is None  # the copy on the other card
     assert by_body["handset"]["cron_job"] is None
     assert by_body["untouched"]["cron_job"] == "job-r" == keep["cron_job"]
-    # Read under another board name: the digest names the board it was written on.
+    # Checked against a board name other than the one it was written on: unverified.
     with kb.connect() as conn:
         row = conn.execute("SELECT * FROM task_comments WHERE body='untouched'").fetchone()
-    token = kb._CURRENT_BOARD_OVERRIDE.set("elsewhere")
+    assert kb.verified_cron_receipt(row, "default") == ("job-r", row["cron_execution_id"])
+    assert kb.verified_cron_receipt(row, "elsewhere") == (None, None)
+    assert kb.verified_cron_receipt(row, None) == (None, None)
+
+
+def test_receipt_binds_the_source_board_not_the_ambient_one(env, monkeypatch):
+    """Prism 3e84c585c827: a receipt written on ``ops`` stays valid when read after the
+    context moved to ``default``; the same row copied into ``default``'s DB does not."""
+    from hermes_cli import kanban_db as kb
+
+    kb.create_board("ops", name="Ops")
+    tid = _card("on-ops", board="ops")
+    exec_id = _running_row(env, "job-o", script_pid=os.getpid(), token="tok-o")
+    c = _comment_in_process(monkeypatch, tid, "ops-receipt", job="job-o", token="tok-o",
+                            board="ops")
+    assert (c["cron_job"], c["cron_execution_id"]) == ("job-o", exec_id)
+    monkeypatch.delenv("HERMES_CRON_JOB_ID")
+    monkeypatch.delenv("_HERMES_CRON_SCRIPT_RUN")
+
+    with kb.connect(board="ops") as conn:
+        row = conn.execute("SELECT * FROM task_comments WHERE body='ops-receipt'").fetchone()
+        assert row["cron_receipt_sha256"]
+        # Context switched to another board after the row was read / while reading.
+        with kb.scoped_current_board("default"):
+            assert kb.get_current_board() == "default"
+            [via_rows] = kb.comments_from_rows(conn, [row])
+            [via_list] = kb.list_comments(conn, tid)
+    for got in (via_rows, via_list):
+        assert (got.cron_job, got.cron_execution_id) == ("job-o", exec_id)
+
+    # The identical row (same id, card, author, body, time, receipt columns) copied into
+    # default's database: not that board's receipt, whatever the ambient board is.
+    cols = row.keys()
+    raw = sqlite3.connect(kb.kanban_db_path("default"))
     try:
-        monkeypatch.setattr(kb, "get_current_board", lambda: "elsewhere")
-        assert kb.verified_cron_receipt(row) == (None, None)
+        raw.execute("PRAGMA foreign_keys=OFF")
+        raw.execute(f"INSERT INTO task_comments ({','.join(cols)}) VALUES "
+                    f"({','.join('?' * len(cols))})", tuple(row[k] for k in cols))
+        raw.commit()
     finally:
-        kb._CURRENT_BOARD_OVERRIDE.reset(token)
+        raw.close()
+    with kb.connect(board="default") as conn:
+        copied = conn.execute("SELECT * FROM task_comments WHERE body='ops-receipt'").fetchone()
+        assert copied["cron_receipt_sha256"] == row["cron_receipt_sha256"]
+        for ambient in ("default", "ops"):
+            with kb.scoped_current_board(ambient):
+                [got] = kb.comments_from_rows(conn, [copied])
+            assert got.cron_job is None and got.cron_execution_id is None, ambient
 
 
 def test_legacy_rows_and_pre_migration_boards_read_unverified(env, tmp_path):
@@ -341,6 +384,111 @@ def test_legacy_rows_and_pre_migration_boards_read_unverified(env, tmp_path):
     assert {"cron_job", "cron_execution_id", "cron_receipt_sha256"} <= cols
     [c] = _show_comments(tid)
     assert c["cron_job"] is None and c["cron_execution_id"] is None
+
+
+def test_first_comment_waits_for_a_delayed_receipt(env, monkeypatch):
+    """Prism dc3374f870f1: the script's FIRST comment is posted before the scheduler has
+    recorded its child. The recorder here is held until the real comment process is
+    observed waiting on the ledger (or has exited, which is the unfixed race), and only then
+    persists the receipt. The first comment must still carry it."""
+    import psutil
+
+    import cron.scheduler as sched
+    import cron.scheduler_script as ss
+    from cron.executions import list_executions
+
+    tid = _card()
+    job, _dump = _job(env, tid, "first")
+    ledger = str((env / "cron" / "executions.db").resolve())
+    seen: dict = {}
+    real_record = ss._record_kanban_comment_receipt
+
+    def _comment_proc(root: int):
+        try:
+            kids = psutil.Process(root).children(recursive=True)
+        except psutil.Error:
+            return None
+        for p in kids:
+            try:
+                if "comment" in p.cmdline():
+                    return p
+            except psutil.Error:
+                continue
+        return None
+
+    def delayed_record(job_id, execution_id, pid, run_token):
+        import time
+
+        deadline = time.monotonic() + 120
+        proc = None
+        while time.monotonic() < deadline:
+            proc = proc or _comment_proc(pid)
+            if proc is not None:
+                try:
+                    if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                        seen["state"] = "exited-before-receipt"
+                        break
+                    if any(f.path == ledger for f in proc.open_files()):
+                        seen["state"] = "waiting-on-ledger"
+                        break
+                except psutil.NoSuchProcess:
+                    seen["state"] = "exited-before-receipt"
+                    break
+                except psutil.Error:
+                    pass
+            elif psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                seen["state"] = "script-exited"
+                break
+            time.sleep(0.02)
+        else:
+            seen["state"] = "timeout"
+        # The child is still unrecorded here: the comment is already past its CLI start-up.
+        [row] = list_executions(job_id=job_id)
+        seen["pid_before"] = row["script_pid"]
+        return real_record(job_id, execution_id, pid, run_token)
+
+    monkeypatch.setattr(ss, "_record_kanban_comment_receipt", delayed_record)
+    assert sched.run_one_job(job) is True, job
+    assert seen == {"state": "waiting-on-ledger", "pid_before": None}, seen
+    [comment] = _show_comments(tid)
+    [execution] = list_executions(job_id=job["id"])
+    assert (comment["cron_job"], comment["cron_execution_id"]) == (job["id"], execution["id"])
+    assert comment["author"] == "unverified:default"  # permissions unchanged
+
+
+def test_pending_receipt_never_recorded_fails_closed(env, monkeypatch):
+    """Announced but the child is never recorded: the wait is bounded and the comment is
+    written unverified. A child whose start time cannot be read closes the row (pid 0)."""
+    import time
+
+    from cron.executions import (
+        begin_script_receipt, create_execution, find_script_receipt, mark_execution_running,
+        record_script_receipt,
+    )
+    from hermes_cli import kanban_identity as ki
+
+    exec_id = create_execution("job-p", source="test")["id"]
+    mark_execution_running(exec_id)
+    digest = hashlib.sha256(b"tok-p").hexdigest()
+    assert begin_script_receipt(exec_id, "job-p", token_sha256=digest) is True
+    assert begin_script_receipt(exec_id, "job-p", token_sha256=digest) is False  # once
+    monkeypatch.setattr(ki, "CRON_RECEIPT_WAIT_SECONDS", 0.3)
+    tid = _card()
+    t0 = time.monotonic()
+    c = _comment_in_process(monkeypatch, tid, "pending", job="job-p", token="tok-p")
+    assert time.monotonic() - t0 >= 0.3
+    assert c["cron_job"] is None and c["cron_execution_id"] is None
+    # Another token cannot take over the announced row.
+    other = hashlib.sha256(b"tok-q").hexdigest()
+    assert record_script_receipt(exec_id, "job-p", pid=os.getpid(), token_sha256=other) is False
+    import cron.executions as ce
+
+    monkeypatch.setattr(ce, "_process_start_time", lambda pid: None)
+    assert record_script_receipt(exec_id, "job-p", pid=os.getpid(), token_sha256=digest) is False
+    assert find_script_receipt(digest)["script_pid"] == 0
+    t0 = time.monotonic()
+    assert find_script_receipt(digest, wait_seconds=5)["script_pid"] == 0
+    assert time.monotonic() - t0 < 1
 
 
 def test_scheduler_receipt_binds_once_and_only_to_a_running_attempt(env):

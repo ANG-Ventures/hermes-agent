@@ -476,37 +476,54 @@ def cron_comment_receipt() -> Optional[tuple[str, str]]:
         return None
 
 
-def _cron_comment_receipt() -> Optional[tuple[str, str]]:
+#: Upper bound a scheduled script's comment waits, BEFORE its write transaction, for the
+#: scheduler to finish recording the child it announced (Prism dc3374f870f1).
+CRON_RECEIPT_WAIT_SECONDS = 10.0
+
+
+def _cron_env_digest() -> Optional[tuple[str, str]]:
     import hashlib
 
     job = (os.environ.get(CRON_JOB_ID_ENV) or "").strip()
     token = os.environ.get(CRON_SCRIPT_RUN_TOKEN_ENV) or ""
     if not job or not token:
         return None
-    from cron.executions import _ledger_path
+    return job, hashlib.sha256(token.encode("utf-8")).hexdigest()
 
-    path = _ledger_path()
-    if not path.is_file():
-        return None
-    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    from hermes_cli.sqlite_safe_read import connect_tracked
 
-    # Tracked like a board fd: a raw close() must not cancel the scheduler's POSIX locks.
-    conn = connect_tracked(f"{path.resolve().as_uri()}?mode=ro", tracking_path=path.resolve(),
-                           uri=True, timeout=2.0)
+def await_cron_comment_receipt(wait_seconds: Optional[float] = None) -> None:
+    """Let the scheduler finish recording this script child before the comment is written.
+
+    The scheduler announces the attempt's token digest before ``Popen`` and records the child
+    right after it; a first comment can get here in between. This waits (bounded, outside any
+    board transaction) only while that announced attempt is running with no child recorded. It
+    grants nothing: :func:`cron_comment_receipt` still proves the writer inside the write
+    transaction. No cron env, nothing announced, or any error returns at once. Never raises.
+    """
     try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(executions)")}
-        if "script_token_sha256" not in cols:
-            return None
-        rows = conn.execute(
-            "SELECT id, job_id, status, script_pid, script_started_at FROM executions "
-            "WHERE script_token_sha256 = ?", (digest,),
-        ).fetchall()
-    finally:
-        conn.close()
-    if len(rows) != 1:
+        env = _cron_env_digest()
+        if env is None:
+            return
+        from cron.executions import find_script_receipt
+
+        find_script_receipt(env[1], wait_seconds=(
+            CRON_RECEIPT_WAIT_SECONDS if wait_seconds is None else wait_seconds))
+    except Exception:
+        _log.debug("kanban: cron comment receipt wait failed", exc_info=True)
+
+
+def _cron_comment_receipt() -> Optional[tuple[str, str]]:
+    env = _cron_env_digest()
+    if env is None:
         return None
-    exec_id, row_job, status, script_pid, started = rows[0]
+    job, digest = env
+    from cron.executions import find_script_receipt
+
+    row = find_script_receipt(digest)
+    if row is None:
+        return None
+    exec_id, row_job, status = row["id"], row["job_id"], row["status"]
+    script_pid, started = row["script_pid"], row["script_started_at"]
     if status != "running" or str(row_job) != job or not script_pid or started is None:
         return None
     try:
