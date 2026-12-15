@@ -9538,7 +9538,9 @@ def scrub_archive_cron_receipts(db_path: Path) -> None:
     with the archive's own triggers off, and refuse the archive if any survive
     (Prism 5287aa206aa9: a trigger in the archive could skip the clearing UPDATE). Run on the
     private staged copy only. Raises ``ValueError`` when a receipt is still present."""
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with contextlib.closing(connect_tracked(db_path)) as conn:
         if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER"):
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}
