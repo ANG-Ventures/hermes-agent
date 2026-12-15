@@ -865,9 +865,9 @@ def _stage_turn_user_message(
         user_msg["content"] = user_message
     else:
         user_msg = {"role": "user", "content": user_message}
-        stamp_message_uid(user_msg)  # before the turn-start preflight, as staged input: an engine's copy keeps it
         if isinstance(pending_cli_message, dict):
             agent._pending_cli_user_message = None
+    stamp_message_uid(user_msg)  # before the turn-start preflight, staged or fresh: an engine's copy keeps it
     # CLI input is stamped when staged; gateway input may carry the platform event
     # time. Preserve either value and cover any legacy unstamped handoff.
     stamp_message_timestamp(user_msg, timestamp=persist_user_timestamp)

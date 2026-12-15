@@ -62,9 +62,9 @@ import pytest
 
 @pytest.mark.parametrize(("engine", "trigger", "times"), [
     ("lcm", "threshold", 1), ("lcm", "pre_api_pressure", 1), ("lcm", "threshold", 2),
-    ("lcm-no-turn-start-ingest", "threshold", 1), ("builtin", "threshold", 1),
+    ("lcm-no-turn-start-ingest", "threshold", 1), ("builtin", "threshold", 1), ("lcm-cli-staged", "threshold", 1),
 ], ids=["live-shape", "live-shape-pre-api-pressure", "two-midturn-compactions", "control-no-turn-start-ingest",
-        "builtin-compressor"])
+        "builtin-compressor", "classic-cli-staged-row"])
 def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(
         wire_env, tmp_path, monkeypatch, caplog, engine, trigger, times):
     make_agent, handler, db, sid = wire_env
@@ -82,6 +82,11 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(
         agent.compression_enabled = True
     else:
         cc = _lcm(agent, sid, tmp_path)
+    if engine == "lcm-cli-staged":
+        # Prism f35a537021be: the classic CLI stages a timestamped row with NO uid and the turn reuses that dict.
+        from agent.message_metadata import stamp_message_timestamp
+        staged = stamp_message_timestamp({"role": "user", "content": CLEAN})
+        agent._pending_cli_user_message = staged
     fired = {"n": 0}
 
     def _should_compress(_tokens=None):
@@ -144,7 +149,7 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(
                             task_id="n1")
     replayed = _sent_copy(_chat_requests(handler)[0])
     assert replayed == sent_n, f"next turn resent {len(replayed)} B, the turn sent {len(sent_n)} B"
-    if engine == "lcm":
+    if engine in ("lcm", "lcm-cli-staged"):
         assert carried and carried[0] == [True], carried  # the turn-start copy carries this turn's uid
 
 
