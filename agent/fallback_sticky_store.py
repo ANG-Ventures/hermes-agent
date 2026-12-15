@@ -84,6 +84,10 @@ class StickyState:
     last_primary_call_epoch: Optional[float] = None
     last_primary_seat: Optional[str] = None
     last_failure_epoch: Optional[float] = None
+    # The credit-lane relay code that armed this episode (``credit_lane_exhausted``),
+    # else None. restore_allowed retries such an episode once ``until`` passes,
+    # whatever the provider is named (t_0acbfa66, Prism c86de1ea0efd).
+    credit_code: Optional[str] = None
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self), sort_keys=True)
