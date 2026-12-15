@@ -592,8 +592,12 @@ class BoomerangWakeState:
             prev = dead.get(delegation_id) if isinstance(dead.get(delegation_id), dict) else {}
             reasons = {**(prev.get("reasons") if isinstance(prev.get("reasons"), dict) else {}),
                        **(record.get("reasons") if isinstance(record.get("reasons"), dict) else {})}
-            dead[delegation_id] = {**prev, **record, "reasons": reasons,
-                                   "parts": sorted(set(prev.get("parts") or []) | set(record.get("parts") or []))}
+            merged = {**prev, **record, "reasons": reasons,
+                      "parts": sorted(set(prev.get("parts") or []) | set(record.get("parts") or []))}
+            # Prism 3cd1d23c439f: a later record (a line's 500-char turn) never shortens an archived turn.
+            if len(str(prev.get("turn") or "")) > len(str(merged.get("turn") or "")):
+                merged["turn"] = prev["turn"]
+            dead[delegation_id] = merged
             if len(dead) > DEAD_LETTER_KEEP:
                 order = sorted(dead, key=lambda k: float((dead[k] or {}).get("dead_at") or 0) if isinstance(dead[k], dict) else 0)
                 for k in order[:len(dead) - DEAD_LETTER_KEEP]:
@@ -2345,6 +2349,61 @@ def _dead_letter(state: BoomerangWakeState, delegation_id: str, row: dict, dead:
     _dead_letter_comment(row, delegation_id, f"{MARKER} dead-letter: {why} (delegation {delegation_id})")
 
 
+def _ended_home(store: Any, row: dict) -> Optional[dict]:
+    """t_f8e7776f: the state.db row of the handback's home session when that session has ENDED (``ended_at``
+    set) and no live session answers for it, else None. An unknown id, a session key, an ``operator:`` home,
+    a ``blocked`` row (it re-reads the card's current home) or an unreadable state.db is not provably ended:
+    the row keeps its retry. Blocking; worker thread."""
+    from gateway import kanban_home_route as _hr
+
+    sid = str(row.get("home_sid") or "").strip()
+    if not sid or ":" in sid or row.get("kind") == "blocked":
+        return None
+    try:
+        srow = _hr.read_session_row(sid)
+        if not srow or not srow.get("ended_at"):
+            return None
+        if resolve_home(store, sid, row.get("route")) is not None:
+            return None
+    except Exception as exc:
+        logger.debug("kanban boomerang-wake: ended-home read for %s failed: %s", row.get("task_id"), exc)
+        return None
+    return srow
+
+
+def _ended_home_line(row: dict) -> bool:
+    """t_f8e7776f (Prism 25ab7d7ce69b): the line part is unreachable with its ended home only when it is
+    addressed to that session itself: the api_server route whose chat id IS the home session id (an
+    api_server ``send()`` never posts). Any other platform's chat id is its own namespace and keeps its send."""
+    route = row.get("route") or {}
+    sid = str(row.get("home_sid") or "")
+    return bool(sid) and route.get("platform") == "api_server" and str(route.get("chat_id") or "") == sid
+
+
+def _dead_letter_ended_home(state: BoomerangWakeState, delegation_id: str, row: dict, ended: dict,
+                            parts: dict, left: list, now: float) -> None:
+    """t_f8e7776f: the parts owed to an ENDED home session (Studio 2026-12-15: t_a53799f1's turn was retried
+    14 times into ended webui session 549ebf08c86e, then paged #alerts). They move to ``dead_letters`` at
+    once with the FULL turn and line (Prism 884f0278e1e1: a SUPERSEDED_READ or an inline-citation turn
+    holds reads that are on no card), plus ONE agent-log row; no #alerts page, no #logs line, no card
+    comment. ``turn_failed`` stays on a row that still owes a line, so a later retry of a ``boomerang
+    handled`` line still goes to the chat (Prism 61c24e829daa)."""
+    sid = str(row.get("home_sid") or "")
+    why = f"home session {sid} ended ({ended.get('end_reason') or 'no reason'})"
+    record = {"task_id": row.get("task_id"), "board": row.get("board"), "parts": sorted(parts),
+              "reasons": {p: why for p in parts}, "dead_at": now, "created_at": row.get("created_at"),
+              "attempts": int(row.get("attempts") or 0) + 1, "home_sid": sid, "route": row.get("route"),
+              "line": row.get("line"), "turn": row.get("turn"), "claim_key": row.get("claim_key"),
+              "home_ended": True}
+    state.dead_letter(delegation_id, record, left=left)
+    if left and PART_TURN in parts:
+        state.update_handback(delegation_id, turn_failed=True)
+    text = (f"boomerang-wake dead-letter {row.get('task_id')}: {why}, {'+'.join(sorted(parts))} not delivered; "
+            f"the full payload is kept in dead_letters[{delegation_id}]")
+    logger.info("kanban boomerang-wake: %s", text)
+    write_agent_log_line(dict(row, delegation_id=delegation_id), text)
+
+
 async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: str, row: dict,
                        *, backoff: bool = False) -> int:
     entry = dict(row, delegation_id=delegation_id)
@@ -2357,6 +2416,9 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
         done = set()
     left = [p for p in row.get("parts") or [] if p not in done]
     sent = 0
+    ended = None
+    if backoff and PART_TURN in left:
+        ended = await asyncio.to_thread(_ended_home, getattr(runner, "session_store", None), row)
     # Prism 0c2f7d571cd9: only a surface goes stale; a write receipt (land/complete/...) always delivers.
     # A legacy row has no action: a turn part marks it as a surface (handback_row sets turn for surfaces only).
     action = row.get("action")
@@ -2389,12 +2451,21 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 await asyncio.to_thread(state.drop_handback, delegation_id)
                 return sent
         fail: dict = {}
+        if ended is not None and (part == PART_TURN or _ended_home_line(row)):
+            # t_f8e7776f: no send into an ended home; a failed turn, so its line obligations still run.
+            failures[part] = {"error": "home session ended", "ended": True}
+            if part == PART_TURN and row.get("warn_on_failure") and PART_LINE not in done and PART_LINE not in left:
+                left.append(PART_LINE)
+                await asyncio.to_thread(state.update_handback, delegation_id, parts=left)
+                delivery_parts.append(PART_LINE)
+            continue
         token = _SEND_FAILURE.set(fail)
         try:
             if part == PART_TURN:
                 ok = await resurface(runner, entry, row.get("turn"))
             elif handled:
-                ok = await _deliver_handled_line(runner, entry, row, turn_failed=PART_TURN in failures)
+                ok = await _deliver_handled_line(runner, entry, row,
+                                                 turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
             else:
                 ok = await post_line(runner, entry, str(row.get("line") or ""))
         finally:
@@ -2415,6 +2486,12 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
             logger.warning("kanban boomerang-wake: delivered marker for %s not written: %s", row["task_id"], exc)
         if part == PART_TURN and row.get("claim_key"):
             await asyncio.to_thread(state.update_claim, row["claim_key"], resurface_delivered=True)
+    gone = {p: failures[p] for p in left if (failures.get(p) or {}).get("ended")}
+    if gone:
+        left = [p for p in left if p not in gone]
+        await asyncio.to_thread(_dead_letter_ended_home, state, delegation_id, row, ended, gone, left, now)
+        if not left:
+            return sent
     if left and backoff:
         age = now - float(row.get("created_at") or now)
         dead = {}
