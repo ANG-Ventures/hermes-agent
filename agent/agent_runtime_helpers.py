@@ -1026,6 +1026,13 @@ def _recover_rate_limit(pool, *, has_retried_429, error_context, api_key_hint, c
         usage_limit_reached = any(t in context_reason for t in _USAGE_LIMIT_REASON_TOKENS) or any(
             t in context_message for t in _USAGE_LIMIT_MESSAGE_TOKENS
         )
+        if not usage_limit_reached:
+            # A reset the 429 states beyond the turn (t_b7884174: 4.3 days) is not worth the
+            # same-credential retry: rotate now, so the loop never sleeps on this entry.
+            from agent.fallback_wall_budget import budget_seconds
+            from agent.retry_utils import quota_reset_outlasts_turn
+
+            usage_limit_reached = quota_reset_outlasts_turn(error_context, budget_seconds()) is not None
     if not has_retried_429 and not usage_limit_reached:
         return False, True
     return (True, False) if rotate_and_swap(429, "rate limit") else (False, True)
@@ -4014,6 +4021,16 @@ def _extract_unified_quota_window(headers, context: Dict[str, Any]) -> None:
             return headers.get(name)
         except Exception:
             return None
+
+    # The account-level verdict, whatever window it names: ``unified-status: rejected`` with
+    # ``unified-reset`` is the provider's own reset for this refusal (t_b7884174: the claim
+    # ``seven_day_overage_included`` maps to no window below, so reset_at fell back to the
+    # 4-day Retry-After with nothing saying the account itself is capped until then).
+    if str(_h("anthropic-ratelimit-unified-status") or "").strip().lower() == "rejected":
+        try:
+            context["unified_reset"] = float(_h("anthropic-ratelimit-unified-reset"))
+        except (TypeError, ValueError):
+            pass
 
     _CLAIM_TO_WINDOW = {"seven_day": "7d", "five_hour": "5h"}
 

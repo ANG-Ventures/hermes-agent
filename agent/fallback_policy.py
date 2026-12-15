@@ -1926,7 +1926,17 @@ def format_cause_rider(row: Mapping[str, Any], *, seat_names: bool = True,
         m = _TRAILING_WINDOW_RE.search(body)
         body = f"{body[:m.start()]}{nxt}{body[m.start():]}" if m else body + nxt
         reset = None
-    if (row.get("trigger_class") in ("quota_model", "quota_seat")
+    # A 429 that named its quota window and a reset beyond the turn is a spent allowance
+    # the primary is benched for: say when it resets (t_b7884174: "weekly (7d_oi) limit"
+    # with no reset, the reset 4.3 days out). A short Retry-After stays unsaid.
+    _windowed_429 = False
+    if row.get("trigger_class") == "rate_upstream" and row.get("quota_window"):
+        from agent.retry_utils import RETRY_AFTER_CAP_RATE_LIMIT_S
+        try:
+            _windowed_429 = float(reset) - float(row.get("ts")) > RETRY_AFTER_CAP_RATE_LIMIT_S
+        except (TypeError, ValueError):
+            _windowed_429 = False
+    if ((row.get("trigger_class") in ("quota_model", "quota_seat") or _windowed_429)
             and isinstance(reset, (int, float)) and not isinstance(reset, bool)
             and "reset" not in body):
         at = _hms(reset, tz).strftime("%Y-%m-%d %H:%M %Z").strip()

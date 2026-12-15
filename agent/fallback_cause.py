@@ -123,7 +123,10 @@ def attribution(headers: Any, body: Any = None) -> Dict[str, Optional[str]]:
         if v.lower() not in _SEAT_UNSTATED:
             seat = v
     route = next((h[k].strip() for k in _ROUTE_HEADERS if (h.get(k) or "").strip()), None)
-    answered = any(k.startswith(("x-relay-", "x-pool-")) for k in h)
+    # Anthropic's own rate-limit headers count too (t_b7884174: a direct pin's 429
+    # carried the unified-* family and no x-relay-*, and the rider said "relay sent
+    # no headers" with the 7d_oi reset in hand).
+    answered = any(k.startswith(("x-relay-", "x-pool-", "anthropic-ratelimit-")) for k in h)
     return {"seat": seat, "route_id": route, "quota_window": quota_window(headers, body),
             "relay_answered": "1" if answered else None}
 
