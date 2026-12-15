@@ -83,6 +83,8 @@ REFUSAL_REASONS = {
     "same_request_params": "the fork's request parameters would differ from the parent's",
     "explicit_child_route": "a fork cannot change model, provider or effort",
     "pin_refused": "the relay refused the parent's seat for the fork",
+    "bridge_seed_refused": ("the bridge cannot seed the fork from the parent's session, so it would run without "
+                            "the parent's cache"),
 }
 
 
@@ -129,6 +131,25 @@ class ForkPinRefused(RuntimeError):
         self.reason = f"pin_refused:{cause}"
 
 
+class ForkSeedRefused(ForkPinRefused):
+    """t_311416a3: the bridge answered the fork's first call 409 ``error.code=fork_seed_refused`` (claude-bpx#611):
+    it cannot seed the child from the parent, so the fork would run cold. Our fixed reason; the bridge's
+    ``error.reason`` text is never copied. A ForkPinRefused so every existing catch ends the child the same way."""
+
+    def __init__(self, lane: Any = None):
+        RuntimeError.__init__(self, refusal_line("bridge_seed_refused", lane))
+        self.reason = "bridge_seed_refused"
+
+
+def _is_bridge_seed_refusal(agent: Any, error: Any) -> bool:
+    """A fork child's unserved first call answered 409 with ``error.code`` ``fork_seed_refused`` (code only)."""
+    if (getattr(agent, "_inherit_mode", None) != "fork" or getattr(agent, "_fork_pin_armed", False) is not True
+            or getattr(agent, "_fork_first_served", False) or getattr(error, "status_code", None) != 409):
+        return False
+    from agent.error_classifier import _extract_error_body, _extract_error_code
+    return _extract_error_code(_extract_error_body(error)).strip().lower() == "fork_seed_refused"
+
+
 FORK_PIN_RETRY_TOKEN = "boomerang.fork_pin_retry"
 
 
@@ -161,6 +182,8 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> bool:
     seat (:func:`retry_fork_on_next_seat`): the caller re-sends the call at once."""
     if isinstance(error, ForkPinRefused):
         raise error  # a refusal raised inside the call path (an invalid 200's fallback step) is not retried
+    if _is_bridge_seed_refusal(agent, error):
+        raise ForkSeedRefused(lane=agent)
     retried = getattr(agent, "_fork_pin_retried", False)
     if (retried and getattr(agent, "_inherit_mode", None) == "fork" and getattr(agent, "_fork_pin_armed", False)
             and not getattr(agent, "_fork_first_served", False)):
