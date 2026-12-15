@@ -6,6 +6,11 @@ Behaviour modelled on purpose (each switchable so a test can remove it):
   visibility_lag_s  an applied create becomes readable only after this delay
   hidden_reads      an applied create is missing from its first N reads (no clock)
   meter_headers     rate-limit / complexity headers on every response
+The mirror sender's reconcile reads (``MirrorIssues``: every issue carrying a marker in any team,
+paginated; ``MirrorDetail``: comments and relations of a batch of issues, each child list paged by
+``child_page``, continued with ``MoreComments`` / ``MoreRelations``) and its repair writes
+(unarchive, comment update) are modelled the same way. A relation created without a caller id
+that duplicates a live one (same issues, same type) is a no-op answering success, as measured.
 Writes are last-writer-wins with no stale-write precondition, like the real
 schema; bodies over ``max_body`` and titles over ``max_title`` are rejected.
 """
@@ -38,6 +43,8 @@ COST = {
     "IssueArchive": 5,
     "CommentCreate": 10,
     "RelationCreate": 10,
+    "IssueUnarchive": 5,
+    "CommentUpdate": 10,
 }
 
 
@@ -76,6 +83,7 @@ class FakeLinear:
         self.issues: dict[str, dict] = {}
         self.comments: dict[str, dict] = {}
         self.relations: dict[str, dict] = {}
+        self.child_page = {"comments": 200, "relations": 50}
         self.mutations: list[tuple[str, dict]] = []
         self.remaining = 5000
         self._lock = threading.Lock()
@@ -376,6 +384,10 @@ class FakeLinear:
             or inp["relatedIssueId"] not in self.issues
         ):
             return {"issueRelationCreate": None}, _err("Entity not found")
+        same = [r["id"] for r in self.relations.values() if not inp.get("id") and (r["issueId"], r["type"],
+                r["relatedIssueId"]) == (inp["issueId"], inp["type"], inp["relatedIssueId"])]
+        if same:  # measured: a duplicate relation create is a no-op
+            return {"issueRelationCreate": {"success": True, "issueRelation": {"id": same[0]}}}, None
         rid = self._new_id(self.relations, inp.get("id"))
         if rid is None:
             return {"issueRelationCreate": None}, _err("Entity already exists")
@@ -390,3 +402,63 @@ class FakeLinear:
         return {
             "issueRelationCreate": {"success": True, "issueRelation": {"id": rid}}
         }, None
+
+    # ------------------------------------------------- mirror sender reads
+    def _op_MirrorIssues(self, v):
+        rows = sorted(
+            (r for r in self.issues.values()
+             if self._visible(r) and v["marker"] in (r["description"] or "")),
+            key=lambda r: r["id"],
+        )
+        start = int(v.get("after") or 0)
+        page = rows[start:start + int(v["first"])]
+        nodes = [self._issue_view(r) for r in page]
+        more = start + len(page) < len(rows)
+        return {"issues": {"nodes": nodes, "pageInfo": {
+            "hasNextPage": more, "endCursor": str(start + len(page)) if more else None}}}, None
+
+    def _children(self, iid, kind, after=None):
+        if kind == "comments":
+            rows = [{"id": c["id"], "body": c["body"]}
+                    for c in self.comments.values() if c["issueId"] == iid and self._visible(c)]
+        else:
+            rows = [{"id": r["id"], "type": r["type"], "relatedIssue": {"id": r["relatedIssueId"]}}
+                    for r in self.relations.values() if r["issueId"] == iid and self._visible(r)]
+        start, n = int(after or 0), self.child_page[kind]
+        more = start + n < len(rows)
+        return {"nodes": rows[start:start + n],
+                "pageInfo": {"hasNextPage": more, "endCursor": str(start + n) if more else None}}
+
+    def _op_MirrorDetail(self, v):
+        nodes = []
+        for iid in v["ids"]:
+            rec = self._visible(self.issues.get(iid))
+            if not rec:
+                continue
+            nodes.append({"id": iid, "team": {"id": rec["teamId"]},
+                          "comments": self._children(iid, "comments"),
+                          "relations": self._children(iid, "relations")})
+        return {"issues": {"nodes": nodes}}, None
+
+    def _op_MoreComments(self, v):
+        return {"issue": {"comments": self._children(v["id"], "comments", v.get("after"))}}, None
+
+    def _op_MoreRelations(self, v):
+        return {"issue": {"relations": self._children(v["id"], "relations", v.get("after"))}}, None
+
+    # ------------------------------------------------ mirror sender repairs
+    def _op_IssueUnarchive(self, v):
+        rec = self.issues.get(v["id"])
+        if not rec:
+            return {"issueUnarchive": None}, _err("Entity not found")
+        rec["archivedAt"] = None
+        return {"issueUnarchive": {"success": True}}, None
+
+    def _op_CommentUpdate(self, v):
+        c = self.comments.get(v["id"])
+        if not c:
+            return {"commentUpdate": None}, _err("Entity not found")
+        if err := self._bounds(v["input"]):
+            return {"commentUpdate": None}, err
+        c["body"] = v["input"]["body"]
+        return {"commentUpdate": {"success": True}}, None
