@@ -129,19 +129,51 @@ class ForkPinRefused(RuntimeError):
         self.reason = f"pin_refused:{cause}"
 
 
-def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
+FORK_PIN_RETRY_TOKEN = "boomerang.fork_pin_retry"
+
+
+def retry_fork_on_next_seat(agent: Any, cause: Any) -> bool:
+    """t_26b73d1e: the parent's seat is out of quota (``quota_model``/``quota_seat``) on a POOLED affinity
+    lane: its cache there is unusable anyway, so re-send the fork's first call ONCE, unpinned, under the
+    PARENT's ``x-hermes-session``: the pool serves it on the seat it would serve the parent's next request
+    (and the parent's next request reads the prefix the fork writes there). Same model and lane; a second
+    refusal or any other cause ends the fork as before. Returns True when the retry is armed."""
+    from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS
+
+    parent_sid = getattr(agent, "_fork_parent_session_id", None)
+    if (cause not in _PIN_CAUSES or getattr(agent, "_fork_pin_retried", False)
+            or str(getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS
+            or not isinstance(parent_sid, str) or not parent_sid):
+        return False
+    agent._fork_pin_retried = cause   # truthy: the one retry is spent; its failure refuses with this cause
+    seat = (getattr(agent, "_first_request_extra_headers", None) or {}).get("x-hermes-pin-sub")
+    agent._first_request_extra_headers = {"x-hermes-session": parent_sid}   # no pin: the pool picks the seat
+    logger.info("%s cause=%s refused_seat=%s parent_session=%s child_session=%s lane=%s", FORK_PIN_RETRY_TOKEN,
+                cause, seat or "-", parent_sid.replace(" ", "_"),
+                str(getattr(agent, "session_id", "") or "-").replace(" ", "_"), _lane_of(agent))
+    return True
+
+
+def raise_if_fork_pin_refused(agent: Any, error: Any) -> bool:
     """A 503 the relay states as a refusal of the pinned seat (``x-pool-pin-refused``, error class
-    ``quota_seat``/``quota_model``, or ``pinned sub unavailable:`` text) ends the fork, no fallback."""
+    ``quota_seat``/``quota_model``, or ``pinned sub unavailable:`` text) ends the fork, no fallback.
+    Returns True instead when a quota refusal on a pooled lane armed the one retry on the pool's next
+    seat (:func:`retry_fork_on_next_seat`): the caller re-sends the call at once."""
     if isinstance(error, ForkPinRefused):
         raise error  # a refusal raised inside the call path (an invalid 200's fallback step) is not retried
+    retried = getattr(agent, "_fork_pin_retried", False)
+    if (retried and getattr(agent, "_inherit_mode", None) == "fork" and getattr(agent, "_fork_pin_armed", False)
+            and not getattr(agent, "_fork_first_served", False)):
+        # The one next-seat retry failed (any error): refuse now, before generic backoff or fallback re-sends the prefix.
+        raise ForkPinRefused(retried if isinstance(retried, str) else "pinned", lane=agent)
     if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_pin_armed", False)
             or not getattr(agent, "_fork_pin_sent", False)):   # sent = this attempt carried the first-call pin
-        return
+        return False
     from agent.fork_ext.relay_headers import _POOL_AFFINITY_PROVIDERS, _POOL_LANE_PROVIDERS, fork_seat_lane
     elr = fork_seat_lane(getattr(agent, "provider", None)) == "elr"
     if (getattr(agent, "provider", None) not in _POOL_AFFINITY_PROVIDERS | _POOL_LANE_PROVIDERS and not elr) \
             or getattr(error, "status_code", None) != 503:
-        return
+        return False
     from agent.error_classifier import pin_refusal_reason
     from agent.fallback_events import relay_error_class
     headers = getattr(getattr(error, "response", None), "headers", {}) or {}
@@ -149,14 +181,17 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> None:
         credit = str(headers.get("x-pool-credit") or "").strip().lower()
         if credit in _ELR_CANNOT_SERVE:
             raise ForkPinRefused(credit, lane=agent)
-        return   # rate_limited, egress_down, no_key (cooldown or benched: the relay cannot say), none: retry pinned
+        return False   # rate_limited, egress_down, no_key (cooldown or benched: the relay cannot say), none: retry pinned
     stated = relay_error_class(error)[0]
     cause = headers.get("x-pool-pin-refused") or (stated if stated in _PIN_CAUSES else None)
     if cause is None:
         cause = pin_refusal_reason(getattr(error, "body", None))
         cause = pin_refusal_reason(str(error)) if cause is None else cause
     if cause is not None:
+        if retry_fork_on_next_seat(agent, cause):
+            return True
         raise ForkPinRefused(cause or "pinned", lane=agent)
+    return False
 
 
 def raise_if_fork_unserved(agent: Any, reason: Any = None) -> None:

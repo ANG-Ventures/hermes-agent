@@ -96,6 +96,8 @@ def test_retry_after_a_503_on_the_pinned_first_attempt_keeps_the_pin(monkeypatch
     ("quota_seat", "the parent's seat is out of quota"),
 ])
 def test_unservable_pin_refuses_the_fork_and_sends_nothing_to_another_model(monkeypatch, caplog, cls, why):
+    # The refusal once the one next-seat retry is spent or not offered (t_26b73d1e: test_fork_pin_quota_next_seat).
+    monkeypatch.setattr(fork, "retry_fork_on_next_seat", lambda *a: False)
     err = _status_error(503, headers={"x-relay-error-class": cls}, message="pool exhausted for this model")
     with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
         parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [err])
@@ -128,6 +130,7 @@ def test_live_wake_parent_gets_the_refused_fork_outcome(monkeypatch):
     refusal: list = []
     before = fork.live_parent_no_fork_count()
     monkeypatch.setattr(fork, "is_live_wake_parent", lambda parent: True)
+    monkeypatch.setattr(fork, "retry_fork_on_next_seat", lambda *a: False)   # t_26b73d1e: retry spent/not offered
     token = fork.FORK_REFUSAL.set(refusal)
     try:
         _run_fork(monkeypatch, [_status_error(503, headers={"x-relay-error-class": "quota_model"})])
