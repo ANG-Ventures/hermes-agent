@@ -306,6 +306,12 @@ def _script_tree_snapshot(proc: subprocess.Popen) -> Optional[list]:
 SCRIPT_RUN_TOKEN_ENV = "_HERMES_CRON_SCRIPT_RUN"
 _SCRIPT_RUN_TOKEN_ATTR = "_hermes_script_run_token"
 _SCRIPT_RUN_STARTED_ATTR = "_hermes_script_run_started"  # time.time() just before the Popen
+# Opted-in children only: the absolute path of THIS scheduler's executions ledger. A plain
+# ``hermes`` call in the script may be re-homed by the user's sticky ``active_profile``; the
+# receipt lookup reads this ledger instead of the re-homed profile's (Apollo send-back
+# 2026-12-15). It selects a ledger, it proves nothing: hermes_cli.kanban_identity accepts only
+# a cron/executions.db of this root or one of its profiles, and still proves the writer.
+RECEIPT_LEDGER_ENV = "_HERMES_CRON_RECEIPT_LEDGER"
 
 
 class _UnprovenMember:
@@ -867,6 +873,11 @@ def _run_job_script(
         run_started = time.time()
         receipt_announced = bool(kanban_comment_receipt and execution_id and job_id) and \
             _begin_kanban_comment_receipt(str(job_id), str(execution_id), run_token)
+        env.pop(RECEIPT_LEDGER_ENV, None)  # never inherited from the scheduler's own env
+        if receipt_announced:
+            from cron.executions import ledger_path
+
+            env[RECEIPT_LEDGER_ENV] = str(ledger_path())
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent

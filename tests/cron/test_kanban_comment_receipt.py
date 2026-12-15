@@ -593,3 +593,99 @@ def test_scheduler_receipt_binds_once_and_only_to_a_running_attempt(env):
     exec2 = create_execution("job-s", source="test")["id"]
     finish_execution(exec2, success=True)
     assert record_script_receipt(exec2, "job-s", pid=os.getpid(), token_sha256=digest) is False
+
+
+# --- exact start identity, sticky CLI profile (Apollo send-back 2026-12-15 08:21) -----------
+
+
+def test_receipt_needs_the_exact_start_identity(env, monkeypatch):
+    """A receipt is provenance, not liveness: the recorded start fingerprint must equal the
+    live one exactly. One clock tick either way is a different process; unreadable fails closed."""
+    from gateway.status import get_process_start_time
+
+    tid = _card()
+    me = os.getpid()
+    exact = get_process_start_time(me)
+    assert isinstance(exact, int) and exact > 0
+    got = {}
+    for label, started in (("exact", exact), ("plus1", exact + 1), ("minus1", exact - 1)):
+        exec_id = _running_row(env, f"job-{label}", script_pid=me, token=f"tok-{label}",
+                               started=started)
+        c = _comment_in_process(monkeypatch, tid, label, job=f"job-{label}", token=f"tok-{label}")
+        got[label] = (c["cron_job"], c["cron_execution_id"])
+        if label == "exact":
+            assert got[label] == ("job-exact", exec_id)
+    assert got["plus1"] == (None, None) and got["minus1"] == (None, None), got
+    # A start time that cannot be read at write time is unknown, never a match.
+    _running_row(env, "job-unread", script_pid=me, token="tok-unread", started=exact)
+    import gateway.status as gs
+
+    monkeypatch.setattr(gs, "get_process_start_time", lambda pid: None)
+    c = _comment_in_process(monkeypatch, tid, "unread", job="job-unread", token="tok-unread")
+    assert (c["cron_job"], c["cron_execution_id"]) == (None, None)
+
+
+def _sticky_profile(home: Path, name: str = "other") -> Path:
+    prof = home / "profiles" / name
+    prof.mkdir(parents=True)
+    (prof / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (home / "active_profile").write_text(name + "\n", encoding="utf-8")
+    return prof
+
+
+def test_sticky_cli_profile_does_not_redirect_the_receipt_lookup(env):
+    """A default-profile scheduler runs a script that calls plain ``hermes``; the user's sticky
+    ``active_profile`` re-homes that CLI to another profile. The receipt lookup must still read
+    the scheduler's own ledger, and nothing else about that CLI call changes."""
+    import cron.scheduler as sched
+    from cron.executions import list_executions
+
+    prof = _sticky_profile(env)
+    tid = _card()
+    job, dump = _job(env, tid, "sticky")
+    assert sched.run_one_job(job) is True, job
+    plain, _dump2 = _job(env, tid, "sticky-plain", opt_in=None)
+    assert sched.run_one_job(plain) is True, plain
+
+    by_body = {c["body"]: c for c in _show_comments(tid)}
+    [execution] = list_executions(job_id=job["id"])
+    assert (by_body["sticky"]["cron_job"], by_body["sticky"]["cron_execution_id"]) == (
+        job["id"], execution["id"])
+    assert by_body["sticky-plain"]["cron_job"] is None
+    # Author resolution is the ordinary one for both: the pin touches only the ledger lookup.
+    assert by_body["sticky"]["author"] == by_body["sticky-plain"]["author"]
+    # The sticky profile's own ledger was never created or written.
+    assert not (prof / "cron" / "executions.db").exists()
+
+
+def test_receipt_ledger_pin_is_opted_in_only_and_bounded(env, monkeypatch):
+    """Only an opted-in child gets the ledger pin. A pin that names anything other than a
+    ``cron/executions.db`` of this root or one of its profiles is ignored (fail closed)."""
+    import cron.scheduler as sched
+    from cron.scheduler_script import RECEIPT_LEDGER_ENV
+    from hermes_cli import kanban_identity as ki
+
+    tid = _card()
+    job, dump = _job(env, tid, "pin-on")
+    plain, dump_plain = _job(env, tid, "pin-off", opt_in=None)
+    assert sched.run_one_job(job) is True and sched.run_one_job(plain) is True
+    pinned = _read_env(dump)[RECEIPT_LEDGER_ENV]
+    assert Path(pinned) == (env / "cron" / "executions.db").resolve()
+    assert RECEIPT_LEDGER_ENV not in _read_env(dump_plain)
+
+    me = os.getpid()
+    exec_id = _running_row(env, "job-pin", script_pid=me, token="tok-pin")
+    monkeypatch.setenv(RECEIPT_LEDGER_ENV, pinned)
+    ok = _comment_in_process(monkeypatch, tid, "pin-ok", job="job-pin", token="tok-pin")
+    assert (ok["cron_job"], ok["cron_execution_id"]) == ("job-pin", exec_id)
+    # A copy of the real ledger outside the root, a relative path, and a non-ledger file.
+    outside = env.parent / "elsewhere" / "cron" / "executions.db"
+    outside.parent.mkdir(parents=True)
+    with _ledger(env) as src, sqlite3.connect(outside) as dst:
+        src.backup(dst)
+    for bad in (str(outside), "cron/executions.db", str(env / "cron" / "other.db")):
+        monkeypatch.setenv(RECEIPT_LEDGER_ENV, bad)
+        assert ki._receipt_ledger_path() is None, bad
+        c = _comment_in_process(monkeypatch, tid, f"pin-bad-{len(bad)}", job="job-pin",
+                                token="tok-pin")
+        assert c["cron_job"] is None, bad

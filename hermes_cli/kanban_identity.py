@@ -491,6 +491,54 @@ def _cron_env_digest() -> Optional[tuple[str, str]]:
     return job, hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+#: Set by the scheduler on an opted-in script child only (cron.scheduler_script.RECEIPT_LEDGER_ENV).
+CRON_RECEIPT_LEDGER_ENV = "_HERMES_CRON_RECEIPT_LEDGER"
+_UNSET = object()
+
+
+def _receipt_ledger_path():
+    """The ledger the receipt lookup reads: ``_UNSET`` when no pin is present (this process's
+    own ledger), the pinned path when it is a ``cron/executions.db`` under this root or one of
+    its ``profiles/<name>`` homes, else None (a bad pin fails closed, it never falls back).
+
+    The pin exists because a plain ``hermes`` call in a default-profile script follows the
+    user's sticky ``active_profile`` and would otherwise read that profile's ledger. It only
+    selects the ledger; :func:`_cron_comment_receipt` still proves the writer."""
+    import re
+    from pathlib import Path
+
+    raw = os.environ.get(CRON_RECEIPT_LEDGER_ENV)
+    if raw is None:
+        return _UNSET
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        pinned = Path(raw)
+        if not pinned.is_absolute():
+            return None
+        pinned = pinned.resolve()
+        if pinned.name != "executions.db" or pinned.parent.name != "cron":
+            return None
+        home = pinned.parent.parent
+        root = get_default_hermes_root().resolve()
+        if home == root or (home.parent == root / "profiles"
+                            and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", home.name)):
+            return pinned
+    except Exception:
+        _log.debug("kanban: cron receipt ledger pin unreadable", exc_info=True)
+    return None
+
+
+def _find_receipt_row(digest: str, *, wait_seconds: float = 0.0):
+    from cron.executions import find_script_receipt
+
+    ledger = _receipt_ledger_path()
+    if ledger is None:
+        return None
+    return find_script_receipt(digest, wait_seconds=wait_seconds,
+                               path=None if ledger is _UNSET else ledger)
+
+
 def await_cron_comment_receipt(wait_seconds: Optional[float] = None) -> None:
     """Let the scheduler finish recording this script child before the comment is written.
 
@@ -504,9 +552,7 @@ def await_cron_comment_receipt(wait_seconds: Optional[float] = None) -> None:
         env = _cron_env_digest()
         if env is None:
             return
-        from cron.executions import find_script_receipt
-
-        find_script_receipt(env[1], wait_seconds=(
+        _find_receipt_row(env[1], wait_seconds=(
             CRON_RECEIPT_WAIT_SECONDS if wait_seconds is None else wait_seconds))
     except Exception:
         _log.debug("kanban: cron comment receipt wait failed", exc_info=True)
@@ -517,9 +563,7 @@ def _cron_comment_receipt() -> Optional[tuple[str, str]]:
     if env is None:
         return None
     job, digest = env
-    from cron.executions import find_script_receipt
-
-    row = find_script_receipt(digest)
+    row = _find_receipt_row(digest)
     if row is None:
         return None
     exec_id, row_job, status = row["id"], row["job_id"], row["status"]
@@ -536,10 +580,14 @@ def _cron_comment_receipt() -> Optional[tuple[str, str]]:
     script_pid = int(script_pid)
     if script_pid not in path_pids:
         return None
-    from gateway.status import get_process_start_time, start_time_fingerprints_match
+    from gateway import status as _status
 
-    current = get_process_start_time(script_pid)
-    if current is None or not start_time_fingerprints_match(started, current):
+    # Provenance, not liveness: the kernel start fingerprint must be EXACTLY the one the
+    # scheduler recorded. No drift tolerance (one tick is another process); unreadable or
+    # non-integer on either side fails closed.
+    current = _status.get_process_start_time(script_pid)
+    if (type(current) is not int or type(started) is not int
+            or current <= 0 or current != started):
         return None
     below = [pid for pid in path_pids[:path_pids.index(script_pid)] if pid > 1]
     found, complete = _worker_rows(below)

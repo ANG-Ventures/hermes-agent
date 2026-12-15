@@ -43,6 +43,11 @@ def _ledger_path() -> Path:
     return EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
 
 
+def ledger_path() -> Path:
+    """Absolute, resolved path of this process's executions ledger."""
+    return _ledger_path().resolve()
+
+
 def _connect(*, path: Optional[Path] = None, shared: bool = False) -> sqlite3.Connection:
     # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
     # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
@@ -587,7 +592,7 @@ SCRIPT_RECEIPT_POLL_S = 0.05
 
 
 def find_script_receipt(
-    token_sha256: str, *, wait_seconds: float = 0.0,
+    token_sha256: str, *, wait_seconds: float = 0.0, path: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """Read-only: the one attempt whose recorded script token digest is ``token_sha256``.
 
@@ -595,11 +600,13 @@ def find_script_receipt(
     without the receipt columns, no row, or more than one). Never creates or migrates the
     ledger. With ``wait_seconds`` it keeps reading while the row is ``running`` with its child
     not recorded yet (announced by :func:`begin_script_receipt`, Prism dc3374f870f1), up to that
-    bound, and returns the last row read. Proves nothing: the caller checks the row.
+    bound, and returns the last row read. ``path`` reads that ledger instead of this process's
+    own (the scheduler's ledger pinned for an opted-in child). Proves nothing: the caller checks
+    the row.
     """
     from hermes_cli.sqlite_safe_read import connect_tracked
 
-    path = _ledger_path()
+    path = path or _ledger_path()
     if not token_sha256 or not path.is_file():
         return None
     resolved = path.resolve()
