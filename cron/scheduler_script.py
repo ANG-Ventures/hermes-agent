@@ -306,6 +306,12 @@ def _script_tree_snapshot(proc: subprocess.Popen) -> Optional[list]:
 SCRIPT_RUN_TOKEN_ENV = "_HERMES_CRON_SCRIPT_RUN"
 _SCRIPT_RUN_TOKEN_ATTR = "_hermes_script_run_token"
 _SCRIPT_RUN_STARTED_ATTR = "_hermes_script_run_started"  # time.time() just before the Popen
+# Opted-in children only: the absolute path of THIS scheduler's executions ledger. A plain
+# ``hermes`` call in the script may be re-homed by the user's sticky ``active_profile``; the
+# receipt lookup reads this ledger instead of the re-homed profile's (Apollo send-back
+# 2026-12-15). It selects a ledger, it proves nothing: hermes_cli.kanban_identity accepts only
+# a cron/executions.db of this root or one of its profiles, and still proves the writer.
+RECEIPT_LEDGER_ENV = "_HERMES_CRON_RECEIPT_LEDGER"
 
 
 class _UnprovenMember:
@@ -698,12 +704,61 @@ def _apply_cron_default_gh_lane(env: dict, script: Path) -> None:
     return _sched._apply_cron_default_gh_lane(env, script)
 
 
+def _begin_kanban_comment_receipt(job_id: str, execution_id: str, run_token: str) -> bool:
+    """Announce the receipt BEFORE ``Popen`` (Prism dc3374f870f1): sha256(run token) on the
+    running attempt, so the child's first comment waits for ``_record_kanban_comment_receipt``
+    instead of racing it. False (no receipt for this run) on any failure; never fails the run."""
+    import hashlib
+
+    try:
+        from cron.executions import begin_script_receipt
+
+        ok = begin_script_receipt(
+            execution_id, job_id,
+            token_sha256=hashlib.sha256(run_token.encode("utf-8")).hexdigest())
+    except Exception:
+        logger.warning("Job '%s': kanban comment receipt not announced", job_id, exc_info=True)
+        return False
+    if not ok:
+        logger.warning("Job '%s': kanban comment receipt not announced (attempt %s not running)",
+                       job_id, execution_id)
+    return ok
+
+
+def _record_kanban_comment_receipt(
+    job_id: str, execution_id: str, pid: int, run_token: str,
+) -> bool:
+    """Record the scheduler-owned receipt for a script child (t_9a759526).
+
+    Stores the child pid and its start fingerprint on the running attempt that
+    ``_begin_kanban_comment_receipt`` announced. ``hermes_cli.kanban_identity.cron_comment_receipt``
+    later proves a comment writer descends from exactly this child of this attempt. Best
+    effort: a failure leaves the attempt without a receipt (its comments read as unverified)
+    and never fails the run.
+    """
+    import hashlib
+
+    try:
+        from cron.executions import record_script_receipt
+
+        ok = record_script_receipt(
+            execution_id, job_id, pid=pid,
+            token_sha256=hashlib.sha256(run_token.encode("utf-8")).hexdigest())
+    except Exception:
+        logger.warning("Job '%s': kanban comment receipt not recorded", job_id, exc_info=True)
+        return False
+    if not ok:
+        logger.warning("Job '%s': kanban comment receipt not recorded (attempt %s not running)",
+                       job_id, execution_id)
+    return ok
+
+
 def _run_job_script(
     script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, interpreter: Optional[str] = None,
     *, timeout_seconds: Optional[int] = None, job_name: Optional[str] = None,
     job_id: Optional[str] = None, execution_id: Optional[str] = None,
-    job_env: Optional[dict] = None,
+    job_env: Optional[dict] = None, kanban_comment_receipt: bool = False,
 ) -> tuple[bool, str]:
     """Execute a cron job's script and return ``(success, output)``; on failure *output* is the
     error message for the LLM to report. Env goes through ``build_subprocess_env`` (SECURITY.md
@@ -721,6 +776,9 @@ def _run_job_script(
     process is graded by its real outcome after restart (cron/script_outcome_records.py).
     job_env: the job's ``env`` field, overlaid on the child env after the sanitizer
     (cron/job_env.py); an invalid one fails the run instead of being dropped.
+    kanban_comment_receipt: the job's ``kanban_comment_receipt: true`` opt-in; with an
+    execution_id, the spawned child is recorded on the attempt so its Kanban comments carry a
+    scheduler receipt (``_record_kanban_comment_receipt``).
     """
     path, err = _resolve_script_path(script_path)
     if path is None:
@@ -813,6 +871,13 @@ def _run_job_script(
         run_token = uuid.uuid4().hex
         env[SCRIPT_RUN_TOKEN_ENV] = run_token  # finds setsid escapees (Prism 85c0395583d8)
         run_started = time.time()
+        receipt_announced = bool(kanban_comment_receipt and execution_id and job_id) and \
+            _begin_kanban_comment_receipt(str(job_id), str(execution_id), run_token)
+        env.pop(RECEIPT_LEDGER_ENV, None)  # never inherited from the scheduler's own env
+        if receipt_announced:
+            from cron.executions import ledger_path
+
+            env[RECEIPT_LEDGER_ENV] = str(ledger_path())
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
@@ -822,6 +887,8 @@ def _run_job_script(
             cwd=workdir or str(path.parent), env=env, **popen_kwargs)
         setattr(proc, _SCRIPT_RUN_TOKEN_ATTR, run_token)
         setattr(proc, _SCRIPT_RUN_STARTED_ATTR, run_started)
+        if receipt_announced:
+            _record_kanban_comment_receipt(str(job_id), str(execution_id), proc.pid, run_token)
         if outcome_record is not None:
             _outcome_records.note_pid(outcome_record, proc.pid)
         # Registered so the shutdown drain can TERMINATE this script (see

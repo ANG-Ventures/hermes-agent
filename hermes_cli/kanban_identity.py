@@ -443,6 +443,172 @@ def verified_profile_author(name: str) -> str:
     return f"{UNVERIFIED_AUTHOR_PREFIX}{name.strip()}"
 
 
+# Env names the scheduler sets on a cron script child (cron/scheduler_script.py
+# ``SCRIPT_RUN_TOKEN_ENV`` and ``HERMES_CRON_JOB_ID``). Literals here so the
+# comment path never imports the scheduler; a test pins them equal.
+CRON_SCRIPT_RUN_TOKEN_ENV = "_HERMES_CRON_SCRIPT_RUN"
+CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
+
+
+def cron_comment_receipt() -> Optional[tuple[str, str]]:
+    """``(cron_job, cron_execution_id)`` when this process is proven to run inside
+    the scheduler-spawned script child of a RUNNING, opted-in cron attempt, else None.
+
+    The env only says which row to look at; it proves nothing on its own. A row
+    counts only when ALL hold (t_9a759526):
+
+    * the executions ledger row whose ``script_token_sha256`` equals
+      sha256(env run token) is ``running`` and belongs to the env job id; the
+      scheduler writes that digest only for a job with
+      ``kanban_comment_receipt: true`` (``record_script_receipt``);
+    * the row's ``script_pid`` is in this process's PARENT chain (not merely its
+      session: a reparented setsid escapee is out) and its start fingerprint
+      still matches the row (a recycled pid is out);
+    * no dispatched worker sits between this process and that child, and every
+      board was readable (an unread board is never "no worker").
+
+    Anything unreadable fails closed to None. Never raises.
+    """
+    try:
+        return _cron_comment_receipt()
+    except Exception:
+        _log.debug("kanban: cron comment receipt resolution failed", exc_info=True)
+        return None
+
+
+#: Upper bound a scheduled script's comment waits, BEFORE its write transaction, for the
+#: scheduler to finish recording the child it announced (Prism dc3374f870f1).
+CRON_RECEIPT_WAIT_SECONDS = 10.0
+
+
+def _cron_env_digest() -> Optional[tuple[str, str]]:
+    import hashlib
+
+    job = (os.environ.get(CRON_JOB_ID_ENV) or "").strip()
+    token = os.environ.get(CRON_SCRIPT_RUN_TOKEN_ENV) or ""
+    if not job or not token:
+        return None
+    return job, hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+#: Set by the scheduler on an opted-in script child only (cron.scheduler_script.RECEIPT_LEDGER_ENV).
+CRON_RECEIPT_LEDGER_ENV = "_HERMES_CRON_RECEIPT_LEDGER"
+_UNSET = object()
+
+
+def _receipt_ledger_path():
+    """The ledger the receipt lookup reads: ``_UNSET`` when no pin is present (this process's
+    own ledger), the pinned path when it is a ``cron/executions.db`` under this root or one of
+    its ``profiles/<name>`` homes, else None (a bad pin fails closed, it never falls back).
+
+    The pin exists because a plain ``hermes`` call in a default-profile script follows the
+    user's sticky ``active_profile`` and would otherwise read that profile's ledger. It only
+    selects the ledger; :func:`_cron_comment_receipt` still proves the writer."""
+    import re
+    from pathlib import Path
+
+    raw = os.environ.get(CRON_RECEIPT_LEDGER_ENV)
+    if raw is None:
+        return _UNSET
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        pinned = Path(raw)
+        if not pinned.is_absolute():
+            return None
+        pinned = pinned.resolve()
+        if pinned.name != "executions.db" or pinned.parent.name != "cron":
+            return None
+        home = pinned.parent.parent
+        root = get_default_hermes_root().resolve()
+        if home == root or (home.parent == root / "profiles"
+                            and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", home.name)):
+            return pinned
+    except Exception:
+        _log.debug("kanban: cron receipt ledger pin unreadable", exc_info=True)
+    return None
+
+
+def _find_receipt_row(digest: str, *, wait_seconds: float = 0.0):
+    from cron.executions import find_script_receipt
+
+    ledger = _receipt_ledger_path()
+    if ledger is None:
+        return None
+    return find_script_receipt(digest, wait_seconds=wait_seconds,
+                               path=None if ledger is _UNSET else ledger)
+
+
+def await_cron_comment_receipt(wait_seconds: Optional[float] = None) -> None:
+    """Let the scheduler finish recording this script child before the comment is written.
+
+    The scheduler announces the attempt's token digest before ``Popen`` and records the child
+    right after it; a first comment can get here in between. This waits (bounded, outside any
+    board transaction) only while that announced attempt is running with no child recorded. It
+    grants nothing: :func:`cron_comment_receipt` still proves the writer inside the write
+    transaction. No cron env, nothing announced, or any error returns at once. Never raises.
+    """
+    try:
+        env = _cron_env_digest()
+        if env is None:
+            return
+        _find_receipt_row(env[1], wait_seconds=(
+            CRON_RECEIPT_WAIT_SECONDS if wait_seconds is None else wait_seconds))
+    except Exception:
+        _log.debug("kanban: cron comment receipt wait failed", exc_info=True)
+
+
+def _cron_comment_receipt() -> Optional[tuple[str, str]]:
+    env = _cron_env_digest()
+    if env is None:
+        return None
+    job, digest = env
+    row = _find_receipt_row(digest)
+    if row is None:
+        return None
+    exec_id, row_job, status = row["id"], row["job_id"], row["status"]
+    script_pid, started = row["script_pid"], row["script_started_at"]
+    if status != "running" or str(row_job) != job or not script_pid or started is None:
+        return None
+    try:
+        import psutil
+
+        me = psutil.Process()
+        path_pids = [me.pid] + [p.pid for p in me.parents()]
+    except Exception:
+        return None
+    script_pid = int(script_pid)
+    if script_pid not in path_pids:
+        return None
+    from gateway import status as _status
+
+    # Provenance, not liveness: the kernel start fingerprint must be EXACTLY the one the
+    # scheduler recorded. No drift tolerance (one tick is another process); unreadable or
+    # non-integer on either side fails closed.
+    current = _status.get_process_start_time(script_pid)
+    if (type(current) is not int or type(started) is not int
+            or current <= 0 or current != started):
+        return None
+    below = [pid for pid in path_pids[:path_pids.index(script_pid)] if pid > 1]
+    found, complete = _worker_rows(below)
+    if not complete:
+        return None
+    if found:
+        from hermes_cli.kanban_db_dispatch import (
+            UNVERIFIED_WORKER_FINGERPRINT,
+            _fingerprints_agree,
+            _process_fingerprint,
+        )
+
+        for pid, worker_rows in found.items():
+            for _profile, worker_started in worker_rows:
+                if worker_started == UNVERIFIED_WORKER_FINGERPRINT or (
+                    "|" in worker_started
+                    and _fingerprints_agree(worker_started, _process_fingerprint(pid))):
+                    return None
+    return str(row_job), str(exec_id)
+
+
 def safe_comment_provenance(
     task_id: str,
     *,

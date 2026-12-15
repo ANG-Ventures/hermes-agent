@@ -43,6 +43,11 @@ def _ledger_path() -> Path:
     return EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
 
 
+def ledger_path() -> Path:
+    """Absolute, resolved path of this process's executions ledger."""
+    return _ledger_path().resolve()
+
+
 def _connect(*, path: Optional[Path] = None, shared: bool = False) -> sqlite3.Connection:
     # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
     # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
@@ -150,6 +155,13 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
+    # Scheduler-owned script receipt (t_9a759526): the script child the scheduler spawned for this
+    # attempt, its start fingerprint, and sha256 of its run token (the raw token stays in the
+    # child's env only). Read by kanban_identity.cron_comment_receipt; NULL for every job that
+    # does not opt in with ``kanban_comment_receipt: true``.
+    add_column_if_missing(conn, "executions", "script_pid", "script_pid INTEGER")
+    add_column_if_missing(conn, "executions", "script_started_at", "script_started_at INTEGER")
+    add_column_if_missing(conn, "executions", "script_token_sha256", "script_token_sha256 TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
         "ON executions(job_id, scheduled_instant) WHERE status='completed'"
@@ -520,6 +532,107 @@ def mark_execution_running(execution_id: str) -> Optional[Dict[str, Any]]:
         record = _fetch(conn, execution_id)
     _emit_execution_state(record)
     return record
+
+
+def begin_script_receipt(execution_id: str, job_id: str, *, token_sha256: str) -> bool:
+    """Announce a script receipt BEFORE the child is spawned (Prism dc3374f870f1).
+
+    Stores only sha256(run token) on this job's ``running`` attempt, so a comment the child posts
+    before :func:`record_script_receipt` lands can find the attempt and wait for the pid
+    (:func:`find_script_receipt` ``wait_seconds``) instead of reading as unverified. A pending
+    row (pid NULL) proves nothing on its own. Written once; False when the row does not qualify.
+    """
+    if not token_sha256:
+        return False
+    with _transaction() as conn:
+        cur = conn.execute(
+            """UPDATE executions SET script_token_sha256=?
+               WHERE id=? AND job_id=? AND status='running'
+                 AND script_token_sha256 IS NULL AND script_pid IS NULL""",
+            (str(token_sha256), str(execution_id), str(job_id)),
+        )
+        return cur.rowcount == 1
+
+
+def record_script_receipt(
+    execution_id: str, job_id: str, *, pid: int, token_sha256: str,
+) -> bool:
+    """Bind the script child the scheduler just spawned to its running attempt, once.
+
+    Written only by the scheduler right after ``Popen`` (cron/scheduler_script.py), for a job
+    that opts in. The row must be this job's ``running`` attempt with no child recorded yet and no
+    other token announced (:func:`begin_script_receipt`), so a receipt is never rebound to another
+    child or written onto a finished attempt. Returns False (no receipt; the script still runs)
+    when the row does not qualify or the child's start time cannot be read; in the latter case
+    the pending row is closed with ``script_pid=0`` so a waiting comment stops at once.
+    """
+    if not token_sha256:
+        return False
+    started = _process_start_time(int(pid))
+    with _transaction() as conn:
+        if started is None:
+            conn.execute(
+                """UPDATE executions SET script_pid=0
+                   WHERE id=? AND job_id=? AND script_token_sha256=? AND script_pid IS NULL""",
+                (str(execution_id), str(job_id), str(token_sha256)),
+            )
+            return False
+        cur = conn.execute(
+            """UPDATE executions
+               SET script_pid=?, script_started_at=?, script_token_sha256=?
+               WHERE id=? AND job_id=? AND status='running' AND script_pid IS NULL
+                 AND (script_token_sha256 IS NULL OR script_token_sha256=?)""",
+            (int(pid), int(started), str(token_sha256), str(execution_id), str(job_id),
+             str(token_sha256)),
+        )
+        return cur.rowcount == 1
+
+
+SCRIPT_RECEIPT_POLL_S = 0.05
+
+
+def find_script_receipt(
+    token_sha256: str, *, wait_seconds: float = 0.0, path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Read-only: the one attempt whose recorded script token digest is ``token_sha256``.
+
+    Returns ``{id, job_id, status, script_pid, script_started_at}`` or None (no ledger, a ledger
+    without the receipt columns, no row, or more than one). Never creates or migrates the
+    ledger. With ``wait_seconds`` it keeps reading while the row is ``running`` with its child
+    not recorded yet (announced by :func:`begin_script_receipt`, Prism dc3374f870f1), up to that
+    bound, and returns the last row read. ``path`` reads that ledger instead of this process's
+    own (the scheduler's ledger pinned for an opted-in child). Proves nothing: the caller checks
+    the row.
+    """
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    path = path or _ledger_path()
+    if not token_sha256 or not path.is_file():
+        return None
+    resolved = path.resolve()
+    # Tracked: a raw close() in a process that also holds the ledger must not cancel its locks.
+    conn = connect_tracked(f"{resolved.as_uri()}?mode=ro", tracking_path=resolved,
+                           uri=True, timeout=2.0)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(executions)")}
+        if "script_token_sha256" not in cols:
+            return None
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        while True:
+            rows = conn.execute(
+                "SELECT id, job_id, status, script_pid, script_started_at FROM executions "
+                "WHERE script_token_sha256 = ?", (str(token_sha256),),
+            ).fetchall()
+            if len(rows) != 1:
+                return None
+            exec_id, job_id, status, pid, started = rows[0]
+            row = {"id": exec_id, "job_id": job_id, "status": status, "script_pid": pid,
+                   "script_started_at": started}
+            if pid is not None or status != "running" or time.monotonic() >= deadline:
+                return row
+            time.sleep(SCRIPT_RECEIPT_POLL_S)
+    finally:
+        conn.close()
 
 
 def finish_execution(

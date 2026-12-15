@@ -2702,17 +2702,69 @@ class Comment:
     #: makes two concurrent SAME-PROFILE sessions distinguishable. NULL when no
     #: session id was in context, and on every pre-migration row.
     session_ref: Optional[str] = None
+    #: Scheduler receipt (t_9a759526): the cron job and execution attempt that
+    #: provably wrote this comment. Set only when the stored receipt digest still
+    #: binds this board, card, comment id, author, body and time; None (unverified)
+    #: on every other row, legacy rows included.
+    cron_job: Optional[str] = None
+    cron_execution_id: Optional[str] = None
 
     @classmethod
-    def from_row(cls, r: sqlite3.Row) -> "Comment":
+    def from_row(cls, r: sqlite3.Row, *, board: Optional[str] = None) -> "Comment":
         # Tolerates a pre-migration row shape (``SELECT *`` on an older DB):
-        # legacy rows simply carry NULL provenance.
+        # legacy rows simply carry NULL provenance. ``board`` is the board whose
+        # database the row was read from (``comments_from_rows``); without it a
+        # receipt reads as unverified (Prism 3e84c585c827).
+        cron_job, cron_execution_id = verified_cron_receipt(r, board)
         return cls(
             id=r["id"], task_id=r["task_id"], author=_lossy_text(r["author"]),
             body=_lossy_text(r["body"]), created_at=r["created_at"],
             run_id=_opt_int(_row_get(r, "run_id")),
             session_ref=_row_get(r, "session_ref") or None,
+            cron_job=cron_job, cron_execution_id=cron_execution_id,
         )
+
+
+def cron_receipt_digest(
+    board: str, task_id: str, comment_id: int, author: str, body: str,
+    created_at: int, cron_job: str, cron_execution_id: str,
+) -> str:
+    """sha256 binding a scheduler receipt to one committed comment (t_9a759526)."""
+    material = json.dumps(
+        ["kanban-cron-comment-receipt/1", board, task_id, int(comment_id), author, body,
+         int(created_at), cron_job, cron_execution_id],
+        ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def verified_cron_receipt(
+    r: sqlite3.Row, board: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """``(cron_job, cron_execution_id)`` of a comment row whose receipt digest
+    still matches its board, card, id, author, body and time; else ``(None, None)``.
+
+    ``board`` is the board that owns the database the row was read from
+    (:func:`board_for_conn`), never the ambient board (Prism 3e84c585c827); None
+    reads as unverified. A body rewritten after the write, a row copied to another
+    card or board, or hand-set receipt columns without the digest all read as
+    unverified."""
+    try:
+        if not board:
+            return None, None
+        job = _row_get(r, "cron_job")
+        exec_id = _row_get(r, "cron_execution_id")
+        stored = _row_get(r, "cron_receipt_sha256")
+        if not (isinstance(job, str) and job and isinstance(exec_id, str) and exec_id
+                and isinstance(stored, str) and stored):
+            return None, None
+        want = cron_receipt_digest(
+            board, r["task_id"], r["id"], r["author"], r["body"],
+            r["created_at"], job, exec_id)
+        if not secrets.compare_digest(want, stored):
+            return None, None
+        return job, exec_id
+    except Exception:
+        return None, None
 
 
 @dataclass
@@ -2928,7 +2980,13 @@ CREATE TABLE IF NOT EXISTS task_comments (
     created_at  INTEGER NOT NULL,
     -- Scoped signing grant (kanban_sign_grants) the comment was written
     -- under; NULL for every ordinary comment.
-    grant_id    TEXT
+    grant_id    TEXT,
+    -- Scheduler receipt (t_9a759526): set only inside the insert's write
+    -- transaction after kanban_identity.cron_comment_receipt proved the writer
+    -- runs in that running cron attempt's script child. Never caller-supplied.
+    cron_job            TEXT,
+    cron_execution_id   TEXT,
+    cron_receipt_sha256 TEXT
 );
 
 -- Retained across config rollback so old volatile paths stay fenced.
@@ -9203,6 +9261,13 @@ def add_comment(
                 conn, task_id, author, body, run_id, session_ref, now,
                 claimed_author, if_latest_release,
             )
+    if os.environ.get("HERMES_CRON_JOB_ID"):
+        # A scheduled script's first comment can race the scheduler recording its child
+        # (Prism dc3374f870f1): wait for that, bounded, before taking the write lock. Grants
+        # nothing; the proof still runs inside the transaction.
+        from hermes_cli.kanban_identity import await_cron_comment_receipt
+
+        await_cron_comment_receipt()
     return _add_comment_txn(
         conn, task_id, author, body, run_id, session_ref, now, claimed_author,
         if_latest_release,
@@ -9323,6 +9388,10 @@ def _add_comment_txn(
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
+        receipt = None
+        if grant_id is None and not _is_delegated_child():
+            receipt = _persist_cron_receipt(
+                conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
         _append_event(
             conn,
             task_id,
@@ -9339,6 +9408,8 @@ def _add_comment_txn(
                 **({"session_ref": session_ref} if session_ref else {}),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
+                **({"cron_job": receipt[0], "cron_execution_id": receipt[1]}
+                   if receipt else {}),
             },
             run_id=run_id,
         )
@@ -9366,6 +9437,43 @@ def _add_comment_txn(
             run_id=run_id,
         )
         return int(cur.lastrowid or 0)
+
+
+def _persist_cron_receipt(
+    conn: sqlite3.Connection, task_id: str, comment_id: int, author: str, body: str,
+    created_at: int,
+) -> Optional[tuple[str, str]]:
+    """Stamp the just-inserted comment with a scheduler receipt, inside its write
+    transaction, when ``kanban_identity.cron_comment_receipt`` proves the writer
+    (t_9a759526). Nothing a caller passes reaches this: no argument, flag or tool
+    field selects it. No proof, or a board without the columns, leaves the row
+    unverified; it never fails the comment."""
+    if not comment_id:
+        return None
+    from hermes_cli.kanban_identity import CRON_JOB_ID_ENV, CRON_SCRIPT_RUN_TOKEN_ENV
+
+    if not (os.environ.get(CRON_JOB_ID_ENV) and os.environ.get(CRON_SCRIPT_RUN_TOKEN_ENV)):
+        return None  # cheap exit for every non-cron writer
+    if "cron_receipt_sha256" not in {
+            row[1] for row in conn.execute("PRAGMA table_info(task_comments)")}:
+        return None
+    from hermes_cli.kanban_identity import cron_comment_receipt
+
+    receipt = cron_comment_receipt()
+    if receipt is None:
+        return None
+    board = board_for_conn(conn)  # the board that owns this row's database (Prism 3e84c585c827)
+    if not board:
+        return None
+    job, exec_id = receipt
+    digest = cron_receipt_digest(board, task_id, comment_id, author, body,
+                                 created_at, job, exec_id)
+    conn.execute(
+        "UPDATE task_comments SET cron_job = ?, cron_execution_id = ?, "
+        "cron_receipt_sha256 = ? WHERE id = ?",
+        (job, exec_id, digest, comment_id),
+    )
+    return job, exec_id
 
 
 def _inline_comment_provenance(task_id: str) -> tuple[Optional[int], Optional[str]]:
@@ -9407,8 +9515,60 @@ def _comment_from_row(r: sqlite3.Row) -> Comment:
     )
 
 
+def drop_cron_receipts(conn: sqlite3.Connection) -> int:
+    """Clear every scheduler receipt on ``conn``'s comments; returns the rows cleared.
+
+    For a board copied out of the database a scheduler wrote it in (export, then import),
+    Prism 2692773617a8: the digest names the board SLUG, so a copy imported under the same slug
+    in another root would otherwise still read as verified there. The comments themselves are
+    kept, as unverified. A board without the receipt columns clears nothing. The caller owns
+    the transaction."""
+    cols = [c for c in ("cron_job", "cron_execution_id", "cron_receipt_sha256") if c in {
+        r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}]
+    if not cols:
+        return 0
+    cur = conn.execute(
+        "UPDATE task_comments SET " + ", ".join(f"{c} = NULL" for c in cols)
+        + " WHERE " + " OR ".join(f"{c} IS NOT NULL" for c in cols))
+    return int(cur.rowcount or 0)
+
+
+def scrub_archive_cron_receipts(db_path: Path) -> None:
+    """Clear the receipts in an imported archive's database BEFORE it is published as a board,
+    with the archive's own triggers off, and refuse the archive if any survive
+    (Prism 5287aa206aa9: a trigger in the archive could skip the clearing UPDATE). Run on the
+    private staged copy only. Raises ``ValueError`` when a receipt is still present."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with contextlib.closing(connect_tracked(db_path)) as conn:
+        if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER"):
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}
+        if not {"cron_job", "cron_execution_id", "cron_receipt_sha256"} & cols:
+            return
+        drop_cron_receipts(conn)
+        conn.commit()
+        held = " OR ".join(f"{c} IS NOT NULL" for c in
+                           ("cron_job", "cron_execution_id", "cron_receipt_sha256") if c in cols)
+        left = conn.execute(f"SELECT COUNT(*) FROM task_comments WHERE {held}").fetchone()[0]
+    if left:
+        raise ValueError(f"archive keeps {left} scheduler receipt(s) after the scrub; refusing "
+                         "to import it")
+
+
+def comments_from_rows(conn: sqlite3.Connection, rows: list) -> list[Comment]:
+    """``Comment`` objects for ``task_comments`` rows read from ``conn``. A scheduler
+    receipt is checked against the board that owns ``conn``'s database
+    (:func:`board_for_conn`, resolved only when a row carries a receipt), never the
+    ambient board (Prism 3e84c585c827)."""
+    board = None
+    if any(_row_get(r, "cron_receipt_sha256") for r in rows):
+        board = board_for_conn(conn)
+    return [Comment.from_row(r, board=board) for r in rows]
+
+
 def list_comments(conn: sqlite3.Connection, task_id: str) -> list[Comment]:
-    return [Comment.from_row(r) for r in _task_rows(conn, "task_comments", task_id, "created_at ASC")]
+    return comments_from_rows(conn, _task_rows(conn, "task_comments", task_id, "created_at ASC"))
 
 
 def list_comments_after(
@@ -9421,7 +9581,7 @@ def list_comments_after(
         "WHERE task_id = ? AND id > ? ORDER BY id ASC",
         (task_id, int(after_id)),
     ).fetchall()
-    return [Comment.from_row(r) for r in rows]
+    return comments_from_rows(conn, rows)
 
 
 # ---------------------------------------------------------------------------

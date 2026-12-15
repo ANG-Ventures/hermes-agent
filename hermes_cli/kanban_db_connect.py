@@ -1633,6 +1633,11 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             _add_column_if_missing(
                 conn, "task_comments", "grant_id", "grant_id TEXT"
             )
+        for col in ("cron_job", "cron_execution_id", "cron_receipt_sha256"):
+            if col not in cm_cols:
+                # Scheduler receipt columns (t_9a759526). Existing rows stay NULL:
+                # they are never reclassified as scheduler-written.
+                _add_column_if_missing(conn, "task_comments", col, f"{col} TEXT")
     if _table_exists(conn, "sign_grants") and "closed_at" not in _column_names(conn, "sign_grants"):
         # A background batch that ended normally closes its grant (t_4548202f).
         _add_column_if_missing(conn, "sign_grants", "closed_at", "closed_at INTEGER")
@@ -1888,7 +1893,8 @@ _REBUILD_SPECS = {
         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
         " task_id TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,"
         " run_id INTEGER, session_ref TEXT,"
-        " created_at INTEGER NOT NULL, grant_id TEXT)",
+        " created_at INTEGER NOT NULL, grant_id TEXT,"
+        " cron_job TEXT, cron_execution_id TEXT, cron_receipt_sha256 TEXT)",
         ("CREATE INDEX idx_comments_task ON task_comments(task_id, created_at)",),
     ),
     "task_runs": (

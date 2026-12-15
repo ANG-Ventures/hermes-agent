@@ -73,6 +73,8 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     gateway chat ids subscribed to task events). Caller owns the transaction.
     Run on export and again on import (an archive is untrusted input)."""
     conn.execute("DELETE FROM kanban_notify_subs")
+    # A receipt proves a write on the exporting board's database, not on a copy (Prism 2692773617a8).
+    kb.drop_cron_receipts(conn)
     conn.execute(
         """
         UPDATE tasks
@@ -372,6 +374,8 @@ def import_board(
         staged_db = extracted / "kanban.db"
         if not staged_db.is_file():
             raise ValueError("archive is missing kanban.db")
+        # Before the database is published under any slug (Prism 5287aa206aa9).
+        kb.scrub_archive_cron_receipts(staged_db)
 
         requested = kb._normalize_board_slug(slug or manifest.get("board") or archive_root)
         if not requested:
