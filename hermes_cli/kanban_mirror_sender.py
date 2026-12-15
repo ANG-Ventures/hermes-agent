@@ -6,11 +6,12 @@ bookkeeping could prove the destination current; the next pass that compares a r
 Issue fields are compared every pass. Comments and relations are compared for at most a budget's
 worth of cards per pass: the cards the capture table marks dirty since the watermark (a read-only
 hint, never acknowledged) first, then a sweep from a rotating cursor that keeps at least
-``sweep_share`` of that budget, so every card is reached within ceil(cards / slot) passes. The
-watermark moves only over cards compared: to the pass's revision when every dirty card fitted, or
-to the revision a lap of the cursor began at once that lap ran clean. The cursor passes a card
-whose child read was incomplete (the pass is unclean, the watermark holds): it waits one lap. A
-card whose issue a listing shows in another team is counted pending. The gate (kill switch,
+``sweep_share`` of that budget, so every card is reached within ceil(cards / slot) advancing
+passes (a pass that expires does not count). The watermark moves only over cards compared: to the
+pass's revision when every dirty card fitted, or to the revision a lap of the cursor began at once
+that lap ran clean. A card whose child read was incomplete is retried next pass while it is still
+dirty, otherwise at the next lap (the pass is unclean, the watermark holds). A card whose issue a
+listing shows in another team is counted pending. The gate (kill switch,
 enrollment fingerprint, pause) is checked before EVERY request.
 A write goes only to an issue this pass saw in the destination team whose id is the uuid5 of its
 card: from its own listing (a pass that created issues lists again before their children), or,
@@ -25,10 +26,12 @@ Named limits. (1) Linear has no team-scoped token or mutation: a record moved to
 after this pass saw it can receive every write the pass still owes it, until a reply shows it
 outside the team or the pass ends. No request is sent later than ``max_pass_s`` (default 300 s,
 monotonic) after the reply to the pass's first listing page: the pass ends there, unclean, and the
-next starts with a fresh listing. (2) Ids and the marker derive from the enrollment fingerprint
-and ``_ID_NS``; the fingerprint hashes the egress ``SCHEMA`` constant, the board slug, the backend
-value, the namespace and the destination. Changing any of them makes new ids and a new marker, i.e.
-a second mirror that cannot see the first; retire the old records by hand first. (3)
+next starts with a fresh listing. (2) The marker derives from the enrollment fingerprint; ids
+from the fingerprint, ``_ID_NS``, the record kind and its key. The fingerprint hashes the egress
+``SCHEMA`` constant, the board slug, the backend value, the namespace and the destination: changing
+any of them makes new ids and a new marker, a second mirror that cannot see the first. Changing
+``_ID_NS`` changes ids only: the old records stay listed and are rejected by id. Either way retire
+the old records by hand first. (3)
 ``status.json`` is an input (watermark, cursor, lap): after a kill before it is replaced, the next
 pass replays from the older entry (cards compared again, none skipped). (4) An issue whose marker
 was removed remotely is found only through a create; once its card is deleted or refused no create
@@ -43,6 +46,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -69,7 +73,7 @@ _ISSUE = "id title description archivedAt team { id } state { id }"
 _PAGEINFO = "pageInfo { hasNextPage endCursor }"
 _CHILD = {"comments": ("id body", 200), "relations": ("type relatedIssue { id }", 50)}
 _MORE = {"comments": "MoreComments", "relations": "MoreRelations"}
-_DEFINITE = {eg.FIELD_UNAPPROVED, eg.STATUS_UNAPPROVED, eg.GRAPH_LIMIT}  # a verdict on the card itself
+_DEFINITE = {eg.FIELD_UNAPPROVED, eg.STATUS_UNAPPROVED, eg.GRAPH_LIMIT}  # a verdict; a refused parent takes its child
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")  # the kanban board slug: no separator, no dot
 # mutation name -> (result field, argument declarations, arguments)
 _MUTATIONS = {
@@ -349,19 +353,24 @@ class Sender:
             enr, _ = eg.enrollment_gate(slug, designated_destination=self.team_id)
             if (self.only and slug not in self.only) or enr is None or not kb.kanban_db_path(slug).exists():
                 continue
-            conn, prev = kbc.connect(board=slug, readonly=True), summary.get(slug, {})
-            b = _Board(slug, conn, enr.namespace, enr.fingerprint, f"kanban-mirror:{enr.fingerprint[:32]}",
+            prev = summary.get(slug, {})
+            b = _Board(slug, None, enr.namespace, enr.fingerprint, f"kanban-mirror:{enr.fingerprint[:32]}",
                        cursor=prev.get("cursor"))
-            meta = cap.enrollment(conn)
             clean = finished = False
+            meta = None
             try:
+                b.conn = kbc.connect(board=slug, readonly=True)
+                meta = cap.enrollment(b.conn)
                 finished = self._board_pass(b, self._dirty(b, prev.get("revision", 0)) if meta else set())
                 clean = finished and b.stats["failed"] == b.stats["pending"] == 0
             except _Halt as h:
                 if h.args[0]:
                     self._raise(b, h.args[0])
+            except sqlite3.OperationalError:  # e.g. database is locked: this board's pass ends unclean
+                b.stats["failed"] += 1
             finally:
-                conn.close()
+                if b.conn is not None:
+                    b.conn.close()
                 if finished:  # a condition clears only on a pass that ran to its end without it
                     self.alarmed -= {(slug, c) for c in HALTS - b.raised}
                 summary[slug] = self._record(b, prev, meta.revision if meta else 0, clean)
@@ -393,7 +402,8 @@ class Sender:
 
     def _all(self, b: _Board, fetch: Callable[[str], Optional[dict]], conn: Any) -> Optional[list]:
         """Every page of a connection, or None (no conclusion, the pass unclean) when a page is
-        missing, errored or stops short: no nodes or page info, or a cursor that does not advance."""
+        missing, errored or stops short: no nodes or page info, no boolean ``hasNextPage``, or a
+        cursor that does not advance."""
         nodes, after = [], None
         while True:
             if not (isinstance(conn, dict) and isinstance(conn.get("nodes"), list)
@@ -401,7 +411,10 @@ class Sender:
                 b.stats["failed"] += 1
                 return None
             nodes += conn["nodes"]
-            if not conn["pageInfo"].get("hasNextPage"):
+            if not isinstance(conn["pageInfo"].get("hasNextPage"), bool):
+                b.stats["failed"] += 1
+                return None
+            if not conn["pageInfo"]["hasNextPage"]:
                 return nodes
             if conn["pageInfo"].get("endCursor") in (None, after):
                 b.stats["failed"] += 1
@@ -444,8 +457,10 @@ class Sender:
             nodes = self._all(b, partial(self._list, b), self._list(b, None))  # our marker, any team
             if nodes is None:
                 return False
+            for i in nodes:  # every node, before the dict keeps one per id: a denied id stays denied
+                self._in_team(b, i)
             remote = {i.get("id"): i for i in nodes}
-            b.owned = {r for r, i in remote.items() if self._in_team(b, i) and self._ours(b, i)}
+            b.owned = {r for r, i in remote.items() if r not in b.deny and self._ours(b, i)}
             created = []
             for cid in todo:
                 card, rid = desired[cid], self.rid(b, "card", cid)

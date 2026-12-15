@@ -10,7 +10,7 @@ destination equals the projection exactly, with no duplicate record and none out
 Each consequence of "remember nothing" has its own named case, written to fail when the code that
 gives it is removed: lost reply / timeout / 5xx (the unclean pass re-reads the dirty hint), 429
 (pacing continues the pass), late old write (issue fields compared every pass), stale read (a
-duplicate-id answer leaves the pass unclean; the next listing finds it), kill (deterministic ids),
+duplicate-id answer is resolved by a direct read of that id in the same pass), kill (deterministic ids),
 pause (the gate reads the flag). Relations and comments are never deleted: what the projection no
 longer has stays and is counted ``held`` / ``held_comments``. The round-4 cases (``test_1_`` ..
 ``test_8_``) each fail with their rule removed.
@@ -1149,3 +1149,97 @@ def test_the_team_pin_refuses_a_mutation_an_earlier_check_let_through(ctx, monke
     sent = b"".join(body for _, _, _, body in ctx.wire.log[start:])
     assert b"not-ours" not in sent and b"elsewhere" not in sent and OTHER_TEAM.encode() not in sent
     assert len(ctx.alarms) == 1 and ms.HALT_PIN in ctx.alarms[0], ctx.alarms
+
+
+# --- last push on this card: three malformed-reply holes from the fifth outside read -------------
+
+def test_a_foreign_node_then_an_in_team_copy_of_the_same_id_gets_no_mutation(ctx):
+    """The team check runs over every node of a listing before it is keyed by id: a foreign node
+    followed by an in-team copy of the same id leaves that id denied, and nothing is written to it."""
+    from hermes_cli import kanban_mirror_sender as ms
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, _ = _mirrored(ctx)
+    _, _, _, rid = ctx.expected()
+    target = rid("card", a)
+
+    def contradictory(*args):  # the actual foreign node first, then a stale in-team copy
+        from hermes_cli import linear_client as lc
+
+        status, headers, raw = lc.http_post(*args)
+        reply = json.loads(raw)
+        nodes = reply["data"]["issues"]["nodes"]
+        mine = [n for n in nodes if n["id"] == target]
+        foreign = copy.deepcopy(mine[0])
+        foreign["team"] = {"id": OTHER_TEAM}
+        reply["data"]["issues"]["nodes"] = [foreign] + nodes
+        return status, headers, json.dumps(reply).encode()
+    ctx.sql("UPDATE tasks SET title = ? WHERE id = ?", T(96, 3), a)
+    ctx.wire.fault("MirrorIssues", contradictory, when=lambda v: v.get("after") is None)
+    start = len(ctx.wire.log)
+    ctx.passes()
+    to_a = [op for _, op, v, _ in ctx.wire.log[start:] if op in ms._MUTATIONS
+            and target in (v.get("id"), (v.get("input") or {}).get("issueId"),
+                           (v.get("input") or {}).get("relatedIssueId"))]
+    assert to_a == [], to_a
+    assert any("foreign_record" in line for line in ctx.alarms), ctx.alarms
+    assert _status(ctx)["clean"] is False
+
+
+def test_a_page_without_a_boolean_has_next_page_is_incomplete(ctx):
+    """``pageInfo: {}`` on a child list concludes nothing: no child write, and the pass is unclean."""
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    a, _ = _mirrored(ctx)
+    ctx.converge()
+    ctx.kb.add_comment(ctx.conn, a, "fixture", T(97, 4))
+
+    def no_flag(*args):
+        from hermes_cli import linear_client as lc
+
+        status, headers, raw = lc.http_post(*args)
+        reply = json.loads(raw)
+        for node in reply["data"]["issues"]["nodes"]:
+            for kind in ("comments", "relations"):
+                node[kind]["pageInfo"] = {}
+        return status, headers, json.dumps(reply).encode()
+    ctx.wire.fault("MirrorDetail", no_flag)
+    before = len(ctx.wire.log)
+    ctx.passes()
+    assert not {"CommentCreate", "CommentUpdate", "RelationCreate"} & set(ctx.wire.ops(before))
+    assert _status(ctx)["clean"] is False
+    ctx.passes()
+    assert not ctx.diffs()
+
+
+def test_a_locked_database_ends_that_boards_pass_unclean_and_the_loop_goes_on(ctx, monkeypatch):
+    """A sqlite OperationalError (database is locked) during a pass ends that board's pass unclean,
+    the status is still written, and ``run()`` keeps looping."""
+    import sqlite3
+
+    from hermes_cli import kanban_mirror_sender as ms
+
+    ctx.card(1)
+    real, calls = ms.Sender._dirty, []
+
+    def locked_once(self, b, since):
+        calls.append(since)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, b, since)
+    monkeypatch.setattr(ms.Sender, "_dirty", locked_once)
+    ctx.passes()
+    assert _status(ctx)["clean"] is False and _status(ctx)["failed"] >= 1
+    passes = []
+    real_pass = ms.Sender.run_pass
+
+    def counted(self):
+        passes.append(1)
+        if len(passes) > 2:
+            raise Killed()
+        return real_pass(self)
+    monkeypatch.setattr(ms.Sender, "run_pass", counted)
+    calls.clear()
+    with pytest.raises(Killed):
+        ctx.sender.run()
+    assert len(passes) == 3 and not ctx.diffs()
