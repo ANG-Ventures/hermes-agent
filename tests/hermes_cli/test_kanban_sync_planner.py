@@ -126,7 +126,7 @@ def test_planner_module_is_pure():
             imported |= {a.name for a in node.names}
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module)
-    assert imported == {"__future__", "dataclasses", "typing", "hermes_cli.kanban_db_capture"}
+    assert imported == {"__future__", "dataclasses", "itertools", "typing", "hermes_cli.kanban_db_capture"}
     names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     assert not names & {"open", "ack", "read_batch", "set_paused", "enroll"}
 
@@ -378,6 +378,61 @@ def test_rejects_input_that_is_not_one_bounded_batch():
         plan_batch(5, [one], enrollment=enr, limit=0)
     with pytest.raises(PlanError):
         plan_batch(5, [cap.Item("event", "1", 2, None)], enrollment=enr, limit=10)
+
+
+def test_oversized_input_is_read_at_most_limit_plus_one():
+    """An Iterable input is consumed only up to limit + 1, then rejected."""
+    enr = cap.Enrollment(NS, "e" * 32, 5, False)
+    limit = 3
+    pulled = []
+
+    def endless():
+        n = 0
+        while True:
+            n += 1
+            if n > limit + 1:
+                raise AssertionError(f"planner read item {n}, past limit + 1")
+            pulled.append(n)
+            yield cap.Item("card", f"t_{n}", 2, {"id": f"t_{n}"})
+
+    with pytest.raises(PlanError):
+        plan_batch(5, endless(), enrollment=enr, limit=limit)
+    assert pulled == [1, 2, 3, 4]
+    # an exact-limit generator still plans
+    plan = plan_batch(5, (cap.Item("card", f"t_{n}", 2, {"id": f"t_{n}"}) for n in range(limit)),
+                      enrollment=enr, limit=limit)
+    assert plan.batch_size == limit and len(plan.groups) == limit
+
+
+@pytest.mark.parametrize("key", [
+    "\u00b9",                 # superscript one: isdigit() true, int() raises
+    "1\u00b2",                # trailing superscript
+    "\u0661",                 # Arabic-Indic one: int() would alias comment 1
+    "\uff11",                 # fullwidth one
+    "",
+    "0", "01", "007",         # not canonical str(rowid)
+    "-1", "+1", " 1", "1 ", "1_0", "1.0", "0x1",
+    str(2**63),               # past the SQLite rowid range
+    "9" * 20,
+    "1" * 400,                # oversized
+])
+def test_malformed_comment_key_stays_unresolved_with_source(key):
+    enr = cap.Enrollment(NS, "e" * 32, 5, False)
+    real = cap.Item("comment", "1", 2, {"task_id": "t_1", "retained": False})
+    bad = cap.Item("comment", key, 3, {"task_id": "t_1", "retained": False})
+    plan = plan_batch(5, [real, bad], enrollment=enr, limit=10)
+    (group,) = plan.groups
+    assert [c.comment_id for c in group.comments] == [1]  # the real id, not aliased
+    assert [(u.source, u.reason) for u in plan.unresolved] == [
+        (planner.SourceKey("comment", key, 3), "comment key is not a comment id")]
+    assert ("comment", key, 3) not in plan.ackable()
+
+
+@pytest.mark.parametrize("key,value", [("1", 1), ("42", 42), (str(2**63 - 1), 2**63 - 1)])
+def test_canonical_comment_key_resolves(key, value):
+    enr = cap.Enrollment(NS, "e" * 32, 5, False)
+    plan = plan_batch(5, [cap.Item("comment", key, 2, {"task_id": "t_1"})], enrollment=enr, limit=10)
+    assert plan.groups[0].comments[0].comment_id == value and plan.unresolved == ()
 
 
 # ── scale ────────────────────────────────────────────────────────────────────

@@ -28,11 +28,13 @@ unchanged board yields an empty batch and an empty plan.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import islice
 from typing import Iterable, Optional
 
 from hermes_cli.kanban_db_capture import KINDS, Enrollment, Item
 
 LINK_SEP = ">"
+SQLITE_ROWID_MAX = 2**63 - 1
 
 
 class PlanError(ValueError):
@@ -140,6 +142,16 @@ def _link_endpoints(key: str) -> Optional[tuple[str, str]]:
     return parent_id, child_id
 
 
+def _comment_id(key: str) -> Optional[int]:
+    # A comment key is the SQLite rowid as canonical ASCII decimal (``str(int)``). ``str.isdigit``
+    # also accepts non-ASCII digits (superscripts raise in ``int``; other scripts' decimals convert
+    # and could alias a real id), so require exactly ASCII 0-9, no sign, no leading zero, in range.
+    if not key or len(key) > 19 or not (key.isascii() and key.isdecimal()) or key[0] == "0":
+        return None
+    value = int(key)
+    return value if value <= SQLITE_ROWID_MAX else None
+
+
 def plan_batch(
     revision: int,
     items: Iterable[Item],
@@ -150,9 +162,11 @@ def plan_batch(
     """Plan targeted reads for one ``read_batch(..., limit=limit)`` result. Pure."""
     if not isinstance(limit, int) or limit < 1:
         raise PlanError(f"limit must be a positive int: {limit!r}")
-    batch = list(items)
+    # Read at most limit + 1 items: one past the bound is enough to reject an oversized input
+    # without consuming the rest of it.
+    batch = list(islice(items, limit + 1))
     if len(batch) > limit:
-        raise PlanError(f"batch of {len(batch)} items exceeds limit {limit}")
+        raise PlanError(f"batch exceeds limit {limit}")
     if revision < 1:
         raise PlanError(f"revision must be >= 1: {revision!r}")
 
@@ -183,7 +197,8 @@ def plan_batch(
             continue
 
         if item.kind == "comment":
-            if not item.key.isdigit():
+            comment_id = _comment_id(item.key)
+            if comment_id is None:
                 unresolved.append(Unresolved(src, "comment key is not a comment id"))
                 continue
             if state is None:
@@ -195,7 +210,7 @@ def plan_batch(
                 unresolved.append(Unresolved(src, "comment state has no owning card"))
                 continue
             comments.setdefault(owner, []).append(
-                CommentChange(src, int(item.key), bool(state.get("retained"))))
+                CommentChange(src, comment_id, bool(state.get("retained"))))
             continue
 
         ends = _link_endpoints(item.key)
