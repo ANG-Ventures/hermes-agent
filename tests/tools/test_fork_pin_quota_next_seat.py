@@ -53,10 +53,10 @@ def test_a_retry_that_fails_too_refuses_the_fork_and_never_reaches_another_model
         parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [_quota()] * 20)
     assert results[0]["error"].startswith("fork refused:"), results[0]
     assert requests[0][PIN] == parent.last_served_by
-    assert all(PIN not in h and h[SESSION] == parent.session_id for h in requests[1:]) and len(requests) > 1
+    assert len(requests) == 2 and PIN not in requests[1] and requests[1][SESSION] == parent.session_id
     assert caplog.text.count("boomerang.fork_pin_retry") == 1   # once, never a second time
     assert child.provider == "claude-alr" and child.model == parent.model   # t_855481e7: no other model
-    assert len(fallbacks) == 1   # the one fallback step is the refusal (raise_if_fork_unserved)
+    assert fallbacks == []   # refused before any fallback step
     assert "boomerang.fork_ineligible reason=pin_refused:" in caplog.text
 
 
@@ -130,3 +130,14 @@ def test_gateway_notice_skips_an_event_handed_to_the_parent(handed, expected):
     with patch("gateway.warning_notifications.render_notification", lambda *a, **k: calls.append(a)):
         tr._progress_subagent_notice("fork refused: the relay refused the parent's seat for the fork", kw)
     assert len(calls) == expected
+
+
+@pytest.mark.parametrize("chain", [True, False])
+@pytest.mark.parametrize("second", ["503", "quota"])
+def test_a_failed_retry_refuses_at_once_and_never_sends_a_third_time(monkeypatch, second, chain):
+    """Prism 48b078753d83: a retryable 503 on the unpinned retry used to fall into ordinary backoff and send the
+    inherited prefix a third time, so the child could run; with no fallback chain a second quota refusal did too."""
+    err = _status_error(503) if second == "503" else _quota()
+    parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [_quota(), err, "served"], chain=chain)
+    assert results[0]["error"].startswith("fork refused:"), results[0]
+    assert len(requests) == 2 and fallbacks == []

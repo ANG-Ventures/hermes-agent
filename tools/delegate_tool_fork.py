@@ -145,7 +145,7 @@ def retry_fork_on_next_seat(agent: Any, cause: Any) -> bool:
             or str(getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS
             or not isinstance(parent_sid, str) or not parent_sid):
         return False
-    agent._fork_pin_retried = True
+    agent._fork_pin_retried = cause   # truthy: the one retry is spent; its failure refuses with this cause
     seat = (getattr(agent, "_first_request_extra_headers", None) or {}).get("x-hermes-pin-sub")
     agent._first_request_extra_headers = {"x-hermes-session": parent_sid}   # no pin: the pool picks the seat
     logger.info("%s cause=%s refused_seat=%s parent_session=%s child_session=%s lane=%s", FORK_PIN_RETRY_TOKEN,
@@ -161,6 +161,11 @@ def raise_if_fork_pin_refused(agent: Any, error: Any) -> bool:
     seat (:func:`retry_fork_on_next_seat`): the caller re-sends the call at once."""
     if isinstance(error, ForkPinRefused):
         raise error  # a refusal raised inside the call path (an invalid 200's fallback step) is not retried
+    retried = getattr(agent, "_fork_pin_retried", False)
+    if (retried and getattr(agent, "_inherit_mode", None) == "fork" and getattr(agent, "_fork_pin_armed", False)
+            and not getattr(agent, "_fork_first_served", False)):
+        # The one next-seat retry failed (any error): refuse now, before generic backoff or fallback re-sends the prefix.
+        raise ForkPinRefused(retried if isinstance(retried, str) else "pinned", lane=agent)
     if (getattr(agent, "_inherit_mode", None) != "fork" or not getattr(agent, "_fork_pin_armed", False)
             or not getattr(agent, "_fork_pin_sent", False)):   # sent = this attempt carried the first-call pin
         return False
