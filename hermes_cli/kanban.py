@@ -1638,7 +1638,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
             "child_links": [{"id": cid, "kind": kind} for cid, kind in child_links],
             "comments": [
                 {
-                    **_obj_dict(c, ("author", "body", "created_at", "run_id", "session_ref")),
+                    **_obj_dict(c, ("author", "body", "created_at", "run_id", "session_ref",
+                                    # Scheduler receipt (t_9a759526); null = unverified.
+                                    "cron_job", "cron_execution_id")),
                     "author_display": kb.format_comment_author(
                         c.author, run_id=c.run_id, session_ref=c.session_ref
                     ),

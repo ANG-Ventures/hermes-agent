@@ -150,6 +150,13 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
+    # Scheduler-owned script receipt (t_9a759526): the script child the scheduler spawned for this
+    # attempt, its start fingerprint, and sha256 of its run token (the raw token stays in the
+    # child's env only). Read by kanban_identity.cron_comment_receipt; NULL for every job that
+    # does not opt in with ``kanban_comment_receipt: true``.
+    add_column_if_missing(conn, "executions", "script_pid", "script_pid INTEGER")
+    add_column_if_missing(conn, "executions", "script_started_at", "script_started_at INTEGER")
+    add_column_if_missing(conn, "executions", "script_token_sha256", "script_token_sha256 TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
         "ON executions(job_id, scheduled_instant) WHERE status='completed'"
@@ -520,6 +527,31 @@ def mark_execution_running(execution_id: str) -> Optional[Dict[str, Any]]:
         record = _fetch(conn, execution_id)
     _emit_execution_state(record)
     return record
+
+
+def record_script_receipt(
+    execution_id: str, job_id: str, *, pid: int, token_sha256: str,
+) -> bool:
+    """Bind the script child the scheduler just spawned to its running attempt, once.
+
+    Written only by the scheduler right after ``Popen`` (cron/scheduler_script.py), for a job
+    that opts in. The row must be this job's ``running`` attempt with no receipt yet, so a
+    receipt is never rebound to another child or written onto a finished attempt. Returns False
+    (no receipt; the script still runs) when the row does not qualify or the child's start time
+    cannot be read.
+    """
+    started = _process_start_time(int(pid))
+    if started is None or not token_sha256:
+        return False
+    with _transaction() as conn:
+        cur = conn.execute(
+            """UPDATE executions
+               SET script_pid=?, script_started_at=?, script_token_sha256=?
+               WHERE id=? AND job_id=? AND status='running'
+                 AND script_token_sha256 IS NULL""",
+            (int(pid), int(started), str(token_sha256), str(execution_id), str(job_id)),
+        )
+        return cur.rowcount == 1
 
 
 def finish_execution(

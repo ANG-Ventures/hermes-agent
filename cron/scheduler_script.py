@@ -698,12 +698,39 @@ def _apply_cron_default_gh_lane(env: dict, script: Path) -> None:
     return _sched._apply_cron_default_gh_lane(env, script)
 
 
+def _record_kanban_comment_receipt(
+    job_id: str, execution_id: str, pid: int, run_token: str,
+) -> bool:
+    """Record the scheduler-owned receipt for a script child (t_9a759526).
+
+    Stores the child pid, its start fingerprint and sha256(run token) on the running attempt.
+    ``hermes_cli.kanban_identity.cron_comment_receipt`` later proves a comment writer descends
+    from exactly this child of this attempt. Best effort: a failure leaves the attempt without a
+    receipt (its comments read as unverified) and never fails the run.
+    """
+    import hashlib
+
+    try:
+        from cron.executions import record_script_receipt
+
+        ok = record_script_receipt(
+            execution_id, job_id, pid=pid,
+            token_sha256=hashlib.sha256(run_token.encode("utf-8")).hexdigest())
+    except Exception:
+        logger.warning("Job '%s': kanban comment receipt not recorded", job_id, exc_info=True)
+        return False
+    if not ok:
+        logger.warning("Job '%s': kanban comment receipt not recorded (attempt %s not running)",
+                       job_id, execution_id)
+    return ok
+
+
 def _run_job_script(
     script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, interpreter: Optional[str] = None,
     *, timeout_seconds: Optional[int] = None, job_name: Optional[str] = None,
     job_id: Optional[str] = None, execution_id: Optional[str] = None,
-    job_env: Optional[dict] = None,
+    job_env: Optional[dict] = None, kanban_comment_receipt: bool = False,
 ) -> tuple[bool, str]:
     """Execute a cron job's script and return ``(success, output)``; on failure *output* is the
     error message for the LLM to report. Env goes through ``build_subprocess_env`` (SECURITY.md
@@ -721,6 +748,9 @@ def _run_job_script(
     process is graded by its real outcome after restart (cron/script_outcome_records.py).
     job_env: the job's ``env`` field, overlaid on the child env after the sanitizer
     (cron/job_env.py); an invalid one fails the run instead of being dropped.
+    kanban_comment_receipt: the job's ``kanban_comment_receipt: true`` opt-in; with an
+    execution_id, the spawned child is recorded on the attempt so its Kanban comments carry a
+    scheduler receipt (``_record_kanban_comment_receipt``).
     """
     path, err = _resolve_script_path(script_path)
     if path is None:
@@ -822,6 +852,8 @@ def _run_job_script(
             cwd=workdir or str(path.parent), env=env, **popen_kwargs)
         setattr(proc, _SCRIPT_RUN_TOKEN_ATTR, run_token)
         setattr(proc, _SCRIPT_RUN_STARTED_ATTR, run_started)
+        if kanban_comment_receipt and execution_id and job_id:
+            _record_kanban_comment_receipt(str(job_id), str(execution_id), proc.pid, run_token)
         if outcome_record is not None:
             _outcome_records.note_pid(outcome_record, proc.pid)
         # Registered so the shutdown drain can TERMINATE this script (see

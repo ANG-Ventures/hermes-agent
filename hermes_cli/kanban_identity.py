@@ -443,6 +443,107 @@ def verified_profile_author(name: str) -> str:
     return f"{UNVERIFIED_AUTHOR_PREFIX}{name.strip()}"
 
 
+# Env names the scheduler sets on a cron script child (cron/scheduler_script.py
+# ``SCRIPT_RUN_TOKEN_ENV`` and ``HERMES_CRON_JOB_ID``). Literals here so the
+# comment path never imports the scheduler; a test pins them equal.
+CRON_SCRIPT_RUN_TOKEN_ENV = "_HERMES_CRON_SCRIPT_RUN"
+CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
+
+
+def cron_comment_receipt() -> Optional[tuple[str, str]]:
+    """``(cron_job, cron_execution_id)`` when this process is proven to run inside
+    the scheduler-spawned script child of a RUNNING, opted-in cron attempt, else None.
+
+    The env only says which row to look at; it proves nothing on its own. A row
+    counts only when ALL hold (t_9a759526):
+
+    * the executions ledger row whose ``script_token_sha256`` equals
+      sha256(env run token) is ``running`` and belongs to the env job id; the
+      scheduler writes that digest only for a job with
+      ``kanban_comment_receipt: true`` (``record_script_receipt``);
+    * the row's ``script_pid`` is in this process's PARENT chain (not merely its
+      session: a reparented setsid escapee is out) and its start fingerprint
+      still matches the row (a recycled pid is out);
+    * no dispatched worker sits between this process and that child, and every
+      board was readable (an unread board is never "no worker").
+
+    Anything unreadable fails closed to None. Never raises.
+    """
+    try:
+        return _cron_comment_receipt()
+    except Exception:
+        _log.debug("kanban: cron comment receipt resolution failed", exc_info=True)
+        return None
+
+
+def _cron_comment_receipt() -> Optional[tuple[str, str]]:
+    import hashlib
+
+    job = (os.environ.get(CRON_JOB_ID_ENV) or "").strip()
+    token = os.environ.get(CRON_SCRIPT_RUN_TOKEN_ENV) or ""
+    if not job or not token:
+        return None
+    from cron.executions import _ledger_path
+
+    path = _ledger_path()
+    if not path.is_file():
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    # Tracked like a board fd: a raw close() must not cancel the scheduler's POSIX locks.
+    conn = connect_tracked(f"{path.resolve().as_uri()}?mode=ro", tracking_path=path.resolve(),
+                           uri=True, timeout=2.0)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(executions)")}
+        if "script_token_sha256" not in cols:
+            return None
+        rows = conn.execute(
+            "SELECT id, job_id, status, script_pid, script_started_at FROM executions "
+            "WHERE script_token_sha256 = ?", (digest,),
+        ).fetchall()
+    finally:
+        conn.close()
+    if len(rows) != 1:
+        return None
+    exec_id, row_job, status, script_pid, started = rows[0]
+    if status != "running" or str(row_job) != job or not script_pid or started is None:
+        return None
+    try:
+        import psutil
+
+        me = psutil.Process()
+        path_pids = [me.pid] + [p.pid for p in me.parents()]
+    except Exception:
+        return None
+    script_pid = int(script_pid)
+    if script_pid not in path_pids:
+        return None
+    from gateway.status import get_process_start_time, start_time_fingerprints_match
+
+    current = get_process_start_time(script_pid)
+    if current is None or not start_time_fingerprints_match(started, current):
+        return None
+    below = [pid for pid in path_pids[:path_pids.index(script_pid)] if pid > 1]
+    found, complete = _worker_rows(below)
+    if not complete:
+        return None
+    if found:
+        from hermes_cli.kanban_db_dispatch import (
+            UNVERIFIED_WORKER_FINGERPRINT,
+            _fingerprints_agree,
+            _process_fingerprint,
+        )
+
+        for pid, worker_rows in found.items():
+            for _profile, worker_started in worker_rows:
+                if worker_started == UNVERIFIED_WORKER_FINGERPRINT or (
+                    "|" in worker_started
+                    and _fingerprints_agree(worker_started, _process_fingerprint(pid))):
+                    return None
+    return str(row_job), str(exec_id)
+
+
 def safe_comment_provenance(
     task_id: str,
     *,

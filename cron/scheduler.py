@@ -2347,6 +2347,10 @@ def _job_script_kwargs(job: dict) -> dict[str, Any]:
     }
     if isinstance(job, dict) and job.get("env") is not None:
         kwargs["job_env"] = job["env"]  # the job's `env` field reaches its script (t_dbfaea4d)
+    if isinstance(job, dict) and job.get("kanban_comment_receipt") is True:
+        # Opt-in scheduler receipt on the script's Kanban comments (t_9a759526). Literal True
+        # only: a truthy string in a hand-edited row does not opt a job in.
+        kwargs["kanban_comment_receipt"] = True
     return kwargs
 
 

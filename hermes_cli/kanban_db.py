@@ -2702,17 +2702,60 @@ class Comment:
     #: makes two concurrent SAME-PROFILE sessions distinguishable. NULL when no
     #: session id was in context, and on every pre-migration row.
     session_ref: Optional[str] = None
+    #: Scheduler receipt (t_9a759526): the cron job and execution attempt that
+    #: provably wrote this comment. Set only when the stored receipt digest still
+    #: binds this board, card, comment id, author, body and time; None (unverified)
+    #: on every other row, legacy rows included.
+    cron_job: Optional[str] = None
+    cron_execution_id: Optional[str] = None
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> "Comment":
         # Tolerates a pre-migration row shape (``SELECT *`` on an older DB):
         # legacy rows simply carry NULL provenance.
+        cron_job, cron_execution_id = verified_cron_receipt(r)
         return cls(
             id=r["id"], task_id=r["task_id"], author=_lossy_text(r["author"]),
             body=_lossy_text(r["body"]), created_at=r["created_at"],
             run_id=_opt_int(_row_get(r, "run_id")),
             session_ref=_row_get(r, "session_ref") or None,
+            cron_job=cron_job, cron_execution_id=cron_execution_id,
         )
+
+
+def cron_receipt_digest(
+    board: str, task_id: str, comment_id: int, author: str, body: str,
+    created_at: int, cron_job: str, cron_execution_id: str,
+) -> str:
+    """sha256 binding a scheduler receipt to one committed comment (t_9a759526)."""
+    material = json.dumps(
+        ["kanban-cron-comment-receipt/1", board, task_id, int(comment_id), author, body,
+         int(created_at), cron_job, cron_execution_id],
+        ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def verified_cron_receipt(r: sqlite3.Row) -> tuple[Optional[str], Optional[str]]:
+    """``(cron_job, cron_execution_id)`` of a comment row whose receipt digest
+    still matches its board, card, id, author, body and time; else ``(None, None)``.
+
+    A body rewritten after the write, a row copied to another card or board, or
+    hand-set receipt columns without the digest all read as unverified."""
+    try:
+        job = _row_get(r, "cron_job")
+        exec_id = _row_get(r, "cron_execution_id")
+        stored = _row_get(r, "cron_receipt_sha256")
+        if not (isinstance(job, str) and job and isinstance(exec_id, str) and exec_id
+                and isinstance(stored, str) and stored):
+            return None, None
+        want = cron_receipt_digest(
+            get_current_board(), r["task_id"], r["id"], r["author"], r["body"],
+            r["created_at"], job, exec_id)
+        if not secrets.compare_digest(want, stored):
+            return None, None
+        return job, exec_id
+    except Exception:
+        return None, None
 
 
 @dataclass
@@ -2928,7 +2971,13 @@ CREATE TABLE IF NOT EXISTS task_comments (
     created_at  INTEGER NOT NULL,
     -- Scoped signing grant (kanban_sign_grants) the comment was written
     -- under; NULL for every ordinary comment.
-    grant_id    TEXT
+    grant_id    TEXT,
+    -- Scheduler receipt (t_9a759526): set only inside the insert's write
+    -- transaction after kanban_identity.cron_comment_receipt proved the writer
+    -- runs in that running cron attempt's script child. Never caller-supplied.
+    cron_job            TEXT,
+    cron_execution_id   TEXT,
+    cron_receipt_sha256 TEXT
 );
 
 -- Retained across config rollback so old volatile paths stay fenced.
@@ -9323,6 +9372,10 @@ def _add_comment_txn(
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
+        receipt = None
+        if grant_id is None and not _is_delegated_child():
+            receipt = _persist_cron_receipt(
+                conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
         _append_event(
             conn,
             task_id,
@@ -9339,6 +9392,8 @@ def _add_comment_txn(
                 **({"session_ref": session_ref} if session_ref else {}),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
+                **({"cron_job": receipt[0], "cron_execution_id": receipt[1]}
+                   if receipt else {}),
             },
             run_id=run_id,
         )
@@ -9366,6 +9421,40 @@ def _add_comment_txn(
             run_id=run_id,
         )
         return int(cur.lastrowid or 0)
+
+
+def _persist_cron_receipt(
+    conn: sqlite3.Connection, task_id: str, comment_id: int, author: str, body: str,
+    created_at: int,
+) -> Optional[tuple[str, str]]:
+    """Stamp the just-inserted comment with a scheduler receipt, inside its write
+    transaction, when ``kanban_identity.cron_comment_receipt`` proves the writer
+    (t_9a759526). Nothing a caller passes reaches this: no argument, flag or tool
+    field selects it. No proof, or a board without the columns, leaves the row
+    unverified; it never fails the comment."""
+    if not comment_id:
+        return None
+    from hermes_cli.kanban_identity import CRON_JOB_ID_ENV, CRON_SCRIPT_RUN_TOKEN_ENV
+
+    if not (os.environ.get(CRON_JOB_ID_ENV) and os.environ.get(CRON_SCRIPT_RUN_TOKEN_ENV)):
+        return None  # cheap exit for every non-cron writer
+    if "cron_receipt_sha256" not in {
+            row[1] for row in conn.execute("PRAGMA table_info(task_comments)")}:
+        return None
+    from hermes_cli.kanban_identity import cron_comment_receipt
+
+    receipt = cron_comment_receipt()
+    if receipt is None:
+        return None
+    job, exec_id = receipt
+    digest = cron_receipt_digest(get_current_board(), task_id, comment_id, author, body,
+                                 created_at, job, exec_id)
+    conn.execute(
+        "UPDATE task_comments SET cron_job = ?, cron_execution_id = ?, "
+        "cron_receipt_sha256 = ? WHERE id = ?",
+        (job, exec_id, digest, comment_id),
+    )
+    return job, exec_id
 
 
 def _inline_comment_provenance(task_id: str) -> tuple[Optional[int], Optional[str]]:
