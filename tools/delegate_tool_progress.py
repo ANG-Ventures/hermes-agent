@@ -16,6 +16,13 @@ logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the 
 # the gateway failure notice, and the parent-facing failure summary so every surface agrees.
 SUBAGENT_FAILURE_STATUSES = frozenset({"failed", "error", "timeout"})
 
+
+def renders_failure_notice(kwargs: Dict[str, Any]) -> bool:
+    """A ``subagent.complete`` that shows the "Subagent failed" notice: a failure status, unless the event
+    was handed to the parent itself (``handed_to_parent``: a live wake parent's refused fork, t_26b73d1e).
+    The log line and the fork_ineligible counter are unchanged; only the chat/CLI notice is skipped."""
+    return kwargs.get("status") in SUBAGENT_FAILURE_STATUSES and not kwargs.get("handed_to_parent")
+
 @contextmanager
 def _quiet(log_message: Optional[str], *log_args: Any, exc_info: bool = False):
     """Best-effort block: any Exception is swallowed (never reaches the run) and, when ``log_message`` is given,
@@ -377,7 +384,7 @@ class _ChildProgressRelay:
         # The echo is an automatic diagnostic presentation: it goes through the warning
         # boundary under the parent's turn snapshot. The relayed event (the gateway's
         # producer, which classifies it) and the child result are never gated here.
-        if kwargs.get("status") in SUBAGENT_FAILURE_STATUSES:
+        if renders_failure_notice(kwargs):
             from gateway.warning_notifications import render_notification
             parent = self.parent_scope
             render_notification(

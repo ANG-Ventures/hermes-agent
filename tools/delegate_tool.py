@@ -2845,6 +2845,7 @@ def _run_single_child(
             )
         except Exception as _timeout_exc:
             from tools.delegate_tool_fork import ForkPinRefused, log_ineligible
+            _handed_to_parent = False   # t_26b73d1e: the wake goes to the live parent, so no chat failure notice
             if isinstance(_timeout_exc, ForkPinRefused):
                 log_ineligible(_timeout_exc.reason, parent_agent, task_index=task_index,
                                delegation_id=getattr(child, "_delegation_id", None))
@@ -2852,6 +2853,7 @@ def _run_single_child(
                 from tools.delegate_tool_fork import (LiveParentForkRefused, is_live_wake_parent,
                                                       refuse_live_parent_fork)
                 if is_live_wake_parent(parent_agent):
+                    _handed_to_parent = True
                     try:
                         refuse_live_parent_fork(parent_agent, _timeout_exc.reason, task_index=task_index,
                                                 delegation_id=getattr(child, "_delegation_id", None))
@@ -2969,6 +2971,7 @@ def _run_single_child(
                         status="timeout" if is_timeout else "error",
                         duration_seconds=duration,
                         summary="",
+                        **({"handed_to_parent": True} if _handed_to_parent else {}),
                     )
                 except Exception:
                     pass
