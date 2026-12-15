@@ -77,6 +77,25 @@ def test_ended_home_keeps_a_line_for_another_chat(env, clock, monkeypatch):  # n
     assert out["pages"] == [] and env["adapter"].handled == []
 
 
+def test_a_dead_lettered_line_keeps_the_full_ended_home_turn(env, clock, monkeypatch):  # noqa: F811
+    """Prism 3cd1d23c439f: the line's later dead-letter (500-char turn) must not overwrite the full turn the
+    ended-home path archived under the same delegation id."""
+    tid = _card(env)
+    out = _wire(env, monkeypatch)
+    Sends(env["adapter"], lambda n: SendResult(success=False, error="gone", error_kind="not_found"))
+    state = ah.BoomerangWakeState()
+    row = _incident_row(tid, chat=CHAT)
+    row["action"], row["kind"] = "superseded_read", "superseded_read"
+    row["turn"] = "child read: " + "x" * 2000
+    state.put_handback("del-tail", row)
+    _ticks(env, clock, 30)
+    dead = state.dead_letters()
+    assert state.handbacks() == {} and dead["del-tail"]["parts"] == ["line", "turn"], dead
+    assert dead["del-tail"]["turn"] == row["turn"], len(dead["del-tail"]["turn"] or "")
+    assert set(dead["del-tail"]["reasons"]) == {"line", "turn"}
+    assert out["pages"] == []
+
+
 def test_chat_id_equal_to_the_session_id_on_another_platform_still_sends(env, clock, monkeypatch):  # noqa: F811
     """Prism 25ab7d7ce69b: a chat id is its own platform's namespace; only api_server is session-addressed."""
     tid = _card(env)

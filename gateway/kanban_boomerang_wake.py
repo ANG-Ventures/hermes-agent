@@ -592,8 +592,12 @@ class BoomerangWakeState:
             prev = dead.get(delegation_id) if isinstance(dead.get(delegation_id), dict) else {}
             reasons = {**(prev.get("reasons") if isinstance(prev.get("reasons"), dict) else {}),
                        **(record.get("reasons") if isinstance(record.get("reasons"), dict) else {})}
-            dead[delegation_id] = {**prev, **record, "reasons": reasons,
-                                   "parts": sorted(set(prev.get("parts") or []) | set(record.get("parts") or []))}
+            merged = {**prev, **record, "reasons": reasons,
+                      "parts": sorted(set(prev.get("parts") or []) | set(record.get("parts") or []))}
+            # Prism 3cd1d23c439f: a later record (a line's 500-char turn) never shortens an archived turn.
+            if len(str(prev.get("turn") or "")) > len(str(merged.get("turn") or "")):
+                merged["turn"] = prev["turn"]
+            dead[delegation_id] = merged
             if len(dead) > DEAD_LETTER_KEEP:
                 order = sorted(dead, key=lambda k: float((dead[k] or {}).get("dead_at") or 0) if isinstance(dead[k], dict) else 0)
                 for k in order[:len(dead) - DEAD_LETTER_KEEP]:
