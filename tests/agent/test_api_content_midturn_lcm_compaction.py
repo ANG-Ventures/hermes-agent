@@ -60,11 +60,13 @@ def _sent_copy(req):
 import pytest
 
 
-@pytest.mark.parametrize(("engine", "trigger"), [
-    ("lcm", "threshold"), ("lcm", "pre_api_pressure"), ("lcm-no-turn-start-ingest", "threshold"),
-    ("builtin", "threshold"),
-], ids=["live-shape", "live-shape-pre-api-pressure", "control-no-turn-start-ingest", "builtin-compressor"])
-def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_path, monkeypatch, engine, trigger):
+@pytest.mark.parametrize(("engine", "trigger", "times"), [
+    ("lcm", "threshold", 1), ("lcm", "pre_api_pressure", 1), ("lcm", "threshold", 2),
+    ("lcm-no-turn-start-ingest", "threshold", 1), ("builtin", "threshold", 1),
+], ids=["live-shape", "live-shape-pre-api-pressure", "two-midturn-compactions", "control-no-turn-start-ingest",
+        "builtin-compressor"])
+def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(
+        wire_env, tmp_path, monkeypatch, caplog, engine, trigger, times):
     make_agent, handler, db, sid = wire_env
     db.create_session(sid, source="discord")
     history = _history()
@@ -83,8 +85,8 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_p
     fired = {"n": 0}
 
     def _should_compress(_tokens=None):
-        # Never at turn start (the preflight still runs and ingests); once after the first call.
-        if fired["n"] == 0 and _chat_requests(handler):
+        # Never at turn start (the preflight still runs and ingests); once after each of the first *times* calls.
+        if fired["n"] < len(_chat_requests(handler)) <= times:
             fired["n"] += 1
             return True
         return False
@@ -106,16 +108,29 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_p
         return _orig_compress(*a, **k)
 
     agent._compress_context = _recording_compress
-    handler.response_queue += [_tc_resp("read_file", '{"file_path": "/nonexistent"}'), _text_resp("done")]
+    import agent.turn_context as tc
+    carried, _orig_carry = [], getattr(tc, "carry_turn_sidecar_into_compacted", None)  # absent at base
+
+    def _recording_carry(ag, compressed):
+        # Non-staged (gateway) input: the engine's pre-stamp copy must carry the anchor's uid, minted at creation.
+        anchor = ag._turn_user_row
+        carried.append([m.get("message_uid") == anchor["message_uid"] for m in compressed
+                        if m is not anchor and m.get("role") == "user" and m.get("content") == SENT])
+        return _orig_carry(ag, compressed)
+
+    monkeypatch.setattr(tc, "carry_turn_sidecar_into_compacted", _recording_carry, raising=False)
+    handler.response_queue += [_tc_resp("read_file", '{"file_path": "/nonexistent"}')] * times + [_text_resp("done")]
     summary = MagicMock()
     summary.choices = [MagicMock()]
     summary.choices[0].message.content = "compacted summary"
     summary.usage = None
-    with patch("agent.auxiliary_client.call_llm", return_value=summary):
+    with patch("agent.auxiliary_client.call_llm", return_value=summary), \
+            caplog.at_level("WARNING", logger="agent.turn_context"):
         agent.run_conversation(SENT, conversation_history=history, task_id="n",
                                persist_user_message=CLEAN, persist_user_display_kind="internal_notification")
-    assert fired["n"] == 1 and cc.compression_count > 0, "mid-turn compaction did not run"
-    assert reasons == [trigger], reasons
+    assert fired["n"] == times and cc.compression_count > 0, "mid-turn compaction did not run"
+    assert len(reasons) == times and reasons[0] == trigger, reasons  # a 2nd may come via the pre-API gate
+    assert "api_content not carried" not in caplog.text
     assert agent._last_compaction_in_place is True
     sent_n = _sent_copy(_chat_requests(handler)[-1])
     assert sent_n == SENT + "\n\nPLUGIN-CTX"  # the turn sent the injected context after the compaction
@@ -129,6 +144,8 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(wire_env, tmp_p
                             task_id="n1")
     replayed = _sent_copy(_chat_requests(handler)[0])
     assert replayed == sent_n, f"next turn resent {len(replayed)} B, the turn sent {len(sent_n)} B"
+    if engine == "lcm":
+        assert carried and carried[0] == [True], carried  # the turn-start copy carries this turn's uid
 
 
 # ── carry_turn_sidecar_into_compacted, unit arms ──
@@ -144,89 +161,94 @@ def _anchor(**extra):
     return {"role": "user", "content": SENT, "api_content": SENT + "\n\nCTX", "message_uid": "uid-anchor", **extra}
 
 
-def test_carry_copies_sidecar_and_uid_onto_the_one_matching_copy():
+def _warned(caplog):
+    return "api_content not carried into the compacted copy of the current turn" in caplog.text
+
+
+def _carry(anchor, compressed, caplog):
     from agent.turn_context import carry_turn_sidecar_into_compacted
 
-    copy = {"role": "user", "content": SENT}
-    compressed = [{"role": "user", "content": "summary"}, copy, {"role": "assistant", "content": "ok"}]
-    carry_turn_sidecar_into_compacted(_Agent(_anchor()), compressed)
+    with caplog.at_level("WARNING", logger="agent.turn_context"):
+        carry_turn_sidecar_into_compacted(_Agent(anchor), compressed)
+
+
+def test_carry_stamps_the_one_row_carrying_the_anchor_uid(caplog):
+    """Non-staged and staged input alike: the copy carries the anchor's uid (minted at creation)."""
+    copy = {"role": "user", "content": SENT, "message_uid": "uid-anchor"}
+    earlier = {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
+    _carry(_anchor(), [earlier, {"role": "assistant", "content": "ok"}, copy], caplog)
     assert copy == {"role": "user", "content": SENT, "api_content": SENT + "\n\nCTX", "message_uid": "uid-anchor"}
+    assert earlier == {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
+    assert not _warned(caplog)
 
 
-def test_carry_two_matching_copies_untouched_and_warns(caplog):
-    from agent.turn_context import carry_turn_sidecar_into_compacted
-
-    a, b = {"role": "user", "content": SENT}, {"role": "user", "content": SENT}
-    with caplog.at_level("WARNING", logger="agent.turn_context"):
-        carry_turn_sidecar_into_compacted(_Agent(_anchor()), [a, b])
-    assert a == b == {"role": "user", "content": SENT}
-    assert "api_content not carried into the compacted copy of the current turn" in caplog.text
-    assert "(2 matching rows)" in caplog.text
-
-
-def test_carry_no_matching_copy_warns(caplog):
-    from agent.turn_context import carry_turn_sidecar_into_compacted
-
-    other = {"role": "user", "content": "something else"}
-    with caplog.at_level("WARNING", logger="agent.turn_context"):
-        carry_turn_sidecar_into_compacted(_Agent(_anchor()), [other])
-    assert other == {"role": "user", "content": "something else"}
-    assert "(0 matching rows)" in caplog.text
+def test_carry_prism_repro_uidless_older_row_beside_a_stamped_copy_is_untouched(caplog):
+    """Prism 693a5b3f3aa4 at eee19b1a16fd: an older identical row with NO uid, and this turn's copy already
+    stamped. Nothing is written and nothing is logged."""
+    older = {"role": "user", "content": SENT}
+    copy = dict(_anchor())
+    _carry(_anchor(), [older, {"role": "assistant", "content": "ok"}, copy], caplog)
+    assert older == {"role": "user", "content": SENT}
+    assert copy == _anchor()
+    assert not _warned(caplog)
 
 
-def test_carry_anchor_without_sidecar_changes_nothing(caplog):
-    from agent.turn_context import carry_turn_sidecar_into_compacted
+def test_carry_earlier_identical_history_row_with_its_own_uid_is_untouched(caplog):
+    """F201 C1: this turn's copy is absent; an earlier turn's row with the same content carries its own uid."""
+    earlier = {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
+    _carry(_anchor(), [earlier, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "summary"}], caplog)
+    assert earlier == {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
+    assert not _warned(caplog)
 
-    anchor = {"role": "user", "content": SENT, "message_uid": "uid-anchor"}
+
+def test_carry_unidentifiable_stale_copy_is_logged_not_written(caplog):
+    """No row carries the anchor's uid, and a uid-less sidecar-less row equals the anchor: a copy the uid
+    never reached. Logged, never written."""
+    stale = {"role": "user", "content": SENT}
+    _carry(_anchor(), [stale], caplog)
+    assert stale == {"role": "user", "content": SENT}
+    assert _warned(caplog) and "(0 rows carry its uid)" in caplog.text
+
+
+def test_carry_two_rows_with_the_anchor_uid_untouched_and_warns(caplog):
+    a = {"role": "user", "content": SENT, "message_uid": "uid-anchor"}
+    b = dict(a)
+    _carry(_anchor(), [a, b], caplog)
+    assert a == b == {"role": "user", "content": SENT, "message_uid": "uid-anchor"}
+    assert "(2 rows carry its uid)" in caplog.text
+
+
+def test_carry_row_with_the_anchor_uid_but_other_content_is_not_written(caplog):
+    """A merge survivor can take the anchor's uid (record_absorbed_message, dropped_leads) with merged text:
+    the anchor's sidecar does not describe that row."""
+    merged = {"role": "user", "content": SENT + "\n\nother", "message_uid": "uid-anchor"}
+    _carry(_anchor(), [merged], caplog)
+    assert merged == {"role": "user", "content": SENT + "\n\nother", "message_uid": "uid-anchor"}
+    assert "(1 rows carry its uid)" in caplog.text
+
+
+def test_carry_copy_already_with_a_sidecar_is_not_overwritten(caplog):
+    row = {"role": "user", "content": SENT, "api_content": "older bytes", "message_uid": "uid-anchor"}
+    _carry(_anchor(), [row], caplog)
+    assert row == {"role": "user", "content": SENT, "api_content": "older bytes", "message_uid": "uid-anchor"}
+    assert not _warned(caplog)
+
+
+def test_carry_no_uid_or_no_sidecar_on_the_anchor_or_anchor_in_set_changes_nothing(caplog):
     copy = {"role": "user", "content": SENT}
-    with caplog.at_level("WARNING", logger="agent.turn_context"):
-        carry_turn_sidecar_into_compacted(_Agent(anchor), [copy])
-        carry_turn_sidecar_into_compacted(_Agent(None), [copy])
+    anchor = _anchor()
+    for a, compressed in ((_anchor(message_uid=None), [copy]), ({"role": "user", "content": SENT,
+                          "message_uid": "uid-anchor"}, [copy]), (None, [copy]), (anchor, [copy, anchor])):
+        _carry(a, compressed, caplog)
     assert copy == {"role": "user", "content": SENT}
     assert caplog.text == ""
 
 
-def test_carry_anchor_itself_in_compacted_set_is_left_alone(caplog):
-    from agent.turn_context import carry_turn_sidecar_into_compacted
+def test_stage_turn_user_message_mints_the_uid_on_a_fresh_row():
+    from agent.turn_context import _stage_turn_user_message
 
-    anchor = _anchor()
-    twin = {"role": "user", "content": SENT}
-    with caplog.at_level("WARNING", logger="agent.turn_context"):
-        carry_turn_sidecar_into_compacted(_Agent(anchor), [twin, anchor])
-    assert twin == {"role": "user", "content": SENT}
-    assert caplog.text == ""
+    class _A:
+        _pending_cli_user_message = None
 
-
-def test_carry_earlier_identical_history_row_with_its_own_uid_is_untouched(caplog):
-    """F201 C1 / Prism 693a5b3f3aa4: this turn's copy is absent; an earlier turn's row with the same
-    content (carrying its own uid) must not get this turn's sidecar or uid."""
-    from agent.turn_context import carry_turn_sidecar_into_compacted
-
-    earlier = {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
-    compressed = [earlier, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "summary"}]
-    with caplog.at_level("WARNING", logger="agent.turn_context"):
-        carry_turn_sidecar_into_compacted(_Agent(_anchor()), compressed)
-    assert earlier == {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
-    assert "(0 matching rows)" in caplog.text
-
-
-def test_carry_staged_path_copy_carrying_the_anchor_uid_is_stamped():
-    """Staged input (session_workdir.py stamps the uid at submit): the turn-start copy already carries
-    the anchor's own uid; it is this turn's copy and gets the sidecar."""
-    from agent.turn_context import carry_turn_sidecar_into_compacted
-
-    copy = {"role": "user", "content": SENT, "message_uid": "uid-anchor"}
-    earlier = {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
-    carry_turn_sidecar_into_compacted(_Agent(_anchor()), [earlier, copy])
-    assert copy == {"role": "user", "content": SENT, "api_content": SENT + "\n\nCTX", "message_uid": "uid-anchor"}
-    assert earlier == {"role": "user", "content": SENT, "message_uid": "uid-earlier"}
-
-
-def test_carry_copy_already_with_a_sidecar_is_not_overwritten(caplog):
-    from agent.turn_context import carry_turn_sidecar_into_compacted
-
-    row = {"role": "user", "content": SENT, "api_content": "older bytes"}
-    with caplog.at_level("WARNING", logger="agent.turn_context"):
-        carry_turn_sidecar_into_compacted(_Agent(_anchor()), [row])
-    assert row == {"role": "user", "content": SENT, "api_content": "older bytes"}
-    assert "(0 matching rows)" in caplog.text
+    user_msg, _ = _stage_turn_user_message(_A(), SENT, CLEAN, None, None, None, None)
+    assert isinstance(user_msg.get("message_uid"), str) and user_msg["message_uid"]

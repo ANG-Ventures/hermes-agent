@@ -24,8 +24,8 @@ from agent.memory_manager import build_memory_context_block
 from agent.memory_provider import is_trivial_prompt
 from agent.message_content import flatten_message_text
 from agent.message_metadata import (
-    MESSAGE_UID, PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, recorded_route_note_prefix,
-    stamp_message_timestamp,
+    PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, message_uid_or_none, recorded_route_note_prefix,
+    stamp_message_timestamp, stamp_message_uid,
 )
 from agent.message_sanitization import is_interrupt_close_row, provider_owns_transcript
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
@@ -865,6 +865,7 @@ def _stage_turn_user_message(
         user_msg["content"] = user_message
     else:
         user_msg = {"role": "user", "content": user_message}
+        stamp_message_uid(user_msg)  # before the turn-start preflight, as staged input: an engine's copy keeps it
         if isinstance(pending_cli_message, dict):
             agent._pending_cli_user_message = None
     # CLI input is stamped when staged; gateway input may carry the platform event
@@ -1277,21 +1278,22 @@ def _stamp_api_content_sidecar(
 
 def carry_turn_sidecar_into_compacted(agent: Any, compressed: List[Any]) -> None:
     """A context engine may hand back a copy of this turn's user row taken before the sidecar was
-    stamped (LCM's turn-start ingest, t_1bd794a7); give that copy the anchor's api_content and uid so
-    the compaction stores what was sent. Exactly one content match, or nothing is touched."""
+    stamped (LCM's turn-start ingest, t_1bd794a7); give that copy the anchor's api_content so the
+    compaction stores what was sent. Identity only: the one row carrying the anchor's uid, never a
+    content match; a uid-less row equal to the anchor (a copy the uid never reached) is only logged."""
     anchor = getattr(agent, "_turn_user_row", None)
-    if not isinstance(anchor, dict) or not anchor.get("api_content") or any(m is anchor for m in compressed):
+    uid = message_uid_or_none(anchor) if isinstance(anchor, dict) else None
+    if not uid or not anchor.get("api_content") or any(m is anchor for m in compressed):
         return
-    copies = [m for m in compressed if isinstance(m, dict) and m.get("role") == "user"
-              and m.get("content") == anchor.get("content") and not m.get("api_content")
-              and m.get(MESSAGE_UID) in (None, "", anchor.get(MESSAGE_UID))]  # a history row has its own uid
-    if len(copies) != 1:
+    rows = [m for m in compressed if isinstance(m, dict) and m.get("role") == "user" and message_uid_or_none(m) == uid]
+    stale = not rows and any(isinstance(m, dict) and m.get("role") == "user" and not message_uid_or_none(m)
+                             and not m.get("api_content") and m.get("content") == anchor.get("content")
+                             for m in compressed)
+    if len(rows) > 1 or stale or (rows and rows[0].get("content") != anchor.get("content")):
         logger.warning("api_content not carried into the compacted copy of the current turn for session=%s "
-                       "(%d matching rows)", agent.session_id or "none", len(copies))
-        return
-    copies[0]["api_content"] = anchor["api_content"]
-    if anchor.get(MESSAGE_UID):
-        copies[0][MESSAGE_UID] = anchor[MESSAGE_UID]
+                       "(%d rows carry its uid)", agent.session_id or "none", len(rows))
+    elif rows and not rows[0].get("api_content"):
+        rows[0]["api_content"] = anchor["api_content"]
 
 
 def quarantine_oversized_user_prompt(
