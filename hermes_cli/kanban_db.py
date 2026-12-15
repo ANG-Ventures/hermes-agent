@@ -9515,6 +9515,24 @@ def _comment_from_row(r: sqlite3.Row) -> Comment:
     )
 
 
+def drop_cron_receipts(conn: sqlite3.Connection) -> int:
+    """Clear every scheduler receipt on ``conn``'s comments; returns the rows cleared.
+
+    For a board copied out of the database a scheduler wrote it in (export, then import),
+    Prism 2692773617a8: the digest names the board SLUG, so a copy imported under the same slug
+    in another root would otherwise still read as verified there. The comments themselves are
+    kept, as unverified. A board without the receipt columns clears nothing. The caller owns
+    the transaction."""
+    if "cron_receipt_sha256" not in {
+            r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}:
+        return 0
+    cur = conn.execute(
+        "UPDATE task_comments SET cron_job = NULL, cron_execution_id = NULL, "
+        "cron_receipt_sha256 = NULL WHERE cron_job IS NOT NULL OR cron_execution_id IS NOT NULL "
+        "OR cron_receipt_sha256 IS NOT NULL")
+    return int(cur.rowcount or 0)
+
+
 def comments_from_rows(conn: sqlite3.Connection, rows: list) -> list[Comment]:
     """``Comment`` objects for ``task_comments`` rows read from ``conn``. A scheduler
     receipt is checked against the board that owns ``conn``'s database

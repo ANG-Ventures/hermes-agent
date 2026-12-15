@@ -386,6 +386,36 @@ def test_legacy_rows_and_pre_migration_boards_read_unverified(env, tmp_path):
     assert c["cron_job"] is None and c["cron_execution_id"] is None
 
 
+def test_imported_board_under_the_same_slug_carries_no_receipt(env, monkeypatch, tmp_path):
+    """Prism 2692773617a8: export ``ops`` with a verified receipt, free the slug, import the
+    archive back as ``ops``. No scheduler wrote on the imported board: the comment survives,
+    unverified. The archive itself carries no receipt either."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_transfer as kt
+
+    kb.create_board("ops", name="Ops")
+    tid = _card("on-ops", board="ops")
+    _running_row(env, "job-i", script_pid=os.getpid(), token="tok-i")
+    c = _comment_in_process(monkeypatch, tid, "exported", job="job-i", token="tok-i",
+                            board="ops")
+    assert c["cron_job"] == "job-i"
+    monkeypatch.delenv("HERMES_CRON_JOB_ID")
+    monkeypatch.delenv("_HERMES_CRON_SCRIPT_RUN")
+    out = kt.export_board("ops", str(tmp_path / "ops-archive"))
+    archive = out["archive"]
+    kb.remove_board("ops", archive=False)
+    assert not kb.board_exists("ops")
+    imported = kt.import_board(archive)
+    assert imported["board"] == "ops" and not imported["renamed"]
+    [comment] = _show_comments(tid, "ops")
+    assert comment["body"] == "exported"
+    assert comment["cron_job"] is None and comment["cron_execution_id"] is None
+    with kb.connect(board="ops") as conn:
+        row = conn.execute("SELECT * FROM task_comments WHERE body='exported'").fetchone()
+    assert (row["cron_job"], row["cron_execution_id"], row["cron_receipt_sha256"]) == (
+        None, None, None)
+
+
 def test_first_comment_waits_for_a_delayed_receipt(env, monkeypatch):
     """Prism dc3374f870f1: the script's FIRST comment is posted before the scheduler has
     recorded its child. The recorder here is held until the real comment process is

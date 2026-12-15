@@ -73,6 +73,8 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     gateway chat ids subscribed to task events). Caller owns the transaction.
     Run on export and again on import (an archive is untrusted input)."""
     conn.execute("DELETE FROM kanban_notify_subs")
+    # A receipt proves a write on the exporting board's database, not on a copy (Prism 2692773617a8).
+    kb.drop_cron_receipts(conn)
     conn.execute(
         """
         UPDATE tasks
