@@ -347,6 +347,27 @@ jobs:
         run: |
           if [ -f test_durations.json ]; then cp test_durations.json test_durations.base.json; fi
 
+      - name: Fetch kanban slice-1 history (frozen differential)
+        # The checkout is depth 1, so test_frozen_pre_slice_runtime_differential skipped on every
+        # slice (main 7c9e86caee, run 49600773714). Only the slice that runs that file fetches the
+        # five slice commits and their parents: trees only, blobs on demand (~1 MB, ~1 s; a full
+        # --depth=2 fetch re-sends ~94 MB). Then the test must run: a missing commit fails it.
+        if: contains(matrix.slice.files, 'tests/hermes_cli/test_kanban_integrated_unset_backend_gate.py')
+        run: |
+          echo "KANBAN_FROZEN_DIFFERENTIAL_REQUIRED=1" >> "$GITHUB_ENV"
+          # The test file's SLICE_COMMITS (it is the one list), read without importing it.
+          shas=$(python3 -c 'import ast, sys; t = ast.parse(open(sys.argv[1]).read()); print(*sorted({c.value for n in t.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("SLICE_COMMITS", "SLICE_RUNTIME_COMMITS") for c in ast.walk(n.value) if isinstance(c, ast.Constant)}))' tests/hermes_cli/test_kanban_integrated_unset_backend_gate.py)
+          # A failure here does not stop the slice: the test then fails and says why.
+          if [ "$(wc -w <<<"$shas")" != 5 ]; then
+            echo "::error::expected 5 slice-1 commits in the test file, read: '$shas'"
+          else
+            git config remote.origin.promisor true
+            git fetch --no-tags --filter=blob:none --depth=2 origin $shas \
+              || echo "::error::fetch of kanban slice-1 commits failed; the frozen differential will fail"
+            # Leave later fetches (the slice verdict's base fetch) unfiltered.
+            git config --unset remote.origin.partialclonefilter || true
+          fi
+
       - name: Run tests (${{ matrix.slice.name }})
         id: tests
         # The slice verdict below decides pass/fail (spec I4): a failure made

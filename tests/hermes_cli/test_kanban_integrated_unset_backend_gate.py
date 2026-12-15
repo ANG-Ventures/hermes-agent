@@ -28,7 +28,8 @@ two worker env bridges), with the backend setting unset:
               (``git apply -R``), i.e. the pre-slice runtime plus every unrelated later edit;
   POST arm    the checkout. Same comparison as above. Also: the slice commits changed no
               pre-existing test file (the compatibility suites ran untouched). A shallow
-              checkout without those commits skips it, saying so.
+              checkout without those commits skips it, saying so; the CI slice that runs
+              this file fetches them and sets ``REQUIRE_FROZEN_ENV``, so there it fails.
 
 Approved local exceptions, pinned here (``PINNED_EXCEPTIONS``): none between PRE/FROZEN and
 POST at the public surface. The board's init receipt (``kanban_initialization.signature``)
@@ -73,6 +74,9 @@ SLICE_RUNTIME_COMMITS = (
 )
 SLICE_COMMITS = ("7d76e3354bd66a5bf3824066c27433f1d7592221", "305dbc32bb61bbc24b8d266e0129d4d200c895e5",
                  *SLICE_RUNTIME_COMMITS)
+# Set by the CI slice that runs this file, after it fetches SLICE_COMMITS and their parents: there the
+# frozen differential must run, and missing history fails it instead of skipping it.
+REQUIRE_FROZEN_ENV = "KANBAN_FROZEN_DIFFERENTIAL_REQUIRED"
 SLICE_OWNED_TESTS = frozenset({
     "tests/hermes_cli/fixtures/kanban_callsite_map.json",
     "tests/hermes_cli/fixtures/kanban_public_oracle_scenario.json",
@@ -372,8 +376,10 @@ def _frozen_overrides(root: Path) -> dict:
 @pytest.mark.slow_test(240, reason="parallel arm subprocesses, up to ~10 s CPU each; the gate took ~20 s on an idle pool host and 58.8 s on a loaded ci-box, main 48aa5ea4 ran past the 60 s default (run 49306016462); 4x the loaded run (t_202f193d)")
 def test_frozen_pre_slice_runtime_differential(tmp_path):
     if not _have_commits():
-        pytest.skip("slice-1 commits are not in this checkout's history (shallow clone); "
-                    "the hermetic gate above still runs")
+        why = "slice-1 commits are not in this checkout's history (shallow clone, or no git)"
+        if os.environ.get(REQUIRE_FROZEN_ENV) == "1":  # CI fetched them (tests.yml); a skip there is a hole
+            pytest.fail(f"{why}, but {REQUIRE_FROZEN_ENV}=1 requires this differential to run")
+        pytest.skip(f"{why}; the hermetic gate above still runs")
     for c in SLICE_COMMITS:
         touched = {p for p in _git("diff-tree", "--no-commit-id", "--name-only", "-r", c).stdout.split()
                    if p.startswith("tests/")}
