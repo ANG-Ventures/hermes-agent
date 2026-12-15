@@ -36,7 +36,7 @@ def first_call_fault(read: int, prompt: int) -> Optional[str]:
 
 
 def cold_cause(parent: dict, ts: float, seat: Any, model: Any) -> str:
-    if parent.get("ts") is not None and ts - parent["ts"] > fork_warm_bound_for(parent.get("provider")):
+    if parent.get("ts") is not None and ts - parent["ts"] > fork_warm_bound_for(parent.get("provider"), model=parent.get("model")):
         return "cold_parent_expected"
     if parent.get("seat") and seat and parent["seat"] != seat:
         return "seat_differs"
@@ -57,7 +57,7 @@ def parent_facts(parent: Any, *, cut: bool, now: float) -> dict:
     src = getattr(parent, "_blackbox_last_finished_call" if cut and in_turn else "_blackbox_last_call", None) or {}
     gap = round(now - src["ts"]) if src.get("ts") is not None else None
     provider = src.get("provider") or getattr(parent, "provider", None)
-    bound = fork_warm_bound_for(provider)
+    bound = fork_warm_bound_for(provider, model=src.get("model") or getattr(parent, "model", None))
     return {"call": ("last_finished_turn" if cut else "latest") if src else "none",
             "provider": provider, "seat": src.get("seat"),
             "model": src.get("model"), "ts": src.get("ts"), "cached": src.get("cached"), "warm_gap_s": gap,

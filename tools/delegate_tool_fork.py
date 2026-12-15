@@ -47,11 +47,17 @@ def fork_warm_bound_s(ttl_s: int = _TTL_SECONDS["1h"]) -> int:
 # t_5dc686ba probe: openai-elr children read the parent's cache at 2/5/10/20 min idle (99%) and 0/14% at 40 min
 # (the parent too): the org's prompt cache, not the relay's 1 h binding, is the limit. Past it: refused warm.
 OPENAI_ELR_WARM_BOUND_S = 20 * 60
+# t_48e7c7e7: kimi on cpa reads 66-100% of the prior prompt at 20.6-30.0 min idle, 0-17% at 30.2-63.1 min; the
+# largest warm kimi fork was 29.3 min, one at 45 min read 0. gpt on cpa has no cliff and keeps 55 min.
+CPA_KIMI_WARM_BOUND_S = 29 * 60
 
 
-def fork_warm_bound_for(provider, ttl_s: int = _TTL_SECONDS["1h"]) -> int:
+def fork_warm_bound_for(provider, ttl_s: int = _TTL_SECONDS["1h"], model=None) -> int:
     """The ONE warm bound per provider: fork_eligible enforces it, blackbox fork_floor records it."""
-    return OPENAI_ELR_WARM_BOUND_S if str(provider or "").strip().lower() == "openai-elr" else fork_warm_bound_s(ttl_s)
+    p = str(provider or "").strip().lower()
+    if p == "cpa" and str(model or "").strip().lower().startswith("kimi"):
+        return CPA_KIMI_WARM_BOUND_S
+    return OPENAI_ELR_WARM_BOUND_S if p == "openai-elr" else fork_warm_bound_s(ttl_s)
 
 # Above any live registry generation, so a compaction-boundary tool refresh cannot
 # rebuild the fork's tools[] and break the prefix (same rule as the review fork).
@@ -288,7 +294,7 @@ def fork_eligible(
     # a machine-paced 5m source's fork is refused. Do not "fix" the margin.
     ttl_s = OPENAI_SEAT_AFFINITY_TTL_S if openai_seat else parent_cache_ttl_seconds(parent)
     now = time.time() if now is None else now
-    if not isinstance(served_at, (int, float)) or now - served_at >= fork_warm_bound_for(provider, ttl_s):
+    if not isinstance(served_at, (int, float)) or now - served_at >= fork_warm_bound_for(provider, ttl_s, getattr(parent, "model", None)):
         return False, "warm"
     prefix = fork_prefix_messages(_parent_history(parent))
     if not prefix or _has_orphan_tool_calls(prefix):
