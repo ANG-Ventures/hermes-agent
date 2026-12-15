@@ -280,6 +280,24 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
                 logger.debug("Failed to read skill file %s: %s", skill_md, e)
             except Exception as e:
                 logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
+    # skill_view also counts a legacy flat <name>.md (same predicate as the loader). Only redirect
+    # targets need the check, so the extra walk runs only when the catalog declares redirects.
+    targets = {e["_redirect_to"] for e in skills if isinstance(e.get("_redirect_to"), str)}
+    for scan_dir in dirs_to_scan if targets else ():
+        walked: set = set()  # symlinked dirs are followed (a superset of the loader); no cycles
+        for dirpath, dirnames, filenames in os.walk(scan_dir, followlinks=True):
+            real = os.path.realpath(dirpath)
+            if real in walked:
+                dirnames[:] = []
+                continue
+            walked.add(real)
+            for fname in filenames:
+                if fname.endswith(".md") and fname[:-3] in targets:
+                    flat = Path(dirpath) / fname
+                    if _is_legacy_flat_candidate(flat, scan_dir):
+                        first = claims.setdefault(fname[:-3], flat)
+                        if first != flat and os.path.realpath(first) != os.path.realpath(flat):
+                            ambiguous.add(fname[:-3])
     for entry in skills:
         if entry["name"] in ambiguous:
             entry["_view_ambiguous"] = True
@@ -425,10 +443,15 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
         # Legacy flat <name>.md anywhere under the dir. Markdown owned by an ancestor
         # directory skill loads through file_path and must not shadow a real skill.
         for found_md in search_dir.rglob(f"{name}.md"):
-            if (found_md.name != "SKILL.md" and not _is_skill_support_path(found_md)
-                    and not _is_package_owned_markdown(found_md, search_dir)):
+            if _is_legacy_flat_candidate(found_md, search_dir):
                 _record(None, found_md)
     return candidates
+
+
+def _is_legacy_flat_candidate(path: Path, search_root: Path) -> bool:
+    """A ``<name>.md`` under ``search_root`` that a bare-name skill_view counts as a candidate."""
+    return (path.name != "SKILL.md" and not _is_skill_support_path(path)
+            and not _is_package_owned_markdown(path, search_root))
 
 
 # (support dir, globs, recursive, files only) — order is the linked_files key order.

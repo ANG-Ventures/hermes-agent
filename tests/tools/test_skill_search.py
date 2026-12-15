@@ -1076,6 +1076,32 @@ def test_redirect_to_name_skill_view_finds_ambiguous_is_ignored(home, tmp_path, 
     assert ss.build_skill_hints("lychee grove procedure")[1] == ["unique-procedure"]
 
 
+def test_redirect_to_name_with_legacy_flat_md_collision_is_ignored(home):
+    """Prism a7082ddede5e: skill_view also counts a legacy flat ``<name>.md`` as a candidate, so
+    ``skills/current-procedure.md`` next to ``ops/current-procedure/SKILL.md`` makes the bare name
+    ambiguous. Search, hints and view never route there; the stub stays itself. Control: a flat
+    ``.md`` owned by a directory skill (its support file) is not a candidate and does not block."""
+    root = home / "skills"
+    _kumquat_pair(root)
+    (root / "current-procedure.md").write_text("---\nname: current-procedure\ndescription: legacy.\n---\nLEGACY\n")
+    _write_skill(root, "ops", "unique-procedure", "unique procedure", body="unique procedure steps")
+    (root / "ops" / "unique-procedure" / "notes").mkdir()
+    (root / "ops" / "unique-procedure" / "notes" / "unique-procedure.md").write_text("package-owned notes\n")
+    _write_redirect(root, "ops", "older-procedure", "older procedure lychee grove", "unique-procedure",
+                    body="lychee grove procedure")
+    st._SKILLS_CACHE.clear()
+    assert "Ambiguous skill name" in registry.dispatch("skill_view", {"name": "current-procedure"})
+    got = _names(registry.dispatch("skill_search", {"query": "kumquat", "limit": 1}))
+    assert got == ["old-procedure"]
+    assert json.loads(registry.dispatch("skill_view", {"name": got[0]}))["success"] is True
+    _warm()
+    assert ss.build_skill_hints("kumquat orchard procedure") == ("", [])
+    # control: the package-owned notes file does not make the unique target ambiguous
+    assert json.loads(registry.dispatch("skill_view", {"name": "unique-procedure"}))["success"] is True
+    assert _names(registry.dispatch("skill_search", {"query": "lychee", "limit": 1})) == ["unique-procedure"]
+    assert ss.build_skill_hints("lychee grove procedure")[1] == ["unique-procedure"]
+
+
 def test_redirect_to_same_skill_seen_through_symlink_still_routes(home):
     """Two views of ONE file (a symlinked directory) are not ambiguous to skill_view."""
     root = home / "skills"
