@@ -345,6 +345,17 @@ def test_cooldown_uses_the_attributed_reset_not_the_6h_ceiling():
     assert _primary_cooldown_seconds({"reset_at": now + 375875}) == 6 * 3600
 
 
+def test_cooldown_follows_the_later_unified_reset_not_a_short_reset_at():
+    # Prism 61fab54cf71f: routing fails over on the later of reset_at/unified_reset,
+    # so the bench must last that long too, not the short reset_at.
+    from agent.chat_completion_helpers import _primary_cooldown_seconds
+
+    now = time.time()
+    ctx = {"reset_at": now + 60, "unified_reset": now + 375875}
+    assert _primary_cooldown_seconds(ctx) == pytest.approx(375875, abs=5)
+    assert _primary_cooldown_seconds({"unified_reset": now + 375875}) == pytest.approx(375875, abs=5)
+
+
 def test_pool_rotates_on_the_first_long_reset_429_instead_of_retrying_the_entry():
     from agent.agent_runtime_helpers import _recover_rate_limit
 

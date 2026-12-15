@@ -2744,17 +2744,13 @@ def _primary_cooldown_seconds(error_context: Optional[Dict[str, Any]] = None) ->
     default = 60.0
     if not isinstance(error_context, dict):
         return default
-    reset_at = error_context.get("reset_at")
-    if reset_at is None or reset_at == "":
-        return default
-    try:
-        reset_at_float = float(reset_at)
-    except (TypeError, ValueError):
-        return default
-    # ``reset_at`` is stored as epoch seconds by extract_api_error_context;
-    # a few provider bodies may carry small retry-after-like numbers instead.
-    seconds = reset_at_float - time.time() if reset_at_float > 1_000_000_000 else reset_at_float
-    if seconds <= 0:
+    # Same reset selection the routing uses (quota_reset_outlasts_turn): the later of
+    # ``reset_at`` and ``unified_reset``, so the bench lasts as long as the reason we
+    # failed over (t_b7884174, Prism 61fab54cf71f).
+    from agent.retry_utils import stated_reset_wait_s
+
+    seconds = stated_reset_wait_s(error_context)
+    if seconds is None:
         return default
     # ``unified_reset``: the provider's own account-level refusal (unified-status rejected)
     # stated this reset, so it is attributed too (t_b7884174: 7d_oi, 4.3 days out).
