@@ -3830,6 +3830,14 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     summary = getattr(args, "summary", None)
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
+    body_file = getattr(args, "body_file", None)
+    if body_file is not None:
+        if body is not None:
+            return _err("kanban edit: --body and --body-file are mutually exclusive", 2)
+        try:
+            body = _read_body_file(body_file)
+        except OSError as exc:
+            return _err(f"kanban edit: --body-file: {exc}", 2)
     do_result = result is not None
     do_fields = title is not None or body is not None
     do_model = model_override is not None or clear_model
