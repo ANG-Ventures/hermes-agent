@@ -40,8 +40,18 @@ def fork_warm_bound_s(ttl_s: int = _TTL_SECONDS["1h"]) -> int:
     """Seconds since the parent's last call within which it may fork: its cache lifetime minus
     ``_WARM_MARGIN_S``, the time left for the child's first call to reach the provider before the
     cache expires. Our limit, not the provider's. Default: the 1h tier the fleet asks for
-    (agent/prompt_caching.py), 55 min. fork_eligible and the blackbox fork telemetry both read it."""
+    (agent/prompt_caching.py), 55 min. Read through fork_warm_bound_for (fork_eligible and the blackbox telemetry)."""
     return ttl_s - _WARM_MARGIN_S
+
+
+# t_5dc686ba probe: openai-elr children read the parent's cache at 2/5/10/20 min idle (99%) and 0/14% at 40 min
+# (the parent too): the org's prompt cache, not the relay's 1 h binding, is the limit. Past it: refused warm.
+OPENAI_ELR_WARM_BOUND_S = 20 * 60
+
+
+def fork_warm_bound_for(provider, ttl_s: int = _TTL_SECONDS["1h"]) -> int:
+    """The ONE warm bound per provider: fork_eligible enforces it, blackbox fork_floor records it."""
+    return OPENAI_ELR_WARM_BOUND_S if str(provider or "").strip().lower() == "openai-elr" else fork_warm_bound_s(ttl_s)
 
 # Above any live registry generation, so a compaction-boundary tool refresh cannot
 # rebuild the fork's tools[] and break the prefix (same rule as the review fork).
@@ -278,7 +288,7 @@ def fork_eligible(
     # a machine-paced 5m source's fork is refused. Do not "fix" the margin.
     ttl_s = OPENAI_SEAT_AFFINITY_TTL_S if openai_seat else parent_cache_ttl_seconds(parent)
     now = time.time() if now is None else now
-    if not isinstance(served_at, (int, float)) or now - served_at >= fork_warm_bound_s(ttl_s):
+    if not isinstance(served_at, (int, float)) or now - served_at >= fork_warm_bound_for(provider, ttl_s):
         return False, "warm"
     prefix = fork_prefix_messages(_parent_history(parent))
     if not prefix or _has_orphan_tool_calls(prefix):
@@ -449,7 +459,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     turns = getattr(parent, "_fork_turn_prefix", None)
     child._fork_history = copy.deepcopy(fork_prefix_messages(turns if isinstance(turns, list) else _parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
-    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS, _on_lane_relay
+    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS, _on_lane_relay, fork_seat_lane
     provider = (getattr(parent, "provider", "") or "").strip().lower()
     if provider in OPENAI_SEAT_PROVIDERS and child._fork_parent_session_id:
         # t_99d7ac4a: the parent's session id (cpa account affinity, codex session_id) and cache scope
@@ -458,7 +468,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         from agent.prompt_cache_scope import resolve_prompt_cache_scope_safe
         scope = resolve_prompt_cache_scope_safe(parent) or child._fork_parent_session_id
         child._fork_wire_session_id = (provider, child._fork_parent_session_id, scope)
-    elif _on_lane_relay(parent):   # t_39f96e9c: the bridge seeds the per-child key from the parent's (claude-bpx#609)
+    elif _on_lane_relay(parent) or fork_seat_lane(provider) == "btpx":   # t_39f96e9c, t_5dc686ba: claude-bpx#609 key
         child._bridge_route_suffix = bridge_fork_suffix(parent, child)   # None: refused bridge_fork_key, never cold
         child._fork_wire_session_id = (provider, child._fork_parent_session_id, None) if child._bridge_route_suffix else None
         child._bridge_fork_key_missing = not child._bridge_route_suffix   # cache scope (None) stays the child's

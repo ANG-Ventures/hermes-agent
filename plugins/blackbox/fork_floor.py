@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from tools.delegate_tool_fork import fork_warm_bound_s
+from tools.delegate_tool_fork import fork_warm_bound_for
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ def first_call_fault(read: int, prompt: int) -> Optional[str]:
 
 
 def cold_cause(parent: dict, ts: float, seat: Any, model: Any) -> str:
-    if parent.get("ts") is not None and ts - parent["ts"] > fork_warm_bound_s():
+    if parent.get("ts") is not None and ts - parent["ts"] > fork_warm_bound_for(parent.get("provider")):
         return "cold_parent_expected"
     if parent.get("seat") and seat and parent["seat"] != seat:
         return "seat_differs"
@@ -56,9 +56,10 @@ def parent_facts(parent: Any, *, cut: bool, now: float) -> dict:
     in_turn = getattr(parent, "_blackbox_last_call_turn", None) == getattr(parent, "_current_turn_id", None)
     src = getattr(parent, "_blackbox_last_finished_call" if cut and in_turn else "_blackbox_last_call", None) or {}
     gap = round(now - src["ts"]) if src.get("ts") is not None else None
-    bound = fork_warm_bound_s()
+    provider = src.get("provider") or getattr(parent, "provider", None)
+    bound = fork_warm_bound_for(provider)
     return {"call": ("last_finished_turn" if cut else "latest") if src else "none",
-            "provider": src.get("provider") or getattr(parent, "provider", None), "seat": src.get("seat"),
+            "provider": provider, "seat": src.get("seat"),
             "model": src.get("model"), "ts": src.get("ts"), "cached": src.get("cached"), "warm_gap_s": gap,
             "warm_bound_s": bound, "warm": None if gap is None else gap <= bound}
 

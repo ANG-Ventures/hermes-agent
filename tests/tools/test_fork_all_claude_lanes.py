@@ -126,6 +126,7 @@ def test_bpr_bridge_pool_keeps_same_lane():
     (_APX16, {}, "sub-vps-16"),                                  # apx sends no served-by: the box is the seat
     (_APX16, {"x-pool-served-by": "sub-vps-9"}, "sub-vps-16"),   # and a stray header cannot move it
     (_APX0, {}, "local"),
+    (_APX16, None, "sub-vps-16"),   # t_5dc686ba: a plain response (no headers) still names the box
     (_ELR, {"x-pool-served-by": "credit:sub-vps-6"}, "credit:sub-vps-6"),
     (_ALR, {"x-pool-served-by": "sub-vps-16"}, "sub-vps-16"),    # regression arm
     (_ALX, {"x-pool-served-by": "sub-vps-0"}, "sub-vps-0"),
@@ -140,7 +141,7 @@ def test_main_turn_records_the_lane_seat(lane, headers, seat):
 @pytest.mark.parametrize("lane,headers", [
     (_ELR, {"x-pool-served-by": "sub-vps-6:x"}), (_ELR, {}),
     (("claude-dtlr", _LIVE_URLS["claude-dtlr"]), {}),   # no served-by: nothing recorded
-    (_APX16, None),
+    (("claude-dtlr", _LIVE_URLS["claude-dtlr"]), None),
 ])
 def test_main_turn_without_a_lane_seat_records_nothing(lane, headers):
     agent = _agent(*lane, seat=None, last_served_at=None)
