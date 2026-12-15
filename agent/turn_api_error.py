@@ -81,6 +81,8 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
+    from tools.delegate_tool_fork import raise_if_fork_pin_refused, raise_if_fork_seed_refused
+    raise_if_fork_seed_refused(agent, api_error)   # t_311416a3: before any recovery can resend the fork
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
         active_system_prompt=active_system_prompt,
@@ -91,7 +93,6 @@ def handle_api_error(
     status_code = getattr(api_error, "status_code", None)
     # A refused fork pin accepted no upstream work. Let its supervisor rebuild
     # context once from the already-selected route, before generic retries/fallback.
-    from tools.delegate_tool_fork import raise_if_fork_pin_refused
     if raise_if_fork_pin_refused(agent, api_error):
         return _verdict("continue")   # t_26b73d1e: one retry, unpinned, on the pool's next seat for the parent
     error_context = agent._extract_api_error_context(api_error)

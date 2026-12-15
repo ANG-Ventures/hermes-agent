@@ -22,7 +22,7 @@ SHARE_MIN_PROMPT = 10_000
 
 
 def check_route_pair(requested: Any, got: Any, session_id: Any) -> None:
-    if requested == "fork" and got != "fork":
+    if requested == "fork" and got not in ("fork", "refused"):   # refused: a bridge seed refusal (t_311416a3)
         logger.warning("%s child=%s requested=fork got=%s", ROUTE_MISMATCH_TOKEN, session_id or "-", got or "-")
 
 

@@ -83,6 +83,8 @@ REFUSAL_REASONS = {
     "same_request_params": "the fork's request parameters would differ from the parent's",
     "explicit_child_route": "a fork cannot change model, provider or effort",
     "pin_refused": "the relay refused the parent's seat for the fork",
+    "bridge_seed_refused": ("the bridge cannot seed the fork from the parent's session, so it would run without "
+                            "the parent's cache"),
 }
 
 
@@ -127,6 +129,45 @@ class ForkPinRefused(RuntimeError):
         tail = f" [lane={_lane_of(lane)} reason=pin_refused]" if lane is not None else ""
         super().__init__(f"fork refused: {what} ({why}); {_REPLACEMENT}{tail}")
         self.reason = f"pin_refused:{cause}"
+
+
+class ForkSeedRefused(ForkPinRefused):
+    """t_311416a3: the bridge answered the fork's first call 409 ``error.code=fork_seed_refused`` (claude-bpx#611):
+    it cannot seed the child from the parent, so the fork would run cold. Our fixed reason; the bridge's
+    ``error.reason`` text is never copied. A ForkPinRefused so every existing catch ends the child the same way."""
+
+    def __init__(self, lane: Any = None):
+        RuntimeError.__init__(self, refusal_line("bridge_seed_refused", lane))
+        self.reason = "bridge_seed_refused"
+
+
+def _is_bridge_seed_refusal(agent: Any, error: Any) -> bool:
+    """A fork child's unserved first call answered 409 with ``error.code`` ``fork_seed_refused`` (code only)."""
+    if (getattr(agent, "_inherit_mode", None) != "fork" or getattr(agent, "_fork_pin_armed", False) is not True
+            or getattr(agent, "_fork_first_served", False) or getattr(error, "status_code", None) != 409):
+        return False
+    body = getattr(error, "body", None)   # the response JSON, or the SDK's unwrapped ``error`` object
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    code = body.get("code") if isinstance(body, dict) else None   # ``code`` only: no alias, no JSON in a message
+    return isinstance(code, str) and code.strip().lower() == "fork_seed_refused"
+
+
+def mark_fork_seed_refused(agent: Any, error: Any) -> bool:
+    """Route record of a seed refusal: requested fork, got ``refused``. Set where the failed attempt is
+    recorded (``_record_failed_api_call``, before blackbox's cold-first-call check reads the route), so
+    neither the cold line nor the route-mismatch line counts a refused fork."""
+    if _is_bridge_seed_refusal(agent, error):
+        agent._inherit_route = "refused"
+        return True
+    return False
+
+
+def raise_if_fork_seed_refused(agent: Any, error: Any) -> None:
+    """First thing ``handle_api_error`` does with a call's error, before any recovery reads its text (an
+    image or unicode heuristic could resend), classification, retry or fallback: one refusal, no resend."""
+    if mark_fork_seed_refused(agent, error):
+        raise ForkSeedRefused(lane=agent)
 
 
 FORK_PIN_RETRY_TOKEN = "boomerang.fork_pin_retry"
