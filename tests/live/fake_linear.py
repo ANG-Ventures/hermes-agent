@@ -3,6 +3,8 @@
 Dispatches on the harness's GraphQL operation names, not a GraphQL parser.
 Behaviour modelled on purpose (each switchable so a test can remove it):
   caller_ids        honour a caller-supplied id on create; duplicate id -> error
+                    (an issue or comment id that is not a version-4 UUID is refused the way
+                    the provider refuses it: HTTP 200, "Argument Validation Error", data null)
   visibility_lag_s  an applied create becomes readable only after this delay
   hidden_reads      an applied create is missing from its first N reads (no clock)
   meter_headers     rate-limit / complexity headers on every response
@@ -18,6 +20,7 @@ schema; bodies over ``max_body`` and titles over ``max_title`` are rejected.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import urllib.parse
@@ -48,8 +51,21 @@ COST = {
 }
 
 
+# Measured live: the provider's create accepts only a version-4 shaped caller id.
+_V4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
+
+
 def _err(msg: str) -> list:
     return [{"message": msg, "extensions": {"code": "INVALID_INPUT"}}]
+
+
+def _bad_id(inp: dict) -> list | None:
+    """The provider's refusal of a caller id that is not a version-4 UUID (data null)."""
+    sid = inp.get("id")
+    if sid is None or _V4.match(str(sid)):
+        return None
+    return [{"message": "Argument Validation Error",
+             "extensions": {"code": "INVALID_INPUT", "userPresentableMessage": "id must be a UUID."}}]
 
 
 class FakeLinear:
@@ -302,6 +318,8 @@ class FakeLinear:
         inp = v["input"]
         if inp["teamId"] != self.team_id:
             return {"issueCreate": None}, _err("team not found")
+        if err := _bad_id(inp):
+            return None, err
         if err := self._bounds(inp):
             return {"issueCreate": None}, err
         iid = self._new_id(self.issues, inp.get("id"))
@@ -363,6 +381,8 @@ class FakeLinear:
         inp = v["input"]
         if inp["issueId"] not in self.issues:
             return {"commentCreate": None}, _err("Entity not found")
+        if err := _bad_id(inp):
+            return None, err
         if err := self._bounds(inp):
             return {"commentCreate": None}, err
         cid = self._new_id(self.comments, inp.get("id"))

@@ -13,13 +13,13 @@ that lap ran clean. A card whose child read was incomplete is retried next pass 
 dirty, otherwise at the next lap (the pass is unclean, the watermark holds). A card whose issue a
 listing shows in another team is counted pending. The gate (kill switch,
 enrollment fingerprint, pause) is checked before EVERY request.
-A write goes only to an issue this pass saw in the destination team whose id is the uuid5 of its
+A write goes only to an issue this pass saw in the destination team whose id is the ``rid`` of its
 card: from its own listing (a pass that created issues lists again before their children), or,
 when a create is answered duplicate-id (a marker lost, a stale read), from a direct read of that id
 (the description write then restores the marker). Any id a reply shows in another team is denied
 for the rest of the pass, as issue and as link endpoint, whatever a later reply says.
 A card the projection definitely refuses has its issue archived; a projection error decides
-nothing and leaves the pass unclean. Comments are ours only when the id is the uuid5 of a local
+nothing and leaves the pass unclean. Comments are ours only when the id is the ``rid`` of a local
 comment: created and updated, never deleted. Relations are created, never deleted. A comment or
 relation the projection no longer has is counted ``held_comments`` / ``held`` in the status.
 Named limits. (1) Linear has no team-scoped token or mutation: a record moved to another team
@@ -157,7 +157,7 @@ class _Board:
     fingerprint: str
     marker: str
     cursor: Optional[str] = None  # the sweep: last card compared in the current lap
-    owned: set = field(default_factory=set)  # seen in the team this pass, id == uuid5 of its card
+    owned: set = field(default_factory=set)  # seen in the team this pass, id == rid of its card
     deny: set = field(default_factory=set)  # seen in another team in any reply this pass
     listed_at: Optional[float] = None  # monotonic reply time of this pass's first listing page
     wrapped: bool = False  # the cursor passed the last card: a lap ended
@@ -266,10 +266,13 @@ class Sender:
 
     # --- desired state ------------------------------------------------------------------------------
     def rid(self, b: _Board, kind: str, key: str) -> str:
-        return str(uuid.uuid5(_ID_NS, f"{b.namespace}/{b.fingerprint}/{kind}/{key}"))
+        """The record's deterministic id: the uuid5 digest of its inputs with the version set to 4.
+        Linear refuses any caller id that is not version-4 shaped (measured: Argument Validation Error)."""
+        digest = uuid.uuid5(_ID_NS, f"{b.namespace}/{b.fingerprint}/{kind}/{key}")
+        return str(uuid.UUID(bytes=digest.bytes, version=4))
 
     def _ours(self, b: _Board, issue: dict) -> bool:
-        """Ownership by id: the issue id equals the uuid5 of the card its marker names. Text alone
+        """Ownership by id: the issue id equals the ``rid`` of the card its marker names. Text alone
         (a copied description) proves nothing."""
         tag = f"{b.marker} card="
         desc = issue.get("description") or ""
@@ -535,7 +538,7 @@ class Sender:
         return got is not None
 
     def _children(self, b: _Board, cid: str, rid: str, comments: list, relations: list, desired: dict) -> None:
-        """Comments: ours when the id is the uuid5 of a local comment; created or updated in place.
+        """Comments: ours when the id is the ``rid`` of a local comment; created or updated in place.
         Relations (on the parent's issue; ``blocks``, else ``related``): created when not listed."""
         from hermes_cli import kanban_db as kb
         listed = {c.get("id"): c.get("body") for c in comments}

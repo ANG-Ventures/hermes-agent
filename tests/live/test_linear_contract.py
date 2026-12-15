@@ -183,6 +183,7 @@ def test_full_run_against_fake_reports_every_check_and_archives_everything(
         for p in ("identity", "lost_response")
         for k in ("issue", "comment", "relation")
     }
+    expected.add("identity.id_version")
     assert set(checks) == expected
     assert [n for n, c in checks.items() if c["status"] == lc.FAIL] == []
     assert [n for n, c in checks.items() if c["status"] == lc.BLOCK] == [
@@ -200,6 +201,28 @@ def test_full_run_against_fake_reports_every_check_and_archives_everything(
         assert not probe["accepted"] or probe["readback_chars"] == probe["chars"]
     assert data["verdict"] == "ORDERED WRITES SAFE BY completion fencing"
     assert text.splitlines()[-2] == "VERDICT: ORDERED WRITES SAFE BY completion fencing"
+
+
+def test_id_version_check_ties_the_fakes_refusal_to_the_measured_provider_rule(monkeypatch):
+    from tests.live import fake_linear
+
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        chk = h.record("identity.id_version", h._id_version)
+        assert chk.status == lc.PASS, chk
+        assert chk.evidence["v5"]["applied"] is False and chk.evidence["v5"]["data"] is None
+        assert "Argument Validation Error" in chk.evidence["v5"]["error"]
+        assert chk.evidence["v4"]["applied"] is True
+        assert sorted(fake.issues) == [chk.evidence["v4"]["supplied_id"]]
+        assert h.c.candidate_issue_ids == [chk.evidence["v4"]["supplied_id"]]
+    monkeypatch.setattr(fake_linear, "_bad_id", lambda inp: None)  # a fake that accepts any id
+    with _fake() as fake:
+        h = _harness(fake)
+        assert h.setup()
+        chk = h.record("identity.id_version", h._id_version)
+        assert chk.status == lc.FAIL, chk
+        assert "version-5" in chk.evidence["reason"]
 
 
 def test_synthetic_text_is_exact_length_for_every_probe():
