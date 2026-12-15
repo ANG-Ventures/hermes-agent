@@ -519,6 +519,8 @@ _HOME_GUARDED_ACTIONS: frozenset[str] = frozenset({
 _SLASH_SESSION_ID: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
     "kanban_slash_session_id", default=None
 )
+# True inside run_slash: a /kanban call has no body stream, so ``edit --body-file -`` is refused there.
+_IN_SLASH: "contextvars.ContextVar[bool]" = contextvars.ContextVar("kanban_in_slash", default=False)
 
 
 def _caller_session_id() -> Optional[str]:
@@ -3830,6 +3832,17 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     summary = getattr(args, "summary", None)
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
+    body_file = getattr(args, "body_file", None)
+    if body_file is not None:
+        if body is not None:
+            return _err("kanban edit: --body and --body-file are mutually exclusive", 2)
+        if body_file == "-" and _IN_SLASH.get():
+            # /kanban has no body stream: stdin is the gateway's / slash worker's own pipe.
+            return _err("kanban edit: '--body-file -' (stdin) is not available from /kanban; pass a file path", 2)
+        try:
+            body = _read_body_file(body_file)
+        except OSError as exc:
+            return _err(f"kanban edit: --body-file: {exc}", 2)
     do_result = result is not None
     do_fields = title is not None or body is not None
     do_model = model_override is not None or clear_model
@@ -5676,9 +5689,11 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.
     hand = kb.HAND_TYPED_SLASH.set(True)
+    in_slash = _IN_SLASH.set(True)
     try:
         return _run_slash(rest, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
     finally:
+        _IN_SLASH.reset(in_slash)
         kb.HAND_TYPED_SLASH.reset(hand)
         _SLASH_SESSION_ID.reset(token)
 

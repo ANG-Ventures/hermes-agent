@@ -828,6 +828,9 @@ _SPECS = [
         _TASK_ID,
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
+        _arg("--body-file", metavar="PATH",
+             help="Read the replacement body from a file ('-' = stdin), so backticks, $(...), "
+                  "quotes and newlines survive shell quoting. Mutually exclusive with --body."),
         _REQUIRES_UNKNOWN_OK,
         _STUDIO_PIN_OK,
         _RETIRED_REPO_OK,
