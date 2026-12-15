@@ -291,6 +291,9 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
                 dirnames[:] = []
                 continue
             walked.add(real)
+            if "SKILL.md" in filenames and dirpath != str(scan_dir):
+                dirnames[:] = []  # everything below a directory skill is package-owned
+                continue
             for fname in filenames:
                 if fname.endswith(".md") and fname[:-3] in targets:
                     flat = Path(dirpath) / fname
