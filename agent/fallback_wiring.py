@@ -495,11 +495,15 @@ def post_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
             logger.warning("sticky arm skipped: %s/%s is a fallback route of this session, "
                            "not its primary", key.primary_provider, key.primary_model)
             return extra
+        from agent import fallback_events as fbe
+
+        pend = _pending(agent)
         state = fp.arm_sticky(
             store(), key, cls=plan.cls, now=time.time(), failing=failing,
             fallback=fallback, fallback_index=fallback_index,
             stated_reset_s=plan.stated_reset_s, retry_after_s=plan.retry_after_s,
-            window=plan.window)
+            window=plan.window,
+            credit_code=fbe.credit_lane_code(pend.get("body"), pend.get("text")))
         if state is not None:
             extra["sticky_until_epoch"] = state.until_epoch
             extra["cooldown_s"] = max(0.0, state.until_epoch - time.time())

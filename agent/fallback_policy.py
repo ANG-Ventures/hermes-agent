@@ -84,19 +84,14 @@ USER_ROUTE_BRANCH = "user_route"
 # /eligibility, not a direct pin): once the quota cooldown passes, the primary is
 # retried; a seat still out refuses at once and re-arms the cooldown (t_b163e2e6).
 PIN_COOLDOWN_BRANCH = "pin_cooldown"
-# The credit lane (``claude-e*``: claude-elr/epr/elx-N) has no seat signal
-# either. An episode armed by its own relay code (credit_lane_exhausted ->
-# quota_model, credit_lane_off -> pool_pressure) retries the lane once the
-# cooldown passes; a lane still dry refuses at once and re-arms with a doubled
-# cooldown (t_0acbfa66, Prism c86de1ea0efd).
+# The credit-lane relay (claude-elr, openai-elr, or any name it is configured
+# under) has no seat signal either. An episode armed by its own relay code
+# (StickyState.credit_code: credit_lane_exhausted -> quota_model,
+# credit_lane_off -> pool_pressure) retries the lane once the cooldown passes; a
+# lane still dry refuses at once and re-arms with a doubled cooldown. The same
+# code arms and retries, so no provider-name list (t_0acbfa66, Prism c86de1ea0efd).
 CREDIT_COOLDOWN_BRANCH = "credit_cooldown"
 CREDIT_COOLDOWN_CLASSES = frozenset({"quota_model", "pool_pressure"})
-_CREDIT_LANE_RE = re.compile(r"^claude-e[thsa]?[pl][xr][fs]?(?:-\d+)?$")
-
-
-def is_credit_lane(provider: Optional[str]) -> bool:
-    """A credit-family lane (``claude-elr``, ``claude-epr``, ``claude-elx-2``)."""
-    return bool(_CREDIT_LANE_RE.fullmatch(str(provider or "").strip().lower()))
 
 MIN = 60.0
 HOUR = 3600.0
@@ -510,7 +505,8 @@ def arm_sticky(store: StickyStore, key: StickyKey, *, cls: str, now: float,
                stated_reset_s: Optional[float] = None,
                retry_after_s: Optional[float] = None,
                window: Optional[str] = None,
-               jitter: Optional[float] = None) -> Optional[StickyState]:
+               jitter: Optional[float] = None,
+               credit_code: Optional[str] = None) -> Optional[StickyState]:
     """The sticky writer (§4.2). Returns the new state, or None when it does
     not arm (non-sticky class, or the failing route is not the primary)."""
     if cls not in STICKY_CLASSES:
@@ -540,6 +536,7 @@ def arm_sticky(store: StickyStore, key: StickyKey, *, cls: str, now: float,
             and prev.cls == cls):
         state.ff_disabled_until = until
     state.cls = cls
+    state.credit_code = credit_code
     state.n = n
     state.until_epoch = max(until, prev.until_epoch) if (was_active and prev) else until
     state.active = True
@@ -958,7 +955,7 @@ def restore_allowed(state: Optional[StickyState], now: float, *, probe: bool = F
         return Decision(True, PIN_COOLDOWN_BRANCH,
                         f"pinned seat quota ({state.cls}); cooldown elapsed, "
                         "primary has no seat signal")
-    if state.cls in CREDIT_COOLDOWN_CLASSES and is_credit_lane(_pin):
+    if state.cls in CREDIT_COOLDOWN_CLASSES and state.credit_code:
         return Decision(True, CREDIT_COOLDOWN_BRANCH,
                         f"credit lane ({state.cls}); cooldown elapsed, "
                         "primary has no seat signal")
