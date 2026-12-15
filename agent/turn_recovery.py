@@ -1874,6 +1874,15 @@ def _cpa_transient_429_retries_in_place(api_error: Exception, classified: Any) -
     return retry_after is None or retry_after <= CPA_TRANSIENT_429_MAX_WAIT_S
 
 
+def _rate_limit_reset_outlasts_turn(error_context: Any) -> Optional[float]:
+    """Seconds to the reset a quota-spent rate-limit error stated, when longer than the
+    turn can wait (``quota_reset_outlasts_turn``); None otherwise (t_b7884174)."""
+    from agent.fallback_wall_budget import budget_seconds
+    from agent.retry_utils import quota_reset_outlasts_turn
+
+    return quota_reset_outlasts_turn(error_context, budget_seconds())
+
+
 def _eager_fallback_status(classified: Any, is_upstream: bool, is_transport_failure: bool) -> str:
     """Status line announcing an eager fallback switch."""
     if is_upstream:
@@ -2269,13 +2278,25 @@ def route_classified_error(
          and not _cpa_transient_429_retries_in_place(api_error, classified))
         or (_is_transport_failure and retry_count >= 2)
     )
+    # A rate limit whose own stated reset outlasts the turn (t_b7884174: Retry-After
+    # 375875 s on a 7d_oi cap) cannot be slept out: the pool already had its turn in
+    # recover_after_classification, so fail over on THIS error, never after a 600 s sleep.
+    _long_reset_s = _rate_limit_reset_outlasts_turn(error_context) if (
+        is_rate_limited and _wrapped_output_cap_budget is None) else None
+    if _long_reset_s is not None:
+        logger.warning(
+            "rate limit on %s/%s states a reset in %.0fs, beyond the turn budget: "
+            "failing over now %s", getattr(agent, "provider", "?"), model, _long_reset_s,
+            agent._client_log_context(),
+        )
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
         # No eager fallback while credential pool rotation may recover. Exception: an
         # upstream-aggregator 429 — the pool can't help, always fall back.
         # Fixes #11314.
         _is_upstream = classified.reason == FailoverReason.upstream_rate_limit
         pool_may_recover = (
-            False if _is_upstream else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
+            False if (_is_upstream or _long_reset_s is not None)
+            else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
         )
         if not pool_may_recover:
             agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
@@ -2289,6 +2310,10 @@ def route_classified_error(
     # cpa transient 429 whose Retry-After exceeds the in-turn cap and no fallback took it:
     # spend the budget now (max-retries path) instead of sleeping minutes (t_28826b21).
     if _is_cpa_transient_429(classified) and not _cpa_transient_429_retries_in_place(api_error, classified):
+        retry_count = max_retries
+    # Same for a stated reset beyond the turn with no fallback taken: end the attempt block
+    # now (retries-exhausted path) instead of sleeping the capped Retry-After.
+    if _long_reset_s is not None:
         retry_count = max_retries
 
     # A 401/403 surviving credential refresh means a broken credential or endpoint:

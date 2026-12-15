@@ -288,6 +288,61 @@ def resolve_retry_after(
     return wait
 
 
+def stated_reset_wait_s(error_context: Any, now: float | None = None) -> float | None:
+    """Seconds until the reset a rate-limit error stated about itself, else None.
+
+    Reads ``extract_api_error_context``'s fields: ``reset_at`` (Retry-After,
+    ``x-ratelimit-reset`` or the binding unified window; epoch seconds, or a small
+    relative number) and ``unified_reset`` (``anthropic-ratelimit-unified-reset``
+    when ``unified-status`` is ``rejected``). The longer of the two wins: both are
+    the provider's own word on when this request could next succeed (t_b7884174).
+    """
+    if not isinstance(error_context, dict):
+        return None
+    now = time.time() if now is None else now
+    waits = []
+    for key in ("reset_at", "unified_reset"):
+        raw = error_context.get(key)
+        if raw is None or raw == "" or isinstance(raw, bool):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value != value or value in (float("inf"), float("-inf")):
+            continue
+        waits.append(value - now if value > 1_000_000_000 else value)
+    best = max(waits) if waits else None
+    return best if best is not None and best > 0 else None
+
+
+def reset_outlasts_turn(wait_s: float | None, budget_s: float | None) -> bool:
+    """True when a stated wait cannot be served inside one turn: longer than the
+    per-turn fallback wall budget (``fallback.no_first_byte_budget_seconds``), or
+    than the rate-limit Retry-After cap when that budget is off (0/None). Sleeping
+    such a wait only spends the turn and wakes to the same refusal (t_b7884174:
+    Retry-After 375875 s, slept 600 s, then the wall budget cut the retry)."""
+    if wait_s is None:
+        return False
+    limit = RETRY_AFTER_CAP_RATE_LIMIT_S
+    if budget_s and budget_s > 0:
+        limit = min(limit, float(budget_s))
+    return wait_s > limit
+
+
+def quota_reset_outlasts_turn(error_context: Any, budget_s: float | None) -> float | None:
+    """Seconds to the stated reset when the error proves a spent quota (the account was
+    refused, ``unified_reset``; or a named quota window, ``quota_window``) and that reset
+    outlasts the turn; None otherwise. A long Retry-After with no such evidence stays on
+    today's capped wait (tests/agent/test_relay_quota_retry_handoff.py pins it, #1979)."""
+    if not isinstance(error_context, dict):
+        return None
+    if not (error_context.get("unified_reset") or error_context.get("quota_window")):
+        return None
+    wait = stated_reset_wait_s(error_context)
+    return wait if reset_outlasts_turn(wait, budget_s) else None
+
+
 # ── Pool-capacity (``pool_exhausted``) retry policy ───────────────────────
 #
 # Our claude-apr/-bpr relays answer 503 ``{"error":"no eligible sub ..."}``

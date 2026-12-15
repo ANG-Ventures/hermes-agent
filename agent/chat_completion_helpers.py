@@ -2756,9 +2756,11 @@ def _primary_cooldown_seconds(error_context: Optional[Dict[str, Any]] = None) ->
     seconds = reset_at_float - time.time() if reset_at_float > 1_000_000_000 else reset_at_float
     if seconds <= 0:
         return default
+    # ``unified_reset``: the provider's own account-level refusal (unified-status rejected)
+    # stated this reset, so it is attributed too (t_b7884174: 7d_oi, 4.3 days out).
     ceiling = (
         7 * 24 * 60 * 60
-        if error_context.get("quota_window") == "7d"
+        if error_context.get("quota_window") == "7d" or error_context.get("unified_reset")
         else 6 * 60 * 60
     )
     return max(default, min(seconds, ceiling))

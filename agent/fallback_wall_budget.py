@@ -338,6 +338,11 @@ def _knobs() -> tuple[float, float]:
             _num("still_waiting_notice_seconds", DEFAULT_NOTICE_S))
 
 
+def budget_seconds() -> float:
+    """``fallback.no_first_byte_budget_seconds`` (0 = off)."""
+    return _knobs()[0]
+
+
 def _state(agent: Any) -> Optional[dict]:
     st = getattr(agent, "_wall_budget", None)
     return st if isinstance(st, dict) else None
