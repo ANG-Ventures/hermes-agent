@@ -8,10 +8,9 @@ Behaviour modelled on purpose (each switchable so a test can remove it):
   meter_headers     rate-limit / complexity headers on every response
 The mirror sender's reconcile reads (``MirrorIssues``: every issue carrying a marker in any team,
 paginated; ``MirrorDetail``: comments and relations of a batch of issues, each child list paged by
-``child_page``, comments continued with ``MoreComments``; ``Viewer``: the app user, the author of
-every comment created through the API) and its repair writes (unarchive, comment update/delete) are
-modelled the same way. A relation created without a caller id that duplicates a live one (same
-issues, same type) is a no-op answering success, as measured.
+``child_page``, continued with ``MoreComments`` / ``MoreRelations``) and its repair writes
+(unarchive, comment update) are modelled the same way. A relation created without a caller id
+that duplicates a live one (same issues, same type) is a no-op answering success, as measured.
 Writes are last-writer-wins with no stale-write precondition, like the real
 schema; bodies over ``max_body`` and titles over ``max_title`` are rejected.
 """
@@ -46,7 +45,6 @@ COST = {
     "RelationCreate": 10,
     "IssueUnarchive": 5,
     "CommentUpdate": 10,
-    "CommentDelete": 5,
 }
 
 
@@ -85,7 +83,6 @@ class FakeLinear:
         self.issues: dict[str, dict] = {}
         self.comments: dict[str, dict] = {}
         self.relations: dict[str, dict] = {}
-        self.app_user = "app-user"
         self.child_page = {"comments": 200, "relations": 50}
         self.mutations: list[tuple[str, dict]] = []
         self.remaining = 5000
@@ -375,7 +372,6 @@ class FakeLinear:
             "id": cid,
             "issueId": inp["issueId"],
             "body": inp["body"],
-            "userId": self.app_user,
             "_visible_at": time.monotonic() + self.lag,
             "_hide": self.hidden_reads,
         }
@@ -423,7 +419,7 @@ class FakeLinear:
 
     def _children(self, iid, kind, after=None):
         if kind == "comments":
-            rows = [{"id": c["id"], "body": c["body"], "user": {"id": c.get("userId", self.app_user)}}
+            rows = [{"id": c["id"], "body": c["body"]}
                     for c in self.comments.values() if c["issueId"] == iid and self._visible(c)]
         else:
             rows = [{"id": r["id"], "type": r["type"], "relatedIssue": {"id": r["relatedIssueId"]}}
@@ -447,8 +443,8 @@ class FakeLinear:
     def _op_MoreComments(self, v):
         return {"issue": {"comments": self._children(v["id"], "comments", v.get("after"))}}, None
 
-    def _op_Viewer(self, v):
-        return {"viewer": {"id": self.app_user}}, None
+    def _op_MoreRelations(self, v):
+        return {"issue": {"relations": self._children(v["id"], "relations", v.get("after"))}}, None
 
     # ------------------------------------------------ mirror sender repairs
     def _op_IssueUnarchive(self, v):
@@ -466,9 +462,3 @@ class FakeLinear:
             return {"commentUpdate": None}, err
         c["body"] = v["input"]["body"]
         return {"commentUpdate": {"success": True}}, None
-
-    def _op_CommentDelete(self, v):
-        if self.comments.pop(v["id"], None) is None:
-            return {"commentDelete": None}, _err("Entity not found")
-        return {"commentDelete": {"success": True}}, None
-

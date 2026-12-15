@@ -49,6 +49,7 @@ from typing import Any, Callable
 
 from hermes_cli.linear_client import (  # noqa: F401 - re-exported for the harness tests
     TeamPinViolation,
+    TokenPaced,
     TokenRefused,
     _NoRedirect,
     check_team_pin,
@@ -219,7 +220,7 @@ def synthetic_text(n: int, seed: int = 0) -> str:
 def mint_token(token_url: str, client_id: str, client_secret: str) -> str:
     try:
         return _mint_token(token_url, client_id, client_secret)
-    except TokenRefused as exc:
+    except (TokenRefused, TokenPaced, OSError) as exc:  # a mint that gave no token blocks the run
         raise Blocked(str(exc)) from None
 
 

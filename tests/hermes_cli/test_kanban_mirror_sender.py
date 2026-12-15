@@ -11,7 +11,9 @@ Each consequence of "remember nothing" has its own named case, written to fail w
 gives it is removed: lost reply / timeout / 5xx (the unclean pass re-reads the dirty hint), 429
 (pacing continues the pass), late old write (issue fields compared every pass), stale read (a
 duplicate-id answer leaves the pass unclean; the next listing finds it), kill (deterministic ids),
-pause (the gate reads the flag). Relations are never deleted: a link removed locally stays ``held``.
+pause (the gate reads the flag). Relations and comments are never deleted: what the projection no
+longer has stays and is counted ``held`` / ``held_comments``. The round-4 cases (``test_1_`` ..
+``test_8_``) each fail with their rule removed.
 """
 from __future__ import annotations
 
@@ -64,7 +66,7 @@ class FaultyLinear(FakeLinear):
             hang, self.hang_s = self.hang_s, 0.0
             time.sleep(hang)  # the client times out first; the write still lands, late
         with self._lock:
-            if mutation or req["operationName"] in ("Team", "Viewer") or not self.stale or self.snap is None:
+            if mutation or req["operationName"] == "Team" or not self.stale or self.snap is None:
                 return super()._handle(path, headers, raw)
             self.stale -= 1
             live = (self.issues, self.comments, self.relations)
@@ -330,7 +332,7 @@ def test_lifecycle_converges_after_each_step(ctx):
             assert json.loads((ctx.home / "status.json").read_text(encoding="utf-8-sig"))[BOARD]["held"] == 1
         before = len(ctx.wire.log)
         ctx.passes()
-        assert not [op for op in ctx.wire.ops(before) if op not in ("MirrorIssues", "MirrorDetail", "Viewer")], step
+        assert not [op for op in ctx.wire.ops(before) if op not in ("MirrorIssues", "MirrorDetail")], step
     ops = set(ctx.wire.ops())
     # item 8: a comment edit is an update in place; a link removal is held (never deleted)
     assert {"CommentUpdate", "IssueArchive", "RelationCreate", "CommentCreate"} <= ops
@@ -425,7 +427,7 @@ def test_lost_reply_timeout_or_5xx_needs_no_state(tmp_path, monkeypatch, request
     advance the dirty-hint baseline. The sweep is set so long it cannot be what repairs it."""
     from hermes_cli.kanban_mirror_egress import synthetic_text as T
 
-    ctx = _ctx(tmp_path, monkeypatch, request, sweep_s=60 * 1_000_000)
+    ctx = _ctx(tmp_path, monkeypatch, request, sweep_share=0)
     a, _ = _mirrored(ctx)
     ctx.kb.add_comment(ctx.conn, a, "fixture", T(50, 5))
     ctx.wire.fault("CommentCreate", getattr(ctx.wire, fault))
@@ -479,14 +481,15 @@ def test_stale_read_costs_at_most_one_redundant_write(ctx):
     before = len(ctx.wire.log)
     ctx.passes()
     writes = [op for op in ctx.wire.ops(before) if op.startswith("Issue")]
-    assert writes == ["IssueCreate", "IssueCreate", "IssueUpdate"], writes  # one redundant write each
-    assert not ctx.diffs()  # the pass listed again after its creates and found both
+    # one redundant create each, answered duplicate-id: each id is read directly, the changed one updated
+    assert writes == ["IssueCreate", "Issue", "IssueUpdate", "IssueCreate", "Issue"], writes
+    assert not ctx.diffs()
     before = len(ctx.wire.log)
     ctx.passes()
-    assert not [op for op in ctx.wire.ops(before) if op not in ("MirrorIssues", "MirrorDetail", "Viewer")]
+    assert not [op for op in ctx.wire.ops(before) if op not in ("MirrorIssues", "MirrorDetail")]
 
 
-@pytest.mark.parametrize("at", range(1, 11))  # every request of the first pass
+@pytest.mark.parametrize("at", range(1, 10))  # every request of the first pass
 def test_kill_mid_pass_loses_nothing_and_duplicates_nothing(tmp_path, monkeypatch, request, at):
     from hermes_cli.kanban_mirror_egress import synthetic_text as T
 
@@ -641,7 +644,9 @@ def test_rate_budget_holds_over_a_replay_of_the_peak_hour(tmp_path, monkeypatch,
         t0 = ctx.clock.now()
         ctx.sender.run_pass()
         ctx.clock.sleep(60 - (ctx.clock.now() - t0))
-    ctx.converge()
+    # dirty cards past a pass's child budget wait for the cursor: within one lap of the sweep slot
+    lap = -(-len(ctx.cards) // max(1, int(ms.Sender._cap(1) * ms.Config().sweep_share)))
+    settled = ctx.converge(within=lap)
     log = ctx.wire.log[start:]
     costs, worst_req, worst_cx, j, cx = [ms.cost_of(op, v) for _, op, v, _ in log], 0, 0, 0, 0
     for i in range(len(log)):  # every one-hour window starting at a request
@@ -650,7 +655,8 @@ def test_rate_budget_holds_over_a_replay_of_the_peak_hour(tmp_path, monkeypatch,
         worst_req, worst_cx, cx = max(worst_req, j - i), max(worst_cx, cx), cx - costs[i]
     assert worst_req <= ms.REQUESTS_PER_HOUR * ms.BUDGET_SHARE, worst_req
     assert worst_cx <= ms.COMPLEXITY_PER_HOUR * ms.BUDGET_SHARE, worst_cx
-    print(f"peak hour: {len(log)} requests, worst hour {worst_req} requests, {worst_cx} complexity")
+    print(f"peak hour: {len(log)} requests, worst hour {worst_req} requests, {worst_cx} complexity;"
+          f" settled {settled} passes after (bound {lap})")
 
 
 def test_cut_with_a_pointer_to_the_card(tmp_path, monkeypatch, request):
@@ -697,46 +703,24 @@ def test_cli_start_refuses_without_environment_or_with_a_second_sender(ctx, monk
     assert f"board {BOARD}: paused=False" in out and '"clean": true' in out and "set" not in out
 
 
-def test_sweep_compares_every_card_once_per_sweep_period(tmp_path, monkeypatch, request):
-    """Remote drift and a retention move mark nothing dirty: the sweep (3 passes here) repairs both.
-    A retained comment is not in the projection, so its mirror copy is deleted (item 8)."""
-    from hermes_cli.kanban_mirror_egress import synthetic_text as T
-
-    ctx = _ctx(tmp_path, monkeypatch, request, sweep_s=180)
-    for n in range(6):
-        ctx.kb.add_comment(ctx.conn, ctx.card(n * 10), "fixture", T(n, 4))
-    ctx.converge()
-    ctx.converge()  # the dirty baseline is past the creates: from here only the sweep compares
-    for c in ctx.fake.comments.values():
-        c["body"] = "drifted"
-    retained = ctx.kb.list_comments(ctx.conn, ctx.cards[0])[0].id
-    ctx.sql("DELETE FROM task_comments WHERE id = ?", retained)
-    compared = []
-    for _ in range(3):
-        before = len(ctx.wire.log)
-        ctx.passes()
-        compared += [i for _, op, v, _ in ctx.wire.log[before:] if op == "MirrorDetail" for i in v["ids"]]
-    assert not ctx.diffs() and sorted(compared) == sorted(set(compared)) and len(compared) == 6
-    assert "CommentDelete" in ctx.wire.ops() and "CommentUpdate" in ctx.wire.ops()
-
-
 # --- Prism round 0 rulings: one case per rule, each fails with its rule removed ---------------------
 
 def _plant(store: dict, rec_id: str, **rec) -> None:
     store[rec_id] = {"id": rec_id, "_visible_at": 0.0, "_hide": 0, **rec}
 
 
-def test_a_ownership_is_by_id_and_author_never_by_marker_text(tmp_path, monkeypatch, request):
+def test_a_ownership_is_by_id_never_by_marker_text(tmp_path, monkeypatch, request):
     """Rule A: a copied description, a person's comment and a relation to someone else's issue are
-    never touched; a relation a person adds between two mirrored issues is kept and counted held."""
-    ctx = _ctx(tmp_path, monkeypatch, request, sweep_s=60)  # every card compared every pass
+    never touched; a relation a person adds between two mirrored issues is kept and counted held, the
+    person's comment counted held_comments."""
+    ctx = _ctx(tmp_path, monkeypatch, request)
     a, b = _mirrored(ctx)
     _, _, _, rid = ctx.expected()
     f = ctx.fake
     _plant(f.issues, "copied", **{k: v for k, v in f.issues[rid("card", a)].items() if k not in ("id", "_hide")})
     _plant(f.issues, "manual", **{**{k: v for k, v in f.issues[rid("card", a)].items() if k not in ("id", "_hide")},
                                   "description": "made by hand"})
-    _plant(f.comments, "by-person", issueId=rid("card", a), body="from a person", userId="person")
+    _plant(f.comments, "by-person", issueId=rid("card", a), body="from a person")
     _plant(f.relations, "to-manual", issueId=rid("card", a), relatedIssueId="manual", type="blocks")
     _plant(f.relations, "between", issueId=rid("card", b), relatedIssueId=rid("card", a), type="related")
     start = len(ctx.wire.log)
@@ -746,7 +730,8 @@ def test_a_ownership_is_by_id_and_author_never_by_marker_text(tmp_path, monkeypa
         assert foreign not in sent, foreign
     assert f.issues["copied"]["archivedAt"] is None and "by-person" in f.comments and "to-manual" in f.relations
     assert "between" in f.relations and "RelationDelete" not in ctx.wire.ops()
-    assert json.loads((ctx.home / "status.json").read_text(encoding="utf-8-sig"))[BOARD]["held"] == 1
+    status = json.loads((ctx.home / "status.json").read_text(encoding="utf-8-sig"))[BOARD]
+    assert status["held"] == 1 and status["held_comments"] == 1
     assert not ctx.alarms
 
 
@@ -755,7 +740,7 @@ def test_b_a_read_that_errors_concludes_nothing(tmp_path, monkeypatch, request):
     so the dirty card is compared again (the sweep is too long to be what repairs it)."""
     from hermes_cli.kanban_mirror_egress import synthetic_text as T
 
-    ctx = _ctx(tmp_path, monkeypatch, request, sweep_s=60 * 1_000_000)
+    ctx = _ctx(tmp_path, monkeypatch, request, sweep_share=0)
     a, _ = _mirrored(ctx)
     ctx.kb.add_comment(ctx.conn, a, "fixture", T(50, 5))
     ctx.converge()
@@ -781,7 +766,7 @@ def test_b_a_read_that_errors_concludes_nothing(tmp_path, monkeypatch, request):
     ctx.wire.fault("MirrorDetail", partial)
     before = len(ctx.wire.log)
     ctx.passes()
-    assert not {"CommentCreate", "CommentUpdate", "CommentDelete"} & set(ctx.wire.ops(before))
+    assert not {"CommentCreate", "CommentUpdate"} & set(ctx.wire.ops(before))
     ctx.passes()
     assert not ctx.diffs()
 
@@ -805,11 +790,10 @@ def test_b_every_child_page_is_read_before_a_conclusion(ctx):
     assert "CommentUpdate" in ops and "CommentCreate" not in ops and "MoreComments" in ops
     assert not ctx.diffs()
     ctx.kb.add_comment(ctx.conn, a, "fixture", T(80, 4))
-    ctx.sql("DELETE FROM task_comments WHERE id = ?", ctx.kb.list_comments(ctx.conn, a)[0].id)
     ctx.wire.fault("MoreComments", lambda *x: (200, {}, b'{"errors":[{"message":"page unavailable"}]}'))
     before = len(ctx.wire.log)
     ctx.passes()
-    assert not {"CommentCreate", "CommentDelete"} & set(ctx.wire.ops(before))
+    assert "CommentCreate" not in ctx.wire.ops(before)
     assert json.loads((ctx.home / "status.json").read_text(encoding="utf-8-sig"))[BOARD]["clean"] is False
     ctx.passes()
     assert not ctx.diffs()
@@ -906,7 +890,7 @@ def test_a_child_shown_foreign_by_the_detail_read_gets_no_request_after_it(tmp_p
     from hermes_cli import kanban_mirror_sender as ms
     from hermes_cli.kanban_mirror_egress import synthetic_text as T
 
-    ctx = _ctx(tmp_path, monkeypatch, request, sweep_s=60)  # every card compared every pass
+    ctx = _ctx(tmp_path, monkeypatch, request)
     a, _ = _mirrored(ctx)
     c = ctx.card(20)
     ctx.converge()
@@ -953,3 +937,164 @@ def test_a_pass_older_than_max_pass_s_ends_and_the_next_starts_with_a_fresh_list
     ctx.sender.run_pass()
     ops = ctx.wire.ops(start)
     assert ops.index("MirrorIssues") < ops.index("IssueUpdate") and not ctx.diffs(), ops
+
+
+# --- round 4 rulings (second-vendor read): one case per rule, each fails with its rule removed -----
+
+def _status(ctx: Ctx) -> dict:
+    return json.loads((ctx.home / "status.json").read_text(encoding="utf-8-sig"))[BOARD]
+
+
+def test_1_a_lost_marker_is_found_by_reading_the_id_the_create_names(ctx):
+    """Rule 1: the marker is gone from the remote description, so no listing shows the issue. The
+    create is answered duplicate-id; the sender reads that id, finds it in the team and updates it,
+    which restores the marker. The same case in another team gets no write and one alarm line."""
+    a, b = _mirrored(ctx)
+    _, _, _, rid = ctx.expected()
+    ctx.fake.issues[rid("card", a)]["description"] = ""
+    ctx.fake.issues[rid("card", b)].update(description="", teamId=OTHER_TEAM)
+    start = len(ctx.wire.log)
+    ctx.passes()
+    log = ctx.wire.log[start:]
+    assert [op for _, op, _, _ in log].count("IssueCreate") == 2
+    assert ctx.fake.issues[rid("card", a)]["description"].endswith(f"card={a}")
+    to_b = [op for _, op, v, _ in log if op in ("IssueUpdate", "IssueUnarchive", "IssueArchive")
+            and v.get("id") == rid("card", b)]
+    assert to_b == [] and len(ctx.alarms) == 1 and f"card={b}" in ctx.alarms[0]
+    ctx.fake.issues[rid("card", b)]["teamId"] = TEAM  # moved back by hand
+    ctx.passes()
+    assert not ctx.diffs()
+
+
+def test_2_a_card_the_projection_now_refuses_is_archived_an_error_is_not(ctx, monkeypatch):
+    """Rule 2: a definite refusal (non-synthetic title) archives the card's issue; a projection
+    error (the board unreadable for b) archives nothing and leaves the pass unclean."""
+    from hermes_cli import kanban_mirror_egress as eg
+
+    a, b = _mirrored(ctx)
+    c = ctx.card(20)
+    ctx.converge()
+    _, _, _, rid = ctx.expected()
+    ctx.sql("UPDATE tasks SET title = ? WHERE id = ?", "alpha nas-07.internal", c)
+    real = eg.prepare
+
+    def unreadable_for_b(conn, board, ids, **kw):
+        ids = list(ids)
+        return (None, eg.Outcome(False, eg.SOURCE_UNREADABLE)) if b in ids else real(conn, board, ids, **kw)
+    monkeypatch.setattr(eg, "prepare", unreadable_for_b)
+    ctx.passes()
+    assert ctx.fake.issues[rid("card", c)]["archivedAt"] is not None
+    assert ctx.fake.issues[rid("card", a)]["archivedAt"] is None and ctx.fake.issues[rid("card", b)]["archivedAt"] is None
+    assert _status(ctx)["refused"] == 1 and _status(ctx)["clean"] is False
+
+
+def test_3_child_work_is_bounded_and_rotates_so_every_card_is_reached(ctx, monkeypatch):
+    """Rule 3: a fully dirty board of 12 cards with child work for 4 cards a pass: no pass compares
+    more than 4, the cursor reaches every card in 3 passes, the watermark does not move while dirty
+    cards were left uncompared, and the first clean lap moves it. Then remote drift on any card is
+    repaired by the sweep alone within ceil(12 / 4) passes."""
+    from hermes_cli import kanban_mirror_sender as ms
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    monkeypatch.setattr(ms.Sender, "_cap", lambda self, pages: 4)
+    for n in range(12):
+        ctx.kb.add_comment(ctx.conn, ctx.card(n * 10), "fixture", T(n, 4))
+
+    def compared(n):
+        out = []
+        for _ in range(n):
+            before = len(ctx.wire.log)
+            ctx.passes()
+            out.append({i for _, op, v, _ in ctx.wire.log[before:] if op == "MirrorDetail" for i in v["ids"]})
+        return out
+    first = compared(3)
+    assert all(len(p) <= 4 for p in first) and len(set().union(*first)) == 12 and not ctx.diffs()
+    assert _status(ctx)["revision"] == 0 and _status(ctx)["swept_at"] is None
+    compared(3)  # the first clean lap ends: every card compared since it began
+    assert _status(ctx)["revision"] > 0 and _status(ctx)["swept_at"] is not None
+    for c in ctx.fake.comments.values():
+        c["body"] = "drifted"
+    later = compared(3)
+    assert all(len(p) <= 4 for p in later) and not ctx.diffs()
+
+
+def test_6_every_relation_page_is_read_and_a_short_read_concludes_nothing(ctx):
+    """Rule 6: relations are read to their last page (one relation a page here): a wanted relation
+    past page one is not sent again, a removed link past page one is counted held, and a page that
+    errors means no child work for that card and an unclean pass. A listing answered 408 with an
+    empty body concludes nothing either."""
+    from hermes_cli.kanban_mirror_egress import synthetic_text as T
+
+    ctx.fake.child_page["relations"] = 1
+    a = ctx.card(1)
+    kids = [ctx.card(10 * n) for n in (1, 2, 3)]
+    for k in kids:
+        ctx.kb.link_tasks(ctx.conn, a, k)
+    ctx.converge()
+    before = len(ctx.wire.log)
+    ctx.passes()
+    ops = ctx.wire.ops(before)
+    assert "MoreRelations" in ops and "RelationCreate" not in ops
+    ctx.kb.unlink_tasks(ctx.conn, a, kids[-1])
+    ctx.held.append((a, "blocks", kids[-1]))
+    ctx.passes()
+    assert _status(ctx)["held"] == 1
+    ctx.kb.add_comment(ctx.conn, a, "fixture", T(5, 4))
+    ctx.wire.fault("MoreRelations", lambda *x: (200, {}, b'{"errors":[{"message":"page unavailable"}]}'))
+    before = len(ctx.wire.log)
+    ctx.passes()
+    assert "CommentCreate" not in ctx.wire.ops(before) and _status(ctx)["clean"] is False
+    ctx.wire.fault("MirrorIssues", lambda *x: (408, {}, b"{}"))
+    before = len(ctx.wire.log)
+    ctx.passes()
+    assert ctx.wire.ops(before) == ["MirrorIssues"] and _status(ctx)["clean"] is False
+    ctx.passes()
+    assert not ctx.diffs()
+
+
+def test_7_an_id_seen_in_another_team_stays_denied_for_the_rest_of_the_pass(ctx):
+    """Rule 7: the first listing shows c in another team; a create makes the pass list again and
+    that reply shows c in the team (a stale team field). c stays denied: no write names it, not even
+    as the endpoint of the relation a -> c the pass now wants."""
+    from hermes_cli import kanban_mirror_sender as ms
+
+    a, c = ctx.card(1), ctx.card(20)
+    ctx.converge()
+    _, _, _, rid = ctx.expected()
+    ctx.kb.link_tasks(ctx.conn, a, c, kind="derived-from")
+    ctx.card(30)  # a create: the pass lists a second time
+
+    def foreign_then_back(*args):
+        from hermes_cli import linear_client as lc
+
+        ctx.fake.issues[rid("card", c)]["teamId"] = OTHER_TEAM
+        try:
+            return lc.http_post(*args)
+        finally:
+            ctx.fake.issues[rid("card", c)]["teamId"] = TEAM
+    ctx.wire.fault("MirrorIssues", foreign_then_back)
+    start = len(ctx.wire.log)
+    ctx.passes()
+    first = next(i for i in range(start, len(ctx.wire.log)) if ctx.wire.log[i][1] == "MirrorIssues")
+    sent = [(op, v) for _, op, v, _ in ctx.wire.log[first + 1:] if op in ms._MUTATIONS]
+    assert sent and not [op for op, v in sent if rid("card", c) in json.dumps(v)], sent
+    assert ctx.wire.ops(start).count("MirrorIssues") == 2
+    assert len(ctx.alarms) == 1 and f"card={c}" in ctx.alarms[0]
+    ctx.passes()
+    assert not ctx.diffs()
+
+
+def test_8_a_token_mint_429_is_pacing_not_an_auth_failure(ctx, monkeypatch):
+    """Rule 8: the token endpoint's 429 waits out its Retry-After and the pass goes on; no alarm."""
+    ctx.card(1)
+    real, mints = ctx.fake._handle, []
+
+    def handle(path, headers, raw):
+        if path == "/oauth/token":
+            mints.append(ctx.clock.now())
+            if len(mints) == 1:
+                return 429, {"error": "slow down"}, {"Retry-After": "120"}
+        return real(path, headers, raw)
+    monkeypatch.setattr(ctx.fake, "_handle", handle)
+    ctx.passes()
+    assert len(mints) == 2 and mints[1] - mints[0] >= 120 and not ctx.alarms and not ctx.diffs()

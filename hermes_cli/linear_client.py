@@ -21,7 +21,21 @@ class TeamPinViolation(Exception):
 
 
 class TokenRefused(Exception):
-    """The token endpoint did not return a token (the message names only the HTTP status)."""
+    """The token endpoint refused the credentials (the message names only the HTTP status)."""
+
+
+class TokenPaced(Exception):
+    """The token endpoint answered 429: pacing, not refusal; try again after ``wait`` seconds."""
+
+    def __init__(self, wait: float) -> None:
+        super().__init__(f"token mint paced for {wait:.0f} s")
+        self.wait = wait
+
+
+def retry_after(headers: dict, default: float) -> float:
+    """A numeric Retry-After in seconds, else ``default``."""
+    value = headers.get("retry-after", "")
+    return float(value) if value.replace(".", "", 1).isdigit() else default
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -46,17 +60,22 @@ def http_post(url: str, body: bytes, headers: dict[str, str], timeout: float = 6
 
 
 def mint_token(token_url: str, client_id: str, client_secret: str) -> str:
-    """Client-credentials token. Raises :class:`TokenRefused` naming only the HTTP status: the body
-    of an odd reply may carry a secret."""
+    """Client-credentials token. Raises :class:`TokenPaced` on 429 (with its Retry-After),
+    :class:`TokenRefused` on 400/401/403 or a 200 without a token, and OSError on anything else
+    (a transient failure). Messages name only the HTTP status: an odd reply's body may carry a secret."""
     form = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": client_id,
                                    "client_secret": client_secret, "scope": "read,write"}).encode()
-    status, _, raw = http_post(token_url, form, {"Content-Type": "application/x-www-form-urlencoded"})
+    status, headers, raw = http_post(token_url, form, {"Content-Type": "application/x-www-form-urlencoded"})
+    if status == 429:
+        raise TokenPaced(retry_after(headers, 60.0))
     try:
         token = json.loads(raw).get("access_token")
     except (ValueError, AttributeError):
         token = None
-    if status != 200 or not token:
+    if status in (400, 401, 403) or (status == 200 and not token):
         raise TokenRefused(f"token mint returned HTTP {status} (body not shown)")
+    if status != 200:
+        raise OSError(f"token mint returned HTTP {status} (body not shown)")
     return token
 
 
@@ -116,7 +135,10 @@ def graphql(post: Callable, url: str, token: str, op: str, query: str, variables
     payload = payload if isinstance(payload, dict) else None
     errors = (payload or {}).get("errors") or []
     codes = {str(((e or {}).get("extensions") or {}).get("code")) for e in errors}
-    return Reply(status, headers, (payload.get("data") or {}) if payload is not None else None,
+    # An answer only from a successful HTTP status carrying data or GraphQL errors: anything else
+    # (a 408 with ``{}``, a 4xx envelope) is an unknown outcome, never an empty result.
+    answered = 200 <= status < 300 and payload is not None and (isinstance(payload.get("data"), dict) or bool(errors))
+    return Reply(status, headers, (payload.get("data") or {}) if answered else None,
                  " ".join(str((e or {}).get("message")) for e in errors).lower(),
                  status == 429 or "RATELIMITED" in codes,
                  status in (401, 403) or bool(codes & {"AUTHENTICATION_ERROR", "FORBIDDEN", "UNAUTHENTICATED"}))
@@ -127,7 +149,7 @@ class Pacer:
     quotas, plus Retry-After. ``cost`` is an estimate until the reply's X-Complexity replaces it."""
 
     def __init__(self, requests_per_hour: int, complexity_per_hour: int, share: float,
-                 now: Callable[[], float] = time.time) -> None:
+                 now: Callable[[], float] = time.monotonic) -> None:
         self.max_requests, self.max_points = requests_per_hour * share, complexity_per_hour * share
         self.now, self.sent, self.until = now, deque(), 0.0
 
@@ -144,6 +166,4 @@ class Pacer:
     def reply(self, reply: Reply) -> None:
         if reply.headers.get("x-complexity", "").isdigit() and self.sent:
             self.sent[-1][1] = int(reply.headers["x-complexity"])
-        retry = reply.headers.get("retry-after", "")
-        wait = float(retry) if retry.replace(".", "", 1).isdigit() else 60.0 if reply.limited else 0.0
-        self.until = max(self.until, self.now() + wait)
+        self.until = max(self.until, self.now() + retry_after(reply.headers, 60.0 if reply.limited else 0.0))
