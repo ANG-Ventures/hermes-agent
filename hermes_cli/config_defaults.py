@@ -1778,6 +1778,11 @@ DEFAULT_CONFIG = {
         # through the unchanged-file dedup and, if still over, drops the oldest entries (0 = keep
         # the ledger append-only forever, the previous behaviour).
         "ledger_max_bytes": 5 * 1024 * 1024,
+        # Local BM25 skill discovery (tools/skill_search.py), two independent switches; only a
+        # literal true in config.yaml turns either on. search: the skill_search tool.
+        # suggestions: up to 3 optional skill hints on each incoming user message (never loads).
+        "search": {"enabled": False},
+        "suggestions": {"enabled": False},
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks

@@ -21,7 +21,7 @@ WRITE_TOOLS = {"write_file", "patch", "skill_manage", "terminal", "execute_code"
     "name, expected",
     [
         ("file_read", {"read_file", "search_files"}),
-        ("skills_read", {"skills_list", "skill_view"}),
+        ("skills_read", {"skills_list", "skill_view", "skill_search"}),
     ],
 )
 def test_readonly_toolset_resolves_exactly(name, expected):

@@ -204,6 +204,31 @@ Level 2: skill_view(name, path)  → Specific reference file       (varies)
 
 The agent only loads the full skill content when it actually needs it.
 
+### Skill search and skill hints (optional, off by default)
+
+Two independent switches add local keyword discovery on top of the listing. Neither changes
+`skills_list`, `skill_view` or the skills index in the system prompt.
+
+```yaml
+skills:
+  search:
+    enabled: false       # true: adds the skill_search(query, limit=5) tool
+  suggestions:
+    enabled: false       # true: up to 3 optional skill hints per incoming user message
+```
+
+- `skill_search` ranks the skills this session can already load (the `skills_list` set, with
+  disabled, platform and quarantine rules applied) by BM25 over their names, descriptions,
+  `SKILL.md` text and `references/*.md`. It runs locally: no network, no embeddings. Results
+  are names, category and a short description; load one with `skill_view(name)`. It joins the
+  `skills` and `skills_read` toolsets, so a profile, worker or subagent without those toolsets
+  never sees it.
+- Hints use the same ranker on each new user message and attach at most three clear matches
+  to that message's API copy. Nothing is loaded, the saved message is unchanged, a skill is
+  hinted at most once per session, and hints only appear when `skill_view` is available.
+- Only a literal `true` turns a feature on. A new session picks up the change.
+- Rollback: set the switch back to `false` (or delete it) and start a new session.
+
 ## SKILL.md Format
 
 ```markdown
