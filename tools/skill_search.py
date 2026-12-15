@@ -309,24 +309,23 @@ def _doc_terms(entry: Dict[str, Any], roots: List[Path], used: Optional[list] = 
     return result
 
 
-def _resolve_redirects(entries: List[Dict[str, Any]], trusted: List[bool]) -> Tuple[List[int], List[bool]]:
+def _resolve_redirects(entries: List[Dict[str, Any]], by_name: Dict[str, int],
+                       trusted: List[bool]) -> Tuple[List[int], List[bool]]:
     """``(canon, invalid)``. ``canon[i]`` is the entry whose public metadata stands for entry
-    ``i``: its ``metadata.hermes.redirect_to`` target when that names exactly one entry of this
-    same visible catalog, both files were read inside the authorized roots, it is not ``i``
-    itself and the target declares no redirect of its own (no chains, no cycles). Anything else
-    (missing / disabled / gated target, non-string or conflicting value) leaves ``i`` as itself
-    and sets ``invalid[i]``, which keeps it out of hints. Names only: no path is ever followed."""
-    by_name: Dict[str, List[int]] = {}
-    for i, entry in enumerate(entries):
-        by_name.setdefault(entry["name"], []).append(i)
+    ``i``: its ``metadata.hermes.redirect_to`` target when that names an entry of this same
+    visible catalog that a bare-name ``skill_view`` loads (no other file claims the name), both
+    files were read inside the authorized roots, it is not ``i`` itself and the target declares
+    no redirect of its own (no chains, no cycles). Anything else (missing / disabled / gated /
+    ambiguous target, non-string value) leaves ``i`` as itself and sets ``invalid[i]``, which
+    keeps it out of hints. Names only: no path is ever followed."""
     canon, invalid = list(range(len(entries))), [False] * len(entries)
     for i, entry in enumerate(entries):
         if "_redirect_to" not in entry:
             continue
         target = entry["_redirect_to"]
-        found = by_name.get(target, []) if isinstance(target, str) else []
-        j = found[0] if len(found) == 1 else None
-        if j is None or j == i or not trusted[i] or not trusted[j] or "_redirect_to" in entries[j]:
+        j = by_name.get(target) if isinstance(target, str) else None
+        if (j is None or j == i or not trusted[i] or not trusted[j] or "_redirect_to" in entries[j]
+                or entries[j].get("_view_ambiguous")):
             invalid[i] = True
         else:
             canon[i] = j
@@ -336,12 +335,10 @@ def _resolve_redirects(entries: List[Dict[str, Any]], trusted: List[bool]) -> Tu
 class _Index:
     """Postings-list BM25 index over the visible skill entries."""
 
-    def __init__(self, entries: List[Dict[str, Any]], docs: List[Counter],
-                 trusted: Optional[List[bool]] = None):
+    def __init__(self, entries: List[Dict[str, Any]], docs: List[Counter], trusted: List[bool]):
         self.entries = entries
         self.by_name = {e["name"]: i for i, e in enumerate(entries)}
-        self.canon, self.redirect_invalid = _resolve_redirects(
-            entries, trusted if trusted is not None else [False] * len(entries))
+        self.canon, self.redirect_invalid = _resolve_redirects(entries, self.by_name, trusted)
         self.meta = [frozenset(tokenize(f"{e['name'].replace('-', ' ')} {e.get('description') or ''}"))
                      for e in entries]
         self.lengths = [sum(d.values()) for d in docs]
@@ -600,9 +597,12 @@ def _ranked(query: str, limit: int, *, wait: bool = True) -> List[Tuple[float, D
     out: List[Tuple[float, Dict[str, Any], int, bool]] = []
     seen: set = set()
     for score, i, hits, meta_hit in rows:
-        c = index.canon[i]
-        # A delete deeper than the directory signature sees is still never served.
-        if c in seen or not _present(index, i):
+        # A delete deeper than the directory signature sees is still never served. A stub whose
+        # destination vanished that way is served as itself until the index rebuilds.
+        if not _still_present(index.entries[i]):
+            continue
+        c = index.canon[i] if _present(index, i) else i
+        if c in seen:
             continue
         seen.add(c)
         out.append((score, index.entries[c], hits, meta_hit))

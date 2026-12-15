@@ -241,6 +241,10 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
         return [_public_skill_entry(s, with_paths) for s in cached[2]]
     skills = []
     seen_names: set = set()
+    # Names a bare-name skill_view may refuse as ambiguous: claimed (frontmatter name or dir
+    # name, gated or not) by more than one distinct file. Read only by redirect validation.
+    claims: Dict[str, Path] = {}
+    ambiguous: set = set()
     for scan_dir in dirs_to_scan:  # project dirs go through the quarantine chokepoint
         _iter = iter_project_skill_files if scan_dir in project_dirs else lambda d: iter_skill_index_files(d, "SKILL.md")
         for skill_md in _iter(scan_dir):
@@ -248,6 +252,10 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
                 continue
             try:
                 frontmatter, body = _parse_frontmatter(_read_skill_text(skill_md)[:4000])
+                for claim in {str(frontmatter.get("name", skill_md.parent.name))[:MAX_NAME_LENGTH], skill_md.parent.name}:
+                    first = claims.setdefault(claim, skill_md)
+                    if first != skill_md and os.path.realpath(first) != os.path.realpath(skill_md):
+                        ambiguous.add(claim)
                 if not skill_matches_platform(frontmatter) or not skill_matches_environment(frontmatter) or not skill_matches_apps(frontmatter):
                     continue
                 name = frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH]
@@ -272,6 +280,9 @@ def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -
                 logger.debug("Failed to read skill file %s: %s", skill_md, e)
             except Exception as e:
                 logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
+    for entry in skills:
+        if entry["name"] in ambiguous:
+            entry["_view_ambiguous"] = True
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
     _SKILLS_CACHE[cache_key] = (signature, now, skills)

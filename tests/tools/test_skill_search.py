@@ -973,7 +973,7 @@ def test_redirect_non_alias_queries_unchanged(home, redirect_corpus, monkeypatch
     with_redirects = {q: [(s, e["name"]) for s, e in ss.rank_skills(q, 20)] for q in queries}
     hints_with = {q: ss.build_skill_hints(q) for q in queries}
     monkeypatch.setattr(ss, "_resolve_redirects",
-                        lambda entries, trusted: (list(range(len(entries))), [False] * len(entries)))
+                        lambda entries, by_name, trusted: (list(range(len(entries))), [False] * len(entries)))
     ss.clear_cache()
     st._SKILLS_CACHE.clear()
     for q in queries:
@@ -1015,3 +1015,74 @@ def test_redirect_out_of_root_source_not_routed(home, tmp_path):
     (root / "old" / "lychee-old" / "SKILL.md").symlink_to(outside / "SKILL.md")
     got = _names(ss.skill_search("lychee orchard old", limit=3))
     assert "lychee-old" in got  # routing from a file outside the authorized roots is ignored
+
+
+
+def _kumquat_pair(root, target="current-procedure"):
+    _fillers(root)
+    _write_skill(root, "ops", target, "current procedure", body="current procedure steps")
+    _write_redirect(root, "ops", "old-procedure", "old procedure kumquat orchard", target,
+                    body="kumquat orchard procedure")
+
+
+def test_redirect_target_deleted_below_signature_serves_stub(home, monkeypatch):
+    """Prism 923e9418b27c: a destination unlinked deeper than the directory signature sees must
+    not hide the still-present stub from an explicit search while the warm index lives (no TTL
+    wait); it is never hinted meanwhile, and restoring the file restores the routing."""
+    root = home / "skills"
+    _kumquat_pair(root)
+    _warm()
+    q = "kumquat orchard procedure"
+    assert _names(ss.skill_search("kumquat", limit=3)) == ["current-procedure"]  # warm mapping
+    assert ss.build_skill_hints(q)[1] == ["current-procedure"]
+    md = root / "ops" / "current-procedure" / "SKILL.md"
+    saved = md.read_text()
+    index = ss._get_index()
+    md.unlink()
+    assert ss._get_index() is index  # same warm index: nothing rebuilt, no TTL lapse
+    assert _names(ss.skill_search("kumquat", limit=3)) == ["old-procedure"]
+    assert "current-procedure" not in ss.skill_search("kumquat", limit=3)
+    assert ss.build_skill_hints(q) == ("", [])  # no automatic stale hint
+    md.write_text(saved)
+    assert ss._get_index() is index
+    assert _names(ss.skill_search("kumquat", limit=3)) == ["current-procedure"]
+    assert ss.build_skill_hints(q)[1] == ["current-procedure"]
+
+
+def test_redirect_to_name_skill_view_finds_ambiguous_is_ignored(home, tmp_path, monkeypatch):
+    """Prism f9c9146ef41c: the listing keeps the first of two different same-named skills (local
+    and external), but skill_view refuses the bare name. Search, hints and view never route to
+    that name; the stub stays itself. A unique target in the same catalog still routes."""
+    root = home / "skills"
+    _kumquat_pair(root)
+    ext = tmp_path / "ext"
+    _write_skill(ext, "ops", "current-procedure", "current procedure external", body="external copy")
+    _write_skill(root, "ops", "unique-procedure", "unique procedure", body="unique procedure steps")
+    _write_redirect(root, "ops", "older-procedure", "older procedure lychee grove", "unique-procedure",
+                    body="lychee grove procedure")
+    monkeypatch.setattr("agent.skill_utils.get_external_skills_dirs", lambda: [ext])
+    st._SKILLS_CACHE.clear()
+    assert "Ambiguous skill name" in registry.dispatch("skill_view", {"name": "current-procedure"})
+    got = _names(registry.dispatch("skill_search", {"query": "kumquat", "limit": 1}))
+    assert got == ["old-procedure"]
+    assert json.loads(registry.dispatch("skill_view", {"name": got[0]}))["success"] is True
+    assert "old-procedure" in _names(ss.skill_search("kumquat orchard procedure", limit=5))  # not folded away
+    _warm()
+    assert ss.build_skill_hints("kumquat orchard procedure") == ("", [])
+    # control: a unique target is routed, hinted and loadable
+    got = _names(registry.dispatch("skill_search", {"query": "lychee", "limit": 1}))
+    assert got == ["unique-procedure"]
+    assert json.loads(registry.dispatch("skill_view", {"name": "unique-procedure"}))["success"] is True
+    assert ss.build_skill_hints("lychee grove procedure")[1] == ["unique-procedure"]
+
+
+def test_redirect_to_same_skill_seen_through_symlink_still_routes(home):
+    """Two views of ONE file (a symlinked directory) are not ambiguous to skill_view."""
+    root = home / "skills"
+    _kumquat_pair(root)
+    (root / "alias").mkdir()
+    (root / "alias" / "current-procedure").symlink_to(root / "ops" / "current-procedure")
+    assert json.loads(registry.dispatch("skill_view", {"name": "current-procedure"}))["success"] is True
+    assert _names(ss.skill_search("kumquat", limit=1)) == ["current-procedure"]
+    _warm()
+    assert ss.build_skill_hints("kumquat orchard procedure")[1] == ["current-procedure"]
