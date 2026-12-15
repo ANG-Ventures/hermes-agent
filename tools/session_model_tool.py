@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""``session_model``: the agent reads or changes ITS OWN gateway session's model and reasoning
-effort when the user asks for it in chat ("switch yourself to neon, high effort").
+"""``session_model``: the agent reads or changes ITS OWN gateway session's model, reasoning
+effort and speed tier when the user asks for it in chat ("switch yourself to neon, high effort",
+"priority speed").
 
-The change goes through the user's own ``/model`` and ``/reasoning`` handlers, unchanged: the tool
-resolves the target with the same resolver (so an unknown name gets the exact ``/model`` refusal
-now), then queues ``/model <target> --session`` and ``/reasoning <level>`` to run at this session's
-next turn boundary, after the current reply is delivered. The running turn never changes model;
+The change goes through the user's own ``/model``, ``/reasoning`` and ``/fast`` handlers, unchanged:
+the tool resolves the target with the same resolver (so an unknown name gets the exact ``/model``
+refusal now) and gates the speed tier on the route it will run on, then queues
+``/model <target> --session``, ``/reasoning <level>`` and ``/fast <tier>`` (session-scoped; never
+``--global``) to run at this session's next turn boundary, after the current reply is delivered.
+Every part is validated before anything is queued, so a refused part queues nothing. The running turn never changes model;
 the handlers post their usual confirmation lines to the chat when they run.
 
 Gateway sessions only: cron jobs, kanban workers and delegate children have their own model
@@ -23,16 +26,34 @@ from tools.registry import registry, tool_error
 # Consent: every change needs the user's own words in THIS turn's message, not negated. The words
 # for each effort level (skill reasoning-effort-controls: xhigh/max only on request).
 _EFFORT_WORDS = {
-    "minimal": r"minimal|min|none|off|no reasoning", "low": r"low", "medium": r"medium|med|mid",
+    # "fast mode off" / "turn off fast" switch the speed tier, not reasoning.
+    "minimal": r"minimal|min|none|(?<!fast )(?<!mode )off(?!\s+fast)|no reasoning", "low": r"low", "medium": r"medium|med|mid",
     # "extra high" / "x high" name xhigh, so their second word is not consent to plain high.
     "high": r"(?<!extra )(?<!\bx )high", "xhigh": r"x[- ]?high|extra[- ]?high", "max": r"max(?:imum)?",
-    "ultra": r"ultra",
+    "ultra": r"ultra(?![- ]?fast)",  # "ultra fast" names the speed tier, not the effort
 }
 # A negation shortly before the word in the same clause ("do not use max", "no opus") withdraws it.
 # Contractions take either apostrophe (smart keyboards send U+2019): don't, don’t, won’t, dont.
 _NEGATION = re.compile(
     r"\b(?:no|not|never|\w*n['\u2019]t|dont|do not|without|avoid|instead of|stop)\b[^.!?;,]{0,24}$", re.I)
 _LOOP_WAIT_S = 15.0
+
+# Speed: the tool's argument words -> the /fast argument queued (cold is not offered here).
+_SPEED_ALIASES = {
+    "fast": "fast", "priority": "fast", "on": "fast",
+    "ultrafast": "ultrafast", "ultra fast": "ultrafast", "ultra-fast": "ultrafast",
+    "normal": "normal", "standard": "normal", "default": "normal", "off": "normal",
+    "auto": "auto",
+}
+# The user's words for each tier. "ultra fast" is not consent to plain fast, and "turn fast mode
+# off" / "disable fast" name normal, never fast.
+_SPEED_WORDS = {
+    "ultrafast": r"ultra[- ]?fast",
+    "fast": r"(?<!ultra )(?<!ultra-)(?<!off )(?<!disable )fast(?!\s+(?:mode\s+)?off)|priority",
+    "normal": (r"normal|standard|regular|(?:turn|switch)(?:ing)?\s+(?:fast(?:\s+mode)?\s+)?off(?:\s+fast)?"
+               r"|disable\s+fast"),
+    "auto": r"auto",
+}
 
 
 def _runner():
@@ -151,6 +172,41 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
     return level, None
 
 
+def normalize_speed(speed: str, user_text: str) -> tuple[str | None, str | None]:
+    """``(tier, None)`` to pass to ``/fast``, or ``(None, refusal)``. The tier must be named (not
+    negated) in this turn's user message, and no other tier may be: a message naming two tiers is
+    ambiguous and is refused rather than guessed (never a silent downgrade)."""
+    raw = re.sub(r"[\s_]+", " ", (speed or "").strip().lower())
+    tier = _SPEED_ALIASES.get(raw)
+    if tier is None:
+        return None, (f"speed '{speed}' is not offered; use fast (priority), ultrafast (ultra fast), "
+                      "normal or auto.")
+    named = {name for name, words in _SPEED_WORDS.items() if user_asked_for(words, user_text)}
+    if tier not in named:
+        return None, (f"speed '{tier}' is set only when the user asks for it in this message; "
+                      "ask the user.")
+    if len(named) > 1:
+        return None, (f"the user's message names more than one speed ({', '.join(sorted(named))}); "
+                      "ask which one.")
+    return tier, None
+
+
+def _run_coro(runner, factory):
+    """Await ``factory()`` on the gateway loop from this tool thread (or run it here when no loop
+    is running) and return its result."""
+    import asyncio
+
+    loop = getattr(runner, "_gateway_loop", None)
+    if loop is None or not loop.is_running():
+        return asyncio.run(factory())
+    fut = asyncio.run_coroutine_threadsafe(factory(), loop)
+    try:
+        return fut.result(timeout=_LOOP_WAIT_S)
+    except concurrent.futures.TimeoutError:
+        fut.cancel()
+        raise
+
+
 def _call_on_loop(runner, fn):
     """Run sync ``fn`` on the gateway loop (in this thread's context) and return its result.
     On a timeout ``fn`` is cancelled if it has not started, so a refused call never queues late."""
@@ -175,7 +231,7 @@ def _call_on_loop(runner, fn):
         raise
 
 
-def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
+def session_model_tool(action: str, model: str = "", effort: str = "", speed: str = "") -> str:
     refusal = _refusal()
     if refusal:
         return tool_error(refusal)
@@ -189,9 +245,10 @@ def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
         return json.dumps({"success": True, **runner._agent_route_status(session_key)}, ensure_ascii=False)
     if action != "set":
         return tool_error("action must be 'get' or 'set'.")
-    model, effort = (model or "").strip(), (effort or "").strip()
-    if not model and not effort:
-        return tool_error("set needs a model, an effort, or both.")
+    model, effort, speed = (model or "").strip(), (effort or "").strip(), (speed or "").strip()
+    if not model and not effort and not speed:
+        return tool_error("set needs a model, an effort, a speed, or any of them.")
+    model_result = None
 
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
@@ -205,6 +262,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
+        model_result = result
         commands.append(f"/model {model} --session")
         out["model"] = {"requested": model, "provider": result.target_provider, "model": result.new_model}
         if getattr(result, "warning_message", None):
@@ -215,6 +273,19 @@ def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
             return tool_error(error)
         commands.append(f"/reasoning {level}")
         out["effort"] = {"requested": effort, "level": level}
+    if speed:
+        tier, error = normalize_speed(speed, _current_user_text(runner, session_key))
+        if error is not None:
+            return tool_error(error)
+        try:  # the route the tier will run on: the queued model's when one is, else the session's
+            refused = _run_coro(runner, lambda: runner._preview_agent_speed_switch(
+                session_key, tier, model_result=model_result))
+        except Exception as exc:
+            return tool_error(f"could not check the speed tier on this route: {type(exc).__name__}: {exc}")
+        if refused:
+            return tool_error(refused)
+        commands.append(f"/fast {tier}")  # after /model: the handler gates on the new route
+        out["speed"] = {"requested": speed, "tier": tier}
     try:
         user_id = get_session_env("HERMES_SESSION_USER_ID", "")
         refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(session_key, commands, user_id=user_id))
@@ -222,7 +293,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "") -> str:
         return tool_error(f"could not queue the switch: {type(exc).__name__}: {exc}")
     if refused:
         return tool_error(refused)
-    out["note"] = ("/model and /reasoning post their confirmation lines to the chat when they run; "
+    out["note"] = ("/model, /reasoning and /fast post their confirmation lines to the chat when they run; "
                    "call action=get on the next turn to read back what landed.")
     return json.dumps(out, ensure_ascii=False)
 
@@ -235,13 +306,14 @@ def check_session_model_requirements() -> bool:
 SESSION_MODEL_SCHEMA = {
     "name": "session_model",
     "description": (
-        "Read or change the model and reasoning effort of THIS chat session, when the user asks "
-        "for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning'). 'set' "
-        "takes effect after your current reply, through the same path as the user's /model and "
-        "/reasoning, for this session only; your current turn keeps its model. Report the "
-        "resolved provider/model/effort from the result, or its refusal text verbatim. 'get' "
-        "returns the effective route and where each part comes from. Effort xhigh/max/ultra only "
-        "when the user asked for it in this message."
+        "Read or change the model, reasoning effort and speed tier of THIS chat session, when the "
+        "user asks for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning', "
+        "'priority speed', 'ultra fast'). 'set' takes effect after your current reply, through the "
+        "same path as the user's /model, /reasoning and /fast, for this session only; your current "
+        "turn keeps its model. Report the resolved provider/model/effort/speed from the result, or "
+        "its refusal text verbatim; a refused part changes nothing. 'get' returns the effective "
+        "route and where each part comes from. Effort xhigh/max/ultra and any speed only when the "
+        "user asked for it in this message."
     ),
     "parameters": {
         "type": "object",
@@ -257,6 +329,12 @@ SESSION_MODEL_SCHEMA = {
                 "description": "For set: anything /reasoning accepts (minimal, low, medium, high, xhigh, max). "
                                "'none' maps to minimal.",
             },
+            "speed": {
+                "type": "string",
+                "description": "For set: fast (alias priority), ultrafast (alias 'ultra fast'), normal, or auto. "
+                               "Refused when this session's route (or the model being switched to) "
+                               "does not support the tier; never substitute another tier.",
+            },
         },
         "required": ["action"],
     },
@@ -266,6 +344,7 @@ SESSION_MODEL_SCHEMA = {
 registry.register(
     name="session_model", toolset="session_model", schema=SESSION_MODEL_SCHEMA,
     handler=lambda args, **kw: session_model_tool(
-        action=args.get("action", ""), model=args.get("model", ""), effort=args.get("effort", "")),
+        action=args.get("action", ""), model=args.get("model", ""), effort=args.get("effort", ""),
+        speed=args.get("speed", "")),
     check_fn=check_session_model_requirements, emoji="🔀",
 )

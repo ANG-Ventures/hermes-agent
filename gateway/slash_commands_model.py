@@ -966,8 +966,35 @@ class GatewayModelCommandsMixin:
             return None, t("gateway.model.error_prefix", error=result.error_message)
         return result, None
 
+    async def _preview_agent_speed_switch(self, session_key: str, value: str, model_result=None) -> Optional[str]:
+        """Gate ``/fast <value>`` for ``session_key`` WITHOUT committing anything: the refusal line
+        the typed handler would reply with, or None. With ``model_result`` (a ``/model`` preview
+        queued ahead of it) the verdict is the TARGET route's, so a model+speed request that the
+        new route cannot serve is refused whole instead of landing the model alone."""
+        selection = _FAST_SELECTIONS.get(value)
+        if selection is None:
+            return t("gateway.fast.unknown_arg", arg=value)
+        tier = selection[0]
+        if tier is None:
+            return None  # normal: no tier is sent, nothing to gate
+        if model_result is not None:
+            from hermes_cli.models import fast_gate_base_url, resolve_fast_mode_capability
+
+            verdict = resolve_fast_mode_capability(
+                model=model_result.new_model, provider=model_result.target_provider,
+                api_mode=model_result.api_mode, tier="ultrafast" if tier == "ultrafast" else None,
+                base_url=fast_gate_base_url(model_result.target_provider, model_result.base_url))
+            return None if verdict.supported else t("gateway.fast.route_unavailable", reason=verdict.reason)
+        source = self._agent_route_source(session_key)
+        if source is None:
+            return "this session has no routing origin; ask the user to type /fast instead"
+        ctx = await self._fast_route_context(MessageEvent(text=f"/fast {value}", source=source), session_key)
+        if ctx is None:
+            return t("gateway.fast.preference_unavailable", route="<unreadable>")
+        return self._fast_selection_refusal(tier, False, ctx)
+
     def _queue_agent_route_request(self, session_key: str, commands: list, *, user_id: str = "") -> Optional[str]:
-        """Run ``commands`` (``/model ... --session``, ``/reasoning <level>``) through the typed
+        """Run ``commands`` (``/model ... --session``, ``/reasoning <level>``, ``/fast <tier>``) through the typed
         handlers at this session's next turn boundary: as the adapter's post-delivery callback,
         after the running turn's reply is sent and before the next message is taken. The running
         turn keeps its model. Returns None when queued, else the refusal line. Call ON the loop.
@@ -1014,6 +1041,7 @@ class GatewayModelCommandsMixin:
             for text in request["commands"]:
                 event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
                 handler = (self._handle_model_command if text.startswith("/model")
+                           else self._handle_fast_command if text.startswith("/fast")
                            else self._handle_reasoning_command)
                 try:
                     reply = await handler(event)
@@ -1080,11 +1108,32 @@ class GatewayModelCommandsMixin:
         live_rc = getattr(live, "reasoning_config", None) if live is not None else None
         if isinstance(live_rc, dict):  # what the live agent object sends now
             effort["serving_now"] = "none" if live_rc.get("enabled") is False else live_rc.get("effort", "medium")
-        status = {"model": model, "effort": effort}
+        status = {"model": model, "effort": effort, "speed": self._agent_speed_status(session_key, live)}
         pending = (self.__dict__.get("_agent_route_requests") or {}).get(session_key)
         if pending:
             status["queued_for_next_turn"] = list(pending["commands"])
         return status
+
+    def _agent_speed_status(self, session_key: str, live=None) -> dict:
+        """The session's /fast tier as the next turn resolves it, where it comes from, and what the
+        resident agent sends now (its tier and the fast-mode request keys actually on the wire)."""
+        from agent.fast_mode import service_tier_word
+        from gateway.session_state import SERVICE_TIER_UNSET
+
+        tier, source = None, "config (agent.service_tier)"
+        with contextlib.suppress(Exception):
+            tier = self._resolve_session_service_tier(session_key=session_key)
+            state = self._peek_session_state(session_key)
+            override = getattr(getattr(state, "conversation", None), "service_tier_override", SERVICE_TIER_UNSET)
+            if override is not SERVICE_TIER_UNSET or session_key in self._persisted_session_service_tiers():
+                source = "session override (/fast)"
+        speed = {"speed": service_tier_word(tier), "source": source}
+        if live is not None:
+            sent = {k: v for k, v in (getattr(live, "request_overrides", None) or {}).items()
+                    if k in ("service_tier", "speed")}
+            speed["serving_now"] = {"speed": service_tier_word(getattr(live, "service_tier", None)),
+                                    "request_overrides": sent}
+        return speed
 
     # -------------------------------------------------- /codex-runtime, /personality
 
