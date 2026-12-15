@@ -1360,6 +1360,7 @@ def stash_api_error(agent: Any, api_error: BaseException,
             # renders; scrubbed by note_unclassified before it reaches disk.
             "dl_headers": _dead_letter_headers(headers),
             "dl_body": _raw_body_text(response, body, msg),
+            "local_refusal": local_refusal(api_error),
         }
         if type(api_error).__name__ == _BUDGET_CUT_EXC:
             # t_778185f3: the lane that was cut, the budget clock, and the relay
@@ -1767,6 +1768,9 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
             pin_why = pin_refusal_reason(text)
         if pin_why is not None and status in (None, 503) and "pin_refusal" not in row:
             row["pin_refusal"] = pin_why
+        # t_14b87c5d: refused before sending (notice only, not a ledger column).
+        if pending and pending.get("local_refusal") and "local_refusal" not in row:
+            row["local_refusal"] = pending["local_refusal"]
         elig = pool_eligible(headers)
         if elig is not None and "pool_eligible" not in row:
             row["pool_eligible"] = elig
@@ -1919,6 +1923,32 @@ _STALE_GIVEUP_NEEDLES = ("consecutive stale attempts", "aborting this call")
 def is_stale_giveup(text: Optional[str]) -> bool:
     t = str(text or "").lower()
     return bool(t) and all(n in t for n in _STALE_GIVEUP_NEEDLES)
+
+
+# A request the harness refused LOCALLY, before any HTTP call (t_14b87c5d): the
+# model-providers plugin raises PinHeaderMissing (and its subclass
+# PinRouteWithdrawn) when a pinned provider's request cannot be built as a pin.
+# Matched by class NAME through the MRO because the classes live in a hermes-home
+# plugin this repo must not import, and they carry no marker attribute today.
+# Notice only: the trigger class stays what it was, so routing is unchanged.
+LOCAL_REFUSAL_EXC_NAMES = frozenset(("PinHeaderMissing",))
+LOCAL_REFUSAL_MAX = 120
+_FIRST_SENTENCE_RE = re.compile(r"(?<=[.!?])\s")
+
+
+def local_refusal(exc: Any) -> Optional[str]:
+    """The exception's first sentence (scrubbed, at most ``LOCAL_REFUSAL_MAX``
+    chars) when ``exc`` is a local pre-send refusal, else None. Never raises."""
+    try:
+        if not any(c.__name__ in LOCAL_REFUSAL_EXC_NAMES for c in type(exc).__mro__):
+            return None
+        said = _scrub(" ".join(str(exc).split()))
+        said = _FIRST_SENTENCE_RE.split(said, 1)[0].rstrip(".")
+        if len(said) > LOCAL_REFUSAL_MAX:
+            said = said[:LOCAL_REFUSAL_MAX - 1].rstrip() + "…"
+        return said
+    except Exception:  # noqa: BLE001
+        return None
 
 
 SEAT_ABSENT_NO_SEAT = "relay sent no seat"

@@ -1303,6 +1303,26 @@ def pin_refusal_head(row: Mapping[str, Any]) -> Optional[str]:
     return PIN_REFUSED_HEAD if isinstance(row.get("pin_refusal"), str) else None
 
 
+LOCAL_REFUSAL_HEAD = "refused locally"
+
+
+def local_refusal_head(row: Mapping[str, Any]) -> Optional[str]:
+    """``refused locally`` for a request the harness refused before sending
+    (fallback_events.local_refusal, t_14b87c5d), else None."""
+    return LOCAL_REFUSAL_HEAD if isinstance(row.get("local_refusal"), str) else None
+
+
+def local_refusal_rider(row: Mapping[str, Any]) -> str:
+    """``<provider>: request refused locally before sending: <first sentence>``.
+    The exception's own ``<provider>: `` prefix is dropped, never repeated."""
+    provider = str(row.get("from_provider") or "the provider")
+    said = str(row.get("local_refusal") or "").strip()
+    if said.startswith(f"{provider}: "):
+        said = said[len(provider) + 2:]
+    head = f"{provider}: request refused locally before sending"
+    return f"{head}: {said}" if said else head
+
+
 def pin_refusal_rider(row: Mapping[str, Any]) -> str:
     """``pinned seat drained`` / ``pinned seat reserved`` / ...; an unknown plain-token reason as
     ``pinned seat unavailable: <word>``; anything else ``pinned seat unavailable``."""
@@ -2033,6 +2053,8 @@ def _cause_body(row: Mapping[str, Any], seat_names: bool,
         return f"{prefix}{door_rider(row)}, {window}", ()
     if pin_refusal_head(row):
         return f"{prefix}{pin_refusal_rider(row)}, {window}", ()
+    if local_refusal_head(row):
+        return f"{prefix}{local_refusal_rider(row)}, {window}", ()
     if row.get("trigger_class") == NO_FIRST_BYTE_BUDGET_CLASS:
         return f"{prefix}{_budget_cut_body(row, seat_names)}, {window}", ()
     _fl = row.get("floor") if isinstance(row.get("floor"), Mapping) else {}
@@ -2320,6 +2342,9 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     pin = pin_refusal_head(row)
     if pin:
         return pin
+    local = local_refusal_head(row)
+    if local:
+        return local
     relay_sourced = (row.get("class_source") in ("relay_header", "relay_stream", "relay_probe")
                      or bool(row.get("relay_synthetic")))
     cause = _cause_phrase(row)
