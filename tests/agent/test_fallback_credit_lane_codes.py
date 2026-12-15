@@ -109,16 +109,36 @@ def test_row_shape(code):
 
 
 @pytest.mark.parametrize("code,status", sorted(RELAY_CREDIT_CODES.items()))
-def test_classify_trigger_ignores_the_table(code, status):
-    # Labels only (card rail; Prism 16f26d03b5d4): classify_trigger feeds the
-    # sticky arm and the quota gate through pending_trigger_class, so a credit
-    # code must classify exactly as the same body with a non-credit type does.
-    def _cls(etype):
-        body = {"type": "error", "error": {"type": etype, "message": code}}
-        return fbe.classify_trigger(text=f"HTTP {status}: {body}", http_status=status,
-                                    headers={}, body=body)
+def test_classify_trigger_uses_the_table_class(code, status):
+    # t_0acbfa66: a dry claude-elr answered 503 credit_lane_exhausted, which
+    # classed "unclassified", so the sticky fallback never armed and every turn
+    # paid two 503s on the dry lane first. The relay's own code names the class.
+    body = {"type": "error", "error": {"type": code, "message": code}}
+    got = fbe.classify_trigger(text=f"HTTP {status}: {body}", http_status=status,
+                               headers={}, body=body)
+    assert got == (fbe.CREDIT_LANE_ERROR_CODES[code].trigger_class, "relay_code")
 
-    assert _cls(code) == _cls("api_error")
+
+# The live 503 (Studio agent.log 2026-12-14 18:50:25, session 9ac8ba46).
+DRY_BODY = {"type": "error", "error": {
+    "type": "credit_lane_exhausted", "message": "no eligible credit key (no_key); tried []"}}
+
+
+def test_live_dry_lane_503_classes_quota_model():
+    got = fbe.classify_trigger(text=f"Error code: 503 - {DRY_BODY}", http_status=503,
+                               headers={}, body=DRY_BODY)
+    assert got == ("quota_model", "relay_code")
+    # The SDK may hand over only the inner error object.
+    assert fbe.classify_trigger(text="x", http_status=503, headers={},
+                                body=DRY_BODY["error"]) == ("quota_model", "relay_code")
+
+
+def test_503_without_a_credit_code_classes_as_before():
+    body = {"type": "error", "error": {"type": "api_error",
+                                       "message": "no eligible credit key (no_key); tried []"}}
+    got = fbe.classify_trigger(text=f"Error code: 503 - {body}", http_status=503,
+                               headers={}, body=body)
+    assert got == ("unclassified", "text")
 
 
 def test_unknown_error_type_is_not_a_credit_code():
@@ -157,7 +177,7 @@ def test_live_dead_letter_body_renders_the_target_banner(_home, monkeypatch):
         print(text)
         assert text == EXPECTED, text
         assert "unclassified" not in text and "hop unknown" not in text
-        assert row["class_source"] != "relay_code"   # the policy saw what it saw before
+        assert (row["trigger_class"], row["class_source"]) == ("conn", "relay_code")
         assert not (_home / "state" / "fallback-unclassified.jsonl").exists()
     finally:
         monkeypatch.undo()
@@ -320,3 +340,56 @@ def test_credit_balance_message_is_one_cause_class():
     detail = fp.format_cause_rider(row, tz=UTC)
     assert detail.startswith(fp.CREDITS_CAUSE), detail
     assert "credit" in _FALLBACK_ANNOUNCE_LABELS["billing"]
+
+
+# ── the dry lane arms the sticky episode (t_0acbfa66) ─────────────────────
+
+from tests.agent.test_fallback_policy import (  # noqa: E402,F401  (wired is a fixture)
+    _activate, _restore, _rows as _policy_rows, _state, _wired_agent, wired,
+)
+
+ELR = ("claude-elr", "claude-fable-5-2")
+DTLR = ("claude-dtlr", "claude-fable-5-2")
+
+
+def _elr_agent():
+    a = _wired_agent(provider=ELR[0], model=ELR[1])
+    a._fallback_chain = [{"provider": DTLR[0], "model": DTLR[1]}]
+    a.fallback_model = list(a._fallback_chain)
+    return a
+
+
+def _fail_elr(a, body, status=503):
+    from agent.error_classifier import FailoverReason
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    fbe.stash_api_error(a, _Err(body, status, {}), status)
+    return _activate(a, reason=FailoverReason.server_error)
+
+
+def test_dry_lane_503_arms_sticky_and_next_turn_stays_on_the_fallback(wired):
+    home, _ = wired
+    a = _elr_agent()
+    assert _fail_elr(a, DRY_BODY) is True
+    assert (a.provider, a.model) == DTLR
+    st = _state(a)
+    assert st is not None and st.active and st.cls == "quota_model"
+    base = fp.compute_cooldown_s("quota_model", 0)
+    assert base <= st.until_epoch - time.time() <= base * 1.11
+    [row] = _policy_rows(home, "failover")
+    assert (row["trigger_class"], row["class_source"]) == ("quota_model", "relay_code")
+    assert row["sticky_until_epoch"] == pytest.approx(st.until_epoch)
+    print(row["notice_text"])
+    assert "no eligible credit key at the relay (no_key)" in row["notice_text"]
+    assert _restore(a) is False          # the next turn does not go back to the dry lane
+    assert (a.provider, a.model) == DTLR
+
+
+def test_503_without_credit_code_on_elr_arms_nothing(wired):
+    home, _ = wired
+    a = _elr_agent()
+    body = {"type": "error", "error": {"type": "api_error", "message": "upstream unavailable"}}
+    assert _fail_elr(a, body) is True
+    assert (a.provider, a.model) == DTLR
+    st = _state(a)
+    assert st is None or not st.active

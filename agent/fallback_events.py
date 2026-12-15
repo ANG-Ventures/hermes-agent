@@ -539,6 +539,13 @@ def classify_trigger(*, text: Optional[str] = None,
     entry = bridge_code_entry(bridge_error_code(body, text))
     if entry:
         return entry.trigger_class, "relay_code"
+    # The credit-lane relay's own code (claude-elr) names its class from
+    # CREDIT_LANE_ERROR_CODES: a dry lane's 503 credit_lane_exhausted classed
+    # "unclassified", so no sticky episode armed and every turn paid two 503s on
+    # the dry lane before falling back (t_0acbfa66).
+    ccode = credit_lane_code(body, text)
+    if ccode:
+        return CREDIT_LANE_ERROR_CODES[ccode].trigger_class, "relay_code"
     if body and http_status in (None, 503):
         # The pinned-sub quota refusal from the structured body, anchored at the
         # start of the current message (pin_refusal_reason, t_d41de21a).
