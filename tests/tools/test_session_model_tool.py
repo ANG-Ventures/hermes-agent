@@ -185,6 +185,7 @@ async def test_queue_runs_nothing_until_the_turn_boundary(tmp_path, monkeypatch)
 
     async def _model(event):
         seen.append(event.text)
+        runner._session_model_overrides[key] = {"model": "neon"}  # a real commit writes a fresh override
         return "Switched to neon"
 
     async def _reasoning(event):

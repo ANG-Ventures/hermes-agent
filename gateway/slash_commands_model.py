@@ -1038,8 +1038,10 @@ class GatewayModelCommandsMixin:
             request = pending.pop(session_key, None)
             if not request:
                 return
-            for text in request["commands"]:
+            commands = list(request["commands"])
+            for i, text in enumerate(commands):
                 event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
+                before = self._session_model_overrides.get(session_key)
                 handler = (self._handle_model_command if text.startswith("/model")
                            else self._handle_fast_command if text.startswith("/fast")
                            else self._handle_reasoning_command)
@@ -1050,6 +1052,15 @@ class GatewayModelCommandsMixin:
                     reply = f"❌ {text.split()[0]} failed: {type(exc).__name__}"
                 if reply:
                     await self._send_model_switch_followup(source, reply)
+                rest = commands[i + 1:]
+                # Every commit writes a fresh override dict. The same one means the switch did not
+                # land (a cost/guard confirmation is pending, or it failed): /reasoning and /fast
+                # would then change the OLD route and outlive a cancel, so they do not run.
+                if text.startswith("/model") and rest and self._session_model_overrides.get(session_key) is before:
+                    await self._send_model_switch_followup(source, (
+                        f"⏸ Not applied: {', '.join(c.split()[0] for c in rest)} (the model switch has not "
+                        "landed; ask again once it has)."))
+                    return
 
         async def _after_delivery() -> None:
             # A fresh task: never the adapter's session task, so /model saves before it returns
@@ -1117,7 +1128,7 @@ class GatewayModelCommandsMixin:
     def _agent_speed_status(self, session_key: str, live=None) -> dict:
         """The session's /fast tier as the next turn resolves it, where it comes from, and what the
         resident agent sends now (its tier and the fast-mode request keys actually on the wire)."""
-        from agent.fast_mode import service_tier_word
+        from agent.fast_mode import effective_request_overrides, service_tier_word
         from gateway.session_state import SERVICE_TIER_UNSET
 
         tier, source = None, "config (agent.service_tier)"
@@ -1129,7 +1140,8 @@ class GatewayModelCommandsMixin:
                 source = "session override (/fast)"
         speed = {"speed": service_tier_word(tier), "source": source}
         if live is not None:
-            sent = {k: v for k, v in (getattr(live, "request_overrides", None) or {}).items()
+            # The request builder's view: an open Auto window adds the tier per request.
+            sent = {k: v for k, v in effective_request_overrides(live).items()
                     if k in ("service_tier", "speed")}
             speed["serving_now"] = {"speed": service_tier_word(getattr(live, "service_tier", None)),
                                     "request_overrides": sent}

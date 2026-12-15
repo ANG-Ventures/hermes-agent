@@ -30,12 +30,18 @@ _EFFORT_WORDS = {
     "minimal": r"minimal|min|none|(?<!fast )(?<!mode )off(?!\s+fast)|no reasoning", "low": r"low", "medium": r"medium|med|mid",
     # "extra high" / "x high" name xhigh, so their second word is not consent to plain high.
     "high": r"(?<!extra )(?<!\bx )high", "xhigh": r"x[- ]?high|extra[- ]?high", "max": r"max(?:imum)?",
-    "ultra": r"ultra(?![- ]?fast)",  # "ultra fast" names the speed tier, not the effort
+    "ultra": r"ultra(?![-\s]*fast)",  # "ultra fast" names the speed tier, not the effort
 }
 # A negation shortly before the word in the same clause ("do not use max", "no opus") withdraws it.
 # Contractions take either apostrophe (smart keyboards send U+2019): don't, don’t, won’t, dont.
 _NEGATION = re.compile(
     r"\b(?:no|not|never|\w*n['\u2019]t|dont|do not|without|avoid|instead of|stop)\b[^.!?;,]{0,24}$", re.I)
+# A denial right AFTER a speed word in the same clause ("fast mode is not wanted") withdraws it too.
+_NEGATION_AFTER = re.compile(
+    r"^[^.!?;,]{0,30}?\b(?:no|not|never|\w*n['\u2019]t|dont|nope)\b", re.I)
+# gateway/run_inbound.py _expand_inbound_context_references (agent/context_references.py) appends
+# the expanded @file/@url text after these markers: file content, never the sender's words.
+_EXPANSION_MARKERS = ("\n\n--- Context Warnings ---\n", "\n\n--- Attached Context ---\n")
 _LOOP_WAIT_S = 15.0
 
 # Speed: the tool's argument words -> the /fast argument queued (cold is not offered here).
@@ -50,8 +56,9 @@ _SPEED_ALIASES = {
 _SPEED_WORDS = {
     "ultrafast": r"ultra[- ]?fast",
     "fast": r"(?<!ultra )(?<!ultra-)(?<!off )(?<!disable )fast(?!\s+(?:mode\s+)?off)|priority",
-    "normal": (r"normal|standard|regular|(?:turn|switch)(?:ing)?\s+(?:fast(?:\s+mode)?\s+)?off(?:\s+fast)?"
-               r"|disable\s+fast"),
+    # "turn off" alone names no speed ("turn off reasoning"): the off has to be fast's.
+    "normal": (r"normal|standard|regular|(?:turn|switch)(?:ing)?\s+fast(?:\s+mode)?\s+off"
+               r"|(?:turn|switch)(?:ing)?\s+off\s+fast|disable\s+fast"),
     "auto": r"auto",
 }
 
@@ -91,7 +98,9 @@ def _current_user_text(runner, session_key: str) -> str:
         content = row.get("content") if isinstance(row, dict) else None
     if isinstance(content, list):
         content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
-    return _strip_reply_quote(str(content or ""))
+    text = _strip_reply_quote(str(content or ""))
+    cut = min((i for i in (text.find(m) for m in _EXPANSION_MARKERS) if i >= 0), default=len(text))
+    return text[:cut]
 
 
 # gateway/run_inbound.py _prepend_inbound_reply_context: '[Replying to<who>: "<quoted>"]\n\n<text>',
@@ -108,13 +117,16 @@ def _strip_reply_quote(text: str) -> str:
     return text[end + 4:] if end >= 0 else ""
 
 
-def user_asked_for(words: str, user_text: str) -> bool:
+def user_asked_for(words: str, user_text: str, *, denial_after: bool = False) -> bool:
     """True when ``user_text`` names one of ``words`` (a regex alternation) without a negation
-    right before it."""
+    right before it (and, with ``denial_after``, none right after it in the same clause)."""
     # A dot inside a name is part of it ("gpt-4.1" does not name "gpt-4"); a full stop is not.
     for m in re.finditer(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", user_text or "", re.I):
-        if not _NEGATION.search(user_text[max(0, m.start() - 40):m.start()]):
-            return True
+        if _NEGATION.search(user_text[max(0, m.start() - 40):m.start()]):
+            continue
+        if denial_after and _NEGATION_AFTER.search(user_text[m.end():m.end() + 40]):
+            continue
+        return True
     return False
 
 
@@ -181,7 +193,8 @@ def normalize_speed(speed: str, user_text: str) -> tuple[str | None, str | None]
     if tier is None:
         return None, (f"speed '{speed}' is not offered; use fast (priority), ultrafast (ultra fast), "
                       "normal or auto.")
-    named = {name for name, words in _SPEED_WORDS.items() if user_asked_for(words, user_text)}
+    text = re.sub(r"\s+", " ", user_text or "")  # "ultra  fast" is ultra fast, never plain fast
+    named = {name for name, words in _SPEED_WORDS.items() if user_asked_for(words, text, denial_after=True)}
     if tier not in named:
         return None, (f"speed '{tier}' is set only when the user asks for it in this message; "
                       "ask the user.")

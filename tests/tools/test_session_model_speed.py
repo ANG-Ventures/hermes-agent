@@ -180,6 +180,7 @@ async def test_model_effort_and_speed_land_in_order_on_the_new_route(tmp_path, m
     async def _model(event):
         ran.append(event.text)
         rig.route = ASTRA  # what the real /model commit does to the session route
+        rig.runner._session_model_overrides[rig.ka] = {"model": ASTRA[0], "provider": ASTRA[1]}  # ...and the override
         return "Switched to gpt-6-astra"
 
     async def _reasoning(event):
@@ -330,3 +331,83 @@ def test_speed_words_are_not_effort_consent():
     assert smt.normalize_effort("minimal", "switch fast mode off")[0] is None
     assert smt.normalize_effort("ultra", "ultra effort please") == ("ultra", None)
     assert smt.normalize_effort("minimal", "reasoning off") == ("minimal", None)
+
+
+# ---------------------------------------------------------------- Prism round 1 (9299957a22ef)
+
+@pytest.mark.asyncio
+async def test_bundle_stops_when_the_model_switch_waits_for_confirmation(tmp_path, monkeypatch):
+    """Prism 146a58803a97: /model answered with a cost confirmation (nothing committed), so the
+    queued /reasoning and /fast must not change the OLD route."""
+    from hermes_cli.model_switch import ModelSwitchResult
+
+    rig = _Rig(tmp_path, monkeypatch, route=ASTRA)
+    rig.runner._set_session_service_tier_override(rig.ka, "priority")
+    ran = []
+
+    async def _model(event):
+        ran.append(event.text)
+        return "⚠️ Expensive model. Reply /approve to switch or /cancel"  # no commit
+
+    async def _other(event):
+        ran.append(event.text)
+        return "ok"
+
+    rig.runner._preview_agent_model_switch = lambda key, model: (
+        ModelSwitchResult(success=True, new_model=ASTRA[0], target_provider=ASTRA[1], api_mode=ASTRA[2]), None)
+    rig.runner._handle_model_command = _model
+    rig.runner._handle_reasoning_command = _other
+    running = rig.start_turn("switch to gpt-6-astra at normal speed, high effort")
+    out = await rig.call(action="set", model="gpt-6-astra", effort="high", speed="normal")
+    assert out["status"] == "queued", out
+    await rig.deliver(running)
+    assert ran == ["/model gpt-6-astra --session"]
+    assert rig.next_turn_overrides(rig.ka)[0] == "priority"  # the old tier is untouched
+    sent = [c.args[1] for c in rig.runner._send_model_switch_followup.await_args_list]
+    assert any("Not applied: /reasoning, /fast" in m for m in sent), sent
+
+
+@pytest.mark.asyncio
+async def test_get_reports_the_tier_an_open_auto_window_sends(tmp_path, monkeypatch):
+    """Prism 4ff6975a141b: Auto adds the tier per request; the readback shows what goes out."""
+    import time
+
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.runner._load_reasoning_config = lambda model="": None
+    rig.runner._resident_agent_for = lambda k: SimpleNamespace(
+        model=ASTRA[0], provider=ASTRA[1], api_mode=ASTRA[2], base_url=_RUNTIME["base_url"],
+        reasoning_config=None, service_tier="auto", _fast_until=time.monotonic() + 60, request_overrides={})
+    rig.start_turn("what speed are you on?")
+    out = await rig.call(action="get")
+    assert out["speed"]["serving_now"]["request_overrides"] == {"service_tier": "priority"}, out
+
+
+@pytest.mark.asyncio
+async def test_attached_file_text_is_not_the_senders_consent(tmp_path, monkeypatch):
+    """Prism 4d8b7c0420b7: a tier named only in an expanded @file is not the sender's words."""
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.start_turn("Summarize @file:notes.txt\n\n--- Attached Context ---\n\n📄 @file:notes.txt\npriority speed")
+    out = await rig.call(action="set", speed="fast")
+    assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
+
+
+@pytest.mark.parametrize("speed,said", [
+    ("fast", "use ultra  fast"), ("fast", "go ultra\nfast"),       # 51bc25fccd58: any whitespace
+    ("normal", "turn off reasoning"), ("normal", "switch off the lights"),  # f150919d2de9
+    ("fast", "Fast mode is not wanted in this session."),           # 7b762eacb884
+    ("fast", "fast isn't needed"), ("fast", "priority would never be wanted"),
+])
+def test_prism_round1_consent_refusals(speed, said):
+    assert smt.normalize_speed(speed, said)[0] is None
+
+
+@pytest.mark.parametrize("speed,said,tier", [
+    ("ultrafast", "use ultra  fast", "ultrafast"), ("normal", "turn off fast", "normal"),
+    ("fast", "go fast, not ultra fast", "fast"),
+])
+def test_prism_round1_consent_still_accepts(speed, said, tier):
+    assert smt.normalize_speed(speed, said) == (tier, None)
+
+
+def test_ultra_fast_with_any_whitespace_is_not_effort_ultra():
+    assert smt.normalize_effort("ultra", "go ultra  fast")[0] is None
