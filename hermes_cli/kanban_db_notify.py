@@ -1075,6 +1075,56 @@ def rewind_notify_cursor(
         cur = _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), old_cursor, claimed_cursor)
     return cur.rowcount > 0
 
+def rehome_card(
+    conn: sqlite3.Connection, task_id: str, sid: str, row: Optional[Mapping[str, Any]],
+    target: Any, *, notifier_profile: str, send: Any = None,
+) -> bool:
+    """Stamp ``sid`` as the card's home and MOVE its subscription to the home's
+    chat (``target``, a ``HomeTarget``; ``row`` its state.db session row): every
+    chat the card leaves is dropped and gets one pointer line (t_5b6e3fc2).
+    ``notifier_profile`` is used when the session row names no profile.
+    False = unknown id. The CLI entry point is ``kanban.rehome_apply``."""
+    from hermes_cli import kanban_home_move as khm
+
+    before = list_notify_subs(conn, task_id)
+    prev = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if not _kb.set_task_session(conn, task_id, sid):
+        return False
+    try:
+        origin = json.loads((row or {}).get("origin_json") or "{}")
+    except (TypeError, ValueError):
+        origin = {}
+    origin = origin if isinstance(origin, dict) else {}
+    # Carry the wake across the move (t_0060c051), ONLY into a fresh row: the
+    # rows this subscribe replaces (same platform, another chat) are dropped,
+    # so a card whose waker is among them would otherwise come back
+    # notify-only. When the card already has a row in the destination chat,
+    # pass None (main's behaviour): promoting that row in place would keep its
+    # own participant and wake the wrong session. Platforms compare
+    # case-insensitively, as admission does.
+    dest = (target.platform.lower(), target.chat_id, target.thread_id or "")
+    fresh = not any(
+        (str(s["platform"]).lower(), s["chat_id"], s["thread_id"] or "") == dest
+        for s in list_notify_subs(conn, task_id))
+    waker = card_waker(conn, task_id) if fresh else None
+    carried = (waker["delivery_mode"] if waker is not None
+               and str(waker["platform"]).lower() == dest[0] else None)
+    add_notify_sub(
+        conn, task_id=task_id,
+        platform=target.platform, chat_id=target.chat_id,
+        thread_id=target.thread_id or None,
+        chat_type=origin.get("chat_type") or None,
+        user_id=origin.get("user_id") or None,
+        user_id_alt=origin.get("user_id_alt") or None,
+        scope_id=origin.get("scope_id") or None,
+        notifier_profile=origin.get("profile") or notifier_profile,
+        delivery_mode=carried,
+    )
+    khm.finish_move(conn, task_id, prev_session=prev[0] if prev else None, sid=sid,
+                    target=target, row=row, before=before, send=send)
+    return True
+
+
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb  # noqa: E402
