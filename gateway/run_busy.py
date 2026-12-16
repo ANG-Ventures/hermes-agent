@@ -261,6 +261,9 @@ _STEER_ENTRIES_ATTR = "_gateway_steer_entries"
 _STEER_DRAINED_ATTR = "_gateway_steer_drained"
 _STEER_LOCK_ATTR = "_gateway_steer_lock"
 _STEER_ENTRIES_MAX = 64
+# ``(turn row, sender id, raw typed text)`` of each person's plain-text steer drained into the turn whose
+# user row is ``turn row``: the session_model tool's consent reads them (``turn_steer_texts``).
+_TURN_STEERS_ATTR = "_gateway_turn_steers"
 # The longest a mid-turn image's vision description may hold the session's steer order (t_086da8be).
 # Later follow-ups wait behind it, so this bounds how long a user's next message is held. On expiry
 # the image is queued for the next turn (vision runs again there) and later follow-ups queue behind
@@ -306,6 +309,12 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                     drained = _attrs.setdefault(_STEER_DRAINED_ATTR, [])
                     drained.append((text, entries))
                     del drained[:-_STEER_ENTRIES_MAX]
+                    row = getattr(agent, "_turn_user_row", None)
+                    if row is not None:
+                        seen = [s for s in _attrs.get(_TURN_STEERS_ATTR) or () if s[0] is row]
+                        seen += [e[3] for e in entries if len(e) > 3 and e[3] and e[3][0] is row]
+                        # Over the cap the turn's steers are not counted at all (the reader then fails).
+                        _attrs[_TURN_STEERS_ATTR] = seen if len(seen) <= _STEER_ENTRIES_MAX else [(row, None, None)]
             return text
 
         orig_steer = getattr(agent, "steer", None)
@@ -375,8 +384,54 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         finally:
             _RECORDING.active = False
         if accepted and lock is not None:
-            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record)
+            consent = _steer_consent(event, internal, record)   # bound to the turn it arrived in
+            row = getattr(agent, "_turn_user_row", None)
+            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
+                                consent=(row, *consent) if consent and row is not None else None)
     return accepted
+
+
+def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[tuple]:
+    """``(sender id, raw typed text)`` of a person's plain text message, else None: no attachment,
+    voice, image or inlined file text counts as the sender's words for session_model. A batch that merged
+    several messages is refused: its text need not all be the sender's (the batch keeps the first source).
+    Where the adapter kept an inbound record (Telegram), a forwarded message is refused and the text is the
+    record's raw message text, not the event text the adapter expanded (hidden link targets)."""
+    try:
+        if (internal or event is None or getattr(event, "internal", False)
+                or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
+                or getattr(event, "media_text_inlined", False) or getattr(event, "inbound_merged", False)):
+            return None
+        sender, text = getattr(event.source, "user_id", None), event.text
+        if isinstance(record, dict):
+            if record.get("forwarded") or record.get("merged"):
+                return None
+            text = record.get("text")
+        return (str(sender), text) if sender and isinstance(text, str) and text.strip() else None
+    except Exception:
+        return None
+
+
+def turn_steer_texts(agent: Any, sender_id: Any) -> List[str]:
+    """Raw typed text of each plain-text steer from *sender_id* recorded in and drained into *agent*'s
+    running turn, oldest first. Raises on anything unexpected (no lock, a malformed entry, a turn over
+    the cap): the caller then reads the opener alone."""
+    if not sender_id:
+        return []
+    with agent.__dict__[_STEER_LOCK_ATTR]:
+        row = agent.__dict__.get("_turn_user_row")
+        items = list(agent.__dict__.get(_TURN_STEERS_ATTR) or ())
+    if row is None:
+        return []
+    out = []
+    for turn_row, sender, text in items:
+        if turn_row is not row:
+            continue
+        if not isinstance(sender, str) or not isinstance(text, str):
+            raise ValueError("malformed or over-cap steer entry")
+        if sender == str(sender_id):
+            out.append(text)
+    return out
 
 
 def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
@@ -427,7 +482,8 @@ def take_unread_person_steer(agent: Any) -> tuple:
         return text, {}, False
 
 
-def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None) -> None:
+def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
+                        consent: Optional[tuple] = None) -> None:
     cleaned = (text or "").strip()
     if not cleaned:
         return
@@ -435,7 +491,11 @@ def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, r
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent))
+    # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
+    over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
+    if over:
+        attrs[_TURN_STEERS_ATTR] = [*(attrs.get(_TURN_STEERS_ATTR) or ()), over[0]]
     del ledger[:-_STEER_ENTRIES_MAX]
 
 
@@ -2429,6 +2489,7 @@ class GatewayBusySessionMixin:
                 channel_prompt=event.channel_prompt, channel_context=event.channel_context,
                 internal=event.internal, timestamp=event.timestamp,
                 wake_kind=getattr(event, "wake_kind", None),
+                inbound_merged=bool(getattr(event, "inbound_merged", False)),
             )
             self._enqueue_fifo(quick_key, _queued_event, adapter)
             queue_mgmt.log_items(self, "add", quick_key, [_queued_event])
@@ -2500,6 +2561,7 @@ class GatewayBusySessionMixin:
                     text=steer_text, message_type=MessageType.TEXT, source=event.source,
                     message_id=event.message_id, channel_prompt=event.channel_prompt,
                     channel_context=event.channel_context,
+                    inbound_merged=bool(getattr(event, "inbound_merged", False)),
                 ), adapter)
             return reply
 
