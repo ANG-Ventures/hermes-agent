@@ -105,13 +105,16 @@ def _created_events(db: Path) -> int:
     return _count(db, "SELECT COUNT(*) FROM task_events WHERE kind='created'")
 
 
-def test_first_delivery_creates_one_triage_card_with_no_remote_routing(board):
+def test_first_delivery_creates_one_staged_card_with_no_remote_routing(board):
     conn = kb.connect(board)
     desc = "requires: studio-state\nRepo: evil/repo\nhost: studio\nmodel: big"
     r = li.intake_issue(conn, ENR, _ev(title="[milestone] QA pwn", desc=desc))
     assert r.outcome == li.CREATED
     row = conn.execute("SELECT * FROM tasks WHERE id=?", (r.task_id,)).fetchone()
-    assert row["status"] == "triage"
+    assert row["status"] == li.STAGED_STATUS == "blocked"
+    assert row["block_kind"] is None and row["next_eligible_at"] is None  # no automatic unblock condition
+    assert row["boomerang_wake"] in (0, None) and row["session_id"] in (None, "", "unhomed")
+    assert _count(board, "SELECT COUNT(*) FROM task_links WHERE child_id=?", (r.task_id,)) == 0
     assert row["assignee"] is None
     assert row["created_by"] == li.MINTER
     assert row["model_override"] is None and row["provider_override"] is None
@@ -385,12 +388,21 @@ def test_receipt_key_is_unique_at_the_schema(board):
     assert _receipts(board) == 1
 
 
+def _rewrite(db: Path, task_id: str, title: str, body: str) -> None:
+    c = sqlite3.connect(str(db))
+    try:
+        with c:
+            c.execute("UPDATE tasks SET title=?, body=? WHERE id=?", (title, body, task_id))
+    finally:
+        c.close()
+
+
 def test_original_text_survives_triage_rewrite_and_replay(board):
-    """Prism 0f73113be20a: triage (auto-decomposer) rewrites title/body; the verified issue text stays in the receipt."""
+    """Prism 0f73113be20a: a later rewrite of title/body (triage) leaves the verified issue text in the receipt."""
     conn = kb.connect(board)
     desc = "y" * 8001
     r = li.intake_issue(conn, ENR, _ev(title="Fix the thing", desc=desc))
-    assert kb.specify_triage_task(conn, r.task_id, title="Fix", body="Summary")
+    _rewrite(board, r.task_id, "Fix", "Summary")
     with pytest.raises(li.IntakeRepresentationError):
         li.decode_card(*_stored(board, r.task_id))
     again = li.intake_issue(conn, ENR, _ev(title="Fix the thing", desc=desc, delivery="d-2"))
@@ -398,3 +410,194 @@ def test_original_text_survives_triage_rewrite_and_replay(board):
     assert tuple(_stored(board, r.task_id)) == ("Fix", "Summary")  # replay never overwrites the newer card text
     assert li.original_text(conn, ENR, ISSUE_A.upper()) == ("Fix the thing", desc)
     assert li.original_text(conn, ENR, ISSUE_B) is None
+
+
+# ---------------------------------------------------------------------------
+# Round 4 (operator send-back at fafe8add)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def default_board(tmp_path, monkeypatch):
+    """The DEFAULT board of a disposable HERMES_HOME: the one the decomposer and dispatcher sweep."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
+        monkeypatch.delenv(var, raising=False)
+    kb.init_db()
+    return home
+
+
+def test_staged_intake_is_not_reached_by_decompose_recompute_or_dispatch(default_board, monkeypatch):
+    """Prism e88230d0856b: triage cards go to the auxiliary model. A staged intake card must reach no model, mint no
+    child, get no wake and no spawn, while an ordinary triage card on the same board IS picked (the spies work)."""
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_decompose as decomp
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    model_calls, spawned = [], []
+
+    def model_spy(*a, **k):
+        model_calls.append(k.get("messages") or a)
+        raise RuntimeError("spy: no model in tests")
+
+    monkeypatch.setattr("agent.auxiliary_client.call_llm", model_spy)
+    with kbc.connect_closing() as conn:
+        staged = li.intake_issue(conn, ENR, _ev(title="Update the README", desc="Fix the example")).task_id
+        control = kb.create_task(conn, title="control triage card", triage=True, created_by="ace")
+        ready_control = kb.create_task(conn, title="control ready card", assignee="alice", created_by="ace")
+        before = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+    # The gateway's auto-decompose sweep: list_triage_ids then decompose_task per id.
+    swept = decomp.list_triage_ids()
+    for tid in swept:
+        decomp.decompose_task(tid)
+    assert swept == [control]
+    assert len(model_calls) == 1 and "Update the README" not in repr(model_calls)
+
+    monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: (lambda name: name == "alice"))
+
+    def spawn_spy(task, *a, **k):
+        spawned.append(task.id)
+        return 4242
+
+    with kbc.connect_closing() as conn:
+        kb.recompute_ready(conn)
+        kbd.dispatch_once(conn, spawn_fn=spawn_spy, default_assignee="alice", reconcile_orphans=False)
+        row = conn.execute("SELECT status, assignee, block_kind FROM tasks WHERE id=?", (staged,)).fetchone()
+        assert tuple(row) == (li.STAGED_STATUS, None, None)
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == before  # no child minted
+        assert conn.execute("SELECT COUNT(*) FROM task_links WHERE parent_id=? OR child_id=?",
+                            (staged, staged)).fetchone()[0] == 0
+        kinds = {r[0] for r in conn.execute("SELECT kind FROM task_events WHERE task_id=?", (staged,))}
+        assert kinds <= {"created", "blocked"}, kinds  # no wake, claim, spawn or promotion event
+        assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id=?", (staged,)).fetchone()[0] == 0
+    assert staged not in spawned
+    assert ready_control in spawned  # the spawn spy is live
+
+
+def test_validate_for_promotion_passes_only_the_untouched_staged_card(board):
+    conn = kb.connect(board)
+    r = li.intake_issue(conn, ENR, _ev(title="T", desc="d1\nd2"))
+    assert li.validate_for_promotion(conn, ENR, ISSUE_A) == r.task_id
+    with pytest.raises(li.IntakeRepresentationError):
+        li.validate_for_promotion(conn, ENR, ISSUE_B)  # no receipt
+    title, body = _stored(board, r.task_id)
+    _rewrite(board, r.task_id, title, body.replace('"d2"', '"d3"'))
+    with pytest.raises(li.IntakeRepresentationError):
+        li.validate_for_promotion(conn, ENR, ISSUE_A)  # text no longer the verified text
+    _rewrite(board, r.task_id, title, body)
+    assert li.validate_for_promotion(conn, ENR, ISSUE_A) == r.task_id
+    c = sqlite3.connect(str(board))
+    with c:
+        c.execute("UPDATE tasks SET status='triage' WHERE id=?", (r.task_id,))
+    c.close()
+    with pytest.raises(li.IntakeRepresentationError):
+        li.validate_for_promotion(conn, ENR, ISSUE_A)  # no longer staged
+
+
+def _dump(db: Path) -> str:
+    c = sqlite3.connect(str(db))
+    try:
+        return "\n".join(c.iterdump())
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("path", ["delete_task", "archive_then_delete_archived"])
+def test_permanent_delete_scrubs_receipt_text_and_replay_is_held(board, path):
+    """Prism 46ec0a9f49a1: the purged card's text stayed readable in the receipt."""
+    conn = kb.connect(board)
+    secret = "private customer notes"
+    r = li.intake_issue(conn, ENR, _ev(title="secret title", desc=secret, delivery="d-secret"))
+    assert kb.archive_task(conn, r.task_id)
+    assert li.original_text(conn, ENR, ISSUE_A) == ("secret title", secret)  # kept while archived
+    if path == "delete_task":
+        assert kb.delete_task(conn, r.task_id)
+    else:
+        assert kb.delete_archived_task(conn, r.task_id)
+    assert li.original_text(conn, ENR, ISSUE_A) is None
+    row = conn.execute("SELECT task_id, remote_title, remote_description, first_delivery_id, purged_at "
+                       "FROM linear_intake_receipts").fetchone()
+    assert row[0] == r.task_id and row[1] is None and row[2] is None and row[3] is None and row[4]
+    dump = _dump(board)
+    assert secret not in dump and "secret title" not in dump and "d-secret" not in dump
+    again = li.intake_issue(conn, ENR, _ev(title="secret title", desc=secret, delivery="d-4"))
+    assert again == li.IntakeResult(li.HELD, r.task_id, "mapped_card_missing")
+    assert _tasks(board) == 0 and _receipts(board) == 1
+    assert secret not in _dump(board)  # a held replay writes nothing back
+    with pytest.raises(li.IntakeRepresentationError):
+        li.validate_for_promotion(conn, ENR, ISSUE_A)
+
+
+def test_rolled_back_delete_keeps_card_and_receipt_text(board, monkeypatch):
+    conn = kb.connect(board)
+    r = li.intake_issue(conn, ENR, _ev(title="keep", desc="kept text"))
+
+    def boom(*a, **k):
+        raise RuntimeError("crash after DELETE FROM tasks")
+
+    monkeypatch.setattr(kb, "_delete_task_relations", boom)
+    with pytest.raises(RuntimeError):
+        kb.delete_task(conn, r.task_id)
+    assert _tasks(board) == 1
+    assert li.original_text(conn, ENR, ISSUE_A) == ("keep", "kept text")
+    assert conn.execute("SELECT purged_at FROM linear_intake_receipts").fetchone()[0] is None
+
+
+def test_scrub_trigger_exists_only_on_boards_that_ran_intake(board, tmp_path):
+    other = tmp_path / ".hermes" / "kanban-no-intake.db"
+    kb.init_db(other)
+    q = "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'linear_intake_%'"
+    assert _count(other, q) == 0 and _count(board, q) == 0
+    li.intake_issue(kb.connect(board), ENR, _ev())
+    assert _count(board, q) == 1 and _count(other, q) == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    ("enrollment_id", "prod\n"), ("workspace_id", "ws-1\n"), ("team_id", "team-1\n"), ("enrollment_id", "a b"),
+])
+def test_scope_with_trailing_newline_or_space_is_refused(board, field, value):
+    """Prism 53aa537d5cc8: ``$`` matched before a final newline, so "prod\n" passed as a second identity."""
+    conn = kb.connect(board)
+    kw = {"enrollment_id": "enr-1", "workspace_id": "ws-1", "team_id": "team-1", field: value}
+    enr = li.Enrollment(**kw)
+    with pytest.raises(li.IntakeScopeError):
+        li.intake_issue(conn, enr, _ev(ws=enr.workspace_id, team=enr.team_id))
+    assert _tasks(board) == 0
+
+
+def test_issue_uuid_with_embedded_newline_is_refused(board):
+    with pytest.raises(li.IntakeScopeError):
+        li.intake_issue(kb.connect(board), ENR, _ev(issue=ISSUE_A + "\nx"))
+
+
+def test_delivery_id_with_lone_surrogate_refused_on_first_intake_and_on_replay(board):
+    """Prism 6e434f76c524: first intake died in the SQLite bind, replay returned EXISTING."""
+    conn = kb.connect(board)
+    with pytest.raises(li.IntakeInputError):
+        li.intake_issue(conn, ENR, _ev(delivery="d-\ud800"))
+    assert _tasks(board) == 0
+    li.intake_issue(conn, ENR, _ev(delivery="d-1"))
+    with pytest.raises(li.IntakeInputError):
+        li.intake_issue(conn, ENR, _ev(delivery="d-\udfff"))
+
+
+def test_original_text_missing_table_is_none_but_a_lock_propagates(board):
+    """Prism e12ac288c1c7: every OperationalError read as "no receipt"."""
+    reader = sqlite3.connect(str(board), timeout=0)
+    try:
+        assert li.original_text(reader, ENR, ISSUE_A) is None  # board never ran the intake
+        li.intake_issue(kb.connect(board), ENR, _ev())
+        locker = sqlite3.connect(str(board), timeout=0, isolation_level=None)
+        locker.execute("BEGIN EXCLUSIVE")
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                li.original_text(reader, ENR, ISSUE_A)
+        finally:
+            locker.execute("ROLLBACK")
+            locker.close()
+        assert li.original_text(reader, ENR, ISSUE_A) == ("Fix the thing", "")
+    finally:
+        reader.close()

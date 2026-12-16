@@ -1,4 +1,4 @@
-"""Linear native issue intake: one local triage card per provider issue (t_581c5b62).
+"""Linear native issue intake: one local staged card per provider issue (t_581c5b62).
 
 OFFLINE, opt-in primitive. Nothing calls it yet: no webhook route, no network, no runtime switch. A caller hands
 it one already-validated issue-create (signature checked elsewhere) plus a TRUSTED local enrollment, and gets back
@@ -17,9 +17,14 @@ savepoint) and the receipt insert, with the receipt keyed by a PRIMARY KEY. The 
 archive or by a hard delete of the card, so a purged card is reported as a hold and never re-created.
 
 Remote data never sets routing: no assignee, model, skills, priority, wake, parents or attribution come from the
-event. The card is minted in ``triage`` with no assignee and ``boomerang_wake=False``, as an explicit scratch card
-with no project (a project-scoped board named by the environment cannot claim it); ``created_by`` is a fixed local
-minter name, so mint policy (moratorium, ruling-citation checks) still applies to it.
+event. The card is minted STAGED (:data:`STAGED_STATUS`), not ``triage`` and not ``ready``: a parentless
+``initial_status=blocked`` creation hold, which ``recompute_ready`` keeps sticky and which carries no ``until``,
+parent or block kind, so nothing promotes it on its own. The auto-decomposer only reads ``triage``, so the remote
+text never reaches a model and no child is minted from it; the dispatcher never spawns a ``blocked`` card. It is
+also unassigned, ``boomerang_wake=False``, and an explicit scratch card with no project (a project-scoped board named
+by the environment cannot claim it). ``created_by`` is a fixed local minter name, so mint policy (moratorium,
+ruling-citation checks) still applies to it. A later automated promotion must first pass
+:func:`validate_for_promotion`, a local check that the staged card is still the untouched intake card.
 
 Remote text is stored WHOLE and reversibly, never truncated: the title as ``Linear intake: <JSON string>`` and each
 description line as ``> <JSON string>`` under a header that states the line count. Every non-printable character
@@ -29,7 +34,11 @@ inverts the encoding. Inside the transaction the persisted row is read back and 
 the event's title and description exactly (any downstream rewrite or truncation), the intake raises
 :class:`IntakeRepresentationError` and neither card nor receipt is committed. The verified text is also kept in
 the receipt (same transaction), because the card's title/body are working fields that triage may rewrite;
-:func:`original_text` reads that copy back.
+:func:`original_text` reads that copy back while the card exists (active or archived).
+
+Permanent delete: a receipt-local ``AFTER DELETE ON tasks`` trigger, installed only on boards that use this intake,
+clears the receipt's text and delivery id in the same statement (so the same transaction) as the card's delete.
+What stays is an identity-only tombstone, so a replay of the issue is HELD and never re-creates the card.
 
 Not covered: recovery after the local DB (and so the receipts) is lost. That is a separate gate.
 """
@@ -53,8 +62,8 @@ _DESC_HEADER = ("Remote description: {n} quoted line(s) follow, each a JSON stri
 _DESC_HEADER_RE = re.compile(
     r"^Remote description: (\d+) quoted line\(s\) follow, each a JSON string; nothing in it routes this card:$")
 
-_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_SCOPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SCOPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 _DDL = (
@@ -65,11 +74,21 @@ _DDL = (
     " issue_id TEXT NOT NULL,"
     " task_id TEXT NOT NULL,"
     " first_delivery_id TEXT,"
-    " remote_title TEXT NOT NULL,"
-    " remote_description TEXT NOT NULL,"
+    " remote_title TEXT,"
+    " remote_description TEXT,"
     " created_at INTEGER NOT NULL,"
+    " purged_at INTEGER,"
     " PRIMARY KEY (enrollment_id, workspace_id, team_id, issue_id))"
 )
+# Receipt-local, opt-in: exists only where intake_issue ran. Fires inside whatever statement deletes the card, so the
+# scrub commits or rolls back with that delete.
+_SCRUB_TRIGGER = (
+    "CREATE TRIGGER IF NOT EXISTS linear_intake_receipts_scrub_on_task_delete AFTER DELETE ON tasks BEGIN "
+    "UPDATE linear_intake_receipts SET remote_title = NULL, remote_description = NULL, first_delivery_id = NULL, "
+    "purged_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE task_id = OLD.id; END"
+)
+
+STAGED_STATUS = "blocked"     # parentless creation hold: not triage, not ready, never auto-released
 
 CREATED = "created"
 EXISTING = "existing"
@@ -117,12 +136,12 @@ class IntakeResult:
 def _check_scope(enrollment: Enrollment, event: IssueCreated) -> str:
     for name in ("enrollment_id", "workspace_id", "team_id"):
         value = getattr(enrollment, name)
-        if not isinstance(value, str) or not _SCOPE_RE.match(value):
+        if not isinstance(value, str) or not _SCOPE_RE.fullmatch(value):
             raise IntakeScopeError(f"linear intake: enrollment {name} is missing or malformed")
     if event.workspace_id != enrollment.workspace_id or event.team_id != enrollment.team_id:
         raise IntakeScopeError("linear intake: event workspace/team is not the enrolled scope; refused")
     issue_id = event.issue_id.strip().lower() if isinstance(event.issue_id, str) else ""
-    if not _UUID_RE.match(issue_id):
+    if not _UUID_RE.fullmatch(issue_id):
         raise IntakeScopeError("linear intake: issue_id is not a provider UUID (display keys are not identity)")
     return issue_id
 
@@ -132,8 +151,9 @@ def _check_text(event: IssueCreated) -> None:
         value = getattr(event, name)
         if not isinstance(value, str) or _SURROGATE_RE.search(value):
             raise IntakeInputError(f"linear intake: {name} is not a well-formed string; refused")
-    if event.delivery_id is not None and not isinstance(event.delivery_id, str):
-        raise IntakeInputError("linear intake: delivery_id is not a string; refused")
+    delivery = event.delivery_id
+    if delivery is not None and (not isinstance(delivery, str) or _SURROGATE_RE.search(delivery)):
+        raise IntakeInputError("linear intake: delivery_id is not a well-formed string; refused")
 
 
 def _js(text: str) -> str:
@@ -197,23 +217,53 @@ def _insert_receipt(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: 
     )
 
 
+def _receipt_row(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str):
+    """The receipt row, or ``None`` when this board never ran the intake (no table) or has no receipt for the issue.
+
+    Only the missing table is read as "no receipt"; any other read failure (a lock past the busy timeout) raises."""
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_intake_receipts'").fetchone()
+    if has_table is None:
+        return None
+    return conn.execute(
+        "SELECT task_id, remote_title, remote_description, purged_at FROM linear_intake_receipts "
+        "WHERE enrollment_id = ? AND workspace_id = ? AND team_id = ? AND issue_id = ?",
+        (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id.strip().lower()),
+    ).fetchone()
+
+
 def original_text(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str) -> Optional[Tuple[str, str]]:
-    """``(title, description)`` as first verified at intake, from the receipt; ``None`` when no receipt exists.
+    """``(title, description)`` as first verified at intake, from the receipt; ``None`` when no receipt exists or
+    the card was permanently deleted (the receipt is then an identity-only tombstone).
 
     The card's title/body are working fields (triage may rewrite them); this copy is never updated."""
-    try:
-        row = conn.execute(
-            "SELECT remote_title, remote_description FROM linear_intake_receipts WHERE enrollment_id = ? "
-            "AND workspace_id = ? AND team_id = ? AND issue_id = ?",
-            (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id.strip().lower()),
-        ).fetchone()
-    except sqlite3.OperationalError:
+    row = _receipt_row(conn, enrollment, issue_id)
+    if row is None or row[3] is not None or row[1] is None or row[2] is None:
         return None
-    return None if row is None else (row[0], row[1])
+    return row[1], row[2]
+
+
+def validate_for_promotion(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str) -> str:
+    """The staged card's id when it may be promoted, else :class:`IntakeRepresentationError`. Read only.
+
+    The local check a later automated promotion runs first: the receipt is live (not a tombstone), the card exists,
+    is still :data:`STAGED_STATUS`, unassigned, minted by :data:`MINTER`, and its stored text decodes to exactly the
+    text verified at intake."""
+    row = _receipt_row(conn, enrollment, issue_id)
+    if row is None or row[3] is not None or row[1] is None or row[2] is None:
+        raise IntakeRepresentationError("linear intake: no live receipt for this issue; not promotable")
+    task = kb.get_task(conn, row[0])
+    if task is None:
+        raise IntakeRepresentationError("linear intake: the mapped card is missing; not promotable")
+    if task.status != STAGED_STATUS or task.assignee is not None or task.created_by != MINTER:
+        raise IntakeRepresentationError("linear intake: the card is no longer the staged intake card; not promotable")
+    if decode_card(task.title or "", task.body or "") != (row[1], row[2]):
+        raise IntakeRepresentationError("linear intake: the card text no longer matches the receipt; not promotable")
+    return task.id
 
 
 def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueCreated) -> IntakeResult:
-    """Map one provider issue to exactly one local triage card, atomically.
+    """Map one provider issue to exactly one local staged card, atomically.
 
     Raises :class:`IntakeScopeError` / :class:`IntakeInputError` (nothing written) on a foreign or malformed scope
     or malformed text, and :class:`IntakeRepresentationError` when the stored card would not hold the text whole.
@@ -225,6 +275,7 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
     key = (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id)
     with write_txn(conn):
         conn.execute(_DDL)
+        conn.execute(_SCRUB_TRIGGER)
         row = conn.execute(
             "SELECT task_id FROM linear_intake_receipts WHERE enrollment_id = ? AND workspace_id = ? "
             "AND team_id = ? AND issue_id = ?", key,
@@ -240,7 +291,7 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
             body=_body(enrollment, event, issue_id),
             assignee=None,
             created_by=MINTER,
-            triage=True,
+            initial_status=STAGED_STATUS,
             boomerang_wake=False,
             workspace_kind="scratch",
             project_id="",
