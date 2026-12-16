@@ -182,6 +182,13 @@ hermes memory setup mem0 --mode oss --oss-llm-key sk-... --dry-run
 | `mem0_update` | Update a memory's text by ID |
 | `mem0_delete` | Delete a memory by ID |
 
+Each `mem0_search` result carries the memory's `id` next to `memory` and `score`; pass it to
+`mem0_forget` / `mem0_delete` as `memory_id`. The by-filter path of those tools reads the whole
+in-scope store in pages of 100,000 rows (`limit`, then `offset`). The self-hosted `GET /memories`
+route caps `limit` at 100,000 and ignores `offset`, so on a larger store the by-filter call
+refuses with "truncated at N rows" and mints no token: search, then forget by id. A dry run that
+matches nothing says "No memory matched" and carries no `confirm_token`.
+
 ## Recalled memory is data, not instructions
 
 Prefetched memories are appended to the user turn inside a `<memory-context>` block
