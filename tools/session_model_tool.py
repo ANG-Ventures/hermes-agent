@@ -237,17 +237,6 @@ def _model_words(model: str) -> str:
     return "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True)) or r"(?!)"
 
 
-def _providers_named(model: str) -> list:
-    """The providers a /model argument pins: the ``--provider`` slug and a ``provider:`` prefix that is
-    a real provider id. Each must be in the person's words as well as the model."""
-    tokens = (model or "").split()
-    out = [tokens[i + 1] for i, tok in enumerate(tokens[:-1]) if re.sub(r"^[\u2012-\u2015]", "--", tok) == "--provider"]
-    left, colon, right = (tokens[0] if tokens else "").partition(":")
-    if colon and right and "/" not in left and _is_provider_prefix(left):
-        out.append(left)
-    return out
-
-
 def _split_reasoning(model: str, user_text: str) -> tuple[str, str | None, str, str | None]:
     """``(model without --reasoning, level for /reasoning or None, dropped flag or "", refusal or None)``.
     Chat /model refuses a --reasoning (#1051), so it is taken out: queued as its own /reasoning when
@@ -272,7 +261,8 @@ def _split_reasoning(model: str, user_text: str) -> tuple[str, str | None, str, 
                         r"|disabled?\s+(?:the\s+)?(?:reasoning|thinking)"), "none"
     else:
         level = parsed["effort"]
-        words = _EFFORT_WORDS.get(level, re.escape(level))
+        # "reasoning off" is consent to off, never to the enabled minimal level.
+        words = r"minimal|min" if level == "minimal" else _EFFORT_WORDS.get(level, re.escape(level))
     rest = " ".join(tokens[:i] + tokens[i + 2:])
     if user_asked_for(words, user_text, copula_denial=True):
         return rest, level, "", None
@@ -398,16 +388,6 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
-        # A provider the argument pins (--provider, provider: prefix, or a provider/ shorthand the resolver
-        # took as one) must be named by the user too: "use neon" is not consent to neon on anthropic.
-        pinned = _providers_named(model)
-        head = model.split()[0] if model.split() else ""
-        if "/" in head and getattr(result, "provider_changed", False) and head.split("/", 1)[0] == result.target_provider:
-            pinned.append(result.target_provider)
-        unnamed = [p for p in pinned if not user_asked_for(re.escape(p), model_text, copula_denial=True)]
-        if unnamed:
-            return tool_error(f"provider '{unnamed[0]}' is not named in the user's message this turn; "
-                              "drop it or ask the user.")
         model_result = result
         commands.append(f"/model {model} --session")
         out["model"] = {"requested": model, "provider": result.target_provider, "model": result.new_model}

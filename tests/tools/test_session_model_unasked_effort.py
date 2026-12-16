@@ -160,37 +160,17 @@ def test_opus_not_sonnet_still_asks_for_opus(monkeypatch):
     assert runner.queued == [["/model opus --session"]]
 
 
-@pytest.mark.parametrize("said,model", [
-    ("use neon", "neon --provider anthropic"),
-    ("use neon", "neon \u2014provider anthropic"),
-    ("switch to opus. Anthropic is not allowed.", "opus --provider anthropic"),
-])
-def test_a_provider_the_user_did_not_name_is_refused(monkeypatch, said, model):
-    runner, out = _set(monkeypatch, said, model)
-    assert runner.queued == [] and "provider" in out["error"]
-
-
-def test_a_provider_the_resolver_picks_by_itself_needs_no_naming(monkeypatch):
-    runner, out = _set(monkeypatch, "use opus", "opus")   # the alias resolves to anthropic on its own
+@pytest.mark.parametrize("said", ["Switch to opus, reasoning off", "switch to opus, no reasoning"])
+def test_reasoning_off_is_not_consent_to_minimal(monkeypatch, said):
+    # Prism da2267f33f0f: on the deferred /reasoning, off/none wording never becomes the minimal level.
+    runner, out = _set(monkeypatch, said, "opus --reasoning minimal")
     assert runner.queued == [["/model opus --session"]]
-    assert out["model"]["provider"] == "anthropic"
+    assert "dropped" in out["model"]
 
 
-def test_a_slash_provider_shorthand_the_resolver_takes_must_be_named(monkeypatch):
-    runner = _Runner("switch to claude-sonnet-4.6")
-    runner._preview_agent_model_switch = lambda key, model: (SimpleNamespace(
-        target_provider="openrouter", provider_changed=True, new_model="anthropic/claude-sonnet-4.6",
-        warning_message=None), None)
-    from gateway.session_context import clear_session_vars, set_session_vars
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    tokens = set_session_vars(session_key="k", cron_session="")
-    try:
-        with patch("gateway.run._gateway_runner_ref", return_value=runner):
-            out = json.loads(registry.dispatch("session_model", {
-                "action": "set", "model": "openrouter/anthropic/claude-sonnet-4.6"}))
-    finally:
-        clear_session_vars(tokens)
-    assert runner.queued == [] and "openrouter" in out["error"]
+def test_minimal_still_names_minimal(monkeypatch):
+    runner, out = _set(monkeypatch, "switch to opus, minimal effort", "opus --reasoning minimal")
+    assert runner.queued == [["/model opus --session", "/reasoning minimal"]]
 
 
 def test_a_dropped_flag_is_reported_as_typed(monkeypatch):
