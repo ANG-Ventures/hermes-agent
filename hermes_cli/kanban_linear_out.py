@@ -6,7 +6,7 @@ when a caller passes a :class:`Gate` to a kanban verb (``claim_task``, ``delete_
 With no gate those verbs run exactly as before. No network, no credentials: the transports are injected.
 
 * **Pending is derived (P1).** The capture triggers (:mod:`hermes_cli.kanban_db_capture`) stamp every changed
-  card, comment and link with a generation inside the writer's own transaction. A card is pending exactly when one
+  card, comment (also one a retention move took out of ``task_comments``) and link with a generation inside the writer's own transaction. A card is pending exactly when one
   of its keys (the card, its comments, a link with the card at either end) has a captured generation newer than the
   generation this module confirmed for it. There is no pending flag to set or forget: a process killed between the
   verb's commit and the send leaves the card pending. The capture's own ``ack`` is never called here.
@@ -14,14 +14,15 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
   lock file per board, ``<board>.linear-sync.lock``) for the whole read, send, read-back and confirm, so two flushes
   never overlap. Under it, each unconfirmed key's generation and state are re-read together and only that newest
   snapshot is sent, oldest key first. A raised send, a raised or empty read leaves the card :data:`PENDING`; a read
-  that differs is a :data:`CONFLICT` (sticky, never resent). A key's remote id is derived once (uuid5) and stored
+  that differs is a :data:`CONFLICT` for a card (sticky, never resent) and stays :data:`PENDING` for a comment or
+  link (append-only / outbound only: retried by the next flush). A key's remote id is derived once (uuid5) and stored
   before the first send, so an uncertain create is only ever repeated under the SAME id; every delivery reads first.
 * **The claim is the one gate (P3).** :meth:`Gate.claim_refusal` names why an enrolled card may not be claimed:
   ``linear_conflict`` / ``linear_pending`` for the card, ``linear_parent_conflict`` / ``linear_parent_pending``
   for a parent over a link kind that gates readiness (``kanban_db.GATING_LINK_KINDS``, NULL kind = default).
 * **Agent text edits are written directly, with detect-and-hold (P4, Q3 option B).** Per card and field the store
   keeps ``hash`` (normalized text last confirmed equal on both sides) and ``sent_hash`` (text about to be sent,
-  stored before the send). A pre-send read equal to neither was changed by a person: nothing is sent, the card is
+  stored before the send). A pre-send read whose (title, description) pair equals neither pair was changed by a person: nothing is sent, the card is
   held in conflict and ONE comment with the intended and the found text goes through the merged
   :class:`~hermes_cli.kanban_linear_append.AppendCoordinator`. A differing readback holds the same way; never
   retried on its own. :func:`clear_conflict` is the only way out.
@@ -31,7 +32,6 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -129,6 +129,8 @@ def board_path(conn: sqlite3.Connection) -> str:
 @contextlib.contextmanager
 def board_sync_lock(conn: sqlite3.Connection) -> Iterator[None]:
     """S3: the one exclusive per-board lock; every send, poll, rebuild and unenrol holds it. Blocks until granted."""
+    import fcntl  # POSIX only; imported here so the module still imports on Windows
+
     fd = os.open(board_path(conn) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -153,7 +155,8 @@ _CARD_KEYS = (
     "LEFT JOIN kanban_linear_out_confirmed c ON c.kind = d.kind AND c.key = d.key "
     "WHERE (c.generation IS NULL OR c.generation < d.generation) AND ("
     " (d.kind = 'card' AND d.key = :id)"
-    " OR (d.kind = 'comment' AND d.key IN (SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = :id))"
+    " OR (d.kind = 'comment' AND d.key IN (SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = :id"
+    "  UNION SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = :id))"
     " OR (d.kind = 'link' AND (substr(d.key, 1, length(:id) + 1) = :id || '>'"
     "  OR substr(d.key, -length(:id) - 1) = '>' || :id))) "
     "ORDER BY d.generation, d.kind, d.key"
@@ -166,9 +169,9 @@ def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
-    keys = [(k, key) for k, key, _ in unconfirmed(conn, card)] + [("card", card)]
-    return any(conn.execute("SELECT 1 FROM kanban_linear_out_conflict WHERE kind = ? AND key = ?", kk).fetchone()
-               for kk in keys)
+    """Only a card's title/description can be in conflict; comment and link mismatches stay pending."""
+    return conn.execute("SELECT 1 FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
+                        (card,)).fetchone() is not None
 
 
 def card_state(conn: sqlite3.Connection, card: str) -> str:
@@ -225,14 +228,18 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
 
 
 def _person_edited(conn: sqlite3.Connection, card: str, remote: Optional[dict]) -> bool:
-    """A found field equal to neither the confirmed hash nor the hash of our own last send (fields with a
-    confirmed hash only)."""
+    """The found (title, description) pair equals neither the confirmed pair nor the pair of our own last send,
+    compared as a whole (a mix of the two was written by nobody here). Cards with a confirmed pair only."""
     found = _texts(remote)
     if found is None:
         return False
-    rows = conn.execute("SELECT field, hash, sent_hash FROM kanban_linear_out_text WHERE card = ?", (card,))
-    known = {f: (h, s) for f, h, s in rows.fetchall() if h is not None}
-    return any(f in known and text_hash(found[f]) not in known[f] for f in TEXT_FIELDS)
+    rows = dict((f, (h, s)) for f, h, s in conn.execute(
+        "SELECT field, hash, sent_hash FROM kanban_linear_out_text WHERE card = ?", (card,)).fetchall())
+    confirmed = tuple(rows.get(f, (None, None))[0] for f in TEXT_FIELDS)
+    if None in confirmed:
+        return False
+    sent = tuple(rows[f][1] for f in TEXT_FIELDS)
+    return tuple(text_hash(found[f]) for f in TEXT_FIELDS) not in (confirmed, sent)
 
 
 def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reason: str, comments: Any) -> None:
@@ -287,6 +294,8 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
         return CONFIRMED, "", 1
     if remote is None or (reason == "send_uncertain" and remote == before):
         return PENDING, reason, 1  # nothing visible, or a raised send that changed nothing: not landed (yet)
+    if rev.kind != "card":
+        return PENDING, "readback_mismatch", 1  # comments append-only, links outbound only: retried next flush
     _hold(conn, rev, remote, "readback_mismatch", comments)
     return CONFLICT, "readback_mismatch", 1
 

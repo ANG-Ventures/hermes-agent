@@ -475,3 +475,59 @@ def test_s1_archive_is_sent_as_a_status(board):
     assert kb.archive_task(conn, a) and lo.card_state(conn, a) == lo.PENDING
     assert lo.flush(conn, a, gate.transport).status == lo.CONFIRMED
     assert gate.transport.sends[-1].payload["state"]["status"] == "archived"
+
+
+# --- round 2 (Prism at e998ddc8bf8a, operator call 07:14) --------------------------------------------
+
+def test_comment_and_link_mismatch_stay_pending_and_are_retried_never_conflict(board):
+    """76d72a91a458: only title and description can be in conflict; a comment or link mismatch is retried."""
+    _, conn = board
+    gate = _enrolled(conn)
+    t = gate.transport
+    p = kb.create_task(conn, title="parent", assignee="lane-a")
+    c = kb.create_task(conn, title="child", assignee="lane-a")
+    _confirm_all(conn, t)
+    kb.add_comment(conn, p, "tester", "synthetic comment")
+    t.faults = ["mangle"]
+    out = lo.flush(conn, p, t)
+    assert (out.status, out.reason) == (lo.PENDING, "readback_mismatch") and lo.card_state(conn, p) == lo.PENDING
+    kb.link_tasks(conn, p, c)
+    t.faults = ["mangle"]
+    out = lo.flush(conn, c, t)
+    assert (out.status, out.reason) == (lo.PENDING, "readback_mismatch")
+    assert conn.execute("SELECT count(*) FROM kanban_linear_out_conflict").fetchone()[0] == 0
+    assert lo.card_state(conn, c) == lo.PENDING and lo.card_state(conn, p) == lo.PENDING
+    for tid in (p, c):  # the next flush resends under the same id and confirms
+        assert lo.flush(conn, tid, t).status == lo.CONFIRMED
+    assert kb.claim_task(conn, p, linear_out=gate) is not None
+
+
+def test_retained_comment_stays_pending_until_linear_confirms_it(board):
+    """2b9a9f240046: a comment a retention move took out of task_comments is still the card's revision."""
+    _, conn = board
+    gate = _enrolled(conn)
+    a = kb.create_task(conn, title="alpha", assignee="lane-a")
+    _confirm_all(conn, gate.transport)
+    cid = kb.add_comment(conn, a, "tester", "synthetic retained comment")
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM task_comments WHERE task_id = ?", (a,))  # the same-source retention path
+    assert conn.execute("SELECT count(*) FROM kanban_capture_retained").fetchone()[0] == 1
+    assert lo.card_state(conn, a) == lo.PENDING
+    assert kb.claim_task(conn, a, linear_out=gate) is None and _reasons(conn, a)[-1] == lo.REFUSE_PENDING
+    out = lo.flush(conn, a, gate.transport)
+    assert out.status == lo.CONFIRMED and out.sent == 1
+    sent = gate.transport.sends[-1]
+    assert (sent.kind, sent.key) == ("comment", str(cid))
+
+
+def test_pre_read_compares_the_whole_text_pair_not_each_field(held):
+    """4afea3c170eb: a found mix of the confirmed title and the sent description was written by a person."""
+    conn, t, coord, fake, a, rid = held
+    kb.edit_task(conn, a, title="new title", body="new body")
+    t.read_faults = ["ok", "fail"]  # the send lands; its readback fails
+    assert lo.flush(conn, a, t, comments=coord).status == lo.PENDING
+    t.store[rid]["state"]["title"] = "alpha"  # a person reverts only the title to the confirmed one
+    n = len(t.sends)
+    out = lo.flush(conn, a, t, comments=coord)
+    assert (out.status, out.reason, len(t.sends)) == (lo.CONFLICT, "person_edit", n)
+    assert t.store[rid]["state"]["title"] == "alpha" and len(fake.rows) == 1
