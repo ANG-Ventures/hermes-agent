@@ -152,10 +152,20 @@ def _mentions(words: str, text: str) -> bool:
 
 
 def _mentions_a_model(words: str, text: str) -> bool:
-    """*text* names the requested model (*words*), a model family (opus, gpt-5.5, ...) or says
-    "model": a message that picks a replacement model decides over an earlier request."""
+    """*text* names the requested model (*words*), a model family (opus, gpt-5.5, ...), a configured
+    alias or slot (neon, sol, ...) or says "model": a message that picks a replacement model decides
+    over an earlier request."""
     from hermes_cli.model_switch import MODEL_ALIASES
-    families = "|".join(re.escape(k) for k in MODEL_ALIASES if k != "step")  # "next step" names no model
+    names = set(MODEL_ALIASES)
+    try:  # the configured spellings /model resolves too: config model_aliases and model-slots.json
+        from hermes_cli.model_registry import slot_view
+        from hermes_cli.model_switch import _load_direct_aliases
+        names |= set(_load_direct_aliases()[0]) | set(slot_view())
+    except Exception:
+        pass
+    names = sorted((n for n in names if isinstance(n, str) and len(n) >= 2 and n != "step"),
+                   key=len, reverse=True)  # "next step" names no model
+    families = "|".join(re.escape(k) for k in names)
     return _mentions(words, text) or re.search(rf"\b(?:{families})(?=[\d.-]|\b)|\bmodels?\b",
                                                text or "", re.I) is not None
 

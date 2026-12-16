@@ -153,3 +153,40 @@ async def test_a_model_replacement_steer_refuses_the_older_model(tmp_path, monke
     _gateway_steer(agent, _person("actually, use sonnet"))
     out = await rig.call(action="set", model="opus")
     assert "not named in the user's message" in out["error"] and rig.nothing_queued(), out
+
+
+def test_a_configured_alias_or_slot_withdraws_the_earlier_model(monkeypatch):
+    """Prism 7618a4e0b829: "actually, use neon instead" names a replacement through a
+    model-slots.json slot (or a config model alias), so the opener's "opus" no longer stands."""
+    import hermes_cli.model_registry as registry
+    monkeypatch.setattr(registry, "slot_view", lambda: {"neon": "gpt-6.2-neon"})
+    words = smt._model_words("opus")
+    said = smt._newest_say(["switch to opus", "actually, use neon instead"],
+                           lambda t: smt._mentions_a_model(words, t))
+    assert not smt.user_asked_for(words, said)
+
+
+@pytest.mark.asyncio
+async def test_a_text_batch_of_two_senders_is_no_ones_consent(tmp_path, monkeypatch):
+    """Prism b87b98d43064 (round 2): Discord batches a session's quick messages into the first
+    event, whose source names only the first sender. A batch holding another participant's words
+    is not the opener's consent."""
+    from tests.gateway.test_text_batching import _make_discord_adapter
+    adapter = _make_discord_adapter()
+    alice = MessageEvent(text="also check the router", message_type=MessageType.TEXT,
+                         source=_source("901"))
+    bob = MessageEvent(text="use high effort", message_type=MessageType.TEXT,
+                       source=_source("901", user_id="bob"))
+    adapter._enqueue_text_event(alice)
+    adapter._enqueue_text_event(bob)
+    batch = next(iter(adapter._pending_text_batches.values()))
+    for task in adapter._pending_text_batch_tasks.values():
+        task.cancel()
+    assert batch.source.user_id == "ace" and "use high effort" in batch.text
+
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.start_turn("can you look at the router logs?")
+    agent = _agent(rig, "can you look at the router logs?")
+    _gateway_steer(agent, batch)
+    out = await rig.call(action="set", effort="high")
+    assert "only when the user asks" in out["error"] and rig.nothing_queued(), out

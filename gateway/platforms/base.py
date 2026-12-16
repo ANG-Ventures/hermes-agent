@@ -3329,6 +3329,8 @@ class BasePlatformAdapter(ABC):
             existing = self._pending_text_batches[key] = event
         else:
             inbound_record.mark_merged(existing)   # t_118d31b1: no longer one message
+            if getattr(event.source, "user_id", None) != getattr(existing.source, "user_id", None):
+                existing._mixed_senders = True  # type: ignore[attr-defined]  # source names only the first
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             if event.media_urls:

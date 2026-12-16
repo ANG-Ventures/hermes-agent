@@ -393,8 +393,8 @@ def _record_person_steer(agent: Any, event: Any) -> None:
     from gateway.response_filters import display_kind_for_event
     if agent is None or event is None or display_kind_for_event(event) is not None:
         return  # no platform message, or a self-injected one (goal, loop, heartbeat, wake)
-    if getattr(getattr(event, "source", None), "is_bot", False):
-        return
+    if getattr(getattr(event, "source", None), "is_bot", False) or getattr(event, "_mixed_senders", False):
+        return  # a bot, or a text batch of several people's messages under the first sender's id
     text = getattr(event, "text", None)
     row = getattr(agent, "_turn_user_row", None)
     if not isinstance(text, str) or not text.strip() or row is None:
