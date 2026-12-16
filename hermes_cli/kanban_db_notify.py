@@ -1090,13 +1090,18 @@ def rehome_card(
 
     before = list_notify_subs(conn, task_id)
     prev = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    if not _kb.set_task_session(conn, task_id, sid):
+    if prev is None:
         return False
     try:
         origin = json.loads((row or {}).get("origin_json") or "{}")
     except (TypeError, ValueError):
         origin = {}
     origin = origin if isinstance(origin, dict) else {}
+    # Resolve the profile BEFORE the home write: a resolver that raises must
+    # leave session_id, subs and events untouched (Prism 511ff17f6669).
+    profile = origin.get("profile") or notifier_profile()
+    if not _kb.set_task_session(conn, task_id, sid):
+        return False
     # Carry the wake across the move (t_0060c051), ONLY into a fresh row: the
     # rows this subscribe replaces (same platform, another chat) are dropped,
     # so a card whose waker is among them would otherwise come back
@@ -1119,7 +1124,7 @@ def rehome_card(
         user_id=origin.get("user_id") or None,
         user_id_alt=origin.get("user_id_alt") or None,
         scope_id=origin.get("scope_id") or None,
-        notifier_profile=origin.get("profile") or notifier_profile(),
+        notifier_profile=profile,
         delivery_mode=carried,
     )
     khm.finish_move(conn, task_id, prev_session=prev[0] if prev else None, sid=sid,
