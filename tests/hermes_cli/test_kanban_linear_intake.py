@@ -381,5 +381,20 @@ def test_receipt_key_is_unique_at_the_schema(board):
     r = li.intake_issue(conn, ENR, _ev())
     with pytest.raises(sqlite3.IntegrityError):
         with conn:
-            li._insert_receipt(conn, ENR, ISSUE_A, r.task_id + "x", "d-dup")
+            li._insert_receipt(conn, ENR, ISSUE_A, r.task_id + "x", _ev(delivery="d-dup"))
     assert _receipts(board) == 1
+
+
+def test_original_text_survives_triage_rewrite_and_replay(board):
+    """Prism 0f73113be20a: triage (auto-decomposer) rewrites title/body; the verified issue text stays in the receipt."""
+    conn = kb.connect(board)
+    desc = "y" * 8001
+    r = li.intake_issue(conn, ENR, _ev(title="Fix the thing", desc=desc))
+    assert kb.specify_triage_task(conn, r.task_id, title="Fix", body="Summary")
+    with pytest.raises(li.IntakeRepresentationError):
+        li.decode_card(*_stored(board, r.task_id))
+    again = li.intake_issue(conn, ENR, _ev(title="Fix the thing", desc=desc, delivery="d-2"))
+    assert again.outcome == li.EXISTING and again.task_id == r.task_id
+    assert tuple(_stored(board, r.task_id)) == ("Fix", "Summary")  # replay never overwrites the newer card text
+    assert li.original_text(conn, ENR, ISSUE_A.upper()) == ("Fix the thing", desc)
+    assert li.original_text(conn, ENR, ISSUE_B) is None

@@ -27,7 +27,9 @@ description line as ``> <JSON string>`` under a header that states the line coun
 operator's terminal or open a new line-anchored directive (``requires:``, ``Repo:``, ``host:``). :func:`decode_card`
 inverts the encoding. Inside the transaction the persisted row is read back and decoded; if it does not reproduce
 the event's title and description exactly (any downstream rewrite or truncation), the intake raises
-:class:`IntakeRepresentationError` and neither card nor receipt is committed.
+:class:`IntakeRepresentationError` and neither card nor receipt is committed. The verified text is also kept in
+the receipt (same transaction), because the card's title/body are working fields that triage may rewrite;
+:func:`original_text` reads that copy back.
 
 Not covered: recovery after the local DB (and so the receipts) is lost. That is a separate gate.
 """
@@ -63,6 +65,8 @@ _DDL = (
     " issue_id TEXT NOT NULL,"
     " task_id TEXT NOT NULL,"
     " first_delivery_id TEXT,"
+    " remote_title TEXT NOT NULL,"
+    " remote_description TEXT NOT NULL,"
     " created_at INTEGER NOT NULL,"
     " PRIMARY KEY (enrollment_id, workspace_id, team_id, issue_id))"
 )
@@ -184,13 +188,28 @@ def decode_card(title: str, body: str) -> Tuple[str, str]:
 
 
 def _insert_receipt(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str, task_id: str,
-                    delivery_id: Optional[str]) -> None:
+                    event: IssueCreated) -> None:
     conn.execute(
         "INSERT INTO linear_intake_receipts (enrollment_id, workspace_id, team_id, issue_id, task_id, "
-        "first_delivery_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "first_delivery_id, remote_title, remote_description, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id, task_id,
-         delivery_id, int(time.time())),
+         event.delivery_id, event.title, event.description, int(time.time())),
     )
+
+
+def original_text(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str) -> Optional[Tuple[str, str]]:
+    """``(title, description)`` as first verified at intake, from the receipt; ``None`` when no receipt exists.
+
+    The card's title/body are working fields (triage may rewrite them); this copy is never updated."""
+    try:
+        row = conn.execute(
+            "SELECT remote_title, remote_description FROM linear_intake_receipts WHERE enrollment_id = ? "
+            "AND workspace_id = ? AND team_id = ? AND issue_id = ?",
+            (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id.strip().lower()),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return None if row is None else (row[0], row[1])
 
 
 def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueCreated) -> IntakeResult:
@@ -230,5 +249,5 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
         if stored is None or decode_card(stored.title or "", stored.body or "") != (event.title, event.description):
             raise IntakeRepresentationError(
                 "linear intake: the stored card does not reproduce the issue text exactly; refused, nothing kept")
-        _insert_receipt(conn, enrollment, issue_id, task_id, event.delivery_id)
+        _insert_receipt(conn, enrollment, issue_id, task_id, event)
     return IntakeResult(CREATED, task_id)
