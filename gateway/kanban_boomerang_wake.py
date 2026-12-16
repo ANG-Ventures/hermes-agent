@@ -1887,6 +1887,7 @@ def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool
 
     ``no_fork`` (t_fbf0002d): the fork was refused, so the ORIGINAL wake is the only delivery. For a ``completed``
     row the merged-PR rule refuses nothing: a completion names the PR it shipped, which has normally merged.
+    A wake whose own event is ``completed`` (t_ec09a955) is never refused by the merged-PR rule either.
     """
     if os.environ.get("BOOMERANG_STALE_GUARD") == "0":
         return None
@@ -1968,7 +1969,9 @@ def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool
                 and kb.is_human_reviewer(str(_field(task, "assignee") or ""))):
             refs = []
         # t_fbf0002d: a refused fork's original `completed` wake (13 of 24 dropped in 7 days as "summarized PR merged").
-        if no_fork and row == "completed":
+        # t_ec09a955: a wake on the card's own `completed` event IS the close, so its merged PR is the news, fork or
+        # no fork (t_e7f28660: the merge pass's close of home#17941 was refused and the owner never heard it).
+        if (no_fork and row == "completed") or entry.get("kind") == "completed":
             refs = []
     finally:
         conn.close()
