@@ -597,3 +597,46 @@ def test_linear_sync_prints_pending_with_reason_and_exits_3(tmp_path, monkeypatc
         kb.edit_task(conn, bad, title="charlie card")
     assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post, token_source=lambda: "token-synthetic") == 0
     assert len(fake.issues) == 2
+
+
+# --- the gate's transport: kanban_linear_out.linear_gate -> build -> bind on the flush connection -------------------
+
+def test_gate_flushes_through_the_real_transport_bound_to_the_flush_connection(tmp_path, monkeypatch,
+                                                                               all_assignees_spawnable):
+    """The seam between the backend switch and this module: with no injected fake transport, a card on a linear
+    board is created in Linear and confirmed by the gate's own bounded flush."""
+    conn = _cli_board(tmp_path, monkeypatch)
+    fake = FakeLinear()
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
+    lo.enroll(conn, NS)
+    card = kb.create_task(conn, title="alpha card", body="")
+    gate = lo.linear_gate(conn, build=lambda e: lt.build(e, post=fake.post, token_source=lambda: "token-synthetic"))
+    assert isinstance(gate.transport, lt.Unbound) and fake.requests == []   # building sends nothing
+    assert lo._flush_bounded(lo.board_path(conn), gate, [card]) == []
+    assert len(fake.issues) == 1 and lo.card_state(conn, card) == lo.CONFIRMED
+    fake.requests.clear()
+    assert lo._flush_bounded(lo.board_path(conn), gate, []) == [] and fake.requests == []   # no work: no request
+    conn.close()
+
+
+def test_gate_without_credentials_leaves_the_card_pending_and_sends_nothing(tmp_path, monkeypatch,
+                                                                            all_assignees_spawnable):
+    from hermes_cli import kanban_mirror_sender as kms
+    conn = _cli_board(tmp_path, monkeypatch)
+    for var in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET):
+        monkeypatch.delenv(var, raising=False)
+    lo.enroll(conn, NS)
+    card = kb.create_task(conn, title="alpha card", body="")
+    gate = lo.linear_gate(conn)   # the real build: no credentials in the environment
+    assert not isinstance(gate.transport, lt.Unbound)
+    (held,) = lo._flush_bounded(lo.board_path(conn), gate, [card])
+    assert held[0] == lo.PENDING and lo.card_state(conn, card) == lo.PENDING
+    conn.close()
+
+
+def test_unbound_transport_refuses_to_send_or_read():
+    unbound = lt.build({"team_id": TEAM, "workspace_id": ORG, "namespace": NS}, token_source=lambda: "t")
+    with pytest.raises(RuntimeError):
+        unbound.send(None)
+    with pytest.raises(RuntimeError):
+        unbound.read("card", "x")

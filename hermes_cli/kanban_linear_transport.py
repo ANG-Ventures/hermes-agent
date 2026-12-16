@@ -17,8 +17,9 @@ replay recorded GraphQL replies and never touch the network.
   read and compared, never updated over. Reads retry over :data:`READ_DELAYS` (reads lag writes).
 * **Scope.** One viewer query at construction: either workspace id missing, or unequal, is refused before any write.
   Every issue node a reply carries passes :meth:`LinearTransport._scoped` (team id equal; missing never matches).
-* **Native issues** (no metadata record) are listed whole whoever acted last; :meth:`map_native` writes only the
-  record mapping one to the card intake made for it.
+* **Native issues** (no metadata record) are not taken in by this slice: counted in ``native_skipped``, skipped.
+* **The gate's transport.** :func:`build` gives ``kanban_linear_out.linear_gate`` the board's settings unbound; a
+  flush binds them to the connection it runs on (this class reads and writes that board's OUT tables).
 """
 from __future__ import annotations
 
@@ -98,6 +99,40 @@ def _prefix(body: Optional[str]) -> str:
     body = body or ""
     rest = eg.strip_origin_stamp(body)
     return body[:len(body) - len(rest)] if body.endswith(rest) else ""
+
+
+class Unbound:
+    """A board's Linear settings and credentials, tied to no connection yet. ``bind(conn)`` makes the transport on
+    the connection the flush runs on; sending or reading before that is an error, never a silent no-op."""
+
+    def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
+        self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
+
+    def bind(self, conn: sqlite3.Connection) -> "LinearTransport":
+        e = self.enrollment
+        return LinearTransport(conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"],
+                               post=self.post)
+
+    def send(self, rev: Any) -> None:
+        raise RuntimeError("transport_unbound")
+
+    def read(self, kind: str, remote_id: str) -> Optional[dict]:
+        raise RuntimeError("transport_unbound")
+
+
+def build(enrollment: dict, *, post: Callable = lc.http_post,
+          token_source: Optional[Callable[[], str]] = None) -> Unbound:
+    """``kanban_linear_out.linear_gate``'s transport for one board (``enrollment``: team_id, workspace_id,
+    namespace). No network here. Credentials come from the same two environment names as ``linear-sync``; missing
+    ones raise, which the gate turns into its unavailable transport (cards stay pending, nothing is sent)."""
+    import os
+    from hermes_cli import kanban_mirror_sender as kms
+    if token_source is None:
+        cid, secret = (os.environ.get(k, "") for k in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET))
+        if not (cid and secret):
+            raise TransportRefused("credentials_missing")
+        token_source = lambda: lc.mint_token(kms.LINEAR_TOKEN_URL, cid, secret)  # noqa: E731
+    return Unbound(enrollment, token_source, post)
 
 
 def out_priority(local: Any) -> int:

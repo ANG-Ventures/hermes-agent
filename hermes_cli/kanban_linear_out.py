@@ -498,8 +498,12 @@ def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
             found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
             return
         try:
-            for card in sorted(cards):
-                out = flush(conn, card, gate.transport, enrollment_id=gate.enrollment_id)
+            todo = sorted(cards)
+            # the real transport works on the board's OUT tables: bound to THIS connection, and only if there is work
+            bind = getattr(gate.transport, "bind", None)
+            transport = bind(conn) if bind and todo else gate.transport
+            for card in todo:
+                out = flush(conn, card, transport, enrollment_id=gate.enrollment_id)
                 if out.status != CONFIRMED:
                     found.append((out.status, f"{card}: {out.reason or 'newer_write'}"))
         except Exception as exc:
