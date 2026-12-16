@@ -2216,41 +2216,29 @@ _LINEAR_TOOLS = frozenset({"kanban_complete", "kanban_block", "kanban_comment", 
                            "kanban_unblock", "kanban_link"})
 
 
-def _linear_boards() -> frozenset:
-    """Config pre-check, no import and no DB open: boards the board owner's file writes as ``linear``."""
-    try:
-        from hermes_cli import kanban_db as kb
-        boards = kb._board_home_config_raw(kb.kanban_home() / "config.yaml")["kanban"]["backend"]["boards"]
-        return frozenset(b for b, v in boards.items() if v == "linear")
-    except Exception:
-        return frozenset()
-
-
 def _with_linear(handler):
-    """B3 on a linear board: after the verb commits, flush the cards it touched (bounded) and append one
-    ``linear: pending|conflict (<reason>)`` line when not confirmed. Every other board: the handler as is."""
+    """When a linear board is configured: after the verb commits, flush what it wrote (kanban_linear_out.after_verb,
+    bounded) and put the receipt in the result object as ``"linear": {"status", "reason"}``. Otherwise the handler."""
 
     @functools.wraps(handler)
     def wrapped(args: dict, **kw) -> str:
-        linear, mark = _linear_boards(), None
-        if linear:
-            from hermes_cli import kanban_board_select as kbsel
-            from hermes_cli.kanban_linear_out import verb_mark
-            a = args or {}
-            cards = (a.get("task_id") or os.environ.get("HERMES_KANBAN_TASK"), a.get("parent_id"), a.get("child_id"))
-            try:
-                slug = kbsel.resolve_slug(a.get("board") if isinstance(a.get("board"), str) else None,
-                                          verb="linear", card_ids=[str(c) for c in cards if c])
-            except Exception:
-                slug = None
-            mark = verb_mark(slug) if slug in linear else None
+        from hermes_cli import kanban_db as kb
+        if not kb.linear_backend_configured():
+            return handler(args, **kw)
+        from hermes_cli.kanban_linear_out import after_verb, verb_marks
+        marks = verb_marks()
         out = handler(args, **kw)
-        if mark is not None:
-            from hermes_cli.kanban_linear_out import after_verb
-            line = after_verb(mark)
-            if line:
-                out = f"{out}\n{line}"
-        return out
+        if not marks:
+            return out
+        try:
+            obj = json.loads(out)
+        except (TypeError, ValueError):
+            obj = None
+        returned = (obj.get("task_id"),) if isinstance(obj, dict) and isinstance(obj.get("task_id"), str) else ()
+        receipt = after_verb(marks, returned)
+        if receipt is None:
+            return out
+        return json.dumps({**obj, "linear": receipt} if isinstance(obj, dict) else {"result": out, "linear": receipt})
 
     return wrapped
 
