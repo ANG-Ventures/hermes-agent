@@ -6915,6 +6915,8 @@ def create_task(
     if not container_card:
         from hermes_cli.kanban_ruling_citation import validate_fields
         validate_fields(conn, [("title", title), ("body", body)])
+    from hermes_cli.kanban_close_on_main import check_body as _close_on_main
+    _close_on_main(body, "create")
     from hermes_cli.kanban_studio_pin import prepare_body, report_notices
     pin_notices = []
     body = prepare_body(body, pin_notices)
@@ -13867,6 +13869,8 @@ def edit_task(
     """Edit task fields, optionally backfilling a completed task's result."""
     from hermes_cli.kanban_ruling_citation import validate_fields
     validate_fields(conn, [("title", title), ("body", body)])
+    from hermes_cli.kanban_close_on_main import check_body as _close_on_main
+    _close_on_main(body, "edit")
     from hermes_cli.kanban_studio_pin import prepare_body, report_notices
     pin_notices = []
     body = prepare_body(body, pin_notices)

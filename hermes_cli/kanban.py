@@ -3900,6 +3900,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                         or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag, as on create
         return _err("kanban edit: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(body) if body is not None else None
+    # Before any independent edit (--priority etc.) commits: a refused body must change nothing (Prism 7d7839735a85).
+    from hermes_cli.kanban_close_on_main import check_body as _close_on_main
+    try:
+        _close_on_main(body, "edit")
+    except ValueError as exc:
+        return _err(str(exc), 2)
 
     rc = 0
     with kbc.connect_closing() as conn:
