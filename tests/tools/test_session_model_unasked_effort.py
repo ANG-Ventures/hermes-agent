@@ -101,6 +101,19 @@ def test_reasoning_off_and_false_are_kept_alike(monkeypatch, value):
     assert runner.queued == [[f"/model opus --reasoning {value} --session"]]
 
 
+@pytest.mark.parametrize("value", ["none", "false", "disabled"])
+def test_disabled_about_another_setting_is_not_reasoning_off(monkeypatch, value):
+    runner, out = _set(monkeypatch, "Switch to opus; fast mode is disabled.", f"opus --reasoning {value}")
+    assert runner.queued == [["/model opus --session"]]
+    assert "dropped" in out["model"]
+
+
+@pytest.mark.parametrize("said", ["opus, disable reasoning", "opus with thinking: false"])
+def test_disabled_next_to_reasoning_keeps_the_flag(monkeypatch, said):
+    runner, out = _set(monkeypatch, said, "opus --reasoning disabled")
+    assert runner.queued == [["/model opus --reasoning disabled --session"]]
+
+
 def test_a_dropped_flag_is_reported_as_typed(monkeypatch):
     runner, out = _set(monkeypatch, "switch to opus", "opus \u2014reasoning high")
     assert runner.queued == [["/model opus --session"]]
