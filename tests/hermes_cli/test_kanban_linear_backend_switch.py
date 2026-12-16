@@ -276,7 +276,10 @@ def test_parent_routed_tool_create_is_flushed(tmp_path, monkeypatch, fake, all_a
     from tools.registry import registry
     import tools.kanban_tools  # noqa: F401
 
-    _home(tmp_path, monkeypatch, "routed", linear=True)
+    home = _home(tmp_path, monkeypatch, "routed", linear=True)
+    cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    cfg["kanban"]["bare_verb"] = "refuse"                             # no board from a default: routed by parents
+    (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     parent = _created(cli("create", "routed parent", "--assignee", "lane-a"))
     sends = len(fake.sends)
     out = json.loads(registry.dispatch("kanban_create", {"title": "routed child", "assignee": "lane-a",
@@ -312,6 +315,22 @@ def test_retired_alias_cannot_hard_delete_on_the_linear_board(tmp_path, monkeypa
     assert step["exit"] == 1 and "never hard-deleted" in step["stderr"], step
     with kb.connect_closing(board="fresh") as conn:
         assert kb.get_task(conn, tid) is not None
+
+
+def test_symlinked_board_file_cannot_hard_delete(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    home = _home(tmp_path, monkeypatch, "symlink", linear=True, board="work", enrol=False)
+    db = kb.board_dir("work") / "kanban.db"
+    store = home / "store"
+    store.mkdir()
+    db.rename(store / "work.db")
+    db.symlink_to(store / "work.db")
+    kb._INITIALIZED_PATHS.clear()
+    with kb.connect_closing(board="work") as conn:
+        lo.enroll(conn, NS)
+    tid = _created(cli("create", "kept", "--assignee", "lane-a", board="work"))
+    assert cli("archive", tid, board="work")["exit"] == 0
+    step = cli("archive", "--rm", tid, board="work")
+    assert step["exit"] == 1 and "never hard-deleted" in step["stderr"], step
 
 
 # --- B4: no hard delete on a linear board ----------------------------------------------------------------------------
@@ -390,7 +409,57 @@ def test_stale_outbound_tables_refuse_the_gate(tmp_path, monkeypatch, fake):
         assert lo.linear_gate(conn) is not None
         conn.execute("UPDATE kanban_linear_out_meta SET enrollment_id = 'an-older-enrollment'")
         conn.commit()
-        assert lo.linear_gate(conn) is None
+        with pytest.raises(lo.LinearOutRefused, match=lo.REFUSE_REPAIR):   # fails closed, never as unset
+            lo.linear_gate(conn)
+
+
+def test_outbound_state_of_no_live_enrollment_fails_closed(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    _home(tmp_path, monkeypatch, "legacy", linear=True)
+    tid = _created(cli("create", "legacy", "--assignee", "lane-a"))
+    with kb.connect_closing() as conn:                                 # the OUT schema of the previous prototype
+        conn.execute("DROP TABLE kanban_linear_out_meta")
+        conn.commit()
+        kb.edit_task(conn, tid, title="pending behind the verbs")
+    step = cli("claim", tid)
+    assert step["exit"] == 1 and lo.REFUSE_REPAIR in step["stderr"], step
+    edit = cli("edit", tid, "--title", "edited")
+    assert edit["exit"] == 0 and edit["stdout"].splitlines()[-1] == f"linear: pending ({lo.REFUSE_REPAIR})", edit
+    assert cli("archive", tid)["exit"] == 0
+    assert cli("archive", "--rm", tid)["exit"] == 1                   # never treated as an unset board
+
+
+def test_enroll_does_not_adopt_unowned_outbound_state(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    from hermes_cli import kanban_db_capture as cap
+
+    _home(tmp_path, monkeypatch, "adopt", linear=True)
+    tid = _created(cli("create", "old enrollment", "--assignee", "lane-a"))
+    with kb.connect_closing() as conn:                                 # the previous unenrol: capture archived only
+        assert lo.card_state(conn, tid) == lo.CONFIRMED
+        for t in ("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained"):
+            conn.execute(f"ALTER TABLE {t} RENAME TO old_{t}")
+        for name in cap.CAPTURE_TRIGGERS:
+            conn.execute(f'DROP TRIGGER "{name}"')
+        conn.execute("DROP TABLE kanban_linear_out_meta")
+        conn.commit()
+        with pytest.raises(lo.LinearOutRefused) as exc:
+            lo.enroll(conn, NS)
+        assert exc.value.code == lo.REFUSE_REPAIR and cap.enrollment(conn) is None
+
+
+def test_a_flush_never_sends_for_another_enrollment(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    from hermes_cli import kanban_linear_rebuild as rb
+
+    _home(tmp_path, monkeypatch, "swap", linear=True)
+    tid = _created(cli("create", "workspace a", "--assignee", "lane-a"))
+    with kb.connect_closing() as conn:
+        gate_a = lo.linear_gate(conn)                                  # built for enrollment A
+        rb.unenrol(conn, named=[tid])
+        lo.enroll(conn, NS)                                            # enrollment B on the same file
+        kb.edit_task(conn, tid, body="workspace b text")
+        sends = len(fake.sends)
+        out = lo.flush(conn, tid, gate_a.transport, enrollment_id=gate_a.enrollment_id)
+        assert out == lo.Outcome(lo.PENDING, "enrollment_changed") and len(fake.sends) == sends
+        assert lo.card_state(conn, tid) == lo.PENDING
 
 
 def test_conflicts_of_a_previous_enrollment_do_not_hold_unenrol(tmp_path, monkeypatch, fake, all_assignees_spawnable):
