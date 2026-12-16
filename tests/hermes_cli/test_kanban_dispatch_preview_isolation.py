@@ -181,3 +181,35 @@ def test_preview_runs_no_reaper_or_reclaim_sweep(conn, monkeypatch):
     assert called == []
     kbd.dispatch_once(conn, dry_run=True, spawn_fn=_no_spawn)   # non-CLI dry run: unchanged, sweeps run
     assert "detect_crashed_workers" in called and "reap_terminal_workers" in called
+
+
+def test_preview_keeps_pr_owner_verdict_without_the_audit_write(conn, monkeypatch):
+    """Prism P1 on #1038: the PR-owner guard ledgers ``pr_owner_stale_skipped`` (a write) for a heartbeating
+    owner whose run is 2 h+ old. On the preview's query_only connection that write aborted the whole preview.
+    The preview keeps the guard's verdict (the helper is held) and skips the audit write."""
+    import socket
+    import time
+
+    from hermes_cli import kanban_pr_owner as kpo
+    from tests.hermes_cli.test_kanban_pr_owner import PR, _dead_pid
+
+    monkeypatch.setattr(kpo, "pr_head_committed_at", lambda repo, n, **kw: int(time.time()) - 3 * 3600)
+    monkeypatch.setattr(kpo, "_gh_json", lambda path: None)
+    monkeypatch.setattr(kpo, "_STATE_CACHE", {}, raising=False)
+    owner = kb.create_task(conn, title=f"parity sync {PR}", assignee="w")
+    assert kb.claim_task(conn, owner, claimer=f"{socket.gethostname()}:{_dead_pid()}")
+    now = int(time.time())
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET started_at = ?, last_heartbeat_at = ? WHERE task_id = ?",
+                     (now - 3 * 3600, now - 60, owner))
+        conn.execute("UPDATE tasks SET started_at = ?, last_heartbeat_at = ? WHERE id = ?",
+                     (now - 3 * 3600, now - 60, owner))
+    helper = kb.create_task(conn, title=f"fix {PR}", assignee="w")
+    before = _board_dump()
+    res = kbd.dispatch_once(conn, dry_run=True, spawn_fn=_no_spawn, entry="cli")
+    assert res.indicative is True
+    assert helper not in json.dumps([s[0] for s in res.spawned]), "the guard verdict must still hold the helper"
+    assert _board_dump() == before, "a dry-run preview wrote to the board"
+    # A real guard call (writable connection) still ledgers the event once.
+    assert kb.check_respawn_guard(conn, helper, detail={}) == kpo.GUARD_REASON
+    assert sum(e.kind == kpo.STALE_SKIP_EVENT for e in kb.list_events(conn, owner)) == 1

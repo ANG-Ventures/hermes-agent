@@ -3766,9 +3766,14 @@ def _ledger_pr_owner_stale_skips(
 
     Once per owner run: the guard runs every tick, and the event is for the
     operator reading ``kanban tail`` after the fact, not a heartbeat mirror.
+
+    A dry-run preview decides on a ``query_only`` connection (t_31b96b29): it keeps the
+    guard's verdict and skips this audit write; the next live tick records it.
     """
     from . import kanban_pr_owner as _kpo
 
+    if not owners or conn.execute("PRAGMA query_only").fetchone()[0]:
+        return
     for owner in owners:
         if owner.get("stale_skipped") != _kpo.STALE_SKIP_REASON:
             continue
