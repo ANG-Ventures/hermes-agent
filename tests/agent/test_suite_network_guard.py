@@ -91,6 +91,18 @@ def test_an_openrouter_turn_reaches_no_upstream_under_a_stalled_proxy(tmp_path, 
     assert elapsed < 20, f"the turn took {elapsed:.1f}s"
 
 
+def test_a_tests_own_monkeypatch_undo_keeps_the_guard(monkeypatch):
+    """The guard is not on the test's monkeypatch: ``undo()`` restoring some other patch leaves it in place."""
+    import httpx
+
+    monkeypatch.setenv("UNRELATED_FOR_THIS_TEST", "1")
+    monkeypatch.undo()
+    with pytest.raises(socket.gaierror):
+        socket.getaddrinfo("openrouter.ai", 443)
+    with pytest.raises(httpx.ConnectError):
+        httpx.HTTPTransport().handle_request(httpx.Request("GET", "https://models.dev/api.json"))
+
+
 @pytest.mark.allow_network
 def test_allow_network_lifts_the_guard(monkeypatch):
     """The opt-out marker restores the real path: the catalog fetch goes out through the proxy."""

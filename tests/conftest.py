@@ -796,18 +796,25 @@ def _is_blocked_test_host(host) -> bool:
 
 
 @pytest.fixture(autouse=True)
-def _block_upstream_catalogs(request, monkeypatch):
+def _block_upstream_catalogs(request):
     """No test reaches openrouter.ai or models.dev: every fetch takes its offline fallback at once.
 
     Name resolution fails for those hosts; the httpx and requests transports also refuse them, because a
     client behind HTTP(S)_PROXY never resolves the target itself. Loopback and every other host are untouched.
-    Opt out with ``@pytest.mark.allow_network`` (``live`` and ``integration`` tests are exempt too).
+    Opt out with ``@pytest.mark.allow_network`` (``live`` and ``integration`` tests are exempt too). The patches
+    live on their own MonkeyPatch, so a test's ``monkeypatch.undo()`` does not lift them.
     """
     if any(request.node.get_closest_marker(name) for name in ("allow_network", "live", "integration")):
         yield
         return
     import socket
 
+    with pytest.MonkeyPatch.context() as mp:
+        yield from _install_upstream_catalog_block(mp, socket)
+
+
+def _install_upstream_catalog_block(monkeypatch, socket):
+    """Install the patches on ``monkeypatch`` (the guard's own), then yield once for the test."""
     def _refusal(host):
         return f"network disabled in tests: {host} (mark the test allow_network to opt out)"
 
