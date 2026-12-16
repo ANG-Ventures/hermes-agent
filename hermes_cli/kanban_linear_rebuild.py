@@ -14,7 +14,7 @@ a row) or any card is in conflict, unless the caller names each one. A dirty row
 card cannot be resolved can only be named raw. Then it drops the capture triggers and renames the three capture
 tables to ``kanban_capture_unenrolled_<enrollment id>_*``: verbs behave as on a never-enrolled board, nothing is
 deleted. Pending is written here because the outbound module (t_dfee554a) is not on main; conflict state is not on
-main either, so conflicts come from the caller (``conflicted``). A re-enrol after an unenrol starts a fresh snapshot.
+main either, so conflicts come from the caller (``conflicted``, read after the poll so conflicts it finds count). A re-enrol after an unenrol starts a fresh snapshot.
 """
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ def enrol(conn: sqlite3.Connection, namespace: str) -> cap.Enrollment:
 def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (), conflicted: Iterable[str] = (),
             poll: Optional[Callable[[], Any]] = None) -> List[str]:
     """Roll the board back to never-enrolled behaviour; see the module docstring. Returns the archived table names."""
-    named, conflicted = frozenset(named), frozenset(conflicted)
+    named = frozenset(named)
     if conn.in_transaction:
         raise SyncError("linear unenrol: connection is already inside a transaction; refused")
     with board_sync_lock(board_path(conn)):   # waits for every send or poll in flight
@@ -98,8 +98,9 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (), conflicted: 
         conn.execute("BEGIN IMMEDIATE")
         try:
             meta = _require_enrolled(conn)
+            open_conflicts = frozenset(conflicted)   # read after the poll, under the lock: it may add conflicts
             held = sorted([raw for raw, cards in unconfirmed(conn).items() if raw not in named and not cards & named]
-                          + [f"conflict:{c}" for c in conflicted - named])
+                          + [f"conflict:{c}" for c in open_conflicts - named])
             if held:
                 raise SyncError(f"linear unenrol: unconfirmed or in conflict and not named: {held}; refused")
             for name in cap.CAPTURE_TRIGGERS:

@@ -223,3 +223,18 @@ def test_r5_unenrol_refuses_before_poll_on_an_invalid_board(tmp_path):
         rb.unenrol(conn, poll=poll)
     assert polls == [] and kb.get_task(conn, a).title == "a"
     conn.close()
+
+
+def test_r5_unenrol_reads_conflicts_after_its_poll(tmp_path):
+    """Prism 7a9bd316a5b9 (r3): a conflict the final poll finds holds the unenrol unless named."""
+    path = tmp_path / "board.db"
+    conn = kb.connect(path)
+    a = kb.create_task(conn, title="a", assignee="lane-a")
+    confirm_all(conn, rb.enrol(conn, NS))
+    conflicts: set = set()
+    with pytest.raises(rb.SyncError, match=f"conflict:{a}"):
+        rb.unenrol(conn, conflicted=conflicts, poll=lambda: conflicts.add(a))
+    assert cap.enrollment(conn) is not None
+    rb.unenrol(conn, named=[a], conflicted=conflicts, poll=lambda: conflicts.add(a))
+    assert cap.enrollment(conn) is None
+    conn.close()
