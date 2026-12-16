@@ -101,6 +101,17 @@ LEARN_WINDOW_S = 7 * 86400
 LEARN_MAX = 48
 LEARNED_MARKER = "learned"     # <root>/<owner>__<repo>/learned: the repo is eligible though not configured
 
+# Learned-repo cooldown (t_22f84468). A learned repo GitHub refuses on every transport (ANG-Ventures/claude-bridge
+# on ACE-AI, 2026-12-16: 404 to the fleet bot) was retried over HTTPS and SSH on every timer pass. ``refresh --all``
+# now skips it until <rdir>/LEARNED_COOLDOWN's ``until``: 15 min after the first failure, doubling, never more
+# than an hour after the last failure nor past the time the repo stops being learned. A skipped repo prints a
+# ``cooldown`` row and keeps rc 1 (never a silent success). Configured repos and ``refresh --repo`` are never
+# skipped. The file is ignored after a clock rollback or a newer create-log row, and removed on a build/refresh.
+LEARNED_COOLDOWN = "refresh-cooldown.json"
+LEARNED_COOLDOWN_BASE_S = 900.0
+LEARNED_COOLDOWN_MAX_S = 3600.0
+_clock = time.time                # the cooldown's clock; tests swap it for a synthetic one
+
 # A missing template is an agent-inbox item, not a silent full copy (t_d153df52, card ask 2). One item per repo
 # per host: an O_EXCL marker under <log dir>/worktree-cache-inbox/ claims it, refresh clears it once a template
 # exists. A repo is reported only after it has kept falling back no_template for ``inbox_after_s`` (default a
@@ -602,6 +613,10 @@ def _build_generation(rdir: Path, slug: str, url: str) -> Tuple[Path, dict]:
     return gen, read_meta(gen) or {}
 
 
+class TransportsExhausted(RuntimeError):
+    """A learned repo's template clone or fetch failed over every transport (the cooldown trigger)."""
+
+
 def _learned_urls(slug: str) -> list:
     """Where a learned repo is fetched from, in order: HTTPS, then SSH (ruling t_09f90805-try-in-order).
     Nothing is learned from the create log, so no URL or token is ever read from or written to it."""
@@ -620,7 +635,7 @@ def _build_learned(rdir: Path, slug: str, first: Optional[Tuple[str, str]] = Non
             return _build_generation(rdir, slug, url)
         except RuntimeError:
             tried.append(word)
-    raise RuntimeError(f"template clone of {slug} failed over {', '.join(tried)}")
+    raise TransportsExhausted(f"template clone of {slug} failed over {', '.join(tried)}")
 
 
 def _fetch_learned(gen: Path, slug: str) -> Tuple[str, str]:
@@ -639,7 +654,7 @@ def _fetch_learned(gen: Path, slug: str) -> Tuple[str, str]:
         tried.append(word)
     if old:
         _git("remote", "set-url", "origin", old, cwd=gen)
-    raise RuntimeError(f"template fetch of {slug} failed over {', '.join(tried)}")
+    raise TransportsExhausted(f"template fetch of {slug} failed over {', '.join(tried)}")
 
 
 def _log_rows(window_s: float, now: Optional[float] = None) -> Iterator[dict]:
@@ -1306,6 +1321,57 @@ def cmd_clone(args) -> int:
                  quiet=not args.verbose)
 
 
+def _read_cooldown(rdir: Path) -> Optional[dict]:
+    """The cooldown row, or None when absent, not a regular file (a symlink is never honoured) or malformed."""
+    p = rdir / LEARNED_COOLDOWN
+    try:
+        if not stat.S_ISREG(os.lstat(p).st_mode):
+            return None
+        row = json.loads(p.read_text(encoding="utf-8"))
+        float(row["failed_at"]), float(row["until"]), int(row["failures"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return row
+
+
+def _clear_cooldown(rdir: Path) -> None:
+    with contextlib.suppress(OSError):
+        (rdir / LEARNED_COOLDOWN).unlink()
+
+
+def _cooldown_until(row: Optional[dict], last_seen: float, now: float) -> Optional[float]:
+    """When a held learned repo is due again, or None when it is due now: no row, the clock went back past the
+    failure, a create-log row newer than the failure (new learning), or the capped ``until`` has passed."""
+    if row is None:
+        return None
+    failed_at = float(row["failed_at"])
+    if now < failed_at or last_seen > failed_at:
+        return None
+    until = min(float(row["until"]), failed_at + LEARNED_COOLDOWN_MAX_S, last_seen + LEARN_WINDOW_S)
+    return until if now < until else None
+
+
+def _hold_learned(rdir: Path, prev: Optional[dict], last_seen: float, now: float, error: str) -> None:
+    """Record a failure over every transport; the delay doubles from LEARNED_COOLDOWN_BASE_S up to the cap."""
+    import tempfile
+
+    failures = int(prev["failures"]) + 1 if prev and float(prev["failed_at"]) <= now else 1
+    delay = min(LEARNED_COOLDOWN_MAX_S, LEARNED_COOLDOWN_BASE_S * 2 ** min(failures - 1, 16))
+    row = {"failed_at": now, "until": min(now + delay, last_seen + LEARN_WINDOW_S), "failures": failures,
+           "error": error}
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{LEARNED_COOLDOWN}.", suffix=".tmp", dir=rdir)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(row, f, sort_keys=True)
+        os.replace(tmp, rdir / LEARNED_COOLDOWN)     # replaces a symlink itself, never writes through it
+    except OSError as exc:                           # no cooldown: the next pass simply retries
+        print(f"worktree-cache: cooldown not recorded for {rdir.name} ({exc.strerror})", file=sys.stderr)
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
 def cmd_refresh(args) -> int:
     s = settings()
     if not s.enabled and not args.force:
@@ -1314,21 +1380,42 @@ def cmd_refresh(args) -> int:
         return 0
     slugs = list(s.repos) if args.all else [args.repo]
     learned = set()
+    now = _clock()
+    last_seen: dict = {}
     if args.all:                            # t_d153df52: plus the repos cloned here this week
-        for slug in learned_repos(s):
+        for slug in learned_repos(s, now=now):
             if slug not in slugs:
                 slugs.append(slug)
                 learned.add(slug)
+        for row in _log_rows(LEARN_WINDOW_S, now):
+            slug, ts = row.get("repo"), float(row.get("ts") or 0)
+            if slug in learned and ts > last_seen.get(slug, 0.0):
+                last_seen[slug] = ts
     rc = 0
     for root in templates_roots():          # one template per root: each volume its checkouts land on
         for slug in slugs:
+            rdir = repo_dir(slug, root)
+            held = _read_cooldown(rdir) if slug in learned else None
+            if slug in s.repos:             # configured (or promoted): never held, a stale cooldown is dropped
+                _clear_cooldown(rdir)
+            until = _cooldown_until(held, last_seen.get(slug, 0.0), now)
+            if until is not None:           # t_22f84468: skipped, said so, and still not a success
+                print(json.dumps({"repo": slug, "root": str(root), "status": "cooldown", "learned": True,
+                                  "until": until, "failures": int(held["failures"]),
+                                  "error": str(held.get("error") or "")}, sort_keys=True), file=sys.stderr)
+                rc = 1
+                continue
             try:
-                print(json.dumps(dict(refresh(slug, root=root, learned=slug in learned), root=str(root)),
-                                 sort_keys=True))
+                out = refresh(slug, root=root, learned=slug in learned)
+                if out.get("status") in ("built", "refreshed"):
+                    _clear_cooldown(rdir)
+                print(json.dumps(dict(out, root=str(root)), sort_keys=True))
             except Exception as exc:  # noqa: BLE001 - report and continue with the next repo
                 print(json.dumps({"repo": slug, "root": str(root), "status": "error", "error": str(exc)}),
                       file=sys.stderr)
                 rc = 1
+                if slug in learned and isinstance(exc, TransportsExhausted):
+                    _hold_learned(rdir, held, last_seen.get(slug, 0.0), now, str(exc))
     return rc
 
 
