@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from typing import Callable
 from typing import Iterable
 from typing import Mapping
 from typing import Optional
@@ -1077,12 +1078,13 @@ def rewind_notify_cursor(
 
 def rehome_card(
     conn: sqlite3.Connection, task_id: str, sid: str, row: Optional[Mapping[str, Any]],
-    target: Any, *, notifier_profile: str, send: Any = None,
+    target: Any, *, notifier_profile: Callable[[], str], send: Any = None,
 ) -> bool:
     """Stamp ``sid`` as the card's home and MOVE its subscription to the home's
     chat (``target``, a ``HomeTarget``; ``row`` its state.db session row): every
     chat the card leaves is dropped and gets one pointer line (t_5b6e3fc2).
-    ``notifier_profile`` is used when the session row names no profile.
+    ``notifier_profile()`` is called only when the session row names no profile:
+    the CLI's resolver can scan every board (Prism 8ae275941655).
     False = unknown id. The CLI entry point is ``kanban.rehome_apply``."""
     from hermes_cli import kanban_home_move as khm
 
@@ -1117,7 +1119,7 @@ def rehome_card(
         user_id=origin.get("user_id") or None,
         user_id_alt=origin.get("user_id_alt") or None,
         scope_id=origin.get("scope_id") or None,
-        notifier_profile=origin.get("profile") or notifier_profile,
+        notifier_profile=origin.get("profile") or notifier_profile(),
         delivery_mode=carried,
     )
     khm.finish_move(conn, task_id, prev_session=prev[0] if prev else None, sid=sid,

@@ -106,8 +106,9 @@ def old_home_pointer(
     task = kb.get_task(conn, task_id)
     if task is None or (task.session_id or "") in ids:
         return None
-    # Newest first: moves[0] names the CURRENT home.
-    moves = [ev.payload for ev in reversed(kb.list_events(conn, task_id))
+    # Newest first by event id (insertion order), not created_at: a clock step back
+    # between two moves must not make the older one look current (Prism fa3e6aa6ffc2).
+    moves = [ev.payload for ev in sorted(kb.list_events(conn, task_id), key=lambda e: e.id, reverse=True)
              if ev.kind == HOME_MOVED and isinstance(ev.payload, dict)]
     if not any(p.get("previous_session") in ids for p in moves):
         return None

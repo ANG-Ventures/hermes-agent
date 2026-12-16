@@ -140,3 +140,40 @@ def test_operator_on_a_card_that_never_moved_gets_no_pointer(board, monkeypatch,
     out = capsys.readouterr()
     assert rc == 0, out.err
     assert "now handled in" not in out.out
+
+
+def test_pointer_names_the_latest_move_by_insertion_not_wall_clock(board):
+    """Prism fa3e6aa6ffc2 (#1036): A->B then B->C with the clock stepped back between
+    them. The pointer for A must name C, the current home, not B."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="Veem 2FA", assignee="daedalus", session_id="S_C")
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, khm.HOME_MOVED, {
+                "previous_session": S_VCNA, "session_id": S_BOOK, "to_label": "B"})
+            kb._append_event(conn, tid, khm.HOME_MOVED, {
+                "previous_session": S_BOOK, "session_id": "S_C", "to_label": "C"})
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+                (tid, khm.HOME_MOVED))]
+            conn.execute("UPDATE task_events SET created_at = 200 WHERE id = ?", (ids[0],))
+            conn.execute("UPDATE task_events SET created_at = 190 WHERE id = ?", (ids[1],))
+        assert khm.old_home_pointer(conn, tid, [S_VCNA]) == khm.pointer_line(tid, "C")
+
+
+@pytest.mark.parametrize("has_profile", [True, False])
+def test_rehome_resolves_the_fallback_profile_only_when_the_home_names_none(
+        board, monkeypatch, has_profile):
+    """Prism 8ae275941655 (#1036): the fallback identity scans every board, so it is
+    resolved only when the destination session's origin names no profile."""
+    calls = []
+    monkeypatch.setattr(kc, "_profile_identity", lambda: calls.append(1) or "fallback")
+    origin = json.loads(SESSIONS[S_BOOK]["origin_json"])
+    if not has_profile:
+        origin.pop("profile")
+    row = {"origin_json": json.dumps(origin)}
+    tid = _card_homed_in_vcna()
+    with kb.connect_closing() as conn:
+        assert kc.rehome_apply(conn, tid, S_BOOK, row, hr.home_from_row(S_BOOK, row).target)
+        subs = [s["notifier_profile"] for s in kbn.list_notify_subs(conn, tid)]
+    assert calls == ([] if has_profile else [1])
+    assert subs == (["default"] if has_profile else ["fallback"])
