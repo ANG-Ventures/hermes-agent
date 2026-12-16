@@ -600,6 +600,11 @@ def test_a_person_edit_reaches_a_card_this_board_already_sent(tmp_path, monkeypa
     with contextlib.closing(kb.connect()) as conn:
         assert kb.get_task(conn, card).body.endswith("synthetic record green")
         assert lo.card_state(conn, card) == lo.CONFIRMED   # inbound acked its own edit: nothing to send back
+        kb.archive_task(conn, card)   # Prism 8ede8957fd86: the next outbound send is not a false person_edit hold
+    assert sync() == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+    assert fake.issues[iid]["description"].endswith("synthetic record green")
 
 
 def test_linear_sync_prints_pending_with_reason_and_exits_3(tmp_path, monkeypatch, capsys, all_assignees_spawnable):

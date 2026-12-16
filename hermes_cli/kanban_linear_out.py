@@ -258,6 +258,16 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
                            enrollment_id=enr.enrollment_id)
 
 
+def accept_inbound_texts(conn: sqlite3.Connection, card: str, title: Optional[str], body: Optional[str]) -> None:
+    """Inbound applied a person's title/description edit to ``card``: that text is now what both sides hold, so it
+    becomes the confirmed text baseline (and any older sent hash is dropped). Without this the next outbound send of
+    the card (a status change) reads the imported text, finds it equal to neither the old baseline nor its own last
+    send, and holds a false conflict. Call inside the transaction that records the import. No-op on a board with no
+    outbound tables."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_text'").fetchone():
+        _set_texts(conn, card, {"title": title, "body": body}, "hash")
+
+
 def _person_edited(conn: sqlite3.Connection, card: str, remote: Optional[dict]) -> bool:
     """The found (title, description) pair equals neither the confirmed pair nor the pair of our own last send,
     compared as a whole (a mix of the two was written by nobody here). Cards with a confirmed pair only."""
