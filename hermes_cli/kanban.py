@@ -5609,7 +5609,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
     slug = kb.get_current_board()
     section = kbs._board_owner_kanban_section()
-    if kbs._entry(section, slug)[1] != "linear":
+    status, requested = kbs._entry(section, slug)
+    if requested != "linear" or status not in (kbs.SET, kbs.UNKNOWN):  # a named entry for THIS board, never a default
         return _err(f"kanban: refused: board {slug!r} is not kanban.backend.boards.{slug}: linear", 2)
     enr = ((section.get("linear") or {}).get("boards") or {}).get(slug)
     keys = ("namespace", "team_id", "workspace_id")
@@ -5640,15 +5641,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
             held += 1
             print(f"poll: failed: {type(exc).__name__}: {exc}")
             rep = li.PollReport()
-        for iid, outcome, task, _ in rep.intake:  # a native issue's card is not outbound work: map it, send no text
-            if task and outcome in (kli.CREATED, kli.EXISTING):
-                if outcome == kli.CREATED:
-                    li.ack_from_linear(conn, inbound, task)
-                try:
-                    tr.map_native(iid, task)
-                except (klt.TransportRefused, klt.LinearError, lc.TeamPinViolation) as exc:
-                    held += 1
-                    print(f"pending {task}: map: {exc}")
+        if tr.native_skipped:  # issues created in Linear are not taken in by this slice
+            print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
         cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
         cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
         for card in sorted(cards):

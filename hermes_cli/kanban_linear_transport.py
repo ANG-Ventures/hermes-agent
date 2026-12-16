@@ -120,6 +120,7 @@ class LinearTransport:
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> payload sent: read() waits for Linear to show it
         self._states: dict = {}
+        self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         viewer = self._call("Viewer", {})[0].get("viewer") or {}  # once, before any write is possible
         self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
         if not self.me:
@@ -202,18 +203,6 @@ class LinearTransport:
         self._mutate("AttachmentCreate", {"input": {"issueId": issue_id, "url": self._url(card),
                                                     "title": "kanban card", "metadata": meta}})
 
-    def map_native(self, issue_id: str, card: str) -> None:
-        """Map a native issue to the card intake made for it: the sent row (the issue's own id) and the metadata
-        record only. No title or description is sent; the card is not outbound work."""
-        if self._issue(issue_id) is None:
-            raise LinearError(f"map {card}: issue not readable")
-        with lo._txn(self.conn):
-            self.conn.execute("INSERT OR IGNORE INTO kanban_linear_out_sent (kind, key, remote_id) VALUES ('card', ?, ?)",
-                              (card, issue_id))
-        if linear_id(self._sent("card", key=card)) != issue_id:
-            raise TransportRefused(f"map {card}: card already maps to another issue")
-        self._put_meta(issue_id, card, {"schema": SCHEMA, "task_id": card, "comments": {}, "links": {}})
-
     def _sent(self, kind: str, key: Optional[str] = None, rid: Optional[str] = None) -> Optional[str]:
         """``kanban_linear_out_sent`` lookup: the remote id of (kind, key), or the key of (kind, remote id)."""
         row = self.conn.execute(
@@ -272,6 +261,10 @@ class LinearTransport:
                 if issue is None:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
         else:
+            if self._meta(issue) is None and not (_same(issue.get("title"), title)
+                                                  and _same(issue.get("description"), body)):
+                # our create landed without its record and the text has changed since: never update over it
+                raise TransportRefused("unconfirmed_create_differs")
             self._mutate("IssueUpdate", {"id": iid, "input": fields})
         self.owned.add(iid)
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
@@ -393,21 +386,20 @@ class LinearTransport:
 
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:
         meta = self._meta(n)
-        task = str(meta["task_id"]) if meta else None
-        if task is not None:
-            rid = self._sent("card", key=task)
-            if rid is not None and linear_id(rid) != n["id"]:
-                return None  # a metadata record copied onto another issue: not this card
+        if meta is None:
+            # An issue without our record: one a person created in Linear, or our own create whose record has not
+            # landed. Neither is taken in by this slice (native intake returns as its own slice): counted, skipped.
+            self.native_skipped.add(n["id"])
+            return None
+        task = str(meta["task_id"])
+        rid = self._sent("card", key=task)
+        if rid is not None and linear_id(rid) != n["id"]:
+            return None  # a metadata record copied onto another issue: not this card
         history = (n.get("history") or {}).get("nodes") or []
         last = max(history, key=lambda h: h.get("createdAt") or "", default=None)
         actor = ((last or {}).get("actor") or {}).get("id") if last else (n.get("creator") or {}).get("id")
         comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
                          for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
-        if meta is None:  # native: always listed whole, whoever acted last
-            return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
-                                  updated_at=n.get("updatedAt") or EPOCH, actor=str(actor or "unknown"),
-                                  title=n.get("title") or "", description=n.get("description") or "",
-                                  comments=comments)
         by_other = actor is not None and actor != self.me
         if not by_other and not comments:
             return None  # the last change is this app's own write
@@ -430,8 +422,10 @@ class LinearTransport:
         nodes = list(conn_.get("nodes") or [])
         while (conn_.get("pageInfo") or {}).get("hasNextPage"):
             data, err = self._call("Comments", {"id": n["id"], "after": conn_["pageInfo"].get("endCursor")})
-            conn_ = self._scoped(data.get("issue") or {}).get("comments")  # the issue may have moved team meanwhile
-            if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
+            if err or not isinstance(data.get("issue"), dict):
+                raise LinearError("Comments: read failed")  # an error is never read as a team move
+            conn_ = self._scoped(data["issue"]).get("comments")  # the issue may have moved team meanwhile
+            if not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
                 raise LinearError("Comments: read failed")
             nodes += conn_["nodes"]
         return nodes

@@ -481,6 +481,36 @@ def test_comment_continuation_of_an_issue_moved_out_of_the_team_is_skipped(board
     assert tr.list_issues(None).issues == () and "Comments" in fake.ops()
 
 
+def test_comment_continuation_error_is_a_read_failure_not_a_team_move(board):
+    """19c69f094dcb: a GraphQL error with a null issue must stop the poll, never drop the issue silently."""
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    lo.flush(board, a, tr)
+    ia = _rid(board, "card", a)
+    for n in range(3):
+        fake.person_comment(ia, str(uuid.UUID(int=n + 1, version=4)), f"person comment {n}")
+    fake.comment_page = 2
+    fake._Comments = lambda v: ({"issue": None}, "internal server error")
+    with pytest.raises(lt.LinearError):
+        tr.list_issues(None)
+
+
+def test_visible_create_without_its_record_is_never_updated_over_a_persons_edit(board):
+    """d583c5051ab0: the create landed, its record did not, a person edited the text, and the retry SEES the issue."""
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    fake.lose.add("IssueCreate")
+    lo.flush(board, a, tr)
+    iid = _rid(board, "card", a)
+    fake.issues[iid]["attachments"].clear()
+    fake.person_edit(iid, title="person bravo card")
+    out = lo.flush(board, a, tr)
+    assert out.status != lo.CONFIRMED and "IssueUpdate" not in fake.ops()
+    assert fake.issues[iid]["title"] == "person bravo card" and "unconfirmed_create_differs" in tr.last_refusal
+
+
 NATIVE = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
 
 
@@ -491,49 +521,28 @@ def _native(fake, last_actor=None):
         else [], "updatedAt": "2026-12-16T09:00:00.000Z"}
 
 
-def test_native_issue_is_listed_whole_even_when_the_app_acted_last(board):
+def test_issue_without_our_record_is_counted_and_not_taken_in(board, tmp_path, monkeypatch, capsys):
+    """Native intake is not part of this slice: an issue a person made in Linear is skipped, never imported,
+    never mapped, never sent back."""
     fake = FakeLinear()
     tr = _transport(board, fake)
     _native(fake, last_actor=ME)
     fake.person_comment(NATIVE, "8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4", "a person wrote this")
-    (it,) = tr.list_issues(None).issues
-    assert (it.task_id, it.title, it.description) == (None, "native alpha", "native synthetic note")
-    assert [c.body for c in it.comments] == ["a person wrote this"]
+    assert tr.list_issues(None).issues == () and tr.native_skipped == {NATIVE}
+    assert not [op for op in fake.ops() if not lt.DOCS[op].startswith("query")]
 
 
-def test_linear_sync_maps_a_native_issue_and_sends_none_of_its_text(tmp_path, monkeypatch, capsys,
-                                                                     all_assignees_spawnable):
+def test_linear_sync_reports_a_skipped_native_issue_and_writes_nothing(tmp_path, monkeypatch, capsys,
+                                                                       all_assignees_spawnable):
     _cli_board(tmp_path, monkeypatch).close()
     fake = FakeLinear()
     _native(fake)
-    sync = lambda: kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,  # noqa: E731
-                                         token_source=lambda: "token-synthetic")
-    assert sync() == 0
-    writes = [(op, v) for op, v in fake.requests if not lt.DOCS[op].startswith("query")]
-    assert [op for op, _ in writes] == ["AttachmentCreate"] and "native alpha" not in json.dumps(writes)
-    (att,) = fake.issues[NATIVE]["attachments"].values()
-    card = att["metadata"]["task_id"]
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                 token_source=lambda: "token-synthetic") == 0
+    assert "native: skipped 1 issue(s)" in capsys.readouterr().out
+    assert not [op for op, _ in fake.requests if not lt.DOCS[op].startswith("query")]
     with contextlib.closing(kb.connect()) as conn:
-        assert lo.card_state(conn, card) == lo.CONFIRMED and "native alpha" in kb.get_task(conn, card).title
-    fake.requests.clear()
-    assert sync() == 0 and "AttachmentCreate" not in fake.ops()  # mapped: not taken in again
-    with contextlib.closing(kb.connect()) as conn:
-        kb.edit_task(conn, card, title="charlie card", body="synthetic fixture note")
-    assert sync() == 0 and len(fake.issues) == 1 and fake.issues[NATIVE]["title"] == "charlie card"
-
-
-def test_poll_takes_a_native_issue_through_intake(board):
-    fake = FakeLinear()
-    tr = _transport(board, fake)
-    fake.issues["1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"] = {
-        "id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "title": "native alpha", "description": "", "priority": 0,
-        "team": TEAM, "creator": PERSON, "attachments": {}, "history": [], "updatedAt": "2026-12-16T09:00:00.000Z"}
-    from hermes_cli import kanban_db_capture as cap
-    from hermes_cli import kanban_linear_intake as kli
-    e = cap.enrollment(board)
-    rep = li.poll(board, li.InEnrollment(e.namespace, e.enrollment_id, kli.Enrollment(e.enrollment_id, ORG, TEAM)),
-                  tr)
-    assert [(o[0], o[1]) for o in rep.intake] == [("1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "created")]
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
 
 # --- the CLI verb -------------------------------------------------------------------------------------------------------
@@ -556,6 +565,18 @@ def test_linear_sync_refuses_a_board_whose_backend_is_not_linear(tmp_path, monke
     fake = FakeLinear()
     assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post, token_source=lambda: "token-synthetic") == 2
     assert fake.requests == [] and "is not kanban.backend.boards.default: linear" in capsys.readouterr().err
+
+
+def test_linear_sync_refuses_a_default_wide_linear_backend(tmp_path, monkeypatch, capsys):
+    """e83ca42ce19f: only a named entry for this board opts it in; a scalar or default-wide value never does."""
+    _cli_board(tmp_path, monkeypatch).close()
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace("  backend:\n    boards:\n      default: linear\n",
+                                                           "  backend: linear\n"), encoding="utf-8")
+    fake = FakeLinear()
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                 token_source=lambda: "token-synthetic") == 2
+    assert fake.requests == []
 
 
 def test_linear_sync_prints_pending_with_reason_and_exits_3(tmp_path, monkeypatch, capsys, all_assignees_spawnable):

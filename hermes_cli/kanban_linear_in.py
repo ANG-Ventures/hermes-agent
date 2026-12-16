@@ -233,11 +233,6 @@ def _ack_current(conn, enr: InEnrollment, kind: str, key: str) -> None:
                 enrollment_id=enr.capture_enrollment_id)
 
 
-def ack_from_linear(conn, enr: InEnrollment, task_id: str) -> None:
-    """A card native intake created: its capture revision came from Linear, so OUT must not send it back."""
-    _ack_current(conn, enr, "card", task_id)
-
-
 def _add_comment(conn, enr: InEnrollment, tid: str, c: RemoteComment) -> int:
     for v in (tid, c.comment_id):
         if not _ID_RE.match(v):
