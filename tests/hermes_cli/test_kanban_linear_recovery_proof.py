@@ -24,6 +24,9 @@ push time; any mismatch HOLDS the card (never written, never silently overwritte
 Holds and unresolved cases are reported with counts. Completeness is never claimed: an
 issue that is deleted and that no surviving metadata references cannot be detected here.
 
+A push refuses, before any provider write, a source edit of the visible text of a comment that
+is already mirrored (supported edits: formatting-only changes that normalize to the same text).
+
 Not covered (limits): attachment blob bytes (only attachment records), run/claim/event
 state (never written), card configuration columns the comparator marks ``not_covered``,
 native edits of comments that were never bound (reported, not imported), and a replayed
@@ -147,6 +150,12 @@ class FakeLinear:
 
 # --- push (the side that owns the cache) --------------------------------------
 
+class PushRefused(Exception):
+    def __init__(self, cases: list) -> None:
+        super().__init__(cases)
+        self.cases = cases
+
+
 def push(src: sqlite3.Connection, provider: FakeLinear, cache: dict) -> None:
     """Mirror every card of ``src`` to the provider. ``cache`` is card id -> issue id."""
     cards = src.execute("SELECT id, title, body, assignee, status, priority, created_by, "
@@ -159,6 +168,16 @@ def push(src: sqlite3.Connection, provider: FakeLinear, cache: dict) -> None:
 
     prior = {card: provider.metadata(cache[card], URL_PREFIX + card)
              for card, *_ in cards if card in cache}
+    # Preflight, before any provider write: a source edit of an already-mirrored comment's
+    # visible text is unsupported (the bound native comment would keep the old text while the
+    # new binding carries the new digest). Refuse the whole push; formatting-only edits pass.
+    refused = []
+    for cid, tid, _, cbody, _ in comments:
+        old = {e["id"]: e for e in (prior.get(tid) or {}).get("comments", [])}.get(cid)
+        if old and not old.get("removed") and old["body"]["sha"] != _sha(_norm_text(cbody)):
+            refused.append({"case": "source_comment_edit_unsupported", "card": tid, "comment": cid})
+    if refused:
+        raise PushRefused(refused)
     prior_links: dict = {}
     for meta in prior.values():
         for rec in meta["links"]:
@@ -225,7 +244,10 @@ def restore(listing_json: str, enrollment: dict, conn: sqlite3.Connection) -> di
         if len(ours) > 1:
             holds.append({"case": "multiple_integration_attachments", "issue": issue["id"]})
             continue
-        url_card, meta = ours[0]["url"][len(prefix):], ours[0]["metadata"]
+        url_card, meta = ours[0]["url"][len(prefix):], ours[0].get("metadata")
+        if not isinstance(meta, dict):
+            holds.append({"case": "metadata_not_mapping", "issue": issue["id"], "card": url_card})
+            continue
         if meta.get("schema") != META_SCHEMA or meta.get("sha") != _meta_sha(meta):
             holds.append({"case": "metadata_digest_mismatch", "issue": issue["id"], "card": url_card})
             continue
@@ -623,3 +645,73 @@ def test_control_unbound_native_comment_is_reported_not_imported(env):
     report, got, _ = _roundtrip(env, src, provider)
     assert got == []
     assert _cases(report["unresolved"]) == ["unbound_native_comment"]
+
+
+@pytest.mark.parametrize("bad", ["null", "missing", "list", "string"])
+def test_control_metadata_not_mapping_holds_card_and_recovers_other(env, bad):
+    src, provider, ids = _source(env)
+    att = _issue_of(provider, ids["a"])["attachments"][0]
+    if bad == "missing":
+        del att["metadata"]
+    else:
+        att["metadata"] = {"null": None, "list": [1, 2], "string": "x"}[bad]
+    report, got, dst = _roundtrip(env, src, provider)
+    assert report["holds"] == [{"case": "metadata_not_mapping",
+                                "issue": _issue_of(provider, ids["a"])["id"], "card": ids["a"]}]
+    # the dependency whose endpoint is held stays unresolved, never written
+    assert report["unresolved"] == [{"case": "orphan_endpoint", "link": f"{ids['a']}->{ids['b']}",
+                                     "endpoint": ids["a"]}]
+    assert report["restored"]["cards"] == 1 and report["restored"]["links"] == 0
+    # the other valid, independent card is recovered exactly; only A's records are missing
+    want, have = rs.snapshot(src), rs.snapshot(dst)
+    assert have["cards"] == {ids["b"]: want["cards"][ids["b"]]}
+    assert have["comments"] == {k: c for k, c in want["comments"].items() if c["task_id"] == ids["b"]}
+    assert have["links"] == {} and have["attachments"] == {}
+    assert {d.verdict for d in got} == {"missing"}
+    assert ("missing", "cards", ids["a"]) in _verdicts(got)
+
+
+def _edit_comment(src, cid, body):
+    with src:
+        src.execute("UPDATE task_comments SET body = ? WHERE id = ?", (body, cid))
+
+
+def test_second_push_refuses_source_comment_edit_before_any_write(env):
+    src, provider, ids = _source(env)
+    clean, _, _ = _roundtrip(env, src, provider, "before_edit")
+    assert clean["holds"] == []
+    before = provider.listing()
+    _edit_comment(src, ids["c1"], "rewritten at the source")
+    with src:  # an unrelated supported change in the same push must not be written either
+        src.execute("UPDATE tasks SET title = 'Beta renamed' WHERE id = ?", (ids["b"],))
+    with pytest.raises(PushRefused) as exc:
+        push(src, provider, ids["cache"])
+    assert exc.value.cases == [{"case": "source_comment_edit_unsupported", "card": ids["a"],
+                                "comment": ids["c1"]}]
+    assert provider.listing() == before  # provider unchanged on refusal: no partial writes
+    report = restore(provider.listing(), ENROLLMENT, _fresh(env, "after_refusal"))
+    assert report["holds"] == [] and report["unresolved"] == []  # provider still self-consistent
+
+
+def test_negative_control_formatting_only_comment_edit_is_pushed_exactly(env):
+    src, provider, ids = _source(env)
+    native_ids = [c["id"] for c in _issue_of(provider, ids["a"])["comments"]]
+    _edit_comment(src, ids["c1"], COMMENT_CRLF.replace("\r\n", "\n") + "\t ")  # same visible text
+    push(src, provider, ids["cache"])
+    assert [c["id"] for c in _issue_of(provider, ids["a"])["comments"]] == native_ids
+    report, got, _ = _roundtrip(env, src, provider)
+    assert got == [], rs.format_report(got)
+    assert report["holds"] == [] and report["unresolved"] == []
+
+
+def test_negative_control_external_comment_edit_survives_second_push(env):
+    """Unchanged source, edited provider comment: the second push neither overwrites the native
+    edit nor is refused; the restore holds the card instead of importing either text."""
+    src, provider, ids = _source(env)
+    _issue_of(provider, ids["b"])["comments"][0]["body"] = "edited in the provider"
+    push(src, provider, ids["cache"])
+    assert _issue_of(provider, ids["b"])["comments"][0]["body"] == "edited in the provider"
+    report, got, _ = _roundtrip(env, src, provider)
+    assert [(h["case"], h["card"], h["field"]) for h in report["holds"]] == \
+        [("native_edit_newer", ids["b"], "comment")]
+    assert ("missing", "cards", ids["b"]) in _verdicts(got)
