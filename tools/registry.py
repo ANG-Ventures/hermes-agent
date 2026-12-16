@@ -407,7 +407,9 @@ def _core_tools_gated_by(fn: Callable) -> Set[str]:
 def _memo_check(fn: Callable, memo: Dict[Callable, bool]) -> bool:
     """Per-pass memo on top of the TTL cache: one probe per distinct check_fn."""
     if fn not in memo:
-        memo[fn] = _check_fn_cached(fn)
+        from agent.build_stage_clock import substage
+        with substage(f"tools.probe:{_fn_label(fn)}"):
+            memo[fn] = _check_fn_cached(fn)
     return memo[fn]
 
 

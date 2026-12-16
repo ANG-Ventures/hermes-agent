@@ -2643,6 +2643,9 @@ def init_agent(
     side_agent: bool = False, memory_manager=None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
 ):
+    # Per-stage wall + thread CPU, one PHASE=agent_build_stages line when the build is slow.
+    from agent.build_stage_clock import BuildStageClock
+    _clk = BuildStageClock("agent_build_stages").activate()
     _install_safe_stdio()
 
     _params = locals()
@@ -2654,6 +2657,7 @@ def init_agent(
     # A slot name (``sol``) becomes its current id before anything reads agent.model.
     from agent.model_slots import apply_slot_at_init
     apply_slot_at_init(agent)
+    _clk.lap("slot")
     # Shared iteration budget: parent creates, children inherit.
     agent.iteration_budget = iteration_budget or IterationBudget(max_iterations)
     # CLI replaces this with _cprint so raw ANSI status lines go through prompt_toolkit's
@@ -2712,7 +2716,9 @@ def init_agent(
     _set_defaults(agent, _STREAM_STATE)
     _build_client(agent, api_key, base_url, fallback_model)
     _init_fallback_chain(agent, fallback_model)
+    _clk.lap("client")
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
+    _clk.lap("tools")
     _init_session_state(
         agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
         checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb,
@@ -2726,13 +2732,17 @@ def init_agent(
         _agent_cfg = {}
 
     _apply_display_config(agent, _agent_cfg, platform)
+    _clk.lap("session")
     _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=memory_manager)
+    _clk.lap("memory")
     _apply_agent_section(agent, _agent_cfg)
     cs = _parse_compression_config(agent, _agent_cfg)
     _config_context_length, _custom_providers, _effective_context_length, _model_cfg = _resolve_context_length(
         agent, _agent_cfg, base_url
     )
+    _clk.lap("context_length")
     _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db)
+    _clk.lap("context_engine")
     _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length)
     _enforce_minimum_context(agent)
     _warn_nonagentic_hermes_model(agent)
@@ -2741,6 +2751,8 @@ def init_agent(
     _clamp_compressor_to_ollama_num_ctx(agent)
     _emit_compression_summary(agent, cs)
     _snapshot_primary_runtime(agent)
+    _clk.lap("finalize")
+    _clk.finish(getattr(agent, "session_id", None), platform=platform)
 
 
 __all__ = ["init_agent"]
