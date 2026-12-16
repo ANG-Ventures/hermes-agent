@@ -370,3 +370,87 @@ def test_dispatch_launch_calls_the_hook_only_for_pool_hosts():
     hook = src.index("maybe_attach(conn, claimed, host=host, board=board)")
     spawn = src.index("_priority_spawn(conn, claimed")
     assert local < hook < spawn
+
+
+# t_3184a297: a body that merely mentioned a session index attached a 2.5 MB store. Session indexes, session
+# stores and transcripts on the root and every profile home are refused BY PATH, before any read.
+_SESSION_STORES = (
+    ".hermes/sessions/sessions.json", ".hermes/sessions/20261211_124139_6477cd28.jsonl", ".hermes/state.db",
+    ".hermes/state.db-wal", ".hermes/profiles/p1/sessions/sessions.json",
+    ".hermes/profiles/p1/sessions/sub/transcript.jsonl", ".hermes/profiles/p1/state.db",
+)
+_PRIVATE_MARK = "PRIVATE-SESSION-CONTENT-7f3a"
+
+
+def _session_home(tmp_path):
+    home = tmp_path / "home"
+    for rel in (*_SESSION_STORES, ".hermes/var/oneshot/ok.md", "notes/plan.md"):
+        p = home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f'{{"title": "{_PRIVATE_MARK}", "session_key": "agent:main:discord:1"}}\n', encoding="utf-8")
+    (home / "notes" / "idx.json").symlink_to(home / ".hermes/sessions/sessions.json")
+    (home / "vh").symlink_to(home / ".hermes")
+    return home
+
+
+def _no_private_reads(monkeypatch):
+    """Record every open of a session-store path; any read before the refusal fails the test."""
+    reads: list[str] = []
+    real_read_bytes, real_open = Path.read_bytes, open
+
+    def guard(p):
+        s = str(os.path.realpath(p))
+        if "/sessions/" in s or "/state.db" in s:
+            reads.append(s)
+
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (guard(self), real_read_bytes(self))[1])
+    monkeypatch.setattr("builtins.open", lambda f, *a, **k: (guard(f), real_open(f, *a, **k))[1])
+    return reads
+
+
+@pytest.mark.parametrize("origin", ["body", "message"])
+def test_session_stores_are_refused_before_any_read(tmp_path, monkeypatch, origin):
+    home = _session_home(tmp_path)
+    names = [f"~/{r}" for r in _SESSION_STORES] + [
+        str(home / _SESSION_STORES[0]), "~/notes/idx.json", "~/vh/state.db", "~/vh/profiles/p1/sessions/sessions.json",
+        "~/.hermes/Sessions/sessions.json"]
+    safe = ["~/notes/plan.md", "~/.hermes/var/oneshot/ok.md"]
+    text = "the session index " + " and ".join(names + safe)
+    reads = _no_private_reads(monkeypatch)
+    if origin == "body":
+        body, lookup = text, (lambda s, m: None)
+    else:
+        body, lookup = "origin: discord (123456789012345678) msg 123456789012345678", (lambda s, m: text)
+    manifest, blobs = eb.build_bundle(body, session_id="s1", home=home, message_lookup=lookup,
+                                      hermes_root=home / ".hermes")
+    items = {i["path"]: i for i in manifest["items"]}
+    assert reads == []
+    leaked = {n: items[n] for n in names if items[n]["status"] != "refused"}
+    assert leaked == {}
+    for n in names:
+        assert "session" in items[n]["reason"], (n, items[n])
+        assert not ({"size", "sha256", "content_scan", "attachment"} & set(items[n])), (n, items[n])
+    assert [items[n]["status"] for n in safe] == ["bundled", "bundled"]
+    assert len(blobs) == 2
+    dumped = json.dumps(manifest)
+    assert _PRIVATE_MARK not in dumped and "session_key" not in dumped
+
+
+def test_session_store_refused_with_root_relative_spelling_and_no_root(tmp_path):
+    home = _session_home(tmp_path)
+    manifest, blobs = eb.build_bundle("see ~/.hermes/state.db", session_id=None, home=home, hermes_root=None)
+    assert manifest["items"][0]["status"] == "refused" and blobs == []
+
+
+def test_manually_attached_session_file_is_not_blocked(board):
+    """Manual attachment stays the operator's choice: the guard is only on the automatic bundle."""
+    p = board["vhome"] / "sessions" / "sessions.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("{}\n", encoding="utf-8")
+    tid, _ = _card(board, "manual")
+    conn = board["kbc"].connect()
+    try:
+        board["kb"].store_attachment_bytes(conn, tid, "sessions.json", p.read_bytes(), uploaded_by="human")
+    finally:
+        conn.close()
+    assert "sessions.json" in _attachments(board, tid)

@@ -15,8 +15,9 @@ worker on a pool host) copies those bytes into the card's attachment store, whic
   the cap, name + sha256 only / ``refused``: with the reason). Nothing is skipped silently.
 
 Never bundled (``refused``): ``.env`` files, key material by name or by a PEM private-key header, credential
-directories, home credential and agent-state stores (``_HOME_CREDENTIAL_PATHS``: Claude / Codex homes, gh and
-1Password CLI config, ...), the trust-root names the Prism key custody scanner lists (hermes-home
+directories, Hermes session data of the root and every profile home (``sessions/`` indexes and transcripts,
+``state.db*``; by path and by resolved alias, before any read, with a fixed reason), home credential and
+agent-state stores (``_HOME_CREDENTIAL_PATHS``: Claude / Codex homes, gh and 1Password CLI config, ...), the trust-root names the Prism key custody scanner lists (hermes-home
 ``scripts/lib/prism_custody.py`` ``TRUST_ROOT_PATTERNS`` / ``TRUST_ROOT_PATH_PATTERNS``), and any text the secret
 scanner (:func:`agent.redact.redact_sensitive_text`, forced) would change.
 
@@ -232,6 +233,22 @@ def _home_refusal(path: Path, homes: tuple[Path, ...]) -> Optional[str]:
     return None
 
 
+def _session_store_refusal(path: Path, roots: tuple[Path, ...]) -> Optional[str]:
+    """``path`` is a Hermes session index, session store or transcript of the root home or a profile home:
+    ``<root>[/profiles/<p>]/sessions/...`` or ``<root>[/profiles/<p>]/state.db*`` (t_3184a297: a body that only
+    mentioned the session index attached a 2.5 MB store). By path, so nothing is read; the reason is fixed text."""
+    for root in roots:
+        try:
+            parts = [p.lower() for p in path.relative_to(root).parts]
+        except ValueError:
+            continue
+        if len(parts) > 2 and parts[0] == "profiles":
+            parts = parts[2:]
+        if parts and (parts[0] == "sessions" or (len(parts) == 1 and fnmatch.fnmatch(parts[0], "state.db*"))):
+            return "Hermes session index, store or transcript (private session data)"
+    return None
+
+
 def _content_refusal(data: bytes) -> tuple[Optional[str], str]:
     """``(refusal or None, scan)``. Every item is scanned: bytes that are not clean UTF-8 (a log with one damaged
     byte, a binary) are decoded with replacement and the recoverable text is scanned (``scan`` = ``lossy``), so a
@@ -298,6 +315,8 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
     candidates += [("body", p, None) for p in named_paths(body, home) if p not in {c[1] for c in candidates}]
     candidates += [("body", rel, hermes_root / rel) for rel in root_relative_files(body, hermes_root)]
     home_real = Path(os.path.realpath(home))
+    session_roots = tuple(dict.fromkeys(r for b in (hermes_root, home / ".hermes") if b is not None
+                                        for r in (Path(b), Path(os.path.realpath(b)))))
     items: list[dict] = []
     blobs: list[tuple[str, bytes]] = []
     total = 0
@@ -315,7 +334,8 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
             item.update({k: v for k, v in first.items() if k not in ("origin", "path")}, duplicate_of=first["path"])
             continue
         seen[real] = item
-        refusal = (_home_refusal(expanded, (home, home_real)) or _home_refusal(real, (home, home_real))
+        refusal = (_session_store_refusal(expanded, session_roots) or _session_store_refusal(real, session_roots)
+                   or _home_refusal(expanded, (home, home_real)) or _home_refusal(real, (home, home_real))
                    or _name_refusal(expanded) or (_name_refusal(real) if real != expanded else None)
                    or _read_guard_refusal(expanded) or (_read_guard_refusal(real) if real != expanded else None))
         if refusal:
