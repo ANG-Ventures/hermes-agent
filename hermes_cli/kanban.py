@@ -3959,7 +3959,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             row, target = _routable_home(sid)
             if target is not None:
                 if not kbn.rehome_card(conn, args.task_id, sid, row, target,
-                                       notifier_profile=_profile_identity()):
+                                       notifier_profile=_profile_identity):
                     return _err(f"cannot restamp {args.task_id} (unknown id)")
             elif not kb.set_task_session(conn, args.task_id, sid):
                 return _err(f"cannot restamp {args.task_id} (unknown id)")
@@ -4960,7 +4960,7 @@ def rehome_apply(conn, task_id: str, sid: str, row: Optional[dict], target, *,
     and the gateway's orphan-menu reply (t_6281f908). False = unknown id.
     The store verb is :func:`kanban_db_notify.rehome_card`."""
     return kbn.rehome_card(conn, task_id, sid, row, target,
-                           notifier_profile=_profile_identity(), send=send)
+                           notifier_profile=_profile_identity, send=send)
 
 
 def _cmd_rehome(args: argparse.Namespace) -> int:
