@@ -80,19 +80,14 @@ def _wedged_lock(home: Path, lock_name: str = ".tick.lock"):
         proc.wait(timeout=10)
 
 
-def _scoped(home: Path):
-    from cron.scheduler_provider import _profile_cron_scope
-
-    return _profile_cron_scope(home)
-
-
 def _reader_view(home: Path) -> dict:
     """What `hermes cron status` and the deadman metric say about ``home``."""
     from agent.monitoring.cron_health import build_cron_health_snapshot
     from cron.jobs import get_ticker_last_error, get_ticker_success_age
+    from cron.scheduler_provider import _profile_cron_scope
     from hermes_cli.cron import _print_ticker_health
 
-    with _scoped(home):
+    with _profile_cron_scope(home):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             _print_ticker_health([4242])
@@ -104,6 +99,7 @@ def _reader_view(home: Path) -> dict:
             "deadman_age": metrics.get("hermes.cron.scheduler.last_success_age_seconds"),
             "heartbeat_age": metrics.get("hermes.cron.scheduler.heartbeat_age_seconds"),
             "error": get_ticker_last_error(),
+            "unconfirmed": metrics.get("hermes.cron.scheduler.success_unconfirmed"),
         }
 
 
@@ -176,6 +172,7 @@ def _assert_recovered(home: Path) -> None:
     assert view["success_age"] is not None and view["success_age"] < 60, view
     assert view["deadman_age"] is not None and view["deadman_age"] < 60, view
     assert view["error"] is None, view
+    assert view["unconfirmed"] == 0, view
     assert view["healthy"], view["status"]
 
 
@@ -275,9 +272,11 @@ def _beats(tick, **start_kwargs):
         t = threading.Thread(target=InProcessCronScheduler().start, args=(stop,),
                              kwargs={"interval": 0, **start_kwargs}, daemon=True)
         t.start()
-        assert _wait_until(lambda: len(beats) >= 6)
-        stop.set()
-        t.join(timeout=10)
+        try:
+            assert _wait_until(lambda: len(beats) >= 6)
+        finally:  # never leave a ticker running past the patches
+            stop.set()
+            t.join(timeout=10)
     assert not t.is_alive()
     return beats[1:], cleared, errors  # beats[0] is the startup heartbeat
 
@@ -328,12 +327,13 @@ def test_admitted_then_raised_is_failure(tmp_path, multiplex):
 
 
 @pytest.mark.parametrize("multiplex", [False, True], ids=["single", "multiplex"])
-def test_tick_without_report_contract_keeps_legacy_success(tmp_path, multiplex):
-    """A tick that never calls ``report`` (third-party / pre-outcome) keeps the old rule."""
+def test_tick_without_report_is_not_success(tmp_path, multiplex):
+    """``tick()`` reports one outcome per return; a return with no report is not proof of
+    admission, so it beats without success and keeps the error."""
     kw = {"profile_homes": [("p", _make_home(tmp_path, "p"))]} if multiplex else {}
-    beats, cleared, _errors = _beats(_fake_tick(None), **kw)
-    assert beats and all(beats), beats
-    assert cleared
+    beats, cleared, errors = _beats(_fake_tick(None), **kw)
+    assert beats and not any(beats), beats
+    assert not cleared and not errors
 
 
 def test_multiplex_success_is_per_home(tmp_path):
@@ -366,9 +366,12 @@ def test_multiplex_success_is_per_home(tmp_path):
                                      "profile_homes": [("busy", busy), ("ok", ok)]},
                              daemon=True)
         t.start()
-        assert _wait_until(lambda: len(calls) >= 10)
-        stop.set()
-        t.join(timeout=10)
+        try:
+            assert _wait_until(lambda: len(calls) >= 10)
+        finally:
+            stop.set()
+            t.join(timeout=10)
+    assert not t.is_alive()
     _assert_busy_home_not_healthy(busy)
     _assert_recovered(ok)
 
@@ -379,3 +382,85 @@ def test_gateway_drain_skip_beats_without_success(tmp_path):
     beats, cleared, errors = _beats(_fake_tick(None), can_dispatch=lambda: False)
     assert beats and not any(beats), beats
     assert not cleared and not errors
+
+
+# ── fresh, unseeded home: the lock is held before the first tick ever runs ──────────────────
+
+
+def _assert_unconfirmed(home: Path) -> None:
+    """Heartbeat fresh, no success and no error on disk: never healthy, never a failure, and no
+    age or error made up for it."""
+    view = _reader_view(home)
+    assert view["heartbeat_age"] is not None and view["heartbeat_age"] < 60, view
+    assert view["success_age"] is None and view["deadman_age"] is None, view
+    assert view["error"] is None, view
+    assert view["unconfirmed"] == 1, view
+    assert not view["healthy"], view["status"]
+    assert "UNCONFIRMED" in view["status"], view["status"]
+    assert "Last tick error" not in view["status"], view["status"]
+
+
+@pytest.mark.parametrize("loop", ["single", "multiplex"])
+def test_fresh_home_locked_before_first_tick_reads_unconfirmed_until_release(
+        tmp_path, monkeypatch, counter, loop):
+    home = _make_home(tmp_path, "fresh")
+    assert not any((home / "cron").iterdir()), "no seeded markers"
+    kw = {"profile_homes": [("fresh", home)]} if loop == "multiplex" else {}
+    if loop == "single":
+        monkeypatch.setenv("HERMES_HOME", str(home))
+
+    with patch("cron.scheduler_ownership.register_ticked_homes"):
+        with _wedged_lock(home) as holder:
+            # Before any tick: no heartbeat, so neither reader claims anything (normal startup).
+            view = _reader_view(home)
+            assert view["heartbeat_age"] is None and view["unconfirmed"] is None, view
+            assert not view["healthy"], view["status"]
+            with _running(3, **kw):
+                assert _wait_until(lambda: counter.count(home) >= 20)
+            assert holder.poll() is None
+            _assert_unconfirmed(home)
+
+        before = counter.count(home)
+        with _running(1, **kw):
+            assert _wait_until(lambda: counter.count(home) >= before + 3)
+    _assert_recovered(home)
+
+
+def test_estop_reads_paused_not_failure_and_prior_error_keeps_precedence(
+        tmp_path, monkeypatch, counter):
+    """`hermes pause` (real ESTOP sentinel, real tick): not success, shown as PAUSED, not as a
+    failure. A recorded tick error still outranks the pause."""
+    from agent import estop
+
+    home = _make_home(tmp_path, "paused")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    estop.engage("t_bff84107 test")
+    try:
+        with patch("cron.scheduler_ownership.register_ticked_homes"):
+            with _running(1):
+                assert _wait_until(lambda: counter.count(home) >= 3)
+        view = _reader_view(home)
+        assert view["success_age"] is None and view["error"] is None, view
+        assert not view["healthy"], view["status"]
+        assert "PAUSED" in view["status"], view["status"]
+        assert "UNCONFIRMED" not in view["status"] and "failing" not in view["status"]
+
+        (home / "cron" / "ticker_last_error").write_text(f"{time.time()}\n{_PRIOR_ERROR}\n")
+        view = _reader_view(home)
+        assert "Last tick error" in view["status"] and "PAUSED" not in view["status"], view
+    finally:
+        estop.disengage()
+
+
+def test_stale_success_without_error_is_unconfirmed_not_failing(tmp_path, monkeypatch):
+    from cron.jobs import record_ticker_heartbeat
+    from cron.scheduler_provider import _profile_cron_scope
+
+    home = _make_home(tmp_path, "stale")
+    (home / "cron" / "ticker_last_success").write_text(str(time.time() - _STALE_S))
+    with _profile_cron_scope(home):
+        record_ticker_heartbeat(success=False)
+    view = _reader_view(home)
+    assert not view["healthy"] and "UNCONFIRMED" in view["status"], view["status"]
+    assert "failing" not in view["status"], view["status"]
+    assert view["deadman_age"] > _STALE_S - 60 and view["unconfirmed"] == 0, view

@@ -49,6 +49,7 @@ _OBSERVABLE_METRIC_NAMES = (
     "hermes.gateway.drainable", "hermes.gateway.restart_requested", "hermes.gateway.background_work",
     "hermes.gateway.background_delegations", "hermes.platform.up", "hermes.platform.degraded",
     "hermes.cron.scheduler.heartbeat_age_seconds", "hermes.cron.scheduler.last_success_age_seconds",
+    "hermes.cron.scheduler.success_unconfirmed",
     "hermes.cron.scheduler.catch_up_occurrences", "hermes.cron.jobs.enabled", "hermes.cron.jobs.running",
     "hermes.cron.jobs.overdue",
 )

@@ -71,11 +71,11 @@ def _tick_outcome_is_success(outcome) -> bool:
     ``ticker_last_error``. Only an admitted tick (the due scan ran for this home, zero jobs
     included) is progress. Every other reported outcome (LOCK_BUSY above all: a wedged lock holder
     starves every competing writer while each still returns 0) is an attempt, so it refreshes the
-    heartbeat only. ``None`` = the tick reported nothing (a tick without the ``report`` contract,
-    cron/lanes.py ``TickOutcome``), which keeps the pre-outcome rule: returning is success."""
+    heartbeat only, as does ``None``: ``tick()`` reports exactly one outcome per return, so a
+    return with no report proves nothing about admission and is never read as progress."""
     from cron.lanes import TickOutcome
 
-    return outcome is None or outcome is TickOutcome.ADMITTED
+    return outcome is TickOutcome.ADMITTED
 
 
 def _gateway_lane_tick_kwargs(home) -> tuple:
