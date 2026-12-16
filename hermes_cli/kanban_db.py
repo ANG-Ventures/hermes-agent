@@ -3807,6 +3807,61 @@ def _new_task_id() -> str:
     return "t_" + secrets.token_hex(4)
 
 
+_FIXED_TASK_ID_RE = re.compile(r"t_[0-9a-f]{8}")
+# Board tables that name a task id: a row left in one (e.g. the status audit after a hard delete) means the id was used.
+_FIXED_ID_HISTORY_SQL = (
+    ("task_events", "SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1"),
+    ("task_runs", "SELECT 1 FROM task_runs WHERE task_id = ? LIMIT 1"),
+    ("task_comments", "SELECT 1 FROM task_comments WHERE task_id = ? LIMIT 1"),
+    ("task_links", "SELECT 1 FROM task_links WHERE parent_id = ? OR child_id = ?"),
+    ("task_attachments", "SELECT 1 FROM task_attachments WHERE task_id = ? LIMIT 1"),
+    ("task_status_audit", "SELECT 1 FROM task_status_audit WHERE task_id = ? LIMIT 1"),
+)
+
+
+class _FixedTaskId:
+    """PRIVATE capability for one internal minter that derives its card id deterministically (t_1f57cedb).
+
+    Not reachable from the CLI or the ``kanban_*`` tools: ``create_task`` accepts only an instance of this class
+    (a JSON argument can never be one), and nothing outside ``kanban_linear_intake`` constructs it. The id is a
+    CANDIDATE: :func:`create_task` refuses it with :class:`FixedTaskIdOccupiedError` when any task row (any status,
+    archived included) or any task history row already names it, and never falls back to a random id."""
+
+    __slots__ = ("task_id",)
+
+    def __init__(self, task_id: str) -> None:
+        if not isinstance(task_id, str) or not _FIXED_TASK_ID_RE.fullmatch(task_id):
+            raise ValueError(f"fixed task id must match t_ + 8 lowercase hex, got {task_id!r}")
+        self.task_id = task_id
+
+    def __repr__(self) -> str:
+        return f"_FixedTaskId({self.task_id!r})"
+
+
+class FixedTaskIdOccupiedError(RuntimeError):
+    """A deterministic candidate id is already used on this board. Nothing was written; no alias was tried."""
+
+    def __init__(self, task_id: str, where: str) -> None:
+        super().__init__(f"kanban create: fixed task id {task_id} is occupied ({where}); refused, no alias")
+        self.task_id = task_id
+        self.where = where
+
+
+def _fixed_id_occupant(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Where ``task_id`` is already used on this board, or ``None``. Read inside the caller's write txn."""
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None:
+        return f"tasks:{row[0]}"
+    present = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for table, sql in _FIXED_ID_HISTORY_SQL:
+        if table not in present:
+            continue
+        args = (task_id, task_id) if table == "task_links" else (task_id,)
+        if conn.execute(sql, args).fetchone() is not None:
+            return f"history:{table}"
+    return None
+
+
 def _claimer_id() -> str:
     """Return a ``host:pid`` string that identifies this claimer."""
     import socket
@@ -6711,8 +6766,13 @@ def create_task(
     no_worker: bool = False,
     signature: Optional[str] = None,
     signature_reuse: bool = True,
+    _fixed_id: Optional[_FixedTaskId] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
+
+    ``_fixed_id`` (PRIVATE, internal minters only, see :class:`_FixedTaskId`): mint exactly that id through the
+    same policy and transaction, or raise :class:`FixedTaskIdOccupiedError` (nothing written, no random retry).
+    It cannot be combined with ``idempotency_key`` or ``signature``, whose reuse paths return another card's id.
 
     ``signature`` (automated minters only): the failure's identity minus its per-occurrence sha/epoch
     (``main-tip-red:<repo>/<unit>/<test>``, ``pager:<host>:<producer>:<key>``). :func:`resolve_signature`
@@ -6806,6 +6866,11 @@ def create_task(
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
+    if _fixed_id is not None:
+        if not isinstance(_fixed_id, _FixedTaskId):
+            raise TypeError("_fixed_id is a private capability; pass a _FixedTaskId or nothing")
+        if idempotency_key or signature:
+            raise ValueError("_fixed_id cannot be combined with idempotency_key or signature")
     force_reason = (force_reason or "").strip() or None
     model_override = (model_override or "").strip() or None
     provider_override = (provider_override or "").strip() or None
@@ -7095,12 +7160,14 @@ def create_task(
 
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
-        task_id = _new_task_id()
+        task_id = _new_task_id() if _fixed_id is None else _fixed_id.task_id
         try:
             # ``allow_nested=True``: graph builders (kanban_swarm.create_swarm)
             # compose create_task calls under one outer commit so the
             # dispatcher can never observe a partially constructed graph.
             with write_txn(conn, allow_nested=True):
+                if _fixed_id is not None and (occupant := _fixed_id_occupant(conn, task_id)):
+                    raise FixedTaskIdOccupiedError(task_id, occupant)
                 # C5 #44 (PR #987): a parent re-homed between the birth
                 # resolution above and this write lock must still be the
                 # home the child is born with. Re-resolve under the lock,
@@ -7531,8 +7598,8 @@ def create_task(
                 _kov.notify_logs(board, task_id, overlap_hits)
             return task_id
         except sqlite3.IntegrityError:
-            if attempt == 1:
-                raise
+            if attempt == 1 or _fixed_id is not None:
+                raise  # a fixed id is never swapped for a random one
             # Retry with a fresh id.
             continue
     raise RuntimeError("unreachable")

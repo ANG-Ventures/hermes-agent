@@ -40,10 +40,32 @@ Permanent delete: a receipt-local ``AFTER DELETE ON tasks`` trigger, installed o
 clears the receipt's text and delivery id in the same statement (so the same transaction) as the card's delete.
 What stays is an identity-only tombstone, so a replay of the issue is HELD and never re-creates the card.
 
+Stable short id (t_1f57cedb): a NEW issue's card id is not random. It is :func:`candidate_task_id`, ``t_`` + the
+first 8 lowercase hex of SHA-256 over the compact JSON array ``["linear-native-v1", enrollment_id, workspace_id,
+team_id, canonical_issue_uuid]``, so two boards that start empty mint the same id for the same issue, whatever the
+delivery order, delivery id, title or text. Only the enrolled scope and the provider UUID feed it; display keys,
+text and other metadata never do. It is minted through ``create_task``'s private ``_fixed_id`` path (full mint policy,
+same transaction, no random fallback). The order of checks, all under the one write lock:
+
+1. a receipt for this exact scope wins: its card is EXISTING (an older RANDOM id included: an existing receipt is
+   never remapped or shortened); its tombstone (``purged_at``) is HELD even if a card with that id reappears;
+2. the candidate named by ANOTHER receipt (live or tombstone) is HELD ``candidate_held_by_receipt``;
+3. the candidate used by any task row (archived included) or task history row is HELD ``candidate_occupied``.
+
+A held collision returns ``task_id=""`` and the contested id in ``candidate``: the occupant is never returned as
+this issue's card, and no random id or alias is tried. With 32 bits two distinct issues can share a candidate (the
+tests use a precomputed pair); whichever arrives second is held, and the first claimant is NOT thereby
+authoritative: a cold recovery batch that meets any collision is invalid for execution as a whole.
+
+Limits: the candidate is not proof of ownership. A local collision check cannot see a record that exists only
+elsewhere (another board, a lost DB); a card minted here carries no authority to dispatch (it is still staged).
+This native-only path does not restore or re-derive migrated identities.
+
 Not covered: recovery after the local DB (and so the receipts) is lost. That is a separate gate.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -107,6 +129,10 @@ class IntakeRepresentationError(RuntimeError):
     """The stored card does not reproduce the remote text exactly. Nothing (card or receipt) is committed."""
 
 
+class IntakeIdentityError(RuntimeError):
+    """The receipts do not name one card for one issue (e.g. two scopes map to one card). Nothing is written."""
+
+
 @dataclass(frozen=True)
 class Enrollment:
     """Operator-provided, trusted. Never built from webhook data."""
@@ -129,8 +155,23 @@ class IssueCreated:
 @dataclass(frozen=True)
 class IntakeResult:
     outcome: str               # CREATED | EXISTING | HELD
-    task_id: str
+    task_id: str               # "" on a collision hold: the occupant is never this issue's card
     reason: Optional[str] = None
+    candidate: Optional[str] = None   # the contested deterministic id, on a collision hold only
+
+
+ID_SCHEME = "linear-native-v1"
+
+
+def candidate_task_id(enrollment: Enrollment, issue_id: str) -> str:
+    """The deterministic short id for a NEW native issue: a candidate, never proof of ownership.
+
+    ``issue_id`` must already be the canonical lowercase provider UUID (:func:`_check_scope` returns it)."""
+    if not isinstance(issue_id, str) or not _UUID_RE.fullmatch(issue_id):
+        raise IntakeScopeError("linear intake: candidate id needs the canonical lowercase issue UUID")
+    payload = json.dumps([ID_SCHEME, enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id,
+                          issue_id], ensure_ascii=True, separators=(",", ":"))
+    return "t_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
 
 
 def _check_scope(enrollment: Enrollment, event: IssueCreated) -> str:
@@ -248,7 +289,9 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
     """Map one provider issue to exactly one local staged card, atomically.
 
     Raises :class:`IntakeScopeError` / :class:`IntakeInputError` (nothing written) on a foreign or malformed scope
-    or malformed text, and :class:`IntakeRepresentationError` when the stored card would not hold the text whole.
+    or malformed text, :class:`IntakeRepresentationError` when the stored card would not hold the text whole, and
+    :class:`IntakeIdentityError` when the receipts do not name one card for one issue. A new issue's card gets
+    :func:`candidate_task_id`; an occupied candidate is a HELD result with ``task_id=""`` (see the module docstring).
     Any failure inside the transaction (a mint-policy refusal, a crash before the receipt, a lossy store) rolls
     back the card AND the receipt together, so a retry starts clean.
     """
@@ -259,25 +302,41 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
         conn.execute(_DDL)
         conn.execute(_SCRUB_TRIGGER)
         row = conn.execute(
-            "SELECT task_id FROM linear_intake_receipts WHERE enrollment_id = ? AND workspace_id = ? "
+            "SELECT task_id, purged_at FROM linear_intake_receipts WHERE enrollment_id = ? AND workspace_id = ? "
             "AND team_id = ? AND issue_id = ?", key,
         ).fetchone()
         if row is not None:
             task_id = row[0]
+            sharing = conn.execute(
+                "SELECT COUNT(*) FROM linear_intake_receipts WHERE task_id = ?", (task_id,)).fetchone()[0]
+            if sharing != 1:
+                raise IntakeIdentityError(
+                    f"linear intake: {sharing} receipts name card {task_id}; identity is ambiguous, refused")
+            if row[1] is not None:
+                return IntakeResult(HELD, task_id, "receipt_tombstoned")  # held even if the id reappears
             if kb.get_task(conn, task_id) is None:
                 return IntakeResult(HELD, task_id, "mapped_card_missing")
             return IntakeResult(EXISTING, task_id)
-        task_id = kb.create_task(
-            conn,
-            title=_title(event),
-            body=_body(enrollment, event, issue_id),
-            assignee=None,
-            created_by=MINTER,
-            initial_status=STAGED_STATUS,
-            boomerang_wake=False,
-            workspace_kind="scratch",
-            project_id="",
-        )
+        candidate = candidate_task_id(enrollment, issue_id)
+        if conn.execute("SELECT 1 FROM linear_intake_receipts WHERE task_id = ?", (candidate,)).fetchone():
+            return IntakeResult(HELD, "", "candidate_held_by_receipt", candidate)
+        try:
+            task_id = kb.create_task(
+                conn,
+                title=_title(event),
+                body=_body(enrollment, event, issue_id),
+                assignee=None,
+                created_by=MINTER,
+                initial_status=STAGED_STATUS,
+                boomerang_wake=False,
+                workspace_kind="scratch",
+                project_id="",
+                _fixed_id=kb._FixedTaskId(candidate),
+            )
+        except kb.FixedTaskIdOccupiedError as exc:
+            return IntakeResult(HELD, "", f"candidate_occupied:{exc.where}", candidate)
+        if task_id != candidate:
+            raise IntakeIdentityError(f"linear intake: minted {task_id}, expected {candidate}; refused")
         stored = kb.get_task(conn, task_id)
         if stored is None or decode_card(stored.title or "", stored.body or "") != (event.title, event.description):
             raise IntakeRepresentationError(

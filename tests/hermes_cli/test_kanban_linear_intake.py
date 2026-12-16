@@ -268,7 +268,7 @@ def test_replay_after_purge_is_held_never_recreated(board):
     first = li.intake_issue(conn, ENR, _ev())
     assert kb.delete_task(conn, first.task_id)
     again = li.intake_issue(conn, ENR, _ev(delivery="d-3"))
-    assert again == li.IntakeResult(li.HELD, first.task_id, "mapped_card_missing")
+    assert again == li.IntakeResult(li.HELD, first.task_id, "receipt_tombstoned")  # the delete left a tombstone
     assert _tasks(board) == 0 and _receipts(board) == 1
 
 
@@ -504,7 +504,7 @@ def test_permanent_delete_scrubs_receipt_text_and_replay_is_held(board, path):
     dump = _dump(board)
     assert secret not in dump and "secret title" not in dump and "d-secret" not in dump
     again = li.intake_issue(conn, ENR, _ev(title="secret title", desc=secret, delivery="d-4"))
-    assert again == li.IntakeResult(li.HELD, r.task_id, "mapped_card_missing")
+    assert again == li.IntakeResult(li.HELD, r.task_id, "receipt_tombstoned")
     assert _tasks(board) == 0 and _receipts(board) == 1
     assert secret not in _dump(board)  # a held replay writes nothing back
 
