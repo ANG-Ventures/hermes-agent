@@ -2223,19 +2223,17 @@ def _with_linear(handler):
         if not kb.linear_backend_configured():
             return handler(args, **kw)
         from hermes_cli.kanban_linear_out import after_verb, verb_marks
-        target = _target_file(args)
-        marks = verb_marks(target)
+        marks = verb_marks(_target_file(args))
         out = handler(args, **kw)
         if not marks:
+            return out
+        receipt = after_verb(marks)   # only what the call wrote: a returned or named card id is never flushed
+        if receipt is None:
             return out
         try:
             obj = json.loads(out)
         except (TypeError, ValueError):
             obj = None
-        returned = (obj.get("task_id"),) if isinstance(obj, dict) and isinstance(obj.get("task_id"), str) else ()
-        receipt = after_verb(marks, returned, target)
-        if receipt is None:
-            return out
         return json.dumps({**obj, "linear": receipt} if isinstance(obj, dict) else {"result": out, "linear": receipt})
 
     wrapped._linear_wrapped = True
@@ -2243,14 +2241,15 @@ def _with_linear(handler):
 
 
 def _target_file(args: Any) -> Optional[str]:
-    """The file of the board the tool call targets (the same resolution as :func:`_board`), or None."""
+    """The file of the board the tool call targets (the same resolution as :func:`_board`), or None. Marked only, so a
+    write to an enrolled file named nowhere in the config (an imported copy) still reports repair; never a flush."""
     try:
         from hermes_cli import kanban_board_select as kbsel
         from hermes_cli import kanban_db as kb
         board = (args or {}).get("board")
         ids = [str(c) for c in ((args or {}).get("task_id"),) if c]
         if not (isinstance(board, str) or ids or kb.raw_db_pin() or kbsel.bare_verb_policy() == kbsel.BARE_VERB_DEFAULT):
-            return None   # nothing names a board (a parent-routed create): its writes move the board it lands on
+            return None   # nothing names a board (a parent-routed create): the configured boards are marked
         slug = kbsel.resolve_slug(board if isinstance(board, str) else None, verb="linear-receipt", card_ids=ids)
         return str(kb.kanban_db_path(None if slug == kb.PINNED_SLUG else slug))
     except Exception:

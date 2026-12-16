@@ -103,7 +103,7 @@ def _prefix(body: Optional[str]) -> str:
 
 class Unbound:
     """A board's Linear settings and credentials, tied to no connection yet. ``bind(conn)`` makes the transport on
-    the connection the flush runs on; sending or reading before that is an error, never a silent no-op."""
+    the connection the flush runs on (one viewer query)."""
 
     def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
@@ -113,22 +113,18 @@ class Unbound:
         return LinearTransport(conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"],
                                post=self.post)
 
-    def send(self, rev: Any) -> None:
-        raise RuntimeError("transport_unbound")
-
-    def read(self, kind: str, remote_id: str) -> Optional[dict]:
-        raise RuntimeError("transport_unbound")
-
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
           token_source: Optional[Callable[[], str]] = None) -> Unbound:
     """``kanban_linear_out.linear_gate``'s transport for one board (``enrollment``: team_id, workspace_id,
-    namespace). No network here. Credentials come from the same two environment names as ``linear-sync``; missing
-    ones raise, which the gate turns into its unavailable transport (cards stay pending, nothing is sent)."""
-    import os
+    namespace). No network here. The two credentials are read through the caller's profile secret scope
+    (``agent.secret_scope.get_secret_str``: a bound profile's own ``.env``, never another profile's environment);
+    ``linear-sync`` reads them the same way. Missing ones raise, which the gate turns into its unavailable transport
+    (cards stay pending, nothing is sent)."""
+    from agent.secret_scope import get_secret_str
     from hermes_cli import kanban_mirror_sender as kms
     if token_source is None:
-        cid, secret = (os.environ.get(k, "") for k in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET))
+        cid, secret = (get_secret_str(k) for k in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET))
         if not (cid and secret):
             raise TransportRefused("credentials_missing")
         token_source = lambda: lc.mint_token(kms.LINEAR_TOKEN_URL, cid, secret)  # noqa: E731

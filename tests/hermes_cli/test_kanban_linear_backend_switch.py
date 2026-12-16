@@ -291,7 +291,12 @@ def test_parent_routed_tool_create_is_flushed(tmp_path, monkeypatch, fake, all_a
         assert lo.card_state(conn, out["task_id"]) == lo.CONFIRMED
 
 
-def test_idempotent_create_retry_flushes_the_existing_card(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+def test_a_returned_card_id_is_not_a_reason_to_flush(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    """W3 round 1, property 2 (a6267fe9e15f, 58a361081866): an idempotent create that changed nothing and a read-only
+    tool naming a pending card send nothing and return no receipt; the claim door confirms the card first."""
+    from tools.registry import registry
+    import tools.kanban_tools  # noqa: F401
+
     _home(tmp_path, monkeypatch, "idem", linear=True)
     argv = ("create", "retry-me", "--assignee", "lane-a", "--idempotency-key", "synthetic-demo")
     fake.down = True
@@ -299,10 +304,17 @@ def test_idempotent_create_retry_flushes_the_existing_card(tmp_path, monkeypatch
     tid = _created(first)
     assert first["stdout"].splitlines()[-1] == f"linear: pending ({tid}: read_failed)"
     fake.down = False                                                 # the transport recovered
+    sends = len(fake.sends)
     again = cli(*argv)
     assert _created(again) == tid and "linear:" not in again["stdout"], again
+    out = json.loads(registry.dispatch("kanban_attachments", {"task_id": tid, "board": "default"}))
+    assert "linear" not in out, out
+    assert len(fake.sends) == sends                                   # neither the retry nor the listing sent
     with kb.connect_closing() as conn:
-        assert lo.card_state(conn, tid) == lo.CONFIRMED
+        assert lo.card_state(conn, tid) == lo.PENDING
+    assert cli("claim", tid)["exit"] == 0                             # the door confirms it, then claims
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, tid) == lo.CONFIRMED and len(fake.sends) > sends
 
 
 # --- PROPERTY 3a: decided from the opened board (aliases followed), not from the selector string ---------------------
@@ -885,3 +897,56 @@ def test_a_pending_child_under_a_conflicted_parent_sends_nothing(tmp_path, monke
     assert _claim_rejections(child)[-1] == lo.REFUSE_PARENT_CONFLICT
     with kb.connect_closing() as conn:
         assert lo.card_state(conn, child) == lo.PENDING and kb.get_task(conn, child).status == "ready"
+
+
+# --- W3 round 1, property 1: one local send decision, before any network call ----------------------------------------
+
+def test_a_held_card_is_never_sent_and_binds_no_transport(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    """e0cda7166998 + 6f0d26b050a8: a dispatch tick through the CLI wrapper wakes a child under a conflicted parent;
+    the door refuses it and the wrapper sends nothing for it. A verb on that child reports the conflict with no
+    transport bound (the viewer request is the network call)."""
+    import time as _time
+
+    binds = []
+    module = sys.modules["hermes_cli.kanban_linear_transport"]
+
+    class Spy:
+        def bind(self, conn):
+            binds.append(1)
+            return fake
+    module.build = lambda enrollment: Spy()
+    _home(tmp_path, monkeypatch, "held", linear=True)
+    parent = _created(cli("create", "parent", "--assignee", "lane-a"))
+    child = _created(cli("create", "child", "--assignee", "lane-a"))
+    solo = _created(cli("create", "solo", "--assignee", "lane-a"))
+    assert cli("link", parent, child)["exit"] == 0
+    assert cli("claim", parent)["exit"] == 0 and cli("complete", parent, "--summary", "done")["exit"] == 0
+    assert cli("block", child, "synthetic wait", "--kind", "deferred", "--until", "+1h")["exit"] == 0
+    fake.faults = ["rewrite"]
+    assert cli("edit", parent, "--title", "parent two")["stdout"].splitlines()[-1].startswith("linear: conflict")
+    with kb.connect_closing() as conn:
+        assert (lo.card_state(conn, child), lo.card_state(conn, solo)) == (lo.CONFIRMED, lo.CONFIRMED)
+    sends = len(fake.sends)
+    real = _time.time
+    monkeypatch.setattr(_time, "time", lambda: real() + 2 * 3600)    # past the child's wake
+    spawned = []
+
+    def tick(args):
+        with kb.connect_closing() as conn:
+            kb.dispatch_once(conn, spawn_fn=lambda task, ws, board=None: spawned.append(task.id) or None,
+                             board="default")
+        return 0
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert kc._run_linear_verb("dispatch", argparse.Namespace(json=False), tick) == 0
+    assert solo in spawned and child not in spawned
+    assert _claim_rejections(child)[-1] == lo.REFUSE_PARENT_CONFLICT
+    assert out.getvalue().splitlines()[-1] == f"linear: conflict ({child}: {lo.REFUSE_PARENT_CONFLICT})", out.getvalue()
+    bound = len(binds)
+    step = cli("edit", child, "--title", "child two")                 # only the held child is dirty: nothing bound
+    assert step["stdout"].splitlines()[-1] == f"linear: conflict ({child}: {lo.REFUSE_PARENT_CONFLICT})", step
+    assert len(binds) == bound
+    assert len(fake.sends) > sends                                    # the tick did send (solo's claim)...
+    assert not [r for r in fake.sends[sends:] if child in r.key.split(">")]   # ...and nothing of the child
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, child) == lo.PENDING

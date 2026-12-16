@@ -162,6 +162,8 @@ _cls("admin", "hermes_cli.kanban_create_placement.", "preview_line")
 # linear-sync (t_54d540be): board-wide Linear backend sync, under the board sync lock
 _cls("admin", "hermes_cli.kanban_linear_in.", "ack_from_linear", "poll", "rebuild")
 _cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush")
+# the one local send decision linear-sync filters its cards through, read only (t_c373b737 round 1)
+_cls("admin", "hermes_cli.kanban_linear_out.", "conflict_hold", "sendable")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
 # linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
 _cls("admin", "hermes_cli.kanban.", "<dynamic:unbound.bind>")

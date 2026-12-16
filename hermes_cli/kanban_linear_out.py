@@ -406,6 +406,21 @@ def _gating_parents(conn: sqlite3.Connection, task_id: str) -> list[str]:
         "ORDER BY parent_id", (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS)).fetchall()]
 
 
+def conflict_hold(conn: sqlite3.Connection, card: str) -> Optional[str]:
+    """:data:`REFUSE_CONFLICT` when ``card`` holds a recorded conflict, :data:`REFUSE_PARENT_CONFLICT` when a gating
+    parent does, else None. Local only."""
+    if _conflicted(conn, card):
+        return REFUSE_CONFLICT
+    return REFUSE_PARENT_CONFLICT if any(_conflicted(conn, p) for p in _gating_parents(conn, card)) else None
+
+
+def sendable(conn: sqlite3.Connection, card: str) -> bool:
+    """THE one send decision, local and made before any network call: ``card`` has an unconfirmed revision and
+    neither it nor a gating parent holds a recorded conflict. The claim door, :func:`after_verb` and ``linear-sync``
+    filter their cards through it; a transport is bound only when a card passes."""
+    return conflict_hold(conn, card) is None and bool(unconfirmed(conn, card))
+
+
 @dataclass(frozen=True)
 class Gate:
     """An enrolled board for this process: pass it to a kanban verb as ``linear_out=``."""
@@ -423,14 +438,12 @@ class Gate:
         """The fixed reason ``task_id`` may not be claimed, or None. Runs inside the claim's write txn. Conflicts come
         first (the card's, then a gating parent's), so a caller never flushes on a card it could not claim anyway."""
         self._enrollment(conn)
-        parents = _gating_parents(conn, task_id)
-        if _conflicted(conn, task_id):
-            return REFUSE_CONFLICT
-        if any(_conflicted(conn, p) for p in parents):
-            return REFUSE_PARENT_CONFLICT
+        held = conflict_hold(conn, task_id)
+        if held:
+            return held
         if unconfirmed(conn, task_id):
             return REFUSE_PENDING
-        return REFUSE_PARENT_PENDING if any(unconfirmed(conn, p) for p in parents) else None
+        return REFUSE_PARENT_PENDING if any(unconfirmed(conn, p) for p in _gating_parents(conn, task_id)) else None
 
     def refuse_hard_delete(self, task_id: str) -> None:
         """S1: cards on an enrolled board are never hard-deleted; archive is the only removal."""
@@ -531,9 +544,9 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
 
 
 def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
-    """Flush ``cards`` on a connection of its own, for ``gate``'s enrollment only, for at most
-    :data:`FLUSH_BUDGET_SECONDS` in total. Returns
-    ``(status, reason)`` for every card not confirmed (``(PENDING, "timeout")`` when the budget ran out)."""
+    """Flush the :func:`sendable` ones of ``cards`` on a connection of its own, for ``gate``'s enrollment only, for
+    at most :data:`FLUSH_BUDGET_SECONDS` in total. Returns ``(status, reason)`` for every card not confirmed: a held
+    card as ``(CONFLICT, "<card>: <hold>")`` with nothing sent, ``(PENDING, "timeout")`` when the budget ran out."""
     import contextvars
     import threading
     from pathlib import Path
@@ -547,10 +560,18 @@ def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
             found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
             return
         try:
-            todo = sorted(cards)
-            # the real transport works on the board's OUT tables: bound to THIS connection, and only if there is work
+            todo = []
+            for card in sorted(cards):   # the local decision first: a held or confirmed card never reaches a transport
+                held = conflict_hold(conn, card)
+                if held:
+                    found.append((CONFLICT, f"{card}: {held}"))
+                elif sendable(conn, card):
+                    todo.append(card)
+            if not todo:
+                return
+            # the real transport works on the board's OUT tables: bound to THIS connection, only when there is work
             bind = getattr(gate.transport, "bind", None)
-            transport = bind(conn) if bind and todo else gate.transport
+            transport = bind(conn) if bind else gate.transport
             for card in todo:
                 out = flush(conn, card, transport, enrollment_id=gate.enrollment_id)
                 if out.status != CONFIRMED:
@@ -624,13 +645,12 @@ def verb_marks(target: Optional[str] = None) -> list[VerbMark]:
     return list(marks.values())
 
 
-def after_verb(marks: list[VerbMark], returned: Any = (), target: Optional[str] = None) -> Optional[dict]:
+def after_verb(marks: list[VerbMark]) -> Optional[dict]:
     """After the verb committed: on each marked board whose capture revision moved since the mark (the verb wrote
-    there), flush every card whose captured generation is newer than the mark, plus the card ids the verb returned
-    that the board holds. The board the verb targeted (``target``: its file) also flushes a returned id it holds
-    when nothing moved (an idempotent create that changed nothing may still be unconfirmed). No other board is read
-    for a returned id: a copy holding the same ids never answers for the source. The receipt
-    ``{"status": "pending"|"conflict", "reason": ...}``, or None when all are confirmed."""
+    there), flush the cards whose captured generation is newer than the mark, and nothing else (a returned card id
+    is not a reason to flush: an idempotent create that changed nothing sends nothing; the claim door and
+    ``linear-sync`` confirm that card). The receipt ``{"status": "pending"|"conflict", "reason": ...}``, or None when
+    all are confirmed."""
     import contextlib
     from pathlib import Path
     from hermes_cli import kanban_db_connect as kbc
@@ -639,15 +659,13 @@ def after_verb(marks: list[VerbMark], returned: Any = (), target: Optional[str] 
     for mark in marks:
         try:
             with contextlib.closing(kbc.connect(Path(mark.path))) as conn:
-                moved = int(conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]) != mark.revision
-                if not (moved or _same_file(conn, target)):
+                if int(conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]) == mark.revision:
                     continue
-                cards = {c for cs in dirty(conn, since=mark.revision).values() for c in cs} if moved else set()
-                cards |= {r[0] for t in returned if t for r in conn.execute("SELECT id FROM tasks WHERE id = ?", (t,))}
+                cards = {c for cs in dirty(conn, since=mark.revision).values() for c in cs}
         except Exception as exc:
             found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
             continue
-        if mark.gate is None:   # needs repair: pending, but only for a verb that wrote or returned a card there
+        if mark.gate is None:   # needs repair: pending, but only for a verb that wrote a card there
             found += [(PENDING, mark.error)] if cards else []
             continue
         found += _flush_bounded(mark.path, mark.gate, cards)

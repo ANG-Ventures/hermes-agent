@@ -634,9 +634,61 @@ def test_gate_without_credentials_leaves_the_card_pending_and_sends_nothing(tmp_
     conn.close()
 
 
-def test_unbound_transport_refuses_to_send_or_read():
-    unbound = lt.build({"team_id": TEAM, "workspace_id": ORG, "namespace": NS}, token_source=lambda: "t")
-    with pytest.raises(RuntimeError):
-        unbound.send(None)
-    with pytest.raises(RuntimeError):
-        unbound.read("card", "x")
+# --- W3 round 1, property 3: an enrolled file syncs as its stored board; credentials by the caller's scope ----------
+
+def test_linear_sync_through_an_alias_syncs_the_enrolled_file_as_its_stored_board(tmp_path, monkeypatch, capsys,
+                                                                                   all_assignees_spawnable):
+    """7c79c11eb4bf: the alias's own entry (absent, or a copy of the source's) is never consulted for an enrolled
+    file; the owner row names the board, and its settings drive the sync."""
+    conn = _cli_board(tmp_path, monkeypatch)
+    fake = FakeLinear()
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                 token_source=lambda: "token-synthetic") == 0     # first enrolment, as default
+    card = kb.create_task(conn, title="alpha card", body="")
+    source = Path(lo.board_path(conn))
+    conn.close()
+    kb.create_board("alias")
+    alias = kb.board_dir("alias") / "kanban.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{alias}{suffix}").unlink(missing_ok=True)
+    alias.symlink_to(source)
+    kb._INITIALIZED_PATHS.clear()
+    cfg = kb.kanban_home() / "config.yaml"
+    for configured in (False, True):
+        if configured:   # the alias named with the source's settings: still the stored board that syncs
+            cfg.write_text(cfg.read_text(encoding="utf-8").replace("      default: linear\n",
+                                                                   "      default: linear\n      alias: linear\n")
+                           + f"      alias:\n        namespace: {NS}\n        team_id: {TEAM}\n"
+                             f"        workspace_id: {ORG}\n", encoding="utf-8")
+            with contextlib.closing(kb.connect()) as c:
+                kb.edit_task(c, card, title="alpha two")
+        with kb.scoped_current_board("alias"):
+            rc = kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                       token_source=lambda: "token-synthetic")
+        assert rc == 0, (configured, capsys.readouterr())
+        with contextlib.closing(kb.connect()) as c:
+            assert lo.card_state(c, card) == lo.CONFIRMED
+            assert c.execute("SELECT board FROM kanban_linear_out_meta").fetchone()[0] == "default"
+
+
+def test_build_reads_credentials_through_the_callers_secret_scope(monkeypatch):
+    """2fdd805fd54e: a bound profile scope wins over the launch process's environment."""
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    from hermes_cli import kanban_mirror_sender as kms
+    from hermes_cli import linear_client as lc
+    minted = []
+    monkeypatch.setattr(lc, "mint_token", lambda url, cid, secret: minted.append((cid, secret)) or "token")
+    monkeypatch.setenv(kms.ENV_CLIENT_ID, "launch-id")
+    monkeypatch.setenv(kms.ENV_CLIENT_SECRET, "launch-secret")
+    settings = {"team_id": TEAM, "workspace_id": ORG, "namespace": NS}
+    token = set_secret_scope({kms.ENV_CLIENT_ID: "scoped-id", kms.ENV_CLIENT_SECRET: "scoped-secret"})
+    try:
+        unbound = lt.build(settings)
+    finally:
+        reset_secret_scope(token)
+    unbound.token_source()
+    assert minted == [("scoped-id", "scoped-secret")]
+    monkeypatch.delenv(kms.ENV_CLIENT_ID)
+    with pytest.raises(lt.TransportRefused):
+        lt.build(settings)
