@@ -200,7 +200,10 @@ class TestTickerLoopRecordsErrors:
     def test_successful_tick_clears_error(self, cron_store, monkeypatch):
         jobs.record_ticker_error("RuntimeError: stale failure")
 
-        self._run_one_tick(monkeypatch, lambda **kwargs: None)
+        from cron.lanes import TickOutcome
+
+        # A real tick reports one outcome per return; an admitted one is the clean tick.
+        self._run_one_tick(monkeypatch, lambda **kwargs: kwargs["report"](TickOutcome.ADMITTED))
 
         assert jobs.get_ticker_last_error() is None, (
             "a clean tick must clear the stale error marker"

@@ -754,6 +754,9 @@ def test_multiplex_ticker_isolates_profile_failures(tmp_path):
         tick_homes.append(home)
         if home == str(failing_home):
             raise RuntimeError("profile-local failure")
+        if kwargs.get("report") is not None:  # a real tick reports one outcome per return
+            from cron.lanes import TickOutcome
+            kwargs["report"](TickOutcome.ADMITTED)
         stop.set()
         return 0
 

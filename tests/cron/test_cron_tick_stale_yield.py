@@ -199,6 +199,9 @@ class TestYieldedTickIsAFailedTick:
             # Gate logic is exercised for real; emulate the two probe arms.
             if state["foreign_gateway_alive"]:
                 raise scheduler_mod.CronTickYielded(SKEW[0], SKEW[1])
+            if kwargs.get("report") is not None:  # a real tick reports one outcome per return
+                from cron.lanes import TickOutcome
+                kwargs["report"](TickOutcome.ADMITTED)
             return 0
 
         with patch("cron.scheduler.tick", side_effect=_tick), patch(
@@ -246,7 +249,9 @@ class TestYieldedTickIsAFailedTick:
             if home == home_a:
                 # Profile A: stale process, fresh foreign gateway → yield.
                 raise scheduler_mod.CronTickYielded(SKEW[0], SKEW[1])
-            # Profile B ticks fine.
+            # Profile B ticks fine (a real tick reports one outcome per return).
+            from cron.lanes import TickOutcome
+            kwargs["report"](TickOutcome.ADMITTED)
             return 0
 
         def _beat(success=False):
