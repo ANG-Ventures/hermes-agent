@@ -221,6 +221,24 @@ _READ_ONLY_IOERR_RETRY_ATTEMPTS, _READ_ONLY_IOERR_RETRY_BACKOFF_S = 3, 0.05
 # connection's 1 s timeout exists for writes (they retry at application level) and starved readers
 # into "database is locked" (dashboard 503s, `hermes sessions list` crashes) under a busy gateway.
 _READ_BUSY_TIMEOUT_S = 5.0
+# A kanban worker's last transcript flush runs after its terminal board call, and the dispatcher reaps a
+# worker still alive TERMINAL_WORKER_REAP_GRACE_SECONDS after that call (t_5d2adfad: 180 s patience vs
+# a 120 s reap killed finished workers mid-flush). The worker's patience ends this much before the reap,
+# leaving room for the final assistant turn between the board call and the flush.
+_KANBAN_REAP_MARGIN_S = 30.0
+
+
+def _transcript_write_patience_s(default_s: float) -> float:
+    """*default_s*, or for a kanban worker the reaper's grace less _KANBAN_REAP_MARGIN_S when that is
+    shorter, so a slow final write is given up instead of being killed mid-flush."""
+    if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
+        return default_s
+    try:
+        from hermes_cli.kanban_db_dispatch import TERMINAL_WORKER_REAP_GRACE_SECONDS as grace_s
+    except Exception:  # no dispatcher in this install: nothing reaps this worker
+        logger.debug("kanban reaper grace unavailable; transcript patience stays %.0fs", default_s, exc_info=True)
+        return default_s
+    return min(default_s, max(float(grace_s) - _KANBAN_REAP_MARGIN_S, float(grace_s) / 2))
 
 
 def _default_db_path() -> Path:
@@ -843,6 +861,8 @@ class SessionDB(
         # is transient EMFILE, and a permanent flag would demote every reader forever.
         self._read_open_failed_at = 0.0
         self._wal_active, self._write_count = False, 0
+        # A kanban worker's transcript writes give up before the dispatcher's reaper kills it (t_bd57a584).
+        self._TRANSCRIPT_WRITE_PATIENCE_S = _transcript_write_patience_s(self._TRANSCRIPT_WRITE_PATIENCE_S)
         # Periodic PASSIVE checkpoint runs on its OWN connection, off self._lock, in one background thread
         # (single-flight via _ckpt_lock; lock order _ckpt_lock -> _lock). Measured 2026-10-25 on the live
         # gateway: run under self._lock it held every writer for >=42 s on a 6.25 GB state.db.
