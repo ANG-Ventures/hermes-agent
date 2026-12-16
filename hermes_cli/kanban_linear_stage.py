@@ -121,6 +121,9 @@ def _check_target(conn: sqlite3.Connection) -> None:
         raise StageStateError("linear stage: connection has an attached database; refused")
     if not dbs.get("main"):   # :memory: or "" (private temp file): nothing recoverable survives the close
         raise StageStateError("linear stage: main is not a named database file; refused")
+    # SQLite can replace U+FFFE with U+FFFD when transcoding to UTF-16.
+    if conn.execute("PRAGMA main.encoding").fetchone()[0] != "UTF-8":
+        raise StageStateError("linear stage: byte-exact recovery requires UTF-8; refused")
     if conn.execute("PRAGMA main.journal_mode").fetchone()[0].lower() == "off":   # ROLLBACK cannot undo spilled pages
         raise StageStateError("linear stage: journal_mode=OFF cannot roll back atomically; refused")
     temp = [n for (n,) in conn.execute("SELECT name FROM temp.sqlite_master") if not n.startswith("sqlite_")]

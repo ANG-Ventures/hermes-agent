@@ -431,6 +431,22 @@ def test_journal_mode_off_refused_and_file_unchanged(tmp_path):
     assert raw(path) == {"objects": []}
 
 
+@pytest.mark.parametrize('encoding', ['UTF-16le', 'UTF-16be'])
+def test_utf16_target_refused_before_sqlite_can_replace_text(tmp_path, encoding):
+    path = tmp_path / 'stage.db'
+    texts = dict(TEXTS)
+    texts[U1] = ('a\ufffeb', DESC_U1)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(f"PRAGMA encoding='{encoding}'")
+        with pytest.raises(StageStateError, match='UTF-8'):
+            stage_batch(conn, ENR, ISSUES, BINDINGS, RECORDS, texts)
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+    assert raw(path) == {"objects": []}
+
+
 def test_wal_journal_mode_still_stages(tmp_path):
     path = tmp_path / "stage.db"
     conn = sqlite3.connect(path)
