@@ -11061,17 +11061,22 @@ def _snapshot_claimed_card_pin(task: Optional[Task]) -> Optional[Task]:
 @_home_session_guarded("claim")
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, linear_out=None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
     Returns the claimed ``Task`` on success, ``None`` if the task was
-    already claimed (or is not in ``ready`` status).
+    already claimed (or is not in ``ready`` status). ``linear_out`` (a
+    ``kanban_linear_out.Gate``; None = unenrolled, unchanged) refuses a card
+    that is, or has a gating parent that is, pending or in conflict in Linear.
     """
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
+            _append_event(conn, task_id, "claim_rejected", {"reason": refusal})
+            return None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
@@ -18031,9 +18036,12 @@ def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
 
 
-def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def delete_archived_task(conn: sqlite3.Connection, task_id: str, *, linear_out=None) -> bool:
     """Hard-delete an ARCHIVED task (+ related rows); anything else must be
-    archived first so data loss takes two deliberate actions."""
+    archived first so data loss takes two deliberate actions. ``linear_out``
+    (enrolled board): refused, cards there are never hard-deleted."""
+    if linear_out is not None:
+        linear_out.refuse_hard_delete(task_id)
     with write_txn(conn):
         if _task_status(conn, task_id) != "archived":
             return False
@@ -18082,6 +18090,7 @@ def delete_task(
     task_id: str,
     *,
     force: bool = False,
+    linear_out=None,
 ) -> bool:
     """Hard-delete a task and cascade to all related rows.
 
@@ -18106,8 +18115,11 @@ def delete_task(
 
     Returns ``True`` if the task existed and was deleted, ``False``
     if the task was not found. Raises :class:`TaskRunningError` when the
-    live-claim guard trips.
+    live-claim guard trips. ``linear_out`` (enrolled board): refused, cards
+    there are never hard-deleted.
     """
+    if linear_out is not None:
+        linear_out.refuse_hard_delete(task_id)
     with write_txn(conn):
         if not force:
             row = conn.execute(
