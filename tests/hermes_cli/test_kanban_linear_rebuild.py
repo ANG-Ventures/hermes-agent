@@ -71,7 +71,7 @@ with rb.board_sync_lock({board!r}):
 def _spawn(code: str, **kw) -> subprocess.Popen:
     src = textwrap.dedent(code).format(repo=str(REPO), **kw)
     return subprocess.Popen([sys.executable, "-c", src], cwd=str(REPO), env=dict(os.environ, PYTHONPATH=str(REPO)),
-                            stderr=subprocess.PIPE, text=True)
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
 
 
 def _await(path: Path, proc: subprocess.Popen, timeout: float = 60.0) -> None:
@@ -90,11 +90,11 @@ def test_r4_one_exclusive_lock_second_holder_waits(tmp_path):
     time.sleep(1.5)
     assert second.poll() is None and not (d / "m2").exists()
     released_at = time.monotonic()
-    (d / "r1").write_text("go")
+    (d / "r1").write_text("go", encoding="utf-8")
     assert first.wait(60) == 0, first.stderr.read()[-3000:]
     _await(d / "m2", second)
-    assert float((d / "m2").read_text()) >= released_at                  # granted only after the first let go
-    (d / "r2").write_text("go")
+    assert float((d / "m2").read_text(encoding="utf-8-sig")) >= released_at                  # granted only after the first let go
+    (d / "r2").write_text("go", encoding="utf-8")
     assert second.wait(60) == 0, second.stderr.read()[-3000:]
 
     # a holder killed outright releases the lock (no stale lock file to clear)
@@ -150,10 +150,10 @@ def _arm(tmp_path: Path, name: str, enrol: bool) -> dict:
         if key in os.environ:
             env[key] = os.environ[key]
     src = textwrap.dedent(_ARM).format(repo=str(REPO), enrol=enrol, out=str(out))
-    proc = subprocess.run([sys.executable, "-c", src], cwd=str(REPO), env=env, capture_output=True, text=True,
+    proc = subprocess.run([sys.executable, "-c", src], cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                           timeout=900)
     assert proc.returncode == 0, proc.stderr[-4000:]
-    return json.loads(out.read_text())
+    return json.loads(out.read_text(encoding="utf-8-sig"))
 
 
 def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, all_assignees_spawnable):
@@ -185,7 +185,7 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
     worker.start()
     time.sleep(1.5)
     assert not done and polls == [1]
-    (tmp_path / "r").write_text("go")
+    (tmp_path / "r").write_text("go", encoding="utf-8")
     worker.join(60)
     assert send.wait(60) == 0
     archived = done[0]
@@ -201,3 +201,25 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
     from tests.hermes_cli import kanban_public_oracle as oracle
     never, rolled = _arm(tmp_path, "never", False), _arm(tmp_path, "rolled", True)
     assert oracle.first_divergence(never, rolled) is None
+
+
+def test_r5_unenrol_refuses_before_poll_on_an_invalid_board(tmp_path):
+    """Prism 7a9bd316a5b9: enrollment and trigger checks run under the lock BEFORE the caller's poll."""
+    path = tmp_path / "board.db"
+    conn = kb.connect(path)
+    a = kb.create_task(conn, title="a", assignee="lane-a")
+    polls = []
+
+    def poll():
+        polls.append(1)
+        kb.edit_task(conn, a, title="written by poll")
+
+    with pytest.raises(rb.SyncError, match="not enrolled"):            # never enrolled
+        rb.unenrol(conn, poll=poll)
+    rb.enrol(conn, NS)
+    with raw(path) as r:                                               # enrolled, one capture trigger gone
+        r.execute(f'DROP TRIGGER "{next(iter(cap.CAPTURE_TRIGGERS))}"')
+    with pytest.raises(rb.SyncError, match="triggers missing"):
+        rb.unenrol(conn, poll=poll)
+    assert polls == [] and kb.get_task(conn, a).title == "a"
+    conn.close()

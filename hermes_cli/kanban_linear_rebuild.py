@@ -19,7 +19,6 @@ main either, so conflicts come from the caller (``conflicted``). A re-enrol afte
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 import sqlite3
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional
@@ -44,6 +43,8 @@ def board_path(conn: sqlite3.Connection) -> str:
 @contextlib.contextmanager
 def board_sync_lock(path: str) -> Iterator[None]:
     """Hold the board's one exclusive sync lock. Blocks until granted; released on exit or process death."""
+    import fcntl   # POSIX-only; imported here so the module still imports on Windows
+
     fd = os.open(os.fspath(path) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -91,6 +92,7 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (), conflicted: 
     if conn.in_transaction:
         raise SyncError("linear unenrol: connection is already inside a transaction; refused")
     with board_sync_lock(board_path(conn)):   # waits for every send or poll in flight
+        _require_enrolled(conn)   # before the poll, so a refused unenrol never runs it (rechecked below)
         if poll is not None:
             poll()
         conn.execute("BEGIN IMMEDIATE")
