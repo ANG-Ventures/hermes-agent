@@ -72,6 +72,7 @@ class CommandDef:
     # relevant review actions with CLI-hub mutations (e.g. /skills install),
     # so offering the command doesn't widen the whole family.
     desktop_subcommands: tuple[str, ...] | None = None
+    gateway_args_hint: str | None = None  # chat-surface hint when it differs from args_hint
 
     def describe(self) -> str:
         """Localized description (``slash.<name>.description``); ``description`` is the English source."""
@@ -201,6 +202,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
                cli_only=True, desktop="terminal"),
     CommandDef("model", "Switch model (session-scoped; --global to persist)", "Configuration", aliases=("m",),
                args_hint="[model] [--provider name] [--reasoning level] [--global|--session] [--refresh]",
+               gateway_args_hint="[model] [--provider name] [--global|--session] [--refresh]",
                busy_policy="reject", busy_handler="model", desktop="hidden"),
     CommandDef("codex-runtime", "Toggle codex app-server runtime for OpenAI/Codex models",
                "Configuration", aliases=("codex_runtime",), args_hint="[auto|codex_app_server]",
@@ -555,7 +557,8 @@ def gateway_help_lines(allowed: Optional[Iterable[str]] = None) -> list[str]:
             continue
         if allowed_set is not None and cmd.name not in allowed_set:
             continue
-        args = f" {cmd.args_hint}" if cmd.args_hint else ""
+        hint = cmd.args_hint if cmd.gateway_args_hint is None else cmd.gateway_args_hint
+        args = f" {hint}" if hint else ""
         # Skip internal aliases like reload_mcp (underscore variant of the name).
         alias_parts = [f"`/{a}`" for a in cmd.aliases
                        if not (a.replace("-", "_") == cmd.name.replace("-", "_") and a != cmd.name)]
