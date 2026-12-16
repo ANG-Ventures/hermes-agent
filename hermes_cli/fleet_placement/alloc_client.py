@@ -813,6 +813,16 @@ def _owner(rid: str, consumer: str, *, root: Optional[Path] = None) -> str:
 _UNSET = object()
 
 
+def _error_text(exc) -> str:
+    """': <allocd's error field>' of a refusal body, or '' (t_411175f1: the 400's reason was dropped)."""
+    try:
+        doc = json.loads(exc.read() or b"{}")
+    except (ValueError, OSError, http.client.HTTPException):
+        return ""
+    err = doc.get("error") if isinstance(doc, dict) else None
+    return ": " + str(err)[:200] if err else ""
+
+
 def _call(path: str, body: dict, *, timeout: float, token=_UNSET, headers=None, base_url=None, root: Optional[Path] = None) -> tuple:
     data = json.dumps(body, sort_keys=True).encode()
     req = urllib.request.Request((base_url or url()).rstrip("/") + path, data=data, method="POST", headers={"Content-Type": "application/json"})
@@ -848,7 +858,7 @@ def _call(path: str, body: dict, *, timeout: float, token=_UNSET, headers=None, 
                 error = Unreachable(_transport_error(read_exc, req))
         elif 400 <= exc.code < 500 and exc.code not in (408, 429):
             # TERMINAL: authentication/ownership refusals cannot use the fallback ledger.
-            error = Refused(f"HTTP {exc.code} from allocd on {path}")
+            error = Refused(f"HTTP {exc.code} from allocd on {path}{_error_text(exc)}")
         else:
             error = _root_refused(exc) or Unreachable(f"HTTP {exc.code}")
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
