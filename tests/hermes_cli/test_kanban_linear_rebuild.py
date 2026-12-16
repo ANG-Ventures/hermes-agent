@@ -1,0 +1,203 @@
+"""Linear backend: the board sync lock and the drained unenrol (t_d2b62ef7).
+
+Synthetic boards in ``tmp_path`` only: no Linear, no network, no credentials, no live board. Boards are written by
+the public kanban functions, enrollment by the real capture module. R4 (one exclusive lock) uses real processes;
+R5 (drained unenrol) reuses the public lifecycle oracle differential against a never-enrolled board.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_linear_rebuild as rb
+
+REPO = Path(__file__).resolve().parents[2]
+NS = "synthetic-linear"
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl lock")
+
+
+def raw(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(str(path), isolation_level=None, timeout=30)
+
+
+def dump(path: Path) -> dict:
+    """Every row of every table (sorted), plus the schema."""
+    out = {}
+    with raw(path) as conn:
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"):
+            cur = conn.execute(f'SELECT * FROM "{name}"')
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur]
+            if name == "task_events":   # CLOCK_BOOTTIME liveness evidence: the real clock, never pinned
+                rows = [{**r, "boottime": r["boottime"] is not None} for r in rows]
+            out[name] = sorted(json.dumps(r, sort_keys=True, default=str) for r in rows)
+        out["<schema>"] = sorted(map(str, conn.execute("SELECT type, name, sql FROM sqlite_master")))
+    return out
+
+
+def confirm_all(conn, enrollment):
+    """Play the sender: every captured revision is confirmed, so nothing is pending."""
+    _rev, items = cap.read_batch(conn, namespace=NS, enrollment_id=enrollment.enrollment_id, limit=100000)
+    cap.ack(conn, items, namespace=NS, enrollment_id=enrollment.enrollment_id)
+
+
+# --- R4: one exclusive board sync lock, real processes ------------------------------------------------------------
+
+_HOLD = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {repo!r})
+from hermes_cli import kanban_linear_rebuild as rb
+mark, release = Path({mark!r}), Path({release!r})
+with rb.board_sync_lock({board!r}):
+    mark.write_text(repr(time.monotonic()))
+    while not release.exists():
+        time.sleep(0.02)
+"""
+
+
+def _spawn(code: str, **kw) -> subprocess.Popen:
+    src = textwrap.dedent(code).format(repo=str(REPO), **kw)
+    return subprocess.Popen([sys.executable, "-c", src], cwd=str(REPO), env=dict(os.environ, PYTHONPATH=str(REPO)),
+                            stderr=subprocess.PIPE, text=True)
+
+
+def _await(path: Path, proc: subprocess.Popen, timeout: float = 60.0) -> None:
+    end = time.monotonic() + timeout
+    while not path.exists():
+        assert proc.poll() is None, proc.stderr.read()[-3000:]
+        assert time.monotonic() < end, f"timed out waiting for {path.name}"
+        time.sleep(0.02)
+
+
+def test_r4_one_exclusive_lock_second_holder_waits(tmp_path):
+    board, d = str(tmp_path / "board.db"), tmp_path
+    first = _spawn(_HOLD, board=board, mark=str(d / "m1"), release=str(d / "r1"))
+    _await(d / "m1", first)
+    second = _spawn(_HOLD, board=board, mark=str(d / "m2"), release=str(d / "r2"))   # same role: still waits
+    time.sleep(1.5)
+    assert second.poll() is None and not (d / "m2").exists()
+    released_at = time.monotonic()
+    (d / "r1").write_text("go")
+    assert first.wait(60) == 0, first.stderr.read()[-3000:]
+    _await(d / "m2", second)
+    assert float((d / "m2").read_text()) >= released_at                  # granted only after the first let go
+    (d / "r2").write_text("go")
+    assert second.wait(60) == 0, second.stderr.read()[-3000:]
+
+    # a holder killed outright releases the lock (no stale lock file to clear)
+    third = _spawn(_HOLD, board=board, mark=str(d / "m3"), release=str(d / "never"))
+    _await(d / "m3", third)
+    third.kill()
+    third.wait(60)
+    done = []
+
+    def take():
+        with rb.board_sync_lock(board):
+            done.append(1)
+    t = threading.Thread(target=take)
+    t.start()
+    t.join(30)
+    assert done, "lock not granted after the holder died"
+
+
+# --- R5: drained unenrol ------------------------------------------------------------------------------------------
+
+_ARM = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, {repo!r})
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_linear_rebuild as rb
+from tests.hermes_cli import kanban_public_oracle as oracle
+home = Path(os.environ["HERMES_HOME"])
+with kb.connect_closing(kb.kanban_db_path()) as conn:
+    if {enrol!r}:
+        rb.enrol(conn, "synthetic-linear")
+        rb.unenrol(conn)
+trace = oracle.run_arm(home)
+for step in trace["steps"]:
+    for db in step["state"].values():
+        for name in [n for n in db if n.startswith("kanban_capture_unenrolled_")]:
+            del db[name]
+        # pinned exception: the init receipt stores SQLite's schema cookie, which counts every DDL ever run on
+        # the file (enrol and unenrol are DDL), so its value differs; the receipt's signature is still compared
+        for receipt in db.get("kanban_initialization", []):
+            receipt["schema_version"] = "<schema cookie>"
+Path({out!r}).write_text(json.dumps(trace, sort_keys=True, default=str))
+"""
+
+
+def _arm(tmp_path: Path, name: str, enrol: bool) -> dict:
+    home = tmp_path / name / ".hermes"
+    home.mkdir(parents=True)
+    out = tmp_path / f"{name}.json"
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home.parent), "HERMES_HOME": str(home),
+           "PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1"}
+    for key in ("TZ", "LANG", "LC_ALL", "TMPDIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    src = textwrap.dedent(_ARM).format(repo=str(REPO), enrol=enrol, out=str(out))
+    proc = subprocess.run([sys.executable, "-c", src], cwd=str(REPO), env=env, capture_output=True, text=True,
+                          timeout=900)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    return json.loads(out.read_text())
+
+
+def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, all_assignees_spawnable):
+    path = tmp_path / "board.db"
+    conn = kb.connect(path)
+    a, b = (kb.create_task(conn, title=t, assignee="lane-a") for t in ("a", "b"))
+    enrollment = rb.enrol(conn, NS)
+    confirm_all(conn, enrollment)
+    kb.edit_task(conn, a, title="a pending")                              # pending, unsent
+    polls = []
+    with pytest.raises(rb.SyncError, match=a):
+        rb.unenrol(conn, poll=lambda: polls.append(1))
+    with pytest.raises(rb.SyncError, match=f"conflict:{b}"):
+        rb.unenrol(conn, named=[a], conflicted=[b])                       # a conflict must be named too
+    # an unconfirmed row whose card and comment rows are gone still holds (no join through live rows)
+    with raw(path) as r:
+        r.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) VALUES ('comment', '9999', 99)")
+    with pytest.raises(rb.SyncError, match="comment:9999"):
+        rb.unenrol(conn, named=[a, b], conflicted=[b])
+    assert cap.enrollment(conn) is not None and polls == [1]
+
+    # it takes the lock: it waits for a holder in flight
+    send = _spawn(_HOLD, board=str(path), mark=str(tmp_path / "s"), release=str(tmp_path / "r"))
+    _await(tmp_path / "s", send)
+    before = dump(path)
+    done = []
+    worker = threading.Thread(target=lambda: done.append(rb.unenrol(
+        kb.connect(path), named=[a, b, "comment:9999"], conflicted=[b], poll=lambda: polls.append(2))))
+    worker.start()
+    time.sleep(1.5)
+    assert not done and polls == [1]
+    (tmp_path / "r").write_text("go")
+    worker.join(60)
+    assert send.wait(60) == 0
+    archived = done[0]
+    after = dump(path)
+    assert polls == [1, 2] and cap.enrollment(conn) is None
+    for table, new in zip(("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained"), archived):
+        assert after[new] == before[table]                                # nothing deleted: archived as is
+    assert {k: v for k, v in after.items() if k != "<schema>" and not k.startswith("kanban_capture")} == \
+        {k: v for k, v in before.items() if k != "<schema>" and not k.startswith("kanban_capture")}
+    conn.close()
+
+    # differential: the public lifecycle oracle on an unenrolled board vs a never-enrolled board
+    from tests.hermes_cli import kanban_public_oracle as oracle
+    never, rolled = _arm(tmp_path, "never", False), _arm(tmp_path, "rolled", True)
+    assert oracle.first_divergence(never, rolled) is None

@@ -1,0 +1,115 @@
+"""Linear backend: the board sync lock and the drained unenrol (t_d2b62ef7).
+
+OFFLINE, shipped off. Nothing calls it; no config key enables it. "Enrolled" means the board carries the capture
+enrollment of :mod:`hermes_cli.kanban_db_capture`.
+
+:func:`board_sync_lock` is one exclusive ``fcntl.flock`` lock file next to the board (``<board>.linear-sync.lock``).
+Every send, poll, rebuild, :func:`enrol` and :func:`unenrol` holds it, so they run one at a time (design v0.4, S3).
+There is no rebuild here: a rebuild is the inbound poll run from cursor zero under this lock (S2, t_f16818da).
+
+:func:`unenrol` (rollback) takes the lock, runs the caller's inbound ``poll`` once, then refuses while ANY captured
+revision is unconfirmed (any ``kanban_capture_dirty`` row, of any kind, whether or not its card or comment still has
+a row) or any card is in conflict, unless the caller names each one. A dirty row is named by the card id it touches
+(a card key, either end of a link key, the card of a comment) or by its raw ``<kind>:<key>``; a comment row whose
+card cannot be resolved can only be named raw. Then it drops the capture triggers and renames the three capture
+tables to ``kanban_capture_unenrolled_<enrollment id>_*``: verbs behave as on a never-enrolled board, nothing is
+deleted. Pending is written here because the outbound module (t_dfee554a) is not on main; conflict state is not on
+main either, so conflicts come from the caller (``conflicted``). A re-enrol after an unenrol starts a fresh snapshot.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import os
+import sqlite3
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional
+
+from hermes_cli import kanban_db_capture as cap
+
+LOCK_SUFFIX = ".linear-sync.lock"
+_CAPTURE_TABLES = ("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained")
+
+
+class SyncError(RuntimeError):
+    """Refused; nothing was written."""
+
+
+def board_path(conn: sqlite3.Connection) -> str:
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main" and row[2]:
+            return str(row[2])
+    raise SyncError("linear sync: the board connection has no named main file")
+
+
+@contextlib.contextmanager
+def board_sync_lock(path: str) -> Iterator[None]:
+    """Hold the board's one exclusive sync lock. Blocks until granted; released on exit or process death."""
+    fd = os.open(os.fspath(path) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)   # releases the flock
+
+
+def unconfirmed(conn: sqlite3.Connection) -> Dict[str, FrozenSet[str]]:
+    """Every captured revision not yet confirmed: ``<kind>:<key>`` -> the card ids it touches (may be empty)."""
+    out: Dict[str, FrozenSet[str]] = {}
+    for kind, key in conn.execute("SELECT kind, key FROM kanban_capture_dirty ORDER BY kind, key").fetchall():
+        if kind == "card":
+            cards = {key}
+        elif kind == "link":
+            cards = set(key.split(">", 1))
+        else:   # comment: its card, if a hot or retained row still names it
+            cards = {r[0] for r in conn.execute(
+                "SELECT task_id FROM task_comments WHERE id = CAST(? AS INTEGER) UNION "
+                "SELECT task_id FROM kanban_capture_retained WHERE comment_id = CAST(? AS INTEGER)", (key, key))}
+        out[f"{kind}:{key}"] = frozenset(cards)
+    return out
+
+
+def _require_enrolled(conn: sqlite3.Connection) -> cap.Enrollment:
+    meta = cap.enrollment(conn)
+    if meta is None:
+        raise SyncError("linear unenrol: board is not enrolled (no capture enrollment); refused")
+    broken = cap._triggers_intact(conn)
+    if broken:
+        raise SyncError(f"linear unenrol: capture triggers missing or altered ({', '.join(broken)}); refused")
+    return meta
+
+
+def enrol(conn: sqlite3.Connection, namespace: str) -> cap.Enrollment:
+    """:func:`kanban_db_capture.enroll` under the board sync lock."""
+    with board_sync_lock(board_path(conn)):
+        return cap.enroll(conn, namespace)
+
+
+def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (), conflicted: Iterable[str] = (),
+            poll: Optional[Callable[[], Any]] = None) -> List[str]:
+    """Roll the board back to never-enrolled behaviour; see the module docstring. Returns the archived table names."""
+    named, conflicted = frozenset(named), frozenset(conflicted)
+    if conn.in_transaction:
+        raise SyncError("linear unenrol: connection is already inside a transaction; refused")
+    with board_sync_lock(board_path(conn)):   # waits for every send or poll in flight
+        if poll is not None:
+            poll()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            meta = _require_enrolled(conn)
+            held = sorted([raw for raw, cards in unconfirmed(conn).items() if raw not in named and not cards & named]
+                          + [f"conflict:{c}" for c in conflicted - named])
+            if held:
+                raise SyncError(f"linear unenrol: unconfirmed or in conflict and not named: {held}; refused")
+            for name in cap.CAPTURE_TRIGGERS:
+                conn.execute(f'DROP TRIGGER "{name}"')
+            archived = []
+            for table in _CAPTURE_TABLES:
+                new = f"kanban_capture_unenrolled_{meta.enrollment_id}_{table[len('kanban_capture_'):]}"
+                conn.execute(f'ALTER TABLE "{table}" RENAME TO "{new}"')
+                archived.append(new)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    return archived
