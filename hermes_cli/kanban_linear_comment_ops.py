@@ -35,7 +35,7 @@ import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
-from os import PathLike
+from os import PathLike, fspath
 from typing import List, Optional, Union
 
 from hermes_cli.kanban_linear_intake import Enrollment
@@ -152,9 +152,14 @@ def _canon_id(value: str) -> str:
 
 
 def _connect(path: StorePath) -> sqlite3.Connection:
+    # Refuse transient and URI names before SQLite sees them: whether "file:..." is parsed as a URI depends on
+    # the SQLite build, and a build without URI support creates a literal file named after the URI.
+    name = fspath(path) if isinstance(path, (str, PathLike)) else path
+    if not isinstance(name, str) or name.strip() in ("", ":memory:") or name.lstrip().lower().startswith("file:"):
+        raise CommentOpStorageError("linear comment op: store is not a durable file path")
     # isolation_level=None: every transaction below is an explicit BEGIN IMMEDIATE ... COMMIT.
     try:
-        conn = connect_tracked(str(path), timeout=30.0, isolation_level=None)
+        conn = connect_tracked(name, timeout=30.0, isolation_level=None)
     except sqlite3.Error as exc:
         raise CommentOpStorageError(f"linear comment op: cannot open store ({type(exc).__name__})") from None
     try:

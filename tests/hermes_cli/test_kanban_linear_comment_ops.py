@@ -258,6 +258,25 @@ def test_transient_or_uri_store_refused(tmp_path, monkeypatch, path):
     assert sorted(tmp_path.iterdir()) == before    # nothing created under a URI-looking name
 
 
+@pytest.mark.parametrize("path", ["", " ", ":memory:", "file::memory:?cache=shared", "file:example.db?mode=memory",
+                                  "FILE:example.db", "file:example.db"])
+def test_transient_or_uri_store_refused_before_sqlite_opens(tmp_path, monkeypatch, path):
+    # Whether SQLite parses "file:" as a URI depends on the build; a non-URI build creates a literal file.
+    # The refusal must not depend on that, so SQLite must never be asked to open these names.
+    monkeypatch.chdir(tmp_path)
+    before = sorted(tmp_path.iterdir())
+
+    def no_open(*a, **k):
+        raise AssertionError("SQLite opened a transient/URI store name")
+
+    monkeypatch.setattr(ops, "connect_tracked", no_open)
+    with pytest.raises(ops.CommentOpStorageError):
+        ops.reserve(path, INV, ENR, ISSUE, ACTOR, BODY)
+    with pytest.raises(ops.CommentOpStorageError):
+        ops.list_pending(path)
+    assert sorted(tmp_path.iterdir()) == before
+
+
 class _SyncSpy:
     """Wraps a real connection; records the applied ``synchronous`` level, or forces a fake readback."""
 
