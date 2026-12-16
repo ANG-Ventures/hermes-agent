@@ -305,7 +305,7 @@ async def test_not_admitted_traffic_traces_exactly_as_main(tmp_path, monkeypatch
     assert head == base
     assert "x1" not in head["followups"]
     if case != "plain" and case != "question":                       # the reason is logged, never silent
-        assert ("list full" if case == "list_full" else "classifier failed") in caplog.text
+        assert ("list full" if case == "list_full" else "admission failed") in caplog.text
         landed = (head["steered"] or head["redirected"] or head["interrupted"]
                   or any(q[0] == "x1" for q in head["queue"]))
         assert landed                                                # main's path took it: nothing dropped
@@ -419,22 +419,61 @@ def test_interrupted_history_keeps_a_followups_raw_words(tmp_path, monkeypatch, 
 
 
 # ── The classifier is narrow ──────────────────────────────────────────────────────────────────
+# Exact lists from the operator's read of #1041 @ 7f176de7 (2026-12-15 22:20): the old verb +
+# four-word-gap pattern admitted 18 of ORDINARY.
 
-@pytest.mark.parametrize("text", [
-    "switch to priority speed", "go fast", "use opus please", "set effort to high", "turn on fast mode",
-    "turn fast mode off", "change the model to sonnet", "back to normal speed", "can you switch to opus?",
-    "/fast fast", "/model opus", "/reasoning high",
-])
-def test_classifier_admits_change_requests(text):
+ORDINARY = [
+    "use the model routing skill for that dispatch", "change the model class in models.py to a dataclass",
+    "set the speed limit to 10 in the config", "go ahead, that's fast", "change the font back to normal",
+    "use the reasoning from the earlier doc", "switch the thinking on that, the tablet is the problem not the wifi",
+    "set the effort estimate on the card to two hours", "use opus for the worker, not for you",
+    "go with the standard", "change it so the camera opens fast", "use the fast lane for the review",
+    "set priority to 100 on that card", "enable the reasoning column on the dashboard",
+    "disable the model picker on the tablet", "go back to the kitchen tablet and check the speed",
+    "use the same model as the kitchen sensor, the Shelly one", "switch to the theater tablet, that one is priority",
+    "change the wall tablet idle mode back to normal", "set the sand table speed to slow",
+    "use sol for the outside read", "go check if the download finished, it should be fast",
+    "back to the eureka thing, any reply?", "turn the kitchen lights off", "turn off the fast charging on the tablet",
+    "set it to standard", "that model is wrong", "how fast did the build finish?", "use the fast path in the parser",
+    "delegate it and use high effort for the reviewer",
+]
+REQUESTS = [
+    "switch to opus", "switch to priority speed", "go fast", "go to priority speed", "use fable",
+    "set effort to high", "set reasoning to xhigh", "turn fast mode on", "turn fast mode off",
+    "back to normal speed", "change model to opus", "switch this chat to fable with high effort", "/model opus",
+    "/fast fast", "please switch to opus", "can you switch to priority speed", "disable reasoning", "use high effort",
+]
+
+
+# A slice of the runtime catalog (Studio runtime, 2026-12-15: 808 names), so the lists do not depend
+# on this host's config.
+CATALOG = {"opus", "opus-1", "fable", "fable-0", "sol", "sol-e", "sonnet", "haiku", "astra", "luna", "terra",
+           "gpt-5.5", "o3", "kimi", "grok-fast", "writer", "ok3"}
+
+
+@pytest.fixture
+def catalog(monkeypatch):
+    monkeypatch.setattr(settings_followup, "_catalog_names", lambda: set(CATALOG))
+
+
+@pytest.mark.parametrize("text", REQUESTS)
+def test_classifier_admits_change_requests(catalog, text):
     assert settings_followup.is_settings_request(text)
 
 
-@pytest.mark.parametrize("text", [
-    "how fast did the build finish?", "that model is wrong", "also check the logs", "What model is active?",
-    "use the fast path in the parser", "did you switch to opus?", "go step by step", "go ahead", "",
+@pytest.mark.parametrize("text", ORDINARY + [
+    "also check the logs", "What model is active?", "did you switch to opus?", "go step by step", "",
+    "switch to opus " + "please " * 20,
 ])
-def test_classifier_leaves_mentions_and_questions(text):
+def test_classifier_leaves_ordinary_sentences(catalog, text):
     assert not settings_followup.is_settings_request(text)
+
+
+@pytest.mark.parametrize("alias,text", [("work.v2", "switch to work.v2"), ("o3", "switch to o3")])
+def test_classifier_keeps_dotted_and_short_catalog_names(monkeypatch, alias, text):
+    monkeypatch.setattr(settings_followup, "_catalog_names", lambda: {"opus", alias})
+    assert settings_followup.is_settings_request(text)
+    assert settings_followup.is_settings_request(text + ".")
 
 
 @pytest.mark.asyncio
@@ -452,3 +491,36 @@ async def test_ineligible_events_are_never_admitted(tmp_path, monkeypatch, entry
             event.internal = True
     admitted, ack = settings_followup.admit(rig.runner, event, rig.sk)
     assert (admitted, ack) == (False, None) and _followups(rig) == []
+
+
+# ── admit() never raises ──────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("where", ["get_command", "session_state"])
+def test_admit_error_before_the_append_is_not_admitted_and_writes_nothing(tmp_path, monkeypatch, where, caplog):
+    rig = _make_rig(tmp_path, monkeypatch, "steer")
+    event = _text(rig, "switch to opus", "e1", user="bob")
+    caplog.set_level("INFO", logger="gateway.settings_followup")
+    if where == "get_command":
+        event.get_command = MagicMock(side_effect=RuntimeError("boom"))
+        assert settings_followup.admit(rig.runner, event, rig.sk) == (False, None)
+        assert _followups(rig) == []
+    else:
+        real = rig.runner._session_state
+        rig.runner._session_state = MagicMock(side_effect=RuntimeError("boom"))
+        assert settings_followup.admit(rig.runner, event, rig.sk) == (False, None)
+        rig.runner._session_state = real
+        assert _followups(rig) == []
+    assert "admission failed" in caplog.text
+    assert getattr(event, settings_followup.ATTR, False) is False
+
+
+def test_admit_error_after_the_append_keeps_the_event_admitted(tmp_path, monkeypatch, caplog):
+    from gateway import inbox_log
+    rig = _make_rig(tmp_path, monkeypatch, "steer")
+    event = _text(rig, "switch to opus", "e1", user="bob")
+    caplog.set_level("INFO", logger="gateway.settings_followup")
+    monkeypatch.setattr(inbox_log, "log_disposition", MagicMock(side_effect=RuntimeError("boom")))
+    admitted, ack = settings_followup.admit(rig.runner, event, rig.sk)
+    assert admitted is True and ack
+    assert _followups(rig) == [event]
+    assert "inbox_log failed after admitting" in caplog.text

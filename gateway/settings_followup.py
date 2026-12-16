@@ -23,57 +23,81 @@ logger = logging.getLogger(__name__)
 CAP = 4
 ATTR = "_settings_followup"   # set on an admitted event; read by the drain's persisted-text step
 
-# A change verb. "turn" counts only with on/off after the setting ("turn fast mode on").
-_VERB = r"(?:switch(?:ing)?|use|set|change|go|enable|disable|back\s+to|turn\s+(?:on|off))"
-# Setting nouns: always a setting word.
-_NOUNS = r"(?:model|effort|reasoning|thinking|speed|fast\s+mode|priority\s+mode|speed\s+tier|service\s+tier)"
-# Tier and effort words that are ordinary English elsewhere ("the fast path", "set a high bar"):
-# a setting word only at the end of a clause or right before a setting noun / on / off.
-_TIER = r"(?:ultra[- ]?fast|fast|priority|normal|standard|xhigh|x-high|extra[- ]high)"
-_TIER_END = r"(?=\s*(?:[.!,;:?)]|$|(?:mode|speed|tier|effort|reasoning|on|off)\b))"
+# Closed vocabulary (operator ruling 2026-12-15 22:20 on #1041): a clause is a request only when
+# EVERY word in it is a change verb, a value, a setting noun or a filler, and it has a change verb
+# and a target. One word outside these lists anywhere in the message: not a request.
+_VERBS = {"switch", "use", "set", "change", "go", "enable", "disable", "turn"}
+_TIERS = {"fast", "ultrafast", "priority"}
+_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
+_NOUN_ONLY_VALUES = {"normal", "standard"}       # a value only with a setting noun in the clause
+_NOUNS = {"model", "effort", "reasoning", "thinking", "speed", "mode", "tier", "level"}
+_FILLERS = {"to", "the", "a", "back", "over", "into", "it", "me", "us", "my", "this", "chat", "session",
+            "thread", "conversation", "for", "with", "at", "and", "on", "off", "now", "please", "can",
+            "could", "you", "would", "ok", "okay", "hey", "also", "then", "lets", "let's", "just"}
+_MAX_WORDS = 20
 _SLASH = re.compile(r"^\s*/(?:model|reasoning|fast)\b", re.I)
-# A clause that asks about the current state is not a request ("did you switch to opus?").
-_QUESTION_START = re.compile(r"^\s*(?:how|what|which|why|when|where|who|did|does|do|is|are|was|were|has|have)\b",
-                             re.I)
-# Catalog names that are ordinary English words: never a model mention on their own.
+# Catalog names that are ordinary English words: never a model value.
 _COMMON_WORDS = {"step", "trinity", "claude"}
-_GAP = r"(?:\s+\S+){0,4}?\s+"   # up to four words between the verb and the setting word
+# A word keeps inner dots, dashes, slashes and colons (``work.v2``, ``gpt-6.2-sol``); a clause ends
+# at , ; ! ? a newline, or a period followed by space or the end (not one inside a model name).
+_WORD = re.compile(r"[\w][\w.\-'/:]*[\w]|[\w]")
+_CLAUSE_SPLIT = re.compile(r"[,;!?\n]|\.(?=\s|$)")
 
 
 def _catalog_names() -> Iterable[str]:
-    """Model aliases, configured direct aliases and slot names. A failed lookup raises; ``admit``
-    logs it and the message takes main's path."""
+    """Model aliases, configured direct aliases and slot names, lowercased. A failed lookup raises;
+    ``admit`` logs it and the message takes main's path."""
     from hermes_cli.model_registry import slot_view
     from hermes_cli.model_switch import MODEL_ALIASES, _load_direct_aliases
     names: List[str] = list(MODEL_ALIASES) + list(_load_direct_aliases()[0]) + list(slot_view())
-    return [n for n in names if isinstance(n, str) and len(n.strip()) >= 3
-            and n.strip().lower() not in _COMMON_WORDS]
+    return {n.strip().lower() for n in names if isinstance(n, str) and len(n.strip()) >= 2
+            and n.strip().lower() not in _COMMON_WORDS}
 
 
-def _setting_pattern() -> str:
-    names = sorted({n.strip().lower() for n in _catalog_names()}, key=len, reverse=True)
-    models = "|".join(re.escape(n) for n in names) or r"(?!)"
-    return (rf"(?:{_NOUNS}\b|(?:{models})(?![\w-])|{_TIER}{_TIER_END})")
+def _clause_is_request(words: List[str], models: set) -> bool:
+    has_noun = any(w in _NOUNS for w in words)
+    verb = any(w in _VERBS for w in words) or any(
+        a == "back" and b == "to" for a, b in zip(words, words[1:]))
+    if not verb:
+        return False
+    if any(w in models or w in _TIERS or w in _EFFORTS for w in words):
+        return True
+    if any(a == "extra" and b == "high" for a, b in zip(words, words[1:])):
+        return True
+    if has_noun and any(w in _NOUN_ONLY_VALUES for w in words):
+        return True
+    if "off" in words and any(w in ("reasoning", "thinking") for w in words):
+        return True                                       # "set reasoning to off"
+    # enable/disable/turn on/turn off with reasoning, thinking, fast mode or priority mode
+    toggle = "enable" in words or "disable" in words or ("turn" in words and ("on" in words or "off" in words))
+    return toggle and any(w in ("reasoning", "thinking") for w in words)
 
 
 def is_settings_request(text: str) -> bool:
-    """True when ``text`` asks to change model, effort or speed: a change verb followed (within four
-    words, same clause) by a setting word, ``turn <setting> on|off``, or a slash form. NARROW on
-    purpose: a bare mention ("that model is wrong") or a question about state ("how fast did the
-    build finish?") is not one, and a miss only means main's handling."""
+    """True when ``text`` asks to change model, effort or speed. NARROW on purpose: every word must
+    come from the closed vocabulary above, a clause needs a change verb and a target, and a message
+    over 20 words is never one. Slash forms count. A miss only means main's handling."""
     if not isinstance(text, str) or not text.strip():
         return False
     if _SLASH.match(text):
         return True
-    setting = _setting_pattern()
-    request = re.compile(rf"(?<![\w-]){_VERB}{_GAP}(?:to\s+)?{setting}"
-                         rf"|(?<![\w-])turn{_GAP}{setting}\s*(?:mode\s+)?(?:on|off)\b", re.I)
-    for clause in re.findall(r"[^.!?;\n]+", text):
-        if _QUESTION_START.match(clause):
+    lowered = text.lower()
+    if len(_WORD.findall(lowered)) > _MAX_WORDS:
+        return False
+    models = _catalog_names()
+    vocab = _VERBS | _TIERS | _EFFORTS | _NOUN_ONLY_VALUES | _NOUNS | _FILLERS | models | {"extra"}
+    request = False
+    for clause in _CLAUSE_SPLIT.split(lowered):
+        words = _WORD.findall(clause)
+        if not words:
             continue
-        if request.search(clause.strip()):
-            return True
-    return False
+        if any(w not in vocab for w in words):
+            return False
+        if any(w == "extra" for w in words) and not any(
+                a == "extra" and b == "high" for a, b in zip(words, words[1:])):
+            return False
+        request = request or _clause_is_request(words, models)
+    return request
 
 
 def _eligible(runner: Any, event: Any) -> bool:
@@ -97,37 +121,64 @@ def _eligible(runner: Any, event: Any) -> bool:
 def admit(runner: Any, event: Any, session_key: str) -> Tuple[bool, Optional[str]]:
     """``(admitted, ack)``. Admitted: the event is on the session's follow-up list and ``ack`` is the
     one acknowledgement to send (None when this event was already admitted once and is coming back
-    through the busy path, so it is not acknowledged twice). Not admitted: ``(False, None)`` and the
-    caller runs main's code; nothing was written and nothing is sent."""
-    if not session_key or not _eligible(runner, event):
-        return False, None
+    through the busy path, so it is not acknowledged twice, or when the ack text failed). Not
+    admitted: ``(False, None)`` and the caller runs main's code; nothing was written and nothing is
+    sent. Never raises: an error up to and including the append means not admitted; an error after
+    the append is logged and the event stays admitted."""
+    msg_id = getattr(event, "message_id", None)
     try:
-        matched = is_settings_request(event.text)
+        if not session_key or not _eligible(runner, event):
+            return False, None
+        if not is_settings_request(event.text):
+            return False, None
+        pending = runner._session_state(session_key).conversation.settings_followups
+        if any(e is event for e in pending):
+            return True, None
+        if len(pending) >= CAP:
+            logger.info("settings_followup: list full (%d) for session %s msg_id=%s; main's path",
+                        CAP, session_key, msg_id)
+            return False, None
+        again = getattr(event, ATTR, False) is True
+        pending.append(event)
     except Exception:
-        logger.warning("settings_followup: classifier failed for session %s msg_id=%s; main's path",
-                       session_key, getattr(event, "message_id", None), exc_info=True)
+        try:
+            logger.warning("settings_followup: admission failed for session %s msg_id=%s; main's path",
+                           session_key, msg_id, exc_info=True)
+        except Exception:
+            pass
         return False, None
-    if not matched:
-        return False, None
-    pending = runner._session_state(session_key).conversation.settings_followups
-    if any(e is event for e in pending):
-        return True, None
-    if len(pending) >= CAP:
-        logger.info("settings_followup: list full (%d) for session %s msg_id=%s; main's path",
-                    CAP, session_key, getattr(event, "message_id", None))
-        return False, None
-    again = getattr(event, ATTR, False) is True
-    pending.append(event)
-    setattr(event, ATTR, True)
-    event._gateway_accepted = True
-    from gateway import inbox_log
-    inbox_log.log_disposition("held", session_key, event, depth=len(pending), path="settings_followup")
-    logger.info("settings_followup: admitted session=%s msg_id=%s sender=%s depth=%d", session_key,
-                getattr(event, "message_id", None), getattr(event.source, "user_id", None), len(pending))
+    # Admitted. Nothing below may raise: a failure is logged and the event stays admitted.
+    try:
+        setattr(event, ATTR, True)
+        event._gateway_accepted = True
+    except Exception:
+        _log_after_admit("marking", session_key, msg_id)
+    try:
+        from gateway import inbox_log
+        inbox_log.log_disposition("held", session_key, event, depth=len(pending), path="settings_followup")
+    except Exception:
+        _log_after_admit("inbox_log", session_key, msg_id)
+    try:
+        logger.info("settings_followup: admitted session=%s msg_id=%s sender=%s depth=%d", session_key,
+                    msg_id, getattr(getattr(event, "source", None), "user_id", None), len(pending))
+    except Exception:
+        pass
     if again:
         return True, None
-    from agent.i18n import t
-    return True, t("gateway.busy.queued_head") + t("gateway.busy.queued_tail")
+    try:
+        from agent.i18n import t
+        return True, t("gateway.busy.queued_head") + t("gateway.busy.queued_tail")
+    except Exception:
+        _log_after_admit("ack text", session_key, msg_id)
+        return True, None
+
+
+def _log_after_admit(what: str, session_key: str, msg_id: Any) -> None:
+    try:
+        logger.warning("settings_followup: %s failed after admitting session %s msg_id=%s; kept",
+                       what, session_key, msg_id, exc_info=True)
+    except Exception:
+        pass
 
 
 def metadata(event: Any) -> dict:
