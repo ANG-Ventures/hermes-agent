@@ -72,8 +72,9 @@ __all__ = [
     "decide",
 ]
 
-# Explicit bound: one field of one issue with one outstanding edit never needs
-# more deliveries than this. Over the bound the input is rejected, not truncated.
+# Explicit bound on DISTINCT delivery ids: one field of one issue with one
+# outstanding edit never needs more. Identical replays do not count, so replay
+# cannot change the decision. Over the bound the input is rejected, not truncated.
 MAX_DELIVERIES = 64
 
 
@@ -195,29 +196,29 @@ def _values(vals) -> Tuple[Value, ...]:
 def _validate(
     edit, observed, deliveries, outcome
 ) -> Tuple[Tuple[str, ...], Tuple[Delivery, ...]]:
-    errs = []
+    errs = set()  # fixed reason codes only, so bounded
     if not isinstance(edit, LocalEdit) or not isinstance(edit.scope, Scope):
         return ("invalid_edit",), ()
     if not isinstance(outcome, WriteOutcome):
-        errs.append("invalid_outcome")
+        errs.add("invalid_outcome")
     if (
         not (_is_value(edit.base) and _is_value(edit.proposed))
         or edit.proposed is ABSENT
     ):
-        errs.append("invalid_edit")
+        errs.add("invalid_edit")
     elif edit.base == edit.proposed:
-        errs.append("edit_changes_nothing")
+        errs.add("edit_changes_nothing")
     if not isinstance(edit.local_actor, str) or not edit.local_actor:
-        errs.append("invalid_local_actor")
+        errs.add("invalid_local_actor")
     if not isinstance(edit.attempt, str) or not edit.attempt:
-        errs.append("invalid_attempt")
+        errs.add("invalid_attempt")
     if not isinstance(observed, Observation) or not _is_value(observed.value):
-        errs.append("invalid_observation")
+        errs.add("invalid_observation")
     elif observed.scope != edit.scope:
-        errs.append("cross_scope_observation")
-    deliveries = tuple(deliveries)
-    if len(deliveries) > MAX_DELIVERIES:
-        return tuple(errs) + ("too_many_deliveries",), ()
+        errs.add("cross_scope_observation")
+    # One pass over the raw input, never copied. Every entry is validated (scope,
+    # shape, mismatched duplicate) even past the bound; storage holds at most
+    # MAX_DELIVERIES distinct deliveries.
     by_id = {}
     for d in deliveries:
         if (
@@ -225,42 +226,49 @@ def _validate(
             or not isinstance(d.delivery_id, str)
             or not d.delivery_id
         ):
-            errs.append("invalid_delivery")
+            errs.add("invalid_delivery")
             continue
         if d.scope != edit.scope:
-            errs.append("cross_scope_delivery")
+            errs.add("cross_scope_delivery")
             continue
         if d.actor is not None and (not isinstance(d.actor, str) or not d.actor):
-            errs.append("invalid_delivery")
+            errs.add("invalid_delivery")
             continue
         if d.attempt is not None and (
             not isinstance(d.attempt, str)
             or not d.attempt
             or d.actor != edit.local_actor
         ):
-            errs.append("invalid_delivery")
+            errs.add("invalid_delivery")
             continue
         if not (_is_value(d.prior) and _is_value(d.current)) or d.current is ABSENT:
-            errs.append("invalid_delivery")
+            errs.add("invalid_delivery")
             continue
         if d.has_prior is True:
             if d.prior is ABSENT or d.prior == d.current:
-                errs.append("invalid_delivery")
+                errs.add("invalid_delivery")
                 continue
         elif d.has_prior is False:
             if d.prior is not ABSENT:
-                errs.append("invalid_delivery")
+                errs.add("invalid_delivery")
                 continue
         else:
-            errs.append("invalid_delivery")
+            errs.add("invalid_delivery")
             continue
         seen = by_id.get(d.delivery_id)
         if seen is None:
+            if len(by_id) >= MAX_DELIVERIES:
+                # Distinct overflow: reject. A later copy of an id not stored
+                # here cannot be compared, but the input is rejected anyway.
+                errs.add("too_many_deliveries")
+                continue
             by_id[d.delivery_id] = d
         elif seen != d:
-            errs.append("mismatched_duplicate")
-    # Dedupe errors deterministically; drop identical replays.
-    return tuple(sorted(set(errs))), tuple(by_id.values())
+            errs.add("mismatched_duplicate")
+    # Errors in a deterministic order; identical replays are already dropped.
+    if errs:
+        return tuple(sorted(errs)), ()
+    return (), tuple(by_id.values())
 
 
 def decide(

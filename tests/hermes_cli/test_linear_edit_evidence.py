@@ -324,6 +324,41 @@ def test_evidence_limit_is_explicit():
     assert decide(edit(), obs(B), many, APPLIED).reasons == ("too_many_deliveries",)
 
 
+def test_limit_counts_distinct_ids_not_identical_replays():
+    # One C->B delivery by our attempt proves the loss; replaying it any number
+    # of times must not change the decision.
+    one = decide(edit(), obs(B), [OURS_CB], APPLIED)
+    assert isinstance(one, Conflict) and one.remote == (C,)
+    for n in (MAX_DELIVERIES, MAX_DELIVERIES + 1, 3 * MAX_DELIVERIES):
+        assert decide(edit(), obs(B), [OURS_CB] * n, APPLIED) == one
+    # A single-pass iterator works too: the input is never copied.
+    assert decide(edit(), obs(B), iter([OURS_CB] * 200), APPLIED) == one
+
+
+def test_mismatched_duplicate_after_many_replays_is_rejected():
+    bad = dv("d-2", ME, A, B)  # same id as OURS_CB, different prior
+    r = decide(edit(), obs(B), [OURS_CB] * (MAX_DELIVERIES + 1) + [bad], APPLIED)
+    assert r == Rejected(("mismatched_duplicate",))
+
+
+def test_entries_past_the_bound_are_still_validated():
+    stray = dv("d-x", OTHER, A, C, scope=Scope("ws-1", "issue-2", "description"))
+    r = decide(edit(), obs(B), [OURS_CB] * (MAX_DELIVERIES + 1) + [stray], APPLIED)
+    assert r == Rejected(("cross_scope_delivery",))
+
+
+def test_distinct_overflow_with_replays_and_errors_is_rejected():
+    many = [dv(f"d-{i}", OTHER, A, f"v{i}") for i in range(MAX_DELIVERIES)]
+    over = dv("d-extra", OTHER, A, D)
+    r = decide(edit(), obs(B), many + many + [over, over], APPLIED)
+    assert r == Rejected(("too_many_deliveries",))
+    stray = dv("d-x", OTHER, A, C, scope=Scope("ws-2", "issue-1", "description"))
+    r = decide(edit(), obs(B), many + [over, stray], APPLIED)
+    assert r == Rejected(("cross_scope_delivery", "too_many_deliveries"))
+    # Exactly the bound of distinct ids is accepted.
+    assert not isinstance(decide(edit(), obs(B), many + many, APPLIED), Rejected)
+
+
 def test_diagnostics_carry_no_payload():
     secret = "SECRET-PAYLOAD-xyz"
     e = edit(base=secret + "0", proposed=secret + "1")
