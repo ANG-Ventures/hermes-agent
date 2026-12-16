@@ -453,6 +453,9 @@ class DispatchResult:
     """True for a dry-run preview (t_31b96b29): read through a read-only connection WITHOUT the board's
     dispatch lock, so a live tick may change the board meanwhile. ``lock_holder`` names a live tick that held
     the lock when the preview started; ``skipped_locked`` stays False."""
+    preview_skipped_sweeps: list = field(default_factory=list)
+    """Sweeps an indicative preview did not run (``PREVIEW_SKIPPED_SWEEPS``), so their fields are empty by
+    construction, not because the board had nothing for them."""
     tick_phases_s: dict = field(default_factory=dict)
     """Wall seconds per tick phase (``TickLockWindow.mark``); ``<phase>.unlocked`` = spent with the
     lock handed back (``kanban.dispatch.narrow_lock``)."""
@@ -4678,6 +4681,32 @@ def narrow_lock_enabled(kanban_cfg: Optional[dict] = None) -> bool:
     return not (isinstance(sec, dict) and sec.get("narrow_lock") is False)
 
 
+# What a lock-free dry-run preview does NOT run (t_31b96b29): these sweeps signal processes or write the
+# board even under ``dry_run``. Reported as ``preview_skipped_sweeps`` so an empty field is not read as
+# "nothing to reclaim/promote".
+PREVIEW_SKIPPED_SWEEPS = (
+    "reap_workers", "reclaim", "crashed", "stale", "orphans", "terminal_runs", "max_runtime",
+    "pr_gate_reevaluate", "promote",
+)
+
+
+def _preview_pr_state_caches(cache_key: str):
+    """Preview-only copies of the respawn guard's PR-state caches (t_31b96b29).
+
+    :func:`kanban_db._pr_state_caches_for_board` pops the process entries, consumes (unlinks) the board's
+    spill file, invalidates stale boards and spills others; the resolver then mutates what it was given.
+    The preview gets throwaway copies instead: process state if this process holds it, else the spill
+    file read in place. Nothing it resolves or skips reaches a live tick.
+    """
+    nonterminal = _kb._PR_NONTERMINAL_STATE_CACHES.get(cache_key)
+    skip = _kb._PR_QUERY_CYCLE_SKIPS.get(cache_key)
+    if nonterminal is None or skip is None:
+        restored, restored_skip = _kb._load_pr_state_cache(cache_key, consume=False)
+        nonterminal = nonterminal or restored
+        skip = skip or restored_skip
+    return dict(nonterminal), set(skip), dict(_kb._PR_TERMINAL_STATE_CACHE)
+
+
 def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwargs) -> Optional["DispatchResult"]:
     """A dry-run tick that can never exclude a live one (t_31b96b29).
 
@@ -7308,9 +7337,13 @@ def _dispatch_once_locked(
     # bookkeeping, not per-card gates: ``kanban admit`` (one ready card) skips
     # them, so it never reclaims or requeues another card (t_32e8796a).
     pr_cycle_key = _kb._pr_state_cache_key(_kb.kanban_db_path(board))
-    pr_nonterminal_cache, pr_cycle_skip = _kb._pr_state_caches_for_board(pr_cycle_key)
+    if preview and dry_run:
+        pr_nonterminal_cache, pr_cycle_skip, pr_terminal_cache = _preview_pr_state_caches(pr_cycle_key)
+    else:
+        pr_nonterminal_cache, pr_cycle_skip = _kb._pr_state_caches_for_board(pr_cycle_key)
+        pr_terminal_cache = _kb._PR_TERMINAL_STATE_CACHE
     pr_state_resolver = _kb._PrStateResolver(
-        terminal_cache=_kb._PR_TERMINAL_STATE_CACHE,
+        terminal_cache=pr_terminal_cache,
         terminal_cache_limit=_kb._RESPAWN_GUARD_PR_TERMINAL_CACHE_LIMIT,
         nonterminal_cache=pr_nonterminal_cache,
         nonterminal_cache_limit=_kb._RESPAWN_GUARD_PR_NONTERMINAL_CACHE_LIMIT,
@@ -7419,6 +7452,13 @@ def _dispatch_once_locked(
         # already left ``todo`` and can't be mis-reported as stranded.
         result.stranded_by_triage = _kb.find_stranded_by_triage(conn)
         # Scheduled cards nothing will ever wake (no timed wake, parked > 24h).
+        result.unwoken_scheduled = _kb.find_unwoken_scheduled(conn)
+    elif preview and dry_run:
+        # The preview skipped the sweeps above; the pure-read diagnostics still run, on the board as it
+        # stands (no reclaim/promotion first), and the skipped sweeps are named in the result.
+        result.preview_skipped_sweeps = list(PREVIEW_SKIPPED_SWEEPS)
+        result.parent_satisfied_sticky = _kb.find_parent_satisfied_sticky_blocks(conn)
+        result.stranded_by_triage = _kb.find_stranded_by_triage(conn)
         result.unwoken_scheduled = _kb.find_unwoken_scheduled(conn)
     if not dry_run:
         # t_c754f664: one home-session wake per ready card with an unknown capability word. Before the

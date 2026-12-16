@@ -393,6 +393,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "skipped_locked": res.skipped_locked,
             "budget_paused": res.budget_paused,
             "lock_holder": res.lock_holder,
+            # t_31b96b29: a lock-free dry-run preview; skipped sweeps report empty by construction.
+            "indicative": bool(getattr(res, "indicative", False)),
+            "preview_skipped_sweeps": list(getattr(res, "preview_skipped_sweeps", None) or []),
             "spawned": [
                 {
                     "task_id": tid, "assignee": who, "workspace": ws,
@@ -462,6 +465,14 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         return 0
     if res.skipped_locked:
         print(kb.format_dispatch_lock_skip(res.lock_holder))
+    if getattr(res, "indicative", False):
+        _holder = (res.lock_holder or {}).get("pid")
+        print("INDICATIVE PREVIEW — read-only, board lock not taken"
+              + (f" (live tick pid {_holder} held it)" if _holder else "")
+              + "; a live tick may change the board meanwhile.")
+        _skipped = list(getattr(res, "preview_skipped_sweeps", None) or [])
+        if _skipped:
+            print(f"  not run (counts below are 0 by construction): {', '.join(_skipped)}")
     if res.budget_paused:
         # Loud: otherwise a budget-paused board prints "Spawned: 0" and is
         # byte-identical to an idle board.

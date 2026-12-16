@@ -19660,8 +19660,13 @@ def _store_pr_state_cache(
 
 def _load_pr_state_cache(
     cache_key: str,
+    *,
+    consume: bool = True,
 ) -> tuple[dict[tuple[str, int], Optional[str]], set[tuple[str, int]]]:
-    """Restore fairness state externalized by board-cache eviction."""
+    """Restore fairness state externalized by board-cache eviction.
+
+    ``consume=False`` (the dry-run preview, t_31b96b29) reads the spill file and leaves it in place.
+    """
     swap_path = _pr_state_swap_path(cache_key)
     if not swap_path.exists():
         return {}, set()
@@ -19691,10 +19696,11 @@ def _load_pr_state_cache(
         )
         return {}, set()
     finally:
-        try:
-            swap_path.unlink()
-        except OSError:
-            pass
+        if consume:
+            try:
+                swap_path.unlink()
+            except OSError:
+                pass
 
 
 def _pr_state_caches_for_board(

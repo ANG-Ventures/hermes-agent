@@ -213,3 +213,96 @@ def test_preview_keeps_pr_owner_verdict_without_the_audit_write(conn, monkeypatc
     # A real guard call (writable connection) still ledgers the event once.
     assert kb.check_respawn_guard(conn, helper, detail={}) == kpo.GUARD_REASON
     assert sum(e.kind == kpo.STALE_SKIP_EVENT for e in kb.list_events(conn, owner)) == 1
+
+
+def _cli(home, *argv: str) -> subprocess.CompletedProcess:
+    """The exact verb, ``hermes kanban dispatch ...``, in a child process on the isolated fake board."""
+    env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home), HOME=str(home.parent))
+    env.pop("HERMES_KANBAN_TASK", None)
+    env.pop("HERMES_KANBAN_BOARD", None)
+    return subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "--board", "default", "dispatch", *argv],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, env=env)
+
+
+def test_cli_preview_leaves_spilled_pr_state_for_the_real_tick(kanban_home, conn, monkeypatch):
+    """Operator HOLD bb51335f8270 on #1038: the preview loaded the board's PR-state caches through
+    ``_pr_state_caches_for_board``, which unlinks the spilled fairness file a live dispatcher evicted. The
+    preview must read it in place; the next real tick restores it."""
+    kb.create_task(conn, title="t", assignee="w")
+    key = kb._pr_state_cache_key(kb.kanban_db_path())
+    spill = kb._pr_state_swap_path(key)
+    spill.write_text(json.dumps({"nonterminal": [["o/r", 7, "OPEN"]], "cycle_skip": [["o/r", 7]]}),
+                     encoding="utf-8")
+    seeded = spill.read_bytes()
+    before = _board_dump()
+
+    out = _cli(kanban_home, "--dry-run", "--json")
+    assert out.returncode == 0, out.stderr[-2000:]
+    data = json.loads(out.stdout)
+    assert data["indicative"] is True and data["skipped_locked"] is False
+    assert "reclaim" in data["preview_skipped_sweeps"] and "promote" in data["preview_skipped_sweeps"]
+    assert spill.exists() and spill.read_bytes() == seeded, "the preview consumed the spilled PR state"
+    assert _board_dump() == before, "a dry-run preview wrote to the board"
+
+    text = _cli(kanban_home, "--dry-run")
+    assert text.returncode == 0, text.stderr[-2000:]
+    assert "INDICATIVE PREVIEW" in text.stdout and "not run (counts below are 0 by construction)" in text.stdout
+    assert spill.read_bytes() == seeded
+
+    # A real tick (this process: no PR state in memory for the board) restores it and consumes the file.
+    monkeypatch.setattr(kb, "_PR_NONTERMINAL_STATE_CACHES", {})
+    monkeypatch.setattr(kb, "_PR_QUERY_CYCLE_SKIPS", {})
+    monkeypatch.setattr(kb, "_PR_BOARD_CACHE_LAST_SEEN", {})
+    kbd.dispatch_once(conn, spawn_fn=lambda task, workspace_path, board=None: os.getpid())
+    assert not spill.exists()
+    assert kb._PR_NONTERMINAL_STATE_CACHES[key] == {("o/r", 7): "OPEN"}
+
+
+def test_preview_pr_state_caches_are_throwaway_copies(conn, monkeypatch):
+    """What the preview's resolver resolves, evicts or skips never reaches the process caches a live tick
+    reads, terminal cache included."""
+    kb.create_task(conn, title="t", assignee="w")
+    key = kb._pr_state_cache_key(kb.kanban_db_path())
+    monkeypatch.setattr(kb, "_PR_TERMINAL_STATE_CACHE", {("o/r", 1): "MERGED"})
+    monkeypatch.setattr(kb, "_PR_NONTERMINAL_STATE_CACHES", {key: {("o/r", 2): "OPEN"}})
+    monkeypatch.setattr(kb, "_PR_QUERY_CYCLE_SKIPS", {key: {("o/r", 2)}})
+    monkeypatch.setattr(kb, "_PR_BOARD_CACHE_LAST_SEEN", {key: 1.0})
+    monkeypatch.setattr(kb, "_query_github_pr_state", lambda repo, number: "CLOSED")
+    snap = (dict(kb._PR_TERMINAL_STATE_CACHE), {k: dict(v) for k, v in kb._PR_NONTERMINAL_STATE_CACHES.items()},
+            {k: set(v) for k, v in kb._PR_QUERY_CYCLE_SKIPS.items()}, dict(kb._PR_BOARD_CACHE_LAST_SEEN))
+    made: list = []
+    real_resolver = kb._PrStateResolver
+
+    def capture(**kw):
+        made.append(real_resolver(**kw))
+        return made[-1]
+
+    monkeypatch.setattr(kb, "_PrStateResolver", capture)
+    kbd.dispatch_once(conn, dry_run=True, spawn_fn=_no_spawn, entry="cli")
+    assert len(made) == 1
+    r = made[0]
+    assert r.nonterminal_cache == {("o/r", 2): "OPEN"}, "the preview sees the board's fairness state"
+    assert r.resolve("o/r", 3) == "CLOSED" and r.resolve("o/r", 2) == "OPEN"
+    r.finish_tick(scan_complete=True)
+    assert (kb._PR_TERMINAL_STATE_CACHE, kb._PR_NONTERMINAL_STATE_CACHES, kb._PR_QUERY_CYCLE_SKIPS,
+            kb._PR_BOARD_CACHE_LAST_SEEN) == snap, "the preview mutated the live PR-state caches"
+
+
+def test_preview_keeps_read_only_stranded_and_unwoken_diagnostics(conn):
+    """Operator HOLD 7e90a743bf2b: skipping the mutating sweeps must not blank the pure-read diagnostics."""
+    import time
+
+    parent = kb.create_task(conn, title="p", assignee="w", triage=True)
+    child = kb.create_task(conn, title="c", assignee="w", parents=[parent])
+    gated = kb.create_task(conn, title="gated", assignee="w", body="unblock_when: event:readback")
+    assert kb.schedule_task(conn, gated, reason="wait")
+    ts = int(time.time()) - 30 * 3600
+    with kb.write_txn(conn):   # fixture aging only
+        conn.execute("UPDATE task_events SET created_at=? WHERE task_id=? AND kind='scheduled'", (ts, gated))
+        conn.execute("UPDATE tasks SET created_at=? WHERE id=?", (ts, gated))
+    before = _board_dump()
+    res = kbd.dispatch_once(conn, dry_run=True, spawn_fn=_no_spawn, entry="cli")
+    assert res.indicative is True and res.preview_skipped_sweeps
+    assert (child, parent) in res.stranded_by_triage
+    assert gated in [tid for tid, _age in res.unwoken_scheduled]
+    assert _board_dump() == before
