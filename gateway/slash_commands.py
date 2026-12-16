@@ -3661,6 +3661,7 @@ class GatewaySlashCommandsMixin(
             owner = _model_selection_owner.get()
             # If there's a cached agent, update it in-place
             _switch_announce_kwargs = {}
+            _sw_reasoning = {}
             cached_entry = None
             _cache_lock = getattr(self, "_agent_cache_lock", None)
             _cache = getattr(self, "_agent_cache", None)
@@ -3692,6 +3693,9 @@ class GatewaySlashCommandsMixin(
                     )
                 except Exception:
                     _sw_old_window = None
+                if request.reasoning_effort:  # what the swap is handed, to read its answer against
+                    _sw_reasoning = self._switch_reasoning_kwargs(
+                        source=source, session_key=session_key, model=result.new_model)
                 try:
                     # Off-loop: the in-place swap rebuilds clients and can
                     # probe the provider (t_515b7fce).
@@ -3770,13 +3774,38 @@ class GatewaySlashCommandsMixin(
 
             # `/model X --reasoning <level>`: the effort rides with the pick through the /reasoning
             # applier, same scope as the pick; a --once pick never carries it (t_d61d063b).
-            _effort_reply = None
+            _effort_reply = _effort_cfg = None
+            _effort_row_existed = True
             if request.reasoning_effort and not one_turn:
                 from gateway.run import _platform_config_key
-                _effort_reply = self._apply_reasoning_selection(
-                    session_key, _platform_config_key(source.platform), request.reasoning_effort,
-                    persist_global=persist_global)
-                if _switch_announce_kwargs:  # the swapped agent still holds the old effort
+                from hermes_constants import (
+                    parse_reasoning_effort, reset_hermes_home_override, set_hermes_home_override)
+                _effort_cfg = parse_reasoning_effort(request.reasoning_effort)
+                # Before the applier: with a row it persists the effort itself; without one only the
+                # save below can, once the model save has made the row.
+                _store = getattr(self, "session_store", None)
+                _effort_row_existed = _store is not None and _store.entry_for(session_key) is not None
+                # Only the effort write enters the command's profile: a confirm button runs outside it
+                # and --global must land in the same config as the model (t_d61d063b).
+                _home_token = (set_hermes_home_override(str(_command_profile_home))
+                               if _command_profile_home is not None else None)
+                # The swap was handed the session's effort; an agent that came back with reasoning off
+                # although it was not asked to means the new route runs without it.
+                _asked = _sw_reasoning.get("session_reasoning_config", {})
+                _agent_rc = getattr(cached_entry[0], "reasoning_config", None) if _sw_reasoning else None
+                _agent_off = (isinstance(_agent_rc, dict) and _agent_rc.get("enabled") is False
+                              and not (isinstance(_asked, dict) and _asked.get("enabled") is False))
+                try:
+                    _effort_reply = self._effort_in_force_reply(
+                        self._apply_reasoning_selection(
+                            session_key, _platform_config_key(source.platform), request.reasoning_effort,
+                            persist_global=persist_global),
+                        request.reasoning_effort, source=source, session_key=session_key,
+                        model=result.new_model, agent_off=_agent_off)
+                finally:
+                    if _home_token is not None:
+                        reset_hermes_home_override(_home_token)
+                if _switch_announce_kwargs and not _agent_off:  # the swapped agent still holds the old effort
                     _switch_announce_kwargs["new_effort"] = self._reasoning_effort_label(
                         self._post_switch_reasoning_config(
                             None, source=source, session_key=session_key, model=result.new_model))
@@ -3842,14 +3871,16 @@ class GatewaySlashCommandsMixin(
                     step, result, session_key=session_key, source=source, event_source=event.source,
                     config_path=config_path, persist_global=persist_global,
                     one_turn=one_turn, override=_new_override)
-                if _effort_reply is not None:
+                if _effort_cfg is not None and not _effort_row_existed:
                     # A first-message pick ran the applier before the row existed, so it set memory
-                    # only; write the effort onto the row the save just made (Prism e5e726459fb5).
-                    _st = self._peek_session_state(session_key)
-                    if _st is not None and _st.conversation.reasoning_override is not None:
-                        await step("record_durable", "reasoning_override", asyncio.to_thread(
-                            self._set_session_reasoning_override, session_key,
-                            _st.conversation.reasoning_override))
+                    # only; write THIS command's level onto the row the save just made (Prism
+                    # e5e726459fb5). An established session was persisted by the applier itself.
+                    _saved = await step("record_durable", "reasoning_override", asyncio.to_thread(
+                        self._persist_pick_reasoning_override, session_key, _effort_cfg))
+                    if _saved is False:
+                        await self._send_model_switch_followup(event.source, (
+                            f"⚠️ Reasoning effort `{request.reasoning_effort}` is set for now, but saving "
+                            "it failed: it resets on a gateway restart."))
             owner["save"] = save
 
             # Build confirmation message with full metadata
@@ -3869,13 +3900,13 @@ class GatewaySlashCommandsMixin(
             try:
                 _reasoning_label = self._reasoning_effort_label(
                     self._post_switch_reasoning_config(
-                        cached_entry[0] if cached_entry and _effort_reply is None else None,
+                        cached_entry[0] if cached_entry else None,
                         source=source,
                         session_key=session_key,
                         model=result.new_model,
                     )
                 )
-                if _reasoning_label:
+                if _reasoning_label and _effort_reply is None:  # a --reasoning pick states it once below
                     lines.append(t("gateway.model.reasoning_label", effort=_reasoning_label))
             except Exception:
                 pass
@@ -3976,13 +4007,7 @@ class GatewaySlashCommandsMixin(
                 # "once" and "always" both proceed — there is no persistent
                 # opt-out for selection guards (each guarded switch should be
                 # an explicit decision).
-                if _command_profile_home is None:
-                    return await self._owned_model_selection(event.source, _finish_switch)
-                # The button runs outside the command's profile scope; re-enter it so the
-                # --reasoning --global write lands in the same profile as the model (t_d61d063b).
-                from gateway.run import _profile_runtime_scope
-                with _profile_runtime_scope(_command_profile_home):
-                    return await self._owned_model_selection(event.source, _finish_switch)
+                return await self._owned_model_selection(event.source, _finish_switch)
 
             _p = self._typed_command_prefix_for(event.source.platform)
             return await self._request_slash_confirm(
@@ -4756,6 +4781,44 @@ class GatewaySlashCommandsMixin(
                 session_key,
                 type(exc).__name__,
             )
+            return False
+
+    def _effort_in_force_reply(
+        self, applied_reply: str, requested: str, *, source, session_key, model, agent_off=False,
+    ) -> str:
+        """The one effort line of a ``/model X --reasoning L`` reply: the effort in force for this session
+        after the command. When that is not ``L`` (a --global pick under this model's own per-model
+        preference, or the swapped agent running with reasoning off), say which was saved and which
+        runs, and why (t_d61d063b)."""
+        from hermes_constants import parse_reasoning_effort
+
+        if agent_off:
+            return (f"🧠 Reasoning effort `{requested}` set, but not in force: `{model}` reports reasoning "
+                    "off on this route, so this session runs without it.")
+        in_force = self._reasoning_effort_label(self._post_switch_reasoning_config(
+            None, source=source, session_key=session_key, model=model))
+        if in_force == self._reasoning_effort_label(parse_reasoning_effort(requested)):
+            return applied_reply
+        # Only a --global pick gets here: a session pick IS the session's effort, and --global clears it.
+        return (f"🧠 Reasoning effort `{requested}` saved as the default; this session runs at `{in_force}`: "
+                "this model's own preference wins over the default.")
+
+    def _persist_pick_reasoning_override(self, session_key: str, effort_cfg: dict):
+        """Write a first-message pick's effort onto the session row the model save made. True saved, None
+        skipped (a newer command owns the effort now), False failed. Never touches memory (t_d61d063b)."""
+        _st = self._peek_session_state(session_key)
+        if _st is None or _st.conversation.reasoning_override != effort_cfg:
+            return None
+        try:
+            store = self.session_store
+            entry = store.entry_for(session_key)
+            if entry is None:
+                return False
+            entry.reasoning_override = dict(effort_cfg)
+            store.persist()
+            return True
+        except Exception as exc:  # noqa: BLE001 - reported to the user as a follow-up
+            logger.warning("model switch: reasoning effort save failed: %s", exc)
             return False
 
     def _post_switch_reasoning_config(
