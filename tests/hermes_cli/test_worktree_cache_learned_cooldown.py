@@ -286,6 +286,87 @@ def test_a_failed_fallback_clone_is_not_new_learning(scratch, capsys):
     assert calls and rows[0]["status"] == "error"
 
 
+def test_an_unsupported_opts_row_logged_before_its_clone_is_not_new_learning(scratch, capsys):
+    """kanban_clone_entry logs an unsupported_opts row (no rc) BEFORE its plain clone runs, so the row says nothing
+    about success. A held learned repo stays held after one; a clone that worked (rc 0) still clears the hold."""
+    _learn(scratch, T0 - 60)
+    _reach(scratch, False)
+    _run(scratch, capsys, "--all")
+    scratch["clock"]["now"] = T0 + 60
+    _learn(scratch, T0 + 30, reason="unsupported_opts", opts=["--depth=1"])   # pre-clone row, no rc
+    rc, rows, calls = _run(scratch, capsys, "--all")
+    assert calls == [] and rc == 1 and [r["status"] for r in rows] == ["cooldown"], (calls, rows)
+    _learn(scratch, T0 + 40, rc=0)
+    _, rows, calls = _run(scratch, capsys, "--all")
+    assert calls and rows[0]["status"] == "error"
+
+
+@pytest.mark.parametrize("fault", ["checkout", "empty_origin", "config"])
+def test_a_post_clone_fault_is_not_a_transport_failure(scratch, capsys, monkeypatch, fault):
+    """The clone over each transport works, then a later step fails: not an exhausted transport, so no hold."""
+    def boom(*a, **k):
+        raise RuntimeError(f"{fault} failed")
+
+    target = {"checkout": "_write_meta", "empty_origin": "_origin_head", "config": "_assert_template_config"}[fault]
+    monkeypatch.setattr(wc, target, boom)
+    _learn(scratch, T0 - 60)
+    rc, rows, calls = _run(scratch, capsys, "--all")
+    assert rc == 1 and rows[0]["status"] == "error" and calls.count("clone") == 2, (rows, calls)
+    assert not _cooldown_file().exists()
+    scratch["clock"]["now"] = T0 + 60
+    rc, rows, calls = _run(scratch, capsys, "--all")
+    assert rc == 1 and calls.count("clone") == 2 and rows[0]["status"] == "error", (rows, calls)
+
+
+def test_the_hold_starts_at_the_failure_not_at_the_pass_start(scratch, capsys, monkeypatch):
+    """A slow pass: each clone attempt takes 100 s of synthetic time. The hold is measured from the failure."""
+    real = wc._git
+
+    def slow(*args, **kw):
+        if args and args[0] == "clone":
+            scratch["clock"]["now"] += 100
+        return real(*args, **kw)
+
+    monkeypatch.setattr(wc, "_git", slow)
+    _learn(scratch, T0 - 60)
+    _reach(scratch, False)
+    _run(scratch, capsys, "--all")
+    cd = json.loads(_cooldown_file().read_text())
+    assert cd["failed_at"] == T0 + 200 and cd["until"] == T0 + 200 + wc.LEARNED_COOLDOWN_BASE_S, cd
+
+
+def test_the_hold_is_checked_against_the_clock_when_the_repo_is_reached(scratch, capsys, monkeypatch):
+    """The pass starts inside the hold but reaches the repo after it ended: the repo is due."""
+    _learn(scratch, T0 - 60)
+    _reach(scratch, False)
+    _run(scratch, capsys, "--all")
+    ticks = iter([T0 + wc.LEARNED_COOLDOWN_BASE_S - 50])       # pass start: still held
+    monkeypatch.setattr(wc, "_clock", lambda: next(ticks, T0 + wc.LEARNED_COOLDOWN_BASE_S + 50))
+    _, rows, calls = _run(scratch, capsys, "--all")
+    assert calls and rows[0]["status"] == "error", (calls, rows)
+
+
+def test_the_cooldown_is_read_from_the_fd_that_was_checked(scratch, capsys, monkeypatch):
+    """The file is swapped for a symlink to a valid hold after a path check: what is read must be what was
+    checked, so the link is refused (unknown state) and the repo is retried."""
+    _learn(scratch, T0 - 60)
+    _reach(scratch, False)
+    rdir = wc.repo_dir(SLUG)
+    rdir.mkdir(parents=True)
+    target = scratch["root"] / "keep.json"
+    target.write_text(json.dumps({"failed_at": T0 - 1, "until": T0 + 3600, "failures": 1}))
+    _cooldown_file().symlink_to(target)
+    real_lstat = os.lstat
+    reg = os.stat(target)                                      # a regular-file stat: what a racing check saw
+
+    def racing_lstat(path, *a, **k):
+        return reg if Path(path) == _cooldown_file() else real_lstat(path, *a, **k)
+
+    monkeypatch.setattr(os, "lstat", racing_lstat)
+    _, rows, calls = _run(scratch, capsys, "--all")
+    assert calls and rows[0]["status"] == "error", (calls, rows)
+
+
 def test_config_promotion_invalidates_and_clears(scratch, capsys):
     _learn(scratch, T0 - 60)
     _reach(scratch, False)

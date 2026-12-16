@@ -107,8 +107,9 @@ LEARNED_MARKER = "learned"     # <root>/<owner>__<repo>/learned: the repo is eli
 # now skips it until <rdir>/LEARNED_COOLDOWN's ``until``: 15 min after the first failure, doubling, never more
 # than an hour after the last failure nor past the time the repo stops being learned. A skipped repo prints a
 # ``cooldown`` row and keeps rc 1 (never a silent success). Configured repos and ``refresh --repo`` are never
-# skipped. The file is ignored after a clock rollback or a newer create-log row that is not a failed clone (a
-# failed fallback clone of the same unreachable repo is not new learning), and removed on a build/refresh.
+# skipped. The file is ignored after a clock rollback or a newer create-log row of a clone that worked (a failed
+# fallback clone, or an unsupported_opts row logged before its clone runs, is not new learning), and removed on a
+# build/refresh. Only failed transport attempts hold a repo, never a checkout, empty-origin or config fault.
 LEARNED_COOLDOWN = "refresh-cooldown.json"
 LEARNED_COOLDOWN_BASE_S = 900.0
 LEARNED_COOLDOWN_MAX_S = 3600.0
@@ -603,7 +604,9 @@ def _build_generation(rdir: Path, slug: str, url: str) -> Tuple[Path, dict]:
     if staging.exists():
         shutil.rmtree(staging)
     try:
-        _must(_git(*_clone_cmd(url, staging)), f"template clone of {slug}")
+        res = _git(*_clone_cmd(url, staging))
+        if res.returncode != 0:         # the transport step; checkout, empty origin or config faults are not
+            raise TransportFailed(f"template clone of {slug} failed: {res.stderr.decode('utf-8', 'replace').strip()}")
         _assert_template_config(staging)
         _must(_git("checkout", "-q", "--detach", _origin_head(staging), cwd=staging), "template checkout")
         _write_meta(staging, slug, n)
@@ -613,6 +616,10 @@ def _build_generation(rdir: Path, slug: str, url: str) -> Tuple[Path, dict]:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return gen, read_meta(gen) or {}
+
+
+class TransportFailed(RuntimeError):
+    """The ``git clone`` of a template generation failed (a transport attempt, not a post-clone step)."""
 
 
 class TransportsExhausted(RuntimeError):
@@ -628,16 +635,20 @@ def _learned_urls(slug: str) -> list:
 def _build_learned(rdir: Path, slug: str, first: Optional[Tuple[str, str]] = None) -> Tuple[Path, dict]:
     """Build a learned repo's generation from the first source that works (*first*, then HTTPS, then SSH).
     The error names the transports tried by word, never a URL."""
-    tried, seen = [], set()
+    tried, seen, other = [], set(), False
     for word, url in ([first] if first else []) + _learned_urls(slug):
         if url in seen:
             continue
         seen.add(url)
         try:
             return _build_generation(rdir, slug, url)
+        except TransportFailed:
+            tried.append(word)
         except RuntimeError:
             tried.append(word)
-    raise TransportsExhausted(f"template clone of {slug} failed over {', '.join(tried)}")
+            other = True                # a checkout/empty-origin/config fault: never a cooldown trigger
+    err = RuntimeError if other else TransportsExhausted
+    raise err(f"template clone of {slug} failed over {', '.join(tried)}")
 
 
 def _fetch_learned(gen: Path, slug: str) -> Tuple[str, str]:
@@ -1325,14 +1336,16 @@ def cmd_clone(args) -> int:
 
 def _read_cooldown(rdir: Path) -> Optional[dict]:
     """The cooldown row, or None when absent, not a regular file (a symlink is never honoured) or malformed."""
-    p = rdir / LEARNED_COOLDOWN
-    try:
-        if not stat.S_ISREG(os.lstat(p).st_mode):
-            return None
-        row = json.loads(p.read_text(encoding="utf-8-sig"))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:                            # one checked fd: what is read is the regular file that was checked
+        fd = os.open(rdir / LEARNED_COOLDOWN, flags)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            row = json.loads(f.read(65536).decode("utf-8-sig"))
         failed_at, until, failures = float(row["failed_at"]), float(row["until"]), int(row["failures"])
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
-        return None
+        return None                 # unknown state: retry now
     if not (math.isfinite(failed_at) and math.isfinite(until) and failed_at <= until and failures >= 1):
         return None                 # malformed: retry now, and the next hold starts the count again
     return row
@@ -1397,7 +1410,9 @@ def cmd_refresh(args) -> int:
             slug, ts = row.get("repo"), float(row.get("ts") or 0)
             if slug in learned and ts > last_seen.get(slug, 0.0):
                 last_seen[slug] = ts
-            if slug in learned and row.get("rc") in (None, 0) and ts > last_ok.get(slug, 0.0):
+            # new learning: a clone that worked. An unsupported_opts row is logged before its clone runs (no rc).
+            ok = row.get("rc") == 0 or (row.get("rc") is None and row.get("reason") != "unsupported_opts")
+            if slug in learned and ok and ts > last_ok.get(slug, 0.0):
                 last_ok[slug] = ts
     rc = 0
     for root in templates_roots():          # one template per root: each volume its checkouts land on
@@ -1406,7 +1421,7 @@ def cmd_refresh(args) -> int:
             held = _read_cooldown(rdir) if slug in learned else None
             if slug in s.repos:             # configured (or promoted): never held, a stale cooldown is dropped
                 _clear_cooldown(rdir)
-            until = _cooldown_until(held, last_seen.get(slug, 0.0), now, last_ok.get(slug, 0.0))
+            until = _cooldown_until(held, last_seen.get(slug, 0.0), _clock(), last_ok.get(slug, 0.0))
             if until is not None:           # t_22f84468: skipped, said so, and still not a success
                 print(json.dumps({"repo": slug, "root": str(root), "status": "cooldown", "learned": True,
                                   "until": until, "failures": int(held["failures"]),
@@ -1423,7 +1438,7 @@ def cmd_refresh(args) -> int:
                       file=sys.stderr)
                 rc = 1
                 if slug in learned and isinstance(exc, TransportsExhausted):
-                    _hold_learned(rdir, held, last_seen.get(slug, 0.0), now, str(exc))
+                    _hold_learned(rdir, held, last_seen.get(slug, 0.0), _clock(), str(exc))
     return rc
 
 
