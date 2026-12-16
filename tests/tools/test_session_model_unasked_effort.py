@@ -173,6 +173,14 @@ def test_minimal_still_names_minimal(monkeypatch):
     assert runner.queued == [["/model opus --session", "/reasoning minimal"]]
 
 
+@pytest.mark.parametrize("value", ["none", "off"])
+def test_minimal_is_not_consent_to_reasoning_off(monkeypatch, value):
+    # Prism 37c49634b2ea: on the deferred /reasoning, minimal wording never turns reasoning off.
+    runner, out = _set(monkeypatch, "switch to opus, minimal effort", f"opus --reasoning {value}")
+    assert runner.queued == [["/model opus --session"]]
+    assert "dropped" in out["model"]
+
+
 def test_a_dropped_flag_is_reported_as_typed(monkeypatch):
     runner, out = _set(monkeypatch, "switch to opus", "opus \u2014reasoning high")
     assert runner.queued == [["/model opus --session"]]

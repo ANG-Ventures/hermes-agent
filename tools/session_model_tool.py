@@ -256,8 +256,10 @@ def _split_reasoning(model: str, user_text: str) -> tuple[str, str | None, str, 
         from agent.i18n import t
         return model, None, "", t("gateway.reasoning.unknown_arg", arg=value)
     if parsed.get("enabled") is False:
-        # false/disabled count only next to reasoning ("fast mode is disabled" is not reasoning off).
-        words, level = (_EFFORT_WORDS["minimal"] + r"|(?:--)?(?:reasoning|thinking)\s*[:=]?\s*(?:false|disabled)"
+        # false/disabled count only next to reasoning ("fast mode is disabled" is not reasoning off);
+        # "minimal" is consent to the enabled minimal level, never to off.
+        words, level = (_EFFORT_WORDS["minimal"].removeprefix("minimal|min|")
+                        + r"|(?:--)?(?:reasoning|thinking)\s*[:=]?\s*(?:false|disabled)"
                         r"|disabled?\s+(?:the\s+)?(?:reasoning|thinking)"), "none"
     else:
         level = parsed["effort"]
