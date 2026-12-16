@@ -3762,6 +3762,19 @@ class GatewaySlashCommandsMixin(
                     "new_window": _sw_new_window,
                 }
 
+            # `/model X --reasoning <level>`: the effort rides with the pick through the /reasoning
+            # applier, same scope as the pick; a --once pick never carries it (t_d61d063b).
+            _effort_reply = None
+            if request.reasoning_effort and not one_turn:
+                from gateway.run import _platform_config_key
+                _effort_reply = self._apply_reasoning_selection(
+                    session_key, _platform_config_key(source.platform), request.reasoning_effort,
+                    persist_global=persist_global)
+                if _switch_announce_kwargs:  # the swapped agent still holds the old effort
+                    _switch_announce_kwargs["new_effort"] = self._reasoning_effort_label(
+                        self._post_switch_reasoning_config(
+                            None, source=source, session_key=session_key, model=result.new_model))
+
             _new_override = {
                 "model": result.new_model,
                 "provider": result.target_provider,
@@ -3842,7 +3855,7 @@ class GatewaySlashCommandsMixin(
             try:
                 _reasoning_label = self._reasoning_effort_label(
                     self._post_switch_reasoning_config(
-                        cached_entry[0] if cached_entry else None,
+                        cached_entry[0] if cached_entry and _effort_reply is None else None,
                         source=source,
                         session_key=session_key,
                         model=result.new_model,
@@ -3912,6 +3925,8 @@ class GatewaySlashCommandsMixin(
             if _fb_cleared:
                 lines.append(self._fallback_cleared_line(
                     result.target_provider, result.new_model))
+            if _effort_reply:
+                lines.append(_effort_reply)
 
             return "\n".join(lines)
 
