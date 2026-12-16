@@ -700,7 +700,7 @@ class _DirectRestMem0Client:
         body = {"query": q, "user_id": self._user_id, "filters": filters, "top_k": top_k}
         return self._request("POST", "/search", body=body)
 
-    def get_all(self, filters=None, limit=None, **kwargs):
+    def get_all(self, filters=None, limit=None, offset=None, **kwargs):
         # reads scope to user_id only (see search) — agent-scoped recall would drop
         # historical agent-without-user memories.
         #
@@ -715,6 +715,11 @@ class _DirectRestMem0Client:
         if limit:
             params = dict(params or {})
             params["limit"] = int(limit)
+        # offset (2026-12-16): sent only for a second page. The self-hosted
+        # route ignores it today; _read_scope sees the repeated page and refuses.
+        if offset:
+            params = dict(params or {})
+            params["offset"] = int(offset)
         return self._request("GET", "/memories", params=params)
 
     def get(self, memory_id):
@@ -2945,7 +2950,8 @@ class Mem0MemoryProvider(MemoryProvider):
                             out["history_hint"] = hint
                         return json.dumps(out)
                     return json.dumps({"result": "No relevant memories found."})
-                items = [{"memory": r.get("memory", ""), "score": r.get("score", 0)} for r in results]
+                items = [{"id": self._mem_id(r), "memory": r.get("memory", ""),
+                          "score": r.get("score", 0)} for r in results]
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
@@ -3131,23 +3137,59 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- scope + filter resolution (C7) -------------------------------------
 
-    # Full-scope listing ceiling for destructive by-filter resolution. The
-    # server's default GET /memories page is 20 rows — useless as a match
-    # universe (see get_all). 100k bounds memory/response size while covering
-    # any realistic personal store.
+    # Page size for the destructive by-filter scope read. The server's default
+    # GET /memories page is 20 rows (see get_all); the self-hosted route caps
+    # `limit` at 100k and (2026-12-16) has no offset or cursor, so a store
+    # larger than one page cannot be read whole there and the read refuses.
     _DESTRUCTIVE_LIST_LIMIT = 100_000
+    # Pages before the read gives up (bounds memory on a client that pages).
+    _DESTRUCTIVE_MAX_PAGES = 20
 
-    def _resolve_filter(self, client, filter_arg: str) -> list:
+    class ScopeTruncated(Exception):
+        """The in-scope store could not be read whole; .rows = rows read."""
+
+        def __init__(self, rows: int):
+            super().__init__(rows)
+            self.rows = rows
+
+    def _read_scope(self, client) -> list:
+        """The FULL configured user-wide scope, or raise ScopeTruncated.
+
+        A page shorter than the requested limit ends the read. A full page asks
+        for the next one by offset; a page that brings no new id means the
+        server ignored the offset (the self-hosted route does), so the store is
+        larger than one page and the read refuses instead of reporting a
+        truncated set as the whole store.
+        """
+        page = self._DESTRUCTIVE_LIST_LIMIT
+        rows, seen = [], set()
+        for _ in range(self._DESTRUCTIVE_MAX_PAGES):
+            kw = {"filters": self._read_filters(), "limit": page}
+            if rows:
+                kw["offset"] = len(rows)
+            batch = self._unwrap_results(client.get_all(**kw))
+            new = [m for m in batch
+                   if self._mem_id(m) is None or self._mem_id(m) not in seen]
+            if rows and not new and batch:
+                raise self.ScopeTruncated(len(rows))
+            rows.extend(new)
+            seen.update(self._mem_id(m) for m in new)
+            if len(batch) < page:
+                return rows
+        raise self.ScopeTruncated(len(rows))
+
+    def _resolve_filter(self, client, filter_arg: str, allm=None) -> list:
         """Resolve a filter to an in-scope memory list (C7 scope-lock).
 
         The filter is ALWAYS constrained to the configured user_id; a caller can
-        never reach another tenant's store. We fetch the full in-scope set and
-        apply a best-effort substring match for a NL/text filter (the catastrophe
-        floor C8a is the real guard, so over-matching is safe — it just refuses).
+        never reach another tenant's store. We read the full in-scope set
+        (_read_scope, raises ScopeTruncated) and apply a best-effort substring
+        match for a NL/text filter (the catastrophe floor C8a is the real guard,
+        so over-matching is safe — it just refuses).
         An empty/whitespace filter matches the WHOLE in-scope set (→ C8a refuses).
         """
-        allm = self._unwrap_results(client.get_all(
-            filters=self._read_filters(), limit=self._DESTRUCTIVE_LIST_LIMIT))
+        if allm is None:
+            allm = self._read_scope(client)
         f = (filter_arg or "").strip().lower()
         if not f or f in ("*", "all", "everything"):
             return list(allm)
@@ -3155,8 +3197,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _in_scope_total(self, client) -> int:
         """C8a denominator: ALWAYS the full configured user-wide scope count."""
-        return len(self._unwrap_results(client.get_all(
-            filters=self._read_filters(), limit=self._DESTRUCTIVE_LIST_LIMIT)))
+        return len(self._read_scope(client))
 
     def _mass_check(self, matched: int, total: int):
         """C8a: refuse (no token) if matched is a mass fraction of the store.
@@ -3358,14 +3399,30 @@ class Mem0MemoryProvider(MemoryProvider):
     def _bulk(self, op: str, client, args: dict) -> str:
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
-        matches = self._resolve_filter(client, args.get("filter", ""))
+        try:
+            allm = self._read_scope(client)
+        except self.ScopeTruncated as e:
+            msg = (f"refused: the in-scope store read was truncated at {e.rows} rows, so a "
+                   "by-filter match and the mass-guard total would be wrong. Find the "
+                   f"memory with mem0_search and call mem0_{op} with its memory_id.")
+            if op == "delete":
+                msg += (" mem0_search hides forgotten memories: take an already-forgotten "
+                        "memory's id from the forget ledger (mem0-destructive-ledger.jsonl) "
+                        "or an operator lookup, then call mem0_delete with that memory_id.")
+            return tool_error(msg)
+        matches = self._resolve_filter(client, args.get("filter", ""), allm)
         ids = [self._mem_id(m) for m in matches if self._mem_id(m)]
-        total = self._in_scope_total(client)
+        total = len(allm)
 
         # C8a catastrophe floor — refuse with NO token, for BOTH verbs.
         is_mass, why = self._mass_check(len(ids), total)
         if is_mass:
             return tool_error(why)
+
+        if not token and not ids:
+            return json.dumps({"tool": f"mem0_{op}", "dry_run": True, "count": 0,
+                               "total_in_scope": total,
+                               "result": "No memory matched the filter; nothing to do."})
 
         # Dry-run: no token supplied → preview + mint token, delete nothing.
         if not token:

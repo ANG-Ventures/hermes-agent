@@ -107,7 +107,7 @@ def test_401_with_rotated_file_rereads_key_once_and_retries(monkeypatch, tmp_pat
 
     result = _search(provider)
 
-    assert result == {"results": [{"memory": "matched fact", "score": 0.9}], "count": 1}
+    assert result == {"results": [{"id": "m1", "memory": "matched fact", "score": 0.9}], "count": 1}
     assert sent == ["key-A", "key-B"]          # one 401, one retry with the re-read key
     assert len(reads) == 1                     # exactly one re-read of mem0.json
     assert provider._admin_api_key == "key-B"

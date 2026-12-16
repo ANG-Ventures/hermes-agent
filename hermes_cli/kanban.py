@@ -318,8 +318,9 @@ def _boards_sub(args: argparse.Namespace) -> str:
     return getattr(args, "boards_action", None) or "list"
 
 
-def kanban_command(args: argparse.Namespace) -> int:
-    """Entry point from ``hermes kanban …``; returns a shell-style exit code."""
+def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
+    """Entry point from ``hermes kanban …``; returns a shell-style exit code. ``stage_reader`` (in-process
+    callers only, never a flag/env/config) serves ``show`` from a Linear stage: ``kanban_linear_show``."""
     action = getattr(args, "kanban_action", None)
     if not action:
         parser = getattr(args, "_kanban_parser", None)
@@ -337,6 +338,11 @@ def kanban_command(args: argparse.Namespace) -> int:
         if top_board is not None and str(top_board).strip().lower() != str(verb_board).strip().lower():
             return _err(f"kanban: --board given twice: {top_board!r} vs {verb_board!r}", 2)
         args.board = verb_board
+
+    if stage_reader is not None:  # before any board resolve/open: the stage is the only file read
+        if action != "show":
+            return _err(f"kanban: a stage reader serves only `show`, not {action!r}; nothing was read", 2)
+        return _cmd_show(args, stage_reader=stage_reader)
 
     # Fast-fail for UX only; the durable trust boundary is in kanban_db, since children can
     # import DB mutators directly.
@@ -1579,7 +1585,11 @@ def _cmd_locate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_show(args: argparse.Namespace) -> int:
+def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
+    if stage_reader is not None:  # offline Linear stage (t_97c5d175): returns before any board open
+        from hermes_cli import kanban_linear_show as kls
+
+        return kls.cli_show(args, stage_reader)
     rsk, rc = _run_state_kwargs(args, "show")
     if rc:
         return rc

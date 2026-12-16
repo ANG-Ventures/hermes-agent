@@ -50,6 +50,7 @@ import sqlite3
 import urllib.parse
 from typing import Any, Dict, List, Tuple
 
+from hermes_cli import sqlite_safe_read as _ssr
 from hermes_cli.kanban_db import VALID_LINK_KINDS
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
@@ -190,7 +191,7 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str) -> Dict[str
     uri = "file:" + urllib.parse.quote(fs_path) + "?mode=ro"
 
     try:
-        conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+        conn = _ssr.connect_tracked(uri, tracking_path=fs_path, uri=True, isolation_level=None)
     except sqlite3.Error as exc:
         raise StageReadError(f"linear stage read: could not open stage read-only ({exc})") from exc
     try:

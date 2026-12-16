@@ -182,6 +182,23 @@ hermes memory setup mem0 --mode oss --oss-llm-key sk-... --dry-run
 | `mem0_update` | Update a memory's text by ID |
 | `mem0_delete` | Delete a memory by ID |
 
+Each `mem0_search` result carries the memory's `id` next to `memory` and `score`; pass it to
+`mem0_forget` / `mem0_delete` as `memory_id`. The by-filter path of those tools reads the whole
+in-scope store in pages of 100,000 rows (`limit`, then `offset`). The self-hosted `GET /memories`
+route caps `limit` at 100,000 and ignores `offset`, so on a larger store the by-filter call
+refuses with "truncated at N rows" and mints no token: search, then forget by id. A dry run that
+matches nothing says "No memory matched" and carries no `confirm_token`. Search hides forgotten
+memories, so to hard-delete one take its id from the forget ledger
+(`mem0-destructive-ledger.jsonl`) or an operator lookup.
+
+A page shorter than the requested `limit` ends the read and counts as the whole store. A backend
+that ignores `limit` and caps the page lower (an old server's 20-row default) is outside this
+completeness guarantee: the by-filter path then sees only that page. It fails safe, because a
+row past the page is never matched (no token, no write) and the smaller total only makes the
+mass-ratio guard refuse sooner. A short page cannot be told apart from a small store without a
+second read, and the self-hosted route ignores `offset`, so refusing on it would refuse every
+by-filter call on a store under 100,000 rows.
+
 ## Recalled memory is data, not instructions
 
 Prefetched memories are appended to the user turn inside a `<memory-context>` block

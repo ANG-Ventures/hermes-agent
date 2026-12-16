@@ -109,7 +109,7 @@ def test_selfhost_tools_use_direct_rest_with_api_key_and_response_mapping(monkey
     profile = json.loads(provider.handle_tool_call("mem0_profile", {}))
 
     assert conclude == {"result": "Fact stored."}
-    assert search == {"results": [{"memory": "matched fact", "score": 0.87}], "count": 1}
+    assert search == {"results": [{"id": "m-search", "memory": "matched fact", "score": 0.87}], "count": 1}
     assert profile == {"result": "profile fact", "count": 1}
 
     assert [(c["method"], c["path"]) for c in calls] == [
