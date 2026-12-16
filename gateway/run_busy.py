@@ -376,7 +376,34 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
             _RECORDING.active = False
         if accepted and lock is not None:
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record)
+        if accepted and not internal:
+            _record_person_steer(agent, event)
     return accepted
+
+
+# A person's message steered into the running turn: ``(turn user row, the sender's own text)``. Read by
+# ``tools.session_model_tool`` as consent given in this turn (t_8a0c19d5). Only this gateway path writes it,
+# so a bypassing producer (kanban comment-inject, a delegate result) or text that imitates the steer marker
+# never counts. Entries are tied to the turn by the row's identity and dropped when another turn records.
+PERSON_STEERS_ATTR = "_gateway_person_steers"
+
+
+def _record_person_steer(agent: Any, event: Any) -> None:
+    from gateway.response_filters import display_kind_for_event
+    if agent is None or event is None or display_kind_for_event(event) is not None:
+        return  # no platform message, or a self-injected one (goal, loop, heartbeat, wake)
+    if getattr(getattr(event, "source", None), "is_bot", False):
+        return
+    text = getattr(event, "text", None)
+    row = getattr(agent, "_turn_user_row", None)
+    if not isinstance(text, str) or not text.strip() or row is None:
+        return
+    try:
+        attrs = agent.__dict__
+    except AttributeError:
+        return
+    kept = [e for e in attrs.get(PERSON_STEERS_ATTR) or () if e[0] is row][-(_STEER_ENTRIES_MAX - 1):]
+    attrs[PERSON_STEERS_ATTR] = kept + [(row, text)]
 
 
 def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:

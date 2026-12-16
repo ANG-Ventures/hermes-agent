@@ -94,18 +94,63 @@ def _refusal() -> str | None:
 
 
 def _current_user_text(runner, session_key: str) -> str:
-    """Text the sender wrote in the message that opened the running turn ('' when unknown).
+    """Text the sender wrote in the message that opened the running turn ('' when unknown, and
+    '' for a self-injected turn: a goal continuation, loop, heartbeat or wake is no person's words).
 
     The persisted override is the sender's own text whenever the gateway wrapped the API copy
     (observed group chatter, recovery notes); the turn row is the API copy, read only without one."""
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+    row = getattr(agent, "_turn_user_row", None)
+    if isinstance(row, dict) and row.get("display_kind") == _INTERNAL_TURN_KIND:
+        return ""
     content = getattr(agent, "_persist_user_message_override", None)
     if content is None:
-        row = getattr(agent, "_turn_user_row", None) or {}
         content = row.get("content") if isinstance(row, dict) else None
     if isinstance(content, list):
         content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
-    text = _strip_reply_quote(str(content or ""))
+    return _senders_words(str(content or ""))
+
+
+# gateway.response_filters.INTERNAL_NOTIFICATION_DISPLAY_KIND: the user row of a self-injected turn.
+_INTERNAL_TURN_KIND = "internal_notification"
+# gateway.run_busy.PERSON_STEERS_ATTR: a person's messages the gateway steered into the running turn.
+_PERSON_STEERS_ATTR = "_gateway_person_steers"
+
+
+def _turn_user_texts(runner, session_key: str) -> list:
+    """Every person's message of the running turn, oldest first: the one that opened it, then each
+    one the gateway steered in mid-turn (the out-of-band user messages). Only the gateway's steer
+    path records the latter, from the platform event, so tool output or a page that imitates the
+    steer marker never counts (t_8a0c19d5)."""
+    agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+    row = getattr(agent, "_turn_user_row", None)
+    try:
+        steers = list(agent.__dict__.get(_PERSON_STEERS_ATTR) or ()) if row is not None else []
+    except AttributeError:
+        steers = []
+    texts = [_current_user_text(runner, session_key)]
+    texts += [_senders_words(text) for turn_row, text in steers if turn_row is row]
+    return [t for t in texts if t.strip()]
+
+
+def _newest_say(texts, mentions) -> str:
+    """The newest of *texts* that mentions the setting at all (``mentions(text)``), negated or not:
+    a later message decides over an earlier one ("go fast" ... "no, keep it normal"). '' when none."""
+    if isinstance(texts, str):
+        return texts
+    for text in reversed(list(texts or ())):
+        if mentions(text):
+            return text
+    return ""
+
+
+def _mentions(words: str, text: str) -> bool:
+    return re.search(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", text or "", re.I) is not None
+
+
+def _senders_words(content: str) -> str:
+    """*content* without a reply quote, Discord history backfill, or expanded @file/@url text."""
+    text = _strip_reply_quote(content)
     # Discord history backfill (_prefix_inbound_sender_context) is other people's words, joined
     # before the trigger message as '<backfill>\n\n[New message]\n<text>'.
     marker = text.rfind(_BACKFILL_MARKER)
@@ -178,7 +223,8 @@ def _model_words(model: str) -> str:
 
 def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | None]:
     """``(level, None)`` to pass to ``/reasoning``, or ``(None, refusal)``. ``none`` maps to
-    ``minimal``; the level must be named (not negated) in this turn's user message."""
+    ``minimal``; the level must be named (not negated) in this turn's user message. ``user_text``
+    may be the turn's person messages, oldest first: the newest one naming the level decides."""
     from hermes_constants import REASONING_EFFORT_SYNONYMS, parse_reasoning_effort
 
     raw = (effort or "").strip().lower()
@@ -190,7 +236,8 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
         from agent.i18n import t
         return None, t("gateway.reasoning.unknown_arg", arg=effort)
     level = parsed["effort"]
-    if not user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text):
+    words = _EFFORT_WORDS.get(level, re.escape(level))
+    if not user_asked_for(words, _newest_say(user_text, lambda text: _mentions(words, text))):
         return None, (f"effort '{level}' is set only when the user asks for it in this message; "
                       "ask the user.")
     return level, None
@@ -199,12 +246,16 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
 def normalize_speed(speed: str, user_text: str) -> tuple[str | None, str | None]:
     """``(tier, None)`` to pass to ``/fast``, or ``(None, refusal)``. The tier must be named (not
     negated) in this turn's user message, and no other tier may be: a message naming two tiers is
-    ambiguous and is refused rather than guessed (never a silent downgrade)."""
+    ambiguous and is refused rather than guessed (never a silent downgrade). ``user_text`` may be
+    the turn's person messages, oldest first: the newest one naming any tier decides."""
     raw = re.sub(r"[\s_]+", " ", (speed or "").strip().lower())
     tier = _SPEED_ALIASES.get(raw)
     if tier is None:
         return None, (f"speed '{speed}' is not offered; use fast (priority), ultrafast (ultra fast), "
                       "normal or auto.")
+    if not isinstance(user_text, str):
+        user_text = _newest_say([re.sub(r"\s+", " ", t) for t in user_text or ()],
+                                lambda t: any(_mentions(w, t) for w in _SPEED_WORDS.values()))
     text = re.sub(r"\s+", " ", user_text or "")  # "ultra  fast" is ultra fast, never plain fast
     named = {name for name, words in _SPEED_WORDS.items() if user_asked_for(words, text, denial_after=True)}
     if tier not in named:
@@ -274,6 +325,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
     if not model and not effort and not speed:
         return tool_error("set needs a model, an effort, a speed, or any of them.")
     model_result = None
+    texts = _turn_user_texts(runner, session_key)  # the person's words this turn, oldest first
 
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
@@ -281,7 +333,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
-        if not user_asked_for(_model_words(model), _current_user_text(runner, session_key)):
+        words = _model_words(model)
+        if not user_asked_for(words, _newest_say(texts, lambda text: _mentions(words, text))):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
                               "to a model the user asked for, or ask the user.")
         result, error = runner._preview_agent_model_switch(session_key, model)
@@ -293,13 +346,13 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if getattr(result, "warning_message", None):
             out["model"]["warning"] = result.warning_message
     if effort:
-        level, error = normalize_effort(effort, _current_user_text(runner, session_key))
+        level, error = normalize_effort(effort, texts)
         if error is not None:
             return tool_error(error)
         commands.append(f"/reasoning {level}")
         out["effort"] = {"requested": effort, "level": level}
     if speed:
-        tier, error = normalize_speed(speed, _current_user_text(runner, session_key))
+        tier, error = normalize_speed(speed, texts)
         if error is not None:
             return tool_error(error)
         try:  # the route the tier will run on: the queued model's when one is, else the session's
