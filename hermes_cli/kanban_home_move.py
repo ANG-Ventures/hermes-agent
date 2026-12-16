@@ -101,20 +101,14 @@ def old_home_pointer(
     ids = {s for s in session_ids if s}
     if not ids:
         return None
-    home = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    if home is None or (home[0] or "") in ids:
+    from hermes_cli import kanban_db as kb
+
+    task = kb.get_task(conn, task_id)
+    if task is None or (task.session_id or "") in ids:
         return None
-    moves = []
-    for ev in conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id DESC",
-        (task_id, HOME_MOVED),
-    ):
-        try:
-            p = json.loads(ev[0] or "{}")
-        except (TypeError, ValueError):
-            continue
-        if isinstance(p, dict):
-            moves.append(p)
+    # Newest first: moves[0] names the CURRENT home.
+    moves = [ev.payload for ev in reversed(kb.list_events(conn, task_id))
+             if ev.kind == HOME_MOVED and isinstance(ev.payload, dict)]
     if not any(p.get("previous_session") in ids for p in moves):
         return None
     latest = moves[0]  # the label of the CURRENT home, not of the move this session lost

@@ -51,9 +51,9 @@
    "hermes_cli.kanban_db_notify.add_notify_sub",
    "hermes_cli.kanban_db_notify.card_waker",
    "hermes_cli.kanban_db_notify.list_notify_subs",
+   "hermes_cli.kanban_db_notify.rehome_card",
    "hermes_cli.kanban_db_notify.remove_notify_sub",
    "hermes_cli.kanban_db_workspace.set_workspace_path",
-   "hermes_cli.kanban_home_move.finish_move",
    "hermes_cli.kanban_pause_hold.clear_card",
    "hermes_cli.kanban_pause_hold.holds",
    "hermes_cli.kanban_pause_hold.record_refusal",
@@ -267,11 +267,11 @@
   "hermes_cli.kanban_db_notify.add_notify_sub": "local_only",
   "hermes_cli.kanban_db_notify.card_waker": "local_only",
   "hermes_cli.kanban_db_notify.list_notify_subs": "local_only",
+  "hermes_cli.kanban_db_notify.rehome_card": "local_only",
   "hermes_cli.kanban_db_notify.remove_notify_sub": "local_only",
   "hermes_cli.kanban_db_workspace.set_workspace_path": "local_only",
   "hermes_cli.kanban_handback_new_head.bounce_receipt": "local_policy",
   "hermes_cli.kanban_handback_new_head.bounced_note": "local_policy",
-  "hermes_cli.kanban_home_move.finish_move": "local_only",
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
   "hermes_cli.kanban_live_comments.poster_receipt": "local_policy",
   "hermes_cli.kanban_live_comments.record_context": "local_policy",
@@ -824,12 +824,6 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban.rehome_apply",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 6,
      "kind": "handle",
@@ -867,6 +861,12 @@
     },
     {
      "callee": "hermes_cli.kanban_db.set_task_skills",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db_notify.rehome_card",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2039,39 +2039,10 @@
    ],
    "rehome_apply": [
     {
-     "callee": "hermes_cli.kanban_db.set_task_session",
+     "callee": "hermes_cli.kanban_db_notify.rehome_card",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db_notify.add_notify_sub",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db_notify.card_waker",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db_notify.list_notify_subs",
-     "count": 2,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_home_move.finish_move",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "conn.execute:SELECT",
-     "count": 1,
-     "kind": "raw_sql"
     }
    ]
   },
