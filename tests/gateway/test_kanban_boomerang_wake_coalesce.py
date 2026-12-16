@@ -238,3 +238,152 @@ def test_actionable_rows_are_sent_at_once_beside_held_completions(co, clock, act
     turns = _turns(co)
     assert len(turns) == 1 and _turn_cards(turns[0]) == [tid]
     assert sorted(state.handbacks()) == ["del-00", "del-01"]           # the routine ones still wait
+
+
+# --- review HOLD on 84a111327c82: an admitted batch keeps receipt-only work, never resends -----------
+
+class _Stop(BaseException):
+    """The gateway process stopping mid-drain (not an Exception: nothing on the path may swallow it)."""
+
+
+def _claimed_cluster(env, clock, n: int):  # noqa: F811
+    """``_cluster`` whose rows carry a claim key, as a real dispatch writes them."""
+    state = ah.BoomerangWakeState()
+    cards = []
+    for i in range(n):
+        tid = _card(env, title=f"k{i}")
+        did, key = f"del-k{i:02d}", f"|{tid}|{i}"
+        assert state.claim(key, {"task_id": tid, "state": "terminal"})
+        row = _completion(env, tid, did, created_at=clock.now + i)
+        row["claim_key"] = key
+        _put(state, did, row)
+        cards.append((tid, did, key))
+    return state, cards
+
+
+def _converged(env, state, cards, turns: int) -> None:  # noqa: F811
+    assert len(_turns(env)) == turns, [_turn_cards(t) for t in _turns(env)]
+    carried = [tid for t in _turns(env) for tid in _turn_cards(t)]
+    assert sorted(carried) == sorted(tid for tid, _d, _k in cards)        # no repeat turn
+    for tid, did, key in cards:
+        assert _turn_receipts(tid) == [did], tid                         # exactly one receipt each
+        assert (state.get_claim(key) or {}).get("resurface_delivered") is True, key
+    assert state.handbacks() == {} and state.dead_letters() == {}
+
+
+@pytest.mark.parametrize("stop_at", [0, 1, 2])   # before the first mark, a middle mark, the last mark
+def test_stop_after_admission_before_a_mark_converges_on_restart_without_a_repeat_turn(co, clock, stop_at):  # noqa: F811
+    state, cards = _claimed_cluster(co, clock, 3)
+    real, calls = ah._mark_delivered, []
+
+    def mark(board, tid, did, part):
+        calls.append(did)
+        if len(calls) == stop_at + 1:
+            raise _Stop()
+        return real(board, tid, did, part)
+
+    co["monkeypatch"].setattr(ah, "_mark_delivered", mark)
+    clock.now += ah.COALESCE_WINDOW_S + 1
+    with pytest.raises(_Stop):
+        asyncio.run(ah.reconcile(co["runner"], now=clock.now))
+    assert len(_turns(co)) == 1                                           # the batch was admitted
+    co["monkeypatch"].setattr(ah, "_mark_delivered", real)               # restart: a fresh process
+    co["monkeypatch"].setattr(ah, "_DELIVERING", set())
+    _ticks(co, clock, 5 * TICK_S)
+    _converged(co, ah.BoomerangWakeState(), cards, 1)
+
+
+def test_a_failed_mark_keeps_receipt_only_work_until_the_board_confirms(co, clock):  # noqa: F811
+    state, cards = _claimed_cluster(co, clock, 3)
+    real, failed = ah._mark_delivered, []
+
+    def mark(board, tid, did, part):
+        if did == cards[1][1] and not failed:
+            failed.append(did)
+            raise RuntimeError("board locked")
+        return real(board, tid, did, part)
+
+    co["monkeypatch"].setattr(ah, "_mark_delivered", mark)
+    clock.now += ah.COALESCE_WINDOW_S + 1
+    asyncio.run(ah.reconcile(co["runner"], now=clock.now))
+    assert failed and len(_turns(co)) == 1
+    owed = state.handbacks().get(cards[1][1]) or {}
+    assert owed.get(ah.TURN_RECEIPT) and ah.PART_TURN not in (owed.get("parts") or [])   # receipt-only
+    _ticks(co, clock, 5 * TICK_S)
+    _converged(co, state, cards, 1)
+
+
+def test_concurrent_full_and_targeted_drains_over_two_homes_send_each_card_once(co, clock):  # noqa: F811
+    store = co["runner"].session_store
+    other = store.get_or_create_session(SessionSource(
+        platform=Platform.DISCORD, chat_id=CHAT2, chat_type="group", user_id=HUMAN))
+    real_row = hr.read_session_row
+    extra = {other.session_id: {"session_key": other.session_key, "profile_name": "default",
+                                "origin_json": json.dumps({"platform": "discord", "chat_id": CHAT2,
+                                                           "chat_type": "group", "user_id": HUMAN})}}
+    co["monkeypatch"].setattr(hr, "read_session_row", lambda sid: extra.get(sid) or real_row(sid))
+    state = ah.BoomerangWakeState()
+    mine, theirs = [], []
+    for i in range(3):
+        tid = _card(co, title=f"a{i}")
+        _put(state, f"del-a{i}", _completion(co, tid, f"del-a{i}", created_at=clock.now + i))
+        mine.append((tid, f"del-a{i}"))
+        tid = _card(co, title=f"b{i}")
+        _put(state, f"del-b{i}", _completion(co, tid, f"del-b{i}", created_at=clock.now + i,
+                                             home_sid=other.session_id, chat=CHAT2))
+        theirs.append((tid, f"del-b{i}"))
+    real_resurface = ah.resurface
+    spawned: list = []
+
+    async def slow(runner, entry, *a, **k):
+        if not spawned:   # the full drain has grouped both homes and is sending the first: the targeted
+            # drains start now, so the full drain's snapshot of the second home is stale when it gets there
+            spawned.extend(asyncio.ensure_future(ah.deliver_handbacks(co["runner"], state, delegation_id=d))
+                           for d in (theirs[1][1], mine[2][1]))
+        await asyncio.sleep(0.3 if entry.get("home_sid") == other.session_id else 0.05)
+        return await real_resurface(runner, entry, *a, **k)
+
+    co["monkeypatch"].setattr(ah, "resurface", slow)
+    clock.now += ah.COALESCE_WINDOW_S + 1
+
+    async def drains():
+        await ah.deliver_handbacks(co["runner"], state, paced=True)
+        await asyncio.gather(*spawned)
+
+    asyncio.run(drains())
+    assert spawned
+    _ticks(co, clock, 5 * TICK_S)
+    carried = [tid for t in _turns(co) for tid in _turn_cards(t)]
+    assert sorted(carried) == sorted(tid for tid, _d in mine + theirs), carried   # each card once
+    for tid, did in mine + theirs:
+        assert _turn_receipts(tid) == [did]
+    by_key: dict = {}
+    for t in _turns(co):
+        by_key.setdefault(t.metadata["gateway_session_key"], []).extend(_turn_cards(t))
+    assert sorted(by_key[co["group"].session_key]) == sorted(t for t, _d in mine)   # never mixed
+    assert sorted(by_key[other.session_key]) == sorted(t for t, _d in theirs)
+    assert state.handbacks() == {}
+
+
+def test_a_completion_arriving_during_a_flush_joins_the_next_batch(co, clock):  # noqa: F811
+    state, cards = _cluster(co, clock, 2)
+    late = _card(co, title="late")
+    real_resurface, injected = ah.resurface, []
+
+    async def inject(*a, **k):
+        if not injected:
+            injected.append(late)
+            _put(state, "del-late", _completion(co, late, "del-late", created_at=clock.now))
+        return await real_resurface(*a, **k)
+
+    co["monkeypatch"].setattr(ah, "resurface", inject)
+    clock.now += ah.COALESCE_WINDOW_S + 1
+    asyncio.run(ah.reconcile(co["runner"], now=clock.now))
+    assert injected and len(_turns(co)) == 1                              # the late one did not go alone
+    assert "del-late" in state.handbacks() and co["adapter"].sent == []
+    tid2 = _card(co, title="next")
+    _put(state, "del-next", _completion(co, tid2, "del-next", created_at=clock.now + 5))
+    _ticks(co, clock, ah.COALESCE_WINDOW_S + 2 * TICK_S)
+    turns = _turns(co)
+    assert len(turns) == 2 and sorted(_turn_cards(turns[1])) == sorted([late, tid2])
+    assert state.handbacks() == {}

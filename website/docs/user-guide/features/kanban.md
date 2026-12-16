@@ -1211,7 +1211,12 @@ turn that names every card and carries each card's own text. A turn with a
 single card reads the same as before. The reconcile tick flushes the turns, so a
 lone turn still leaves after the window with no later arrival. Each delegation
 keeps its own pending row and its own `boomerang_handback_delivered` receipt.
-Pending rows survive a restart, and the next tick flushes them. When the
+Pending rows survive a restart, and the next tick flushes them. Once the home
+admits a coalesced turn, every card in it is recorded as owing only its receipt
+(`turn_receipt_owed`) before any receipt is written. A restart or a failed board
+write in between leaves that work for the next drain, which writes the missing
+receipts and never sends the turn again. A completion that arrives while a turn
+is being sent waits for the next batch. When the
 coalesced turn is refused, each row records the attempt and retries alone under
 the normal handback backoff. Every other handback goes out at once, as before:
 surfaces, failures, blocked/review/human rows, `operator:` homes, and any row

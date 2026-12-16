@@ -2538,6 +2538,10 @@ async def deliver_handbacks(runner: Any, state: BoomerangWakeState, *,
     it waits. A permanent send error, or a part still undeliverable DEAD_LETTER_AFTER_S after the row
     was created, moves to ``dead_letters``. The kill switch (``backoff_enabled``) turns all of it off."""
     rows = await asyncio.to_thread(state.handbacks)
+    owed = [d for d, r in rows.items() if r.get(TURN_RECEIPT) and delegation_id in (None, d)]
+    if owed:   # an admitted coalesced turn whose receipts a stop or failed mark left behind: no resend
+        await _settle_receipts(state, owed)
+        rows = await asyncio.to_thread(state.handbacks)
     backoff = await asyncio.to_thread(backoff_enabled)
     now = _time.time()
     sent = 0
@@ -2550,6 +2554,8 @@ async def deliver_handbacks(runner: Any, state: BoomerangWakeState, *,
     for did, row in rows.items():
         if (delegation_id is not None and did != delegation_id) or did in _DELIVERING or did in held:
             continue
+        if row.get(TURN_RECEIPT) or (window > 0 and coalescible(row)):
+            continue   # receipt still owed; or a completion that arrived mid-flush waits for the next batch
         if paced and backoff and not _due(row, now):
             continue
         _DELIVERING.add(did)
@@ -2575,6 +2581,7 @@ async def deliver_handbacks(runner: Any, state: BoomerangWakeState, *,
 COALESCE_WINDOW_S = 90.0
 COALESCE_MAX = 10
 COALESCE_STOP_FILE = "boomerang-coalesce.disabled"   # present = one turn per completion, as before
+TURN_RECEIPT = "turn_receipt_owed"   # row field: coalesced turn admitted, its board receipt/claim not yet
 
 
 def coalesce_window_s() -> float:
@@ -2644,52 +2651,99 @@ async def _coalesce(runner: Any, state: BoomerangWakeState, rows: dict, now: flo
 
 
 async def _flush_batch(runner: Any, state: BoomerangWakeState, chunk: list, now: float) -> tuple:
-    """Send ONE turn for ``chunk`` (same home). Success: each row drops its turn part (one state write) and gets
-    its own board receipt; its line part then goes the usual way. Refused: each row records the attempt and
-    from then on retries alone under the t_827d5940 backoff (``coalescible`` needs attempts == 0)."""
-    dids = [did for did, _row in chunk]
-    _DELIVERING.update(dids)
+    """Send ONE turn for ``chunk`` (same home). The chunk is reserved in ``_DELIVERING`` and re-read from the
+    state file first, so a member another drain holds, or already flushed, is left out (review a111a741015c).
+    Admitted: ONE state write moves every member to receipt-only work (``TURN_RECEIPT``, turn part gone), so
+    nothing after admission resends the turn; each board receipt + claim flag then settles that work
+    (``_settle_receipt``), and a stop or failed mark leaves it for the next drain (review 2b0191aa4a2f).
+    Refused: each member records the attempt and from then on retries alone under the t_827d5940 backoff
+    (``coalescible`` needs attempts == 0)."""
+    dids = [did for did, _row in chunk if did not in _DELIVERING]
+    _DELIVERING.update(dids)   # check + reserve with no await between: one drain per member
     try:
-        batch = []
-        for did, row in chunk:
+        live = await asyncio.to_thread(state.handbacks)
+        batch, owed = [], {}
+        for did in dids:
+            row = live.get(did)
+            if not isinstance(row, dict) or not coalescible(row):
+                continue   # flushed, retried or dropped since the caller's snapshot
             try:
                 done = await asyncio.to_thread(_board_delivered, row.get("board"), row["task_id"], did)
             except Exception as exc:   # unreadable board: send; the state row still dedupes
                 logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
                 done = set()
-            if PART_TURN not in done:
+            if PART_TURN in done:   # receipted before a stop: settle, never resend
+                owed[did] = {"parts": [p for p in row.get("parts") or [] if p != PART_TURN], TURN_RECEIPT: True}
+            else:
                 batch.append((did, row))
-        if not batch:
-            return 0, set()   # every turn already receipted: the per-row drain settles the lines
-        entries = [dict(row, delegation_id=did) for did, row in batch]
-        fail: dict = {}
-        token = _SEND_FAILURE.set(fail)
-        try:
-            ok = await resurface(runner, entries[0], coalesced_text(entries), batch=entries)
-        finally:
-            _SEND_FAILURE.reset(token)
-        if not ok:
-            await asyncio.to_thread(state.update_handbacks, {
-                did: {"attempts": int(row.get("attempts") or 0) + 1, "last_attempt_at": now} for did, row in batch})
-            logger.info("kanban boomerang-wake: coalesced turn of %d not delivered (%s); each retries alone: %s",
-                        len(batch), fail.get("error") or "refused", " ".join(did for did, _row in batch))
-            return 0, {did for did, _row in batch}
-        await asyncio.to_thread(state.update_handbacks, {
-            did: {"parts": [p for p in row.get("parts") or [] if p != PART_TURN], "coalesced": len(batch)}
-            for did, row in batch})
-        for did, row in batch:
+        sent = 0
+        if batch:
+            entries = [dict(row, delegation_id=did) for did, row in batch]
+            fail: dict = {}
+            token = _SEND_FAILURE.set(fail)
             try:
-                await asyncio.to_thread(_mark_delivered, row.get("board"), row["task_id"], did, PART_TURN)
-            except Exception as exc:   # the state row above already records it
-                logger.warning("kanban boomerang-wake: delivered marker for %s not written: %s", row["task_id"], exc)
-            if row.get("claim_key"):
-                await asyncio.to_thread(state.update_claim, row["claim_key"], resurface_delivered=True)
-        if len(batch) > 1:
-            logger.info("kanban boomerang-wake: %d completion turns coalesced into one for home %s: %s", len(batch),
-                        batch[0][1].get("home_sid"), " ".join(str(r.get("task_id")) for _d, r in batch))
-        return len(batch), set()
+                ok = await resurface(runner, entries[0], coalesced_text(entries), batch=entries)
+            finally:
+                _SEND_FAILURE.reset(token)
+            if not ok:
+                await asyncio.to_thread(state.update_handbacks, {
+                    did: {"attempts": int(row.get("attempts") or 0) + 1, "last_attempt_at": now} for did, row in batch})
+                logger.info("kanban boomerang-wake: coalesced turn of %d not delivered (%s); each retries alone: %s",
+                            len(batch), fail.get("error") or "refused", " ".join(did for did, _row in batch))
+                if owed:
+                    await asyncio.to_thread(state.update_handbacks, owed)
+                    await _settle_receipts(state, list(owed), held=True)
+                return 0, {did for did, _row in batch}
+            owed.update({did: {"parts": [p for p in row.get("parts") or [] if p != PART_TURN], TURN_RECEIPT: True,
+                               "coalesced": len(batch)} for did, row in batch})
+            sent = len(batch)
+            if len(batch) > 1:
+                logger.info("kanban boomerang-wake: %d completion turns coalesced into one for home %s: %s",
+                            len(batch), batch[0][1].get("home_sid"),
+                            " ".join(str(r.get("task_id")) for _d, r in batch))
+        if owed:
+            await asyncio.to_thread(state.update_handbacks, owed)   # the admission, durably: before any mark
+            await _settle_receipts(state, list(owed), held=True)
+        return sent, set()
     finally:
         _DELIVERING.difference_update(dids)
+
+
+def _settle_receipt(state: BoomerangWakeState, delegation_id: str) -> bool:
+    """Finish one admitted member's receipt-only work: its board receipt (written once: read first), its claim
+    flag, then the ``TURN_RECEIPT`` flag (the row drops when no part is left). False leaves the work owed."""
+    row = state.handbacks().get(delegation_id)
+    if not isinstance(row, dict) or not row.get(TURN_RECEIPT):
+        return True
+    try:
+        if PART_TURN not in _board_delivered(row.get("board"), row["task_id"], delegation_id):
+            _mark_delivered(row.get("board"), row["task_id"], delegation_id, PART_TURN)
+    except Exception as exc:
+        logger.warning("kanban boomerang-wake: turn receipt for %s not written yet (%s); retried next drain",
+                       row.get("task_id"), exc)
+        return False
+    if row.get("claim_key"):
+        state.update_claim(row["claim_key"], resurface_delivered=True)
+    if row.get("parts"):
+        state.update_handback(delegation_id, **{TURN_RECEIPT: False})
+    else:
+        state.drop_handback(delegation_id)
+    return True
+
+
+async def _settle_receipts(state: BoomerangWakeState, dids: list, *, held: bool = False) -> None:
+    """``_settle_receipt`` for each member; never a send. ``held``: the caller already reserved them;
+    otherwise a member another drain holds is skipped (that drain settles it)."""
+    for did in dids:
+        if not held:
+            if did in _DELIVERING:
+                continue
+            _DELIVERING.add(did)
+        try:
+            await asyncio.to_thread(_settle_receipt, state, did)
+        finally:
+            if not held:
+                _DELIVERING.discard(did)
 
 
 def notice_stuck_handbacks(state: BoomerangWakeState, now: float) -> int:
