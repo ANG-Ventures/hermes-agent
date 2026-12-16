@@ -1429,6 +1429,8 @@ class GatewayBusySessionMixin:
                     return "held"
                 awaited = awaited or bool(self._busy_steer_image_paths(event))
                 steer_text = await self._prepare_busy_steer_payload(event, session_key)
+                if steer_text and self._route_setting_own_turn(event, session_key):
+                    return "unsteerable"
                 if steer_text and awaited and not self._busy_steer_turn_still_live(session_key, running_agent):
                     # The turn ended while this follow-up waited or was prepared. A steer now would
                     # sit in a finished agent's buffer (turn_finalizer already drained it) and
@@ -1477,7 +1479,33 @@ class GatewayBusySessionMixin:
         those keep their own turn."""
         if getattr(event, "internal", False) or event.get_command():
             return
+        if getattr(event, self._ROUTE_SETTING_TURN_ATTR, False):
+            return
         setattr(event, self._STEER_WHEN_LIVE_ATTR, True)
+
+    # A person's follow-up that mentions model, effort or speed runs as its own turn, never inside
+    # the running one (owner ruling 2026-12-15, t_8a0c19d5): session_model's opener-consent check
+    # then reads it as that turn's opening message, from its own sender. A false match only makes
+    # the message wait for the current turn to end; it never changes whether a switch is allowed.
+    _ROUTE_SETTING_TURN_ATTR = "_gateway_route_setting_turn"
+
+    def _route_setting_own_turn(self, event: MessageEvent, session_key: str) -> bool:
+        """True (and *event* marked) when *event* is a person's message whose own words (text or
+        caption, and a voice transcript once made) mention a model/effort/speed setting; an image's
+        description and path are not its words. Bots and internal events keep today's path."""
+        if getattr(event, "internal", False) or getattr(getattr(event, "source", None), "is_bot", False):
+            return False
+        from gateway.route_setting_mention import mentions_route_setting
+        words = f"{event.text or ''}\n{getattr(event, '_gateway_pending_stt_text', None) or ''}"
+        if not mentions_route_setting(words):
+            return False
+        with contextlib.suppress(Exception):
+            setattr(event, self._ROUTE_SETTING_TURN_ATTR, True)
+            setattr(event, self._STEER_WHEN_LIVE_ATTR, False)
+        logger.info("PRIORITY follow-up names a model/effort/speed setting session=%s msg_id=%s: "
+                    "queued as its own turn", session_key, getattr(event, "message_id", None))
+        inbox_log.log_disposition("held", session_key, event, path="route_setting_own_turn")
+        return True
 
     @classmethod
     def _steer_ref_pending(cls, item: Any, running_agent: Any) -> bool:
@@ -1599,7 +1627,7 @@ class GatewayBusySessionMixin:
                 # answered with the old text. Paths are left out here: preparation may re-home them.
                 before = self._queued_item_snapshot(event, media_paths=False)
                 steer_text = await self._prepare_busy_steer_payload(event, session_key)
-                if not steer_text:
+                if not steer_text or self._route_setting_own_turn(event, session_key):
                     with contextlib.suppress(Exception):
                         setattr(event, self._STEER_WHEN_LIVE_ATTR, False)   # it waits for its own turn
                     return "unsteerable"
@@ -1857,6 +1885,7 @@ class GatewayBusySessionMixin:
             effective_mode == "interrupt" and plain_text and agent_live
             and getattr(running_agent, "_supports_active_turn_redirect", False) is True
             and hasattr(running_agent, "redirect")
+            and not self._route_setting_own_turn(event, session_key)
         ):
             if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source)):
                 # Not redirected: the caller queues this event behind the earlier one and interrupts.
