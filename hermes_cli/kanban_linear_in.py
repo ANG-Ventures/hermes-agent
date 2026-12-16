@@ -34,14 +34,12 @@ own events (``edited``, ``reprioritized``, ``commented``) on an existing card, n
 """
 from __future__ import annotations
 
-import contextlib
-import fcntl
-import os
 import re
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Iterator, Optional, Protocol
+from typing import Optional, Protocol
 
+from hermes_cli.kanban_linear_rebuild import board_sync_lock   # the one per-board sync lock (S3)
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_intake as intake
@@ -58,7 +56,6 @@ _DDL = (
     "CREATE TRIGGER IF NOT EXISTS linear_in_comments_gc AFTER DELETE ON tasks BEGIN"
     " DELETE FROM linear_in_comments WHERE task_id = OLD.id; END",
 )
-LOCK_SUFFIX = ".linear-sync.lock"   # same lock file as the OUT side and unenrol: one lock per board
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
@@ -127,17 +124,6 @@ def board_path(conn) -> str:
         if row[1] == "main" and row[2]:
             return str(row[2])
     raise LinearInError("linear in: the board connection has no named main file")
-
-
-@contextlib.contextmanager
-def board_sync_lock(path: str) -> Iterator[None]:
-    """The board sync lock, always exclusive (operator S3): serializes send, poll, rebuild and unenrol."""
-    fd = os.open(os.fspath(path) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)   # releases the flock
 
 
 def _setup(conn, enrollment: InEnrollment) -> None:

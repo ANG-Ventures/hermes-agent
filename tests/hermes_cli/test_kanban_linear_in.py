@@ -17,6 +17,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as lin
 from hermes_cli import kanban_linear_intake as intake
+from hermes_cli import kanban_linear_rebuild as rb
 
 ROOT = Path(__file__).resolve().parents[2]
 WS, TEAM, USER = "ws-synthetic", "team-kan", "user-0001"
@@ -339,7 +340,7 @@ def test_unenrolled_board_fails_closed(tmp_path, monkeypatch):
 # --- S3: one exclusive board lock ---------------------------------------------------------------------------------
 
 def _lock_is_held(conn) -> bool:
-    fd = os.open(lin.board_path(conn) + lin.LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(lin.board_path(conn) + rb.LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return False
