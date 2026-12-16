@@ -164,6 +164,28 @@ def test_candidate_held_by_an_unrelated_task_or_archived_record(board, monkeypat
     assert _tasks(board) == 1 and _receipts(board) == 0  # no random retry, no alias
 
 
+@pytest.mark.parametrize("archived", [False, True])
+def test_occupied_candidate_is_held_not_moratorium_refused(board, archived):
+    """Prism f11cf3bfc1b2: with the mint moratorium on, an occupied candidate is still HELD with the contested id
+    (occupancy is read before any mint), while a free candidate stays refused and writes nothing."""
+    conn = kb.connect(board)
+    cand = _spec(ENR, ISSUE_A)
+    _occupy(conn, cand)
+    if archived:
+        assert kb.archive_task(conn, cand)
+    flag = kb.mint_moratorium_flag()
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.touch()
+    status = "archived" if archived else "ready"
+    r = li.intake_issue(conn, ENR, _ev(ISSUE_A))
+    assert r == li.IntakeResult(li.HELD, "", f"candidate_occupied:tasks:{status}", cand)
+    assert _tasks(board) == 1 and _receipts(board) == 0
+    with pytest.raises(kb.MintMoratoriumError):  # a free candidate: the policy still applies
+        li.intake_issue(conn, ENR, _ev(ISSUE_B))
+    assert _tasks(board) == 1 and _receipts(board) == 0
+    assert conn.execute("SELECT COUNT(*) FROM tasks WHERE id = ?", (_spec(ENR, ISSUE_B),)).fetchone()[0] == 0
+
+
 def test_candidate_held_by_a_purged_receipt_tombstone(board):
     conn = kb.connect(board)
     r1 = li.intake_issue(conn, SYN, _ev(COLLIDE_1, enr=SYN, title="secret"))

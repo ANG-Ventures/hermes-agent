@@ -51,7 +51,8 @@ same transaction, no random fallback). The order of checks, all under the one wr
    never remapped or shortened); its tombstone (``purged_at``) is HELD even if a card with that id reappears;
 2. the candidate named by ANOTHER receipt (live or tombstone) is HELD ``candidate_held_by_receipt``;
 3. the candidate used by any task row (archived included) or task history row (a leftover signing grant
-   included) is HELD ``candidate_occupied``.
+   included) is HELD ``candidate_occupied``. This is read before the mint, so a mint-policy refusal (e.g. the
+   moratorium) applies only to a free candidate and never masks a collision.
 
 A held collision returns ``task_id=""`` and the contested id in ``candidate``: the occupant is never returned as
 this issue's card, and no random id or alias is tried. With 32 bits two distinct issues can share a candidate (the
@@ -321,6 +322,10 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
         candidate = candidate_task_id(enrollment, issue_id)
         if conn.execute("SELECT 1 FROM linear_intake_receipts WHERE task_id = ?", (candidate,)).fetchone():
             return IntakeResult(HELD, "", "candidate_held_by_receipt", candidate)
+        # Occupancy before any mint (Prism f11cf3bfc1b2): a mint-policy refusal must not mask a collision.
+        occupant = kb._fixed_id_occupant(conn, candidate)
+        if occupant:
+            return IntakeResult(HELD, "", f"candidate_occupied:{occupant}", candidate)
         try:
             task_id = kb.create_task(
                 conn,
