@@ -17,10 +17,12 @@ Inputs (all already verified, complete and bounded by the caller; nothing here v
 
 Every input check (both helpers plus the text checks) runs BEFORE any SQL. Then one explicit
 ``BEGIN IMMEDIATE`` ... ``COMMIT`` covers schema setup and every row, using single ``execute`` calls (never
-``executescript``, which commits implicitly). Any failure rolls the whole transaction back, schema included.
+``executescript``, which commits implicitly); every DDL and INSERT names ``main.`` explicitly. Any failure
+rolls the whole transaction back, schema included.
 
 Refused (:class:`StageStateError`, nothing written): an object that is not a ``sqlite3.Connection``, a connection
-already inside a transaction (including ``autocommit=False``), an attached database, an operational board DB
+already inside a transaction (including ``autocommit=False``), an attached database, a nonempty ``temp`` schema
+(a temp table would shadow the staging writes), an operational board DB
 (``tasks`` present), a populated stage, or any other existing schema object. The emptiness check runs under the
 write lock, so of two racing stagers exactly one wins; the other is refused (populated, or busy).
 
@@ -43,7 +45,7 @@ _PREFIX = "linear_stage_"
 _OPERATIONAL_MARKERS = ("tasks", "task_links", "task_runs", "task_events")
 
 _DDL = (
-    "CREATE TABLE linear_stage_batch ("
+    "CREATE TABLE main.linear_stage_batch ("
     " id INTEGER PRIMARY KEY CHECK (id = 1),"
     " schema_version INTEGER NOT NULL,"
     " enrollment_id TEXT NOT NULL,"
@@ -51,7 +53,7 @@ _DDL = (
     " team_id TEXT NOT NULL,"
     " card_count INTEGER NOT NULL,"
     " edge_count INTEGER NOT NULL)",
-    "CREATE TABLE linear_stage_cards ("
+    "CREATE TABLE main.linear_stage_cards ("
     " task_id TEXT PRIMARY KEY,"
     " issue_id TEXT NOT NULL UNIQUE,"
     " origin TEXT NOT NULL CHECK (origin IN ('native', 'migrated')),"
@@ -60,7 +62,7 @@ _DDL = (
     " status TEXT NOT NULL CHECK (status = 'blocked'),"
     " assignee TEXT CHECK (assignee IS NULL),"
     " execution_permitted INTEGER NOT NULL CHECK (execution_permitted = 0))",
-    "CREATE TABLE linear_stage_edges ("
+    "CREATE TABLE main.linear_stage_edges ("
     " parent_task_id TEXT NOT NULL REFERENCES linear_stage_cards(task_id),"
     " child_task_id TEXT NOT NULL REFERENCES linear_stage_cards(task_id),"
     " kind TEXT NOT NULL,"
@@ -116,7 +118,10 @@ def _check_target(conn: sqlite3.Connection) -> None:
     dbs = [row[1] for row in conn.execute("PRAGMA database_list")]
     if any(name not in ("main", "temp") for name in dbs):
         raise StageStateError("linear stage: connection has an attached database; refused")
-    names = {row[0] for row in conn.execute("SELECT name FROM main.sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+    temp = [n for (n,) in conn.execute("SELECT name FROM temp.sqlite_master") if not n.startswith("sqlite_")]
+    if temp:   # a temp table named like a staging table would absorb the writes and fake a success
+        raise StageStateError(f"linear stage: connection has a nonempty temp schema ({len(temp)} objects); refused")
+    names = {n for (n,) in conn.execute("SELECT name FROM main.sqlite_master") if not n.startswith("sqlite_")}
     if names & set(_OPERATIONAL_MARKERS):
         raise StageStateError("linear stage: this is an operational board database; refused")
     if any(n.startswith(_PREFIX) for n in names):
@@ -149,17 +154,17 @@ def stage_batch(conn: sqlite3.Connection, enrollment: li.Enrollment, issues: Ite
         _check_target(conn)
         for ddl in _DDL:
             conn.execute(ddl)
-        conn.execute("INSERT INTO linear_stage_batch (id, schema_version, enrollment_id, workspace_id, team_id, "
+        conn.execute("INSERT INTO main.linear_stage_batch (id, schema_version, enrollment_id, workspace_id, team_id, "
                      "card_count, edge_count) VALUES (1, ?, ?, ?, ?, ?, ?)",
                      (SCHEMA_VERSION, enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id,
                       len(plan.entries), len(projection.latest)))
         for entry in plan.entries:
             title, description = exact[entry.issue_id]
-            conn.execute("INSERT INTO linear_stage_cards (task_id, issue_id, origin, title, description, status, "
+            conn.execute("INSERT INTO main.linear_stage_cards (task_id, issue_id, origin, title, description, status, "
                          "assignee, execution_permitted) VALUES (?, ?, ?, ?, ?, ?, NULL, 0)",
                          (entry.task_id, entry.issue_id, entry.origin, title, description, STAGED_STATUS))
         for parent, child, kind, revision, present in projection.latest:
-            conn.execute("INSERT INTO linear_stage_edges (parent_task_id, child_task_id, kind, revision, present) "
+            conn.execute("INSERT INTO main.linear_stage_edges (parent_task_id, child_task_id, kind, revision, present) "
                          "VALUES (?, ?, ?, ?, ?)", (parent, child, kind, revision, int(present)))
         conn.execute("COMMIT")
     except BaseException:

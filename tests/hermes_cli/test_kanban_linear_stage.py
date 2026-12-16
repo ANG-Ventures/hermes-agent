@@ -77,7 +77,7 @@ class RecordingConn(sqlite3.Connection):
 
     def execute(self, sql, *params):
         self.sql.append(sql)
-        if sql.startswith("INSERT INTO linear_stage_edges"):
+        if sql.startswith("INSERT INTO main.linear_stage_edges"):
             self.edge_inserts += 1
             if self.edge_inserts == self.fail_edge_at:
                 raise sqlite3.OperationalError("injected: final edge write aborted")
@@ -91,7 +91,7 @@ def raw(path: Path):
     """Independent read: new connection, raw rows, sorted."""
     c = sqlite3.connect(path)
     try:
-        names = sorted(r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))
+        names = sorted(n for (n,) in c.execute("SELECT name FROM sqlite_master") if not n.startswith("sqlite_"))
         out = {"objects": names}
         if "linear_stage_batch" in names:
             out["batch"] = c.execute("SELECT id, schema_version, enrollment_id, workspace_id, team_id, card_count, "
@@ -168,7 +168,7 @@ def test_aborted_final_edge_write_leaves_zero_state(tmp_path):
     with pytest.raises(sqlite3.OperationalError, match="injected"):
         stage(conn)
     # the fault fired after every card insert and the earlier edge inserts ran
-    assert sum(s.startswith("INSERT INTO linear_stage_cards") for s in conn.sql) == 3
+    assert sum(s.startswith("INSERT INTO main.linear_stage_cards") for s in conn.sql) == 3
     assert conn.edge_inserts == 3
     assert conn.in_transaction is False
     conn.close()
@@ -246,6 +246,8 @@ def test_ambient_transaction_refused(tmp_path):
     assert raw(path) == {"objects": []}
 
 
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "autocommit"),
+                    reason="sqlite3 autocommit attribute needs Python 3.12+")
 def test_autocommit_false_connection_refused(tmp_path):
     conn = sqlite3.connect(tmp_path / "stage.db", autocommit=False)
     with pytest.raises(StageStateError, match="transaction"):
@@ -289,6 +291,47 @@ def test_foreign_schema_and_attached_db_refused(tmp_path):
         stage(conn)
     conn.close()
     assert raw(empty) == {"objects": []}
+
+
+@pytest.mark.parametrize("shadow", ["linear_stage_batch", "linear_stage_cards", "linear_stage_edges", "scratch"])
+def test_nonempty_temp_schema_refused_and_file_unchanged(tmp_path, shadow):
+    # A temp table named like a staging table shadows unqualified writes: the call would report success while the
+    # file on disk stays incomplete. Any temp object is refused; the reopened file must hold nothing.
+    path = tmp_path / "stage.db"
+    conn = sqlite3.connect(path, factory=RecordingConn)
+    cols = {"linear_stage_batch": "(id, schema_version, enrollment_id, workspace_id, team_id, card_count, edge_count)",
+            "linear_stage_cards": "(task_id, issue_id, origin, title, description, status, assignee, "
+                                  "execution_permitted)",
+            "linear_stage_edges": "(parent_task_id, child_task_id, kind, revision, present)"}.get(shadow, "(x)")
+    conn.execute(f"CREATE TEMP TABLE {shadow} {cols}")
+    conn.sql.clear()
+    with pytest.raises(StageStateError, match="temp"):
+        stage(conn)
+    assert not any(s.startswith(("CREATE", "INSERT")) for s in conn.sql)
+    assert conn.in_transaction is False
+    conn.close()
+    assert raw(path) == {"objects": []}
+
+
+def test_all_staging_writes_are_main_qualified(tmp_path):
+    conn = sqlite3.connect(tmp_path / "stage.db", factory=RecordingConn)
+    stage(conn)
+    conn.close()
+    writes = [s for s in conn.sql if s.split()[0] in ("CREATE", "INSERT")]
+    assert writes and all(s.startswith(("CREATE TABLE main.linear_stage_", "INSERT INTO main.linear_stage_"))
+                          for s in writes), writes
+
+
+def test_sqlite_prefix_lookalike_schema_refused(tmp_path):
+    # `LIKE 'sqlite_%'` treats `_` as a wildcard and would wave `sqliteX` through as internal.
+    path = tmp_path / "other.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE sqliteX (x)")
+    conn.commit()
+    with pytest.raises(StageStateError, match="not empty"):
+        stage(conn)
+    conn.close()
+    assert raw(path)["objects"] == ["sqliteX"]
 
 
 def test_non_connection_refused():
