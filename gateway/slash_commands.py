@@ -3976,7 +3976,13 @@ class GatewaySlashCommandsMixin(
                 # "once" and "always" both proceed — there is no persistent
                 # opt-out for selection guards (each guarded switch should be
                 # an explicit decision).
-                return await self._owned_model_selection(event.source, _finish_switch)
+                if _command_profile_home is None:
+                    return await self._owned_model_selection(event.source, _finish_switch)
+                # The button runs outside the command's profile scope; re-enter it so the
+                # --reasoning --global write lands in the same profile as the model (t_d61d063b).
+                from gateway.run import _profile_runtime_scope
+                with _profile_runtime_scope(_command_profile_home):
+                    return await self._owned_model_selection(event.source, _finish_switch)
 
             _p = self._typed_command_prefix_for(event.source.platform)
             return await self._request_slash_confirm(

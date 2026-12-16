@@ -225,3 +225,34 @@ async def test_session_model_tool_effort_needs_the_users_words(tmp_path, monkeyp
     assert out.get("status") == "queued", out
     assert h.runner._session_model_overrides[h.key()]["model"] == "gpt-5.5"
     assert _effort(h) == effort
+
+
+@pytest.mark.asyncio
+async def test_button_approved_global_pick_saves_effort_to_the_commands_profile(tmp_path, monkeypatch):
+    # Prism e5e726459fb5 (round 3): the confirm button runs outside the command's profile scope, so
+    # the --reasoning --global write must re-enter the routed profile like the model save does.
+    import types
+    h = _harness(tmp_path, monkeypatch)
+    prof_b = tmp_path / "profile-b"
+    prof_b.mkdir()
+    (prof_b / "config.yaml").write_text(h.cfg_path.read_text())
+    from types import SimpleNamespace
+    h.runner.config = SimpleNamespace(multiplex_profiles=True)
+    h.runner._resolve_profile_home_for_source = lambda source: prof_b
+    captured = {}
+
+    async def confirm(**kw):
+        captured["handler"] = kw["handler"]
+        return "cost confirmation requested"
+
+    h.runner._request_slash_confirm = confirm
+    monkeypatch.setattr("hermes_cli.model_selection_guards.combined_selection_warning",
+                        lambda model, **kw: types.SimpleNamespace(title="data", message="data"))
+    await _run(h, "/model gpt-5.5 --global --reasoning high", "cost confirmation requested")
+    reply = await captured["handler"]("once")  # the button: no profile scope around it
+    assert _switched("gpt-5.5") in reply
+    await _drained(h)
+    cfg_b = yaml.safe_load((prof_b / "config.yaml").read_text())
+    assert cfg_b["model"]["default"] == "gpt-5.5"
+    assert cfg_b["agent"]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in (yaml.safe_load(h.cfg_path.read_text()).get("agent") or {})
