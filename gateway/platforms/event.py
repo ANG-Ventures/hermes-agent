@@ -82,6 +82,8 @@ class MessageEvent:
     channel_context: Optional[str] = None
     # Set for synthetic events (e.g. background-process notifications) that must bypass user authorization.
     internal: bool = False
+    # Absorbed another message (inbound_record.mark_merged): a field, so copies keep it (t_bd8162f6).
+    inbound_merged: bool = field(default=False, compare=False)
     # Free-form per-event metadata (e.g. ``whatsapp_from_owner=True``); plugins must ``.get()``.
     metadata: Dict[str, Any] = field(default_factory=dict)
     timestamp: datetime = field(default_factory=datetime.now)

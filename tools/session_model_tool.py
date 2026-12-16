@@ -128,12 +128,29 @@ def _turn_texts(runner, session_key: str) -> list:
         return [opener]
 
 
-def _deciding_text(words: str, texts: list) -> str:
-    """The latest of ``texts`` that mentions ``words`` at all, negated or not: a later message about
-    the same setting overrides an earlier one (and a later decline refuses). The opener when none does."""
-    for text in reversed(texts):
-        if re.search(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", re.sub(r"\s+", " ", text or ""), re.I):
+# Each setting's own nouns: a steer that names only the noun decides only when it declines the setting.
+_SETTING_NOUNS = {"speed": r"speed|priority|fast mode", "effort": r"reasoning|effort|thinking", "model": r"model"}
+_LEFT_ALONE = re.compile(r"^\s*(?:\w+\s+)?(?:alone|as[- ]is|unchanged|the same)\b", re.I)
+
+
+def _names(words: str, text: str) -> list:
+    return list(re.finditer(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", text, re.I))
+
+
+def _deciding_text(setting: str, words: str, texts: list) -> str:
+    """The latest steer about ``setting`` decides, else the opener (``texts[0]``, read as on main). A steer
+    is about it when it names one of ``words`` (for speed and effort not when it names only another
+    setting's noun: "set the model to normal" is not about speed), or when it declines the setting by its
+    noun ("do not change the speed", "leave the model alone"): then '' (refused)."""
+    own = _SETTING_NOUNS[setting]
+    other = "|".join(v for k, v in _SETTING_NOUNS.items() if k != setting)
+    for text in reversed(texts[1:]):
+        flat = re.sub(r"\s+", " ", text)
+        if _names(words, flat) and (setting == "model" or _names(own, flat) or not _names(other, flat)):
             return text
+        if any(_NEGATION.search(flat[max(0, m.start() - 40):m.start()]) or _LEFT_ALONE.match(flat[m.end():])
+               for m in _names(own, flat)):
+            return ""
     return texts[0]
 
 
@@ -346,10 +363,10 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
-        if not user_asked_for(_model_words(model), _deciding_text(_model_words(model), texts)):
+        if not user_asked_for(_model_words(model), _deciding_text("model", _model_words(model), texts)):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
                               "to a model the user asked for, or ask the user.")
-        model, dropped = _drop_unasked_reasoning(model, _deciding_text(_ALL_EFFORT_WORDS, texts))
+        model, dropped = _drop_unasked_reasoning(model, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
@@ -361,13 +378,13 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if dropped:
             out["model"]["dropped"] = f"{dropped} (the user's message does not name this effort)"
     if effort:
-        level, error = normalize_effort(effort, _deciding_text(_ALL_EFFORT_WORDS, texts))
+        level, error = normalize_effort(effort, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
         if error is not None:
             return tool_error(error)
         commands.append(f"/reasoning {level}")
         out["effort"] = {"requested": effort, "level": level}
     if speed:
-        tier, error = normalize_speed(speed, _deciding_text(_ALL_SPEED_WORDS, texts))
+        tier, error = normalize_speed(speed, _deciding_text("speed", _ALL_SPEED_WORDS, texts))
         if error is not None:
             return tool_error(error)
         try:  # the route the tier will run on: the queued model's when one is, else the session's

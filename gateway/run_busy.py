@@ -312,8 +312,9 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                     row = getattr(agent, "_turn_user_row", None)
                     if row is not None:
                         seen = [s for s in _attrs.get(_TURN_STEERS_ATTR) or () if s[0] is row]
-                        seen += [(row, *e[3]) for e in entries if len(e) > 3 and e[3]]
-                        _attrs[_TURN_STEERS_ATTR] = seen[-_STEER_ENTRIES_MAX:]
+                        seen += [e[3] for e in entries if len(e) > 3 and e[3] and e[3][0] is row]
+                        # Over the cap the turn's steers are not counted at all (the reader then fails).
+                        _attrs[_TURN_STEERS_ATTR] = seen if len(seen) <= _STEER_ENTRIES_MAX else [(row, None, None)]
             return text
 
         orig_steer = getattr(agent, "steer", None)
@@ -383,8 +384,10 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         finally:
             _RECORDING.active = False
         if accepted and lock is not None:
+            consent = _steer_consent(event, internal, record)   # bound to the turn it arrived in
+            row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=_steer_consent(event, internal, record))
+                                consent=(row, *consent) if consent and row is not None else None)
     return accepted
 
 
@@ -410,15 +413,25 @@ def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[t
 
 
 def turn_steer_texts(agent: Any, sender_id: Any) -> List[str]:
-    """Raw typed text of each plain-text steer from *sender_id* drained into *agent*'s running turn,
-    oldest first. Raises on an unreadable agent: the caller then reads the opener alone."""
-    row = getattr(agent, "_turn_user_row", None)
-    if row is None or not sender_id:
+    """Raw typed text of each plain-text steer from *sender_id* recorded in and drained into *agent*'s
+    running turn, oldest first. Raises on anything unexpected (no lock, a malformed entry, a turn over
+    the cap): the caller then reads the opener alone."""
+    if not sender_id:
         return []
-    lock = agent.__dict__.get(_STEER_LOCK_ATTR)
-    with lock if lock is not None else contextlib.nullcontext():
+    with agent.__dict__[_STEER_LOCK_ATTR]:
+        row = agent.__dict__.get("_turn_user_row")
         items = list(agent.__dict__.get(_TURN_STEERS_ATTR) or ())
-    return [text for turn_row, sender, text in items if turn_row is row and sender == str(sender_id)]
+    if row is None:
+        return []
+    out = []
+    for turn_row, sender, text in items:
+        if turn_row is not row:
+            continue
+        if not isinstance(sender, str) or not isinstance(text, str):
+            raise ValueError("malformed or over-cap steer entry")
+        if sender == str(sender_id):
+            out.append(text)
+    return out
 
 
 def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
@@ -2472,6 +2485,7 @@ class GatewayBusySessionMixin:
                 channel_prompt=event.channel_prompt, channel_context=event.channel_context,
                 internal=event.internal, timestamp=event.timestamp,
                 wake_kind=getattr(event, "wake_kind", None),
+                inbound_merged=bool(getattr(event, "inbound_merged", False)),
             )
             self._enqueue_fifo(quick_key, _queued_event, adapter)
             queue_mgmt.log_items(self, "add", quick_key, [_queued_event])

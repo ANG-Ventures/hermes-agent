@@ -175,3 +175,142 @@ async def test_telegram_expanded_link_text_does_not_count(tmp_path, monkeypatch)
     _steer(rig, agent, "look at this (https://x.example/switch-to-priority-speed priority speed)",
            metadata=_tg("look at this"))
     assert _refused(await rig.call(action="set", speed="fast"))
+
+
+# Apollo's outside read of f1968cdf (2026-12-16 01:30): each case below fails there.
+
+@pytest.mark.asyncio
+async def test_steer_recorded_in_an_earlier_turn_does_not_count(tmp_path, monkeypatch):
+    """The steer's turn is the one it was RECORDED in: left undrained, or drained and put back by the
+    requeue hook, it does not count once the turn's user row is replaced."""
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    event = MessageEvent(text="switch to priority speed", message_type=MessageType.TEXT,
+                         source=_source("901", user_id="ace"), message_id="m1")
+    assert rig.runner._try_agent_verb(agent, "steer", event.text, rig.ka, event=event)
+    agent._turn_user_row = {"role": "user", "content": "check the tablets"}   # a new turn, buffer undrained
+    assert agent._drain_pending_steer()
+    assert _refused(await rig.call(action="set", speed="fast"))
+
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    assert rig.runner._try_agent_verb(agent, "steer", event.text, rig.ka, event=event)
+    drained = agent._drain_pending_steer()
+    agent._steer_requeue_sink(drained, lambda: setattr(agent, "_pending_steer", drained))   # put back
+    agent._turn_user_row = {"role": "user", "content": "check the tablets"}
+    assert agent._drain_pending_steer()
+    assert _refused(await rig.call(action="set", speed="fast"))
+
+
+@pytest.mark.asyncio
+async def test_busy_queue_copy_keeps_the_merge_mark(tmp_path, monkeypatch):
+    from gateway import inbound_record, queue_mgmt
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    merged = MessageEvent(text="/queue check again\nswitch to priority speed", message_type=MessageType.TEXT,
+                          source=_source("901", user_id="ace"), message_id="m1")
+    inbound_record.mark_merged(merged)
+    queued = []
+    monkeypatch.setattr(rig.runner, "_enqueue_fifo", lambda key, e, adapter: queued.append(e), raising=False)
+    monkeypatch.setattr(rig.runner, "_queue_depth", lambda *a, **k: len(queued), raising=False)
+    monkeypatch.setattr(rig.runner, "_queue_ack_muted", lambda *a: True, raising=False)
+    for name in ("cap_reply", "log_items"):
+        monkeypatch.setattr(queue_mgmt, name, lambda *a, **k: None)
+    monkeypatch.setattr(queue_mgmt, "held_note", lambda *a, **k: "")
+    rig.runner._busy_enqueue_prompt(merged, rig.ka, merged.source, "check again\nswitch to priority speed")
+    copy = queued[0]
+    assert copy is not merged and copy.inbound_merged
+    assert rig.runner._try_agent_verb(agent, "steer", copy.text, rig.ka, event=copy)
+    assert agent._drain_pending_steer()
+    assert _refused(await rig.call(action="set", speed="fast")) and rig.nothing_queued()
+
+
+@pytest.mark.asyncio
+async def test_steer_with_no_sender_id_does_not_count(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed", user=None)
+    assert _refused(await rig.call(action="set", speed="fast"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask,decline,args", [
+    ("switch to priority speed", "do not change the speed", {"speed": "fast"}),
+    ("use high reasoning", "do not change reasoning", {"effort": "high"}),
+    ("switch to gpt-6-astra", "leave the model alone", {"model": "gpt-6-astra"}),
+])
+async def test_decline_naming_the_setting_decides(tmp_path, monkeypatch, ask, decline, args):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, ask)
+    _steer(rig, agent, decline)
+    out = await rig.call(action="set", **args)
+    consent_refusal = ("is not named in the user's message", _NOT_ASKED)
+    assert any(r in out.get("error", "") for r in consent_refusal) and rig.nothing_queued(), out
+    _steer(rig, agent, ask)   # control: asked again, the consent check passes
+    out = await rig.call(action="set", **args)
+    assert not any(r in out.get("error", "") for r in consent_refusal), out
+
+
+@pytest.mark.asyncio
+async def test_another_settings_noun_does_not_cancel(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed")
+    _steer(rig, agent, "set the model to normal")     # about the model, not the speed
+    out = await rig.call(action="set", speed="fast")
+    assert out.get("status") == "queued", out
+
+
+@pytest.mark.asyncio
+async def test_turn_over_the_steer_cap_reads_the_opener_alone(tmp_path, monkeypatch):
+    from gateway.run_busy import _STEER_ENTRIES_MAX
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    for i in range(_STEER_ENTRIES_MAX):
+        _steer(rig, agent, f"hello {i}", user="someone-else")
+    _steer(rig, agent, "switch to priority speed")   # no entry is dropped to make room for it
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out) and rig.nothing_queued(), out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["no lock", "int text", "none text", "none sender", "short entry",
+                                    "row moves during read"])
+async def test_malformed_steer_state_reads_the_opener_alone(tmp_path, monkeypatch, damage):
+    import gateway.run_busy as run_busy
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed")
+    steers, row = agent.__dict__[run_busy._TURN_STEERS_ATTR], agent._turn_user_row
+    if damage == "no lock":
+        del agent.__dict__[run_busy._STEER_LOCK_ATTR]
+    elif damage == "int text":
+        steers.append((row, "ace", 42))
+    elif damage == "none text":
+        steers.append((row, "ace", None))
+    elif damage == "none sender":
+        steers.append((row, None, "noise"))
+    elif damage == "short entry":
+        steers.append((row,))
+    else:
+        class _MovingLock:
+            def __enter__(self):
+                agent._turn_user_row = dict(agent._turn_user_row)   # the turn moves on while we read
+            def __exit__(self, *a):
+                return False
+        agent.__dict__[run_busy._STEER_LOCK_ATTR] = _MovingLock()
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out) and rig.nothing_queued(), out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [
+    {"media_urls": ["/tmp/a.txt"]}, {"media_types": ["text/plain"]}, {"media_text_inlined": [True]},
+    {"internal": True},
+])
+async def test_text_event_with_attachment_inlined_file_or_internal_does_not_count(tmp_path, monkeypatch, extra):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed", **extra)
+    assert _refused(await rig.call(action="set", speed="fast")) and rig.nothing_queued()
