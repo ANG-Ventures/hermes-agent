@@ -580,6 +580,33 @@ def test_linear_sync_refuses_a_default_wide_linear_backend(tmp_path, monkeypatch
     assert fake.requests == []
 
 
+def test_a_person_edit_reaches_a_card_this_board_already_sent(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Live two-card run 2026-12-16 (KAN-316/317): a confirmed send left its capture row behind, so inbound skipped
+    every sent card as pending and a person's description edit never arrived. Confirmation clears the row."""
+    conn = _cli_board(tmp_path, monkeypatch)
+    card = kb.create_task(conn, title="alpha card", body="synthetic fixture note")
+    conn.close()
+    fake = FakeLinear()
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
+    sync = lambda: kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,  # noqa: E731
+                                         token_source=lambda: "token-synthetic")
+    assert sync() == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+        assert conn.execute("SELECT COUNT(*) FROM kanban_capture_dirty WHERE key = ?", (card,)).fetchone()[0] == 0
+        iid = _rid(conn, "card", card)
+    fake.person_edit(iid, description="synthetic record green")
+    assert sync() == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, card).body.endswith("synthetic record green")
+        assert lo.card_state(conn, card) == lo.CONFIRMED   # inbound acked its own edit: nothing to send back
+        kb.archive_task(conn, card)   # Prism 8ede8957fd86: the next outbound send is not a false person_edit hold
+    assert sync() == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+    assert fake.issues[iid]["description"].endswith("synthetic record green")
+
+
 def test_linear_sync_prints_pending_with_reason_and_exits_3(tmp_path, monkeypatch, capsys, all_assignees_spawnable):
     conn = _cli_board(tmp_path, monkeypatch)
     good = kb.create_task(conn, title="alpha card", body="")

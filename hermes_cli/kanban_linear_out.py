@@ -245,10 +245,27 @@ def _set_texts(conn: sqlite3.Connection, card: str, texts: dict, column: str) ->
 
 
 def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
+    """Linear holds ``rev``: record it and, in the same transaction, clear its capture row if that generation is still
+    current (capture's delivery contract). Every reader of ``kanban_capture_dirty`` (inbound's pending skip, rebuild's
+    unenrol drain) then agrees with :func:`card_state`; a newer local write keeps its own, newer row."""
     with _txn(conn):
         conn.execute("INSERT OR REPLACE INTO kanban_linear_out_confirmed (kind, key, generation) VALUES (?, ?, ?)",
                      (rev.kind, rev.key, rev.generation))
         _set_texts(conn, rev.key, _texts(rev.payload) or {}, "hash")
+        enr = cap.enrollment(conn)
+        if enr is not None:
+            cap.ack_in_txn(conn, [(rev.kind, rev.key, rev.generation)], namespace=enr.namespace,
+                           enrollment_id=enr.enrollment_id)
+
+
+def accept_inbound_texts(conn: sqlite3.Connection, card: str, title: Optional[str], body: Optional[str]) -> None:
+    """Inbound applied a person's title/description edit to ``card``: that text is now what both sides hold, so it
+    becomes the confirmed text baseline (and any older sent hash is dropped). Without this the next outbound send of
+    the card (a status change) reads the imported text, finds it equal to neither the old baseline nor its own last
+    send, and holds a false conflict. Call inside the transaction that records the import. No-op on a board with no
+    outbound tables."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_text'").fetchone():
+        _set_texts(conn, card, {"title": title, "body": body}, "hash")
 
 
 def _person_edited(conn: sqlite3.Connection, card: str, remote: Optional[dict]) -> bool:
