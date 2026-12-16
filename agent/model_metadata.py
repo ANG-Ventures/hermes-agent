@@ -417,6 +417,8 @@ PER_MESSAGE_FRAMING_TOKENS = _per_message_framing_tokens()
 # In-process (model, base_url) -> (result, monotonic_ts) memo for local probes: one
 # startup resolves the same model several times (banner, /model, compressor). Never persisted.
 _LOCAL_CTX_PROBE_TTL_SECONDS = 30.0
+# A failed or empty probe is held this long per key (see _memo_local_probe), then probed again.
+_LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS = 60.0
 _LOCAL_CTX_PROBE_CACHE: Dict[tuple, tuple] = {}
 # In-process (model, region) -> monotonic_ts memo of a FAILED Bedrock context probe. That probe pads
 # prompts of 1.3M/2.2M tokens and attempts up to two converse calls (agent/bedrock_adapter.py
@@ -1847,15 +1849,22 @@ def query_ollama_supports_vision(model: str, base_url: str, api_key: str = "") -
 
 
 def _memo_local_probe(cache_key: tuple, probe: Callable[[], Optional[int]]) -> Optional[int]:
-    """Short-TTL, positive-only memo of a local probe (see _LOCAL_CTX_PROBE_CACHE): a failure during
-    a startup race must not suppress the retry once the server is up, so only truthy results memoize."""
+    """Short-TTL memo of a local probe (see _LOCAL_CTX_PROBE_CACHE). A result is reused for
+    _LOCAL_CTX_PROBE_TTL_SECONDS; a failed or empty one for _LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS.
+
+    Failures used to be left out of the memo so a server that comes up after a startup race is found.
+    But a probe can fail by waiting out its whole 3 s timeout (the Claude relay's /v1/models answers in
+    2-3 s), and unmemoized that wait was paid again on every agent build, turn preflight and fallback.
+    Holding the failure for a fixed minute bounds that to one wait per key per minute, and a server
+    that comes up later is still found once the hold ends."""
     now = time.monotonic()
     cached = _LOCAL_CTX_PROBE_CACHE.get(cache_key)
-    if cached is not None and (now - cached[1]) < _LOCAL_CTX_PROBE_TTL_SECONDS:
-        return cached[0]
+    if cached is not None:
+        hold = _LOCAL_CTX_PROBE_TTL_SECONDS if cached[0] else _LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS
+        if (now - cached[1]) < hold:
+            return cached[0]
     result = probe()
-    if result:
-        _LOCAL_CTX_PROBE_CACHE[cache_key] = (result, now)
+    _LOCAL_CTX_PROBE_CACHE[cache_key] = (result, now)
     return result
 
 
@@ -2603,7 +2612,13 @@ def _validate_cached_context_length(
     # _query_local_context_length prefers num_ctx from Modelfile, while _query_ollama_api_show returns the
     # GGUF training max first which can be larger and would create a false-safe window for compression
     # (#63122). Non-local endpoints preserve the existing GGUF-first behavior.
+    # A Claude relay lane (claude-alr, claude-apx-7 ...) listens on loopback but fronts the Anthropic
+    # API, whose window for a given id does not change the way a restarted local server's can, so its
+    # persisted value is used without the live re-probe (that probe cost up to 3 s per resolution).
     if is_local_endpoint(base_url):
+        from agent.relay_lanes import is_relay_backed
+        if is_relay_backed(provider):
+            return cached
         return _reconcile_local_cached_context_length(model, base_url, cached, api_key=api_key)
 
     # Aggregator providers use cross-provider models.dev metadata because they front models from

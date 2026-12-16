@@ -908,28 +908,126 @@ class TestLocalContextProbeTTLCache:
         assert detect.call_count == 2
 
 
-    def test_none_result_not_cached(self):
-        """A failed probe (None) must NOT be memoized — a retry within the TTL
-        window must re-probe so a server that comes up mid-startup is caught."""
-        from agent.model_metadata import _query_local_context_length
-
-        # First probe: server unreachable -> detect returns None, all queries miss -> None.
+    def _failing_client(self):
         fail_resp = self._make_resp(404, {})
         client_mock = MagicMock()
         client_mock.__enter__ = lambda s: client_mock
         client_mock.__exit__ = MagicMock(return_value=False)
         client_mock.post.return_value = fail_resp
         client_mock.get.return_value = fail_resp
+        return client_mock
 
+    def _probe_at(self, clock, *times):
+        """Run _query_local_context_length once per monotonic time in ``times``; return results."""
+        from agent.model_metadata import _query_local_context_length
+
+        results = []
+        for t in times:
+            clock.return_value = t
+            results.append(_query_local_context_length("m", "http://localhost:11434/v1"))
+        return results
+
+    def test_failed_probe_not_repeated_within_hold(self):
+        """A failed probe (None) is held for _LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS: a probe that
+        waited out its 3 s timeout must not be paid again on the next build or turn preflight."""
+        import agent.model_metadata as mm
+
+        hold = mm._LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS
+        assert hold == 60.0
         with patch("agent.model_metadata.detect_local_server_type", return_value=None) as detect, \
-             patch("httpx.Client", return_value=client_mock):
-            first = _query_local_context_length("m", "http://localhost:11434/v1")
-            # Retry within TTL must re-probe (None was not cached).
-            second = _query_local_context_length("m", "http://localhost:11434/v1")
+             patch("httpx.Client", return_value=self._failing_client()) as client_cls, \
+             patch("agent.model_metadata.time.monotonic") as clock:
+            results = self._probe_at(clock, 1000.0, 1001.0, 1000.0 + hold - 0.5)
 
-        assert first is None
-        assert second is None
-        assert detect.call_count == 2, "None result was wrongly cached; retry did not re-probe"
+        assert results == [None, None, None]
+        assert detect.call_count == 1
+        assert client_cls.call_count == 1, "a failed probe was repeated inside the hold"
+
+    def test_failed_probe_repeated_after_hold(self):
+        """After the hold ends the key is probed again, so a server that comes up later is found."""
+        import agent.model_metadata as mm
+
+        hold = mm._LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS
+        up_resp = self._make_resp(200, {"model_info": {"llama.context_length": 32768}})
+        up_client = MagicMock()
+        up_client.__enter__ = lambda s: up_client
+        up_client.__exit__ = MagicMock(return_value=False)
+        up_client.post.return_value = up_resp
+        up_client.get.return_value = self._make_resp(404, {})
+
+        with patch("agent.model_metadata.detect_local_server_type", side_effect=[None, "ollama"]) as detect, \
+             patch("httpx.Client", side_effect=[self._failing_client(), up_client]), \
+             patch("agent.model_metadata.time.monotonic") as clock:
+            results = self._probe_at(clock, 1000.0, 1000.0 + hold + 0.1)
+
+        assert results == [None, 32768]
+        assert detect.call_count == 2
+
+    def test_successful_probe_memoized_for_ttl_then_reprobed(self):
+        """A success is still reused for _LOCAL_CTX_PROBE_TTL_SECONDS and re-probed after it."""
+        import agent.model_metadata as mm
+
+        ttl = mm._LOCAL_CTX_PROBE_TTL_SECONDS
+        show_resp = self._make_resp(200, {"model_info": {"llama.context_length": 32768}})
+        client_mock = MagicMock()
+        client_mock.__enter__ = lambda s: client_mock
+        client_mock.__exit__ = MagicMock(return_value=False)
+        client_mock.post.return_value = show_resp
+        client_mock.get.return_value = self._make_resp(404, {})
+
+        with patch("agent.model_metadata.detect_local_server_type", return_value="ollama") as detect, \
+             patch("httpx.Client", return_value=client_mock), \
+             patch("agent.model_metadata.time.monotonic") as clock:
+            results = self._probe_at(clock, 1000.0, 1000.0 + ttl - 0.5, 1000.0 + ttl + 0.1)
+
+        assert results == [32768, 32768, 32768]
+        assert detect.call_count == 2
+
+
+class TestRelayLaneSkipsLocalReprobe:
+    """A Claude relay lane listens on loopback, so its persisted window used to be re-probed against
+    the relay on every resolution (the relay's /v1/models takes 2-3 s and the probe times out at 3 s).
+    The relay fronts the Anthropic API, so its persisted window is used with no HTTP call."""
+
+    RELAY = "http://127.0.0.1:18818/anthropic"
+    MODEL = "claude-opus-5-5"
+
+    def _resolve(self, provider):
+        from agent import model_metadata as mm
+
+        no_http = MagicMock(side_effect=AssertionError("unexpected HTTP client"))
+        with patch.object(mm, "get_cached_context_length", return_value=1_000_000), \
+             patch.object(mm, "_query_local_context_length", wraps=lambda *a, **k: None) as probe, \
+             patch("httpx.Client", no_http), \
+             patch.object(mm.model_metadata_http, "get", no_http):
+            ctx = mm._validate_cached_context_length(self.MODEL, self.RELAY, 1_000_000, api_key="k", provider=provider)
+        return ctx, probe.call_count, no_http.call_count
+
+    @pytest.mark.parametrize("provider", ["claude-alr", "claude-apr", "claude-apx-7"])
+    def test_relay_lane_with_known_window_makes_no_http_call(self, provider):
+        ctx, probes, http_calls = self._resolve(provider)
+        assert ctx == 1_000_000
+        assert probes == 0
+        assert http_calls == 0
+
+    def test_relay_lane_end_to_end_makes_no_http_call(self):
+        """Through get_model_context_length: a persisted window for a relay lane costs no request."""
+        from agent import model_metadata as mm
+
+        no_http = MagicMock(side_effect=AssertionError("unexpected HTTP client"))
+        with patch.object(mm, "get_cached_context_length", return_value=1_000_000), \
+             patch.object(mm, "_query_local_context_length_uncached", no_http), \
+             patch("httpx.Client", no_http), \
+             patch.object(mm.model_metadata_http, "get", no_http):
+            ctx = mm.get_model_context_length(self.MODEL, base_url=self.RELAY, api_key="k", provider="claude-alr")
+        assert ctx == 1_000_000
+        assert no_http.call_count == 0
+
+    def test_plain_local_server_still_reconciles(self):
+        """A non-relay local server keeps the live re-probe (a restarted vLLM may change its window)."""
+        ctx, probes, _ = self._resolve("custom")
+        assert ctx == 1_000_000
+        assert probes == 1
 
 
 class TestQueryLocalContextLengthMaxTokensNotContext:
