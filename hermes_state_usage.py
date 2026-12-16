@@ -356,12 +356,8 @@ class SessionUsageMixin:
         usage = {k: v for k, v in locals().items() if k in _MODEL_USAGE_FIELDS}
         for f in _USAGE_UNKNOWN_FLAGS:
             usage[f] = bool(usage.get(f))
-        # Ensure the row exists: under concurrent load create_session() may have failed on
-        # locking, and the UPDATE would silently affect 0 rows. When this guard is the first
-        # writer it must carry the agent's real source: the turn lease treats an existing row as
-        # proof the create already happened, so the creator never returns to repair an anonymous
-        # ``unknown`` placeholder and the session stays a phantom for life (#111999).
-        self._insert_session_row(session_id, source or "unknown", model=model)
+        guard_source = source or "unknown"
+        guard_profile = self._own_profile_name()
         sql = _TOKEN_UPDATE_ABSOLUTE_SQL if absolute else _TOKEN_UPDATE_DELTA_SQL
         has_usage = bool(input_tokens or output_tokens or cache_read_tokens or cache_write_tokens or reasoning_tokens
                          or api_call_count or estimated_cost_usd)
@@ -396,7 +392,7 @@ class SessionUsageMixin:
         # of how many times the user switches. See #51607.
         record_model_usage = (not absolute) and has_usage
 
-        def _do(conn):
+        def _apply(conn):
             row = conn.execute(
                 "SELECT model, billing_provider, api_call_count FROM sessions WHERE id = ?", (session_id,),
             ).fetchone()
@@ -417,7 +413,59 @@ class SessionUsageMixin:
             conn.execute(sql, params)
             if record_model_usage:
                 self._record_model_usage(conn, session_id, **usage)
-        self._execute_write(_do)
+
+        def _apply_if_guard_noop(conn) -> bool:
+            # Check and token write share one BEGIN IMMEDIATE: no writer can change the row between.
+            if not self._token_guard_is_noop(conn, session_id, guard_source, model, guard_profile):
+                return False
+            _apply(conn)
+            return True
+
+        # This is the call's first lock acquisition, which the guard upsert used to make with
+        # transcript patience: keep that budget, or a queued delta is dropped after 20s of contention.
+        if self._execute_write(_apply_if_guard_noop, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S):
+            return
+        # Ensure the row exists: under concurrent load create_session() may have failed on
+        # locking, and the UPDATE would silently affect 0 rows. When this guard is the first
+        # writer it must carry the agent's real source: the turn lease treats an existing row as
+        # proof the create already happened, so the creator never returns to repair an anonymous
+        # ``unknown`` placeholder and the session stays a phantom for life (#111999).
+        self._insert_session_row(session_id, guard_source, model=model)
+        self._execute_write(_apply)
+
+    def _token_guard_is_noop(
+        self, conn, session_id: str, source: str, model: Optional[str], profile_name: Optional[str],
+    ) -> bool:
+        """True when ``_insert_session_row(session_id, source, model=model, profile_name=profile_name)``
+        would leave every column as stored. Mirrors that upsert's ON CONFLICT arms for the arguments
+        the token guard passes (all others NULL): the ``unknown`` source placeholder repair, the
+        COALESCE fills of ``model``/``created_source``/``profile_name`` (SQL NULL tests, so ``''`` is
+        a value), and the two ``effective_last_active`` recomputes. No sessions parent/end_reason/
+        model_config change, so the previous recency root equals the current one. On a no-op guard
+        the upsert still rewrote the row and every sessions index entry (t_84b9f49a)."""
+        row = conn.execute(
+            "SELECT source, model, created_source, profile_name FROM sessions WHERE id = ?", (session_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        if row["source"] == "unknown" and source != "unknown":
+            return False
+        if row["model"] is None and model is not None:
+            return False
+        if row["created_source"] is None:  # the guard always passes a non-NULL source
+            return False
+        if row["profile_name"] is None and profile_name is not None:
+            return False
+        root_id = self._resolve_effective_last_active_root(conn, session_id)
+        for sid in dict.fromkeys([session_id, root_id]):
+            if not sid:
+                continue
+            stored = conn.execute(
+                "SELECT effective_last_active FROM sessions WHERE id = ?", (sid,),
+            ).fetchone()
+            if stored is None or stored[0] != self._expected_effective_last_active(conn, sid):
+                return False
+        return True
 
     def _record_model_usage(
         self, conn, session_id: str, *, model: Optional[str]=None, billing_provider: Optional[str]=None,
