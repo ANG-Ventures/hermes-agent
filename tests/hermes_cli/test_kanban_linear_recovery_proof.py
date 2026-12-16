@@ -27,7 +27,8 @@ issue that is deleted and that no surviving metadata references cannot be detect
 A push refuses, before any provider write, a source edit of the visible text of a comment that
 is already mirrored (supported edits: formatting-only changes that normalize to the same text),
 and any already-mirrored issue whose native fields no longer match their prior binding (a
-provider-side edit the update would otherwise overwrite). The preflight is a read-then-write
+provider-side edit the update would otherwise overwrite), and a source removal of a mirrored
+comment whose native copy is gone or no longer matches its bound digest. The preflight is a read-then-write
 check inside a single-threaded fixture; it does not make real concurrent writes safe.
 
 Not covered (limits): attachment blob bytes (only attachment records), run/claim/event
@@ -191,6 +192,24 @@ def push(src: sqlite3.Connection, provider: FakeLinear, cache: dict) -> None:
         old = {e["id"]: e for e in (prior.get(tid) or {}).get("comments", [])}.get(cid)
         if old and not old.get("removed") and old["body"]["sha"] != _sha(_norm_text(cbody)):
             refused.append({"case": "source_comment_edit_unsupported", "card": tid, "comment": cid})
+    # A source removal deletes the bound native comment: it must still be that comment with the
+    # bound text, or the delete would discard a newer native edit (or target an unknown id).
+    live_src = {(tid, cid) for cid, tid, *_ in comments}
+    for card in sorted(prior):
+        meta, issue = prior[card], provider.issues.get(cache[card])
+        if not isinstance(meta, dict) or issue is None:
+            continue  # already refused above
+        native = {c["id"]: c for c in issue["comments"]}
+        for e in meta.get("comments") or ():
+            if e.get("removed") or (card, e.get("id")) in live_src:
+                continue
+            c = native.get(e.get("native"))
+            if c is None:
+                refused.append({"case": "removal_target_unverifiable", "card": card,
+                                "comment": e.get("id")})
+            elif _sha(c["body"]) != (e.get("body") or {}).get("sha"):
+                refused.append({"case": "native_comment_edit_newer", "card": card,
+                                "comment": e["id"]})
     if refused:
         raise PushRefused(refused)
     prior_links: dict = {}
@@ -760,3 +779,49 @@ def test_second_push_refuses_unreadable_prior_binding(env):
         push(src, provider, ids["cache"])
     assert exc.value.cases == [{"case": "prior_binding_unreadable", "card": ids["a"]}]
     assert provider.listing() == before
+
+
+def _native_comment(provider, card, cid):
+    entry = {e["id"]: e for e in provider.metadata(_issue_of(provider, card)["id"],
+                                                   URL_PREFIX + card)["comments"]}[cid]
+    return entry["native"]
+
+
+@pytest.mark.parametrize("provider_side", ["edited", "deleted"])
+def test_second_push_refuses_removal_of_unverified_native_comment(env, provider_side):
+    """Source removes a mirrored comment whose native copy was edited (or is gone) at the
+    provider, with an unrelated pending change on the other card: the retry refuses before any
+    write instead of deleting the newer native text."""
+    src, provider, ids = _source(env)
+    issue_a = _issue_of(provider, ids["a"])
+    ncid = _native_comment(provider, ids["a"], ids["c1"])
+    if provider_side == "edited":
+        next(c for c in issue_a["comments"] if c["id"] == ncid)["body"] = "edited in the provider"
+    else:
+        provider.comment_delete(issue_a["id"], ncid)
+    before = provider.listing()
+    with src:
+        src.execute("DELETE FROM task_comments WHERE id = ?", (ids["c1"],))
+        src.execute("UPDATE tasks SET title = 'Beta renamed' WHERE id = ?", (ids["b"],))
+    with pytest.raises(PushRefused) as exc:
+        push(src, provider, ids["cache"])
+    case = {"edited": "native_comment_edit_newer", "deleted": "removal_target_unverifiable"}
+    assert exc.value.cases == [{"case": case[provider_side], "card": ids["a"],
+                                "comment": ids["c1"]}]
+    assert provider.listing() == before  # byte-for-byte: native edit and B's old title kept
+    report = restore(provider.listing(), ENROLLMENT, _fresh(env, "after_refusal"))
+    hold = {"edited": ("native_edit_newer", ids["a"]), "deleted": ("comment_missing", ids["a"])}
+    assert [(h["case"], h["card"]) for h in report["holds"]] == [hold[provider_side]]
+
+
+def test_negative_control_unchanged_comment_removal_is_pushed(env):
+    src, provider, ids = _source(env)
+    ncid = _native_comment(provider, ids["a"], ids["c1"])
+    with src:
+        src.execute("DELETE FROM task_comments WHERE id = ?", (ids["c1"],))
+    push(src, provider, ids["cache"])
+    assert ncid not in {c["id"] for c in _issue_of(provider, ids["a"])["comments"]}
+    report, got, _ = _roundtrip(env, src, provider)
+    assert got == [], rs.format_report(got)
+    assert report["holds"] == [] and report["unresolved"] == []
+    assert report["restored"]["comments"] == 2
