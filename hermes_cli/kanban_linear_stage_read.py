@@ -181,7 +181,7 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str) -> Dict[str
     fs_path = os.fspath(path)
     if not isinstance(fs_path, str):
         raise TypeError("linear stage read: path must be a str or os.PathLike[str]")
-    fs_path = os.path.abspath(fs_path)
+    fs_path = os.path.realpath(fs_path)   # resolve symlinks before '..', as the filesystem does
     if not os.path.isfile(fs_path):
         raise FileNotFoundError(f"linear stage read: no stage file at {fs_path}")
     uri = "file:" + urllib.parse.quote(fs_path) + "?mode=ro"

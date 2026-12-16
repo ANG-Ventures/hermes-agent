@@ -217,7 +217,7 @@ def test_opens_exactly_the_named_file_read_only_by_escaped_uri(tmp_path, opened)
     Tracing.seen = []
     before = sorted(os.listdir(odd)), digest(stage)
     read_stage_show(stage, ENR, LEGACY_U2)
-    assert opened == [("file:" + urllib.parse.quote(os.path.abspath(stage)) + "?mode=ro", True)]
+    assert opened == [("file:" + urllib.parse.quote(os.path.realpath(stage)) + "?mode=ro", True)]
     assert (sorted(os.listdir(odd)), digest(stage)) == before     # no journal/wal/shm, bytes unchanged
     words = {s.split()[0].upper() for s in Tracing.seen}
     assert words <= {"BEGIN", "SELECT", "PRAGMA", "COMMIT", "ROLLBACK"}, words
@@ -277,6 +277,20 @@ def test_missing_file_refused_and_not_created(tmp_path):
     assert not path.exists()
     with pytest.raises(FileNotFoundError):
         read_stage_show(tmp_path, ENR, T1)                  # a directory is not a named stage file
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or os.name != "posix", reason="POSIX symlink semantics")
+def test_dotdot_after_symlink_opens_the_file_the_filesystem_names(tmp_path):
+    # link -> actual/sub, so link/../stage.db is actual/stage.db on the filesystem; a lexical collapse would
+    # pick tmp_path/stage.db instead.  Both are valid stages for the same enrollment and task id.
+    (tmp_path / "actual" / "sub").mkdir(parents=True)
+    os.symlink(tmp_path / "actual" / "sub", tmp_path / "link")
+    real = make_stage(tmp_path / "actual" / "stage.db")
+    make_stage(tmp_path / "stage.db", records=())          # decoy: same ids, no edges
+    named = os.path.join(str(tmp_path / "link"), "..", "stage.db")
+    assert os.path.samefile(named, real)
+    assert read_stage_show(named, ENR, T1) == read_stage_show(real, ENR, T1)
+    assert read_stage_show(named, ENR, T1)["child_links"] != []
 
 
 @pytest.mark.parametrize("bad", [None, 3, b"t_08624ac8"])
