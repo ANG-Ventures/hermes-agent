@@ -25,7 +25,10 @@ Holds and unresolved cases are reported with counts. Completeness is never claim
 issue that is deleted and that no surviving metadata references cannot be detected here.
 
 A push refuses, before any provider write, a source edit of the visible text of a comment that
-is already mirrored (supported edits: formatting-only changes that normalize to the same text).
+is already mirrored (supported edits: formatting-only changes that normalize to the same text),
+and any already-mirrored issue whose native fields no longer match their prior binding (a
+provider-side edit the update would otherwise overwrite). The preflight is a read-then-write
+check inside a single-threaded fixture; it does not make real concurrent writes safe.
 
 Not covered (limits): attachment blob bytes (only attachment records), run/claim/event
 state (never written), card configuration columns the comparator marks ``not_covered``,
@@ -172,6 +175,18 @@ def push(src: sqlite3.Connection, provider: FakeLinear, cache: dict) -> None:
     # visible text is unsupported (the bound native comment would keep the old text while the
     # new binding carries the new digest). Refuse the whole push; formatting-only edits pass.
     refused = []
+    # Every already-mirrored issue must still carry the native values its prior binding names;
+    # otherwise the unconditional issue_update below would erase a provider-side edit. This is a
+    # read-then-write check in a single-threaded fixture, not protection against concurrent writes.
+    for card in sorted(prior):
+        meta, issue = prior[card], provider.issues.get(cache[card])
+        if not isinstance(meta, dict) or not isinstance(meta.get("native"), dict) or issue is None:
+            refused.append({"case": "prior_binding_unreadable", "card": card})
+            continue
+        for f in NATIVE_FIELDS:
+            if _sha(issue[f]) != (meta["native"].get(f) or {}).get("sha"):
+                refused.append({"case": "native_edit_newer", "card": card, "field": f})
+                break
     for cid, tid, _, cbody, _ in comments:
         old = {e["id"]: e for e in (prior.get(tid) or {}).get("comments", [])}.get(cid)
         if old and not old.get("removed") and old["body"]["sha"] != _sha(_norm_text(cbody)):
@@ -715,3 +730,33 @@ def test_negative_control_external_comment_edit_survives_second_push(env):
     assert [(h["case"], h["card"], h["field"]) for h in report["holds"]] == \
         [("native_edit_newer", ids["b"], "comment")]
     assert ("missing", "cards", ids["b"]) in _verdicts(got)
+
+
+@pytest.mark.parametrize("field,value", [("description", "edited in the provider"),
+                                         ("priority", 1), ("title", "renamed in the provider")])
+def test_second_push_refuses_native_issue_edit_and_keeps_provider_bytes(env, field, value):
+    """Unchanged source card, provider-side issue edit, unrelated pending source change on the
+    other card: the retry refuses before any write instead of overwriting the native edit."""
+    src, provider, ids = _source(env)
+    _issue_of(provider, ids["b"])[field] = value
+    before = provider.listing()
+    with src:  # unrelated pending change on the other card must not be written either
+        src.execute("UPDATE tasks SET title = 'Alpha renamed' WHERE id = ?", (ids["a"],))
+    with pytest.raises(PushRefused) as exc:
+        push(src, provider, ids["cache"])
+    assert exc.value.cases == [{"case": "native_edit_newer", "card": ids["b"], "field": field}]
+    assert provider.listing() == before  # byte-for-byte: native edit and A's old title kept
+    assert _issue_of(provider, ids["b"])[field] == value
+    report = restore(provider.listing(), ENROLLMENT, _fresh(env, "after_refusal"))
+    assert report["holds"] == [{"case": "native_edit_newer", "card": ids["b"], "field": field}]
+    assert report["restored"]["cards"] == 1
+
+
+def test_second_push_refuses_unreadable_prior_binding(env):
+    src, provider, ids = _source(env)
+    _issue_of(provider, ids["a"])["attachments"][0]["metadata"] = None
+    before = provider.listing()
+    with pytest.raises(PushRefused) as exc:
+        push(src, provider, ids["cache"])
+    assert exc.value.cases == [{"case": "prior_binding_unreadable", "card": ids["a"]}]
+    assert provider.listing() == before
