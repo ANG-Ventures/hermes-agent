@@ -117,53 +117,136 @@ _INTERNAL_TURN_KIND = "internal_notification"
 _PERSON_STEERS_ATTR = "_gateway_person_steers"
 
 
-def _person_texts(agent, turn, opener: str, user_id: str) -> list:
-    """Every person's message of the running turn, oldest first: *opener* (the one that opened it),
-    then each one the gateway steered in mid-turn (the out-of-band user messages). Only the gateway's
-    steer path records the latter, from the platform event, so tool output or a page that imitates
-    the steer marker never counts (t_8a0c19d5). A steer counts only when ``user_id`` (the opener,
-    whose slash-command access the queued change runs under) sent it during *turn* (the turn id,
-    never the row object): another participant's steer is not that user's consent. When the cap
-    evicted some of that sender's steers, the opener no longer counts: an evicted steer may have
-    withdrawn it, so consent must come from a steer still kept (fail closed)."""
-    try:
-        state = vars(agent).get(_PERSON_STEERS_ATTR)
-    except TypeError:
-        state = None
-    steers, evicted = [], False
-    if turn and user_id and isinstance(state, dict) and state.get("turn") == turn:
-        steers = list((state.get("steers") or {}).get(str(user_id)) or ())
-        evicted = str(user_id) in (state.get("evicted") or ())
-    texts = ([] if evicted else [opener]) + [_senders_words(text) for text in steers]
-    return [t for t in texts if t.strip()]
+def _opener_steers(agent, turn, user_id: str) -> tuple[list, bool]:
+    """``(steers, trust_opener)``: the opener's messages the gateway steered into *turn* (the
+    out-of-band user messages), oldest first, as ``(text, plain)``; and whether the opening message
+    still counts. Only the gateway's steer path records them, from the platform event, so tool
+    output or a page that imitates the steer marker never counts (t_8a0c19d5). A steer counts only
+    when ``user_id`` (the opener, whose slash-command access the queued change runs under) sent it
+    during *turn* (the turn id, never the row object). A turn whose steers could not be recorded or
+    attributed is void: no consent stands. When the cap evicted some of the opener's steers, the
+    opening message no longer counts (an evicted steer may have withdrawn it)."""
+    state = vars(agent).get(_PERSON_STEERS_ATTR) if agent is not None and hasattr(agent, "__dict__") else None
+    if not (turn and isinstance(state, dict) and state.get("turn") == turn):
+        return [], True
+    if state.get("void"):
+        raise _Void("a message steered into this turn could not be read or attributed")
+    if not user_id:
+        return [], True
+    steers = list((state.get("steers") or {}).get(str(user_id)) or ())
+    return steers, str(user_id) not in (state.get("evicted") or ())
 
 
-def _consent_refusal(model: str, effort: str, speed: str, texts: list) -> str | None:
-    """The refusal when *texts* (the opener's words this turn, oldest first) do not ask for every
-    setting requested; None when they do. Run when the tool is called and again when the queued
-    change applies, so a withdrawal steered in between stops it."""
-    if model:
-        words = _model_words(model)
-        if not user_asked_for(words, _newest_say(texts, lambda text: _mentions_a_model(words, text))):
-            return (f"'{model}' is not named in the user's message this turn; switch only "
-                    "to a model the user asked for, or ask the user.")
-    for value, normalize in ((effort, normalize_effort), (speed, normalize_speed)):
-        if value:
-            error = normalize(value, texts)[1]
-            if error is not None:
-                return error
+class _Void(Exception):
+    pass
+
+
+def _consent_refusal(model: str, effort: str, speed: str, opener: str, steers: list,
+                     trust_opener: bool = True) -> str | None:
+    """The refusal when the opener's words this turn do not ask for every setting requested; None
+    when they do. The opening message decides by its own matcher; then each steer, oldest first,
+    that touches the setting decides over it: it GRANTS only as an explicit request (an imperative
+    to the setting, or the bare slash command, in a plain text message), and otherwise DENIES (a
+    question, an observation, a negation, a withdrawal, media, or text it cannot read). Run when the
+    tool is called and again before each queued change applies."""
+    for setting, value in (("model", model), ("effort", effort), ("speed", speed)):
+        if not value:
+            continue
+        refusal = _opener_refusal(setting, value, opener) if trust_opener else _not_asked(setting, value)
+        for text, plain in steers:
+            verdict = _steer_verdict(setting, value, text, plain)
+            if verdict is not None:
+                refusal = None if verdict else _not_asked(setting, value)
+        if refusal:
+            return refusal
     return None
 
 
-def _newest_say(texts, mentions) -> str:
-    """The newest of *texts* that mentions the setting at all (``mentions(text)``), negated or not:
-    a later message decides over an earlier one ("go fast" ... "no, keep it normal"). '' when none."""
-    if isinstance(texts, str):
-        return texts
-    for text in reversed(list(texts or ())):
-        if mentions(text):
-            return text
-    return ""
+def _not_asked(setting: str, value: str) -> str:
+    if setting == "model":
+        return (f"'{value}' is not named in the user's message this turn; switch only to a model the user "
+                "asked for, or ask the user.")
+    shown = _effort_level(value) if setting == "effort" else (_speed_tier(value) or value)
+    return f"{setting} '{shown}' is set only when the user asks for it in this message; ask the user."
+
+
+def _opener_refusal(setting: str, value: str, opener: str) -> str | None:
+    """The opening message's matcher, unchanged by steers."""
+    if setting == "model":
+        return None if user_asked_for(_model_words(value), opener) else _not_asked(setting, value)
+    return (normalize_effort if setting == "effort" else normalize_speed)(value, opener)[1]
+
+
+# A steer that says any of these touches every setting: it withdraws, never grants.
+_WITHDRAWAL = re.compile(r"\b(?:no|nope|not|never|\w*n['\u2019]t|dont|do not|keep|cancel|stop|never ?mind|wait|"
+                         r"hold|undo|revert|forget|leave|instead of|without|avoid)\b", re.I)
+# An explicit request is a whole clause: fillers, an imperative verb, an optional object and
+# preposition, the value, optional setting nouns and closers, and nothing else.
+_FILLERS = r"(?:(?:please|pls|ok(?:ay)?|yes|yeah|yep|sure|actually|now|alright|right)[\s,]+)*"
+_VERB = r"(?:switch|use|set|change|go|turn|move)"
+_OBJECT = (r"(?:(?:it|yourself|us|this|this session|this chat|the session|the chat|your)\s+)?"
+           r"(?:(?:model|speed|tier|effort|reasoning|mode)\s+)?(?:(?:back\s+|over\s+)?(?:to|on|into|onto|with)\s+)?"
+           r"(?:the\s+|a\s+)?")
+_CLOSER = (r"(?:\s+(?:speed|mode|tier|effort|reasoning|thinking|model))*"
+           r"(?:\s+(?:now|please|instead|then|again|for now|for this|for this (?:turn|session|chat)))*\s*")
+_TIER_WORDS = {"fast": r"fast|priority", "ultrafast": r"ultra[- ]?fast", "normal": r"normal|standard|regular",
+               "auto": r"auto"}
+_FAST_OFF = (r"(?:turn|switch)\s+(?:(?:ultra[- ]?)?fast(?:\s+mode)?\s+off|off\s+(?:the\s+)?(?:ultra[- ]?)?fast"
+             r"(?:\s+mode)?)|disable\s+(?:the\s+)?(?:ultra[- ]?)?fast(?:\s+mode)?")
+_SLASH = {"model": ("/model",), "effort": ("/reasoning", "/effort"), "speed": ("/fast",)}
+_SETTING_NOUN = {"effort": r"effort|reasoning|thinking|think", "speed": r"speed|tier|fast|priority"}
+
+
+def _steer_verdict(setting: str, value: str, text, plain: bool) -> bool | None:
+    """True: the steer explicitly asks for *value*. False: it touches the setting (or withdraws, or
+    cannot be read) without asking for it. None: it says nothing about the setting."""
+    if not isinstance(text, str) or _has_quoted_context(text):
+        return False  # unreadable, or holds a reply quote / backfill / attachment text: deny
+    if _WITHDRAWAL.search(text):
+        return False
+    if not _touches(setting, value, text):
+        return None
+    if not plain or "?" in text:
+        return False
+    text = re.sub(r"\s+", " ", text).strip()
+    for cmd in _SLASH[setting]:  # the bare slash form, as the user would type it
+        if text.lower().startswith(cmd + " "):
+            return re.fullmatch(_value_words(setting, value), text[len(cmd):].strip(), re.I) is not None
+    # One sentence must be the whole request: "go fast and break things" or "switch to opus, high
+    # effort" is not one, so it denies (ask again) rather than guess which part was meant.
+    return any(_is_request(setting, value, clause.strip()) for clause in re.split(r"[!;\n]+|\.(?=\s|$)", text))
+
+
+def _value_words(setting: str, value: str) -> str:
+    if setting == "model":
+        return _model_words(value)
+    if setting == "speed":
+        return _TIER_WORDS.get(_speed_tier(value) or "", r"(?!)")
+    level = _effort_level(value)
+    return _EFFORT_WORDS.get(level, re.escape(level)) if level else r"(?!)"
+
+
+def _is_request(setting: str, value: str, clause: str) -> bool:
+    if setting == "speed" and _speed_tier(value) == "normal":
+        if re.fullmatch(rf"{_FILLERS}(?:{_FAST_OFF}){_CLOSER}", clause, re.I):
+            return True
+    if not re.fullmatch(rf"{_FILLERS}{_VERB}\s+{_OBJECT}(?:{_value_words(setting, value)}){_CLOSER}", clause, re.I):
+        return False
+    # "set it to high" names no setting: effort must be said as effort.
+    return setting != "effort" or re.search(rf"\b(?:{_SETTING_NOUN['effort']})\b", clause, re.I) is not None
+
+
+def _has_quoted_context(text: str) -> bool:
+    return (_BACKFILL_MARKER.strip() in text or any(m.strip() in text for m in _EXPANSION_MARKERS)
+            or _REPLY_QUOTE.match(text) is not None)
+
+
+def _touches(setting: str, value: str, text: str) -> bool:
+    if setting == "model":
+        return _mentions_a_model(_model_words(value), text)
+    words = _EFFORT_WORDS if setting == "effort" else _SPEED_WORDS
+    return (any(_mentions(w, text) for w in words.values())
+            or re.search(rf"\b(?:{_SETTING_NOUN[setting]})\b", text, re.I) is not None)
 
 
 def _mentions(words: str, text: str) -> bool:
@@ -172,16 +255,11 @@ def _mentions(words: str, text: str) -> bool:
 
 def _mentions_a_model(words: str, text: str) -> bool:
     """*text* names the requested model (*words*), a model family (opus, gpt-5.5, ...), a configured
-    alias or slot (neon, sol, ...) or says "model": a message that picks a replacement model decides
-    over an earlier request."""
-    from hermes_cli.model_switch import MODEL_ALIASES
-    names = set(MODEL_ALIASES)
-    try:  # the configured spellings /model resolves too: config model_aliases and model-slots.json
-        from hermes_cli.model_registry import slot_view
-        from hermes_cli.model_switch import _load_direct_aliases
-        names |= set(_load_direct_aliases()[0]) | set(slot_view())
-    except Exception:
-        pass
+    alias or slot (neon, sol, ...) or says "model". A failed alias/slot lookup raises: the caller
+    then refuses (a steer it cannot classify is no consent)."""
+    from hermes_cli.model_registry import slot_view
+    from hermes_cli.model_switch import MODEL_ALIASES, _load_direct_aliases
+    names = set(MODEL_ALIASES) | set(_load_direct_aliases()[0]) | set(slot_view())
     names = sorted((n for n in names if isinstance(n, str) and len(n) >= 2 and n != "step"),
                    key=len, reverse=True)  # "next step" names no model
     families = "|".join(re.escape(k) for k in names)
@@ -264,8 +342,23 @@ def _model_words(model: str) -> str:
 
 def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | None]:
     """``(level, None)`` to pass to ``/reasoning``, or ``(None, refusal)``. ``none`` maps to
-    ``minimal``; the level must be named (not negated) in this turn's user message. ``user_text``
-    may be the turn's person messages, oldest first: the newest one naming the level decides."""
+    ``minimal``; the level must be named (not negated) in this turn's user message."""
+    level = _effort_level(effort)
+    if level is None:
+        from agent.i18n import t
+        return None, t("gateway.reasoning.unknown_arg", arg=effort)
+    if not user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text):
+        return None, (f"effort '{level}' is set only when the user asks for it in this message; "
+                      "ask the user.")
+    return level, None
+
+
+def _speed_tier(speed: str) -> str | None:
+    return _SPEED_ALIASES.get(re.sub(r"[\s_]+", " ", (speed or "").strip().lower()))
+
+
+def _effort_level(effort: str) -> str | None:
+    """The /reasoning level *effort* names (``none`` maps to ``minimal``), or None."""
     from hermes_constants import REASONING_EFFORT_SYNONYMS, parse_reasoning_effort
 
     raw = (effort or "").strip().lower()
@@ -274,31 +367,19 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
     raw = REASONING_EFFORT_SYNONYMS.get(raw, raw)
     parsed = parse_reasoning_effort(raw)
     if parsed is None or parsed.get("enabled") is False:
-        from agent.i18n import t
-        return None, t("gateway.reasoning.unknown_arg", arg=effort)
-    level = parsed["effort"]
-    words = _EFFORT_WORDS.get(level, re.escape(level))
-    # The newest message naming ANY level decides: "actually, low" withdraws an earlier "high".
-    if not user_asked_for(words, _newest_say(
-            user_text, lambda text: any(_mentions(w, text) for w in _EFFORT_WORDS.values()))):
-        return None, (f"effort '{level}' is set only when the user asks for it in this message; "
-                      "ask the user.")
-    return level, None
+        return None
+    return parsed["effort"]
 
 
 def normalize_speed(speed: str, user_text: str) -> tuple[str | None, str | None]:
     """``(tier, None)`` to pass to ``/fast``, or ``(None, refusal)``. The tier must be named (not
     negated) in this turn's user message, and no other tier may be: a message naming two tiers is
-    ambiguous and is refused rather than guessed (never a silent downgrade). ``user_text`` may be
-    the turn's person messages, oldest first: the newest one naming any tier decides."""
+    ambiguous and is refused rather than guessed (never a silent downgrade)."""
     raw = re.sub(r"[\s_]+", " ", (speed or "").strip().lower())
     tier = _SPEED_ALIASES.get(raw)
     if tier is None:
         return None, (f"speed '{speed}' is not offered; use fast (priority), ultrafast (ultra fast), "
                       "normal or auto.")
-    if not isinstance(user_text, str):
-        user_text = _newest_say([re.sub(r"\s+", " ", t) for t in user_text or ()],
-                                lambda t: any(_mentions(w, t) for w in _SPEED_WORDS.values()))
     text = re.sub(r"\s+", " ", user_text or "")  # "ultra  fast" is ultra fast, never plain fast
     named = {name for name, words in _SPEED_WORDS.items() if user_asked_for(words, text, denial_after=True)}
     if tier not in named:
@@ -370,9 +451,22 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
     model_result = None
     user_id = get_session_env("HERMES_SESSION_USER_ID", "")
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-    turn = getattr(agent, "_current_turn_id", None) if getattr(agent, "_turn_user_row", None) is not None else None
+    bound = getattr(agent, "_current_turn_id", None)  # the change belongs to this turn only
+    turn = bound if getattr(agent, "_turn_user_row", None) is not None else None
     opener = _current_user_text(runner, session_key)
-    texts = _person_texts(agent, turn, opener, user_id)  # the opener's words this turn, oldest first
+
+    def _consent() -> str | None:
+        """Asked now, before queueing, and before each queued change applies. Any fault refuses."""
+        try:
+            current = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+            if getattr(agent, "_current_turn_id", None) != bound or (current is not None and current is not agent):
+                return "the turn that asked for this change has ended; ask the user again."
+            steers, trust_opener = _opener_steers(agent, turn, user_id)
+            return _consent_refusal(model, effort, speed, opener, steers, trust_opener)
+        except _Void as exc:
+            return f"{exc}; ask the user."
+        except Exception as exc:
+            return f"the user's consent could not be checked ({type(exc).__name__}); ask the user."
 
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
@@ -380,9 +474,18 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
-        refused = _consent_refusal(model, "", "", texts)
-        if refused:
-            return tool_error(refused)
+        if not (len(tokens) == 1 or (len(tokens) == 3 and tokens[1] == "--provider")):
+            # Only the model the user named: another flag (--reasoning high, ...) is a change they did not ask for.
+            return tool_error("model takes one model name, optionally with --provider <slug>; set effort and "
+                              "speed with their own fields, only when the user asked for them.")
+    if effort and _effort_level(effort) is None:
+        return tool_error(normalize_effort(effort, "")[1])
+    if speed and _speed_tier(speed) is None:
+        return tool_error(normalize_speed(speed, "")[1])
+    refused = _consent()
+    if refused:
+        return tool_error(refused)
+    if model:
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
@@ -392,15 +495,11 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if getattr(result, "warning_message", None):
             out["model"]["warning"] = result.warning_message
     if effort:
-        level, error = normalize_effort(effort, texts)
-        if error is not None:
-            return tool_error(error)
+        level = _effort_level(effort)
         commands.append(f"/reasoning {level}")
         out["effort"] = {"requested": effort, "level": level}
     if speed:
-        tier, error = normalize_speed(speed, texts)
-        if error is not None:
-            return tool_error(error)
+        tier = _speed_tier(speed)
         try:  # the route the tier will run on: the queued model's when one is, else the session's
             refused = _run_coro(runner, lambda: runner._preview_agent_speed_switch(
                 session_key, tier, model_result=model_result))
@@ -410,10 +509,9 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             return tool_error(refused)
         commands.append(f"/fast {tier}")  # after /model: the handler gates on the new route
         out["speed"] = {"requested": speed, "tier": tier}
-    try:
-        refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(
-            session_key, commands, user_id=user_id,  # re-asked when it applies: a later "no" withdraws it
-            recheck=lambda: _consent_refusal(model, effort, speed, _person_texts(agent, turn, opener, user_id))))
+    try:  # asked again on the loop right before queueing, and before each command applies
+        refused = _call_on_loop(runner, lambda: _consent() or runner._queue_agent_route_request(
+            session_key, commands, user_id=user_id, recheck=_consent))
     except Exception as exc:
         return tool_error(f"could not queue the switch: {type(exc).__name__}: {exc}")
     if refused:

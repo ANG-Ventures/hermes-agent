@@ -378,15 +378,18 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         if accepted and lock is not None:
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record)
         if accepted and not internal:
-            try:  # best-effort: a recording fault never turns an accepted steer into a failed one
+            try:  # a recording fault never turns an accepted steer into a failed one ...
                 _record_person_steer(agent, event, turn)
             except Exception:
                 logger.warning("could not record a person's steer as consent", exc_info=True)
+                _void_turn_consent(agent)  # ... but it voids the turn's consent (fail closed)
     return accepted
 
 
-# A person's messages steered into the running turn: ``{"turn": turn id, "steers": {sender id: [text, ...]},
-# "evicted": {sender id, ...}}``. Read by ``tools.session_model_tool`` as consent given in this turn
+# A person's messages steered into the running turn: ``{"turn": turn id, "steers": {sender id: [(text,
+# plain), ...]}, "evicted": {sender id, ...}, "void": bool}``. ``plain`` is False for a message with media
+# (its text may be a caption or transcript, never a grant). ``void``: a steer this turn could not be
+# recorded or attributed (a fault, or a text batch of several senders), so no consent stands this turn. Read by ``tools.session_model_tool`` as consent given in this turn
 # (t_8a0c19d5), only when the sender is the turn's opener (the user the queued slash commands run as).
 # Only this gateway path writes it, so a bypassing producer (kanban comment-inject, a delegate result) or
 # text that imitates the steer marker never counts. Tied to ``agent._current_turn_id`` (new every turn;
@@ -401,23 +404,43 @@ def _record_person_steer(agent: Any, event: Any, turn: Any) -> None:
     if agent is None or event is None or display_kind_for_event(event) is not None:
         return  # no platform message, or a self-injected one (goal, loop, heartbeat, wake)
     source = getattr(event, "source", None)
-    if getattr(source, "is_bot", False) or getattr(event, "_mixed_senders", False):
-        return  # a bot, or a text batch of several people's messages under the first sender's id
+    if getattr(source, "is_bot", False):
+        return
+    if getattr(event, "_mixed_senders", False):
+        # Several people's messages under the first sender's id: it may hold the opener's withdrawal.
+        _void_turn_consent(agent)
+        return
     text = getattr(event, "text", None)
     sender = str(getattr(source, "user_id", "") or "")
     if (not isinstance(text, str) or not text.strip() or not sender or not turn
             or getattr(agent, "_turn_user_row", None) is None or getattr(agent, "_current_turn_id", None) != turn):
         return  # no words, no sender, or the turn ended or changed while the verb ran
-    attrs = agent.__dict__
-    state = attrs.get(PERSON_STEERS_ATTR)
-    if not isinstance(state, dict) or state.get("turn") != turn:
-        state = {"turn": turn, "steers": {}, "evicted": set()}
+    state = _turn_steers(agent, turn)
+    plain = getattr(event, "message_type", None) == MessageType.TEXT and not getattr(event, "media_urls", None)
     texts = state["steers"].setdefault(sender, [])
-    texts.append(text)
+    texts.append((text, plain))
     if len(texts) > _STEER_ENTRIES_MAX:
         del texts[:-_STEER_ENTRIES_MAX]
         state["evicted"].add(sender)
-    attrs[PERSON_STEERS_ATTR] = state
+
+
+def _turn_steers(agent: Any, turn: Any) -> dict:
+    attrs = agent.__dict__
+    state = attrs.get(PERSON_STEERS_ATTR)
+    if not isinstance(state, dict) or state.get("turn") != turn:
+        state = attrs[PERSON_STEERS_ATTR] = {"turn": turn, "steers": {}, "evicted": set(), "void": False}
+    return state
+
+
+def _void_turn_consent(agent: Any) -> None:
+    """No consent stands in the running turn (the one current now; a queued change from an earlier
+    turn is dropped anyway, since it applies only in the turn that granted it)."""
+    try:
+        current = getattr(agent, "_current_turn_id", None) if agent is not None else None
+        if current:
+            _turn_steers(agent, current)["void"] = True
+    except Exception:
+        logger.warning("could not void this turn's steer consent", exc_info=True)
 
 
 def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:

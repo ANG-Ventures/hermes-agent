@@ -1004,8 +1004,9 @@ class GatewayModelCommandsMixin:
         the same slash-command access policy as if they had typed them.
 
         One pending request per session: a later call in the same turn replaces the commands.
-        ``recheck`` runs when the commands apply; a refusal line from it (the user withdrew the
-        request after it was queued) cancels them, and so does an exception (fail closed)."""
+        ``recheck`` runs before each command applies; a refusal line from it (the user withdrew the
+        request after it was queued, or the turn changed) cancels that command and the rest, and so
+        does an exception (fail closed)."""
         from gateway.platforms.event import MessageEvent, MessageType
 
         source = self._agent_route_source(session_key)
@@ -1043,16 +1044,16 @@ class GatewayModelCommandsMixin:
                 return
             commands = list(request["commands"])
             recheck = request.get("recheck")
-            if callable(recheck):
-                try:
-                    withdrawn = recheck()
-                except Exception as exc:
-                    withdrawn = f"the consent check failed: {type(exc).__name__}"
-                if withdrawn:
-                    await self._send_model_switch_followup(source, (
-                        f"⏸ Not applied: {', '.join(c.split()[0] for c in commands)} ({withdrawn})"))
-                    return
             for i, text in enumerate(commands):
+                if callable(recheck):  # before EACH handler: a withdrawal during an earlier one stops the rest
+                    try:
+                        withdrawn = recheck()
+                    except Exception as exc:
+                        withdrawn = f"the consent check failed: {type(exc).__name__}"
+                    if withdrawn:
+                        await self._send_model_switch_followup(source, (
+                            f"⏸ Not applied: {', '.join(c.split()[0] for c in commands[i:])} ({withdrawn})"))
+                        return
                 event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
                 before = self._session_model_overrides.get(session_key)
                 handler = (self._handle_model_command if text.startswith("/model")
