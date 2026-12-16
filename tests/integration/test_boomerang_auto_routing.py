@@ -98,6 +98,9 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
                 return False  # No admission: obligation must remain durable.
             monkeypatch.setattr("gateway.kanban_owner_wake.deliver_turn", deliver_turn)
             monkeypatch.setattr(wake, "post_logs", lambda *a: None)
+            # t_0a4c1ea7 (#1035) holds a routine completion's row (line + turn) for a coalescing window;
+            # this test pins one line + one turn at once, so coalescing is off, as in the dispatch suite.
+            monkeypatch.setattr(wake, "COALESCE_WINDOW_S", 0.0, raising=False)
             with kb.connect_closing() as conn:
                 tid = kb.create_task(conn, title="isolated routing", assignee="worker", session_id=home.session_id, boomerang_wake=True)
                 conn.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
