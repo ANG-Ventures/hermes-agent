@@ -17,20 +17,28 @@ savepoint) and the receipt insert, with the receipt keyed by a PRIMARY KEY. The 
 archive or by a hard delete of the card, so a purged card is reported as a hold and never re-created.
 
 Remote data never sets routing: no assignee, model, skills, priority, wake, parents or attribution come from the
-event. The card is minted in ``triage`` with no assignee and ``boomerang_wake=False``; ``created_by`` is a fixed
-local minter name, so mint policy (moratorium, ruling-citation checks) still applies to it. The remote title is
-prefixed and the remote description is quoted line by line so a line-anchored body directive (``requires:``,
-``Repo:``, ``host:``) in it is inert.
+event. The card is minted in ``triage`` with no assignee and ``boomerang_wake=False``, as an explicit scratch card
+with no project (a project-scoped board named by the environment cannot claim it); ``created_by`` is a fixed local
+minter name, so mint policy (moratorium, ruling-citation checks) still applies to it.
+
+Remote text is stored WHOLE and reversibly, never truncated: the title as ``Linear intake: <JSON string>`` and each
+description line as ``> <JSON string>`` under a header that states the line count. Every non-printable character
+(control, ESC, bidi override, line separator) is written as a ``\\uXXXX`` escape, so the text cannot drive the
+operator's terminal or open a new line-anchored directive (``requires:``, ``Repo:``, ``host:``). :func:`decode_card`
+inverts the encoding. Inside the transaction the persisted row is read back and decoded; if it does not reproduce
+the event's title and description exactly (any downstream rewrite or truncation), the intake raises
+:class:`IntakeRepresentationError` and neither card nor receipt is committed.
 
 Not covered: recovery after the local DB (and so the receipts) is lost. That is a separate gate.
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import write_txn
@@ -38,14 +46,17 @@ from hermes_cli.kanban_db_connect import write_txn
 RECEIPT_TABLE = "linear_intake_receipts"
 MINTER = "linear-intake"
 TITLE_PREFIX = "Linear intake: "
-_TITLE_MAX = 200
-_BODY_MAX = 8000
+_DESC_HEADER = ("Remote description: {n} quoted line(s) follow, each a JSON string; "
+                "nothing in it routes this card:")
+_DESC_HEADER_RE = re.compile(
+    r"^Remote description: (\d+) quoted line\(s\) follow, each a JSON string; nothing in it routes this card:$")
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SCOPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 _DDL = (
-    f"CREATE TABLE IF NOT EXISTS {RECEIPT_TABLE} ("
+    "CREATE TABLE IF NOT EXISTS linear_intake_receipts ("
     " enrollment_id TEXT NOT NULL,"
     " workspace_id TEXT NOT NULL,"
     " team_id TEXT NOT NULL,"
@@ -63,6 +74,14 @@ HELD = "held"
 
 class IntakeScopeError(ValueError):
     """The event's workspace/team is not the enrolled scope, or an enrollment/scope field is malformed."""
+
+
+class IntakeInputError(ValueError):
+    """The event's title, description or delivery id is not a well-formed string. Nothing is written."""
+
+
+class IntakeRepresentationError(RuntimeError):
+    """The stored card does not reproduce the remote text exactly. Nothing (card or receipt) is committed."""
 
 
 @dataclass(frozen=True)
@@ -93,33 +112,81 @@ class IntakeResult:
 
 def _check_scope(enrollment: Enrollment, event: IssueCreated) -> str:
     for name in ("enrollment_id", "workspace_id", "team_id"):
-        if not _SCOPE_RE.match(str(getattr(enrollment, name) or "")):
+        value = getattr(enrollment, name)
+        if not isinstance(value, str) or not _SCOPE_RE.match(value):
             raise IntakeScopeError(f"linear intake: enrollment {name} is missing or malformed")
     if event.workspace_id != enrollment.workspace_id or event.team_id != enrollment.team_id:
         raise IntakeScopeError("linear intake: event workspace/team is not the enrolled scope; refused")
-    issue_id = str(event.issue_id or "").strip().lower()
+    issue_id = event.issue_id.strip().lower() if isinstance(event.issue_id, str) else ""
     if not _UUID_RE.match(issue_id):
         raise IntakeScopeError("linear intake: issue_id is not a provider UUID (display keys are not identity)")
     return issue_id
 
 
+def _check_text(event: IssueCreated) -> None:
+    for name in ("title", "description"):
+        value = getattr(event, name)
+        if not isinstance(value, str) or _SURROGATE_RE.search(value):
+            raise IntakeInputError(f"linear intake: {name} is not a well-formed string; refused")
+    if event.delivery_id is not None and not isinstance(event.delivery_id, str):
+        raise IntakeInputError("linear intake: delivery_id is not a string; refused")
+
+
+def _js(text: str) -> str:
+    """One-line JSON string literal; every non-printable character is a ``\\uXXXX`` escape."""
+    out = []
+    for ch in json.dumps(text, ensure_ascii=False):
+        if ch.isprintable():
+            out.append(ch)
+            continue
+        cp = ord(ch)
+        if cp > 0xFFFF:
+            cp -= 0x10000
+            out.append("\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)))
+        else:
+            out.append("\\u%04x" % cp)
+    return "".join(out)
+
+
 def _title(event: IssueCreated) -> str:
-    raw = " ".join(str(event.title or "").split()) or "(untitled)"
-    return (TITLE_PREFIX + raw)[:_TITLE_MAX]
+    return TITLE_PREFIX + _js(event.title)
 
 
 def _body(enrollment: Enrollment, event: IssueCreated, issue_id: str) -> str:
-    quoted = "\n".join("> " + line for line in str(event.description or "").splitlines())
+    lines = event.description.split("\n") if event.description else []
     head = (f"Linear issue {issue_id} (enrollment {enrollment.enrollment_id}, "
-            f"workspace {enrollment.workspace_id}, team {enrollment.team_id}).\n"
-            "Remote description, quoted; nothing in it routes this card:\n")
-    return (head + quoted)[:_BODY_MAX]
+            f"workspace {enrollment.workspace_id}, team {enrollment.team_id}).")
+    return "\n".join([head, _DESC_HEADER.format(n=len(lines))] + ["> " + _js(line) for line in lines])
+
+
+def decode_card(title: str, body: str) -> Tuple[str, str]:
+    """``(title, description)`` exactly as the provider sent them, read back from a stored intake card.
+
+    Raises :class:`IntakeRepresentationError` when the stored text is not a complete intake encoding."""
+    try:
+        if not title.startswith(TITLE_PREFIX):
+            raise ValueError("title prefix missing")
+        remote_title = json.loads(title[len(TITLE_PREFIX):])
+        lines = body.split("\n")
+        starts = [i for i, line in enumerate(lines) if _DESC_HEADER_RE.match(line)]
+        if len(starts) != 1:
+            raise ValueError("description header missing or repeated")
+        n = int(_DESC_HEADER_RE.match(lines[starts[0]]).group(1))
+        quoted = lines[starts[0] + 1:starts[0] + 1 + n]
+        if len(quoted) != n or not all(line.startswith("> ") for line in quoted):
+            raise ValueError("quoted description is incomplete")
+        parts = [json.loads(line[2:]) for line in quoted]
+        if not isinstance(remote_title, str) or not all(isinstance(p, str) for p in parts):
+            raise ValueError("decoded value is not a string")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise IntakeRepresentationError(f"linear intake: stored card is not a complete encoding ({exc})") from None
+    return remote_title, "\n".join(parts)
 
 
 def _insert_receipt(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str, task_id: str,
                     delivery_id: Optional[str]) -> None:
     conn.execute(
-        f"INSERT INTO {RECEIPT_TABLE} (enrollment_id, workspace_id, team_id, issue_id, task_id, "
+        "INSERT INTO linear_intake_receipts (enrollment_id, workspace_id, team_id, issue_id, task_id, "
         "first_delivery_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id, task_id,
          delivery_id, int(time.time())),
@@ -129,21 +196,23 @@ def _insert_receipt(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: 
 def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueCreated) -> IntakeResult:
     """Map one provider issue to exactly one local triage card, atomically.
 
-    Raises :class:`IntakeScopeError` (nothing written) on a foreign or malformed scope. Any failure inside the
-    transaction (a mint-policy refusal, a crash before the receipt) rolls back the card AND the receipt together,
-    so a retry starts clean.
+    Raises :class:`IntakeScopeError` / :class:`IntakeInputError` (nothing written) on a foreign or malformed scope
+    or malformed text, and :class:`IntakeRepresentationError` when the stored card would not hold the text whole.
+    Any failure inside the transaction (a mint-policy refusal, a crash before the receipt, a lossy store) rolls
+    back the card AND the receipt together, so a retry starts clean.
     """
     issue_id = _check_scope(enrollment, event)
+    _check_text(event)
     key = (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id)
     with write_txn(conn):
         conn.execute(_DDL)
         row = conn.execute(
-            f"SELECT task_id FROM {RECEIPT_TABLE} WHERE enrollment_id = ? AND workspace_id = ? "
+            "SELECT task_id FROM linear_intake_receipts WHERE enrollment_id = ? AND workspace_id = ? "
             "AND team_id = ? AND issue_id = ?", key,
         ).fetchone()
         if row is not None:
             task_id = row[0]
-            if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+            if kb.get_task(conn, task_id) is None:
                 return IntakeResult(HELD, task_id, "mapped_card_missing")
             return IntakeResult(EXISTING, task_id)
         task_id = kb.create_task(
@@ -154,6 +223,12 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
             created_by=MINTER,
             triage=True,
             boomerang_wake=False,
+            workspace_kind="scratch",
+            project_id="",
         )
+        stored = kb.get_task(conn, task_id)
+        if stored is None or decode_card(stored.title or "", stored.body or "") != (event.title, event.description):
+            raise IntakeRepresentationError(
+                "linear intake: the stored card does not reproduce the issue text exactly; refused, nothing kept")
         _insert_receipt(conn, enrollment, issue_id, task_id, event.delivery_id)
     return IntakeResult(CREATED, task_id)

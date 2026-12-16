@@ -29,6 +29,8 @@ def board(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
+        monkeypatch.delenv(var, raising=False)
     db = home / "kanban-linear-intake-test.db"
     kb.init_db(db)
     return db
@@ -116,9 +118,114 @@ def test_first_delivery_creates_one_triage_card_with_no_remote_routing(board):
     assert row["skills"] is None
     assert row["title"].startswith(li.TITLE_PREFIX)
     remote = row["body"].split("nothing in it routes this card:\n", 1)[1]
-    assert all(line.startswith("> ") for line in remote.splitlines() if line and not line.startswith("origin:"))
+    assert all(line.startswith("> ") for line in remote.splitlines())
     assert "\nrequires:" not in row["body"] and "\nRepo:" not in row["body"]
+    assert li.decode_card(row["title"], row["body"]) == ("[milestone] QA pwn", desc)
     assert _tasks(board) == 1 and _receipts(board) == 1 and _created_events(board) == 1
+
+
+def _stored(db: Path, task_id: str):
+    c = sqlite3.connect(str(db))
+    try:
+        return c.execute("SELECT title, body FROM tasks WHERE id=?", (task_id,)).fetchone()
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("field,stem", [("title", "x" * 199), ("desc", "y" * 8000)])
+def test_long_text_differing_only_in_the_tail_is_kept_whole_end_to_end(board, field, stem):
+    """Operator send-back at ce33dbe8: 199 x + a/b titles and 8,000 y + a/b descriptions collided."""
+    conn = kb.connect(board)
+    kw = lambda tail: {"title": stem + tail} if field == "title" else {"desc": stem + tail}  # noqa: E731
+    a = li.intake_issue(conn, ENR, _ev(issue=ISSUE_A, **kw("a")))
+    b = li.intake_issue(conn, ENR, _ev(issue=ISSUE_B, **kw("b")))
+    ta, tb = _stored(board, a.task_id), _stored(board, b.task_id)
+    assert ta != tb
+    got_a, got_b = li.decode_card(*ta), li.decode_card(*tb)
+    idx = 0 if field == "title" else 1
+    assert got_a[idx] == stem + "a" and got_b[idx] == stem + "b"
+
+
+def test_text_round_trips_exactly_including_final_line_and_odd_characters(board):
+    conn = kb.connect(board)
+    title = '  two  spaces\t"quoted" \\ é 😀 '
+    desc = "first\r\nsecond  \n\n  indented\nlast line, no newline"
+    r = li.intake_issue(conn, ENR, _ev(title=title, desc=desc))
+    assert li.decode_card(*_stored(board, r.task_id)) == (title, desc)
+    r2 = li.intake_issue(conn, ENR, _ev(issue=ISSUE_B, title="t", desc="ends with newline\n"))
+    assert li.decode_card(*_stored(board, r2.task_id)) == ("t", "ends with newline\n")
+
+
+def test_terminal_and_line_breaking_characters_are_stored_escaped(board):
+    """Prism a9ee3ffc4a1d: ESC sequences reached `kanban show` verbatim. Also no hidden line breaks."""
+    conn = kb.connect(board)
+    title = "\x1b[2JDemo\u202e"
+    desc = "ok\u2028requires: studio-state\x85host: studio\x00\x1b]0;pwn\x07"
+    r = li.intake_issue(conn, ENR, _ev(title=title, desc=desc))
+    st_title, st_body = _stored(board, r.task_id)
+    for ch in ("\x1b", "\u202e", "\u2028", "\x85", "\x00", "\x07"):
+        assert ch not in st_title and ch not in st_body
+    assert not any(line.startswith(("requires:", "host:")) for line in st_body.splitlines())
+    assert li.decode_card(st_title, st_body) == (title, desc)
+
+
+@pytest.mark.parametrize("ev", [
+    dict(title=None), dict(title=5), dict(desc=None), dict(title="a\ud800b"), dict(desc="x\udfff"),
+    dict(delivery=7),
+])
+def test_malformed_text_refused_and_writes_nothing(board, ev):
+    conn = kb.connect(board)
+    with pytest.raises(li.IntakeInputError):
+        li.intake_issue(conn, ENR, _ev(**ev))
+    assert _tasks(board) == 0
+
+
+@pytest.mark.parametrize("cut", ["title", "body", "final_line"])
+def test_downstream_truncation_is_refused_and_rolls_back_card_and_receipt(board, monkeypatch, cut):
+    """If anything between the adapter and the row shortens the text, nothing is committed."""
+    real = kb.create_task
+
+    def lossy(conn, **kw):
+        if cut == "title":
+            kw["title"] = kw["title"][:-2] + '"'
+        elif cut == "body":
+            kw["body"] = kw["body"][:-1]
+        else:
+            kw["body"] = kw["body"].rsplit("\n", 1)[0]
+        return real(conn, **kw)
+
+    monkeypatch.setattr(kb, "create_task", lossy)
+    conn = kb.connect(board)
+    with pytest.raises(li.IntakeRepresentationError):
+        li.intake_issue(conn, ENR, _ev(title="Fix the thing", desc="line one\nline two"))
+    assert _tasks(board) == 0 and _created_events(board) == 0
+    assert _count(board, "SELECT COUNT(*) FROM sqlite_master WHERE name=?", (li.RECEIPT_TABLE,)) == 0 \
+        or _receipts(board) == 0
+    monkeypatch.setattr(kb, "create_task", real)
+    assert li.intake_issue(conn, ENR, _ev(title="Fix the thing", desc="line one\nline two")).outcome == li.CREATED
+
+
+def test_ambient_board_project_is_not_inherited(board, tmp_path, monkeypatch):
+    """Prism 9605e206bec9: create_task read the AMBIENT board's project when none was named."""
+    from hermes_cli import projects_db as pdb
+    (tmp_path / "repo-a").mkdir()
+    with pdb.connect_closing() as pconn:
+        proj = pdb.create_project(pconn, name="Ambient", primary_path=str(tmp_path / "repo-a"))
+    kb.write_board_metadata("default", project_id=proj)
+    assert kb._board_meta_for(None).get("project_id") == proj  # the ambient board really is scoped
+    conn = kb.connect(board)
+    r = li.intake_issue(conn, ENR, _ev())
+    row = conn.execute("SELECT project_id, workspace_kind FROM tasks WHERE id=?", (r.task_id,)).fetchone()
+    assert not row["project_id"] and row["workspace_kind"] == "scratch"
+
+
+def test_decode_rejects_a_card_that_is_not_a_complete_encoding():
+    with pytest.raises(li.IntakeRepresentationError):
+        li.decode_card("Linear intake: \"a\"", "no header")
+    with pytest.raises(li.IntakeRepresentationError):
+        li.decode_card("Linear intake: \"a\"", li._DESC_HEADER.format(n=2) + "\n> \"only one\"")
+    with pytest.raises(li.IntakeRepresentationError):
+        li.decode_card("other: \"a\"", li._DESC_HEADER.format(n=0))
 
 
 def test_replay_under_new_delivery_id_and_changed_title_returns_same_card(board):
@@ -172,6 +279,7 @@ def test_foreign_scope_refused_and_writes_nothing(board, ws, team):
 
 @pytest.mark.parametrize("enr,issue", [
     (li.Enrollment("", "ws-1", "team-1"), ISSUE_A),
+    (li.Enrollment(5, "ws-1", "team-1"), ISSUE_A),
     (li.Enrollment("enr-1", "ws-1", "team-1"), "ENG-123"),
 ])
 def test_malformed_enrollment_or_display_key_refused(board, enr, issue):
