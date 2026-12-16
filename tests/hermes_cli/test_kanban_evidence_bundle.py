@@ -507,3 +507,26 @@ def test_relocated_store_sidecars_and_case_aliases_are_refused(tmp_path, monkeyp
     assert {n: items[n]["status"] for n in names} == {n: "refused" for n in names}
     assert items[str(ext / "db/ok.md")]["status"] == "bundled" and len(blobs) == 1
     assert _PRIVATE_MARK not in json.dumps(manifest)
+
+
+def test_case_variant_state_db_entry_is_discovered(tmp_path, monkeypatch):
+    """Only ``State.DB`` exists (case-insensitive APFS: Hermes opens ``state.db`` through it). Its target and the
+    target's WAL are refused before any read, though a POSIX glob for ``state.db*`` never lists the entry
+    (Prism e8d2a1d089dc, round 3). A sibling still bundles."""
+    home = tmp_path / "home"
+    vh = home / ".hermes"
+    vh.mkdir(parents=True)
+    db = home / "data"
+    db.mkdir()
+    for n in ("main.sqlite", "main.sqlite-wal", "ok.md"):
+        (db / n).write_text(f"{_PRIVATE_MARK}\n", encoding="utf-8")
+    (vh / "State.DB").symlink_to(db / "main.sqlite")
+    names = [str(db / "main.sqlite"), str(db / "main.sqlite-wal")]
+    reads = _no_private_reads(monkeypatch)
+    manifest, blobs = eb.build_bundle(" and ".join(names + [str(db / "ok.md")]), session_id=None, home=home,
+                                      hermes_root=vh)
+    items = {i["path"]: i for i in manifest["items"]}
+    assert reads == []
+    assert {n: items[n]["status"] for n in names} == {n: "refused" for n in names}
+    assert items[str(db / "ok.md")]["status"] == "bundled" and len(blobs) == 1
+    assert _PRIVATE_MARK not in json.dumps(manifest)

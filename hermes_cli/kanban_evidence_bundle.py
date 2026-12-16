@@ -250,8 +250,11 @@ def _session_locations(bases: tuple[Path, ...]) -> tuple[tuple[Path, ...], tuple
     dirs = tuple(dict.fromkeys(Path(os.path.realpath(h / "sessions")) for h in homes))
     files: set[Path] = set()
     for h in homes:
+        # Entry names matched case-folded, not by glob: on a case-insensitive volume Hermes opens ``state.db``
+        # through an entry named ``State.DB``, which a POSIX glob never matches (Prism e8d2a1d089dc, round 3).
+        files.add(Path(os.path.realpath(h / "state.db")))
         try:
-            files |= {Path(os.path.realpath(f)) for f in h.glob("state.db*")}
+            files |= {Path(os.path.realpath(f)) for f in h.iterdir() if f.name.casefold().startswith("state.db")}
         except OSError:
             pass
     return tuple(homes), dirs, frozenset(files)
