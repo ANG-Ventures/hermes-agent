@@ -1379,22 +1379,34 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
             if termination.get("sigkill"):
                 # SIGKILL sent, death not yet observable: record the reap now. The next tick sees
                 # the pid gone and clears the evidence without an event, so a SIGKILL reap used to
-                # leave no event at all (t_904d7349).
+                # leave no event at all (t_904d7349). Reported as reaped only once death is seen.
                 with _kb.write_txn(conn):
-                    if _append_reap_event_once(conn, row, pid, fingerprint, termination):
-                        reaped.append(row["task_id"])
+                    _append_reap_event_once(conn, row, pid, fingerprint, termination)
             return  # still alive: try again next tick
-    appended = False
     with _kb.write_txn(conn):
-        conn.execute(
+        cleared = conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
             "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
             (row["id"], pid, fingerprint),
-        )
+        ).rowcount
         if alive:
-            appended = _append_reap_event_once(conn, row, pid, fingerprint, termination)
-    if appended:
+            _append_reap_event_once(conn, row, pid, fingerprint, termination)
+        # Confirmed: terminated by this tick's signal, or gone now after a SIGKILL recorded earlier.
+        confirmed = alive or (cleared and _reap_event_recorded(conn, row, pid, fingerprint))
+    if confirmed:
         reaped.append(row["task_id"])
+
+
+def _reap_event_recorded(conn, row, pid: int, fingerprint) -> bool:
+    """True when this run already has a ``terminal_worker_reaped`` event for this worker."""
+    for (payload,) in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'terminal_worker_reaped'",
+        (row["task_id"], row["id"]),
+    ):
+        prior = json.loads(payload)
+        if prior.get("pid") == pid and prior.get("worker_started_at") == fingerprint:
+            return True
+    return False
 
 
 def _append_reap_event_once(conn, row, pid: int, fingerprint, termination: dict) -> bool:
@@ -1402,14 +1414,8 @@ def _append_reap_event_once(conn, row, pid: int, fingerprint, termination: dict)
 
     A SIGKILL'd worker still visible at the next tick (uninterruptible I/O) is signalled again;
     its reap is already on record, so a second event would double-count it."""
-    for (payload,) in conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'terminal_worker_reaped'",
-        (row["task_id"], row["id"]),
-    ):
-        with contextlib.suppress(Exception):
-            prior = json.loads(payload or "{}")
-            if prior.get("pid") == pid and prior.get("worker_started_at") == fingerprint:
-                return False
+    if _reap_event_recorded(conn, row, pid, fingerprint):
+        return False
     _kb._append_event(
         conn, row["task_id"], "terminal_worker_reaped",
         {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"],

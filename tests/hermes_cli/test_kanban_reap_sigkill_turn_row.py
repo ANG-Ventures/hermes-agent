@@ -156,13 +156,14 @@ def test_worker_reaped_with_sigkill_behind_state_db_lock_leaves_one_interrupted_
 
         reaped = kbd.reap_terminal_workers(conn, signal_fn=signal_fn)
         proc.wait(timeout=30)
-        assert reaped == [tid]
         assert [s for s, _ in sent] == [signal.SIGTERM, signal.SIGKILL]
         assert sent[1][1] - sent[0][1] >= 4.5  # TERM, then KILL after the 5 s poll
         assert proc.returncode == -signal.SIGKILL, proc.stderr.read().decode()[-2000:]
 
-        # A second tick finds the pid gone: the evidence is cleared, no second event.
-        kbd.reap_terminal_workers(conn, signal_fn=signal_fn)
+        # A second tick finds the pid gone: the evidence is cleared, no second event. The worker
+        # is reported reaped exactly once, on whichever tick saw it dead.
+        reaped += kbd.reap_terminal_workers(conn, signal_fn=signal_fn)
+        assert reaped == [tid]
         events = _reap_events(conn, tid)
         assert len(events) == 1 and events[0]["sigkill"] is True, events
         run = conn.execute("SELECT worker_pid FROM task_runs WHERE id=?", (run_id,)).fetchone()
@@ -242,7 +243,8 @@ def _term_ignoring_child(tmp_path):
 def test_sigkill_reap_whose_death_is_not_yet_visible_still_records_the_event(conn, tmp_path):
     """SIGKILL is asynchronous: the pid can still look alive right after it. That branch
     returned with no event and the next tick cleared the row silently. A worker still
-    visible at the next tick (uninterruptible I/O) is signalled again, but not re-recorded."""
+    visible at the next tick (uninterruptible I/O) is signalled again, but not re-recorded. The
+    card is reported reaped only once its death is seen (Prism 9f917a733660)."""
     proc = _term_ignoring_child(tmp_path)
     sent = []
 
@@ -254,7 +256,7 @@ def test_sigkill_reap_whose_death_is_not_yet_visible_still_records_the_event(con
     try:
         tid, run_id = _completed_card_with_worker(conn, proc.pid)
 
-        assert kbd.reap_terminal_workers(conn, signal_fn=signal_fn) == [tid]
+        assert kbd.reap_terminal_workers(conn, signal_fn=signal_fn) == []  # still alive: not reaped yet
         assert sent == [signal.SIGTERM, signal.SIGKILL]
         events = _reap_events(conn, tid)
         assert len(events) == 1 and events[0]["sigkill"] is True and events[0]["terminated"] is False, events
@@ -266,7 +268,7 @@ def test_sigkill_reap_whose_death_is_not_yet_visible_still_records_the_event(con
 
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=10)
-        assert kbd.reap_terminal_workers(conn, signal_fn=signal_fn) == []
+        assert kbd.reap_terminal_workers(conn, signal_fn=signal_fn) == [tid]  # death seen: reported once
         assert len(_reap_events(conn, tid)) == 1
         assert conn.execute("SELECT worker_pid FROM task_runs WHERE id=?", (run_id,)).fetchone()["worker_pid"] is None
     finally:
