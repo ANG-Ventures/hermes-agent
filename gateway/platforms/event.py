@@ -82,8 +82,6 @@ class MessageEvent:
     channel_context: Optional[str] = None
     # Set for synthetic events (e.g. background-process notifications) that must bypass user authorization.
     internal: bool = False
-    # Absorbed another message (inbound_record.mark_merged): a field, so copies keep it (t_bd8162f6).
-    inbound_merged: bool = field(default=False, compare=False)
     # Free-form per-event metadata (e.g. ``whatsapp_from_owner=True``); plugins must ``.get()``.
     metadata: Dict[str, Any] = field(default_factory=dict)
     timestamp: datetime = field(default_factory=datetime.now)
@@ -104,6 +102,8 @@ class MessageEvent:
     # goal, loop, ...), named by its PRODUCER; detail rides ``metadata`` (wake_sub/wake_name/card_id).
     # The progress header reads it instead of guessing from the text. None = a human turn.
     wake_kind: Optional[str] = None
+    # Absorbed another message (inbound_record.mark_merged): a field, so copies keep it (t_bd8162f6).
+    inbound_merged: bool = field(default=False, compare=False)
 
     # Platform invoke stamps for the /stop stage line (t_41843f70): {"at": monotonic at the
     # adapter's invoke, "auth": s, "defer": s}. Diagnostics only; None when the adapter sets none.

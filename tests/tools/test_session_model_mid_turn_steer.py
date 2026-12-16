@@ -314,3 +314,76 @@ async def test_text_event_with_attachment_inlined_file_or_internal_does_not_coun
     _r, agent = _turn(rig, "check the tablets")
     _steer(rig, agent, "switch to priority speed", **extra)
     assert _refused(await rig.call(action="set", speed="fast")) and rig.nothing_queued()
+
+
+@pytest.mark.asyncio
+async def test_busy_steer_queue_fallback_keeps_the_merge_mark(tmp_path, monkeypatch):
+    from gateway import inbound_record
+    rig = _Rig(tmp_path, monkeypatch)
+    merged = MessageEvent(text="/steer check again\nswitch to priority speed", message_type=MessageType.TEXT,
+                          source=_source("901", user_id="ace"), message_id="m1")
+    inbound_record.mark_merged(merged)
+    queued = []
+    monkeypatch.setattr(rig.runner, "_enqueue_fifo", lambda key, e, adapter: queued.append(e), raising=False)
+    monkeypatch.setattr(rig.runner, "_peek_session_state", lambda key: None, raising=False)
+    await rig.runner._busy_steer_command(merged, rig.ka, merged.source)   # no running agent: queued
+    copy = queued[0]
+    assert copy is not merged and copy.inbound_merged
+    _r, agent = _turn(rig, "check the tablets")
+    assert rig.runner._try_agent_verb(agent, "steer", copy.text, rig.ka, event=copy)
+    assert agent._drain_pending_steer()
+    assert _refused(await rig.call(action="set", speed="fast")) and rig.nothing_queued()
+
+
+def test_inbound_merged_is_the_last_init_field():
+    import dataclasses
+    names = [f.name for f in dataclasses.fields(MessageEvent) if f.init]
+    assert names[-1] == "inbound_merged"   # a positional caller is not shifted
+
+
+@pytest.mark.asyncio
+async def test_turn_over_the_steer_cap_in_one_drain_reads_the_opener_alone(tmp_path, monkeypatch):
+    from gateway.run_busy import _STEER_ENTRIES_MAX
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    texts = [(f"hello {i}", "someone-else") for i in range(_STEER_ENTRIES_MAX)]
+    for text, user in texts + [("switch to priority speed", "ace")]:   # 65 steers, then ONE drain
+        event = MessageEvent(text=text, message_type=MessageType.TEXT, source=_source("901", user_id=user),
+                             message_id="m1")
+        assert rig.runner._try_agent_verb(agent, "steer", text, rig.ka, event=event)
+    assert agent._drain_pending_steer()
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out) and rig.nothing_queued(), out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask,decline,args", [
+    (None, "leave the model alone (gpt-6-astra)", {"model": "gpt-6-astra"}),
+    ("use high reasoning", "disable reasoning", {"effort": "high"}),
+    ("use high reasoning", "do not change reasoning, high is fine", {"effort": "high"}),
+    ("switch to priority speed", "turn off priority", {"speed": "fast"}),
+])
+async def test_decline_wins_over_a_value_word(tmp_path, monkeypatch, ask, decline, args):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    if ask:
+        _steer(rig, agent, ask)
+    _steer(rig, agent, decline)
+    out = await rig.call(action="set", **args)
+    consent_refusal = ("is not named in the user's message", _NOT_ASKED)
+    assert any(r in out.get("error", "") for r in consent_refusal) and rig.nothing_queued(), out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decline,args", [
+    ("disable reasoning", {"effort": "none"}),
+    ("disable reasoning", {"effort": "off"}),
+    ("turn off priority", {"speed": "normal"}),
+])
+async def test_a_disable_steer_still_allows_the_off_value(tmp_path, monkeypatch, decline, args):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "use high reasoning and priority speed")
+    _steer(rig, agent, decline)
+    out = await rig.call(action="set", **args)
+    assert not _refused(out), out

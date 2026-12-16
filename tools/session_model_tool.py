@@ -146,12 +146,23 @@ def _deciding_text(setting: str, words: str, texts: list) -> str:
     other = "|".join(v for k, v in _SETTING_NOUNS.items() if k != setting)
     for text in reversed(texts[1:]):
         flat = re.sub(r"\s+", " ", text)
-        if _names(words, flat) and (setting == "model" or _names(own, flat) or not _names(other, flat)):
-            return text
+        valued = _names(words, flat) and (setting == "model" or _names(own, flat) or not _names(other, flat))
+        if not valued and not _names(own, flat):
+            continue
+        # A decline wins over any value word in the same message: "disable reasoning" / "turn off
+        # priority" consent only to the off value (as that opener does), a negated noun to nothing.
+        if re.search(rf"(?:disable|(?:turn|switch)(?:ing)?\s+off)\s+(?:the\s+|your\s+)?(?:{own})"
+                     rf"|(?:turn|switch)(?:ing)?\s+(?:the\s+)?(?:{own})(?:\s+mode)?\s+off", flat, re.I):
+            return _DISABLED[setting]
         if any(_NEGATION.search(flat[max(0, m.start() - 40):m.start()]) or _LEFT_ALONE.match(flat[m.end():])
                for m in _names(own, flat)):
             return ""
+        if valued:
+            return text
     return texts[0]
+
+
+_DISABLED = {"speed": "disable fast", "effort": "no reasoning", "model": ""}
 
 
 _ALL_EFFORT_WORDS = "|".join(_EFFORT_WORDS.values())

@@ -492,6 +492,10 @@ def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, r
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
     ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent))
+    # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
+    over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
+    if over:
+        attrs[_TURN_STEERS_ATTR] = [*(attrs.get(_TURN_STEERS_ATTR) or ()), over[0]]
     del ledger[:-_STEER_ENTRIES_MAX]
 
 
@@ -2557,6 +2561,7 @@ class GatewayBusySessionMixin:
                     text=steer_text, message_type=MessageType.TEXT, source=event.source,
                     message_id=event.message_id, channel_prompt=event.channel_prompt,
                     channel_context=event.channel_context,
+                    inbound_merged=bool(getattr(event, "inbound_merged", False)),
                 ), adapter)
             return reply
 
