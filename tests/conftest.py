@@ -780,6 +780,84 @@ def _isolate_relay_capacity(monkeypatch):
     _rc.clear_cache()
 
 
+# Catalogs a real AIAgent fetches on its own: the OpenRouter model catalog (agent/model_metadata.py
+# fetch_model_metadata, also prewarmed off-thread by agent/agent_init.py) and models.dev pricing
+# (agent/models_dev.py). A stalled upstream ran tests past the 60 s wall cap (main CI 49803790519).
+_BLOCKED_TEST_HOSTS = ("openrouter.ai", "models.dev")
+
+
+def _is_blocked_test_host(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "ignore")
+    if not isinstance(host, str):
+        return False
+    host = host.strip().rstrip(".").lower()
+    return any(host == blocked or host.endswith("." + blocked) for blocked in _BLOCKED_TEST_HOSTS)
+
+
+@pytest.fixture(autouse=True)
+def _block_upstream_catalogs(request, monkeypatch):
+    """No test reaches openrouter.ai or models.dev: every fetch takes its offline fallback at once.
+
+    Name resolution fails for those hosts; the httpx and requests transports also refuse them, because a
+    client behind HTTP(S)_PROXY never resolves the target itself. Loopback and every other host are untouched.
+    Opt out with ``@pytest.mark.allow_network`` (``live`` and ``integration`` tests are exempt too).
+    """
+    if any(request.node.get_closest_marker(name) for name in ("allow_network", "live", "integration")):
+        yield
+        return
+    import socket
+
+    def _refusal(host):
+        return f"network disabled in tests: {host} (mark the test allow_network to opt out)"
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host, *args, **kwargs):
+        if _is_blocked_test_host(host):
+            raise socket.gaierror(socket.EAI_NONAME, _refusal(host))
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _getaddrinfo)
+    try:
+        import httpx
+    except ImportError:
+        httpx = None
+    if httpx is not None:
+        real_sync = httpx.HTTPTransport.handle_request
+        real_async = httpx.AsyncHTTPTransport.handle_async_request
+
+        def _handle_request(self, req):
+            if _is_blocked_test_host(req.url.host):
+                raise httpx.ConnectError(_refusal(req.url.host), request=req)
+            return real_sync(self, req)
+
+        async def _handle_async_request(self, req):
+            if _is_blocked_test_host(req.url.host):
+                raise httpx.ConnectError(_refusal(req.url.host), request=req)
+            return await real_async(self, req)
+
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _handle_request)
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _handle_async_request)
+    try:
+        import requests.adapters
+    except ImportError:
+        requests = None
+    if requests is not None:
+        from urllib.parse import urlsplit
+
+        real_send = requests.adapters.HTTPAdapter.send
+
+        def _send(self, req, *args, **kwargs):
+            host = urlsplit(req.url).hostname
+            if _is_blocked_test_host(host):
+                raise requests.exceptions.ConnectionError(_refusal(host), request=req)
+            return real_send(self, req, *args, **kwargs)
+
+        monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", _send)
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _refuse_real_detached_delegation_child(request, monkeypatch):
     """A background delegate_task in a gateway-bound session spawns a REAL ``python -m
@@ -1911,6 +1989,9 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
     )
     config.addinivalue_line(
         "markers", "allow_real_home_io: explicitly bypass the test-only home I/O guard."
+    )
+    config.addinivalue_line(
+        "markers", "allow_network: opt out of the autouse block on openrouter.ai and models.dev."
     )
     config.addinivalue_line(
         "markers", "real_release_channels: keep the real R2 channel reader (no local source-branch stub)."
