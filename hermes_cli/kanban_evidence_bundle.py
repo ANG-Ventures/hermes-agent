@@ -16,7 +16,8 @@ worker on a pool host) copies those bytes into the card's attachment store, whic
 
 Never bundled (``refused``): ``.env`` files, key material by name or by a PEM private-key header, credential
 directories, Hermes session data of the root and every profile home (``sessions/`` indexes and transcripts,
-``state.db*``; by path and by resolved alias, before any read, with a fixed reason), home credential and
+``state.db*``; by path, by resolved alias and by the resolved target of a relocated store, before any read,
+with a fixed reason), home credential and
 agent-state stores (``_HOME_CREDENTIAL_PATHS``: Claude / Codex homes, gh and 1Password CLI config, ...), the trust-root names the Prism key custody scanner lists (hermes-home
 ``scripts/lib/prism_custody.py`` ``TRUST_ROOT_PATTERNS`` / ``TRUST_ROOT_PATH_PATTERNS``), and any text the secret
 scanner (:func:`agent.redact.redact_sensitive_text`, forced) would change.
@@ -233,10 +234,38 @@ def _home_refusal(path: Path, homes: tuple[Path, ...]) -> Optional[str]:
     return None
 
 
-def _session_store_refusal(path: Path, roots: tuple[Path, ...]) -> Optional[str]:
+def _session_locations(bases: tuple[Path, ...]) -> tuple[tuple[Path, ...], tuple[Path, ...], frozenset]:
+    """``(homes, real session dirs, real state.db* files)`` of the root home(s) and every profile home, each home as
+    written and resolved. Lists directories and resolves links only; reads no file (Prism b0b9590d665d: a
+    ``sessions/`` dir, profile home or ``state.db`` symlinked elsewhere in the home tree)."""
+    homes: list[Path] = []
+    for base in bases:
+        homes.append(base)
+        try:
+            homes += sorted(p for p in (base / "profiles").iterdir() if p.is_dir())
+        except OSError:
+            pass
+    homes += [Path(os.path.realpath(h)) for h in homes]
+    homes = list(dict.fromkeys(homes))
+    dirs = tuple(dict.fromkeys(Path(os.path.realpath(h / "sessions")) for h in homes))
+    files: set[Path] = set()
+    for h in homes:
+        try:
+            files |= {Path(os.path.realpath(f)) for f in h.glob("state.db*")}
+        except OSError:
+            pass
+    return tuple(homes), dirs, frozenset(files)
+
+
+def _session_store_refusal(path: Path, roots: tuple[Path, ...], real_dirs: tuple[Path, ...] = (),
+                           real_files: frozenset = frozenset()) -> Optional[str]:
     """``path`` is a Hermes session index, session store or transcript of the root home or a profile home:
-    ``<root>[/profiles/<p>]/sessions/...`` or ``<root>[/profiles/<p>]/state.db*`` (t_3184a297: a body that only
-    mentioned the session index attached a 2.5 MB store). By path, so nothing is read; the reason is fixed text."""
+    ``<root>[/profiles/<p>]/sessions/...`` or ``<root>[/profiles/<p>]/state.db*``, or the resolved target of one of
+    those (``real_dirs`` / ``real_files``) (t_3184a297: a body that only mentioned the session index attached a
+    2.5 MB store). By path, so nothing is read; the reason is fixed text."""
+    reason = "Hermes session index, store or transcript (private session data)"
+    if path in real_files or any(path == d or d in path.parents for d in real_dirs):
+        return reason
     for root in roots:
         try:
             parts = [p.lower() for p in path.relative_to(root).parts]
@@ -245,7 +274,7 @@ def _session_store_refusal(path: Path, roots: tuple[Path, ...]) -> Optional[str]
         if len(parts) > 2 and parts[0] == "profiles":
             parts = parts[2:]
         if parts and (parts[0] == "sessions" or (len(parts) == 1 and fnmatch.fnmatch(parts[0], "state.db*"))):
-            return "Hermes session index, store or transcript (private session data)"
+            return reason
     return None
 
 
@@ -315,8 +344,8 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
     candidates += [("body", p, None) for p in named_paths(body, home) if p not in {c[1] for c in candidates}]
     candidates += [("body", rel, hermes_root / rel) for rel in root_relative_files(body, hermes_root)]
     home_real = Path(os.path.realpath(home))
-    session_roots = tuple(dict.fromkeys(r for b in (hermes_root, home / ".hermes") if b is not None
-                                        for r in (Path(b), Path(os.path.realpath(b)))))
+    session_roots, session_dirs, session_files = _session_locations(
+        tuple(dict.fromkeys(Path(b) for b in (hermes_root, home / ".hermes") if b is not None)))
     items: list[dict] = []
     blobs: list[tuple[str, bytes]] = []
     total = 0
@@ -334,7 +363,8 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
             item.update({k: v for k, v in first.items() if k not in ("origin", "path")}, duplicate_of=first["path"])
             continue
         seen[real] = item
-        refusal = (_session_store_refusal(expanded, session_roots) or _session_store_refusal(real, session_roots)
+        refusal = (_session_store_refusal(expanded, session_roots)
+                   or _session_store_refusal(real, session_roots, session_dirs, session_files)
                    or _home_refusal(expanded, (home, home_real)) or _home_refusal(real, (home, home_real))
                    or _name_refusal(expanded) or (_name_refusal(real) if real != expanded else None)
                    or _read_guard_refusal(expanded) or (_read_guard_refusal(real) if real != expanded else None))

@@ -454,3 +454,27 @@ def test_manually_attached_session_file_is_not_blocked(board):
     finally:
         conn.close()
     assert "sessions.json" in _attachments(board, tid)
+
+
+def test_relocated_session_store_is_refused_by_its_real_path(tmp_path, monkeypatch):
+    """A ``sessions/`` dir, profile home or ``state.db`` symlinked elsewhere in the home tree is refused when the
+    body names the relocated target directly, before any read (Prism b0b9590d665d)."""
+    home = tmp_path / "home"
+    vh = home / ".hermes"
+    (vh / "profiles").mkdir(parents=True)
+    ext = home / "data"  # candidates are home-tree paths only, so the relocation target lives under home
+    for rel in ("sessions/sessions.json", "p2/sessions/t.jsonl", "p2/state.db", "db/main.sqlite", "ok.md"):
+        (ext / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ext / rel).write_text(f"{_PRIVATE_MARK}\n", encoding="utf-8")
+    (vh / "sessions").symlink_to(ext / "sessions")
+    (vh / "profiles" / "p2").symlink_to(ext / "p2")
+    (vh / "state.db").symlink_to(ext / "db" / "main.sqlite")
+    names = [str(ext / r) for r in ("sessions/sessions.json", "p2/sessions/t.jsonl", "p2/state.db", "db/main.sqlite")]
+    reads = _no_private_reads(monkeypatch)
+    manifest, blobs = eb.build_bundle(" and ".join(names + [str(ext / "ok.md")]), session_id=None, home=home,
+                                      hermes_root=vh)
+    items = {i["path"]: i for i in manifest["items"]}
+    assert reads == []
+    assert {n: items[n]["status"] for n in names} == {n: "refused" for n in names}
+    assert items[str(ext / "ok.md")]["status"] == "bundled" and len(blobs) == 1
+    assert _PRIVATE_MARK not in json.dumps(manifest)
