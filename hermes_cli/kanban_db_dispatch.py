@@ -449,6 +449,10 @@ class DispatchResult:
     actively preventing two dispatchers from racing on ``kanban.db``."""
     lock_held_s: Optional[float] = None
     """Seconds this tick held the board's dispatch lock (t_f60f502f); None when it never held it."""
+    indicative: bool = False
+    """True for a dry-run preview (t_31b96b29): read through a read-only connection WITHOUT the board's
+    dispatch lock, so a live tick may change the board meanwhile. ``lock_holder`` names a live tick that held
+    the lock when the preview started; ``skipped_locked`` stays False."""
     tick_phases_s: dict = field(default_factory=dict)
     """Wall seconds per tick phase (``TickLockWindow.mark``); ``<phase>.unlocked`` = spent with the
     lock handed back (``kanban.dispatch.narrow_lock``)."""
@@ -4547,6 +4551,20 @@ def _dispatch_once_steps(
         with _kts.step("after_merge_release"):
             _release_after_merge_edges(conn)
     _prefetch_s = time.monotonic() - _prefetch_t0
+    if dry_run and entry == "cli":
+        preview = _dispatch_preview(
+            conn, board=board, spawn_fn=spawn_fn, ttl_seconds=ttl_seconds, max_spawn=max_spawn,
+            max_in_progress=max_in_progress, failure_limit=failure_limit,
+            stale_timeout_seconds=stale_timeout_seconds, default_assignee=default_assignee,
+            max_in_progress_per_profile=max_in_progress_per_profile, spawn_paused=spawn_paused,
+            spawn_limit=spawn_limit, reconcile_orphans=reconcile_orphans,
+            pr_gate_prefetch=pr_gate_prefetch, budget_cache=budget_cache, spillover_fn=spillover_fn,
+            spillover=spillover, max_new=max_new, entry=entry, defer_maintenance=defer_maintenance,
+        )
+        if preview is not None:
+            with _kts.step("tick_hook"):
+                _kb._fire_dispatch_tick_hook(preview, board=board, dry_run=True)
+            return preview
     _lock_t0 = time.monotonic()
     try:
         db_path = _kb.kanban_db_path(board=board)
@@ -4653,6 +4671,49 @@ def narrow_lock_enabled(kanban_cfg: Optional[dict] = None) -> bool:
     cfg = _root_kanban_cfg() if kanban_cfg is None else kanban_cfg
     sec = cfg.get("dispatch") if isinstance(cfg, dict) else None
     return not (isinstance(sec, dict) and sec.get("narrow_lock") is False)
+
+
+def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwargs) -> Optional["DispatchResult"]:
+    """A dry-run tick that can never exclude a live one (t_31b96b29).
+
+    Measured 2026-12-15 17:30:06: the gateway's default-board tick was skipped while a CLI
+    ``kanban dispatch --dry-run`` held ``.dispatch.lock`` for 14.69 s (14.4 s deciding). A preview writes
+    nothing, so it does not take that lock: it decides on a fresh ``mode=ro`` + ``query_only`` connection
+    to the same file, inside :func:`read_scope` so a nested ``connect()`` is read-only too. A dry-run
+    path that ever tried to write now fails instead of writing without the single-writer lock. The answer
+    is INDICATIVE: a live tick may move the board while the preview reads it, and the preview skips the
+    reapers and reclaim/promotion sweeps (``preview`` on :func:`_dispatch_once_locked`).
+
+    Only ``kanban dispatch --dry-run`` (``entry="cli"``) takes this path. Other ``dry_run`` callers (the
+    dashboard, tests) keep the locked dry tick, which still runs those sweeps for real.
+
+    Returns None when the board has no file to reopen read-only (an in-memory or unresolvable DB); the
+    caller then runs the old locked dry run.
+    """
+    from pathlib import Path as _Path
+    try:
+        main = next((r[2] for r in conn.execute("PRAGMA database_list").fetchall() if r[1] == "main"), "")
+        if not main:
+            return None
+        db_path = _Path(main)
+        ro = _kbc._connect_readonly(db_path)
+    except Exception as exc:
+        _kb._log.debug("kanban dry-run preview: no read-only board (%s); using the locked dry run", exc)
+        return None
+    try:
+        holder = _kb._read_dispatch_lock_holder(db_path)
+        window = _kbc.TickLockWindow(None, enabled=False)
+        with _kbc.read_scope(True):
+            result = _dispatch_once_locked(ro, dry_run=True, preview=True, board=board, lock_window=window,
+                                           **kwargs)
+    finally:
+        ro.close()
+    result.indicative = True
+    result.lock_holder = holder
+    result.tick_phases_s = {k: round(v, 3) for k, v in sorted(window.phases.items())}
+    _kb._log.info("kanban dry run: board=%s indicative preview, board lock not taken%s", board or "default",
+                  f" (live tick pid {holder.get('pid')} holds it)" if holder.get("pid") else "")
+    return result
 
 
 def _note_tick_lock(result: "DispatchResult", window, *, board: Optional[str], entry: str) -> None:
@@ -7118,6 +7179,7 @@ def _dispatch_once_locked(
     lock_window=None,
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
+    preview: bool = False,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -7169,16 +7231,21 @@ def _dispatch_once_locked(
     ``lock_window`` (:class:`TickLockWindow`, t_f60f502f): the tick hands the board lock back between a
     claim and the next decision (workspace resolve + spawn of that claimed run) and marks each phase.
     None = a window that releases nothing (timing only).
+
+    ``preview`` (with ``dry_run``; :func:`_dispatch_preview`, t_31b96b29): the lock-free dry run. It skips
+    the reapers and the board-wide reclaim/promotion sweeps, which signal processes and write the board
+    even under ``dry_run``, and reports only the ready-lane decisions on the board as it stands.
     """
     _lw = lock_window if lock_window is not None else _kbc.TickLockWindow(None, enabled=False)
     _admit = only_task is not None
+    _sweeps = not (_admit or (preview and dry_run))
     from hermes_cli import kanban_tick_steps as _kts
     # Reap zombie children from previously spawned workers. See
     # reap_worker_zombies() for the full rationale.
     with _kts.step("reap/zombies"):
-        exited_workers = [] if _admit else reap_worker_zombies()
+        exited_workers = reap_worker_zombies() if _sweeps else []
     with _kts.step("reap/terminal_workers"):
-        result_reaped_terminal = [] if _admit else reap_terminal_workers(conn)
+        result_reaped_terminal = reap_terminal_workers(conn) if _sweeps else []
 
     result = DispatchResult()
     # Workers that outlived their closed run are terminated (upstream
@@ -7244,7 +7311,7 @@ def _dispatch_once_locked(
         nonterminal_cache_limit=_kb._RESPAWN_GUARD_PR_NONTERMINAL_CACHE_LIMIT,
         cycle_skip=pr_cycle_skip,
     )
-    if not _admit:
+    if _sweeps:
         # First tick after process start: mark lost persisted paths before reapers
         # can make them spawnable. Do not repeat O(active tasks) DB transactions and
         # write probes every tick; candidates are rechecked just before claim below.
