@@ -13,7 +13,8 @@ from collections.abc import Mapping
 from typing import Any, Optional
 
 
-FLAGSHIP_MODEL_SUBSTRINGS = ("fable", "astra")
+# Mythos carries Fable's worker and cron restrictions (Ace M1 A, 2026-12-16, t_0b70dfb6).
+FLAGSHIP_MODEL_SUBSTRINGS = ("fable", "astra", "mythos")
 FLAGSHIP_OVERRIDE_COMMENT_PREFIX = "flagship override:"
 FLAGSHIP_REFUSAL_COMMENT_PREFIX = "flagship dispatch refused:"
 

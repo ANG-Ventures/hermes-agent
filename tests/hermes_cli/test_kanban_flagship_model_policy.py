@@ -316,4 +316,4 @@ def test_dispatch_allows_direct_db_model_with_override_comment(
 
 
 def test_policy_constant_matches_default_contract():
-    assert FLAGSHIP_MODEL_SUBSTRINGS == ("fable", "astra")
+    assert FLAGSHIP_MODEL_SUBSTRINGS == ("fable", "astra", "mythos")
