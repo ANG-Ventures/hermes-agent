@@ -2673,6 +2673,9 @@ DEFAULT_CONFIG = {
         # mutating a card homed in another session; "warn" lets it proceed
         # with one stderr line. Any other value means "refuse".
         "home_guard": "refuse",
+        # create / edit --body refuse a body whose Done/close line waits on a green main CI run or train
+        # (hermes_cli/kanban_close_on_main.py, t_8236e5d7). "off" = the kill switch.
+        "main_green_close": "refuse",
         # Status-changing events carry ``status_after``, the card's status at the end of the step
         # (hermes_cli/kanban_event_status.py, t_52958ca7). False = the off switch: payloads as before.
         "event_status_after": True,

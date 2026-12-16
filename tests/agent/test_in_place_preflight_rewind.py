@@ -5,6 +5,7 @@
 only after the turn-start preflight, so that row rides in the tail with no durable original of its own.
 """
 
+import socket
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +36,13 @@ def session(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr("agent.context_compressor.call_llm", _aux_llm)
     monkeypatch.setattr("agent.title_generator.call_llm", _aux_llm)
+    # No network: the OpenRouter model/video catalogs and models.dev pricing were fetched live, and a stalled
+    # upstream (a failed model-metadata fetch is not cached: ~10 s per turn) ran all three tests past the 60 s
+    # wall cap (main CI 49803790519). Failing name resolution fast sends every fetch to its offline fallback.
+    def _no_dns(host, *args, **kwargs):
+        raise socket.gaierror(socket.EAI_NONAME, f"network disabled in this test: {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _no_dns)
     db = SessionDB(db_path=tmp_path / "state.db")
     with patch("agent.process_bootstrap.OpenAI"):
         agent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", model="test/model",

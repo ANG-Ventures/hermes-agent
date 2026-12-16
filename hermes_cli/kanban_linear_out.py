@@ -31,15 +31,13 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from typing import Any, Iterator, Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db_capture as cap
 
@@ -49,7 +47,6 @@ REFUSE_PARENT_PENDING, REFUSE_PARENT_CONFLICT = "linear_parent_pending", "linear
 REFUSE_HARD_DELETE = "linear_no_hard_delete"
 TEXT_FIELDS = ("title", "body")  # body = the Linear description
 COMMENT_WORKER = "kanban-linear-out"
-LOCK_SUFFIX = ".linear-sync.lock"  # same file as the rebuild/unenrol lock (t_d2b62ef7): one lock per board
 _ID_NS = uuid.UUID("0b9f3c52-7a1e-5d44-8c2f-61e0a9d4b7c3")
 _BULLET = re.compile(r"^(\s*)[*+](?=\s)")
 
@@ -126,17 +123,10 @@ def board_path(conn: sqlite3.Connection) -> str:
     raise LinearOutRefused("linear_no_board_file", "the board connection has no named main file to lock")
 
 
-@contextlib.contextmanager
-def board_sync_lock(conn: sqlite3.Connection) -> Iterator[None]:
-    """S3: the one exclusive per-board lock; every send, poll, rebuild and unenrol holds it. Blocks until granted."""
-    import fcntl  # POSIX only; imported here so the module still imports on Windows
-
-    fd = os.open(board_path(conn) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)  # releases the flock
+def board_sync_lock(conn: sqlite3.Connection):
+    """S3: the one exclusive per-board lock (kanban_linear_rebuild); every send, poll, rebuild and unenrol holds it."""
+    from hermes_cli.kanban_linear_rebuild import board_sync_lock as lock
+    return lock(board_path(conn))
 
 
 def enroll(conn: sqlite3.Connection, namespace: str) -> cap.Enrollment:
