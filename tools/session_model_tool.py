@@ -176,6 +176,44 @@ def _model_words(model: str) -> str:
     return "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True)) or r"(?!)"
 
 
+def _drop_unasked_reasoning(model: str, user_text: str) -> tuple[str, str]:
+    """``(model, "")``, or ``(model without its --reasoning flag, "--reasoning <value>")`` when the
+    user's message names neither the value as typed nor its level. A named flag stays as typed."""
+    from hermes_constants import REASONING_EFFORT_SYNONYMS, parse_reasoning_effort
+    tokens, kept, dropped = (model or "").split(), [], []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        # A --reasoning with no value (last, or followed by another flag) is forwarded as base does.
+        if (re.sub(r"^[\u2012-\u2015]", "--", tok) != "--reasoning" or i + 1 >= len(tokens)
+                or re.match(r"[-\u2012-\u2015]", tokens[i + 1])):
+            kept.append(tok)
+            i += 1
+            continue
+        value = tokens[i + 1]
+        raw = value.lower()
+        parsed = {"enabled": False} if raw == "off" else parse_reasoning_effort(REASONING_EFFORT_SYNONYMS.get(raw, raw))
+        # Not a level: /model refuses it, so it is forwarded as typed; a level needs its guarded words.
+        if parsed is None:
+            kept += [tok, value]
+            i += 2
+            continue
+        if parsed is not None and parsed.get("enabled") is False:
+            # false/disabled count only next to reasoning ("fast mode is disabled" is not reasoning off).
+            words = (_EFFORT_WORDS["minimal"] + r"|(?:--)?(?:reasoning|thinking)\s*[:=]?\s*(?:false|disabled)"
+                     r"|disabled?\s+(?:the\s+)?(?:reasoning|thinking)")
+        elif parsed is not None and parsed.get("effort") in _EFFORT_WORDS:
+            words = _EFFORT_WORDS[parsed["effort"]]
+        else:
+            words = re.escape(value)
+        if user_asked_for(words, user_text):
+            kept += [tok, value]
+        else:
+            dropped.append(f"{tok} {value}")
+        i += 2
+    return (" ".join(kept), ", ".join(dropped)) if dropped else (model, "")
+
+
 def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | None]:
     """``(level, None)`` to pass to ``/reasoning``, or ``(None, refusal)``. ``none`` maps to
     ``minimal``; the level must be named (not negated) in this turn's user message."""
@@ -284,6 +322,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if not user_asked_for(_model_words(model), _current_user_text(runner, session_key)):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
                               "to a model the user asked for, or ask the user.")
+        model, dropped = _drop_unasked_reasoning(model, _current_user_text(runner, session_key))
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
@@ -292,6 +331,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         out["model"] = {"requested": model, "provider": result.target_provider, "model": result.new_model}
         if getattr(result, "warning_message", None):
             out["model"]["warning"] = result.warning_message
+        if dropped:
+            out["model"]["dropped"] = f"{dropped} (the user's message does not name this effort)"
     if effort:
         level, error = normalize_effort(effort, _current_user_text(runner, session_key))
         if error is not None:
