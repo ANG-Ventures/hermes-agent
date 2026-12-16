@@ -1,0 +1,406 @@
+"""Linear backend W1 (t_54d540be): the real transports over linear_client, and ``hermes kanban linear-sync``.
+
+Offline: the GraphQL client's ``post`` is a recorded fake (requests are kept as literals and asserted; replies are
+Linear's reply shapes as literals). Synthetic text, file-backed boards under ``tmp_path``, no network, no credentials.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import uuid
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban as kcli
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_linear_in as li
+from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_linear_transport as lt
+
+TEAM, OTHER_TEAM, ORG, ME, PERSON = "team-kan", "team-elsewhere", "org-synthetic", "user-app", "user-person"
+NS = "sandbox-linear-w1"
+STATES = ("Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done", "Archived")
+
+
+class FakeLinear:
+    """Linear's GraphQL as a recorded fake: every request is kept as ``(operationName, variables)``; each reply is a
+    literal in Linear's shape. ``lose``: ops whose reply is dropped AFTER the write applied. ``hide``: issue id -> how
+    many ``Issue`` reads still answer not found. ``stale``: issue id -> how many reads still return the old row."""
+
+    def __init__(self) -> None:
+        self.issues: dict = {}
+        self.comments: dict = {}
+        self.requests: list = []
+        self.lose: set = set()
+        self.hide: dict = {}
+        self.stale: dict = {}
+        self._old: dict = {}
+        self._tick = 0
+
+    def _now(self) -> str:
+        self._tick += 1
+        return f"2026-12-16T10:{self._tick // 60:02d}:{self._tick % 60:02d}.000Z"
+
+    def post(self, url, body, headers, timeout):
+        req = json.loads(body)
+        op, v = req["operationName"], req["variables"]
+        self.requests.append((op, v))
+        data, errors = getattr(self, f"_{op}")(v)
+        if op in self.lose:
+            self.lose.discard(op)
+            raise TimeoutError("synthetic lost reply")
+        return 200, {}, json.dumps({"data": data, **({"errors": [{"message": errors}]} if errors else {})}).encode()
+
+    def sent_text(self) -> str:
+        return json.dumps(self.requests)
+
+    def ops(self) -> list:
+        return [op for op, _ in self.requests]
+
+    # --- replies ----------------------------------------------------------------------------------------------
+    def _node(self, i: dict) -> dict:
+        return {"id": i["id"], "title": i["title"], "description": i["description"], "priority": i["priority"],
+                "updatedAt": i["updatedAt"], "team": {"id": i["team"]}, "creator": {"id": i["creator"]},
+                "attachments": {"nodes": list(i["attachments"].values())},
+                "history": {"nodes": [{"createdAt": at, "actor": {"id": who}} for at, who in i["history"]]},
+                "comments": {"nodes": [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}}
+                                       for c in self.comments.values() if c["issue"] == i["id"]]}}
+
+    def _Viewer(self, v):
+        return {"viewer": {"id": ME, "organization": {"id": ORG}}}, None
+
+    def _Team(self, v):
+        return {"team": {"id": TEAM, "states": {"nodes": [{"id": f"state-{s.lower()}", "name": s}
+                                                          for s in STATES]}}}, None
+
+    def _Issue(self, v):
+        iid = v["id"]
+        if self.hide.get(iid):
+            self.hide[iid] -= 1
+            return {"issue": None}, "Entity not found: Issue"
+        if iid not in self.issues:
+            return {"issue": None}, "Entity not found: Issue"
+        if self.stale.get(iid):
+            self.stale[iid] -= 1
+            return {"issue": self._old[iid]}, None
+        return {"issue": self._node(self.issues[iid])}, None
+
+    def _Comment(self, v):
+        c = self.comments.get(v["id"])
+        if c is None:
+            return {"comment": None}, "Entity not found: Comment"
+        return {"comment": {"id": c["id"], "body": c["body"], "issue": self._node(self.issues[c["issue"]])}}, None
+
+    def _Issues(self, v):
+        rows = sorted((i for i in self.issues.values() if i["team"] == v["team"] and i["updatedAt"] >= v["since"]),
+                      key=lambda i: i["updatedAt"])
+        start = int(v["after"] or 0)
+        page = rows[start:start + v["first"]]
+        more = start + v["first"] < len(rows)
+        return {"issues": {"nodes": [self._node(i) for i in page],
+                           "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
+
+    def _touch(self, iid: str, who: str = ME) -> None:
+        self._old[iid] = self._node(self.issues[iid])
+        at = self._now()
+        self.issues[iid]["updatedAt"] = at
+        self.issues[iid]["history"].append((at, who))
+
+    def _IssueCreate(self, v):
+        inp = v["input"]
+        if inp["id"] in self.issues:
+            return {"issueCreate": None}, "conflict on insert of Issue"
+        self.issues[inp["id"]] = {"id": inp["id"], "title": inp["title"], "description": inp["description"],
+                                  "priority": inp["priority"], "state": inp["stateId"], "team": inp["teamId"],
+                                  "creator": ME, "attachments": {}, "history": [], "updatedAt": ""}
+        self._touch(inp["id"])
+        return {"issueCreate": {"success": True}}, None
+
+    def _IssueUpdate(self, v):
+        self.issues[v["id"]].update({k if k != "stateId" else "state": x for k, x in v["input"].items()})
+        self._touch(v["id"])
+        return {"issueUpdate": {"success": True}}, None
+
+    def _CommentCreate(self, v):
+        inp = v["input"]
+        if inp["id"] in self.comments:
+            return {"commentCreate": None}, "Entity already exists"
+        self.comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"], "user": ME}
+        return {"commentCreate": {"success": True}}, None
+
+    def _AttachmentCreate(self, v):
+        inp = v["input"]
+        att = self.issues[inp["issueId"]]["attachments"]
+        att[inp["url"]] = {"id": att.get(inp["url"], {}).get("id") or str(uuid.uuid4()), "url": inp["url"],
+                           "metadata": json.loads(json.dumps(inp["metadata"]))}
+        self._touch(inp["issueId"])
+        return {"attachmentCreate": {"success": True}}, None
+
+    def _RelationCreate(self, v):
+        self.issues[v["input"]["issueId"]].setdefault("relations", []).append(v["input"])
+        return {"issueRelationCreate": {"success": True}}, None
+
+    # --- a person in Linear -----------------------------------------------------------------------------------
+    def person_edit(self, iid: str, **fields) -> None:
+        self.issues[iid].update(fields)
+        self._touch(iid, PERSON)
+
+    def person_comment(self, iid: str, cid: str, body: str) -> None:
+        self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}
+        self.issues[iid]["updatedAt"] = self._now()  # a comment moves updatedAt but writes no issue history
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch, all_assignees_spawnable):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
+        monkeypatch.delenv(var, raising=False)
+    conn = kb.connect(tmp_path / "w1.db")
+    yield conn
+    conn.close()
+
+
+def _transport(conn, fake, **kw):
+    lo.enroll(conn, NS)
+    return lt.LinearTransport(conn, TEAM, NS, lambda: "token-synthetic", post=fake.post, sleep=lambda s: None, **kw)
+
+
+def _rid(conn, kind, key):
+    return lt.linear_id(conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = ? AND key = ?",
+                                     (kind, key)).fetchone()[0])
+
+
+# --- T1 + T3: a card is an issue under a v4 id; the metadata record round-trips -----------------------------------
+
+def test_card_flush_creates_one_issue_and_confirms_on_readback(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha bravo card", body="synthetic fixture note", assignee="lane-a", priority=75)
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    iid = _rid(board, "card", a)
+    assert uuid.UUID(iid).version == 4
+    create = next(v for op, v in fake.requests if op == "IssueCreate")["input"]
+    assert create == {"id": iid, "teamId": TEAM, "title": "alpha bravo card", "description": "synthetic fixture note",
+                      "priority": 2, "stateId": f"state-{kb.get_task(board, a).status}"}
+    meta = next(iter(fake.issues[iid]["attachments"].values()))
+    assert meta["url"] == f"{lt.URL_ROOT}{NS}/{a}" and meta["metadata"]["task_id"] == a
+    assert "lane-a" not in fake.sent_text()  # the assignee is a digest, never sent
+    assert lo.card_state(board, a) == lo.CONFIRMED
+
+
+def test_status_is_written_outbound_by_workflow_state_name(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    lo.flush(board, a, tr)
+    kb.archive_task(board, a)
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    assert fake.issues[_rid(board, "card", a)]["state"] == "state-archived"
+
+
+# --- T2: every outbound text passes the egress projection first ---------------------------------------------------
+
+def test_non_synthetic_title_is_never_handed_to_the_client(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="Deploy prod db at 10.0.0.7", body="synthetic note")
+    out = lo.flush(board, a, tr)
+    assert out.status == lo.PENDING
+    assert "Deploy prod" not in fake.sent_text() and "IssueCreate" not in fake.ops()
+    assert tr.last_refusal == f"card {a}: egress:field_unapproved:title"
+
+
+def test_origin_header_never_leaves_and_the_card_still_confirms(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="origin: discord (1234567) session s_secret\n\nalpha bravo")
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    assert "s_secret" not in fake.sent_text() and "1234567" not in fake.sent_text()
+    assert fake.issues[_rid(board, "card", a)]["description"] == "alpha bravo"
+
+
+# --- T3: an uncertain create is retried under the same id; reads wait out lag -------------------------------------
+
+def test_lost_create_reply_is_retried_under_the_same_id_without_a_second_issue(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    fake.lose.add("IssueCreate")
+    assert lo.flush(board, a, tr).status == lo.PENDING  # the write landed, its reply did not
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    assert len(fake.issues) == 1
+    assert {v["input"]["id"] for op, v in fake.requests if op == "IssueCreate"} == {_rid(board, "card", a)}
+
+
+def test_create_answered_duplicate_reads_the_issue_and_updates_it(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    fake.lose.add("IssueCreate")
+    lo.flush(board, a, tr)
+    iid = _rid(board, "card", a)
+    fake.issues[iid]["attachments"].clear()
+    fake.hide[iid] = len(lt.READ_DELAYS) + 1  # the pre-read (retried: a send is unconfirmed) and the send miss it
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    assert fake.ops().count("IssueCreate") == 2 and "IssueUpdate" in fake.ops() and len(fake.issues) == 1
+
+
+def test_stale_read_after_an_update_is_retried_not_held_as_a_conflict(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    lo.flush(board, a, tr)
+    kb.edit_task(board, a, title="bravo card")
+    iid = _rid(board, "card", a)
+    before = fake._node(fake.issues[iid])
+    tr_sleeps = []
+    tr.sleep = tr_sleeps.append
+    real = fake._AttachmentCreate
+
+    def lagging(v):  # after the writes, the next two reads still answer the row from before them
+        got = real(v)
+        fake._old[iid], fake.stale[iid] = before, 2
+        return got
+    fake._AttachmentCreate = lagging
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    assert sum(tr_sleeps) > 0 and lo.card_state(board, a) == lo.CONFIRMED
+
+
+# --- the team pin ---------------------------------------------------------------------------------------------------
+
+def test_issue_outside_the_team_is_refused_before_a_write_and_skipped_on_read(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    lo.flush(board, a, tr)
+    iid = _rid(board, "card", a)
+    fake.issues[iid]["team"] = OTHER_TEAM  # moved to another team in Linear
+    kb.edit_task(board, a, title="bravo card")
+    before = len(fake.requests)
+    assert lo.flush(board, a, tr).status == lo.PENDING
+    assert not [op for op, _ in fake.requests[before:] if not lt.DOCS[op].startswith("query")]
+    assert tr.read("card", board.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE key = ?",
+                                         (a,)).fetchone()[0]) is None
+    assert "team_pin" in tr.last_refusal
+
+
+# --- comments and links ---------------------------------------------------------------------------------------------
+
+def test_comment_and_link_are_sent_and_read_back(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    p = kb.create_task(board, title="alpha card", body="")
+    c = kb.create_task(board, title="bravo card", body="")
+    kb.link_tasks(board, p, c, kind="blocks")
+    kb.add_comment(board, c, "lane-b", "synthetic comment one")
+    assert lo.flush(board, p, tr).status == lo.CONFIRMED  # the link sends the never-sent child card first
+    assert lo.flush(board, c, tr).status == lo.CONFIRMED
+    assert lo.flush(board, p, tr).status == lo.CONFIRMED
+    pid, cid = _rid(board, "card", p), _rid(board, "card", c)
+    assert fake.issues[pid]["relations"] == [{"id": _rid(board, "link", f"{p}>{c}"), "issueId": pid,
+                                              "relatedIssueId": cid, "type": "blocks"}]
+    links = next(iter(fake.issues[cid]["attachments"].values()))["metadata"]["links"]
+    assert links[f"{p}>{c}"]["state"]["kind"] == "blocks"
+    (comment,) = fake.comments.values()
+    assert comment["body"] == "synthetic comment one" and comment["issue"] == cid
+    assert uuid.UUID(comment["id"]).version == 4 and "lane-b" not in fake.sent_text()
+
+
+# --- list_issues ------------------------------------------------------------------------------------------------------
+
+def test_list_issues_returns_only_other_actors_changes_with_task_id(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="synthetic note")
+    b = kb.create_task(board, title="bravo card", body="")
+    for t in (a, b):
+        lo.flush(board, t, tr)
+    ia, ib = _rid(board, "card", a), _rid(board, "card", b)
+    fake.person_edit(ia, title="alpha charlie card", priority=1)
+    fake.person_comment(ib, "8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4", "a person wrote this")
+    fake.issues["0f1e2d3c-4b5a-4968-8776-655443322110"] = {  # a native issue in another team: never listed
+        "id": "0f1e2d3c-4b5a-4968-8776-655443322110", "title": "x", "description": "", "priority": 0,
+        "team": OTHER_TEAM, "creator": PERSON, "attachments": {}, "history": [], "updatedAt": "2026-12-16T11:00:00.000Z"}
+    pages, cursor = [], None
+    tr_page = lt.PAGE
+    lt.PAGE = 1  # one issue per page: the cursor must carry ``since`` across pages
+    try:
+        while True:
+            page = tr.list_issues(cursor)
+            pages.append(page)
+            cursor = page.next_cursor
+            if not page.has_more:
+                break
+    finally:
+        lt.PAGE = tr_page
+    got = {it.task_id: it for page in pages for it in page.issues}
+    assert set(got) == {a, b}
+    # the description reads back as the local body (its origin header put back): IN sees no description change
+    assert (got[a].title, got[a].description, got[a].priority, got[a].actor) == (
+        "alpha charlie card", kb.get_task(board, a).body, 90, PERSON)
+    assert got[b].title is None and [c.body for c in got[b].comments] == ["a person wrote this"]
+    assert json.loads(cursor)["after"] is None and json.loads(cursor)["since"] == max(
+        i["updatedAt"] for i in fake.issues.values() if i["team"] == TEAM)
+    # ``since`` is inclusive: only the newest row comes back (IN's watermarks and comment map make it a no-op)
+    assert [it.issue_id for it in tr.list_issues(cursor).issues] == [ib]
+
+
+def test_poll_takes_a_native_issue_through_intake(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    fake.issues["1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"] = {
+        "id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "title": "native alpha", "description": "", "priority": 0,
+        "team": TEAM, "creator": PERSON, "attachments": {}, "history": [], "updatedAt": "2026-12-16T09:00:00.000Z"}
+    from hermes_cli import kanban_db_capture as cap
+    from hermes_cli import kanban_linear_intake as kli
+    e = cap.enrollment(board)
+    rep = li.poll(board, li.InEnrollment(e.namespace, e.enrollment_id, kli.Enrollment(e.enrollment_id, ORG, TEAM)),
+                  tr)
+    assert [(o[0], o[1]) for o in rep.intake] == [("1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "created")]
+
+
+# --- the CLI verb -------------------------------------------------------------------------------------------------------
+
+def _cli_board(tmp_path, monkeypatch, backend="linear"):
+    home = tmp_path / "cli-home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
+        monkeypatch.delenv(var, raising=False)
+    (kb.kanban_home() / "config.yaml").write_text(
+        f"kanban:\n  backend:\n    boards:\n      default: {backend}\n  linear:\n    boards:\n      default:\n"
+        f"        namespace: {NS}\n        team_id: {TEAM}\n        workspace_id: {ORG}\n", encoding="utf-8")
+    kb.init_db()
+    return kb.connect()
+
+
+def test_linear_sync_refuses_a_board_whose_backend_is_not_linear(tmp_path, monkeypatch, capsys):
+    _cli_board(tmp_path, monkeypatch, backend="hermes").close()
+    fake = FakeLinear()
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post, token_source=lambda: "token-synthetic") == 2
+    assert fake.requests == [] and "is not kanban.backend.boards.default: linear" in capsys.readouterr().err
+
+
+def test_linear_sync_prints_pending_with_reason_and_exits_3(tmp_path, monkeypatch, capsys, all_assignees_spawnable):
+    conn = _cli_board(tmp_path, monkeypatch)
+    good = kb.create_task(conn, title="alpha card", body="")
+    bad = kb.create_task(conn, title="Customer invoice 4411 overdue", body="")
+    conn.close()
+    fake = FakeLinear()
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post, token_source=lambda: "token-synthetic") == 3
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].startswith("poll: pages=1 ")
+    assert f"pending {bad}: card {bad}: egress:field_unapproved:title" in out and good not in out
+    assert "invoice" not in fake.sent_text()
+    with contextlib.closing(kb.connect()) as conn:
+        kb.archive_task(conn, bad)  # archive is a status change; the title still may not leave
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=True), post=fake.post, token_source=lambda: "token-synthetic") == 3
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, bad, title="charlie card")
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post, token_source=lambda: "token-synthetic") == 0
+    assert len(fake.issues) == 2

@@ -5600,6 +5600,51 @@ def _cmd_obligation(args: argparse.Namespace) -> int:
     return cmd_obligation(args)
 
 
+def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) -> int:
+    """One inbound poll (``--rebuild``: from cursor zero), then a flush of every card with unconfirmed revisions;
+    the poll and each flush hold the board sync lock. Exit 0 = nothing pending, 3 = a card is pending or in conflict
+    (or the poll failed). ``post`` / ``token_source``: the tests' recorded GraphQL fake and token (no network)."""
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_in as li, kanban_linear_intake as kli
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
+    from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
+    slug = kb.get_current_board()
+    section = kbs._board_owner_kanban_section()
+    if kbs._entry(section, slug)[1] != "linear":
+        return _err(f"kanban: refused: board {slug!r} is not kanban.backend.boards.{slug}: linear", 2)
+    enr = ((section.get("linear") or {}).get("boards") or {}).get(slug)
+    keys = ("namespace", "team_id", "workspace_id")
+    if not isinstance(enr, dict) or sorted(enr) != list(keys) or not all(isinstance(enr[k], str) for k in keys):
+        return _err(f"kanban: refused: kanban.linear.boards.{slug} must be exactly {', '.join(keys)} (strings)", 2)
+    cid, secret = (os.environ.get(k, "") for k in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET))
+    if token_source is None and not (cid and secret):
+        return _err(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
+    with kbc.connect_closing() as conn:
+        capture = lo.enroll(conn, enr["namespace"])  # idempotent for the same namespace
+        tr = klt.LinearTransport(conn, enr["team_id"], enr["namespace"], token_source or (
+            lambda: lc.mint_token(kms.LINEAR_TOKEN_URL, cid, secret)), post=post or lc.http_post)
+        inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
+                                  kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]))
+        held = 0
+        try:
+            rep = (li.rebuild if args.rebuild else li.poll)(conn, inbound, tr)
+            print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
+                  f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
+        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+            held += 1
+            print(f"poll: failed: {type(exc).__name__}: {exc}")
+        cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
+        cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
+        for card in sorted(cards):
+            if lo.card_state(conn, card) == lo.CONFIRMED:
+                continue
+            out = lo.flush(conn, card, tr)
+            if out.status != lo.CONFIRMED:
+                held += 1
+                sent = out.reason in ("send_uncertain", "readback_absent") and tr.last_refusal
+                print(f"{out.status} {card}: {tr.last_refusal if sent else out.reason or 'newer local change'}")
+    return 3 if held else 0
+
+
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "budget": _cmd_budget, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate,
@@ -5631,7 +5676,7 @@ _HANDLERS = {
     "notify-repair": _cmd_notify_repair,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
-    "reclaim-workspaces": _cmd_reclaim_workspaces,
+    "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
 }
 
 

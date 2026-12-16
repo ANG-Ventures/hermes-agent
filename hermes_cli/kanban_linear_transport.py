@@ -1,0 +1,419 @@
+"""Linear backend W1: the real transports behind ``kanban_linear_out.Transport`` and ``kanban_linear_in.Transport``.
+
+One :class:`LinearTransport` per board, pinned to ONE team id given at construction. Over
+:mod:`hermes_cli.linear_client` (no-redirect post, token mint, team pin, reply reading); the post is injected, so the
+unit tests replay recorded GraphQL replies and never touch the network.
+
+* **Mapping.** A card is an issue: title, description, priority (local scale bucketed to Linear 1..4, 0 = none) and
+  the local status mapped to the team workflow state of the same name (written outbound only). A comment is a Linear
+  comment created under the id the caller supplies. A link is kept in the CHILD issue's metadata record with its
+  exact kind, and also created as a native relation on the parent's issue (``blocks``, else ``related``).
+* **One metadata record per issue**: an attachment whose url is ``<URL_ROOT><namespace>/<card id>`` holds the local
+  card id and the exact source of every allowlisted field this transport sent (title, origin-stripped body, status,
+  priority, comment bodies, links). Fields the egress projection does not allow out (assignee, comment author and
+  time, the body's ``origin:`` header) are kept only as a SHA-256 digest; :meth:`read` takes them from the local row
+  when the digest still matches, else returns :data:`UNKNOWN` so the comparison fails and the revision is resent.
+  So :meth:`read` returns the payload shape :func:`kanban_linear_out._payload` built, and
+  ``kanban_linear_out._matches`` compares like with like.
+* **Egress (T2).** Every outbound text passes :mod:`kanban_mirror_egress`'s projection (``strip_origin_stamp`` +
+  the synthetic-text rule and caps) BEFORE any request; a refusal raises :class:`EgressRefused` and is kept in
+  :attr:`LinearTransport.last_refusal`, which the caller prints as the card's pending reason.
+* **Ids (T3).** Every id sent is the caller's remote id re-stamped as version 4 (Linear refuses other versions,
+  #1016), so a retried create reuses its id: an answer of "already exists" is a create that landed. After a send,
+  :meth:`read` retries over :data:`READ_DELAYS` until Linear shows what was sent (reads lag writes).
+* **Team pin.** A write goes only to an issue this transport read inside the team or created there
+  (``linear_client.check_team_pin``); an issue seen outside the team is refused before a write and skipped on a read.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+import uuid
+from typing import Any, Callable, Optional
+
+from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_linear_in as li
+from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_mirror_egress as eg
+from hermes_cli import linear_client as lc
+
+LINEAR_API_URL = "https://api.linear.app/graphql"
+SCHEMA = "hermes-kanban-linear/1"
+URL_ROOT = "https://kanban.invalid/hermes/"
+UNKNOWN = "\x00unknown"  # a private field whose digest no longer matches the local row: never equal to a real value
+READ_DELAYS = (0.0, 0.5, 1.0, 2.0)
+PAGE = 50
+EPOCH = "1970-01-01T00:00:00.000Z"
+_PRIORITY_OUT = ((90, 1), (70, 2), (40, 3), (1, 4))  # local priority >= threshold -> Linear priority
+_PRIORITY_IN = {1: 90, 2: 70, 3: 40, 4: 10, 0: 0}
+_DUPLICATE = ("already exists", "conflict on insert")
+_ISSUE = ("id title description priority updatedAt team { id } creator { id }"
+          " attachments(first: 50) { nodes { id url metadata } }")
+DOCS = {
+    "Viewer": "query Viewer { viewer { id organization { id } } }",
+    "Team": "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }",
+    "Issue": f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE} }} }}",
+    "Comment": f"query Comment($id: String!) {{ comment(id: $id) {{ id body issue {{ {_ISSUE} }} }} }}",
+    "Issues": ("query Issues($team: ID!, $since: DateTimeOrDuration!, $first: Int!, $after: String) { issues(first:"
+               " $first, after: $after, orderBy: updatedAt, filter: { team: { id: { eq: $team } }, updatedAt: { gte:"
+               f" $since }} }}) {{ nodes {{ {_ISSUE} history(first: 20) {{ nodes {{ createdAt actor {{ id }} }} }}"
+               " comments(first: 100) { nodes { id body user { id } } } } pageInfo { hasNextPage endCursor } } }"),
+    "IssueCreate": "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success } }",
+    "IssueUpdate": ("mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input:"
+                    " $input) { success } }"),
+    "CommentCreate": "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }",
+    "AttachmentCreate": ("mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input)"
+                         " { success } }"),
+    "RelationCreate": ("mutation RelationCreate($input: IssueRelationCreateInput!) { issueRelationCreate(input:"
+                       " $input) { success } }"),
+}
+
+
+class TransportRefused(RuntimeError):
+    """Refused before any write; ``code`` is the reason the caller reports as pending."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class EgressRefused(TransportRefused):
+    """A text field failed the egress projection: nothing was handed to the client."""
+
+
+class LinearError(RuntimeError):
+    """A request had no usable answer (transport failure, HTTP error, GraphQL error): the outcome is unknown."""
+
+
+def linear_id(remote_id: str) -> str:
+    """The caller's remote id with the version set to 4 (deterministic; Linear refuses any other version)."""
+    return str(uuid.UUID(bytes=uuid.UUID(remote_id).bytes, version=4))
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _project(field: str, text: Any) -> str:
+    """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps)."""
+    caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
+    value = eg.strip_origin_stamp(text) if field == "body" else text
+    try:
+        return eg._text(value, field, max_len=caps[field], allow_empty=field == "body")
+    except eg._Deny as deny:
+        raise EgressRefused(f"egress:{deny.code}:{field}") from None
+
+
+def _prefix(body: Optional[str]) -> str:
+    """The ``origin:`` header the projection strips from ``body`` (exact bytes), '' when none."""
+    body = body or ""
+    rest = eg.strip_origin_stamp(body)
+    return body[:len(body) - len(rest)] if body.endswith(rest) else ""
+
+
+def out_priority(local: Any) -> int:
+    return next((lin for floor, lin in _PRIORITY_OUT if int(local or 0) >= floor), 0)
+
+
+def _same(linear_text: Optional[str], stored: Optional[str]) -> bool:
+    return stored is not None and lo.normalize(linear_text) == lo.normalize(stored)
+
+
+class LinearTransport:
+    def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str], *,
+                 post: Callable = lc.http_post, api_url: str = LINEAR_API_URL, sleep: Callable = time.sleep,
+                 read_delays=READ_DELAYS, timeout_s: float = 30.0) -> None:
+        self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
+        self.post, self.api_url, self.sleep, self.delays, self.timeout = post, api_url, sleep, read_delays, timeout_s
+        self.token: Optional[str] = None
+        self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
+        self.last_refusal = ""  # why the last send raised: the caller's pending reason
+        self._expect: dict = {}  # (kind, remote id) -> payload sent: read() waits for Linear to show it
+        self._states: dict = {}
+        self.me: Optional[str] = None
+        self.workspace: Optional[str] = None
+
+    # --- one request -----------------------------------------------------------------------------------------
+    def _call(self, op: str, variables: dict) -> tuple[dict, str]:
+        if not DOCS[op].startswith("query"):
+            lc.check_team_pin(op, variables, self.team_id, self.owned, ("IssueUpdate",))
+        for _ in range(3):
+            if self.token is None:
+                self.token = self.token_source()
+            try:
+                r = lc.graphql(self.post, self.api_url, self.token, op, DOCS[op], variables, self.timeout)
+            except Exception as exc:
+                raise LinearError(f"{op}: no reply ({type(exc).__name__})") from None
+            if 300 <= r.status < 400:
+                raise LinearError(f"{op}: redirect refused")
+            if r.auth_failed:
+                self.token = None
+                raise LinearError(f"{op}: auth failed")
+            if r.limited:
+                self.sleep(lc.retry_after(r.headers, 5.0))
+                continue
+            if r.data is None:
+                raise LinearError(f"{op}: no answer (HTTP {r.status})")
+            return r.data, r.error
+        raise LinearError(f"{op}: rate limited")
+
+    def _mutate(self, op: str, variables: dict) -> bool:
+        """True = applied now, False = the id already exists (an earlier create landed). Anything else raises."""
+        data, err = self._call(op, variables)
+        if any(d in err for d in _DUPLICATE):
+            return False
+        if err or not (next(iter(data.values()), None) or {}).get("success"):
+            raise LinearError(f"{op}: not applied")
+        return True
+
+    def _issue(self, issue_id: str) -> Optional[dict]:
+        """The issue inside the team, None when not found. Outside the team: refused (and never owned)."""
+        data, err = self._call("Issue", {"id": issue_id})
+        issue = data.get("issue")
+        if issue is None:
+            if err and "not found" not in err:
+                raise LinearError("Issue: read failed")
+            return None
+        if (issue.get("team") or {}).get("id") != self.team_id:
+            raise TransportRefused("team_pin:issue_outside_team")
+        self.owned.add(issue["id"])
+        return issue
+
+    def setup(self) -> None:
+        """Resolve this app's own user, the workspace and the team's workflow states (once)."""
+        if self.me is None:
+            viewer = self._call("Viewer", {})[0].get("viewer") or {}
+            self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
+            if not self.me:
+                raise LinearError("Viewer: no user id")
+        if not self._states:
+            team = self._call("Team", {"id": self.team_id})[0].get("team") or {}
+            self._states = {s["name"]: s["id"] for s in ((team.get("states") or {}).get("nodes") or [])}
+            if not self._states:
+                raise LinearError("Team: pinned team not readable")
+
+    # --- the metadata record --------------------------------------------------------------------------------
+    def _url(self, card: str) -> str:
+        return f"{URL_ROOT}{self.namespace}/{card}"
+
+    def _meta(self, issue: Optional[dict]) -> Optional[dict]:
+        for node in (((issue or {}).get("attachments") or {}).get("nodes") or []):
+            meta = node.get("metadata")
+            if (isinstance(meta, dict) and meta.get("schema") == SCHEMA
+                    and node.get("url") == self._url(str(meta.get("task_id")))):
+                return meta
+        return None
+
+    def _put_meta(self, issue_id: str, card: str, meta: dict) -> None:
+        self._mutate("AttachmentCreate", {"input": {"issueId": issue_id, "url": self._url(card),
+                                                    "title": "kanban card", "metadata": meta}})
+
+    def _sent(self, kind: str, key: Optional[str] = None, rid: Optional[str] = None) -> Optional[str]:
+        """``kanban_linear_out_sent`` lookup: the remote id of (kind, key), or the key of (kind, remote id)."""
+        row = self.conn.execute(
+            "SELECT remote_id FROM kanban_linear_out_sent WHERE kind = ? AND key = ?" if rid is None else
+            "SELECT key FROM kanban_linear_out_sent WHERE kind = ? AND remote_id = ?", (kind, key or rid)).fetchone()
+        return str(row[0]) if row else None
+
+    def _card_issue(self, card: str) -> dict:
+        """The issue of ``card``. A card never sent is sent first from its current local state (a comment or link
+        can be older than the card's newest revision; flush sends oldest first and would wait forever). Never sent =
+        not in Linear, so no person edit can be overwritten."""
+        rid = self._sent("card", key=card)
+        if rid is None:
+            state = cap._state(self.conn, "card", card)
+            if state is None:
+                raise TransportRefused(f"card_missing:{card}")
+            rid = lo._remote_id(self.conn, cap.enrollment(self.conn).enrollment_id, "card", card)
+            self._send_card(lo.Revision("card", card, 0, rid, lo._payload("card", card, state)))
+        issue = self._read_retry(lambda: self._issue(linear_id(rid)))
+        if issue is None:
+            raise LinearError(f"card {card}: issue not readable yet")
+        return issue
+
+    # --- kanban_linear_out.Transport -------------------------------------------------------------------------
+    def send(self, rev: lo.Revision) -> None:
+        self._expect[(rev.kind, rev.remote_id)] = rev.payload
+        self.last_refusal = ""
+        try:
+            if rev.payload.get("deleted") and rev.kind != "link":
+                raise TransportRefused(f"{rev.kind}_deleted")  # cards and comments are never deleted in Linear
+            {"card": self._send_card, "comment": self._send_comment, "link": self._send_link}[rev.kind](rev)
+        except TransportRefused as exc:
+            self.last_refusal = f"{rev.kind} {rev.key}: {exc.code}"
+            raise
+        except (LinearError, lc.TeamPinViolation) as exc:
+            self.last_refusal = f"{rev.kind} {rev.key}: {type(exc).__name__}: {exc}"
+            raise
+
+    def _send_card(self, rev: lo.Revision) -> None:
+        st = rev.payload["state"]
+        title, body = _project("title", st["title"]), _project("body", st["body"])
+        if st["status"] not in eg.STATUSES:
+            raise EgressRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+        self.setup()
+        state_id = self._states.get(str(st["status"]).capitalize())
+        if state_id is None:
+            raise TransportRefused(f"workflow_state_missing:{st['status']}")
+        iid = linear_id(rev.remote_id)
+        issue = self._issue(iid)
+        fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
+        if issue is None and not self._mutate("IssueCreate", {"input": {"id": iid, "teamId": self.team_id, **fields}}):
+            issue = self._read_retry(lambda: self._issue(iid))  # a create that landed earlier: update it in place
+            if issue is None:
+                raise LinearError("IssueCreate: id exists but is not readable yet")
+        self.owned.add(iid)
+        if issue is not None:
+            self._mutate("IssueUpdate", {"id": iid, "input": fields})
+        meta = self._meta(issue) or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
+        meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],
+                        "priority": st["priority"], "origin": _digest(_prefix(st["body"])),
+                        "private": _digest({"assignee": st["assignee"]})}
+        self._put_meta(iid, rev.key, meta)
+
+    def _send_comment(self, rev: lo.Revision) -> None:
+        st = rev.payload["state"]
+        body = _project("comment", st["body"])
+        issue = self._card_issue(st["task_id"])
+        # "already exists" = an earlier create landed; comments are append-only, never edited from here
+        self._mutate("CommentCreate", {"input": {"id": linear_id(rev.remote_id), "issueId": issue["id"], "body": body}})
+        meta = self._meta(issue) or {"schema": SCHEMA, "task_id": st["task_id"], "comments": {}, "links": {}}
+        meta.setdefault("comments", {})[rev.key] = {"body": body, "private": _digest(
+            {k: v for k, v in st.items() if k != "body"})}
+        self._put_meta(issue["id"], st["task_id"], meta)
+
+    def _send_link(self, rev: lo.Revision) -> None:
+        parent, _, child = rev.key.partition(">")
+        issue = self._card_issue(child)
+        st = rev.payload.get("state")
+        if st is not None:
+            other = self._card_issue(parent)
+            rtype = "blocks" if st.get("kind") == "blocks" else "related"
+            self._mutate("RelationCreate", {"input": {"id": linear_id(rev.remote_id), "issueId": other["id"],
+                                                      "relatedIssueId": issue["id"], "type": rtype}})
+        meta = self._meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
+        meta.setdefault("links", {})[rev.key] = rev.payload  # exact kind; a removed link reads back deleted
+        self._put_meta(issue["id"], child, meta)
+
+    def _read_retry(self, fetch: Callable[[], Any], ok: Callable[[Any], bool] = lambda v: v is not None) -> Any:
+        got = None
+        for delay in self.delays:
+            self.sleep(delay)
+            got = fetch()
+            if ok(got):
+                break
+        return got
+
+    def read(self, kind: str, remote_id: str) -> Optional[dict]:
+        want = self._expect.get((kind, remote_id))
+        if want is None:
+            return self._read_once(kind, remote_id)
+        got = self._read_retry(lambda: self._read_once(kind, remote_id), lambda v: lo._matches(v, want))
+        if lo._matches(got, want):
+            self._expect.pop((kind, remote_id), None)
+        return got
+
+    def _read_once(self, kind: str, remote_id: str) -> Optional[dict]:
+        key = self._sent(kind, rid=remote_id)
+        if key is None:
+            return None
+        try:
+            if kind == "card":
+                issue = self._issue(linear_id(remote_id))
+            elif kind == "comment":
+                data, err = self._call("Comment", {"id": linear_id(remote_id)})
+                node = data.get("comment")
+                if node is None and err and "not found" not in err:
+                    raise LinearError("Comment: read failed")
+                issue = (node or {}).get("issue")
+                if issue is None or (issue.get("team") or {}).get("id") != self.team_id:
+                    return None
+            else:  # the child card's issue; a read never sends, so an unsent child reads as absent
+                child = self._sent("card", key=key.partition(">")[2])
+                issue = self._issue(linear_id(child)) if child else None
+        except TransportRefused:
+            return None  # not ours to read: skipped
+        meta = self._meta(issue)
+        if issue is None or meta is None:
+            return None
+        local = cap._state(self.conn, kind, key) or {}
+        if kind == "link":
+            return meta.get("links", {}).get(key)
+        if kind == "comment":
+            got = meta.get("comments", {}).get(key) or {}
+            state = {k: v for k, v in local.items() if k != "body"}
+            if _digest(state) != got.get("private"):
+                state = {k: UNKNOWN for k in state} or {"id": UNKNOWN}
+            state["body"] = got["body"] if _same(node.get("body"), got.get("body")) else node.get("body")
+            return {"kind": "comment", "key": key, "state": state}
+        card = meta.get("card") or {}
+        return {"kind": "card", "key": key, "state": {
+            "id": card.get("id"), "status": card.get("status"), "priority": card.get("priority"),
+            "assignee": local.get("assignee") if _digest({"assignee": local.get("assignee")}) == card.get("private")
+            else UNKNOWN,
+            "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
+            "body": self._body(issue, card, local.get("body"))}}
+
+    @staticmethod
+    def _body(issue: dict, card: dict, local_body: Optional[str]) -> str:
+        """Linear's description (the stored source when it still reads equal), with the local ``origin:`` header
+        put back when its digest is the one sent."""
+        text = card["body"] if _same(issue.get("description"), card.get("body")) else (issue.get("description") or "")
+        head = _prefix(local_body)
+        return (head if _digest(head) == card.get("origin") else "") + text
+
+    # --- kanban_linear_in.Transport --------------------------------------------------------------------------
+    def list_issues(self, cursor: Optional[str]) -> li.Page:
+        """One page of the team's issues updated at or after the cursor's ``since``; the next cursor moves
+        ``since`` to the newest ``updatedAt`` seen only once the last page is read (watermarks make replays no-ops)."""
+        self.setup()
+        c = json.loads(cursor) if cursor else {"since": EPOCH, "after": None, "max": EPOCH}
+        data, err = self._call("Issues", {"team": self.team_id, "since": c["since"], "first": PAGE,
+                                          "after": c["after"]})
+        conn_ = data.get("issues")
+        if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
+            raise LinearError("Issues: read failed")
+        top, out = c["max"], []
+        for n in conn_["nodes"]:
+            top = max(top, n.get("updatedAt") or EPOCH)
+            if (n.get("team") or {}).get("id") != self.team_id:
+                continue  # outside the pinned team: skipped
+            it = self._remote(n)
+            if it is not None:
+                out.append(it)
+        page = conn_.get("pageInfo") or {}
+        more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
+        nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
+               else {"since": top, "after": None, "max": top})
+        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
+
+    def _remote(self, n: dict) -> Optional[li.RemoteIssue]:
+        meta = self._meta(n)
+        task = str(meta["task_id"]) if meta else None
+        if task is not None:
+            rid = self._sent("card", key=task)
+            if rid is not None and linear_id(rid) != n["id"]:
+                return None  # a metadata record copied onto another issue: not this card
+        history = (n.get("history") or {}).get("nodes") or []
+        last = max(history, key=lambda h: h.get("createdAt") or "", default=None)
+        actor = ((last or {}).get("actor") or {}).get("id") if last else (n.get("creator") or {}).get("id")
+        comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
+                         for c in ((n.get("comments") or {}).get("nodes") or [])
+                         if (c.get("user") or {}).get("id") not in (None, self.me))
+        by_other = actor is not None and actor != self.me
+        if not by_other and not comments:
+            return None  # the last change is this app's own write
+        title = description = priority = None
+        if by_other:
+            card = (meta or {}).get("card") or {}
+            local = cap._state(self.conn, "card", task) if task else None
+            title = card["title"] if _same(n.get("title"), card.get("title")) else n.get("title")
+            description = self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or "")
+            lin = n.get("priority")
+            if card and isinstance(lin, int) and lin != out_priority(card.get("priority")):
+                priority = _PRIORITY_IN.get(lin)
+        return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
+                              updated_at=n.get("updatedAt") or EPOCH, actor=str(actor or "unknown"), task_id=task,
+                              title=title, description=description, priority=priority, comments=comments)
