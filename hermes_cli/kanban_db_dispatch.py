@@ -4569,10 +4569,9 @@ def _dispatch_once_steps(
             pr_gate_prefetch=pr_gate_prefetch, budget_cache=budget_cache, spillover_fn=spillover_fn,
             spillover=spillover, max_new=max_new, entry=entry, defer_maintenance=defer_maintenance,
         )
-        if preview is not None:
-            with _kts.step("tick_hook"):
-                _kb._fire_dispatch_tick_hook(preview, board=board, dry_run=True)
-            return preview
+        with _kts.step("tick_hook"):
+            _kb._fire_dispatch_tick_hook(preview, board=board, dry_run=True)
+        return preview
     _lock_t0 = time.monotonic()
     try:
         db_path = _kb.kanban_db_path(board=board)
@@ -4707,7 +4706,14 @@ def _preview_pr_state_caches(cache_key: str):
     return dict(nonterminal), set(skip), dict(_kb._PR_TERMINAL_STATE_CACHE)
 
 
-def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwargs) -> Optional["DispatchResult"]:
+class PreviewUnavailable(RuntimeError):
+    """``kanban dispatch --dry-run`` could not open its isolated read-only view of the board (t_31b96b29).
+
+    Raised instead of falling back to the locked dry tick: that fallback takes the board's dispatch lock and
+    runs the mutating sweeps, which is exactly what a preview must never do. No tick ran."""
+
+
+def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwargs) -> "DispatchResult":
     """A dry-run tick that can never exclude a live one (t_31b96b29).
 
     Measured 2026-12-15 17:30:06: the gateway's default-board tick was skipped while a CLI
@@ -4721,19 +4727,21 @@ def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwarg
     Only ``kanban dispatch --dry-run`` (``entry="cli"``) takes this path. Other ``dry_run`` callers (the
     dashboard, tests) keep the locked dry tick, which still runs those sweeps for real.
 
-    Returns None when the board has no file to reopen read-only (an in-memory or unresolvable DB); the
-    caller then runs the old locked dry run.
+    Raises :class:`PreviewUnavailable` when the board has no file to reopen read-only (an in-memory DB) or
+    the read-only open fails. There is no locked fallback: it would take the lock and run the sweeps.
     """
     from pathlib import Path as _Path
     try:
         main = next((r[2] for r in conn.execute("PRAGMA database_list").fetchall() if r[1] == "main"), "")
-        if not main:
-            return None
-        db_path = _Path(main)
+    except Exception as exc:
+        raise PreviewUnavailable(f"could not resolve the board file: {exc}") from exc
+    if not main:
+        raise PreviewUnavailable("no board file to reopen read-only (in-memory database)")
+    db_path = _Path(main)
+    try:
         ro = _kbc._connect_readonly(db_path)
     except Exception as exc:
-        _kb._log.debug("kanban dry-run preview: no read-only board (%s); using the locked dry run", exc)
-        return None
+        raise PreviewUnavailable(f"read-only open of {db_path} failed: {exc}") from exc
     try:
         holder = _kb._read_dispatch_lock_holder(db_path)
         window = _kbc.TickLockWindow(None, enabled=False)

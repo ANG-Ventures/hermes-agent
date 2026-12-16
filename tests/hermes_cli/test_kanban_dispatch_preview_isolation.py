@@ -306,3 +306,94 @@ def test_preview_keeps_read_only_stranded_and_unwoken_diagnostics(conn):
     assert (child, parent) in res.stranded_by_triage
     assert gated in [tid for tid, _age in res.unwoken_scheduled]
     assert _board_dump() == before
+
+
+def _raw_dump() -> list:
+    """Board dump that does not go through ``kbc._connect_readonly`` (the tests below break it)."""
+    import sqlite3
+
+    raw = sqlite3.connect(f"file:{kb.kanban_db_path()}?mode=ro", uri=True)
+    try:
+        return list(raw.iterdump())
+    finally:
+        raw.close()
+
+
+def _forbid_board_lock(monkeypatch) -> list:
+    """Record (and refuse) any attempt to take the board's dispatch lock."""
+    attempts: list = []
+
+    def refuse(path, *a, **k):
+        attempts.append(str(path))
+        raise AssertionError("an unavailable dry-run preview reached for the board dispatch lock")
+
+    monkeypatch.setattr(kbc, "_dispatch_tick_lock", refuse)
+    return attempts
+
+
+def test_preview_open_failure_is_unavailable_not_a_locked_dry_run(conn, monkeypatch):
+    """Operator HOLD on cbb2576ff523: a file-backed board whose read-only reopen fails used to fall back to
+    the locked dry tick (lock + mutating sweeps). It must now fail as unavailable: no lock attempt, no tick
+    hook, no writes, and an independent live tick still runs."""
+    tid = kb.create_task(conn, title="t", assignee="w")
+
+    def no_ro(path, *a, **k):
+        raise OSError("synthetic: read-only reopen failed")
+
+    monkeypatch.setattr(kbc, "_connect_readonly", no_ro)
+    fired: list = []
+    monkeypatch.setattr(kb, "_fire_dispatch_tick_hook",
+                        lambda result, board=None, dry_run=False: fired.append(dry_run))
+    called: list = []
+    monkeypatch.setattr(kbd, "_dispatch_once_locked", lambda c, **kw: called.append(kw) or kbd.DispatchResult())
+    before = _raw_dump()
+    attempts = _forbid_board_lock(monkeypatch)
+    with pytest.raises(kbd.PreviewUnavailable, match="synthetic: read-only reopen failed"):
+        kbd.dispatch_once(conn, dry_run=True, spawn_fn=_no_spawn, entry="cli")
+    assert attempts == [], "the unavailable preview attempted the board dispatch lock"
+    assert called == [], "the unavailable preview ran a (locked) dispatch tick"
+    assert fired == [], "the unavailable preview fired the tick hook"
+    assert _raw_dump() == before, "the unavailable preview wrote to the board"
+    live = _live_tick_in_child()
+    assert live["skipped"] is False and live["spawned"] == [tid]
+
+
+def test_preview_without_a_board_file_is_unavailable(monkeypatch):
+    """No file behind the connection (in-memory): unavailable, never the locked dry tick."""
+    import sqlite3
+
+    mem = sqlite3.connect(":memory:")
+    try:
+        attempts = _forbid_board_lock(monkeypatch)
+        called: list = []
+        monkeypatch.setattr(kbd, "_dispatch_once_locked", lambda c, **kw: called.append(kw) or kbd.DispatchResult())
+        with pytest.raises(kbd.PreviewUnavailable, match="no board file"):
+            kbd.dispatch_once(mem, dry_run=True, spawn_fn=_no_spawn, entry="cli")
+        assert attempts == [] and called == []
+        assert mem.total_changes == 0
+    finally:
+        mem.close()
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_cli_dry_run_unavailable_is_a_visible_nonzero_exit(conn, monkeypatch, capsys, as_json):
+    from hermes_cli.kanban import _cmd_dispatch
+
+    kb.create_task(conn, title="t", assignee="w")
+
+    def no_ro(path, *a, **k):
+        raise OSError("synthetic: read-only reopen failed")
+
+    monkeypatch.setattr(kbc, "_connect_readonly", no_ro)
+    before = _raw_dump()
+    attempts = _forbid_board_lock(monkeypatch)
+    rc = _cmd_dispatch(argparse.Namespace(dry_run=True, json=as_json))
+    out = capsys.readouterr()
+    assert rc != 0
+    assert "dry-run preview unavailable" in out.err and "synthetic: read-only reopen failed" in out.err
+    assert "no dispatch tick ran" in out.err
+    if as_json:
+        data = json.loads(out.out)
+        assert data["ok"] is False and data["error"] == "dry_run_preview_unavailable"
+    assert attempts == []
+    assert _raw_dump() == before

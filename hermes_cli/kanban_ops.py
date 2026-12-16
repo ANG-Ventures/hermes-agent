@@ -329,21 +329,27 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         if route_first:
             _print_gate_lines(gate, plan,
                               sys.stderr if getattr(args, "json", False) else sys.stdout)
-        res = kbd.dispatch_once(
-            conn,
-            dry_run=args.dry_run,
-            max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
-            failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
-            default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
-            spawn_paused=gate["spawn_paused"],
-            spawn_limit=gate["spawn_limit"],
-            spillover=plan,
-            # --max is additive across local AND remote spawns (total budget).
-            max_new=additive,
-            entry="cli",
-        )
+        try:
+            res = kbd.dispatch_once(
+                conn,
+                dry_run=args.dry_run,
+                max_spawn=max_spawn,
+                max_in_progress=max_in_progress,
+                failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
+                default_assignee=default_assignee,
+                max_in_progress_per_profile=max_in_progress_per_profile,
+                spawn_paused=gate["spawn_paused"],
+                spawn_limit=gate["spawn_limit"],
+                spillover=plan,
+                # --max is additive across local AND remote spawns (total budget).
+                max_new=additive,
+                entry="cli",
+            )
+        except kbd.PreviewUnavailable as exc:
+            # t_31b96b29: no locked fallback; the preview could not read the board without the lock.
+            if getattr(args, "json", False):
+                _print_json({"ok": False, "error": "dry_run_preview_unavailable", "detail": str(exc)})
+            return _err(f"kanban: dry-run preview unavailable: {exc}; no dispatch tick ran", 2)
         if not args.dry_run:
             for _b in _pool_builders:  # placement 1b: publish kanban's reservations
                 _b.record_placements(list(res.placed or []))
