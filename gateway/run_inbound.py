@@ -855,7 +855,12 @@ class GatewayInboundMixin:
         _can_redirect = getattr(running_agent, "_supports_active_turn_redirect", False) is True
         _redirectable = self._hm_text_only(event) and _can_redirect and hasattr(running_agent, "redirect")
         _queue_tried = False
-        if _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source)):
+        if _redirectable and self._route_setting_own_turn(event, _quick_key):
+            # A model/effort/speed request is never redirected into the running turn (t_8a0c19d5):
+            # queued, then the interrupt below ends the turn and the queue drains it as its own turn.
+            _queue_tried = True
+            self._queue_or_replace_pending_event(_quick_key, event)
+        elif _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source)):
             # t_086da8be: a redirect would overtake the earlier queued message. Queue this one
             # behind it, then interrupt: with a pending event the turn runner drains the queue
             # and ignores the bare interrupt text, so queueing is what keeps the text.

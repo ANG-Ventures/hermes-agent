@@ -153,6 +153,7 @@ async def test_voice_note_asking_for_a_model_is_queued_after_transcription(rig, 
 
     async def _stt(event, *_a, **_kw):   # the real STT caches its result on the event
         event._gateway_pending_stt_text = "switch yourself to opus"
+        event._gateway_pending_stt_transcripts = ["switch yourself to opus"]
         return event._gateway_pending_stt_text, ["switch yourself to opus"]
 
     monkeypatch.setattr(runner, "_transcribe_and_echo_pending_voice", _stt)
@@ -161,6 +162,65 @@ async def test_voice_note_asking_for_a_model_is_queued_after_transcription(rig, 
     outcome = await _busy(runner, voice, "steer", agent)
     assert outcome.steered is False and agent.steered == []
     assert _queued(runner, adapter) == [voice]
+
+
+@pytest.mark.asyncio
+async def test_runner_interrupt_path_queues_a_settings_message_and_never_redirects(rig):
+    """gateway/run_inbound.py's busy-interrupt path: queued, then the turn is interrupted, so the
+    queue drains it as its own turn (Prism 0fefa35704c4)."""
+    runner, adapter, agent = rig
+    event = _event("switch to priority speed")
+    await runner._hm_busy_interrupt(event, event.source, agent, SK)
+    assert agent.redirected == []
+    assert _queued(runner, adapter) == [event]
+    assert len(agent.interrupted) == 1
+
+
+@pytest.mark.asyncio
+async def test_runner_interrupt_path_still_redirects_an_ordinary_message(rig):
+    runner, adapter, agent = rig
+    await runner._hm_busy_interrupt(_event("look at the other file"), _event("").source, agent, SK)
+    assert len(agent.redirected) == 1 and agent.interrupted == []
+
+
+def _photo(caption: str, *, user: str, mid: str) -> MessageEvent:
+    return MessageEvent(text=caption, source=_event("", user=user).source, message_id=mid,
+                        message_type=MessageType.PHOTO, media_urls=["/tmp/shot.png"], media_types=["image/png"])
+
+
+def test_another_senders_photo_never_merges_into_a_queued_message(rig):
+    """Prism bfef4bd1c545: the merged caption would run under the head's sender."""
+    runner, adapter, _agent = rig
+    head = _event("show me the speed chart", user="alice", mid="m1")
+    runner._queue_or_replace_pending_event(SK, head)
+    photo = _photo("switch to priority speed", user="bob", mid="m2")
+    runner._queue_or_replace_pending_event(SK, photo)
+    assert head.text == "show me the speed chart"
+    assert _queued(runner, adapter) == [head, photo]
+
+
+def test_same_senders_photo_still_merges(rig):
+    runner, adapter, _agent = rig
+    head = _event("look at this", user="alice", mid="m1")
+    runner._queue_or_replace_pending_event(SK, head)
+    runner._queue_or_replace_pending_event(SK, _photo("and this", user="alice", mid="m2"))
+    assert _queued(runner, adapter) == [head] and head.media_urls == ["/tmp/shot.png"]
+
+
+def test_photo_with_a_settings_caption_keeps_todays_steer(rig):
+    """Prism 822adc917896: its own turn would carry a generated image description."""
+    runner, _adapter, _agent = rig
+    assert runner._route_setting_own_turn(_photo("switch to priority speed", user="ace", mid="p1"), SK) is False
+
+
+def test_failed_transcription_note_is_not_the_persons_words(rig):
+    """Prism bf8198c7b880: only successful transcripts and the text are matched."""
+    runner, _adapter, _agent = rig
+    voice = MessageEvent(text="also check the logs", source=_event("").source, message_id="v2",
+                         message_type=MessageType.VOICE, media_urls=["/tmp/fast.ogg"], media_types=["audio/ogg"])
+    voice._gateway_pending_stt_text = "also check the logs\n[voice note /tmp/fast.ogg could not be transcribed]"
+    voice._gateway_pending_stt_transcripts = []
+    assert runner._route_setting_own_turn(voice, SK) is False
 
 
 @pytest.mark.parametrize("text", [
