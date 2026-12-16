@@ -200,6 +200,29 @@ def test_candidate_with_leftover_history_and_no_row_is_held(board, table, sql):
     assert _tasks(board) == 0 and _receipts(board) == 0
 
 
+def test_candidate_whose_only_trace_is_a_signing_grant_is_held(board):
+    """Prism fe3de27675a6: a hard delete leaves ``sign_grants`` rows, and grant checks key on task_id alone, so a
+    card minted at that id would inherit the deleted card's grant. The grant row counts as occupancy."""
+    conn = kb.connect(board)
+    _occupy(conn, COLLIDE_ID, title="ordinary card that had a signing grant")
+    with conn:
+        conn.execute(
+            "INSERT INTO sign_grants (grant_id, task_id, verbs, by_author, child_session_ref, parent_model,"
+            " child_model, created_at, expires_at) VALUES ('g-1', ?, '[\"comment\"]', 'x', 'c', 'm', 'm', 1, ?)",
+            (COLLIDE_ID, 2**40))
+    assert kb.delete_task(conn, COLLIDE_ID, force=True)
+    with conn:  # leave only the grant: the finding's case (status audit etc. may also survive a delete)
+        for table, _sql in kb._FIXED_ID_HISTORY_SQL:
+            if table == "task_links":
+                conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (COLLIDE_ID, COLLIDE_ID))
+            elif table != "sign_grants":
+                conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (COLLIDE_ID,))
+    assert conn.execute("SELECT count(*) FROM sign_grants WHERE task_id = ?", (COLLIDE_ID,)).fetchone()[0] == 1
+    r = li.intake_issue(conn, SYN, _ev(COLLIDE_1, enr=SYN))
+    assert r == li.IntakeResult(li.HELD, "", "candidate_occupied:history:sign_grants", COLLIDE_ID)
+    assert _tasks(board) == 0 and _receipts(board) == 0
+
+
 def test_old_random_receipt_is_kept_never_remapped_or_shortened(board):
     conn = kb.connect(board)
     old = kb.create_task(conn, title="migrated card", created_by="ace")  # ordinary random id

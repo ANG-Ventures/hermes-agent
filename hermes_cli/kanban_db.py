@@ -3816,6 +3816,8 @@ _FIXED_ID_HISTORY_SQL = (
     ("task_links", "SELECT 1 FROM task_links WHERE parent_id = ? OR child_id = ?"),
     ("task_attachments", "SELECT 1 FROM task_attachments WHERE task_id = ? LIMIT 1"),
     ("task_status_audit", "SELECT 1 FROM task_status_audit WHERE task_id = ? LIMIT 1"),
+    # A hard delete keeps grants, and grant checks key on task_id alone: a new card here would inherit them.
+    ("sign_grants", "SELECT 1 FROM sign_grants WHERE task_id = ? LIMIT 1"),
 )
 
 

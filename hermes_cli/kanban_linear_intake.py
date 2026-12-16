@@ -50,7 +50,8 @@ same transaction, no random fallback). The order of checks, all under the one wr
 1. a receipt for this exact scope wins: its card is EXISTING (an older RANDOM id included: an existing receipt is
    never remapped or shortened); its tombstone (``purged_at``) is HELD even if a card with that id reappears;
 2. the candidate named by ANOTHER receipt (live or tombstone) is HELD ``candidate_held_by_receipt``;
-3. the candidate used by any task row (archived included) or task history row is HELD ``candidate_occupied``.
+3. the candidate used by any task row (archived included) or task history row (a leftover signing grant
+   included) is HELD ``candidate_occupied``.
 
 A held collision returns ``task_id=""`` and the contested id in ``candidate``: the occupant is never returned as
 this issue's card, and no random id or alias is tried. With 32 bits two distinct issues can share a candidate (the
